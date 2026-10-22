@@ -1,0 +1,758 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+#include "fs.h"
+#include "replay.h"
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include "win32.h"
+#else
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#endif
+#include <stdio.h>
+#include <stdbool.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <sys/uio.h>
+#include <sys/xattr.h>
+#include <sys/inotify.h>
+#elif defined(__APPLE__)
+#include <sys/xattr.h>
+#include <sys/socket.h>
+#endif
+#if defined(__APPLE__)
+#define XATTR_OPTIONS ,0,0
+#define SET_OPTIONS ,0,0
+#define REMOVE_OPTIONS ,0
+#define NO_ATTRIBUTE ENOATTR
+#else
+#define XATTR_OPTIONS
+#define SET_OPTIONS ,0
+#define REMOVE_OPTIONS
+#define NO_ATTRIBUTE ENODATA
+#endif
+#define FS_CAP_KIND UINT32_C(0xfffffff0)
+#define FS_FILE_KIND UINT32_C(0xfffffff1)
+#define FS_ENTRIES_KIND UINT32_C(0xfffffff2)
+/* NOWAIT_REFUSED: the file system refused RWF_NOWAIT for this file (ZFS: EOPNOTSUPP), so gizlang_fs_read_now no longer
+ * tries it: each try cost a failed syscall before the pool read. */
+typedef struct {int fd;uint32_t permissions;int temporary_parent;char temporary_name[32];_Atomic int nowait_refused;} FileGrant;
+/* Resource destructor: descriptor-relative and never follows a symlink. */
+static int32_t remove_contents(int fd) {
+    /* The owner may have made its temporary directories unreadable. Restore
+     * private traversal permission on the held inode, never on a linked target. */
+    if(fchmod(fd,GIZLANG_FS_DIRECTORY_MODE)<0)return -errno;
+    int copy=openat(fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if(copy<0)return -errno;
+    DIR *dir=fdopendir(copy);if(!dir){int error=-errno;close(copy);return error;}
+    int32_t error=0;struct dirent *entry;
+    for(;;){
+        errno=0;entry=readdir(dir);if(!entry){if(errno&&!error)error=-errno;break;}
+        if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
+        struct stat info;
+        if(fstatat(fd,entry->d_name,&info,AT_SYMLINK_NOFOLLOW)<0){if(!error)error=-errno;continue;}
+        if(S_ISDIR(info.st_mode)){
+            if(fchmodat(fd,entry->d_name,GIZLANG_FS_DIRECTORY_MODE,AT_SYMLINK_NOFOLLOW)<0){if(!error)error=-errno;continue;}
+            int child=openat(fd,entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            if(child<0){if(!error)error=-errno;continue;}
+            int32_t result=remove_contents(child);close(child);if(result&&!error)error=result;
+            if(unlinkat(fd,entry->d_name,AT_REMOVEDIR)<0&&!error)error=-errno;
+        }else if(unlinkat(fd,entry->d_name,0)<0&&!error)error=-errno;
+    }
+    closedir(dir);return error;
+}
+typedef struct {
+    Gizlang_Resources *resources;
+    Gizlang_Borrow file;
+    Gizlang_IOCallback callback;
+    void *user;
+} FileOperation;
+static int32_t permissions_valid(uint32_t permissions) {
+    return permissions&&!(permissions&~GIZLANG_FS_PERMISSION_MASK)&&
+        (!(permissions&(GIZLANG_FS_CREATE|GIZLANG_FS_TRUNCATE))||(permissions&GIZLANG_FS_WRITE));
+}
+static int32_t close_grant(void *value) {
+    FileGrant *grant=value;int error=0;
+    if(grant->temporary_parent>=0){
+        error=remove_contents(grant->fd);
+        struct stat original,named;
+        if(fstat(grant->fd,&original)<0){if(!error)error=-errno;}
+        else if(fstatat(grant->temporary_parent,grant->temporary_name,&named,AT_SYMLINK_NOFOLLOW)<0){if(errno!=ENOENT&&!error)error=-errno;}
+        else if(original.st_dev==named.st_dev&&original.st_ino==named.st_ino&&unlinkat(grant->temporary_parent,grant->temporary_name,AT_REMOVEDIR)<0&&!error)error=-errno;
+        close(grant->temporary_parent);
+    }
+    if(close(grant->fd)<0&&!error)error=-errno;
+    /* Linux releases the descriptor even when close reports an error. Never
+     * retry close on a potentially reused fd. See Linux close(2) notes. */
+    free(grant);return error;
+}
+static int32_t add_grant(Gizlang_Resources *resources,int fd,uint32_t permissions,uint32_t kind,uint64_t world,Gizlang_Resource *output) {
+    FileGrant *grant=malloc(sizeof(*grant));if(!grant){close(fd);return GIZLANG_IO_MEMORY;}
+    grant->fd=fd;grant->permissions=permissions;grant->temporary_parent=-1;atomic_init(&grant->nowait_refused,0);
+    int32_t error=gizlang_resource_add(resources,grant,kind,world,close_grant,output);
+    if(error){close_grant(grant);return error;}return 0;
+}
+int32_t gizlang_fs_grant(Gizlang_Resources *resources,int32_t fd,uint32_t permissions,uint64_t world,Gizlang_FSCap *output) {
+    if(output)*output=0;
+    if(!resources||fd<0||!output||!permissions_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
+    struct stat info;if(fstat(fd,&info)<0)return -errno;
+    if(!S_ISDIR(info.st_mode))return GIZLANG_RESOURCE_ARGUMENT;
+    int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)return -errno;
+    return add_grant(resources,duplicate,permissions,FS_CAP_KIND,world,output);
+}
+int32_t gizlang_fs_attenuate(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,uint32_t permissions,Gizlang_FSCap *output) {
+    if(output)*output=0;
+    if(!output||!permissions_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *parent=borrow.value;int duplicate=-1;
+    if((permissions&parent->permissions)!=permissions)error=GIZLANG_FS_DENIED;
+    else {duplicate=fcntl(parent->fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)error=-errno;}
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(error||returned){if(duplicate>=0)close(duplicate);return error?error:returned;}
+    return add_grant(resources,duplicate,permissions,FS_CAP_KIND,world,output);
+}
+static int32_t valid_path(const char *path,uint32_t length) {
+    if(!path||!length||length>GIZLANG_FS_PATH_BYTES)return 0;
+    uint32_t start=0;
+    for(uint32_t i=0;i<=length;i++){
+        /* POSIX names may contain backslashes and control bytes. Only slash
+         * separates components; NUL and dot traversal cannot name a grant. */
+        if(i<length&&path[i]=='\0')return 0;
+#ifdef _WIN32
+        /* Windows also separates at a backslash and names a drive or a stream at a colon: either would leave the grant. */
+        if(i<length&&(path[i]=='\\'||path[i]==':'))return 0;
+#endif
+        if(i==length||path[i]=='/'){
+            uint32_t size=i-start;
+            if(!size||(size==1&&path[start]=='.')||(size==2&&path[start]=='.'&&path[start+1]=='.'))return 0;
+            start=i+1;
+        }
+    }return 1;
+}
+/* The directory holding the last component of `path` (opened without
+ * following links) and that component, or a negative errno. */
+static int open_parent(int root,char *path,char **last) {
+    int parent=fcntl(root,F_DUPFD_CLOEXEC,0);if(parent<0)return -errno;
+    char *component=path;
+    for(char *cursor=path;;cursor++){
+        if(*cursor!='/'&&*cursor!='\0')continue;
+        if(*cursor=='\0'){*last=component;return parent;}
+        *cursor='\0';
+        int child=openat(parent,component,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        int error=child<0?-errno:0;close(parent);if(error)return error;
+        parent=child;component=cursor+1;
+    }
+}
+static int open_relative(int root,char *path,int flags) {
+    char *last=NULL;int parent=open_parent(root,path,&last);if(parent<0)return parent;
+    int child=openat(parent,last,flags|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,GIZLANG_FS_FILE_MODE);
+    int error=child<0?-errno:0;close(parent);return error?error:child;
+}
+/* Borrow a directory grant holding `permission` and run `work` on its fd; the path is noted as KIND (replay.h). */
+static int32_t with_directory(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,uint32_t permission,char kind,const char *path,uint32_t length,
+                              int32_t (*work)(int fd,void *state),void *state) {
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;gizlang_inputs_note(kind,grant->fd,path,length);
+    error=(grant->permissions&permission)!=permission?GIZLANG_FS_DENIED:work(grant->fd,state);
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+typedef struct {char path[GIZLANG_FS_PATH_CAPACITY];} PathWork;
+static int32_t remove_entry(int root,void *state) {
+    PathWork *work=state;char *last=NULL;int parent=open_parent(root,work->path,&last);if(parent<0)return parent;
+    int result=unlinkat(parent,last,0);
+    if(result<0&&(errno==EISDIR||errno==EPERM))result=unlinkat(parent,last,AT_REMOVEDIR);  /* an empty directory */
+    int error=result<0?-errno:0;close(parent);return error;
+}
+static int32_t make_entry(int root,void *state) {
+    PathWork *work=state;char *last=NULL;int parent=open_parent(root,work->path,&last);if(parent<0)return parent;
+    int result=mkdirat(parent,last,GIZLANG_FS_DIRECTORY_MODE);int error=result<0?-errno:0;close(parent);return error;
+}
+int32_t gizlang_fs_make(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length) {
+    if(!valid_path(path,length))return GIZLANG_FS_PATH;
+    PathWork work;memcpy(work.path,path,length);work.path[length]='\0';
+    return with_directory(resources,cap,world,GIZLANG_FS_CREATE,'w',path,length,make_entry,&work);
+}
+typedef struct {PathWork path;char target[GIZLANG_FS_PATH_CAPACITY];uint32_t length;} LinkWork;
+static int32_t read_link_entry(int root,void *state){
+    LinkWork *work=state;char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
+    ssize_t length=readlinkat(parent,name,work->target,sizeof(work->target));int32_t error=length<0?-errno:length>GIZLANG_FS_PATH_BYTES?-ENAMETOOLONG:0;
+    if(!error)work->length=(uint32_t)length;close(parent);return error;
+}
+int32_t gizlang_fs_read_link(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,char target[GIZLANG_FS_PATH_CAPACITY],uint32_t *size){
+    *size=0;if(!valid_path(path,length))return GIZLANG_FS_PATH;LinkWork work={0};memcpy(work.path.path,path,length);
+    int32_t error=with_directory(resources,cap,world,GIZLANG_FS_READ,'r',path,length,read_link_entry,&work);
+    if(!error){memcpy(target,work.target,work.length);*size=work.length;}return error;
+}
+static int32_t make_link_entry(int root,void *state){
+    LinkWork *work=state;char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
+    int32_t error=symlinkat(work->target,parent,name)<0?-errno:0;close(parent);return error;
+}
+int32_t gizlang_fs_make_link(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,const char *target,uint32_t size){
+    if(!valid_path(path,length)||!target||!size||size>GIZLANG_FS_PATH_BYTES||memchr(target,0,size))return GIZLANG_FS_PATH;
+    LinkWork work={0};memcpy(work.path.path,path,length);memcpy(work.target,target,size);
+    return with_directory(resources,cap,world,GIZLANG_FS_CREATE,'w',path,length,make_link_entry,&work);
+}
+/* Extended attributes: only "user." names, on the entry itself (a link at the end is not followed). */
+typedef struct {PathWork path;char name[GIZLANG_FS_ENTRY_CAPACITY];char value[GIZLANG_FS_ATTRIBUTE_CAPACITY];uint32_t length;bool set;} AttributeWork;
+static int32_t attribute_entry(int root,void *state){
+#if defined(__linux__) || defined(__APPLE__)
+    AttributeWork *work=state;char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
+    int fd=openat(parent,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);int32_t error=fd<0?-errno:0;close(parent);if(error)return error;
+    ssize_t done;
+    if(!work->set)done=fgetxattr(fd,work->name,work->value,GIZLANG_FS_ATTRIBUTE_BYTES XATTR_OPTIONS);
+    else if(work->length)done=fsetxattr(fd,work->name,work->value,work->length SET_OPTIONS);
+    else done=fremovexattr(fd,work->name REMOVE_OPTIONS);
+    /* No such attribute reads as empty, and removing it is done. */
+    if(done<0&&errno==NO_ATTRIBUTE)done=0;
+    error=done<0?(errno==ERANGE?-E2BIG:-errno):0;
+    if(!error&&!work->set)work->length=(uint32_t)done;close(fd);return error;
+#else
+    (void)root;(void)state;return -ENOTSUP;
+#endif
+}
+static int32_t attribute_work(AttributeWork *work,const char *path,uint32_t length,const char *name,uint32_t size){
+    if(!valid_path(path,length))return GIZLANG_FS_PATH;
+    if(size<=5||size>GIZLANG_FS_NAME_BYTES||memcmp(name,"user.",5)||memchr(name,0,size))return GIZLANG_FS_PATH;
+    memcpy(work->path.path,path,length);memcpy(work->name,name,size);return 0;
+}
+int32_t gizlang_fs_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,const char *name,uint32_t size,
+                             char value[GIZLANG_FS_ATTRIBUTE_CAPACITY],uint32_t *read){
+    *read=0;AttributeWork work={0};int32_t error=attribute_work(&work,path,length,name,size);if(error)return error;
+    error=with_directory(resources,cap,world,GIZLANG_FS_READ,'r',path,length,attribute_entry,&work);
+    if(!error){memcpy(value,work.value,work.length);*read=work.length;}return error;
+}
+int32_t gizlang_fs_set_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,const char *name,uint32_t size,
+                                 const char *value,uint32_t bytes){
+    if(bytes>GIZLANG_FS_ATTRIBUTE_BYTES)return -E2BIG;
+    AttributeWork work={0};int32_t error=attribute_work(&work,path,length,name,size);if(error)return error;
+    memcpy(work.value,value,bytes);work.length=bytes;work.set=true;
+    return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,attribute_entry,&work);
+}
+/* A watch on a folder's entries: an inotify descriptor with a watch on the folder (opened without following links,
+ * then named by its /proc/self/fd link, so the watch stays inside the grant). INTO, when not -1, is an inotify
+ * descriptor the watch is added to (its number goes to WD); else a new descriptor goes to FD. */
+typedef struct {PathWork path;bool root;int fd;int into;int wd;} WatchWork;
+static int32_t watch_entry(int root,void *state){
+#if defined(__linux__)
+    WatchWork *work=state;int target=-1;
+    if(work->root)target=fcntl(root,F_DUPFD_CLOEXEC,0);
+    else{
+        char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
+        target=openat(parent,name,O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(target<0){int32_t error=-errno;close(parent);return error;}close(parent);
+    }
+    if(target<0)return -errno;
+    int fd=work->into>=0?work->into:inotify_init1(IN_NONBLOCK|IN_CLOEXEC);if(fd<0){int32_t error=-errno;close(target);return error;}
+    char at[32];snprintf(at,sizeof(at),"/proc/self/fd/%d",target);
+    uint32_t mask=IN_CREATE|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO|IN_MODIFY|IN_CLOSE_WRITE|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF|IN_ONLYDIR;
+    int wd=inotify_add_watch(fd,at,mask);int32_t error=wd<0?-errno:0;close(target);
+    if(work->into>=0){work->wd=wd;return error;}
+    if(error){close(fd);return error;}
+    work->fd=fd;return 0;
+#else
+    (void)root;(void)state;return -ENOTSUP;
+#endif
+}
+int32_t gizlang_fs_watch(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,int *fd){
+    *fd=-1;WatchWork work={0};work.fd=-1;work.into=-1;work.root=length==0;
+    if(!work.root){if(!valid_path(path,length))return GIZLANG_FS_PATH;memcpy(work.path.path,path,length);}
+    int32_t error=with_directory(resources,cap,world,GIZLANG_FS_READ,'r',path,length,watch_entry,&work);
+    if(!error)*fd=work.fd;return error;
+}
+int32_t gizlang_fs_watch_add(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,int into,int *wd){
+    *wd=-1;WatchWork work={0};work.fd=-1;work.into=into;work.root=length==0;
+    if(!work.root){if(!valid_path(path,length))return GIZLANG_FS_PATH;memcpy(work.path.path,path,length);}
+    int32_t error=with_directory(resources,cap,world,GIZLANG_FS_READ,'r',path,length,watch_entry,&work);
+    if(!error)*wd=work.wd;return error;
+}
+typedef struct { DIR *folder; } EntryCursor;
+static int32_t close_entries(void *value) { EntryCursor *cursor=value; int error=closedir(cursor->folder)<0?-errno:0;free(cursor);return error; }
+typedef struct { PathWork path; DIR *folder; } EntryWork;
+static int32_t open_entries(int root,void *state) {
+    EntryWork *entry_work=state;PathWork *work=&entry_work->path;
+    int fd=work->path[0]?open_relative(root,work->path,O_RDONLY|O_DIRECTORY):openat(root,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if(fd<0)return work->path[0]?fd:-errno;
+    DIR *folder=fdopendir(fd);if(!folder){int error=-errno;close(fd);return error;}
+    entry_work->folder=folder;return 0;
+}
+int32_t gizlang_fs_remove(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length) {
+    if(!valid_path(path,length))return GIZLANG_FS_PATH;
+    PathWork work;memcpy(work.path,path,length);work.path[length]='\0';
+    return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,remove_entry,&work);
+}
+/* The entry's times are set through its directory, so no descriptor holds it open for writing: a run of an executable
+ * that a writer holds open fails with ETXTBSY. */
+static int32_t touch_entry(int root,void *state) {
+    PathWork *work=state;char *last=NULL;int parent=open_parent(root,work->path,&last);if(parent<0)return parent;
+    int error=utimensat(parent,last,NULL,AT_SYMLINK_NOFOLLOW)<0?-errno:0;close(parent);return error;
+}
+int32_t gizlang_fs_touch(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length) {
+    if(!valid_path(path,length))return GIZLANG_FS_PATH;
+    PathWork work;memcpy(work.path,path,length);work.path[length]='\0';
+    return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,touch_entry,&work);
+}
+int32_t gizlang_fs_entries(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,Gizlang_Resource *out) {
+    *out=0;
+    if(length&&!valid_path(path,length))return GIZLANG_FS_PATH;
+    EntryWork work={0};if(length)memcpy(work.path.path,path,length);work.path.path[length]='\0';
+    int32_t error=with_directory(resources,cap,world,GIZLANG_FS_READ,'l',path,length,open_entries,&work);if(error)return error;
+    EntryCursor *cursor=malloc(sizeof(*cursor));if(!cursor){closedir(work.folder);return GIZLANG_IO_MEMORY;}cursor->folder=work.folder;
+    error=gizlang_resource_add(resources,cursor,FS_ENTRIES_KIND,world,close_entries,out);if(error)close_entries(cursor);return error;
+}
+int32_t gizlang_fs_entries_read(Gizlang_Resources *resources,Gizlang_Resource entries,uint64_t world,uint32_t limit,char **names,size_t *size){
+    *names=NULL;*size=0;if(limit<1||limit>GIZLANG_FS_ENTRIES_MAX)return GIZLANG_RESOURCE_ARGUMENT;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,entries,FS_ENTRIES_KIND,world,0,&borrow);if(error)return error;
+    EntryCursor *cursor=borrow.value;size_t capacity=(size_t)limit*GIZLANG_FS_ENTRY_CAPACITY;char *buffer=malloc(capacity);if(!buffer){gizlang_resource_return(resources,&borrow);return GIZLANG_IO_MEMORY;}
+    size_t used=0;uint32_t count=0;
+    while(count<limit){errno=0;struct dirent *entry=readdir(cursor->folder);if(!entry){if(errno)error=-errno;break;}
+        if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
+        size_t length=strlen(entry->d_name);if(length>GIZLANG_FS_NAME_BYTES){error=GIZLANG_FS_PATH;break;}
+        if(count)buffer[used++]='/';memcpy(buffer+used,entry->d_name,length);used+=length;count++;
+    }
+    int32_t returned=gizlang_resource_return(resources,&borrow);if(!error)error=returned;
+    if(error){free(buffer);return error;}*names=buffer;*size=used;return 0;
+}
+int32_t gizlang_fs_open(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *output) {
+    if(output)*output=0;
+    uint32_t authority=permissions&GIZLANG_FS_PERMISSION_MASK;
+    if(!output||(permissions&~GIZLANG_FS_OPEN_MASK)||!permissions_valid(authority)||((permissions&GIZLANG_FS_APPEND)&&!(authority&GIZLANG_FS_WRITE)))return GIZLANG_RESOURCE_ARGUMENT;
+    if(!valid_path(path,length))return GIZLANG_FS_PATH;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *parent=borrow.value;int fd=-1;
+    if((authority&parent->permissions)!=authority)error=GIZLANG_FS_DENIED;
+    else {
+        char local[GIZLANG_FS_PATH_CAPACITY];memcpy(local,path,length);local[length]='\0';
+        int flags=O_RDONLY;
+        gizlang_inputs_note((permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE|GIZLANG_FS_TRUNCATE|GIZLANG_FS_APPEND))?'w':'r',parent->fd,path,length);
+        if(permissions&GIZLANG_FS_WRITE)flags=(permissions&GIZLANG_FS_READ)?O_RDWR:O_WRONLY;
+        if(permissions&GIZLANG_FS_CREATE)flags|=O_CREAT;
+        if(permissions&GIZLANG_FS_TRUNCATE)flags|=O_TRUNC;
+        if(permissions&GIZLANG_FS_APPEND)flags|=O_APPEND;
+        fd=open_relative(parent->fd,local,flags);
+        if(fd<0)error=fd;
+        else {struct stat info;if(fstat(fd,&info)<0)error=-errno;else if(!S_ISREG(info.st_mode))error=GIZLANG_FS_DENIED;}
+    }
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(error||returned){if(fd>=0)close(fd);return error?error:returned;}
+    return add_grant(resources,fd,permissions,FS_FILE_KIND,world,output);
+}
+int32_t gizlang_fs_file_info(Gizlang_Resources *,Gizlang_File,uint64_t,int64_t out[4]);
+int32_t gizlang_fs_info(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,uint64_t *size,int64_t *modified) {
+    *size=0;*modified=0;
+    int64_t info[4];int32_t error=gizlang_fs_file_info(resources,file,world,info);
+    if(!error){*size=(uint64_t)info[0];*modified=info[1];}return error;
+}
+static void file_completed(void *state,Gizlang_IOResult result) {
+    FileOperation *operation=state;Gizlang_IOCallback callback=operation->callback;void *user=operation->user;
+    int32_t returned=gizlang_resource_return(operation->resources,&operation->file);
+    if(returned&&!result.status)result.status=returned;
+    free(operation);callback(user,result);
+}
+static int32_t file_submit(Gizlang_Resources *resources,Gizlang_IO *io,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output,uint32_t permission) {
+    if(output)*output=NULL;
+    if(!callback||!output)return GIZLANG_RESOURCE_ARGUMENT;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    if(!(grant->permissions&permission)){gizlang_resource_return(resources,&borrow);return GIZLANG_FS_DENIED;}
+    FileOperation *operation=malloc(sizeof(*operation));if(!operation){gizlang_resource_return(resources,&borrow);return GIZLANG_IO_MEMORY;}
+    operation->resources=resources;operation->file=borrow;operation->callback=callback;operation->user=user;
+    if(permission==GIZLANG_FS_READ)error=gizlang_io_read(io,grant->fd,buffer,start,size,offset,world,file_completed,operation,output);
+    else error=gizlang_io_write(io,grant->fd,buffer,start,size,(grant->permissions&GIZLANG_FS_APPEND)?-1:offset,world,file_completed,operation,output);
+    if(error){gizlang_resource_return(resources,&operation->file);free(operation);}return error;
+}
+int32_t gizlang_fs_read(Gizlang_Resources *resources,Gizlang_IO *io,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
+    return file_submit(resources,io,file,world,buffer,start,size,offset,callback,user,output,GIZLANG_FS_READ);
+}
+int32_t gizlang_fs_read_now(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,uint64_t *transferred) {
+#if defined(__linux__) && defined(RWF_NOWAIT) && defined(SYS_preadv2)
+    /* No bytes while another operation leases the buffer: a pool read may still write into it. */
+    char *data=gizlang_buffer_data(buffer);
+    if(!data||start>gizlang_buffer_size(buffer)||size>gizlang_buffer_size(buffer)-start||offset< -1)return GIZLANG_FS_LATER;
+    Gizlang_Borrow borrow={0};if(gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow))return GIZLANG_FS_LATER;
+    FileGrant *grant=borrow.value;ssize_t count=-1;
+    if((grant->permissions&GIZLANG_FS_READ)&&!atomic_load_explicit(&grant->nowait_refused,memory_order_relaxed)){
+        struct iovec bytes={data+start,(size_t)size};
+        count=syscall(SYS_preadv2,grant->fd,&bytes,1,(long)offset,(long)((uint64_t)offset>>32),RWF_NOWAIT);
+        if(count<0&&errno==EOPNOTSUPP)atomic_store_explicit(&grant->nowait_refused,1,memory_order_relaxed);
+    }
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(count<0||returned)return GIZLANG_FS_LATER;
+    *transferred=(uint64_t)count;return 0;
+#else
+    (void)resources;(void)file;(void)world;(void)buffer;(void)start;(void)size;(void)offset;(void)transferred;return GIZLANG_FS_LATER;
+#endif
+}
+int32_t gizlang_fs_read_many_now(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,const int64_t *parts,int64_t count,uint64_t total) {
+    char *data=gizlang_buffer_data(buffer);
+    if(!data||count<=0||total>gizlang_buffer_size(buffer))return GIZLANG_FS_LATER;
+    Gizlang_Borrow borrow={0};if(gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow))return GIZLANG_FS_LATER;
+    FileGrant *grant=borrow.value;int failed=1;
+    if(grant->permissions&GIZLANG_FS_READ)failed=gizlang_uring_read_many(grant->fd,(unsigned char *)data,parts,count);
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    return failed||returned?GIZLANG_FS_LATER:0;
+}
+int32_t gizlang_fs_write(Gizlang_Resources *resources,Gizlang_IO *io,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
+    return file_submit(resources,io,file,world,buffer,start,size,offset,callback,user,output,GIZLANG_FS_WRITE);
+}
+int32_t gizlang_fs_write_now(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,uint64_t *transferred) {
+    /* No bytes while another operation leases the buffer, as gizlang_fs_read_now. A metadata commit of the storage
+     * node wrote about 27 small pages, each a pool hop (2026-10-15). */
+    const char *data=gizlang_buffer_data(buffer);
+    if(!data||size==0||size>GIZLANG_FS_WRITE_NOW_BYTES||start>gizlang_buffer_size(buffer)||size>gizlang_buffer_size(buffer)-start||offset<0)return GIZLANG_FS_LATER;
+    Gizlang_Borrow borrow={0};if(gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow))return GIZLANG_FS_LATER;
+    FileGrant *grant=borrow.value;ssize_t count=-1;
+    if((grant->permissions&GIZLANG_FS_WRITE)&&!(grant->permissions&GIZLANG_FS_APPEND))count=pwrite(grant->fd,data+start,(size_t)size,(off_t)offset);
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(count<=0||returned)return GIZLANG_FS_LATER;
+    *transferred=(uint64_t)count;return 0;
+}
+
+/* Durability and length on the loop: a file's data synced (WRITE) or its
+ * length set (WRITE), or a directory's entries synced (any grant), each as
+ * io.c's control operation holding a borrow of the grant until it completes. */
+int32_t gizlang_fs_control(Gizlang_Resources *resources,Gizlang_IO *io,Gizlang_Resource resource,uint64_t world,uint32_t directory,uint32_t kind,int64_t length,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
+    if(output)*output=NULL;
+    if(!callback||!output||(directory&&kind!=11&&kind!=15)||(!directory&&kind==15))return GIZLANG_RESOURCE_ARGUMENT;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,resource,directory?FS_CAP_KIND:FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    // A file control and a file system sync (15, all its data) need write authority.
+    if((!directory||kind==15)&&!(grant->permissions&GIZLANG_FS_WRITE)){gizlang_resource_return(resources,&borrow);return GIZLANG_FS_DENIED;}
+    FileOperation *operation=malloc(sizeof(*operation));if(!operation){gizlang_resource_return(resources,&borrow);return GIZLANG_IO_MEMORY;}
+    operation->resources=resources;operation->file=borrow;operation->callback=callback;operation->user=user;
+    error=gizlang_io_file_control(io,grant->fd,kind,length,world,file_completed,operation,output);
+    if(error){gizlang_resource_return(resources,&operation->file);free(operation);}return error;
+}
+int32_t gizlang_fs_file_grant(Gizlang_Resources *resources,int fd,uint32_t permissions,uint64_t world,Gizlang_File *out){
+    if(out)*out=0;
+    if(!resources||fd<0||!out||!permissions_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
+    int flags=fcntl(fd,F_GETFL);if(flags<0)return -errno;
+    int access=flags&O_ACCMODE;
+    if(((permissions&GIZLANG_FS_READ)&&access==O_WRONLY)||((permissions&GIZLANG_FS_WRITE)&&access==O_RDONLY))return GIZLANG_FS_DENIED;
+    int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)return -errno;
+    return add_grant(resources,duplicate,permissions,FS_FILE_KIND,world,out);
+}
+int32_t gizlang_fs_file_descriptor(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,uint32_t permission,int *out){
+    *out=-1;Gizlang_Borrow borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    if(permission==0){
+        int flags=fcntl(grant->fd,F_GETFL);
+        if(flags<0)error=-errno;
+        else{
+            int access=flags&O_ACCMODE;
+            uint32_t needed=access==O_RDONLY?GIZLANG_FS_READ:access==O_WRONLY?GIZLANG_FS_WRITE:GIZLANG_FS_READ|GIZLANG_FS_WRITE;
+            if((grant->permissions&needed)!=needed)error=GIZLANG_FS_DENIED;
+        }
+    }else if((grant->permissions&permission)!=permission)error=GIZLANG_FS_DENIED;
+    if(!error)*out=grant->fd;
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+
+/* The same parent-fd confinement for metadata, delegation and mutation.
+ * A final link is inspected or renamed as an entry, never followed. */
+static void stat_values(const struct stat *info,int64_t out[4]) {
+    out[0]=info->st_size;
+#ifdef __APPLE__
+    out[1]=(int64_t)info->st_mtimespec.tv_sec*1000+info->st_mtimespec.tv_nsec/1000000;
+#else
+    out[1]=(int64_t)info->st_mtim.tv_sec*1000+info->st_mtim.tv_nsec/1000000;
+#endif
+    out[2]=S_ISREG(info->st_mode)?0:S_ISDIR(info->st_mode)?1:S_ISLNK(info->st_mode)?2:3;
+    out[3]=info->st_mode&GIZLANG_FS_MODE_MASK;
+}
+typedef struct {char path[GIZLANG_FS_PATH_CAPACITY];int64_t *info;uint32_t mode;} MetadataWork;
+static int32_t inspect_entry(int root,void *state) {
+    MetadataWork *work=state;struct stat info;int result;
+    if(!work->path[0])result=fstat(root,&info);
+    else {
+        char *last=NULL;int parent=open_parent(root,work->path,&last);if(parent<0)return parent;
+        result=fstatat(parent,last,&info,AT_SYMLINK_NOFOLLOW);
+        int error=result<0?-errno:0;close(parent);if(error)return error;
+    }
+    if(result<0)return -errno;
+    stat_values(&info,work->info);return 0;
+}
+int32_t gizlang_fs_path_info(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,int64_t out[4]) {
+    memset(out,0,4*sizeof(*out));
+    if(length&&!valid_path(path,length))return GIZLANG_FS_PATH;
+    MetadataWork work;if(length)memcpy(work.path,path,length);work.path[length]=0;work.info=out;
+    return with_directory(resources,cap,world,GIZLANG_FS_READ,'i',path,length,inspect_entry,&work);
+}
+int32_t gizlang_fs_file_info(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,int64_t out[4]) {
+    memset(out,0,4*sizeof(*out));Gizlang_Borrow borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;struct stat info;
+    if(fstat(grant->fd,&info)<0)error=-errno;else stat_values(&info,out);
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+/* An exclusive lock on the open file, without waiting (flock): *taken 1 when
+ * this process now holds it, 0 when another does. It lasts while the file is
+ * open, however the process ends: one engine per data folder (GizDB). */
+int32_t gizlang_fs_file_lock(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,int32_t *taken) {
+    *taken=0;Gizlang_Borrow borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    if(flock(grant->fd,LOCK_EX|LOCK_NB)==0)*taken=1;else if(errno!=EWOULDBLOCK)error=-errno;
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+static int32_t mode_entry(int root,void *state) {
+    MetadataWork *work=state;
+    if(!work->path[0])return fchmod(root,work->mode)<0?-errno:0;
+    char *last=NULL;int parent=open_parent(root,work->path,&last);if(parent<0)return parent;
+    struct stat info;int32_t error=0;
+    if(fstatat(parent,last,&info,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+    else if(!S_ISREG(info.st_mode)&&!S_ISDIR(info.st_mode))error=GIZLANG_FS_DENIED;
+    else if(fchmodat(parent,last,work->mode,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+    close(parent);return error;
+}
+int32_t gizlang_fs_set_mode(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,uint32_t mode) {
+    if(length&&!valid_path(path,length))return GIZLANG_FS_PATH;
+    if(mode>GIZLANG_FS_MODE_MASK)return -EINVAL;
+    MetadataWork work;if(length)memcpy(work.path,path,length);work.path[length]=0;work.mode=mode;
+    return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,mode_entry,&work);
+}
+typedef struct {char from[GIZLANG_FS_PATH_CAPACITY],to[GIZLANG_FS_PATH_CAPACITY];} RenameWork;
+/* No full copy. Only the caller can certify lifetime immutability for link fallback.
+ * Exclusive creation and retained parent descriptors preserve capability confinement. */
+int32_t gizlang_fs_clone_file(Gizlang_Resources *resources,Gizlang_FSCap cap,Gizlang_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t immutable){
+    if(immutable>1)return -EINVAL;
+    if(!valid_path(from,from_length)||!valid_path(to,to_length))return GIZLANG_FS_PATH;
+    RenameWork work;memcpy(work.from,from,from_length);work.from[from_length]=0;memcpy(work.to,to,to_length);work.to[to_length]=0;
+    Gizlang_Borrow source_borrow={0},target_borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&source_borrow);if(error)return error;
+    FileGrant *source_grant=source_borrow.value,*target_grant=source_grant;
+    if(destination!=cap){error=gizlang_resource_borrow(resources,destination,FS_CAP_KIND,world,0,&target_borrow);if(!error)target_grant=target_borrow.value;}
+    if(!error&&(!(source_grant->permissions&GIZLANG_FS_READ)||(target_grant->permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE))!=(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE)))error=GIZLANG_FS_DENIED;
+    if(!error){gizlang_inputs_note('r',source_grant->fd,from,from_length);gizlang_inputs_note('w',target_grant->fd,to,to_length);}
+    int source_parent=-1,target_parent=-1,input=-1,output=-1,kind=0;bool created=false;char *source_name=NULL,*target_name=NULL;
+    struct stat original;
+    if(!error){source_parent=open_parent(source_grant->fd,work.from,&source_name);if(source_parent<0)error=source_parent;}
+    if(!error){target_parent=open_parent(target_grant->fd,work.to,&target_name);if(target_parent<0)error=target_parent;}
+    if(!error){input=openat(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=GIZLANG_FS_DENIED;}
+    if(!error){output=openat(target_parent,target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output<0)error=-errno;else created=true;}
+    if(!error){
+#if defined(__linux__)
+        if(ioctl(output,FICLONE,input)<0)error=-errno;
+#else
+        error=-ENOTSUP;
+#endif
+        if(error&&immutable&&(source_grant->permissions&GIZLANG_FS_WRITE)&&(error==-EOPNOTSUPP||error==-ENOTTY||error==-EXDEV||error==-EINVAL)){
+            close(output);output=-1;
+            if(unlinkat(target_parent,target_name,0)<0)error=-errno;
+            else{created=false;if(linkat(source_parent,source_name,target_parent,target_name,0)<0)error=-errno;
+                else{created=true;struct stat linked;if(fstatat(target_parent,target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+                    else if(!S_ISREG(linked.st_mode)||linked.st_dev!=original.st_dev||linked.st_ino!=original.st_ino)error=-ESTALE;
+                    else{error=0;kind=1;}}}
+        }
+        if(!error&&output>=0){if(fchmod(output,original.st_mode&0777)<0||fsync(output)<0)error=-errno;}
+        if(!error&&fsync(target_parent)<0)error=-errno;
+    }
+    if(output>=0&&close(output)<0&&!error)error=-errno;
+    if(error&&created)unlinkat(target_parent,target_name,0);
+    if(input>=0)close(input);if(source_parent>=0)close(source_parent);if(target_parent>=0)close(target_parent);
+    if(target_borrow.value){int32_t returned=gizlang_resource_return(resources,&target_borrow);if(!error)error=returned;}
+    int32_t returned=gizlang_resource_return(resources,&source_borrow);if(!error)error=returned;return error?error:kind;
+}
+int32_t gizlang_fs_rename_to(Gizlang_Resources *resources,Gizlang_FSCap cap,Gizlang_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t no_replace) {
+    if(no_replace>1)return -EINVAL;
+    if(!valid_path(from,from_length)||!valid_path(to,to_length))return GIZLANG_FS_PATH;
+    RenameWork work;memcpy(work.from,from,from_length);work.from[from_length]=0;
+    memcpy(work.to,to,to_length);work.to[to_length]=0;
+    Gizlang_Borrow source_borrow={0},target_borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&source_borrow);if(error)return error;
+    FileGrant *source_grant=source_borrow.value,*target_grant=source_grant;
+    if(destination!=cap){error=gizlang_resource_borrow(resources,destination,FS_CAP_KIND,world,0,&target_borrow);if(!error)target_grant=target_borrow.value;}
+    if(!error&&(!(source_grant->permissions&GIZLANG_FS_WRITE)||!(target_grant->permissions&GIZLANG_FS_WRITE)))error=GIZLANG_FS_DENIED;
+    if(!error){gizlang_inputs_note('w',source_grant->fd,from,from_length);gizlang_inputs_note('w',target_grant->fd,to,to_length);}
+    if(!error){char *from_name=NULL,*to_name=NULL;int source=open_parent(source_grant->fd,work.from,&from_name);
+        if(source<0)error=source;else{int target=open_parent(target_grant->fd,work.to,&to_name);
+            if(target<0)error=target;else{
+                int renamed;
+                if(!no_replace){renamed=renameat(source,from_name,target,to_name);}
+#if defined(__linux__) && defined(SYS_renameat2)
+                else{renamed=(int)syscall(SYS_renameat2,source,from_name,target,to_name,1u);}
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+                else{renamed=renameatx_np(source,from_name,target,to_name,RENAME_EXCL);}
+#elif defined(_WIN32)
+                else{renamed=gizlang_win32_rename(source,from_name,target,to_name,0);}
+#else
+                else{renamed=-1;errno=ENOTSUP;}
+#endif
+                // A filesystem without the no-replace flag (NFS gives EINVAL, others ENOTSUP or ENOSYS) refused every
+                // store publish on an NFS home (a build host, 2026-10-14). A file publishes with link, atomic and no-replace on
+                // every filesystem, then the staging name goes; a directory cannot be linked, and a plain rename refuses
+                // a destination that is not an empty directory. EEXIST stays "someone else published it".
+                if(renamed<0&&no_replace&&(errno==EINVAL||errno==ENOTSUP||errno==ENOSYS)){
+                    struct stat staged;
+                    if(fstatat(source,from_name,&staged,AT_SYMLINK_NOFOLLOW)<0){renamed=-1;}
+                    else if(S_ISDIR(staged.st_mode)){renamed=renameat(source,from_name,target,to_name);if(renamed<0&&errno==ENOTEMPTY)errno=EEXIST;}
+                    else{renamed=linkat(source,from_name,target,to_name,0);if(renamed==0)unlinkat(source,from_name,0);}
+                }
+                if(renamed<0)error=-errno;close(target);}close(source);}}
+    if(target_borrow.value){int32_t returned=gizlang_resource_return(resources,&target_borrow);if(!error)error=returned;}
+    int32_t returned=gizlang_resource_return(resources,&source_borrow);return error?error:returned;
+}
+int32_t gizlang_fs_rename(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length) {
+    return gizlang_fs_rename_to(resources,cap,cap,world,from,from_length,to,to_length,0);
+}
+int32_t gizlang_fs_file_mode(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,uint32_t mode) {
+    if(mode>GIZLANG_FS_MODE_MASK)return -EINVAL;Gizlang_Borrow borrow={0};
+    int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    if(!(grant->permissions&GIZLANG_FS_WRITE))error=GIZLANG_FS_DENIED;else if(fchmod(grant->fd,mode)<0)error=-errno;
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+int32_t gizlang_fs_file_touch(Gizlang_Resources *resources,Gizlang_File file,uint64_t world) {
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;
+    if(!(grant->permissions&GIZLANG_FS_WRITE))error=GIZLANG_FS_DENIED;else if(futimens(grant->fd,NULL)<0)error=-errno;
+    int32_t returned=gizlang_resource_return(resources,&borrow);return error?error:returned;
+}
+int32_t gizlang_fs_sub(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,Gizlang_FSCap *output) {
+    *output=0;if(length&&!valid_path(path,length))return GIZLANG_FS_PATH;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *parent=borrow.value;uint32_t permissions=parent->permissions;int fd;
+    if(!length){fd=fcntl(parent->fd,F_DUPFD_CLOEXEC,0);if(fd<0)error=-errno;}
+    else {char local[GIZLANG_FS_PATH_CAPACITY];memcpy(local,path,length);local[length]=0;fd=open_relative(parent->fd,local,O_RDONLY|O_DIRECTORY);if(fd<0)error=fd;}
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(error||returned){if(fd>=0)close(fd);return error?error:returned;}
+    return add_grant(resources,fd,permissions,FS_CAP_KIND,world,output);
+}
+
+/* A private directory's destructor is the same callback used by World teardown. */
+int32_t gizlang_fs_temporary(Gizlang_Resources *resources,uint64_t world,Gizlang_FSCap *out,char path[GIZLANG_TEMPORARY_PATH]) {
+    /* A caller's TMPDIR confines compiler/test scratch to its build area. */
+    *out=0;const char *folder=getenv("TMPDIR");
+#ifdef _WIN32
+    /* The user's temporary folder (TEMP), as an absolute path with a drive. */
+    char system_folder[GIZLANG_TEMPORARY_PATH];
+    if(!folder||!*folder){DWORD n=GetTempPathA(sizeof(system_folder),system_folder);if(!n||n>=sizeof(system_folder))return GIZLANG_FS_PATH;folder=system_folder;}
+    size_t length=strlen(folder);while(length>3&&(folder[length-1]=='/'||folder[length-1]=='\\'))length--;
+    if(length<3||folder[1]!=':'||length+sizeof("/gizlang-XXXXXX")>GIZLANG_TEMPORARY_PATH)return GIZLANG_FS_PATH;
+#else
+    if(!folder||!*folder)folder="/tmp";
+    size_t length=strlen(folder);while(length>1&&folder[length-1]=='/')length--;
+    if(folder[0]!='/'||length+sizeof("/gizlang-XXXXXX")>GIZLANG_TEMPORARY_PATH)return GIZLANG_FS_PATH;
+#endif
+    memcpy(path,folder,length);memcpy(path+length,"/gizlang-XXXXXX",sizeof("/gizlang-XXXXXX"));
+#ifdef _WIN32
+    for(size_t i=0;i<length;i++)if(path[i]=='\\')path[i]='/';  /* the SDK's paths separate with / (sdk/core/path.giz) */
+#endif
+    if(!mkdtemp(path))return -errno;
+    gizlang_inputs_note('w',-1,path,strlen(path));
+    char parent_path[GIZLANG_TEMPORARY_PATH];memcpy(parent_path,folder,length);parent_path[length]=0;
+    int parent=open(parent_path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    const char *name=path+length+1;
+    int fd=parent<0?-1:openat(parent,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0){int error=-errno;if(parent>=0)close(parent);rmdir(path);return error;}
+    FileGrant *grant=malloc(sizeof(*grant));
+    if(!grant){close(fd);close(parent);rmdir(path);return GIZLANG_IO_MEMORY;}
+    grant->fd=fd;grant->permissions=15;grant->temporary_parent=parent;strcpy(grant->temporary_name,name);
+    atomic_init(&grant->nowait_refused,0);
+    int32_t error=gizlang_resource_add(resources,grant,FS_CAP_KIND,world,close_grant,out);
+    if(error)close_grant(grant);return error;
+}
+/* Exclusive file creation: staging names and retry policy live in Gizlang. */
+int32_t gizlang_fs_stage(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *name,uint32_t length,Gizlang_File *out) {
+    *out=0;if(!valid_path(name,length))return GIZLANG_FS_PATH;
+    Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *parent=borrow.value;int fd=-1;
+    if((parent->permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE))!=(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE))error=GIZLANG_FS_DENIED;
+    else {
+        char path[GIZLANG_FS_PATH_CAPACITY];memcpy(path,name,length);path[length]=0;
+        gizlang_inputs_note('w',parent->fd,name,length);
+        fd=open_relative(parent->fd,path,O_WRONLY|O_CREAT|O_EXCL);
+        if(fd<0)error=fd;
+    }
+    int32_t returned=gizlang_resource_return(resources,&borrow);
+    if(error||returned){if(fd>=0)close(fd);return error?error:returned;}
+    error=add_grant(resources,fd,GIZLANG_FS_WRITE,FS_FILE_KIND,world,out);
+    if(error)gizlang_fs_remove(resources,cap,world,name,length);
+    return error;
+}
+
+/* The calls of the SDK's POSIX layer (sdk/core/system.giz) whose C interface differs by OS: errno (a macro over
+ * __errno_location on glibc, __error on macOS) and stat, given in the layout of Linux's struct statx, which the SDK
+ * reads by offset. They are plain C calls: a gizlang_ name would take the runtime's calling convention
+ * (compiler/checker.giz runtimeSymbol). */
+int32_t giz_posix_errno(void) { return errno; }
+void giz_posix_clear_errno(void) { errno = 0; }
+#if defined(__APPLE__)
+static void posix_put32(uint8_t *out, int at, uint32_t value) { memcpy(out + at, &value, 4); }
+static void posix_put64(uint8_t *out, int at, uint64_t value) { memcpy(out + at, &value, 8); }
+static void posix_time(uint8_t *out, int at, struct timespec t) {
+    posix_put64(out, at, (uint64_t)t.tv_sec); posix_put32(out, at + 8, (uint32_t)t.tv_nsec);
+}
+/* ST in statx's layout: every basic field and the birth time (STATX_BASIC_STATS | STATX_BTIME). */
+static void posix_statx(const struct stat *st, uint8_t *out) {
+    memset(out, 0, 256);
+    posix_put32(out, 0, 0x7ffu | 0x800u); posix_put32(out, 4, (uint32_t)st->st_blksize);
+    posix_put32(out, 16, (uint32_t)st->st_nlink); posix_put32(out, 20, st->st_uid); posix_put32(out, 24, st->st_gid);
+    uint16_t mode = st->st_mode; memcpy(out + 28, &mode, 2);
+    posix_put64(out, 32, st->st_ino); posix_put64(out, 40, (uint64_t)st->st_size); posix_put64(out, 48, (uint64_t)st->st_blocks);
+    posix_time(out, 64, st->st_atimespec); posix_time(out, 80, st->st_birthtimespec);
+    posix_time(out, 96, st->st_ctimespec); posix_time(out, 112, st->st_mtimespec);
+    posix_put32(out, 128, major(st->st_rdev)); posix_put32(out, 132, minor(st->st_rdev));
+    posix_put32(out, 136, major(st->st_dev)); posix_put32(out, 140, minor(st->st_dev));
+}
+#endif
+/* stat(2) of PATH, or lstat(2) when FOLLOW is 0, into OUT (256 bytes). */
+int32_t giz_posix_stat(const char *path, int32_t follow, uint8_t *out) {
+#if defined(__linux__)
+    return statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
+#elif defined(__APPLE__)
+    struct stat st;
+    if (fstatat(AT_FDCWD, path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0) return -1;
+    posix_statx(&st, out); return 0;
+#else
+    (void)path; (void)follow; (void)out; errno = ENOSYS; return -1;
+#endif
+}
+/* fstat(2) of FD into OUT (256 bytes). */
+int32_t giz_posix_stat_fd(int32_t fd, uint8_t *out) {
+#if defined(__linux__)
+    return statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
+#elif defined(__APPLE__)
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    posix_statx(&st, out); return 0;
+#else
+    (void)fd; (void)out; errno = ENOSYS; return -1;
+#endif
+}
+/* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's differ. */
+#if defined(__APPLE__)
+static int posix_native_flags(int32_t flags) {
+    int out = flags & 3;
+    if (flags & 0x40) out |= O_CREAT;
+    if (flags & 0x80) out |= O_EXCL;
+    if (flags & 0x100) out |= O_NOCTTY;
+    if (flags & 0x200) out |= O_TRUNC;
+    if (flags & 0x400) out |= O_APPEND;
+    if (flags & 0x800) out |= O_NONBLOCK;
+    if (flags & 0x10000) out |= O_DIRECTORY;
+    if (flags & 0x20000) out |= O_NOFOLLOW;
+    if (flags & 0x80000) out |= O_CLOEXEC;
+    if ((flags & 0x101000) == 0x101000) out |= O_SYNC; else if (flags & 0x1000) out |= O_DSYNC;
+    return out;
+}
+#endif
+int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode) {
+#if defined(__APPLE__)
+    return open(path, posix_native_flags(flags), mode);
+#else
+    return open(path, flags, mode);
+#endif
+}

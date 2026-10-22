@@ -1,0 +1,992 @@
+// V8's value serialization (ValueSerializer and ValueDeserializer, wire version 15) over VM values. It is the one
+// mechanism under structuredClone, v8.serialize and the messages between workers: a value is written to bytes and read
+// back as a new value, so a shared or cyclic reference stays one and what cannot be cloned is refused alike everywhere.
+// internalBinding('serdes') (serdes.giz) is the API of the Serializer and Deserializer classes over it.
+import {Result, Option} from "gizlang:core";
+import {Map, newMap} from "gizlang:collections";
+import * as JS from "host";
+import * as JB from "jsbinary";
+import * as JD from "jsdate";
+import * as JR from "jsregexp";
+import * as Big from "bigint";
+import {
+    V_EMPTY,
+    V_TRUE,
+    V_UNDEFINED,
+    K_ARRAY,
+    K_DICT,
+    K_OBJECT,
+    D_SET,
+    R_ERROR_PROTO,
+    R_DATE_PROTO,
+    st,
+    isPointer,
+    kindOf,
+    ldInt
+} from "core";
+import {
+    mapOf, mapProto, dictEntries, dictFill, vget, newArray, arrayPush, arrayGet, arrayLength, arraySet, brandOf
+} from "object";
+import {isProxy} from "jsproxy";
+import {arg} from "node_common";
+
+const VERSION = 15;
+
+/** What a write keeps: the bytes so far, the id of each object met, the objects themselves (a getter may drop one, and
+ * its address then names another), the Serializer that asked (its host-object methods), and for a message the ports
+ * that go by index (HOSTS, which MARK marks) and the buffers that move (TRANSFERS). */
+export type Out = {
+    data: bytes;
+    ids: Map<u64, i64>;
+    next: i64;
+    views: bool;
+    self: JS.JsValue;
+    keep: JS.JsValue;
+    transfers: Vec<JS.JsValue>;
+    hosts: Vec<JS.JsValue>;
+    mark: JS.JsValue;
+    writer: JS.JsValue;
+};
+/** What a read keeps: the bytes (at MEM, SIZE of them, in the reader's input buffer), the position, the objects made so
+ * far (a JavaScript array, so the collector sees them), and the Deserializer that asked. */
+type In = {
+    mem: u64;
+    size: i64;
+    pos: i64;
+    version: i64;
+    objects: JS.JsValue;
+    self: JS.JsValue;
+    transfers: Vec<JS.JsValue>;
+    hosts: Vec<JS.JsValue>;
+    cursor: JS.JsValue;
+    input: JS.JsValue;
+};
+
+// ---- primitives --------------------------------------------------------------------------------------------------
+
+function put(o: mut Out, b: u64): void { o.data.push(b); }
+function putBytes(o: mut Out, data: bytes): void { for (const b of data) { o.data.push(b); } }
+function putVarint(o: mut Out, n: u64): void {
+    let v = n;
+    while (v >= 128u) { o.data.push((v & 127u) | 128u); v = v >> 7u; }
+    o.data.push(v);
+}
+function putDouble(o: mut Out, x: f64): void {
+    const bits = f64_bits(x);
+    for (const k of range(0, 8)) { o.data.push((bits >> u64(8 * k)) & 255u); }
+}
+/** N as a varint: seven bits a byte, the low ones first. */
+export function varint(n: u64): bytes {
+    let out = b"";
+    let v = n;
+    while (v >= 128u) { out.push((v & 127u) | 128u); v = v >> 7u; }
+    out.push(v);
+    return out;
+}
+/** X's eight bytes, little-endian. */
+export function double(x: f64): bytes {
+    const bits = f64_bits(x);
+    let out = b"";
+    for (const k of range(0, 8)) { out.push((bits >> u64(8 * k)) & 255u); }
+    return out;
+}
+/** The header: the version tag and the version. */
+export function header(): bytes {
+    let out = b"";
+    out.push(255u);
+    out.push(u64(VERSION));
+    return out;
+}
+function broken(): string { return "Error: Unable to deserialize cloned data."; }
+
+/** V8's DataCloneError for VALUE: "<what> could not be cloned." */
+function uncloneableText(heap: mut JS.Heap, value: JS.JsValue): string {
+    let what = "#<Object>";
+    if (JS.tag(value) === JS.SYMBOL) {
+        const description = JS.symbolDescription(heap, value);
+        what = JS.tag(description) === JS.STRING ? "Symbol(" + JS.text(heap, description).unwrap() + ")" : "Symbol()";
+    } else if (JS.isCallable(heap, value)) {
+        match (JS.toString(heap, value)) { Result.ok(s) => { what = JS.text(heap, s).unwrap(); } Result.err(e) => {} }
+    } else {
+        match (JS.get(heap, value, JS.key(heap, "constructor"))) {
+            Result.ok(ctor) => {
+                if (JS.tag(ctor) === JS.OBJECT) {
+                    match (JS.get(heap, ctor, JS.key(heap, "name"))) {
+                        Result.ok(n) => {
+                            if (JS.tag(n) === JS.STRING && JS.text(heap, n).unwrap() !== "") {
+                                what = "#<" + JS.text(heap, n).unwrap() + ">";
+                            }
+                        }
+                        Result.err(e) => {}
+                    }
+                }
+            }
+            Result.err(e) => {}
+        }
+    }
+    return what + " could not be cloned.";
+}
+/** Throws SELF._getDataCloneError(MESSAGE) as Node's SerializerContext::ThrowDataCloneError does; without a Serializer
+ * the error is a DataCloneError by name. */
+function cloneError(heap: mut JS.Heap, self: JS.JsValue, message: string): Result<bool, string> {
+    if (JS.tag(self) !== JS.OBJECT) { return Result.err("DataCloneError: " + message); }
+    const make = try JS.get(heap, self, JS.key(heap, "_getDataCloneError"));
+    if (!JS.isCallable(heap, make)) { return Result.err("Error: " + message); }
+    const text = JS.stringValue(heap, message);
+    const err = try JS.call(heap, make, self, [text]);
+    match (JS.throwValue(heap, err)) {
+        Result.ok(v) => { return Result.ok(false); }
+        Result.err(e) => { return Result.err(e); }
+    }
+}
+
+// ---- writing -----------------------------------------------------------------------------------------------------
+
+/** A new write that keeps the objects it meets alive. */
+export function newOut(heap: mut JS.Heap, self: JS.JsValue, views: bool): Out {
+    return Out(
+        b"",
+        newMap<u64, i64>(),
+        0,
+        views,
+        self,
+        JS.fromBits(newArray(heap.vm, 8)),
+        [],
+        [],
+        JS.undefinedValue(),
+        JS.undefinedValue()
+    );
+}
+/** Writes VALUE: false when a Serializer's _getDataCloneError returned instead of throwing (never in practice). */
+export function write(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    const t = JS.tag(value);
+    if (t === JS.UNDEFINED) { put(o, 95u); return Result.ok(true); }
+    if (t === JS.NULL) { put(o, 48u); return Result.ok(true); }
+    if (t === JS.BOOLEAN) { put(o, JS.bits(value) === V_TRUE ? 84u : 70u); return Result.ok(true); }
+    if (t === JS.NUMBER) { writeNumber(o, JS.number(value)); return Result.ok(true); }
+    if (t === JS.BIGINT) { put(o, 90u); writeBigInt(o, value); return Result.ok(true); }
+    if (t === JS.STRING) { writeString(heap, o, value); return Result.ok(true); }
+    if (t !== JS.OBJECT) { return cloneError(heap, o.self, uncloneableText(heap, value)); }
+    // A view's buffer is written before the view, before either takes its id (V8's WriteObject).
+    const bits = JS.bits(value);
+    if ((JB.isTyped(bits) || JB.isDataView(bits)) && !o.views && !o.ids.get(bits).isSome()) {
+        const buffer = JS.fromBits(JB.viewBuffer(bits));
+        const wrote = try receiver(heap, o, buffer);
+    }
+    return receiver(heap, o, value);
+}
+/** A V8 Smi (int32, not -0) as 'I' and its zigzag varint; any other number as 'N' and its bytes. */
+function writeNumber(o: mut Out, n: f64): void {
+    if (n >= -2147483648.0 && n <= 2147483647.0 && f64(i64(n)) === n && !(n === 0.0 && 1.0 / n < 0.0)) {
+        const i = i64(n);
+        const z = i >= 0 ? u64(i) * 2u : u64(0 - i) * 2u - 1u;
+        put(o, 73u);
+        putVarint(o, z);
+        return;
+    }
+    put(o, 78u);
+    putDouble(o, n);
+}
+/** A BigInt's bitfield (sign in bit 0, the byte length above) and its limbs, little-endian, padded to 8 bytes. */
+function writeBigInt(o: mut Out, value: JS.JsValue): void {
+    const b = Big.bigOf(JS.bits(value));
+    let raw = b"";
+    for (const limb of b.d) { for (const k of range(0, 4)) { raw.push((limb >> u64(8 * k)) & 255u); } }
+    while (raw.length % 8 !== 0) { raw.push(0u); }
+    putVarint(o, u64(raw.length) * 2u + (b.neg ? 1u : 0u));
+    putBytes(o, raw);
+}
+/** A string as one-byte text ('"') when every unit fits a byte, else as UTF-16 ('c'), which starts at an even offset. */
+function writeString(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): void {
+    const units = JS.stringUnits(heap, value);
+    let narrow = true;
+    for (const u of units) { if (u64(u) > 255u) { narrow = false; break; } }
+    if (narrow) {
+        put(o, 34u);
+        putVarint(o, u64(units.length));
+        for (const u of units) { put(o, u64(u)); }
+        return;
+    }
+    const size = u64(units.length * 2);
+    if ((o.data.length + 1 + varint(size).length) % 2 === 1) { put(o, 0u); }
+    put(o, 99u);
+    putVarint(o, size);
+    for (const u of units) { put(o, u64(u) & 255u); put(o, u64(u) >> 8u); }
+}
+/** Whether VALUE is an error object: a plain object that inherits Error.prototype. */
+function isErrorObject(heap: mut JS.Heap, value: JS.JsValue): bool {
+    let p = mapProto(mapOf(JS.bits(value)));
+    while (isPointer(p)) {
+        if (p === st(heap.vm, R_ERROR_PROTO)) { return true; }
+        p = mapProto(mapOf(p));
+    }
+    return false;
+}
+function receiver(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    match (o.ids.get(JS.bits(value))) {
+        Option.some(at) => { put(o, 94u); putVarint(o, u64(at)); return Result.ok(true); }
+        Option.none() => {}
+    }
+    o.ids.set(JS.bits(value), o.next);
+    o.next += 1;
+    arrayPush(heap.vm, JS.bits(o.keep), JS.bits(value));
+    const bits = JS.bits(value);
+    if (JS.tag(o.mark) === JS.SYMBOL) {
+        // A port: it goes by its index in the message's HOSTS.
+        const own = try JS.getOwnProperty(heap, value, o.mark);
+        if (own.isSome()) {
+            for (const at of range(0, o.hosts.length)) {
+                if (JS.bits(o.hosts[at]) === bits) { put(o, 92u); putVarint(o, u64(at)); return Result.ok(true); }
+            }
+            return cloneError(
+                heap, o.self, "Object that needs transfer was found in message but not listed in transferList"
+            );
+        }
+    }
+    if (JS.isCallable(heap, value) || isProxy(bits)) { return cloneError(heap, o.self, uncloneableText(heap, value)); }
+    if (JS.isArrayValue(heap, value)) { return writeArray(heap, o, value); }
+    if (JB.isTyped(bits) || JB.isDataView(bits)) { return writeView(heap, o, value); }
+    if (JB.isBuffer(bits)) { return writeBuffer(heap, o, value); }
+    if (JD.isDate(bits)) { put(o, 68u); putDouble(o, JD.timeOf(bits)); return Result.ok(true); }
+    if (JR.isRegExp(bits)) {
+        const source = try JS.get(heap, value, JS.key(heap, "source"));
+        const flags = try JS.get(heap, value, JS.key(heap, "flags"));
+        put(o, 82u);
+        writeString(heap, o, source);
+        putVarint(o, regExpBits(JS.text(heap, flags).unwrap()));
+        return Result.ok(true);
+    }
+    if (kindOf(bits) === K_DICT) { return writeCollection(heap, o, value); }
+    if (kindOf(bits) !== K_OBJECT || brandOf(mapOf(bits)) !== 0) {
+        // Anything else with an internal slot (a Promise, a WeakMap, a boxed value...) cannot be cloned.
+        return cloneError(heap, o.self, uncloneableText(heap, value));
+    }
+    if (isErrorObject(heap, value)) { return writeError(heap, o, value); }
+    put(o, 111u);
+    const count = try writeProperties(heap, o, value, false);
+    put(o, 123u);
+    putVarint(o, u64(count));
+    return Result.ok(true);
+}
+/** VALUE's own enumerable string-keyed properties still there when reached, each its key (an array index as a number)
+ * and value; with SKIP an array index is left out (a dense array wrote its elements). The count written. */
+function writeProperties(heap: mut JS.Heap, o: mut Out, value: JS.JsValue, skip: bool): Result<i64, string> {
+    let count = 0;
+    for (const k0 of try JS.ownKeysOf(heap, value)) {
+        if (JS.tag(k0) !== JS.STRING) { continue; }
+        const index = indexKey(heap, k0);
+        if (skip && index >= 0) { continue; }
+        const desc = try JS.getOwnProperty(heap, value, k0);
+        let enumerable = false;
+        match (desc) { Option.some(d) => { enumerable = d.enumerable ?? false; } Option.none() => {} }
+        if (!enumerable) { continue; }
+        const v = try JS.get(heap, value, k0);
+        if (index >= 0) { writeNumber(o, f64(index)); } else { writeString(heap, o, k0); }
+        const wrote = try write(heap, o, v);
+        count += 1;
+    }
+    return Result.ok(count);
+}
+/** The array index KEY names, or -1. */
+function indexKey(heap: mut JS.Heap, k: JS.JsValue): i64 {
+    const s = JS.text(heap, k).unwrap();
+    if (s.length === 0 || s.length > 10) { return -1; }
+    if (s.length > 1 && s[0] === 48u) { return -1; }
+    let n = 0;
+    for (const i of range(0, s.length)) {
+        const c = s[i];
+        if (c < 48u || c > 57u) { return -1; }
+        n = n * 10 + i64(c - 48u);
+    }
+    return n < 4294967295 ? n : -1;
+}
+/** An array dense ('A', its elements then its other properties) when every element is present, else sparse ('a'). */
+function writeArray(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    const length = JS.denseLength(heap, value);
+    let packed = true;
+    for (const at of range(0, length)) {
+        if (JS.bits(JS.denseValue(heap, value, at)) === V_EMPTY) { packed = false; break; }
+    }
+    if (packed) {
+        put(o, 65u);
+        putVarint(o, u64(length));
+        for (const at of range(0, length)) {
+            // A getter met before may have changed the array: an element gone is a hole.
+            if (at >= JS.denseLength(heap, value) || JS.bits(JS.denseValue(heap, value, at)) === V_EMPTY) {
+                put(o, 45u);
+            }
+            else { const wrote = try write(heap, o, JS.denseValue(heap, value, at)); }
+        }
+        const count = try writeProperties(heap, o, value, true);
+        put(o, 36u);
+        putVarint(o, u64(count));
+        putVarint(o, u64(length));
+        return Result.ok(true);
+    }
+    put(o, 97u);
+    putVarint(o, u64(length));
+    const count = try writeProperties(heap, o, value, false);
+    put(o, 64u);
+    putVarint(o, u64(count));
+    putVarint(o, u64(length));
+    return Result.ok(true);
+}
+/** The subtags of the typed arrays, by JB.TY_*: Int8 b, Uint8 B, Uint8Clamped C, Int16 w, Uint16 W, Int32 d, Uint32 D,
+ * Float16 h, Float32 f, Float64 F, BigInt64 q, BigUint64 Q; a DataView is '?'. */
+function viewTags(): bytes { return b"bBCwWdDhfFqQ"; }
+/** A typed array or DataView: to _writeHostObject when the writer treats views as host objects, else its V8 record
+ * (subtag, byte offset, byte length, flags) after its buffer. */
+function writeView(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    if (o.views) {
+        const fn = try JS.get(heap, o.self, JS.key(heap, "_writeHostObject"));
+        if (!JS.isCallable(heap, fn)) { return cloneError(heap, o.self, uncloneableText(heap, value)); }
+        put(o, 92u);
+        // The method writes through the Serializer: what is written so far goes to its sink first, and comes back after.
+        const sunk = try append(heap, o.writer, o.data);
+        o.data = b"";
+        const done = try JS.call(heap, fn, o.self, [value]);
+        o.data = try release(heap, o.writer);
+        return Result.ok(true);
+    }
+    const bits = JS.bits(value);
+    let sub = 63u;
+    let size = 0;
+    if (JB.isTyped(bits)) {
+        sub = viewTags()[JB.typedType(bits)];
+        size = JB.typedLength(bits) * JB.elementSize(JB.typedType(bits));
+    } else {
+        size = JB.dataViewLength(bits);
+    }
+    if (size < 0) { return cloneError(heap, o.self, uncloneableText(heap, value)); }
+    put(o, 86u);
+    putVarint(o, sub);
+    putVarint(o, u64(JB.viewOffset(bits)));
+    putVarint(o, u64(size));
+    const buffer = JB.viewBuffer(bits);
+    let flags = 0u;
+    if (JB.viewTracking(bits)) { flags = 1u; }
+    if (JB.bufferMax(buffer) >= 0) { flags = flags + 2u; }
+    putVarint(o, flags);
+    return Result.ok(true);
+}
+/** An ArrayBuffer: its transfer index ('t') when the message moves it, a SharedArrayBuffer's id from
+ * _getSharedArrayBufferId ('u'), else its bytes ('B', or '~' with its most length when resizable). */
+function writeBuffer(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    const bits = JS.bits(value);
+    for (const at of range(0, o.transfers.length)) {
+        if (JS.bits(o.transfers[at]) === bits) { put(o, 116u); putVarint(o, u64(at)); return Result.ok(true); }
+    }
+    if (JB.bufferShared(bits) && JS.tag(o.self) === JS.OBJECT) {
+        const fn = try JS.get(heap, o.self, JS.key(heap, "_getSharedArrayBufferId"));
+        if (!JS.isCallable(heap, fn)) { return cloneError(heap, o.self, "#<SharedArrayBuffer> could not be cloned."); }
+        const n = try JS.call(heap, fn, o.self, [value]);
+        const number0 = try JS.toNumber(heap, n);
+        put(o, 117u);
+        putVarint(o, JS.numberUint32(number0));
+        return Result.ok(true);
+    }
+    if (JB.detached(bits)) { return cloneError(heap, o.self, "An ArrayBuffer is detached and could not be cloned."); }
+    const data = try JS.bufferSourceBytes(heap, value);
+    const most = JB.bufferMax(bits);
+    if (most >= 0) {
+        put(o, 126u);
+        putVarint(o, u64(data.length));
+        putVarint(o, u64(most));
+    } else {
+        put(o, 66u);
+        putVarint(o, u64(data.length));
+    }
+    putBytes(o, data);
+    return Result.ok(true);
+}
+/** A Map ';' or Set '\'' with its entries as they are now (writing one may run a getter that changes the collection). */
+function writeCollection(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    const dict = JS.bits(value);
+    const set = ldInt(dict, D_SET) !== 0;
+    let entries: Vec<JS.JsValue> = [];
+    const table = dictEntries(dict);
+    for (let e = 0; e < dictFill(dict); e++) {
+        const k = vget(table, e * 3 + 1);
+        if (k === V_EMPTY) { continue; }
+        entries.push(JS.fromBits(k));
+        if (!set) { entries.push(JS.fromBits(vget(table, e * 3 + 2))); }
+    }
+    arrayPush(heap.vm, JS.bits(o.keep), JS.bits(JS.newArray(heap, entries)));
+    put(o, set ? 39u : 59u);
+    for (const e of entries) { const wrote = try write(heap, o, e); }
+    put(o, set ? 44u : 58u);
+    putVarint(o, u64(entries.length));
+    return Result.ok(true);
+}
+/** An error: its prototype's tag, message, stack and cause, then the end tag. */
+function writeError(heap: mut JS.Heap, o: mut Out, value: JS.JsValue): Result<bool, string> {
+    const message = try JS.getOwnProperty(heap, value, JS.key(heap, "message"));
+    const cause = try JS.getOwnProperty(heap, value, JS.key(heap, "cause"));
+    put(o, 114u);
+    const nameValue = try JS.get(heap, value, JS.key(heap, "name"));
+    const name = JS.text(heap, try JS.toString(heap, nameValue)).unwrap();
+    const names = ["EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"];
+    const tags = b"ERFSTU";
+    for (const at of range(0, 6)) { if (names[at] === name) { put(o, tags[at]); } }
+    match (message) {
+        Option.some(d) => {
+            match (d.value) {
+                Option.some(m) => { const s = try JS.toString(heap, m); put(o, 109u); writeString(heap, o, s); }
+                Option.none() => {}
+            }
+        }
+        Option.none() => {}
+    }
+    const stack = try JS.get(heap, value, JS.key(heap, "stack"));
+    if (JS.tag(stack) === JS.STRING) { put(o, 115u); writeString(heap, o, stack); }
+    match (cause) {
+        Option.some(d) => {
+            match (d.value) {
+                Option.some(c) => { put(o, 99u); const wrote = try write(heap, o, c); }
+                Option.none() => {}
+            }
+        }
+        Option.none() => {}
+    }
+    put(o, 46u);
+    return Result.ok(true);
+}
+/** RegExp flags as V8's bits: g 1, i 2, m 4, y 8, u 16, s 32, l 64, d 128, v 256. */
+function regExpBits(flags: string): u64 {
+    const letters = b"gimyusldv";
+    let bits = 0u;
+    for (const c of utf8(flags)) {
+        for (const at of range(0, 9)) { if (letters[at] === c) { bits = bits | (1u << u64(at)); } }
+    }
+    return bits;
+}
+function regExpFlags(bits: u64): string {
+    // In the order the flags getter gives them.
+    let out = "";
+    if ((bits & 128u) !== 0u) { out = out + "d"; }
+    if ((bits & 1u) !== 0u) { out = out + "g"; }
+    if ((bits & 2u) !== 0u) { out = out + "i"; }
+    if ((bits & 4u) !== 0u) { out = out + "m"; }
+    if ((bits & 32u) !== 0u) { out = out + "s"; }
+    if ((bits & 16u) !== 0u) { out = out + "u"; }
+    if ((bits & 256u) !== 0u) { out = out + "v"; }
+    if ((bits & 8u) !== 0u) { out = out + "y"; }
+    return out;
+}
+
+// ---- reading -----------------------------------------------------------------------------------------------------
+
+/** A new read of SIZE bytes at MEM. */
+function newIn(heap: mut JS.Heap, mem: u64, size: i64, self: JS.JsValue): In {
+    return In(
+        mem, size, 0, 0, JS.fromBits(newArray(heap.vm, 8)), self, [], [], JS.undefinedValue(), JS.undefinedValue()
+    );
+}
+function byteIn(i: mut In): Result<u64, string> {
+    if (i.pos >= i.size) { return Result.err(broken()); }
+    const b = u64(_mem_load8(i.mem, i.pos));
+    i.pos += 1;
+    return Result.ok(b);
+}
+/** The next tag without taking it, after any padding. */
+function peek(i: mut In): u64 {
+    while (i.pos < i.size && _mem_load8(i.mem, i.pos) === 0u) { i.pos += 1; }
+    if (i.pos >= i.size) { return 0u; }
+    return u64(_mem_load8(i.mem, i.pos));
+}
+function varintIn(i: mut In): Result<u64, string> {
+    let v = 0u;
+    let shift = 0u;
+    let more = true;
+    while (more) {
+        const b = try byteIn(i);
+        if (shift < 64u) { v = v | ((b & 127u) << shift); }
+        shift += 7u;
+        more = (b & 128u) !== 0u;
+    }
+    return Result.ok(v);
+}
+function doubleIn(i: mut In): Result<f64, string> {
+    if (i.pos + 8 > i.size) { return Result.err(broken()); }
+    let bits = 0u;
+    for (const k of range(0, 8)) { bits = bits | (u64(_mem_load8(i.mem, i.pos + k)) << u64(8 * k)); }
+    i.pos += 8;
+    return Result.ok(f64_from_bits(bits));
+}
+function bytesIn(i: mut In, n: u64): Result<bytes, string> {
+    if (n > u64(i.size - i.pos)) { return Result.err(broken()); }
+    let out = b"";
+    for (const k of range(0, i64(n))) { out.push(u64(_mem_load8(i.mem, i.pos + k))); }
+    i.pos += i64(n);
+    return Result.ok(out);
+}
+/** A value; an ArrayBuffer read (or met again) followed by a view's tag is that view's buffer. */
+function read(heap: mut JS.Heap, i: mut In): Result<JS.JsValue, string> {
+    const result = try readOne(heap, i);
+    if (JB.isBuffer(JS.bits(result)) && peek(i) === 86u) {
+        i.pos += 1;
+        return readView(heap, i, result);
+    }
+    return Result.ok(result);
+}
+/** A new id, its object given later (remember): an object's id comes before what it holds. */
+function reserve(heap: mut JS.Heap, i: mut In): i64 {
+    const at = arrayLength(JS.bits(i.objects));
+    arrayPush(heap.vm, JS.bits(i.objects), V_UNDEFINED);
+    return at;
+}
+function remember(heap: mut JS.Heap, i: mut In, at: i64, value: JS.JsValue): JS.JsValue {
+    arraySet(heap.vm, JS.bits(i.objects), at, JS.bits(value));
+    return value;
+}
+function readOne(heap: mut JS.Heap, i: mut In): Result<JS.JsValue, string> {
+    let t = try byteIn(i);
+    // Padding and an object count check carry no value.
+    while (t === 0u || t === 63u) {
+        if (t === 63u) { const n = try varintIn(i); }
+        t = try byteIn(i);
+    }
+    if (t === 95u) { return Result.ok(JS.undefinedValue()); }
+    if (t === 48u) { return Result.ok(JS.nullValue()); }
+    if (t === 84u) { return Result.ok(JS.booleanValue(true)); }
+    if (t === 70u) { return Result.ok(JS.booleanValue(false)); }
+    if (t === 73u) {
+        const z = try varintIn(i);
+        const z32 = z & 4294967295u;
+        let n = f64(i64(z32 >> 1u));
+        if ((z32 & 1u) !== 0u) { n = 0.0 - n - 1.0; }
+        return Result.ok(JS.numberValue(n));
+    }
+    if (t === 85u) { const u = try varintIn(i); return Result.ok(JS.numberValue(f64(i64(u & 4294967295u)))); }
+    if (t === 78u) { const x = try doubleIn(i); return Result.ok(JS.numberValue(x)); }
+    if (t === 90u) { return bigIntIn(heap, i); }
+    if (t === 83u || t === 34u || t === 99u) { return stringIn(heap, i, t); }
+    if (t === 94u) {
+        const at = try varintIn(i);
+        if (at >= u64(arrayLength(JS.bits(i.objects)))) { return Result.err(broken()); }
+        return Result.ok(JS.fromBits(arrayGet(JS.bits(i.objects), i64(at))));
+    }
+    if (t === 111u) {
+        const obj = JS.newPlain(heap);
+        const at = reserve(heap, i);
+        const kept = remember(heap, i, at, obj);
+        const count = try propertiesIn(heap, i, obj, 123u);
+        const expected = try varintIn(i);
+        if (expected !== u64(count)) { return Result.err(broken()); }
+        return Result.ok(obj);
+    }
+    if (t === 65u || t === 97u) {
+        const length = try varintIn(i);
+        if (length > 4294967295u) { return Result.err(broken()); }
+        const ctor = try JS.globalLookup(heap, JS.key(heap, "Array"));
+        const arr = try JS.construct(heap, ctor, [JS.numberValue(f64(i64(length)))], ctor);
+        const at = reserve(heap, i);
+        const kept = remember(heap, i, at, arr);
+        let end = 64u;
+        if (t === 65u) {
+            end = 36u;
+            for (const k of range(0, i64(length))) {
+                // The hole tag is an element that is absent.
+                if (peek(i) === 45u) { i.pos += 1; continue; }
+                const v = try read(heap, i);
+                const done = try JS.set(heap, arr, JS.numberValue(f64(k)), v, true);
+            }
+        }
+        const count = try propertiesIn(heap, i, arr, end);
+        const expected = try varintIn(i);
+        const again = try varintIn(i);
+        if (expected !== u64(count) || again !== length) { return Result.err(broken()); }
+        return Result.ok(arr);
+    }
+    if (t === 68u) {
+        const time = try doubleIn(i);
+        const out = JS.fromBits(JD.newDate(heap.vm, st(heap.vm, R_DATE_PROTO), time));
+        const at = reserve(heap, i);
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 82u) {
+        const at = reserve(heap, i);
+        const source = try read(heap, i);
+        if (JS.tag(source) !== JS.STRING) { return Result.err(broken()); }
+        const bits = try varintIn(i);
+        if (bits >= 512u || (bits & 64u) !== 0u) { return Result.err(broken()); }
+        const out = JS.fromBits(JR.newRegExp(heap.vm, JS.bits(source), regExpFlags(bits)));
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 59u || t === 39u) {
+        const set = t === 39u;
+        const end = set ? 44u : 58u;
+        const ctor = try JS.globalLookup(heap, JS.key(heap, set ? "Set" : "Map"));
+        const out = try JS.construct(heap, ctor, [], ctor);
+        const adder = try JS.get(heap, out, JS.key(heap, set ? "add" : "set"));
+        const at = reserve(heap, i);
+        const kept = remember(heap, i, at, out);
+        let count = 0;
+        while (peek(i) !== end) {
+            if (i.pos >= i.size) { return Result.err(broken()); }
+            const first = try read(heap, i);
+            if (set) {
+                const added = try JS.call(heap, adder, out, [first]);
+            } else {
+                const second = try read(heap, i);
+                count += 1;
+                const added = try JS.call(heap, adder, out, [first, second]);
+            }
+            count += 1;
+        }
+        i.pos += 1;
+        const expected = try varintIn(i);
+        if (expected !== u64(count)) { return Result.err(broken()); }
+        return Result.ok(out);
+    }
+    if (t === 66u || t === 126u) {
+        const size = try varintIn(i);
+        let most = -1;
+        if (t === 126u) {
+            const m = try varintIn(i);
+            most = i64(m);
+            if (most < i64(size)) { return Result.err(broken()); }
+        }
+        const data = try bytesIn(i, size);
+        const out = JS.fromBits(JB.newArrayBufferOf(heap.vm, i64(size), most));
+        let room = 0;
+        const target = JB.viewSpan(JS.bits(out), room);
+        for (let k = 0; k < data.length; k++) { _mem_store8(target, k, data[k]); }
+        const at = reserve(heap, i);
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 116u || t === 117u) {
+        // A transferred ArrayBuffer, or a SharedArrayBuffer by the id transferArrayBuffer gave it.
+        const n = try varintIn(i);
+        if (n >= u64(i.transfers.length) || !JS.isBufferObject(heap, i.transfers[i64(n)])) {
+            return Result.err(broken());
+        }
+        const out = i.transfers[i64(n)];
+        const at = reserve(heap, i);
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 92u && JS.tag(i.self) !== JS.OBJECT) {
+        // A message's host object: the port at its index.
+        const n = try varintIn(i);
+        if (n >= u64(i.hosts.length)) { return Result.err(broken()); }
+        const out = i.hosts[i64(n)];
+        const at = reserve(heap, i);
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 92u) {
+        const at = reserve(heap, i);
+        const fn = try JS.get(heap, i.self, JS.key(heap, "_readHostObject"));
+        if (!JS.isCallable(heap, fn)) { return Result.err(broken()); }
+        // The host object's reads go through the reader's own position.
+        save(heap, i);
+        const out = try JS.call(heap, fn, i.self, []);
+        const back = try JS.get(heap, i.cursor, JS.key(heap, "pos"));
+        i.pos = i64(JS.number(back));
+        if (JS.tag(out) !== JS.OBJECT) {
+            return Result.err("TypeError [ERR_INVALID_ARG_TYPE]: readHostObject must return an object");
+        }
+        return Result.ok(remember(heap, i, at, out));
+    }
+    if (t === 114u) { return errorIn(heap, i); }
+    return Result.err(broken());
+}
+/** An error after its tag: its fields up to the end tag. */
+function errorIn(heap: mut JS.Heap, i: mut In): Result<JS.JsValue, string> {
+    const at = reserve(heap, i);
+    let name = "Error";
+    let message = JS.undefinedValue();
+    let stack = JS.undefinedValue();
+    let cause = JS.undefinedValue();
+    let hasMessage = false;
+    let hasStack = false;
+    let hasCause = false;
+    let done = false;
+    while (!done) {
+        const et = try varintIn(i);
+        if (et === 69u) { name = "EvalError"; }
+        else if (et === 82u) { name = "RangeError"; }
+        else if (et === 70u) { name = "ReferenceError"; }
+        else if (et === 83u) { name = "SyntaxError"; }
+        else if (et === 84u) { name = "TypeError"; }
+        else if (et === 85u) { name = "URIError"; }
+        else if (et === 109u || et === 115u) {
+            const s = try read(heap, i);
+            if (JS.tag(s) !== JS.STRING) { return Result.err(broken()); }
+            if (et === 109u) { message = s; hasMessage = true; } else { stack = s; hasStack = true; }
+        }
+        else if (et === 99u) { cause = try read(heap, i); hasCause = true; }
+        else if (et === 46u) { done = true; }
+        else { return Result.err(broken()); }
+    }
+    const ctor = try JS.globalLookup(heap, JS.key(heap, name));
+    const out = try JS.construct(heap, ctor, [], ctor);
+    const hidden = (h: mut JS.Heap, target: JS.JsValue, word: string, v: JS.JsValue): Result<bool, string> => {
+        return JS.defineProperty(h, target, JS.key(h, word), JS.dataDescriptor(v, true, false, true));
+    };
+    if (hasMessage) { const d = try hidden(heap, out, "message", message); }
+    else { const gone = try JS.deleteProp(heap, out, JS.key(heap, "message")); }
+    if (hasStack) { const d = try hidden(heap, out, "stack", stack); }
+    if (hasCause) { const d = try hidden(heap, out, "cause", cause); }
+    return Result.ok(remember(heap, i, at, out));
+}
+/** Properties of OBJ until END: each key (a string or a number) and its value. Their count. */
+function propertiesIn(heap: mut JS.Heap, i: mut In, obj: JS.JsValue, end: u64): Result<i64, string> {
+    let count = 0;
+    while (peek(i) !== end) {
+        if (i.pos >= i.size) { return Result.err(broken()); }
+        const k = try read(heap, i);
+        if (JS.tag(k) !== JS.STRING && JS.tag(k) !== JS.NUMBER) { return Result.err(broken()); }
+        const v = try read(heap, i);
+        if (JS.isArrayValue(heap, obj)) {
+            const done = try JS.set(heap, obj, k, v, true);
+        } else {
+            const pk = try JS.toPropertyKey(heap, k);
+            const done = try JS.defineData(heap, obj, pk, v);
+        }
+        count += 1;
+    }
+    i.pos += 1;
+    return Result.ok(count);
+}
+function bigIntIn(heap: mut JS.Heap, i: mut In): Result<JS.JsValue, string> {
+    const bitfield = try varintIn(i);
+    const raw = try bytesIn(i, bitfield >> 1u);
+    let limbs: Vec<u64> = [];
+    let at = 0;
+    while (at < raw.length) {
+        let limb = 0u;
+        for (const k of range(0, 4)) { if (at + k < raw.length) { limb = limb | (raw[at + k] << u64(8 * k)); } }
+        limbs.push(limb);
+        at += 4;
+    }
+    let top = limbs.length;
+    while (top > 0 && limbs[top - 1] === 0u) { top -= 1; }
+    limbs = limbs.slice(0, top);
+    const big: Big.Big = { neg: (bitfield & 1u) !== 0u, d: limbs };
+    const value = Big.bigObject(heap.vm, big);
+    return Result.ok(JS.fromBits(value));
+}
+function stringIn(heap: mut JS.Heap, i: mut In, t: u64): Result<JS.JsValue, string> {
+    const n = try varintIn(i);
+    const data = try bytesIn(i, n);
+    let units: Vec<u16> = [];
+    if (t === 34u) {
+        for (const b of data) { units.push(b); }
+        return Result.ok(JS.stringValueUnits(heap, units));
+    }
+    if (t === 99u) {
+        if (data.length % 2 !== 0) { return Result.err(broken()); }
+        let at = 0;
+        while (at < data.length) { units.push(data.readU16LE(at)); at += 2; }
+        return Result.ok(JS.stringValueUnits(heap, units));
+    }
+    match (JS.unitsOfUtf8(data, false)) {
+        Option.some(decoded) => { return Result.ok(JS.stringValueUnits(heap, decoded)); }
+        Option.none() => { return Result.err(broken()); }
+    }
+}
+/** The view after BUFFER: its subtag, byte offset, byte length and (from version 14) flags. */
+function readView(heap: mut JS.Heap, i: mut In, buffer: JS.JsValue): Result<JS.JsValue, string> {
+    const sub = try varintIn(i);
+    const offset = try varintIn(i);
+    const size = try varintIn(i);
+    let flags = 0u;
+    if (i.version >= 14) { flags = try varintIn(i); }
+    const at = reserve(heap, i);
+    const capacity = JB.bufferLength(JS.bits(buffer));
+    if (offset + size > u64(capacity)) { return Result.err(broken()); }
+    const tracking = (flags & 1u) !== 0u;
+    if (sub === 63u) {
+        const out = JS.fromBits(JB.newDataView(heap.vm, JS.bits(buffer), i64(offset), tracking ? -1 : i64(size)));
+        return Result.ok(remember(heap, i, at, out));
+    }
+    const tags = viewTags();
+    let t = -1;
+    for (const k of range(0, 12)) { if (tags[k] === sub) { t = k; } }
+    if (t < 0) { return Result.err(broken()); }
+    const width = JB.elementSize(t);
+    if (i64(size) % width !== 0 || i64(offset) % width !== 0) { return Result.err(broken()); }
+    const out = JS.fromBits(
+        JB.newTypedOver(heap.vm, t, JS.bits(buffer), i64(offset), tracking ? -1 : i64(size) / width)
+    );
+    return Result.ok(remember(heap, i, at, out));
+}
+
+// ---- the Serializer and Deserializer classes ---------------------------------------------------------------------
+//
+// A writer is a JavaScript object that holds what was written (an ArrayBuffer), whether views go to the host and the
+// buffers the writer moves; a reader holds its input, its position and version. Their classes (serdes.giz) are bound
+// to these functions.
+
+/** A new writer. */
+export function writer(heap: mut JS.Heap): Result<JS.JsValue, string> {
+    const w = JS.newPlain(heap);
+    const sink = JS.arrayBufferOf(heap, b"");
+    const a = try JS.set(heap, w, JS.key(heap, "sink"), sink, true);
+    const b = try JS.set(heap, w, JS.key(heap, "views"), JS.booleanValue(false), true);
+    const c = try JS.set(heap, w, JS.key(heap, "transfers"), JS.newArray(heap, []), true);
+    return Result.ok(w);
+}
+/** A new reader of the view or buffer INPUT. */
+export function reader(heap: mut JS.Heap, input: JS.JsValue): Result<JS.JsValue, string> {
+    const r = JS.newPlain(heap);
+    const a = try JS.set(heap, r, JS.key(heap, "input"), input, true);
+    const b = try JS.set(heap, r, JS.key(heap, "pos"), JS.numberValue(0.0), true);
+    const c = try JS.set(heap, r, JS.key(heap, "version"), JS.numberValue(0.0), true);
+    const d = try JS.set(heap, r, JS.key(heap, "transfers"), JS.newArray(heap, []), true);
+    return Result.ok(r);
+}
+/** DATA after writer W's bytes. */
+export function append(heap: mut JS.Heap, w: JS.JsValue, data: bytes): Result<bool, string> {
+    const sink = try JS.get(heap, w, JS.key(heap, "sink"));
+    const have = try JS.bufferSourceBytes(heap, sink);
+    const next = JS.arrayBufferOf(heap, have + data);
+    const done = try JS.set(heap, w, JS.key(heap, "sink"), next, true);
+    return Result.ok(true);
+}
+/** The bytes writer W collected, which it then forgets (releaseBuffer). */
+export function release(heap: mut JS.Heap, w: JS.JsValue): Result<bytes, string> {
+    const sink = try JS.get(heap, w, JS.key(heap, "sink"));
+    const data = try JS.bufferSourceBytes(heap, sink);
+    const done = try JS.set(heap, w, JS.key(heap, "sink"), JS.arrayBufferOf(heap, b""), true);
+    return Result.ok(data);
+}
+/** writeValue(VALUE) on writer W of the Serializer SELF. */
+export function writeValue(
+    heap: mut JS.Heap, self: JS.JsValue, w: JS.JsValue, value: JS.JsValue
+): Result<bool, string> {
+    const views = try JS.get(heap, w, JS.key(heap, "views"));
+    const list = try JS.get(heap, w, JS.key(heap, "transfers"));
+    let o = newOut(heap, self, JS.toBoolean(heap, views));
+    o.transfers = try JS.listOf(heap, list);
+    o.writer = w;
+    o.data = try release(heap, w);
+    // A host-object method writes through the writer too: what it adds goes in after the bytes of the value so far.
+    const wrote = write(heap, o, value);
+    const added = try append(heap, w, o.data);
+    match (wrote) { Result.ok(v) => { return Result.ok(true); } Result.err(e) => { return Result.err(e); } }
+}
+/** The reader R as a read of its input at its position. */
+function load(heap: mut JS.Heap, r: JS.JsValue, self: JS.JsValue): Result<In, string> {
+    const input = try JS.get(heap, r, JS.key(heap, "input"));
+    const pos = try JS.get(heap, r, JS.key(heap, "pos"));
+    const version = try JS.get(heap, r, JS.key(heap, "version"));
+    const list = try JS.get(heap, r, JS.key(heap, "transfers"));
+    let n = 0;
+    const mem = JB.viewSpan(JS.bits(input), n);
+    let i = newIn(heap, mem, n, self);
+    i.pos = i64(JS.number(pos));
+    i.version = i64(JS.number(version));
+    i.transfers = try JS.listOf(heap, list);
+    i.cursor = r;
+    i.input = input;
+    return Result.ok(i);
+}
+function save(heap: mut JS.Heap, i: In): void {
+    JS.set(heap, i.cursor, JS.key(heap, "pos"), JS.numberValue(f64(i.pos)), true).unwrap();
+    JS.set(heap, i.cursor, JS.key(heap, "version"), JS.numberValue(f64(i.version)), true).unwrap();
+}
+/** readHeader on reader R: the version tag and the version, at most VERSION; without the tag the data is version 0. */
+export function readHeader(heap: mut JS.Heap, r: JS.JsValue): Result<bool, string> {
+    let i = try load(heap, r, JS.undefinedValue());
+    if (peek(i) === 255u) {
+        i.pos += 1;
+        const v = try varintIn(i);
+        if (v > u64(VERSION)) {
+            return Result.err("Error: Unable to deserialize cloned data due to invalid or unsupported version.");
+        }
+        i.version = i64(v);
+    }
+    save(heap, i);
+    return Result.ok(true);
+}
+/** readUint32 and readUint64 on reader R: a varint. */
+export function readVarint(heap: mut JS.Heap, r: JS.JsValue): Result<u64, string> {
+    let i = try load(heap, r, JS.undefinedValue());
+    const v = try varintIn(i);
+    save(heap, i);
+    return Result.ok(v);
+}
+/** readDouble on reader R. */
+export function readDouble(heap: mut JS.Heap, r: JS.JsValue): Result<f64, string> {
+    let i = try load(heap, r, JS.undefinedValue());
+    const x = try doubleIn(i);
+    save(heap, i);
+    return Result.ok(x);
+}
+/** _readRawBytes(N) on reader R: the offset of the N bytes in its input, which it then passes. */
+export function readRaw(heap: mut JS.Heap, r: JS.JsValue, n: u64): Result<i64, string> {
+    let i = try load(heap, r, JS.undefinedValue());
+    const at = i.pos;
+    if (n > u64(i.size - i.pos)) { return Result.err(broken()); }
+    i.pos += i64(n);
+    save(heap, i);
+    return Result.ok(at);
+}
+/** The wire format version reader R read (getWireFormatVersion). */
+export function version(heap: mut JS.Heap, r: JS.JsValue): Result<i64, string> {
+    const i = try load(heap, r, JS.undefinedValue());
+    return Result.ok(i.version);
+}
+/** readValue on reader R of the Deserializer SELF. */
+export function readValue(heap: mut JS.Heap, self: JS.JsValue, r: JS.JsValue): Result<JS.JsValue, string> {
+    let i = try load(heap, r, self);
+    const value = read(heap, i);
+    save(heap, i);
+    return value;
+}
+
+// ---- structuredClone and messages --------------------------------------------------------------------------------
+
+/** The buffers of TRANSFER, checked: ArrayBuffers, not detached, each once. */
+function checkTransfer(heap: mut JS.Heap, transfer: Vec<JS.JsValue>): Result<bool, string> {
+    for (const at of range(0, transfer.length)) {
+        const bits = JS.bits(transfer[at]);
+        if (!JB.isBuffer(bits) || JB.bufferShared(bits)) {
+            return Result.err("DataCloneError: Value not transferable");
+        }
+        if (JB.detached(bits)) {
+            return Result.err("DataCloneError: An ArrayBuffer is detached and could not be cloned.");
+        }
+        for (const k of range(0, at)) {
+            if (JS.bits(transfer[k]) === bits) {
+                return Result.err(
+                    "DataCloneError: ArrayBuffer at index " + string(at)
+                        +" is a duplicate of an earlier ArrayBuffer. Duplicate ArrayBuffers in the transfer list are not allowed."
+                );
+            }
+        }
+    }
+    return Result.ok(true);
+}
+/** The buffers of TRANSFER moved: a new ArrayBuffer holds each one's bytes, and the buffer itself is detached. */
+function moveBuffers(heap: mut JS.Heap, transfer: Vec<JS.JsValue>): Result<Vec<JS.JsValue>, string> {
+    let moved: Vec<JS.JsValue> = [];
+    for (const t of transfer) {
+        const data = try JS.bufferSourceBytes(heap, t);
+        const copy = JS.arrayBufferOf(heap, data);
+        moved.push(copy);
+        JB.detach(JS.bits(t));
+    }
+    return Result.ok(moved);
+}
+/** structuredClone(VALUE) with the ArrayBuffers of TRANSFER moved rather than copied: the value written and read back;
+ * "DataCloneError: ..." for a value that cannot be cloned. */
+export function clone(heap: mut JS.Heap, value: JS.JsValue, transfer: Vec<JS.JsValue>): Result<JS.JsValue, string> {
+    let check = try checkTransfer(heap, transfer);
+    let o = newOut(heap, JS.undefinedValue(), false);
+    o.transfers = transfer;
+    o.data = header();
+    let wrote = try write(heap, o, value);
+    const moved = try moveBuffers(heap, transfer);
+    const input = JS.arrayBufferOf(heap, o.data);
+    let n = 0;
+    const mem = JB.viewSpan(JS.bits(input), n);
+    let i = newIn(heap, mem, n, JS.undefinedValue());
+    i.input = input;
+    i.pos = 2;
+    i.version = VERSION;
+    i.transfers = moved;
+    const out = try read(heap, i);
+    return Result.ok(out);
+}

@@ -1,0 +1,1052 @@
+// Live units over the network (docs/TOOLS.md#deploy). `giz live --accept
+// ADDRESS --trusted KEYS FILE` runs FILE under the live host as `live` does,
+// and takes signed source changes for it at ADDRESS; `giz deploy --live
+// URL FILE...` signs FILEs with the developer key and sends them. Development
+// and production take one path: the receiver writes a unit into the program's
+// folder, and the host's builder checks, tests, compiles and publishes it as
+// it does an edit (runtime/live.c). The process, its named state and its open
+// connections stay. A unit the build rejects is taken out again, so the folder
+// always holds the sources of the generation that serves.
+import * as Path from "gizlang:path";
+import {System, Dir, Stream, Listener, Stdio, spawnOptions, READ, WRITE, CREATE, TRUNCATE} from "gizlang:system";
+import * as Task from "gizlang:task";
+import * as Memory from "gizlang:memory";
+import * as Http from "gizlang:http";
+import * as TLS from "gizlang:tls";
+import {Result, Option} from "gizlang:core";
+import {join, hexEncode, hexDecode, parseI64} from "gizlang:text";
+import {
+    newSha256,
+    ed25519Sign,
+    ed25519Verify,
+    ed25519PublicKey,
+    ED25519_PUBLIC_KEY_BYTES,
+    ED25519_SEED_BYTES,
+    ED25519_SIGNATURE_BYTES
+} from "gizlang:crypto";
+import {Json, parseUnique, stringify, ofInteger} from "gizlang:json";
+import {cloud} from "./cloud.giz";
+import {Env, absolute, complain, lines, stop, readText, writePath} from "./files.giz";
+import {normal} from "./sources.giz";
+
+/** What a signature covers: this text, then the payload. */
+const DOMAIN = "live unit\n";
+/** The endpoint, below the address of the host. */
+const ENDPOINT = "/_live/unit";
+const MOST_UNIT = 8388608;
+/** A unit signed longer ago, or later, than this is refused, so a captured unit cannot be sent again later. */
+const FRESH_MS = 300000;
+/** The longest wait for the build of a unit. */
+const BUILD_MS = 120000;
+const POLL_MS = 2;
+const KEPT_LINES = 4000;
+const BUILDING = "gizlang-live: building sources of ";
+const GENERATION = "gizlang-live: generation ";
+
+/** A file that a unit changed, and its bytes before (none: the unit made it). */
+type FileChange = { path: string; before: Option<bytes>; };
+type File = { path: string; source: bytes; };
+type Unit = { at: i64; files: Vec<File>; };
+type Refusal = { status: i64; error: string; };
+type Receiver = { sys: System; env: Env; folder: string; trusted: Vec<bytes>;
+    /** The host's stderr lines (the last KEPT_LINES), how many came, and whether the host runs. */
+    lines: Ref<Vec<string>>; count: Ref<i64>; alive: Ref<bool>;
+    /** The generation that serves, and the signing time of the newest unit taken. */
+    serving: Ref<i64>; signed: Ref<i64>;
+    /** The changes of the last published unit and its generation, to restore when the host withdraws it. */
+    last: Ref<Vec<FileChange>>; lastGeneration: Ref<i64>;
+    /** A prebuilt host: the N of the newest WORK/prebuilt-N.so written (runtime/live.c --prebuilt). */
+    loaded: Ref<i64>;
+    lock: Task.Channel<i64>; };
+
+/** Why PATH cannot name a source of a unit, or "": it is relative, inside the
+ * program's folder, and a `.giz` file or a `package.json`. */
+function pathError(path: string): string {
+    if (path.length === 0 || path.length > 512 || path.startsWith("/") || path.includes("\\")) {
+        return "path " + path + " is not relative";
+    }
+    for (const part of path.split("/")) {
+        if (part === "" || part === "." || part === "..") { return "path " + path + " leaves the program's folder"; }
+    }
+    if (!path.endsWith(".giz") && path !== "package.json" && !path.endsWith("/package.json")) {
+        return "path " + path + " is not a .giz file or a package.json";
+    }
+    return "";
+}
+
+// ---- the receiver --------------------------------------------------------
+
+/** The hex Ed25519 public keys of the file KEYS, one on each line (`#` starts
+ * a comment); a wrong line or no key stops the command. */
+function trustedKeys(sys: System, path: string): Vec<bytes> {
+    let keys: Vec<bytes> = [];
+    match (sys.readFile(path)) {
+        Result.ok(data) => {
+            let at = 0;
+            for (const line of lines(string(data))) {
+                at += 1;
+                const text = line.trim();
+                if (text === "" || text.startsWith("#")) { continue; }
+                const key = hexDecode(text) ?? b"";
+                if (key.length !== ED25519_PUBLIC_KEY_BYTES) {
+                    complain(
+                        sys,
+                        path + ":" + string(at) + ": not a hex Ed25519 public key (giz public-key SEED prints one)"
+                    );
+                    stop(sys, 2);
+                }
+                keys.push(key);
+            }
+        }
+        Result.err(e) => { complain(sys, "cannot read the trusted keys " + path + ": " + e.message()); stop(sys, 2); }
+    }
+    if (keys.length === 0) { complain(sys, path + " has no trusted key"); stop(sys, 2); }
+    return keys;
+}
+/** The credentials of `live --tls-chain CHAIN --tls-key KEY` (PEM files), none when both are "": with them the units
+ * and generations travel over TLS (gizlang:tls `serve`), so the sources a deploy sends are not readable on the way. */
+export function liveCredentials(sys: System, chain: string, key: string): Result<Option<TLS.Credentials>, string> {
+    if (chain === "" && key === "") { return Result.ok(Option.none()); }
+    if (chain === "" || key === "") { return Result.err("--tls-chain and --tls-key go together"); }
+    match (TLS.credentials(sys, chain, key)) {
+        Result.ok(c) => { return Result.ok(Option.some(c)); }
+        Result.err(e) => {
+            return Result.err("cannot read the TLS chain " + chain + " or key " + key + ": " + e.message());
+        }
+    }
+}
+function scheme(tls: Option<TLS.Credentials>): string { if (tls.isSome()) { return "https"; } return "http"; }
+/** Serves HANDLER at DOOR, over TLS when TLS holds credentials. */
+function serveAt<F>(door: Listener, tls: Option<TLS.Credentials>, handler: F): void {
+    match (tls) {
+        Option.some(c) => { void TLS.serve(door, c, handler); }
+        Option.none() => { void Http.serve(door, handler); }
+    }
+}
+/** `giz live --accept ADDRESS --trusted KEYS FILE`: FILE under the live
+ * HOST (in WORK), and the units of trusted keys at ADDRESS (`PORT` or
+ * `HOST:PORT`; port 0 takes a free one). The exit status is the host's. */
+export function accept(
+    sys: System,
+    env: Env,
+    host: string,
+    file: string,
+    work: string,
+    address: string,
+    keys: string,
+    tls: Option<TLS.Credentials>
+): i64 {
+    const trusted = trustedKeys(sys, keys);
+    let name = "127.0.0.1"; let port = parseI64((address).trim()).valueOr(-1);
+    const colon = address.lastIndexOf(":");
+    if (colon >= 0) {
+        name = address.slice(0, colon);
+        port = parseI64((address.slice(colon + 1, address.length)).trim()).valueOr(-1);
+    }
+    if (port < 0 || port > 65535 || name === "") {
+        complain(sys, "--accept takes PORT or HOST:PORT, not " + address);
+        return 2;
+    }
+    let listener = sys.listen(name, port);
+    match (listener) {
+        Result.err(e) => { complain(sys, "cannot listen at " + address + ": " + e.message()); return 1; }
+        Result.ok(l) => {}
+    }
+    const door = listener.unwrap();
+    const defaults = spawnOptions();
+    // A deployed host publishes a change only when its tests pass (`live --tests` is the default here).
+    const spawned = sys.spawn(
+        host,
+        [env.cli, file, work, "--deployed"],
+        { ...defaults, stderr: Stdio.pipe(), environment: ["GIZLANG_LIVE_TESTS=1"] }
+    );
+    match (spawned) {
+        Result.err(e) => { complain(sys, "cannot run " + host + ": " + e.message()); return 127; }
+        Result.ok(c) => {}
+    }
+    const child = spawned.unwrap();
+    const empty: Vec<string> = []; const none: Vec<FileChange> = [];
+    const lock = Task.channel<i64>(1); Task.send(lock, 1);
+    const r: Receiver = { sys: sys, env: env, folder: Path.dirname(
+        file
+    ), trusted: trusted, lines: Memory.create(
+        empty
+    ), count: Memory.create(
+        0
+    ), alive: Memory.create(
+        true
+    ),
+        serving: Memory.create(0),
+        signed: Memory.create(0),
+        last: Memory.create(none),
+        lastGeneration: Memory.create(0),
+        loaded: Memory.create(0),
+        lock: lock };
+    complain(sys, "live: units are taken at " + scheme(tls) + "://" + name + ":" + string(door.port()) + ENDPOINT);
+    const errors = child.stderr().unwrap();
+    const relay = Task.spawn((): bool => { return relayed(r, errors); });
+    const server = Task.spawn((): bool => {
+        serveAt(door, tls, (request: Http.Request): Http.Response => { return received(r, request); });
+        return true;
+    });
+    void Task.join(relay);
+    Task.cancel(server); door.close();
+    let code = 1;
+    match (child.wait()) { Result.ok(status) => { code = status.exitCode(); } Result.err(e) => {} }
+    child.close();
+    return code;
+}
+/** The host's stderr, passed on to this process's, and kept by lines. */
+function relayed(r: Receiver, stream: Stream): bool {
+    const out = r.sys.stderr().unwrap();
+    let pending = "";
+    while (true) {
+        match (stream.read(8192)) {
+            Result.ok(chunk) => {
+                if (chunk.length === 0) { break; }
+                void out.write(chunk);
+                pending = pending + string(chunk);
+                let nl = pending.indexOf("\n");
+                while (nl >= 0) {
+                    noted(r, pending.slice(0, nl));
+                    pending = pending.slice(nl + 1, pending.length);
+                    nl = pending.indexOf("\n");
+                }
+            }
+            Result.err(e) => { break; }
+        }
+    }
+    Memory.store(r.alive, false);
+    stream.close();
+    return true;
+}
+function noted(r: Receiver, line: string): void {
+    let all = Memory.load(r.lines);
+    all.push(line);
+    if (all.length > KEPT_LINES) { all = all.slice(all.length - KEPT_LINES, all.length); }
+    Memory.store(r.lines, all);
+    Memory.store(r.count, Memory.load(r.count) + 1);
+    if (!line.startsWith(GENERATION)) { return; }
+    const rest = line.slice(GENERATION.length, line.length);
+    const generation = parseI64((rest.slice(0, rest.indexOf(" "))).trim()).valueOr(-1);
+    if (rest.includes(" published")) { Memory.store(r.serving, generation); }
+    // "generation N withdrawn; generation M serves again" (runtime/live.c withdraw).
+    const again = rest.indexOf("; generation ");
+    if (rest.includes(" withdrawn") && again > 0) {
+        const tail = rest.slice(again + 13, rest.length);
+        Memory.store(r.serving, parseI64((tail.slice(0, tail.indexOf(" "))).trim()).valueOr(-1));
+        // The relay must not wait for the lock: a unit that holds it waits for these lines.
+        if (generation === Memory.load(r.lastGeneration)) {
+            Task.spawn((): bool => { return withdrawn(r, generation); });
+        }
+    }
+}
+/** The sources of the withdrawn GENERATION taken out again. */
+function withdrawn(r: Receiver, generation: i64): bool {
+    Task.receive(r.lock);
+    if (generation === Memory.load(r.lastGeneration)) {
+        const dir = r.sys.directory(r.folder).unwrap();
+        restored(r, dir, Memory.load(r.last));
+        dir.close();
+        const none: Vec<FileChange> = [];
+        Memory.store(r.last, none); Memory.store(r.lastGeneration, 0);
+    }
+    Task.send(r.lock, 1);
+    return true;
+}
+function restore(dir: Dir, changes: Vec<FileChange>): void {
+    for (const change of changes) {
+        match (change.before) {
+            Option.some(data) => { void dir.replaceFile(change.path, data); }
+            Option.none() => { void dir.remove(change.path); }
+        }
+    }
+}
+/** CHANGES taken out of DIR, under the lock, and the host's build of the restored sources awaited: a unit written while
+ * that build still read the folder made a generation of the next unit's sources under the old time, so a withdrawn
+ * lossy unit came back as the generation it fell back to, which nothing could withdraw (tests/tools/deploy). */
+function restored(r: Receiver, dir: Dir, changes: Vec<FileChange>): void {
+    const from = Memory.load(r.count);
+    restore(dir, changes);
+    let newest = 0;
+    for (const change of changes) {
+        match (dir.info(change.path)) {
+            Result.ok(info) => { if (info.modified > newest) { newest = info.modified; } }
+            Result.err(e) => {}
+        }
+    }
+    awaited(r, from, newest);
+}
+function answer(status: i64, result: string, generation: i64, error: string): Http.Response {
+    const body = stringify(
+        Json.object(
+            ["result", "generation", "error"], [Json.string(result), ofInteger(generation), Json.string(error)]
+        )
+    );
+    return Http.Response(
+        status, [Http.Header("content-type", "application/json"), Http.Header("cache-control", "no-store")], utf8(body)
+    );
+}
+function refused(r: Receiver, refusal: Refusal): Http.Response {
+    return answer(refusal.status, "refused", Memory.load(r.serving), refusal.error);
+}
+function received(r: Receiver, request: Http.Request): Http.Response {
+    if (request.path !== ENDPOINT) {
+        return refused(r, Refusal(Http.STATUS_NOT_FOUND, "a live host takes units only at " + ENDPOINT));
+    }
+    if (request.method !== "POST") {
+        return refused(r, Refusal(Http.STATUS_METHOD_NOT_ALLOWED, "POST a unit to " + ENDPOINT));
+    }
+    match (admitted(r, request.body)) {
+        Result.err(refusal) => { return refused(r, refusal); }
+        Result.ok(unit) => {
+            Task.receive(r.lock);
+            const response = published(r, unit);
+            Task.send(r.lock, 1);
+            return response;
+        }
+    }
+}
+function refusal(status: i64, error: string): Result<Unit, Refusal> { return Result.err(Refusal(status, error)); }
+/** The payload of ENVELOPE (payload, key, signature) as JSON when one of
+ * TRUSTED signed DOMAIN followed by it. */
+function signedPayload(trusted: Vec<bytes>, domain: string, envelope: Json): Result<Json, Refusal> {
+    const payload = envelope.field("payload").text();
+    const key = envelope.field("key").text();
+    const signature = hexDecode(envelope.field("signature").text()) ?? b"";
+    if (signature.length !== ED25519_SIGNATURE_BYTES) {
+        return Result.err(Refusal(Http.STATUS_FORBIDDEN, "the unit is not signed"));
+    }
+    const publicKey = hexDecode(key) ?? b"";
+    let known = false;
+    for (const one of trusted) {
+        if (publicKey.length === ED25519_PUBLIC_KEY_BYTES && one === publicKey) { known = true; }
+    }
+    if (!known) {
+        return Result.err(
+            Refusal(Http.STATUS_FORBIDDEN, "the unit is signed by key " + key + ", which this host does not trust")
+        );
+    }
+    if (!ed25519Verify(publicKey, utf8(domain + payload), signature)) {
+        return Result.err(Refusal(Http.STATUS_FORBIDDEN, "the signature of the unit does not verify"));
+    }
+    match (parseUnique(payload)) {
+        Result.ok(v) => { return Result.ok(v); }
+        Result.err(e) => { return Result.err(Refusal(Http.STATUS_BAD_REQUEST, "the payload of the unit is not JSON")); }
+    }
+}
+/** Why a unit signed AT is no longer taken, or "": a captured unit cannot be sent again later. */
+function staleness(sys: System, at: i64): string {
+    const now = sys.time();
+    if (at < now - FRESH_MS || at > now + FRESH_MS) {
+        return "the unit was signed " + string(
+            (now - at) / 1000
+        ) + " s before this host's time, more than " + string(
+            FRESH_MS / 1000
+        ) + " s; sign it again";
+    }
+    return "";
+}
+/** Why VALUE's compiler and runtime are not this host's, or "". */
+function foreign(env: Env, value: Json): string {
+    const compiler = value.field("compiler").text(); const runtime = value.field("runtime").text();
+    if (compiler === env.id && runtime === env.runtime) { return ""; }
+    return "the unit was made by compiler " + compiler + " and runtime " + runtime + "; this host runs compiler " + env.id + " and runtime " + env.runtime;
+}
+/** The unit in BODY when a trusted key signed it for this compiler and runtime. */
+function admitted(r: Receiver, body: bytes): Result<Unit, Refusal> {
+    if (body.length > MOST_UNIT) {
+        return refusal(Http.STATUS_CONTENT_TOO_LARGE, "the unit is larger than " + string(MOST_UNIT) + " bytes");
+    }
+    if (!body.isUtf8(0, body.length)) { return refusal(Http.STATUS_BAD_REQUEST, "the unit is not JSON"); }
+    let envelope = Json.null();
+    match (parseUnique(string(body))) {
+        Result.ok(value) => { envelope = value; }
+        Result.err(e) => { return refusal(Http.STATUS_BAD_REQUEST, "the unit is not JSON"); }
+    }
+    if (!envelope.exactFields(["payload", "key", "signature"])) {
+        return refusal(Http.STATUS_BAD_REQUEST, "the unit must have exactly the fields payload, key and signature");
+    }
+    let value = Json.null();
+    match (signedPayload(r.trusted, DOMAIN, envelope)) {
+        Result.ok(v) => { value = v; }
+        Result.err(e) => { return Result.err(e); }
+    }
+    if (!value.exactFields(["compiler", "runtime", "at", "files"])) {
+        return refusal(
+            Http.STATUS_BAD_REQUEST, "the payload must have exactly the fields compiler, runtime, at and files"
+        );
+    }
+    const at = value.field("at").integer();
+    const stale = staleness(r.sys, at);
+    if (stale !== "") { return refusal(Http.STATUS_FORBIDDEN, stale); }
+    const other = foreign(r.env, value);
+    if (other !== "") { return refusal(Http.STATUS_CONFLICT, other); }
+    let files: Vec<File> = [];
+    for (const item of value.field("files").list()) {
+        if (!item.exactFields(["path", "source"])) {
+            return refusal(Http.STATUS_BAD_REQUEST, "each file must have exactly the fields path and source");
+        }
+        const path = item.field("path").text();
+        const error = pathError(path);
+        if (error !== "") { return refusal(Http.STATUS_BAD_REQUEST, error); }
+        for (const file of files) {
+            if (file.path === path) {
+                return refusal(Http.STATUS_BAD_REQUEST, "path " + path + " is in the unit twice");
+            }
+        }
+        files.push(File(path, utf8(item.field("source").text())));
+    }
+    if (files.length === 0) { return refusal(Http.STATUS_BAD_REQUEST, "the unit has no file"); }
+    return Result.ok(Unit(at, files));
+}
+/** UNIT written into the program's folder and built by the host: the
+ * generation it published, or the refusal, after which the folder holds what
+ * it held before. */
+function published(r: Receiver, unit: Unit): Http.Response {
+    if (unit.at <= Memory.load(r.signed)) {
+        return refused(
+            r, Refusal(Http.STATUS_FORBIDDEN, "a unit signed at the same time or later was taken; sign this one again")
+        );
+    }
+    if (!Memory.load(r.alive)) {
+        return refused(r, Refusal(Http.STATUS_SERVICE_UNAVAILABLE, "the program has exited"));
+    }
+    Memory.store(r.signed, unit.at);
+    const dir = r.sys.directory(r.folder).unwrap();
+    const from = Memory.load(r.count);
+    let changes: Vec<FileChange> = [];
+    let newest = 0;
+    for (const file of unit.files) {
+        let before: Option<bytes> = Option.none();
+        match (dir.readFile(file.path)) {
+            Result.ok(data) => { if (data === file.source) { continue; } before = Option.some(data); }
+            Result.err(e) => {}
+        }
+        const parent = Path.dirname(file.path);
+        if (parent !== "." && parent !== "") { void dir.makeDirectories(parent); }
+        match (dir.replaceFile(file.path, file.source)) {
+            Result.ok(n) => {}
+            Result.err(e) => {
+                restored(r, dir, changes);
+                dir.close();
+                return refused(
+                    r, Refusal(Http.STATUS_INTERNAL_ERROR, "cannot write " + file.path + ": " + e.message())
+                );
+            }
+        }
+        changes.push(FileChange(file.path, before));
+        match (dir.info(file.path)) {
+            Result.ok(info) => { if (info.modified > newest) { newest = info.modified; } }
+            Result.err(e) => {}
+        }
+    }
+    if (changes.length === 0) { dir.close(); return answer(Http.STATUS_OK, "unchanged", Memory.load(r.serving), ""); }
+    const outcome = awaited(r, from, newest);
+    if (outcome.generation <= 0) {
+        // The restored sources build once more, before the lock lets a later unit write.
+        restored(r, dir, changes); dir.close();
+        return refused(r, Refusal(Http.STATUS_CONFLICT, outcome.error));
+    }
+    Memory.store(r.last, changes); Memory.store(r.lastGeneration, outcome.generation);
+    dir.close();
+    return answer(Http.STATUS_OK, "published", outcome.generation, "");
+}
+/** A published generation, or 0 and why the build of sources at least NEWEST
+ * (ms) was rejected, from the host's lines after the first FROM. */
+type Outcome = { generation: i64; error: string; };
+function awaited(r: Receiver, from: i64, newest: i64): Outcome {
+    const deadline = Task.now() + BUILD_MS;
+    while (Task.now() < deadline) {
+        const all = Memory.load(r.lines);
+        let first = all.length - (Memory.load(r.count) - from);
+        if (first < 0) { first = 0; }
+        let of = 0; let errors: Vec<string> = [];
+        for (const line of all.slice(first, all.length)) {
+            if (line.startsWith(BUILDING)) {
+                of = parseI64((line.slice(BUILDING.length, line.length)).trim()).valueOr(-1);
+                errors = [];
+                continue;
+            }
+            if (of < newest) { continue; }
+            if (line.startsWith(GENERATION) && line.includes(" published")) {
+                const rest = line.slice(GENERATION.length, line.length);
+                return Outcome(parseI64((rest.slice(0, rest.indexOf(" "))).trim()).valueOr(-1), "");
+            }
+            if (line.includes("generation rejected")) { return Outcome(0, join(errors, "\n")); }
+            if (!line.startsWith("gizlang-live:")) { errors.push(line); }
+        }
+        if (!Memory.load(r.alive)) { return Outcome(0, "the program has exited"); }
+        Task.sleep(POLL_MS);
+    }
+    return Outcome(0, "the build did not end in " + string(BUILD_MS / 1000) + " s");
+}
+
+// ---- prebuilt generations --------------------------------------------------
+//
+// A production host compiles nothing: `giz live --generation GEN.so
+// --trusted KEYS` loads a generation built and optimized on another machine
+// (`giz live-generation`), and `deploy --live URL --generation GEN.so`
+// replaces it there. Both verify a signature over the file's SHA-256, and the
+// host loads only the bytes that were hashed (runtime/live.c --prebuilt).
+
+/** What the signature of a prebuilt generation covers: this text, then the payload. */
+const GENERATION_DOMAIN = "live generation\n";
+/** GEN.so's signed envelope for a host's first load: GEN.so.sig. */
+const SIGNATURE = ".sig";
+const CHUNK = 1048576;
+const LOADING = "gizlang-live: loading prebuilt ";
+
+type Signed = { at: i64; sha256: string; size: i64; };
+
+/** The signed facts of a prebuilt generation in ENVELOPE, when one of TRUSTED
+ * signed it for this compiler and runtime. */
+function generationFacts(trusted: Vec<bytes>, env: Env, envelope: Json): Result<Signed, Refusal> {
+    let value = Json.null();
+    match (signedPayload(trusted, GENERATION_DOMAIN, envelope)) {
+        Result.ok(v) => { value = v; }
+        Result.err(e) => { return Result.err(e); }
+    }
+    if (!value.exactFields(["compiler", "runtime", "at", "sha256", "size"])) {
+        return Result.err(
+            Refusal(
+                Http.STATUS_BAD_REQUEST,
+                "the payload must have exactly the fields compiler, runtime, at, sha256 and size"
+            )
+        );
+    }
+    const other = foreign(env, value);
+    if (other !== "") { return Result.err(Refusal(Http.STATUS_CONFLICT, other)); }
+    const sha = value.field("sha256").text();
+    if (sha.length !== 64 || !hexDecode(sha).isSome()) {
+        return Result.err(Refusal(Http.STATUS_BAD_REQUEST, "sha256 is not 64 hex digits"));
+    }
+    return Result.ok(Signed(value.field("at").integer(), sha, value.field("size").integer()));
+}
+/** The file FROM copied to WORK/prebuilt-NUMBER.so when its bytes are the
+ * signed ones; why not, or "". The copy is what was hashed, so a file changed
+ * after the check is never loaded. */
+function installed(sys: System, from: string, work: string, number: i64, facts: Signed): string {
+    const name = "prebuilt-" + string(number) + ".so";
+    const part = "." + name + ".part";
+    const dir = sys.directory(work).unwrap();
+    void dir.remove(part);
+    let failed = "";
+    match (sys.directory(Path.dirname(from))) {
+        Result.err(e) => { failed = "cannot read " + from + ": " + e.message(); }
+        Result.ok(folder) => {
+            match (folder.open(Path.basename(from), READ)) {
+                Result.err(e) => { failed = "cannot read " + from + ": " + e.message(); }
+                Result.ok(input) => {
+                    const out = dir.open(part, WRITE | CREATE | TRUNCATE).unwrap();
+                    let h = newSha256(); let size = 0;
+                    while (failed === "") {
+                        match (input.read(CHUNK)) {
+                            Result.ok(chunk) => {
+                                if (chunk.length === 0) { break; }
+                                size += chunk.length;
+                                if (size > facts.size) {
+                                    failed = from + " is larger than the " + string(facts.size) + " signed bytes";
+                                    break;
+                                }
+                                h.update(chunk);
+                                match (out.write(chunk)) {
+                                    Result.ok(n) => {}
+                                    Result.err(e) => {
+                                        failed = "cannot write " + work + "/" + part + ": " + e.message();
+                                    }
+                                }
+                            }
+                            Result.err(e) => { failed = "cannot read " + from + ": " + e.message(); }
+                        }
+                    }
+                    input.close(); out.close();
+                    if (failed === "" && (size !== facts.size || hexEncode(h.digest()) !== facts.sha256)) {
+                        failed = from + " is not the signed generation (SHA-256 or size differs)";
+                    }
+                }
+            }
+            folder.close();
+        }
+    }
+    if (failed === "") {
+        match (dir.rename(part, name)) {
+            Result.ok(done) => {}
+            Result.err(e) => { failed = "cannot name " + work + "/" + name + ": " + e.message(); }
+        }
+    }
+    if (failed !== "") { void dir.remove(part); }
+    dir.close();
+    return failed;
+}
+/** The envelope fields (payload, key, signature) of the generation at PATH
+ * signed now with SEED for this compiler and runtime; an unreadable file stops the command. */
+function signedGeneration(sys: System, env: Env, seed: bytes, path: string): Vec<Json> {
+    let h = newSha256(); let size = 0; let read = false;
+    match (sys.directory(Path.dirname(path))) {
+        Result.ok(folder) => {
+            match (folder.open(Path.basename(path), READ)) {
+                Result.ok(input) => {
+                    read = true;
+                    while (read) {
+                        match (input.read(CHUNK)) {
+                            Result.ok(chunk) => {
+                                if (chunk.length === 0) { break; }
+                                h.update(chunk);
+                                size += chunk.length;
+                            }
+                            Result.err(e) => { read = false; }
+                        }
+                    }
+                    input.close();
+                }
+                Result.err(e) => {}
+            }
+            folder.close();
+        }
+        Result.err(e) => {}
+    }
+    if (!read || size === 0) { complain(sys, "cannot read the generation " + path); stop(sys, 2); }
+    const payload = stringify(
+        Json.object(
+            ["compiler", "runtime", "at", "sha256", "size"],
+            [
+                Json.string(env.id),
+                Json.string(env.runtime),
+                ofInteger(sys.time()),
+                Json.string(hexEncode(h.digest())),
+                ofInteger(size)
+            ]
+        )
+    );
+    return [
+        Json.string(payload),
+        Json.string(hexEncode(ed25519PublicKey(seed))),
+        Json.string(hexEncode(ed25519Sign(seed, utf8(GENERATION_DOMAIN + payload))))
+    ];
+}
+/** The envelope JSON in TEXT with exactly FIELDS. */
+function envelopeOf(text: string, fields: Vec<string>): Result<Json, Refusal> {
+    match (parseUnique(text)) {
+        Result.ok(value) => { if (value.exactFields(fields)) { return Result.ok(value); } }
+        Result.err(e) => {}
+    }
+    return Result.err(
+        Refusal(Http.STATUS_BAD_REQUEST, "the unit must be JSON with exactly the fields " + join(fields, ", "))
+    );
+}
+/** `giz live --generation GEN --trusted KEYS [--accept ADDRESS]`: GEN
+ * (signed in GEN.sig) under the live HOST in WORK, which builds nothing, and
+ * the generations trusted keys send to ADDRESS. The exit status is the host's. */
+export function acceptPrebuilt(
+    sys: System,
+    env: Env,
+    host: string,
+    generation: string,
+    work: string,
+    address: string,
+    keys: string,
+    tls: Option<TLS.Credentials>
+): i64 {
+    const trusted = trustedKeys(sys, keys);
+    let first = Json.null();
+    match (sys.readFile(generation + SIGNATURE)) {
+        Result.ok(data) => {
+            match (envelopeOf(string(data), ["payload", "key", "signature"])) {
+                Result.ok(v) => { first = v; }
+                Result.err(e) => { complain(sys, generation + SIGNATURE + ": " + e.error); return 1; }
+            }
+        }
+        Result.err(e) => {
+            complain(
+                sys,
+                "cannot read " + generation + SIGNATURE + ", the signature of " + generation + " (giz deploy --sign writes it): " + e.message()
+            );
+            return 1;
+        }
+    }
+    // The first load is the release's own file, so its signing time is not checked: a replay needs write access to it.
+    match (generationFacts(trusted, env, first)) {
+        Result.err(e) => { complain(sys, generation + ": " + e.error); return 1; }
+        Result.ok(facts) => {
+            const failed = installed(sys, generation, work, 1, facts);
+            if (failed !== "") { complain(sys, failed); return 1; }
+        }
+    }
+    let door: Option<Listener> = Option.none();
+    let shown = "";
+    if (address !== "") {
+        let name = "127.0.0.1"; let port = parseI64((address).trim()).valueOr(-1);
+        const colon = address.lastIndexOf(":");
+        if (colon >= 0) {
+            name = address.slice(0, colon);
+            port = parseI64((address.slice(colon + 1, address.length)).trim()).valueOr(-1);
+        }
+        if (port < 0 || port > 65535 || name === "") {
+            complain(sys, "--accept takes PORT or HOST:PORT, not " + address);
+            return 2;
+        }
+        match (sys.listen(name, port)) {
+            Result.err(e) => { complain(sys, "cannot listen at " + address + ": " + e.message()); return 1; }
+            Result.ok(l) => {
+                door = Option.some(l);
+                shown = scheme(tls) + "://" + name + ":" + string(l.port()) + ENDPOINT;
+            }
+        }
+    }
+    const defaults = spawnOptions();
+    const spawned = sys.spawn(host, ["--prebuilt", work], { ...defaults, stderr: Stdio.pipe() });
+    match (spawned) {
+        Result.err(e) => { complain(sys, "cannot run " + host + ": " + e.message()); return 127; }
+        Result.ok(c) => {}
+    }
+    const child = spawned.unwrap();
+    const empty: Vec<string> = []; const none: Vec<FileChange> = [];
+    const lock = Task.channel<i64>(1); Task.send(lock, 1);
+    const r: Receiver = { sys: sys, env: env, folder: work, trusted: trusted, lines: Memory.create(
+        empty
+    ), count: Memory.create(
+        0
+    ), alive: Memory.create(
+        true
+    ),
+        serving: Memory.create(0),
+        signed: Memory.create(0),
+        last: Memory.create(none),
+        lastGeneration: Memory.create(0),
+        loaded: Memory.create(1),
+        lock: lock };
+    const errors = child.stderr().unwrap();
+    const relay = Task.spawn((): bool => { return relayed(r, errors); });
+    let server: Option<Task.Task<bool>> = Option.none();
+    match (door) {
+        Option.some(listening) => {
+            complain(sys, "live: generations are taken at " + shown);
+            server = Option.some(Task.spawn((): bool => {
+                serveAt(listening, tls, (request: Http.Request): Http.Response => {
+                    return receivedGeneration(r, request);
+                });
+                return true;
+            }));
+        }
+        Option.none() => {}
+    }
+    void Task.join(relay);
+    match (server) { Option.some(s) => { Task.cancel(s); } Option.none() => {} }
+    match (door) { Option.some(listening) => { listening.close(); } Option.none() => {} }
+    let code = 1;
+    match (child.wait()) { Result.ok(status) => { code = status.exitCode(); } Result.err(e) => {} }
+    child.close();
+    return code;
+}
+/** A POSTed generation: the envelope with the path of a file on this machine
+ * holding its bytes, loaded when the signature and the bytes verify. */
+function receivedGeneration(r: Receiver, request: Http.Request): Http.Response {
+    if (request.path !== ENDPOINT) {
+        return refused(r, Refusal(Http.STATUS_NOT_FOUND, "a live host takes generations only at " + ENDPOINT));
+    }
+    if (request.method !== "POST") {
+        return refused(r, Refusal(Http.STATUS_METHOD_NOT_ALLOWED, "POST a generation to " + ENDPOINT));
+    }
+    if (request.body.length > MOST_UNIT || !request.body.isUtf8(0, request.body.length)) {
+        return refused(r, Refusal(Http.STATUS_BAD_REQUEST, "the unit is not JSON"));
+    }
+    let envelope = Json.null();
+    match (envelopeOf(string(request.body), ["payload", "key", "signature", "file"])) {
+        Result.ok(v) => { envelope = v; }
+        Result.err(e) => { return refused(r, e); }
+    }
+    let facts = Signed(0, "", 0);
+    match (generationFacts(r.trusted, r.env, envelope)) {
+        Result.ok(f) => { facts = f; }
+        Result.err(e) => { return refused(r, e); }
+    }
+    const stale = staleness(r.sys, facts.at);
+    if (stale !== "") { return refused(r, Refusal(Http.STATUS_FORBIDDEN, stale)); }
+    const file = envelope.field("file").text();
+    if (!file.startsWith("/")) {
+        return refused(r, Refusal(Http.STATUS_BAD_REQUEST, "file must be an absolute path on the host's machine"));
+    }
+    Task.receive(r.lock);
+    const response = loadedGeneration(r, facts, file);
+    Task.send(r.lock, 1);
+    return response;
+}
+function loadedGeneration(r: Receiver, facts: Signed, file: string): Http.Response {
+    if (facts.at <= Memory.load(r.signed)) {
+        return refused(
+            r, Refusal(Http.STATUS_FORBIDDEN, "a unit signed at the same time or later was taken; sign this one again")
+        );
+    }
+    if (!Memory.load(r.alive)) {
+        return refused(r, Refusal(Http.STATUS_SERVICE_UNAVAILABLE, "the program has exited"));
+    }
+    Memory.store(r.signed, facts.at);
+    const next = Memory.load(r.loaded) + 1;
+    const from = Memory.load(r.count);
+    const failed = installed(r.sys, file, r.folder, next, facts);
+    if (failed !== "") { return refused(r, Refusal(Http.STATUS_CONFLICT, failed)); }
+    Memory.store(r.loaded, next);
+    const deadline = Task.now() + BUILD_MS;
+    while (Task.now() < deadline) {
+        const all = Memory.load(r.lines);
+        let first = all.length - (Memory.load(r.count) - from);
+        if (first < 0) { first = 0; }
+        let mine = false; let errors: Vec<string> = [];
+        for (const line of all.slice(first, all.length)) {
+            if (line.startsWith(LOADING)) {
+                mine = parseI64((line.slice(LOADING.length, line.length)).trim()).valueOr(-1) === next;
+                continue;
+            }
+            if (!mine) { continue; }
+            if (line.startsWith(GENERATION) && line.includes(" published")) {
+                const rest = line.slice(GENERATION.length, line.length);
+                return answer(
+                    Http.STATUS_OK, "published", parseI64((rest.slice(0, rest.indexOf(" "))).trim()).valueOr(-1), ""
+                );
+            }
+            if (line.includes("generation rejected")) {
+                return refused(r, Refusal(Http.STATUS_CONFLICT, join(errors, "\n")));
+            }
+            if (!line.startsWith("gizlang-live:")) { errors.push(line); }
+        }
+        if (!Memory.load(r.alive)) {
+            return refused(r, Refusal(Http.STATUS_SERVICE_UNAVAILABLE, "the program has exited"));
+        }
+        Task.sleep(POLL_MS);
+    }
+    return refused(
+        r,
+        Refusal(
+            Http.STATUS_SERVICE_UNAVAILABLE, "the host did not load the generation in " + string(BUILD_MS / 1000) + " s"
+        )
+    );
+}
+
+// ---- the sender ------------------------------------------------------------
+
+function contents(sys: System, path: string): Option<bytes> {
+    match (sys.readFile(path)) {
+        Result.ok(data) => { return Option.some(data); }
+        Result.err(e) => { return Option.none(); }
+    }
+}
+/** `giz deploy --live URL [--json] FILE...`: FILEs (paths relative to the
+ * program's folder, which is the working folder) signed with the key in
+ * GIZLANG_SIGNING_KEY and sent to the live host at URL. */
+export function deploy(sys: System, env: Env, given: Vec<string>, line: string): void {
+    let base = "";
+    let json = false;
+    let files: Vec<string> = [];
+    let generation = "";
+    let place = "";
+    let sign = "";
+    let app = "";
+    let summary = "";
+    let preview = false;
+    let at = 0;
+    while (at < given.length) {
+        const word = given[at];
+        if (word === "--live" && at + 1 < given.length) { base = given[at + 1]; at += 1; }
+        else if (word === "--generation" && at + 1 < given.length) { generation = given[at + 1]; at += 1; }
+        else if (word === "--at" && at + 1 < given.length) { place = given[at + 1]; at += 1; }
+        else if (word === "--sign" && at + 1 < given.length) { sign = given[at + 1]; at += 1; }
+        else if (word === "--app" && at + 1 < given.length) { app = given[at + 1]; at += 1; }
+        else if (word === "--summary" && at + 1 < given.length) { summary = given[at + 1]; at += 1; }
+        else if (word === "--preview") { preview = true; }
+        else if (word === "--json") { json = true; }
+        else if (word.startsWith("-")) { complain(sys, "usage: " + line); stop(sys, 2); }
+        else { files.push(word); }
+        at += 1;
+    }
+    // No --live: the app goes to GizStack, which checks, tests and publishes it into the running app (LIVE-DEPLOY).
+    if (base === "" && sign === "" && generation === "" && place === "" && files.length <= 2) {
+        hosted(sys, app, summary, preview, files);
+        return;
+    }
+    if (app !== "" || summary !== "" || preview) { complain(sys, "usage: " + line); stop(sys, 2); }
+    const sending = base !== ""
+        && (files.length === 0) !== (generation === "")
+        && (place === "" || generation !== "")
+        && sign === "";
+    const signing = sign !== "" && base === "" && files.length === 0 && generation === "" && place === "";
+    if (!sending && !signing) { complain(sys, "usage: " + line); stop(sys, 2); }
+    const seedPath = sys.environment("GIZLANG_SIGNING_KEY") ?? "";
+    if (seedPath === "") {
+        complain(sys, "deploy signs with your key: set GIZLANG_SIGNING_KEY to a file of a 32-byte Ed25519 seed");
+        stop(sys, 2);
+    }
+    const seed = contents(sys, seedPath) ?? b"";
+    if (seed.length !== ED25519_SEED_BYTES) {
+        complain(sys, seedPath + " is not a 32-byte Ed25519 seed");
+        stop(sys, 2);
+    }
+    if (signing) {
+        // GEN.sig: what `live --generation GEN` verifies before its first load.
+        const fields = signedGeneration(sys, env, seed, sign);
+        const written = sys.replaceFile(
+            sign + SIGNATURE, utf8(stringify(Json.object(["payload", "key", "signature"], fields)) + "\n")
+        );
+        if (!written.isOk()) { complain(sys, "cannot write " + sign + SIGNATURE); stop(sys, 1); }
+        print(sign + SIGNATURE);
+        return;
+    }
+    let url = Http.url(base);
+    if (!url.isSome()) { complain(sys, "--live takes an http:// or https:// URL, not " + base); stop(sys, 2); }
+    if (generation !== "") {
+        if (place === "") { place = normal(absolute(sys, generation)); }
+        let fields = signedGeneration(sys, env, seed, generation);
+        fields.push(Json.string(place));
+        sent(sys, base, url.unwrap(), stringify(Json.object(["payload", "key", "signature", "file"], fields)), json);
+        return;
+    }
+    let items: Vec<Json> = [];
+    for (const file of files) {
+        const error = pathError(file);
+        if (error !== "") { complain(sys, error + " (give paths from the program's folder)"); stop(sys, 2); }
+        const read = contents(sys, file);
+        const data = read ?? b"";
+        if (!read.isSome() || !data.isUtf8(0, data.length)) {
+            complain(sys, "cannot read " + file + " as UTF-8 text");
+            stop(sys, 2);
+        }
+        items.push(Json.object(["path", "source"], [Json.string(file), Json.string(string(data))]));
+    }
+    const payload = stringify(
+        Json.object(
+            ["compiler", "runtime", "at", "files"],
+            [Json.string(env.id), Json.string(env.runtime), ofInteger(sys.time()), Json.array(items)]
+        )
+    );
+    const envelope = stringify(
+        Json.object(
+            ["payload", "key", "signature"],
+            [
+                Json.string(payload),
+                Json.string(hexEncode(ed25519PublicKey(seed))),
+                Json.string(hexEncode(ed25519Sign(seed, utf8(DOMAIN + payload))))
+            ]
+        )
+    );
+    sent(sys, base, url.unwrap(), envelope, json);
+}
+/** ENVELOPE posted to the live host at BASE (TARGET), and its answer printed: published, unchanged or refused (exit 1). */
+function sent(sys: System, base: string, target: Http.Url, envelope: string, json: bool): void {
+    const began = Task.now();
+    let path = target.target;
+    if (path.endsWith("/")) { path = path.slice(0, path.length - 1); }
+    const endpoint = Http.Url(target.secure, target.host, target.port, path + ENDPOINT);
+    const request = Http.Request(
+        "POST", endpoint.target, [Http.Header("content-type", "application/json")], utf8(envelope)
+    );
+    let result = "refused"; let generation = 0; let error = "";
+    match (TLS.openUrl(sys, endpoint, request)) {
+        Result.ok(incoming) => {
+            let opened = incoming;
+            match (opened.whole()) {
+                Result.ok(response) => {
+                    match (parseUnique(string(response.body))) {
+                        Result.ok(value) => {
+                            result = value.field("result").text();
+                            generation = value.field("generation").integer();
+                            error = value.field("error").text();
+                        }
+                        Result.err(e) => {
+                            error = "the host at " + base + " answered " + string(
+                                response.status
+                            ) + " without a result";
+                        }
+                    }
+                }
+                Result.err(e) => { error = "cannot read the answer of " + base + ": " + e.message; }
+            }
+        }
+        Result.err(e) => { error = "cannot reach " + base + ": " + e.message; }
+    }
+    const ms = Task.now() - began;
+    if (json) {
+        print(
+            stringify(
+                Json.object(
+                    ["result", "generation", "error", "ms"],
+                    [Json.string(result), ofInteger(generation), Json.string(error), ofInteger(ms)]
+                )
+            )
+        );
+    }
+    else if (result === "published") { print("generation " + string(generation) + " serves (" + string(ms) + " ms)"); }
+    else if (result === "unchanged") { print("unchanged: generation " + string(generation) + " serves"); }
+    if (result !== "published" && result !== "unchanged") {
+        if (!json) { complain(sys, "deploy refused: " + error); }
+        stop(sys, 1);
+    }
+}
+/** The app a folder deploys to after its first deploy. */
+const REMEMBERED = ".gizstack/app";
+/** `deploy [--app NAME] [--summary TEXT] [--preview] [app.giz [app.test.giz]]`: one HTTPS form post to GizStack's /deploy with the
+ * terminal token (GIZ_TOKEN), the request docs/developer/guide/deploy.md shows as curl. GizStack answers in text:
+ * the address and version that serve, or why the change was refused while the old version keeps serving (exit 1). */
+function hosted(sys: System, named: string, summary: string, preview: bool, given: Vec<string>): void {
+    // Without files the folder's app.giz (and app.test.giz) goes; a folder of a program (main.giz, `giz init`) is not
+    // an app, and an empty folder starts from GizStack's guestbook. The folder remembers its app (.gizstack/app), so
+    // the next deploy changes the same address instead of making a new app.
+    let files = given;
+    if (files.length === 0) {
+        if (sys.exists("app.giz")) {
+            files = ["app.giz"];
+            if (sys.exists("app.test.giz")) { files.push("app.test.giz"); }
+        } else if (sys.exists("main.giz")) {
+            complain(
+                sys,
+                "this folder has a program (main.giz), not an app: GizStack serves a web app from app.giz with its routes. Run it with `giz run main.giz`. To start an app, run `giz deploy` in an empty folder: it deploys a starter app and writes its source to app.giz."
+            );
+            stop(sys, 2);
+        }
+    }
+    let app = named;
+    if (app === "") { app = readText(sys, REMEMBERED).trim(); }
+    let form: Vec<string> = ["app=" + Http.encode(app), "summary=" + Http.encode(summary)];
+    if (preview) { form.push("preview=1"); }
+    const names = ["source", "tests"];
+    for (const i of range(0, files.length)) {
+        const data = contents(sys, files[i]) ?? b"";
+        if (data.length === 0 || !data.isUtf8(0, data.length)) {
+            complain(sys, "cannot read " + files[i] + " as UTF-8 text");
+            stop(sys, 2);
+        }
+        form.push(names[i] + "=" + Http.encode(string(data)));
+    }
+    const response = cloud(sys, "POST", "/deploy", "application/x-www-form-urlencoded", utf8(join(form, "&")));
+    const text = string(response.body).trim();
+    // A long deploy streams "Building …" with status 200 before its answer, so "Live at" decides, not the status.
+    if (
+        response.status >= 200 && response.status < 300 && (text.includes("Live at ") || text.includes("Preview at "))
+    ) {
+        // The answer's first line is where it serves; its curl hints are for a terminal without this CLI.
+        let at = "";
+        for (const line of text.split("\n")) {
+            if (line.startsWith("Live at ") || line.startsWith("Preview at ")) { at = line; }
+        }
+        print(at);
+        const host = at.indexOf("https://");
+        const dot = at.indexOf(".", host);
+        if (host >= 0 && dot > host) {
+            let name = at.slice(host + 8, dot);
+            if (name.endsWith("--preview")) { name = name.slice(0, len(name) - 9); }
+            if (named === "" && name !== app && sys.makeDirectories(".gizstack").isOk()) {
+                writePath(sys, REMEMBERED, utf8(name + "\n"));
+            }
+            // An app started from an empty folder brings its source down, so the next change is an edit and a deploy.
+            if (!sys.exists("app.giz")) {
+                const source = cloud(sys, "GET", "/deploy?app=" + Http.encode(name), "", b"");
+                if (source.status === 200 && source.body.length > 0) {
+                    writePath(sys, "app.giz", source.body);
+                    print("Wrote its source to app.giz.");
+                }
+            }
+            print("Deploy a change: giz deploy (this folder deploys to " + name + ".giz.sh)");
+        }
+        return;
+    }
+    complain(sys, "deploy refused (" + string(response.status) + "): " + text); stop(sys, 1);
+}

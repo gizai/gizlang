@@ -1,0 +1,796 @@
+// gizlang:worker: giz's inference worker protocol, version 1 (giz's ml/worker and wgp-api speak it): a service takes
+// jobs over HTTP on a thread of its own, the caller runs them one at a time where its models are, and the worker keeps
+// each result until giz acknowledges it.
+//
+// POST /v1/jobs takes {operation, model, input, idempotencyKey} as JSON, or as the form field "request" with the files
+// it names ({"$file": field}), which stream to disk as they arrive; the executor sees each such file as
+// {"$inputFile": {name, contentType, path}}. A key gives the same job for the same request (the first 32 hex digits of
+// SHA-256 of model, operation and key). The worker holds `capacity` jobs (queued and processing) and answers 429
+// WORKER_BUSY beyond them. GET, DELETE /v1/jobs/{id} read and cancel a job, POST /v1/jobs/{id}/ack frees a finished
+// one, GET /files/{id}/{name} serves its outputs. GET /v1/queue, /v1/health, /v1/models and /metrics describe the
+// worker; POST /v1/intake/close and /v1/intake/open stop and start new jobs. Each job lives in its own folder under
+// the state folder (job.json, its inputs and outputs), so a restart keeps the queued and finished ones; a job that was
+// processing fails with WORKER_INTERRUPTED.
+import {System} from "gizlang:system";
+import {Option, Result} from "gizlang:core";
+import * as Json from "gizlang:json";
+import {Json as JsonValue} from "gizlang:json";
+import * as Http from "gizlang:http";
+import * as Task from "gizlang:task";
+import {hexEncode} from "gizlang:text";
+import * as Img from "gizlang:image";
+import {sha256, randomBytes} from "gizlang:crypto";
+
+/** The error code of a job refused because the worker holds `capacity` jobs. */
+export const WORKER_BUSY = "WORKER_BUSY";
+/** The error code of a job that was processing when the worker stopped. */
+export const WORKER_INTERRUPTED = "WORKER_INTERRUPTED";
+/** The error code of a job whose input the executor refuses. */
+export const WORKER_INVALID_INPUT = "WORKER_INVALID_INPUT";
+/** The most bytes of one job's uploads. */
+const MOST_INPUT = 2147483648;
+/** How long a finished job that giz never acknowledges stays, in milliseconds. */
+const KEEP_MS = 86400000;
+
+/** A model the worker serves, with its operation ("video.generate"). */
+export type Model = { id: string; operation: string; };
+/** The worker: its models, the jobs it holds at once, and the folder of its jobs. */
+export type Config = { models: Vec<Model>; capacity: i64; state: string; };
+/** A job for the executor: its input (files as {"$inputFile": ...}) and the folder its outputs go into. */
+export type Work = { id: string; operation: string; model: string; input: JsonValue; dir: string; };
+/** Why a job failed: its code (WORKER_INVALID_INPUT, or the executor's own), message and HTTP status (4xx: the
+ * request; 5xx: the worker). */
+export type Failure = { code: string; message: string; status: i64; };
+/** Where a job is: its stage as giz names them (initializing, loading_model, encoding_prompt, generating,
+ * encoding_video), its step of total, and the seconds it expects to take still. */
+export type Progress = { stage: string; step: i64; total: i64; remaining: f64; };
+
+/** One job's state. Times are milliseconds since 1970 (0: not yet). */
+export type Record = {
+    id: string;
+    operation: string;
+    model: string;
+    input: string;
+    status: string;
+    stage: string;
+    step: i64;
+    total: i64;
+    remaining: f64;
+    output: Vec<string>;
+    error: string;
+    code: string;
+    errorStatus: i64;
+    created: i64;
+    started: i64;
+    completed: i64;
+    acknowledged: bool;
+    cancel: bool;
+};
+/** What the server's thread and the executor share: the jobs (changed only under `lock`), whether intake is open, the
+ * wake-up of the executor, the counts of finished jobs and their milliseconds, the port the server took (0 until it
+ * listens, -1 when it cannot) and whether it is to stop. */
+export type State = {
+    sys: System;
+    config: Config;
+    jobs: Task.Cell<Vec<Record>>;
+    lock: Task.Atomic;
+    accepting: Task.Atomic;
+    wake: Task.Channel<i64>;
+    done: Task.Atomic;
+    failed: Task.Atomic; aborted: Task.Atomic; busyMs: Task.Atomic; port: Task.Atomic; closing: Task.Atomic;
+};
+/** A started worker: its state, the server's thread and its port. */
+export type Worker = { state: State; server: Task.Thread<i64>; port: i64; };
+
+/** Serves `config`'s models on host:port (0: a free port, Worker.port) on an OS thread of its own, so it answers while
+ * a job runs. The caller runs the jobs that `next` gives, on its own thread with the models it keeps loaded, tells
+ * their progress to `report` and their end to `finish`, and ends with `stop`. */
+export function start(sys: System, host: string, port: i64, config: Config): Worker throws string {
+    match (sys.makeDirectories(config.state)) {
+        Result.ok(x) => {}
+        Result.err(e) => { return Result.err(`${config.state}: ${e.message()}`); }
+    }
+    const s: State = { sys: sys, config: config, jobs: Task.cell<Vec<Record>>(
+        restored(sys, config.state)
+    ), lock: Task.atomic(
+        0
+    ), accepting: Task.atomic(
+        1
+    ),
+        wake: Task.crossing<i64>(1),
+        done: Task.atomic(0),
+        failed: Task.atomic(0),
+        aborted: Task.atomic(0),
+        busyMs: Task.atomic(0),
+        port: Task.atomic(0),
+        closing: Task.atomic(0) };
+    const server = Task.thread((at: System): i64 => {
+        const t: State = { sys: at, config: s.config, jobs: s.jobs, lock: s.lock, accepting: s.accepting, wake: s.wake, done: s.done, failed: s.failed,
+            aborted: s.aborted, busyMs: s.busyMs, port: s.port, closing: s.closing };
+        match (at.listen(host, port)) {
+            Result.ok(listener) => {
+                t.port.store(listener.port());
+                Task.spawn((): i64 => {
+                    while (t.closing.load() === 0) { Task.sleep(50); }
+                    listener.close();
+                    return 0;
+                });
+                void Http.serveStreamed(listener, (request: Http.Request): Http.ReplyPlan => {
+                    return answer(t, request);
+                },
+                    (request: Http.Request): Option<Http.ExchangeHandler> => {
+                        if (request.method !== "POST" || pathOf(request) !== "/v1/jobs") { return undefined; }
+                        return Option.some((exchange: mut Http.Exchange): Result<bool, Http.HttpError> => {
+                            return submit(t, exchange);
+                        });
+                });
+            }
+            Result.err(e) => { t.port.store(-1); }
+        }
+        Task.close(t.wake);
+        return 0;
+    });
+    while (s.port.load() === 0) { Task.sleep(5); }
+    if (s.port.load() < 0) { void server.join(); return Result.err(`cannot listen on ${host}:${port}`); }
+    return Result.ok({ state: s, server: server, port: s.port.load() });
+}
+/** The next job to run, now processing; it waits for one. None once the worker stops. */
+export function next(w: Worker): Option<Work> {
+    const s = w.state;
+    while (true) {
+        const claimed = claim(s);
+        if (claimed.length > 0) {
+            const r = claimed[0];
+            match (Json.parse(r.input)) {
+                Result.ok(input) => {
+                    return {
+                        id: r.id, operation: r.operation, model: r.model, input: input, dir: `${s.config.state}/${r.id}`
+                    };
+                }
+                Result.err(e) => {
+                    ended(
+                        s,
+                        r.id,
+                        Result.err({ code: WORKER_INVALID_INPUT, message: "the input is not JSON", status: 400 })
+                    );
+                    continue;
+                }
+            }
+        }
+        forget(s);
+        if (Task.receive(s.wake) === undefined) { return undefined; }
+    }
+}
+/** Keeps the progress of `work`; false once giz cancelled it, when the caller stops it and finishes it with any failure. */
+export function report(w: Worker, work: Work, p: Progress): bool { return update(w.state, work.id, p); }
+/** Keeps how `work` ended: the names of the output files it made in work.dir, or its failure. */
+export function finish(w: Worker, work: Work, result: Result<Vec<string>, Failure>): void {
+    ended(w.state, work.id, result);
+}
+/** Stops the server (requests in flight finish) and waits for its thread; `next` then gives none. */
+export function stop(w: Worker): void { w.state.closing.store(1); void w.server.join(); }
+/** A failure of the job's own input: WORKER_INVALID_INPUT, status 400. */
+export function invalid(message: string): Failure {
+    return { code: WORKER_INVALID_INPUT, message: message, status: 400 };
+}
+/** A failure of the worker: `code` (the executor's own: WORKER_FAILED, WORKER_STORAGE, ...), status 500. */
+export function failed(code: string, message: string): Failure {
+    return { code: code, message: message, status: 500 };
+}
+/** Tells giz where `work` is: its `stage`, `step` of `total`. False once giz cancelled it, when the caller stops it and
+ * finishes it with failed(WORKER_CANCELLED, ...). */
+export function progress(w: Worker, work: Work, stage: string, step: i64, total: i64): bool {
+    return report(w, work, { stage: stage, step: step, total: total, remaining: 0.0 });
+}
+/** The longer side that a picture of a job is decoded to at least: a JPEG or PNG at the smallest scale (1/2, 1/4, 1/8)
+ * that keeps it, so a phone photo or a screenshot of any size is within the decoder's bounds. A model reads a picture
+ * at 4 megapixels at most, which 2048 covers. */
+export const PICTURE_SIDE = 2048;
+/** The pictures of field `key` of a job's input (one uploaded image, or a list of them), decoded to PICTURE_SIDE. */
+export function uploadedImages(sys: System, input: JsonValue, key: string): Vec<Img.Image> throws Failure {
+    let out: Vec<Img.Image> = [];
+    const field = input.field(key);
+    let values = field.list();
+    if (field.get("$inputFile") !== undefined) { values = [field]; }
+    if (values.length === 0 && field.text() !== "") { return Result.err(invalid(`${key} must be uploaded images`)); }
+    for (const v of values) {
+        const path = inputPath(v) ?? "";
+        if (path === "") { return Result.err(invalid(`${key} must be uploaded images`)); }
+        const bytes = sys.readFile(path);
+        match (bytes) { Result.err(e) => { return Result.err(invalid(`${key}: ${e.message()}`)); } Result.ok(_) => {} }
+        match (Img.decode(bytes!, PICTURE_SIDE)) {
+            Result.ok(i) => { out.push(i); }
+            Result.err(why) => { return Result.err(invalid(`${key}: ${why}`)); }
+        }
+    }
+    return Result.ok(out);
+}
+/** The seed of a job: its input's `seed` when 0 or more, else one from the clock below `bound`. */
+export function seed(sys: System, input: JsonValue, bound: i64 = 4294967296): i64 {
+    const given = input.field("seed").integerOr(-1);
+    return given >= 0 ? given : i64(wrapping_mul(u64(sys.time()), 2654435761u) % u64(bound));
+}
+/** Serves `config`'s models on host:port, as `start`, and runs each job that giz sends, one at a time, with `run` (the
+ * executor: it tells its progress with `progress` and gives the names of its outputs in work.dir, or fails), then
+ * calls `after` (the models' tunings to save, say). Each failure is printed (the service's journal). It returns when the
+ * worker stops. */
+export function serve(
+    sys: System, name: string, host: string, port: i64, config: Config,
+    run: (w: Worker, work: Work) => Result<Vec<string>, Failure>, after: () => void
+): i64 throws string {
+    const w = try start(sys, host, port, config);
+    print(`serving ${name} on ${w.port}`);
+    while (true) {
+        const work = next(w);
+        if (work === undefined) { break; }
+        const result = run(w, work);
+        // A failure is in the journal too: giz acknowledges a job and its folder goes with it.
+        match (result) {
+            Result.ok(_) => {}
+            Result.err(f) => { print(`job ${work.id} (${work.model}) failed: ${f.code} ${f.status} ${f.message}`); }
+        }
+        finish(w, work, result);
+        after();
+    }
+    stop(w);
+    return Result.ok(0);
+}
+/** The jobs, taken under the lock until `put` gives them back. */
+function taken(s: State): Vec<Record> { while (!s.lock.compareExchange(0, 1)) { Task.pause(); } return s.jobs.load(); }
+function put(s: State, jobs: Vec<Record>): void { s.jobs.store(jobs); s.lock.store(0); }
+
+// ---- The executor's side ----------------------------------------------------------------------------------------
+
+/** The oldest queued job, now processing; none when no job waits. */
+function claim(s: State): Vec<Record> {
+    let jobs = taken(s); let out: Vec<Record> = [];
+    let at = -1;
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].status === "queued" && (at < 0 || jobs[i].created < jobs[at].created)) { at = i; }
+    }
+    if (at >= 0) {
+        jobs[at].status = "processing"; jobs[at].stage = "initializing"; jobs[at].started = s.sys.time();
+        persist(s.sys, s.config.state, jobs[at]); out.push(jobs[at]);
+    }
+    put(s, jobs);
+    return out;
+}
+/** Keeps how job `id` ended. */
+function ended(s: State, id: string, result: Result<Vec<string>, Failure>): void {
+    let jobs = taken(s);
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].id !== id) { continue; }
+        jobs[i].completed = s.sys.time();
+        match (result) {
+            Result.ok(names) => {
+                let output: Vec<string> = []; for (const n of names) { output.push(`/files/${id}/${n}`); }
+                jobs[i].status = "completed"; jobs[i].output = output; s.done.fetchAdd(1);
+            }
+            Result.err(f) => {
+                if (jobs[i].cancel) { jobs[i].status = "aborted"; s.aborted.fetchAdd(1); }
+                else {
+                    jobs[i].status = "failed";
+                    jobs[i].error = f.message;
+                    jobs[i].code = f.code;
+                    jobs[i].errorStatus = f.status;
+                    s.failed.fetchAdd(1);
+                }
+            }
+        }
+        jobs[i].stage = jobs[i].status;
+        s.busyMs.fetchAdd(jobs[i].completed - jobs[i].started);
+        persist(s.sys, s.config.state, jobs[i]);
+    }
+    put(s, jobs);
+}
+/** Keeps job `id`'s progress; false once it is cancelled. */
+function update(s: State, id: string, p: Progress): bool {
+    let jobs = taken(s); let going = false;
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].id !== id) { continue; }
+        jobs[i].stage = p.stage; jobs[i].step = p.step; jobs[i].total = p.total; jobs[i].remaining = p.remaining;
+        going = !jobs[i].cancel;
+    }
+    put(s, jobs);
+    return going;
+}
+/** Removes the finished jobs that giz has not acknowledged in KEEP_MS, with their folders. */
+function forget(s: State): void {
+    let jobs = taken(s); let kept: Vec<Record> = []; const now = s.sys.time();
+    for (const r of jobs) {
+        if (finished(r) && r.completed > 0 && now - r.completed > KEEP_MS) {
+            void s.sys.removeTree(`${s.config.state}/${r.id}`);
+            continue;
+        }
+        kept.push(r);
+    }
+    put(s, kept);
+}
+function finished(r: Record): bool {
+    return r.status === "completed" || r.status === "failed" || r.status === "aborted";
+}
+
+// ---- State on disk --------------------------------------------------------------------------------------------
+
+/** Writes job.json of `r` in its folder (its input and state). */
+function persist(sys: System, state: string, r: Record): void {
+    let f = fields(r, sys.time());
+    f.keys.push("input");
+    f.values.push(JsonValue.string(r.input));
+    f.keys.push("cancel");
+    f.values.push(JsonValue.boolean(r.cancel));
+    void sys.replaceFile(`${state}/${r.id}/job.json`, utf8(Json.stringify(JsonValue.object(f.keys, f.values))));
+}
+/** The jobs that `state` holds: those that were processing failed by the restart. */
+function restored(sys: System, state: string): Vec<Record> {
+    let out: Vec<Record> = [];
+    match (sys.readDir(state)) {
+        Result.ok(entries) => {
+            for (const e of entries) {
+                match (sys.readFile(`${state}/${e.name}/job.json`)) {
+                    Result.ok(b) => {
+                        match (Json.parse(string(b))) {
+                            Result.ok(j) => {
+                                let r = recordOf(j);
+                                if (r.status === "processing") {
+                                    r.status = "failed";
+                                    r.stage = "failed";
+                                    r.code = WORKER_INTERRUPTED;
+                                    r.error = "Worker restarted during processing.";
+                                    r.errorStatus = 500;
+                                    r.completed = sys.time();
+                                    persist(sys, state, r);
+                                }
+                                out.push(r);
+                            }
+                            Result.err(x) => {}
+                        }
+                    }
+                    Result.err(x) => {}
+                }
+            }
+        }
+        Result.err(e) => {}
+    }
+    return out;
+}
+function recordOf(j: JsonValue): Record {
+    const p = j.field("progress");
+    let output: Vec<string> = []; for (const o of j.field("output").list()) { output.push(o.text()); }
+    const ms = (key: string): i64 => { return i64(j.field(key).numberOr(0.0) * 1000.0); };
+    return {
+        id: j.field("id").text(),
+        operation: j.field("operation").text(),
+        model: j.field("model").text(),
+        input: j.field("input").text(),
+        status: j.field("status").text(),
+        stage: p.field("stage").text(),
+        step: p.field("step").integerOr(0),
+        total: p.field("total").integerOr(0),
+        remaining: j.field("estimatedRemainingSeconds").numberOr(0.0),
+        output: output,
+        error: j.field("error").text(),
+        code: j.field("errorCode").text(),
+        errorStatus: j.field("errorStatus").integerOr(0),
+        created: ms("createdAt"),
+        started: ms("startedAt"),
+        completed: ms("completedAt"),
+        acknowledged: j.field("deliveryAcknowledged").booleanOr(false), cancel: j.field("cancel").booleanOr(false)
+    };
+}
+
+// ---- The server's side --------------------------------------------------------------------------------------------
+
+/** The path of `request` without its query. */
+function pathOf(request: Http.Request): string {
+    const q = request.path.indexOf("?");
+    return q < 0 ? request.path : request.path.slice(0, q);
+}
+function json(status: i64, value: JsonValue): Http.Response {
+    return {
+        status: status, headers: [Http.Header("content-type", "application/json")], body: utf8(Json.stringify(value))
+    };
+}
+/** FastAPI's error body: {"detail": message} or {"detail": {code, message}} with a code. */
+function problem(status: i64, code: string, message: string): Http.Response {
+    const detail = code === "" ? JsonValue.string(
+        message
+    ): JsonValue.object(
+        ["code", "message"], [JsonValue.string(code), JsonValue.string(message)]
+    );
+    return json(status, JsonValue.object(["detail"], [detail]));
+}
+/** A seconds field: null for 0 ms. */
+function seconds(ms: i64): JsonValue { return ms === 0 ? JsonValue.null() : JsonValue.number(f64(ms) / 1000.0); }
+/** A job as giz reads it (wgp-api's JobView). */
+function view(r: Record, now: i64): JsonValue { const f = fields(r, now); return JsonValue.object(f.keys, f.values); }
+/** The names and values of view. */
+type Fields = { keys: Vec<string>; values: Vec<JsonValue>; };
+function fields(r: Record, now: i64): Fields {
+    const percent = r.total > 0 ? 100.0 * f64(r.step) / f64(r.total) : 0.0;
+    const progress = r.status === "queued" ? JsonValue.null() : JsonValue.object([
+        "step", "total", "percentage", "message", "stage"
+    ],
+        [
+            JsonValue.number(f64(r.step)),
+            JsonValue.number(f64(r.total)),
+            JsonValue.number(percent),
+            JsonValue.string(r.stage),
+            JsonValue.string(r.stage)
+    ]);
+    const elapsed = r.started === 0 ? 0 : (r.completed > 0 ? r.completed : now) - r.started;
+    let output = JsonValue.null();
+    if (r.output.length > 0) { output = Json.strings(r.output); }
+    const text = (v: string): JsonValue => { return v === "" ? JsonValue.null() : JsonValue.string(v); };
+    return Fields(
+        ["id", "operation", "model", "status", "phase", "progress", "elapsedSeconds", "estimatedRemainingSeconds", "previewUrl", "output", "error", "errorCode",
+            "errorStatus", "createdAt", "startedAt", "completedAt", "deliveryAcknowledged"],
+        [JsonValue.string(
+            r.id
+        ), JsonValue.string(
+            r.operation
+        ), JsonValue.string(
+            r.model
+        ), JsonValue.string(
+            r.status
+        ), JsonValue.string(
+            r.stage
+        ), progress,
+            JsonValue.number(f64(elapsed) / 1000.0),
+            JsonValue.number(r.remaining),
+            JsonValue.null(),
+            output,
+            text(r.error),
+            text(r.code),
+            r.errorStatus === 0 ? JsonValue.null() : JsonValue.number(f64(r.errorStatus)),
+            seconds(r.created),
+            seconds(r.started),
+            seconds(r.completed),
+            JsonValue.boolean(r.acknowledged)]
+    );
+}
+/** The answers but job submission (submit). */
+function answer(s: State, request: Http.Request): Http.ReplyPlan {
+    const path = pathOf(request); const m = request.method;
+    if (m === "GET" && path === "/v1/health") {
+        return json(200, JsonValue.object(["ready"], [JsonValue.boolean(s.accepting.load() === 1)])).plan();
+    }
+    if (m === "GET" && path === "/v1/queue") { return json(200, queue(s)).plan(); }
+    if (m === "GET" && path === "/metrics") {
+        return Http.Response(200, [Http.Header("content-type", "text/plain; version=0.0.4")], utf8(metrics(s))).plan();
+    }
+    if (m === "POST" && (path === "/v1/intake/close" || path === "/v1/intake/open")) {
+        const open = path === "/v1/intake/open"; s.accepting.store(open ? 1 : 0);
+        return json(200, JsonValue.object(["accepting"], [JsonValue.boolean(open)])).plan();
+    }
+    if (m === "GET" && path === "/v1/models") {
+        let list: Vec<JsonValue> = [];
+        for (const model of s.config.models) {
+            list.push(JsonValue.object([
+                "id", "operation", "runner", "artifact", "revision", "concurrency", "residency", "ready", "loaded"
+            ],
+                [JsonValue.string(
+                    model.id
+                ), JsonValue.string(
+                    model.operation
+                ), JsonValue.string(
+                    "gizlang"
+                ), JsonValue.null(), JsonValue.null(),
+                    JsonValue.number(1.0),
+                    JsonValue.string("preloaded"),
+                    JsonValue.boolean(true),
+                    JsonValue.boolean(true)]));
+        }
+        return json(200, JsonValue.object(["models"], [JsonValue.array(list)])).plan();
+    }
+    if (m === "POST" && path === "/v1/models/unload") {
+        if (active(s) > 0) { return problem(409, "", "Worker is active.").plan(); }
+        return json(200, JsonValue.object(["unloaded"], [JsonValue.boolean(true)])).plan();
+    }
+    const parts = path.split("/");
+    if (m === "GET" && parts.length === 4 && parts[1] === "files") { return file(s, parts[2], parts[3]).plan(); }
+    if (parts.length >= 4 && parts[1] === "v1" && parts[2] === "jobs") {
+        const id = parts[3];
+        if (m === "GET" && parts.length === 4) { return found(s, id, ""); }
+        if (m === "DELETE" && parts.length === 4) { return found(s, id, "cancel"); }
+        if (m === "POST" && parts.length === 5 && parts[4] === "ack") { return found(s, id, "ack"); }
+    }
+    return problem(404, "", "Not Found").plan();
+}
+/** Jobs queued or processing. */
+function active(s: State): i64 {
+    const jobs = s.jobs.load(); let n = 0;
+    for (const r of jobs) { if (!finished(r)) { n += 1; } }
+    return n;
+}
+function queue(s: State): JsonValue {
+    const jobs = s.jobs.load();
+    let processing = 0; let pending = 0; let delivery = 0; let oldest = 0;
+    for (const r of jobs) {
+        if (r.status === "processing") { processing += 1; }
+        if (r.status === "queued") { pending += 1; if (oldest === 0 || r.created < oldest) { oldest = r.created; } }
+        if (finished(r) && !r.acknowledged) { delivery += 1; }
+    }
+    const open = s.accepting.load() === 1;
+    let ids: Vec<string> = []; for (const model of s.config.models) { ids.push(model.id); }
+    return JsonValue.object([
+        "ready",
+        "accepting",
+        "readyModels",
+        "loadedModels",
+        "active",
+        "pending",
+        "capacity",
+        "deliveryPending",
+        "oldestPendingAt"
+    ],
+        [JsonValue.boolean(
+            open
+        ), JsonValue.boolean(
+            open
+        ), Json.strings(
+            ids
+        ), Json.strings(
+            ids
+        ), JsonValue.number(
+            f64(processing)
+        ), JsonValue.number(
+            f64(pending)
+        ),
+            JsonValue.number(f64(s.config.capacity)), JsonValue.number(f64(delivery)), seconds(oldest)]);
+}
+/** The Prometheus text of the worker (ml/worker's names). */
+function metrics(s: State): string {
+    const q = queue(s); const model = s.config.models.length > 0 ? s.config.models[0].id : "";
+    const n = (key: string): i64 => { return i64(q.field(key).numberOr(0.0)); };
+    let lines = [
+        "# TYPE ml_service_worker_ready gauge", `ml_service_worker_ready ${q.field("ready").booleanOr(false) ? 1 : 0}`,
+        "# TYPE ml_service_queue_active gauge", `ml_service_queue_active ${n("active")}`,
+        "# TYPE ml_service_queue_pending gauge", `ml_service_queue_pending ${n("pending")}`,
+        "# TYPE ml_service_queue_capacity gauge", `ml_service_queue_capacity ${n("capacity")}`,
+        "# TYPE ml_service_jobs_total counter",
+        `ml_service_jobs_total{model="${model}",status="completed"} ${s.done.load()}`,
+        `ml_service_jobs_total{model="${model}",status="failed"} ${s.failed.load()}`,
+        `ml_service_jobs_total{model="${model}",status="aborted"} ${s.aborted.load()}`,
+        "# TYPE ml_service_job_duration_seconds summary",
+        `ml_service_job_duration_seconds_sum{model="${model}",operation="${s.config.models.length > 0 ? s.config.models[0].operation : ""}"} ${f64(s.busyMs.load()) / 1000.0}`,
+        `ml_service_job_duration_seconds_count{model="${model}",operation="${s.config.models.length > 0 ? s.config.models[0].operation : ""}"} ${s.done.load() + s.failed.load() + s.aborted.load()}`,
+        "# TYPE ml_service_model_loaded gauge"
+    ];
+    for (const m of s.config.models) { lines.push(`ml_service_model_loaded{model="${m.id}"} 1`); }
+    return `${lines.join("\n")}\n`;
+}
+/** Job `id` read, cancelled ("cancel") or acknowledged ("ack"). */
+function found(s: State, id: string, action: string): Http.ReplyPlan {
+    let jobs = taken(s); let at = -1;
+    for (const i of range(0, jobs.length)) { if (jobs[i].id === id) { at = i; } }
+    if (at < 0) {
+        put(s, jobs);
+        if (action === "ack") {
+            return json(
+                200, JsonValue.object(["id", "status"], [JsonValue.string(id), JsonValue.string("acknowledged")])
+            ).plan();
+        }
+        return problem(404, "", "Job not found.").plan();
+    }
+    let reply = json(200, view(jobs[at], s.sys.time()));
+    if (action === "cancel") {
+        if (finished(jobs[at])) { reply = problem(409, "", "Job cannot be cancelled."); }
+        else {
+            jobs[at].cancel = true;
+            if (jobs[at].status === "queued") {
+                jobs[at].status = "aborted";
+                jobs[at].stage = "aborted";
+                jobs[at].completed = s.sys.time();
+                s.aborted.fetchAdd(1);
+            }
+            persist(s.sys, s.config.state, jobs[at]);
+            reply = json(200, view(jobs[at], s.sys.time()));
+        }
+    }
+    if (action === "ack") {
+        if (!finished(jobs[at])) { reply = problem(409, "", "Only terminal jobs can be acknowledged."); }
+        else {
+            jobs[at].acknowledged = true; reply = json(200, view(jobs[at], s.sys.time()));
+            void s.sys.removeTree(`${s.config.state}/${id}`);
+            let rest: Vec<Record> = [];
+            for (const i of range(0, jobs.length)) { if (i !== at) { rest.push(jobs[i]); } }
+            jobs = rest;
+        }
+    }
+    put(s, jobs);
+    return reply.plan();
+}
+/** Output `name` of job `id`. */
+function file(s: State, id: string, name: string): Http.Response {
+    if (id.includes("..") || name.includes("..") || name === "job.json" || name.startsWith("input")) {
+        return problem(404, "", "File not found.");
+    }
+    match (s.sys.readFile(`${s.config.state}/${id}/${name}`)) {
+        Result.ok(b) => {
+            return { status: 200, headers: [Http.Header("content-type", Http.mimeType(name))], body: b };
+        }
+        Result.err(e) => { return problem(404, "", "File not found."); }
+    }
+}
+/** POST /v1/jobs: the request (JSON, or a form whose files stream to disk), then the job, after waitMs at most. */
+function submit(s: State, exchange: mut Http.Exchange): bool throws Http.HttpError {
+    const wait = parseMs(Http.query(exchange.request));
+    const kind = (Http.header(exchange.request.headers, "content-type") ?? "").toLowerCase();
+    const upload = `${s.config.state}/upload-${hexEncode(randomBytes(8))}`;
+    let request = JsonValue.null(); let files = new Map<string, Vec<string>>();
+    if (kind.startsWith("application/json")) {
+        const whole = try exchange.whole();
+        match (Json.parse(string(whole.body))) {
+            Result.ok(j) => { request = j; }
+            Result.err(e) => { return exchange.send(problem(400, "", "Invalid worker request.")); }
+        }
+    } else if (kind.startsWith("multipart/form-data")) {
+        void s.sys.makeDirectories(upload);
+        let parser = try exchange.multipart(
+            { parts: 1000, head: 8192, field: 16777216, file: MOST_INPUT, total: MOST_INPUT }
+        );
+        let name = ""; let path = ""; let field = b""; let received = 0;
+        while (true) {
+            const events = try exchange.parts(parser);
+            if (events !== undefined) {
+                for (const ev of events) {
+                    match (ev) {
+                        Http.PartEvent.start(part) => {
+                            name = part.name; field = b"";
+                            if (name !== "request") {
+                                const filename = part.filename ?? name; const dot = filename.lastIndexOf(".");
+                                path = `${upload}/upload-${files.size}${dot > 0 ? filename.slice(dot, filename.length) : ""}`;
+                                files.set(name, [filename, part.contentType, path]);
+                            }
+                        }
+                        Http.PartEvent.data(piece) => {
+                            received += piece.length;
+                            if (name === "request") { field += piece; } else { void s.sys.appendFile(path, piece); }
+                        }
+                        Http.PartEvent.end() => {
+                            if (name === "request") {
+                                match (Json.parse(string(field))) {
+                                    Result.ok(j) => { request = j; }
+                                    Result.err(e) => {}
+                                }
+                            }
+                            name = "";
+                        }
+                    }
+                }
+            } else { break; }
+        }
+    } else {
+        return exchange.send(problem(415, "", "Worker jobs require JSON or multipart form data."));
+    }
+    const operation = request.field("operation").text(); const model = request.field("model").text();
+    if (operation === "" || model === "") {
+        void s.sys.removeTree(upload);
+        return exchange.send(problem(400, "", "Invalid worker request."));
+    }
+    let known = false;
+    for (const m of s.config.models) {
+        if (m.id !== model) { continue; }
+        known = true;
+        if (m.operation !== operation) {
+            void s.sys.removeTree(upload);
+            return exchange.send(problem(400, "", `Model ${model} supports ${m.operation}, not ${operation}.`));
+        }
+    }
+    if (!known) {
+        void s.sys.removeTree(upload);
+        return exchange.send(problem(400, "", `Unsupported model: ${model}`));
+    }
+    const key = request.field("idempotencyKey").text();
+    const id = key !== "" ? hexEncode(
+        sha256(utf8(`${model}\u0000${operation}\u0000${key}`))
+    ).slice(
+        0, 32
+    ): hexEncode(
+        randomBytes(16)
+    );
+    // The files the input names, now in the job's folder.
+    let missing = "";
+    const input = resolved(request.field("input"), files, `${s.config.state}/${id}`, missing);
+    if (missing !== "") {
+        void s.sys.removeTree(upload);
+        return exchange.send(problem(400, "", `Missing input file: ${missing}`));
+    }
+    let jobs = taken(s);
+    for (const r of jobs) {
+        if (r.id === id) {
+            put(s, jobs);
+            void s.sys.removeTree(upload);
+            return exchange.send(json(202, view(r, s.sys.time())));
+        }
+    }
+    let refused = Http.Response(0, [], b"");
+    if (s.accepting.load() !== 1) { refused = problem(503, "", "Worker intake is closed."); }
+    else {
+        let held = 0; for (const r of jobs) { if (!finished(r)) { held += 1; } }
+        if (held >= s.config.capacity) { refused = problem(429, WORKER_BUSY, "Worker has no available capacity."); }
+    }
+    if (refused.status !== 0) { put(s, jobs); void s.sys.removeTree(upload); return exchange.send(refused); }
+    void s.sys.makeDirectories(`${s.config.state}/${id}`);
+    for (const name of files.keys()) {
+        const f = files.get(name)!;
+        void s.sys.rename(f[2], `${s.config.state}/${id}/${inputName(f[2])}`);
+    }
+    void s.sys.removeTree(upload);
+    const r: Record = { id: id, operation: operation, model: model, input: Json.stringify(
+        input
+    ), status: "queued", stage: "queued", step: 0, total: 0, remaining: 0.0,
+        output: [],
+        error: "",
+        code: "",
+        errorStatus: 0,
+        created: s.sys.time(),
+        started: 0,
+        completed: 0,
+        acknowledged: false,
+        cancel: false };
+    jobs.push(r); persist(s.sys, s.config.state, r);
+    put(s, jobs);
+    Task.trySend(s.wake, 0);
+    // Wait for the job to end, waitMs at most (30 s at most).
+    const until = Task.now() + Math_min(wait, 30000);
+    let last = r;
+    while (true) {
+        const now = s.jobs.load();
+        for (const x of now) { if (x.id === id) { last = x; } }
+        if (finished(last) || Task.now() >= until) { break; }
+        Task.sleep(50);
+    }
+    return exchange.send(json(202, view(last, s.sys.time())));
+}
+function Math_min(a: i64, b: i64): i64 { return a < b ? a : b; }
+function parseMs(q: Result<Http.Params, Http.HttpError>): i64 {
+    match (q) { Result.ok(p) => { return parseInteger(p.get("waitMs")); } Result.err(e) => { return 0; } }
+}
+function parseInteger(text: string): i64 {
+    let v = 0; for (const c of utf8(text)) { if (c < 48u || c > 57u) { return 0; } v = v * 10 + i64(c) - 48; } return v;
+}
+/** `input` with each {"$file": field} replaced by {"$inputFile": {name, contentType, path}} of its file in `dir`. */
+function resolved(input: JsonValue, files: Map<string, Vec<string>>, dir: string, missing: mut string): JsonValue {
+    match (input) {
+        JsonValue.object(keys, values) => {
+            if (keys.length === 1 && keys[0] === "$file") {
+                const f = files.get(values[0].text());
+                if (f !== undefined) {
+                    const path = `${dir}/${inputName(f[2])}`;
+                    return JsonValue.object(
+                        ["$inputFile"],
+                        [
+                            JsonValue.object(
+                                ["name", "contentType", "path"],
+                                [JsonValue.string(f[0]), JsonValue.string(f[1]), JsonValue.string(path)]
+                            )
+                        ]
+                    );
+                } else { missing = values[0].text(); return JsonValue.null(); }
+            }
+            let out: Vec<JsonValue> = []; for (const v of values) { out.push(resolved(v, files, dir, missing)); }
+            return JsonValue.object(keys, out);
+        }
+        JsonValue.array(items) => {
+            let out: Vec<JsonValue> = [];
+            for (const v of items) { out.push(resolved(v, files, dir, missing)); }
+            return JsonValue.array(out);
+        }
+        JsonValue.null() => { return input; }
+        JsonValue.boolean(b) => { return input; }
+        JsonValue.number(n) => { return input; }
+        JsonValue.string(t) => { return input; }
+    }
+}
+/** The name in a job's folder of an upload at `path` (upload-N.ext there: input-N.ext). */
+function inputName(path: string): string {
+    const base = path.slice(path.lastIndexOf("/") + 8, path.length);
+    return `input-${base}`;
+}
+/** The path of an input file ({"$inputFile": {...}}) of a job's input; none for any other value. */
+export function inputPath(value: JsonValue): Option<string> {
+    const f = value.get("$inputFile");
+    if (f !== undefined) { return f.field("path").text(); } else { return undefined; }
+}

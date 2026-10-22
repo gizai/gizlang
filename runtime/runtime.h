@@ -1,0 +1,117 @@
+#ifndef GIZLANG_NATIVE_RUNTIME_V1_H
+#define GIZLANG_NATIVE_RUNTIME_V1_H
+#include "memory.h"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+#define GIZLANG_ABI_ASSERT static_assert
+#define GIZLANG_ALIGNOF alignof
+#else
+#define GIZLANG_ABI_ASSERT _Static_assert
+#define GIZLANG_ALIGNOF _Alignof
+#endif
+
+/* An owned string, bytes or Vec value. A nonzero address points at data that
+ * follows a Gizlang_BufferHeader; address 0 is the empty value. */
+typedef struct { uint64_t address; int64_t length; } Gizlang_OwnedSlice;
+/* count > 0 is the number of owners (generated code updates it); count < 0
+ * marks an immortal buffer that is never freed (literals, host input). */
+typedef struct { int64_t count; int64_t capacity; } Gizlang_BufferHeader;
+struct Gizlang_WorldServices;
+/* The call context. Generated code reads grants (word 0), stack_floor
+ * (word 2, gizlang_stack_floor: a cyclic function faults with 9 when its frame
+ * is below it) and memory_remaining (word 4); word 3 points at the
+ * task scheduler of a process call (runtime/task.h), zero elsewhere. A
+ * function leaving with a fault adds its name and line to the trace (words 6-40,
+ * compiler/llvm.giz emitExit), so it holds the faulting call path, innermost
+ * first; a task's frames are dropped when it ends (runtime/task.c). */
+enum { GIZLANG_TRACE = 16 };
+enum { GIZLANG_TRACE_ARGUMENTS = 6, GIZLANG_TRACE_TEXT_BYTES = 32 };
+enum { GIZLANG_GRANT_CONSOLE = 1 };
+/* Fault codes are part of the generated/native call ABI. Native adapters
+ * report the same codes as generated checks; they do not own another map. */
+enum {
+    GIZLANG_FAULT_INDEX = 1, GIZLANG_FAULT_DIVISION = 2,
+    GIZLANG_FAULT_OVERFLOW = 3, GIZLANG_FAULT_ASSERTION = 4,
+    GIZLANG_FAULT_SHIFT = 5, GIZLANG_FAULT_CONSOLE = 6,
+    GIZLANG_FAULT_ENSURES = 7, GIZLANG_FAULT_STACK = 9, GIZLANG_FAULT_VARIANT = 10,
+    GIZLANG_FAULT_MEMORY = 11, GIZLANG_FAULT_CANCELLED = 12,
+    GIZLANG_FAULT_DEADLOCK = 13, GIZLANG_FAULT_TASK = 14
+};
+typedef struct {
+    /* Ambient authority of this call: GIZLANG_GRANT_* bits. A process main
+     * holds the console; the compiler and library calls hold nothing. */
+    int64_t grants;
+    int64_t reserved1, stack_floor, reserved3;
+    /* Bytes, headers included, that new buffers may still take; runtime fault
+     * R011 when exhausted. Freed buffers return their bytes. */
+    int64_t memory_remaining;
+    /* Bound by the common service-call owner; NULL for unbound scalar calls.
+     * Borrowed for the active call only. This pointer grants no filesystem or
+     * other ambient authority and is never a Gizlang source value. */
+    struct Gizlang_WorldServices *world_services;
+    /* Frames added, and their names (the last word takes those past the
+     * first GIZLANG_TRACE). */
+    int64_t traced;
+    const char *trace[GIZLANG_TRACE + 1];
+    /* The line, within its declaration, each frame failed at; 0 when unknown. */
+    int64_t lines[GIZLANG_TRACE + 1];
+    /* The innermost frame's arguments: `name:t,...` (t is i, u, d, b for
+     * scalars; y bytes, s string, v vector), NULL when it has none; each
+     * one's bits (a scalar) or length, and a string's first 32 bytes. */
+    const char *arguments;
+    int64_t argument_bits[GIZLANG_TRACE_ARGUMENTS];
+    char argument_text[GIZLANG_TRACE_ARGUMENTS][GIZLANG_TRACE_TEXT_BYTES];
+} Gizlang_Context;
+
+GIZLANG_ABI_ASSERT(sizeof(void *) == 8, "Gizlang native ABI requires 64-bit pointers");
+GIZLANG_ABI_ASSERT(sizeof(Gizlang_BufferHeader) == 16, "buffer ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_Context, memory_remaining) == 32, "context ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_Context, world_services) == 40, "context ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_Context, traced) == 48, "context ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_Context, arguments) == 41 * 8, "context ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_Context, argument_text) == 48 * 8, "context ABI mismatch");
+GIZLANG_ABI_ASSERT(sizeof(Gizlang_Context) == 72 * 8, "context ABI mismatch");
+
+/* Borrowed immutable publication of the executing activation. The scheduler
+ * saves it per coroutine; threads and pure workers inherit it explicitly.
+ * Its lifetime is retained by the Live host, independently of the native ABI. */
+extern GIZLANG_TLS void *gizlang_live_generation;
+/* An uncaught thrown string, said after a fault's trace (format.c gizlang_fault_thrown); length -1 when none. */
+enum { GIZLANG_THROWN_BYTES = 256 };
+extern GIZLANG_TLS char gizlang_thrown_text[GIZLANG_THROWN_BYTES];
+extern GIZLANG_TLS int64_t gizlang_thrown_length;
+void *gizlang_live_snapshot(void);
+void *gizlang_live_pin(void);
+void gizlang_live_publish(void *publication);
+/* Publish PUBLICATION only while EXPECTED is published; whether it was. */
+int gizlang_live_replace(void *expected, void *publication);
+/* Set by a deployed live host (runtime/live.c): a named state change that
+ * would lose a field is refused (runtime/state.c), and this withdraws the
+ * generation that asked for it. NULL elsewhere. */
+extern void (*gizlang_live_refuse)(void);
+/* Set by a live host: the number of its newest published generation (runtime/state.c gizlang_live_number). NULL elsewhere. */
+extern int64_t (*gizlang_live_numbering)(void);
+/* Set by a live host: the file that holds the diagnostics of its newest failed build (runtime/state.c gizlang_live_build_error). */
+extern const char *gizlang_live_failure;
+
+/* A context for calls on the calling thread's stack. */
+static inline Gizlang_Context gizlang_context(void) {
+    return (Gizlang_Context){.stack_floor=gizlang_stack_floor(),.memory_remaining=GIZLANG_MEMORY_LIMIT};
+}
+/* A new buffer owned once, charged to the context as generated code does (gizlang_buffer_take).
+ * Returns the data address, or NULL when the budget or the system refuses. */
+static inline void *gizlang_buffer_allocate(Gizlang_Context *ctx,uint64_t bytes) {
+    return ctx?(void *)(uintptr_t)gizlang_buffer_take((int64_t *)ctx,bytes,0):NULL;
+}
+/* Free a buffer this context allocated and no one else owns. */
+static inline void gizlang_buffer_free(Gizlang_Context *ctx,void *data) {
+    if(!data)return;
+    Gizlang_BufferHeader *block=(Gizlang_BufferHeader *)data-1;
+    int64_t total=block->capacity+(int64_t)sizeof(Gizlang_BufferHeader);
+    ctx->memory_remaining+=total;gizlang_block_free(block,(uint64_t)total);
+}
+#endif

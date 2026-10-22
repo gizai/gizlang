@@ -1,0 +1,63 @@
+# Gizlang contributor guide
+
+Rules of this repository for people and coding agents alike. `CLAUDE.md` links to this file. Read only the documents
+your change needs.
+
+## Judgment
+
+- **Know why.** Understand why a change is needed, and let that reason decide what to change and how much to spend.
+- **Subtract first.** Remove or reuse before you add. The same value with less code and fewer features is better. No
+  speculative features, defensive layers, fallbacks or compatibility paths until 1.0. Exception: on-disk formats keep
+  reading their past versions (`tests/storage/formats`).
+- **First principles.** Design from what developers need and from the physical limits, not from what other tools do.
+  Keep an inherited mechanism only when a measurement shows it is the best.
+- **One owner, one copy.** Each decision and fact has one place. Extend the module that owns a subject; never add a
+  parallel module, a second way or a local copy of a general helper (search first).
+- **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
+  input, a profile. Never relax a check to make a failure pass.
+- **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang. When Gizlang lacks something or is slow, fix the
+  language, SDK or compiler with a reproduction rather than working around it.
+
+## Writing
+
+- Code, comments and documents are English, in short, plain sentences.
+- Documents under `docs/` state what is true today. A behavior change comes with its test in `tests/`
+  ([tests/README](tests/README.md)).
+- At easily misread code, one comment line says the intent and what breaks if it changes.
+
+## Where to read
+
+| When working on | Read |
+| --- | --- |
+| Writing Gizlang (differences from TypeScript) | [TYPESCRIPT](docs/TYPESCRIPT.md), then [LANGUAGE](docs/LANGUAGE.md) |
+| Compiler, bootstrap, goldens | [COMPILER](docs/COMPILER.md) |
+| Runtime, memory, tasks, system | [RUNTIME](docs/RUNTIME.md), [MEMORY](docs/MEMORY.md), [SYSTEM](docs/SYSTEM.md) |
+| The command line and tools | [TOOLS](docs/TOOLS.md) |
+| Markup files (`.ghtml`, pages) | [GHTML](docs/GHTML.md) |
+| GizWeb | [WEB-ARCHITECTURE](docs/WEB-ARCHITECTURE.md), [web/README](web/README.md) |
+| GizDB | [DATABASE](docs/DATABASE.md) |
+| Measurements | [PERFORMANCE](docs/PERFORMANCE.md), `bench/*/README.md` |
+
+## Commands
+
+```sh
+bin/giz bootstrap                  # build the compiler from its seed (after each change of compiler/)
+bin/giz check FILE.giz             # errors with source lines, then the tests the edit affects
+bin/giz test FILE.test.giz         # the tests of one file
+bin/giz test NAME                  # the cases and suites under tests/NAME
+bin/giz FILE.giz ARG...            # run a script
+bin/giz fmt FILE.giz               # lay out FILE; --check lists and changes nothing
+```
+
+- Edit, `check` while you edit, then run the tests of the changed paths once. CI runs the rest.
+- `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. `bin/giz` re-embeds the SDK module names
+  (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
+  Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
+- A new `.giz` file, and one that was laid out, stays laid out (`bin/giz fmt`).
+
+## Commits and pull requests
+
+- Commit sources, tests, expected outputs and docs only. Builds, caches and raw measurements stay out of git.
+- A subject is at most 72 characters; the body says the rest. Sign off every commit (`git commit -s`, the DCO).
+- A change that users see carries a `Changelog: TEXT` line (one line of Markdown) for the release notes.
+- One pull request is one change. Keep unrelated cleanup out of it.

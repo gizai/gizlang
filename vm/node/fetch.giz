@@ -1,0 +1,424 @@
+// The global dispatcher of Node's fetch (lib/internal/deps/undici: fetch, and EventSource and WebSocket over it).
+// undici's own Agent reads responses with llhttp compiled to WebAssembly, which this engine does not run. The realm
+// defines globalThis[Symbol.for("undici.globalDispatcher.1")] before undici loads, and undici keeps a dispatcher it
+// finds there. It is a thin adapter onto gizlang:tls's pool (http and https, keep-alive): a task runs each exchange and
+// posts its head, body pieces and end to the loop, which calls undici's handler: onConnect(abort), onHeaders(status,
+// rawHeaders, resume, statusText), onData(chunk), onComplete(trailers) and onError(error), as undici's Client calls
+// them. Backpressure is not passed on: a paused handler's pieces wait in the loop's queue.
+import {Result, Option} from "gizlang:core";
+import {System} from "gizlang:system";
+import * as Task from "gizlang:task";
+import * as Memory from "gizlang:memory";
+import * as Text from "gizlang:text";
+import * as JS from "host";
+import * as Http from "gizlang:http";
+import * as Tls from "gizlang:tls";
+import * as Common from "node_common";
+import {arg, str, int, getName, textOf} from "node_common";
+
+// The events of one exchange (IoEvent.n); IoEvent.kind is the exchange's index.
+const EV_HEAD = 0; // data: the status, the reason, then a name line and a value line per header
+const EV_DATA = 1; // data: a piece of the body
+const EV_END = 2;
+const EV_ERROR = 3; // data: the libuv code (decimal, 0 for none), then the message
+
+/** One dispatched request. HANDLER and ITERATOR (a request body still being read) are rooted while it runs. ENDED once
+ * the handler had its last call (onComplete or onError); the index is free again at the task's last event. GEN tells
+ * this request from a later one at its index: fetch may call an abort long after its request ended. */
+type Exchange = {
+    gen: i64;
+    handler: JS.JsValue;
+    iterator: JS.JsValue;
+    url: Http.Url;
+    method: string;
+    headers: Vec<Http.Header>;
+    body: bytes; ended: bool; running: bool; };
+type Fetch = {
+    exchanges: Vec<Exchange>;
+    spare: Vec<i64>;
+    spares: i64;
+    target: i64;
+    pool: Option<Http.Pool>;
+    gens: i64;
+};
+
+/** Defines the global dispatcher in HEAP's realm. */
+export function install(heap: mut JS.Heap, sys: System): Result<bool, string> {
+    const st = try Common.newState(heap);
+    const f = Memory.create<Fetch>({ exchanges: [], spare: [], spares: 0, target: -1, pool: undefined, gens: 0 });
+    JS.addRoots(heap, (): Vec<JS.JsValue> => {
+        let out: Vec<JS.JsValue> = [];
+        for (const e of Memory.load(f).exchanges) { out.push(e.handler); out.push(e.iterator); }
+        return out;
+    });
+    const target = JS.ioTarget(heap, (h: mut JS.Heap, at: i64, kind: i64, data: bytes): Result<JS.JsValue, string> => {
+        return event(h, st, f, at, kind, data);
+    });
+    Memory.update(f, (s: mut Fetch) => { s.target = target; return 0; });
+    const dispatcher = JS.newPlain(heap);
+    const dispatchFn = JS.nativeMethod(heap, dispatcher, "dispatch", 2, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return dispatch(h, sys, st, f, arg(args, 0), arg(args, 1));
+    });
+    // close() and destroy() end nothing in flight here (the pool's idle connections close with the program).
+    for (const word of ["close", "destroy"]) {
+        const made = JS.nativeMethod(heap, dispatcher, word, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            const promiseCtor = try JS.globalLookup(h, JS.key(h, "Promise"));
+            const resolveFn = try getName(h, promiseCtor, "resolve");
+            return JS.call(h, resolveFn, promiseCtor, []);
+        });
+    }
+    const global = JS.globalThisValue(heap);
+    const symbolCtor = try JS.globalLookup(heap, JS.key(heap, "Symbol"));
+    const forFn = try getName(heap, symbolCtor, "for");
+    const slotName = str(heap, "undici.globalDispatcher.1");
+    const slot = try JS.call(heap, forFn, symbolCtor, [slotName]);
+    const defined = try JS.defineData(heap, global, slot, dispatcher);
+    return Result.ok(true);
+}
+
+/** dispatch(opts, handler): starts the request OPTS ({origin, path, method, headers, body, upgrade}); true. */
+function dispatch(
+    h: mut JS.Heap, sys: System, st: Ref<Common.State>, f: Ref<Fetch>, opts: JS.JsValue, handler: JS.JsValue
+): Result<JS.JsValue, string> {
+    if (JS.tag(opts) !== JS.OBJECT || JS.tag(handler) !== JS.OBJECT) {
+        return Common.typeError("dispatch(opts, handler) takes two objects");
+    }
+    const originValue = try getName(h, opts, "origin");
+    const origin = try textOf(h, originValue);
+    const pathValue = try getName(h, opts, "path");
+    const path = try textOf(h, pathValue);
+    let verb = "GET";
+    const given = try getName(h, opts, "method");
+    if (!JS.isNullish(given)) { verb = try textOf(h, given); }
+    const headerValue = try getName(h, opts, "headers");
+    const headers = try headerList(h, headerValue);
+    const at = place(f, handler);
+    JS.ioRef(h, 1);
+    try connect(h, f, at);
+    if (ended(f, at)) { return finished(h, f, at); }
+    const upgrade = try getName(h, opts, "upgrade");
+    if (JS.toBoolean(h, upgrade)) {
+        const protocol = try textOf(h, upgrade);
+        try fail(h, st, f, at, 0, `upgrade (${protocol}) is not supported by this fetch`);
+        return finished(h, f, at);
+    }
+    const parsed = Http.url(origin + path);
+    if (parsed === undefined) { try fail(h, st, f, at, 0, `invalid URL ${origin}${path}`); return finished(h, f, at); }
+    const method = verb;
+    Memory.update(f, (s: mut Fetch) => {
+        s.exchanges[at].url = parsed!;
+        s.exchanges[at].method = method;
+        s.exchanges[at].headers = headers;
+        return 0;
+    });
+    const body = try getName(h, opts, "body");
+    if (JS.isNullish(body)) { start(h, sys, f, at); return JS.ok(JS.booleanValue(true)); }
+    if (JS.tag(body) === JS.STRING) {
+        const data = JS.utf8Bytes(h, body);
+        try collected(h, f, at, data);
+        start(h, sys, f, at);
+        return JS.ok(JS.booleanValue(true));
+    }
+    match (JS.bufferSourceBytes(h, body)) {
+        Result.ok(data) => { try collected(h, f, at, data); start(h, sys, f, at); return JS.ok(JS.booleanValue(true)); }
+        Result.err(e) => {}
+    }
+    // fetch's body: an async iterable of Uint8Arrays (undici's Client reads an iterable alike).
+    const symbolCtor = try JS.globalLookup(h, JS.key(h, "Symbol"));
+    const asyncKey = try getName(h, symbolCtor, "asyncIterator");
+    let iterate = try JS.get(h, body, asyncKey);
+    if (!JS.isCallable(h, iterate)) {
+        const syncKey = try getName(h, symbolCtor, "iterator");
+        iterate = try JS.get(h, body, syncKey);
+    }
+    if (!JS.isCallable(h, iterate)) {
+        try fail(h, st, f, at, 0, "the request body is not a string, buffer or iterable");
+        return finished(h, f, at);
+    }
+    const iterator = try JS.call(h, iterate, body, []);
+    Memory.update(f, (s: mut Fetch) => { s.exchanges[at].iterator = iterator; return 0; });
+    try pull(h, sys, st, f, at);
+    return JS.ok(JS.booleanValue(true));
+}
+
+/** Reads the next piece of exchange AT's request body: its iterator's next(), then a step for its result. */
+function pull(h: mut JS.Heap, sys: System, st: Ref<Common.State>, f: Ref<Fetch>, at: i64): Result<bool, string> {
+    const iterator = Memory.load(f).exchanges[at].iterator;
+    const next = try getName(h, iterator, "next");
+    const result = try JS.call(h, next, iterator, []);
+    const holder = JS.newPlain(h);
+    const onStep = JS.nativeMethod(h, holder, "step", 1, (
+        h2: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        try step(h2, sys, st, f, at, arg(args, 0));
+        return JS.ok(JS.undefinedValue());
+    });
+    const onFail = JS.nativeMethod(h, holder, "fail", 1, (
+        h2: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        if (!ended(f, at)) { try handlerError(h2, f, at, arg(args, 0)); }
+        return finished(h2, f, at);
+    });
+    // A sync iterator's result is the record itself; a promise (or thenable) settles into it.
+    const then = try JS.get(h, result, JS.key(h, "then"));
+    if (JS.isCallable(h, then)) {
+        const chained = try JS.call(h, then, result, [onStep, onFail]);
+        return Result.ok(true);
+    }
+    try step(h, sys, st, f, at, result);
+    return Result.ok(true);
+}
+/** One iterator result RESULT of exchange AT's body: its bytes kept and the next pulled, or at its end the request sent. */
+function step(
+    h: mut JS.Heap, sys: System, st: Ref<Common.State>, f: Ref<Fetch>, at: i64, result: JS.JsValue
+): Result<bool, string> {
+    if (ended(f, at)) { const done = try finished(h, f, at); return Result.ok(true); }
+    if (JS.tag(result) !== JS.OBJECT) {
+        try fail(h, st, f, at, 0, "a request body iterator gave a non-object result");
+        const done = try finished(h, f, at);
+        return Result.ok(true);
+    }
+    const doneValue = try getName(h, result, "done");
+    if (JS.toBoolean(h, doneValue)) {
+        Memory.update(f, (s: mut Fetch) => { s.exchanges[at].iterator = JS.undefinedValue(); return 0; });
+        start(h, sys, f, at);
+        return Result.ok(true);
+    }
+    const value = try getName(h, result, "value");
+    let data = b"";
+    if (JS.tag(value) === JS.STRING) { data = JS.utf8Bytes(h, value); }
+    else {
+        match (JS.bufferSourceBytes(h, value)) {
+            Result.ok(b) => { data = b; }
+            Result.err(e) => {
+                try fail(h, st, f, at, 0, "a request body piece is not a string or buffer");
+                const done = try finished(h, f, at);
+                return Result.ok(true);
+            }
+        }
+    }
+    try collected(h, f, at, data);
+    return pull(h, sys, st, f, at);
+}
+function collected(h: mut JS.Heap, f: Ref<Fetch>, at: i64, data: bytes): Result<bool, string> {
+    Memory.update(f, (s: mut Fetch) => { s.exchanges[at].body += data; return 0; });
+    return Result.ok(true);
+}
+
+/** Runs exchange AT on a task: the request through the pool, then its response posted to the loop piece by piece. */
+function start(h: mut JS.Heap, sys: System, f: Ref<Fetch>, at: i64): void {
+    if (Memory.load(f).pool === undefined) {
+        const made = Tls.pool(sys, Http.poolDefaults());
+        Memory.update(f, (s: mut Fetch) => { s.pool = made; return 0; });
+    }
+    const pool = Memory.load(f).pool!;
+    const e = Memory.load(f).exchanges[at];
+    Memory.update(f, (s: mut Fetch) => { s.exchanges[at].running = true; s.exchanges[at].body = b""; return 0; });
+    const events = JS.ioPort(h);
+    const to = Memory.load(f).target;
+    const url = e.url;
+    const request = Http.Request(e.method, url.target, e.headers, e.body);
+    Task.spawn(() => {
+        match (pool.open(url.origin(), request)) {
+            Result.ok(opened) => {
+                let incoming = opened;
+                let head = `${incoming.status}\n${incoming.reason}\n`;
+                for (const x of incoming.headers) { head = `${head}${x.name}\n${x.value}\n`; }
+                const sentHead = JS.post(events, JS.IoEvent(to, at, EV_HEAD, utf8(head)));
+                let reading = true;
+                while (reading) {
+                    match (incoming.next()) {
+                        Result.ok(piece) => {
+                            match (piece) {
+                                Option.some(data) => {
+                                    const sent = JS.post(events, JS.IoEvent(to, at, EV_DATA, data));
+                                }
+                                Option.none() => {
+                                    reading = false;
+                                    const sent = JS.post(events, JS.IoEvent(to, at, EV_END, b""));
+                                }
+                            }
+                        }
+                        Result.err(error) => {
+                            reading = false;
+                            const sent = JS.post(
+                                events, JS.IoEvent(to, at, EV_ERROR, utf8(`${error.code}\n${error.message}`))
+                            );
+                        }
+                    }
+                }
+            }
+            Result.err(error) => {
+                const sent = JS.post(events, JS.IoEvent(to, at, EV_ERROR, utf8(`${error.code}\n${error.message}`)));
+            }
+        }
+        return 0;
+    });
+}
+
+/** The loop's call for event KIND of exchange AT with DATA. */
+function event(
+    h: mut JS.Heap, st: Ref<Common.State>, f: Ref<Fetch>, at: i64, kind: i64, data: bytes
+): Result<JS.JsValue, string> {
+    const last = kind === EV_END || kind === EV_ERROR;
+    if (last) { Memory.update(f, (s: mut Fetch) => { s.exchanges[at].running = false; return 0; }); }
+    if (ended(f, at)) {
+        if (last) { return finished(h, f, at); }
+        return JS.ok(JS.undefinedValue());
+    }
+    const handler = Memory.load(f).exchanges[at].handler;
+    let outcome: Result<bool, string> = Result.ok(true);
+    if (kind === EV_HEAD) { outcome = headers(h, st, f, at, handler, string(data)); }
+    else if (kind === EV_DATA) {
+        const chunk = try Common.newBuffer(h, st, data);
+        outcome = handlerCall(h, handler, "onData", [chunk]);
+    }
+    else if (kind === EV_END) {
+        Memory.update(f, (s: mut Fetch) => { s.exchanges[at].ended = true; return 0; });
+        const trailers = JS.newArray(h, []);
+        outcome = handlerCall(h, handler, "onComplete", [trailers]);
+    }
+    else {
+        const text = string(data);
+        const cut = text.indexOf("\n");
+        const code = Text.parseI64(text.slice(0, cut)).valueOr(0);
+        try fail(h, st, f, at, code, text.slice(cut + 1, text.length));
+    }
+    // A handler that throws ends its request with that error, as undici's Client does.
+    match (outcome) {
+        Result.ok(fine) => {}
+        Result.err(message) => {
+            if (!ended(f, at)) { const thrown = JS.caught(h, message); try handlerError(h, f, at, thrown); }
+        }
+    }
+    if (last) { return finished(h, f, at); }
+    return JS.ok(JS.undefinedValue());
+}
+/** onResponseStarted() then onHeaders(status, rawHeaders, resume, statusText) from the head HEAD. */
+function headers(
+    h: mut JS.Heap, st: Ref<Common.State>, f: Ref<Fetch>, at: i64, handler: JS.JsValue, head: string
+): Result<bool, string> {
+    const lines = head.split("\n");
+    const status = Text.parseI64(lines[0]).valueOr(0);
+    let raw: Vec<JS.JsValue> = [];
+    let k = 2;
+    while (k + 1 < lines.length) {
+        const field = try Common.newBuffer(h, st, utf8(lines[k]));
+        const value = try Common.newBuffer(h, st, utf8(lines[k + 1]));
+        raw.push(field);
+        raw.push(value);
+        k = k + 2;
+    }
+    const started = try handlerCall(h, handler, "onResponseStarted", []);
+    const holder = JS.newPlain(h);
+    const resume = JS.nativeMethod(h, holder, "resume", 0, (
+        h2: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(JS.undefinedValue());
+    });
+    const list = JS.newArray(h, raw);
+    const reason = JS.textString(h, lines[1]);
+    return handlerCall(h, handler, "onHeaders", [int(status), list, resume, reason]);
+}
+/** onConnect(abort): abort(error) ends the exchange with onError(error), once. */
+function connect(h: mut JS.Heap, f: Ref<Fetch>, at: i64): Result<bool, string> {
+    const handler = Memory.load(f).exchanges[at].handler;
+    const gen = Memory.load(f).exchanges[at].gen;
+    const holder = JS.newPlain(h);
+    const abort = JS.nativeMethod(h, holder, "abort", 1, (
+        h2: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        if (Memory.load(f).exchanges[at].gen === gen && !ended(f, at)) { try handlerError(h2, f, at, arg(args, 0)); }
+        return JS.ok(JS.undefinedValue());
+    });
+    return handlerCall(h, handler, "onConnect", [abort]);
+}
+/** Ends exchange AT with a Node-style network error: libuv CODE's (ECONNREFUSED, ...) when it has one. */
+function fail(
+    h: mut JS.Heap, st: Ref<Common.State>, f: Ref<Fetch>, at: i64, code: i64, message: string
+): Result<bool, string> {
+    let err = JS.undefinedValue();
+    if (code < 0) { err = try Common.uvException(h, st, Common.uv(code, "connect", "")); }
+    else { err = try Common.codedError(h, "Error", "UND_ERR_SOCKET", message); }
+    return handlerError(h, f, at, err);
+}
+/** onError(ERR) as exchange AT's last handler call. */
+function handlerError(h: mut JS.Heap, f: Ref<Fetch>, at: i64, err: JS.JsValue): Result<bool, string> {
+    const handler = Memory.load(f).exchanges[at].handler;
+    Memory.update(f, (s: mut Fetch) => { s.exchanges[at].ended = true; return 0; });
+    return handlerCall(h, handler, "onError", [err]);
+}
+/** HANDLER.NAME(...ARGS) when it has that method; true when it has none. */
+function handlerCall(h: mut JS.Heap, handler: JS.JsValue, name: string, args: Vec<JS.JsValue>): Result<bool, string> {
+    const member = try getName(h, handler, name);
+    if (!JS.isCallable(h, member)) { return Result.ok(true); }
+    const r = try JS.call(h, member, handler, args);
+    return Result.ok(true);
+}
+
+/** HEADERS as undici gives them (an object of names to values, or a flat [name, value, ...] list) as SDK headers. */
+function headerList(h: mut JS.Heap, value: JS.JsValue): Result<Vec<Http.Header>, string> {
+    let out: Vec<Http.Header> = [];
+    if (JS.tag(value) !== JS.OBJECT) { return Result.ok(out); }
+    if (JS.isArrayValue(h, value)) {
+        const list = try JS.listOf(h, value);
+        let k = 0;
+        while (k + 1 < list.length) {
+            const field = try textOf(h, list[k]);
+            const text = try textOf(h, list[k + 1]);
+            out.push(Http.Header(field, text));
+            k = k + 2;
+        }
+        return Result.ok(out);
+    }
+    for (const k of JS.ownKeys(h, value)) {
+        if (JS.tag(k) !== JS.STRING) { continue; }
+        const v = try JS.get(h, value, k);
+        if (JS.isNullish(v)) { continue; }
+        const name = try textOf(h, k);
+        if (JS.isArrayValue(h, v)) {
+            const items = try JS.listOf(h, v);
+            for (const item of items) { const text = try textOf(h, item); out.push(Http.Header(name, text)); }
+        }
+        else { const text = try textOf(h, v); out.push(Http.Header(name, text)); }
+    }
+    return Result.ok(out);
+}
+
+/** A new exchange for HANDLER: its index. */
+function place(f: Ref<Fetch>, handler: JS.JsValue): i64 {
+    const gen = Memory.load(f).gens + 1;
+    const fresh = Exchange(gen, handler, JS.undefinedValue(), Http.Url(false, "", 0, ""), "GET", [], b"", false, false);
+    const n = Memory.load(f);
+    let at = n.exchanges.length;
+    if (n.spares > 0) { at = n.spare[n.spares - 1]; }
+    const chosen = at;
+    Memory.update(f, (s: mut Fetch) => {
+        s.gens = gen;
+        if (s.spares > 0) { s.spares -= 1; s.exchanges[chosen] = fresh; } else { s.exchanges.push(fresh); }
+        return 0;
+    });
+    return at;
+}
+function ended(f: Ref<Fetch>, at: i64): bool { return Memory.load(f).exchanges[at].ended; }
+/** Frees exchange AT when it ended and no task still posts its events; true. */
+function finished(h: mut JS.Heap, f: Ref<Fetch>, at: i64): Result<JS.JsValue, string> {
+    const e = Memory.load(f).exchanges[at];
+    if (!e.ended || e.running || JS.tag(e.handler) !== JS.OBJECT) { return JS.ok(JS.booleanValue(true)); }
+    JS.ioRef(h, -1);
+    Memory.update(f, (s: mut Fetch) => {
+        s.exchanges[
+            at
+        ] = Exchange(
+            0, JS.undefinedValue(), JS.undefinedValue(), Http.Url(false, "", 0, ""), "GET", [], b"", true, false
+        );
+        if (s.spares < s.spare.length) { s.spare[s.spares] = at; } else { s.spare.push(at); }
+        s.spares += 1;
+        return 0;
+    });
+    return JS.ok(JS.booleanValue(true));
+}

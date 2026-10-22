@@ -1,0 +1,29 @@
+/* Console output for generated code (value text, UTF-8 validation and search are format.c; base64 is base64.c). */
+#include "runtime.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include "win32.h"
+#endif
+
+/* A reader that closed the console (`gizstack work list | head -1`) ends the program as SIGPIPE ends a
+ * Unix filter: no fault (R006 was printed for every such pipe). Other write errors stay R006. */
+static int32_t console_failed(void) {
+    if (errno != EPIPE) return GIZLANG_FAULT_CONSOLE;
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_DFL);
+    raise(SIGPIPE);
+#endif
+    _exit(128 + SIGPIPE);
+}
+/* A line on standard output (STREAM 1, print) or standard error (2, printError). */
+int32_t gizlang_console_print(Gizlang_Context *ctx,int32_t stream,uint64_t address,int64_t length) {
+    if(!(ctx->grants&GIZLANG_GRANT_CONSOLE))return GIZLANG_FAULT_CONSOLE;
+    FILE *out=stream==2?stderr:stdout;
+    if(length&&fwrite((const void *)(uintptr_t)address,1,(size_t)length,out)!=(size_t)length)return console_failed();
+    return fputc('\n',out)==EOF?console_failed():0;
+}

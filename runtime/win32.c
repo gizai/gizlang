@@ -1,0 +1,511 @@
+/* Windows: the POSIX file, directory, descriptor and process calls win32.h declares, on Win32 handles.
+ * Empty on every other platform. A descriptor is a CRT descriptor over a handle this file opened
+ * (never inheritable); a directory descriptor is a handle opened with backup semantics, and an *at call resolves its
+ * name under that handle's final path, so fs.c's parent-descriptor confinement stays one code path. errno takes the
+ * POSIX meaning of each Win32 error (errno_of). */
+#ifdef _WIN32
+#include "win32.h"
+#include <winioctl.h>
+#include <winternl.h>
+#include <stdarg.h>
+
+enum { WIDE_PATH = 32768 };  /* UTF-16 units of the longest \\?\ path */
+
+static int errno_of(DWORD error) {
+    switch (error) {
+        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_DRIVE: case ERROR_BAD_NETPATH: return ENOENT;
+        case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: case ERROR_LOCK_VIOLATION: return EACCES;
+        case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: return EEXIST;
+        case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
+        case ERROR_DIRECTORY: return ENOTDIR;
+        case ERROR_NOT_SAME_DEVICE: return EXDEV;
+        case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: return ENOSPC;
+        case ERROR_NOT_ENOUGH_MEMORY: case ERROR_OUTOFMEMORY: return ENOMEM;
+        case ERROR_INVALID_HANDLE: return EBADF;
+        case ERROR_PRIVILEGE_NOT_HELD: return EPERM;
+        case ERROR_CANT_RESOLVE_FILENAME: return ELOOP;
+        case ERROR_FILENAME_EXCED_RANGE: return ENAMETOOLONG;
+        case ERROR_NOT_SUPPORTED: case ERROR_INVALID_FUNCTION: return ENOTSUP;
+        case ERROR_INVALID_NAME: case ERROR_INVALID_PARAMETER: case ERROR_NOT_A_REPARSE_POINT: return EINVAL;
+        default: return EIO;
+    }
+}
+static int failed(DWORD error) { errno = errno_of(error); return -1; }
+static HANDLE handle_of(int fd) { return (HANDLE)_get_osfhandle(fd); }
+
+/* UTF-8 to UTF-16 at OUT (WIDE_PATH units), forward slashes as backslashes: a \\?\ path takes no forward slash. */
+static int widen(const char *text, wchar_t *out, int capacity) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out, capacity);
+    if (n <= 0) { errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EINVAL; return -1; }
+    for (wchar_t *at = out; *at; at++) if (*at == L'/') *at = L'\\';
+    return n - 1;
+}
+static int absolute(const char *path) {
+    return path[0] == '/' || path[0] == '\\' || (((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z') && path[1] == ':');
+}
+/* NAME under DIRECTORY's final path (or the working directory, or itself when absolute) as a wide path in a new
+ * block the caller frees; "." is the directory itself. NULL with errno set. */
+static wchar_t *entry_path(int directory, const char *name) {
+    wchar_t *path = malloc(WIDE_PATH * sizeof(wchar_t));
+    if (!path) { errno = ENOMEM; return NULL; }
+    if (directory == AT_FDCWD || absolute(name)) {
+        if (widen(name, path, WIDE_PATH) < 0) { free(path); return NULL; }
+        return path;
+    }
+    HANDLE parent = handle_of(directory);
+    if (parent == INVALID_HANDLE_VALUE) { free(path); errno = EBADF; return NULL; }
+    DWORD length = GetFinalPathNameByHandleW(parent, path, WIDE_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!length || length >= WIDE_PATH) { DWORD error = GetLastError(); free(path); failed(error); return NULL; }
+    if (strcmp(name, ".") == 0) return path;
+    if (path[length - 1] != L'\\') path[length++] = L'\\';
+    if (widen(name, path + length, WIDE_PATH - (int)length) < 0) { free(path); return NULL; }
+    return path;
+}
+/* Whether a handle is a symbolic link or junction (opened with FILE_FLAG_OPEN_REPARSE_POINT). */
+static int is_link(HANDLE file) {
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof tag)) return 0;
+    return (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT);
+}
+static HANDLE open_entry(int directory, const char *name, DWORD access, DWORD flags) {
+    wchar_t *path = entry_path(directory, name);
+    if (!path) return INVALID_HANDLE_VALUE;
+    HANDLE file = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
+    DWORD error = GetLastError(); free(path);
+    if (file == INVALID_HANDLE_VALUE) failed(error);
+    return file;
+}
+
+int gizlang_win32_openat(int directory, const char *path, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) { va_list rest; va_start(rest, flags); mode = va_arg(rest, int); va_end(rest); }
+    int access_mode = flags & O_ACCMODE;
+    DWORD access = access_mode == O_WRONLY ? GENERIC_WRITE : access_mode == O_RDWR ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
+    /* An appending descriptor writes only at the end, each write whole, as O_APPEND does. */
+    if ((flags & O_APPEND) && access_mode != O_RDONLY) access = (access & ~GENERIC_WRITE) | (FILE_GENERIC_WRITE & ~FILE_WRITE_DATA);
+    if (flags & O_DIRECTORY) access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    DWORD disposition = (flags & O_CREAT) ? ((flags & O_EXCL) ? CREATE_NEW : (flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS)
+                                          : (flags & O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    DWORD attributes = (flags & O_CREAT) && !(mode & 0200) ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
+    wchar_t *wide = entry_path(directory, path);
+    if (!wide) return -1;
+    HANDLE file = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disposition,
+                              attributes | FILE_FLAG_BACKUP_SEMANTICS | ((flags & O_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL);
+    DWORD error = GetLastError(); free(wide);
+    if (file == INVALID_HANDLE_VALUE) return failed(error);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info)) { error = GetLastError(); CloseHandle(file); return failed(error); }
+    int folder = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if ((flags & O_NOFOLLOW) && is_link(file)) { CloseHandle(file); errno = ELOOP; return -1; }
+    if ((flags & O_DIRECTORY) && !folder) { CloseHandle(file); errno = ENOTDIR; return -1; }
+    if (!(flags & O_DIRECTORY) && folder && access_mode != O_RDONLY) { CloseHandle(file); errno = EISDIR; return -1; }
+    int fd = _open_osfhandle((intptr_t)file, (access_mode == O_RDONLY ? _O_RDONLY : access_mode == O_WRONLY ? _O_WRONLY : _O_RDWR) | ((flags & O_APPEND) ? _O_APPEND : 0));
+    if (fd < 0) { CloseHandle(file); errno = EMFILE; return -1; }
+    return fd;
+}
+
+static int64_t unix_nanoseconds(FILETIME time) {
+    int64_t ticks = (int64_t)((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) - INT64_C(116444736000000000);
+    return ticks * 100;
+}
+static int stat_handle(HANDLE file, struct gizlang_win32_stat *out) {
+    memset(out, 0, sizeof *out);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info)) {
+        DWORD type = GetFileType(file);
+        if (type == FILE_TYPE_CHAR) { out->st_mode = _S_IFCHR | 0666; return 0; }
+        if (type == FILE_TYPE_PIPE) { out->st_mode = _S_IFIFO | 0666; return 0; }
+        return failed(GetLastError());
+    }
+    out->st_dev = info.dwVolumeSerialNumber;
+    out->st_ino = (uint64_t)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+    out->st_nlink = info.nNumberOfLinks;
+    out->st_size = (int64_t)((uint64_t)info.nFileSizeHigh << 32 | info.nFileSizeLow);
+    int64_t written = unix_nanoseconds(info.ftLastWriteTime);
+    out->st_mtim.tv_sec = written / 1000000000; out->st_mtim.tv_nsec = (long)(written % 1000000000);
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_link(file)) out->st_mode = S_IFLNK | 0777;
+    else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) out->st_mode = _S_IFDIR | 0755;
+    else out->st_mode = _S_IFREG | ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644);
+    return 0;
+}
+int gizlang_win32_fstat(int fd, struct gizlang_win32_stat *out) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    return stat_handle(file, out);
+}
+int fstatat(int directory, const char *name, struct gizlang_win32_stat *out, int flags) {
+    HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    int result = stat_handle(file, out); CloseHandle(file); return result;
+}
+int gizlang_win32_stat(const char *path, struct gizlang_win32_stat *out) { return fstatat(AT_FDCWD, path, out, 0); }
+
+#ifndef FILE_DISPOSITION_FLAG_DELETE
+#define FILE_DISPOSITION_FLAG_DELETE 0x1
+#define FILE_DISPOSITION_FLAG_POSIX_SEMANTICS 0x2
+#define FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE 0x10
+#endif
+typedef struct { DWORD Flags; } DispositionEx;
+/* The name goes at once, even while the file is open elsewhere (POSIX semantics, Windows 10 1709). A volume that
+ * refuses POSIX semantics (FAT) deletes when the last handle closes, its own rule. */
+int unlinkat(int directory, const char *name, int flags) {
+    HANDLE file = open_entry(directory, name, DELETE | FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    FILE_ATTRIBUTE_TAG_INFO tag; int folder = 0;
+    if (GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof tag))
+        folder = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !is_link(file);
+    if ((flags & AT_REMOVEDIR) && !folder) { CloseHandle(file); errno = ENOTDIR; return -1; }
+    if (!(flags & AT_REMOVEDIR) && folder) { CloseHandle(file); errno = EISDIR; return -1; }
+    DispositionEx disposition = { FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
+    BOOL done = SetFileInformationByHandle(file, FileDispositionInfoEx, &disposition, sizeof disposition);
+    DWORD error = GetLastError();
+    if (!done && (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED)) {
+        FILE_DISPOSITION_INFO plain = { TRUE };
+        done = SetFileInformationByHandle(file, FileDispositionInfo, &plain, sizeof plain); error = GetLastError();
+    }
+    CloseHandle(file);
+    return done ? 0 : failed(error);
+}
+int mkdirat(int directory, const char *name, int mode) {
+    (void)mode;
+    wchar_t *path = entry_path(directory, name);
+    if (!path) return -1;
+    BOOL made = CreateDirectoryW(path, NULL); DWORD error = GetLastError(); free(path);
+    return made ? 0 : failed(error);
+}
+/* FILE_RENAME_INFO with its Flags member (FileRenameInfoEx). */
+typedef struct { DWORD Flags; HANDLE RootDirectory; DWORD FileNameLength; WCHAR FileName[1]; } RenameEx;
+#ifndef FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+#define FILE_RENAME_FLAG_REPLACE_IF_EXISTS 0x1
+#define FILE_RENAME_FLAG_POSIX_SEMANTICS 0x2
+#endif
+int gizlang_win32_rename(int from_directory, const char *from, int to_directory, const char *to, int replace) {
+    wchar_t *target = entry_path(to_directory, to);
+    if (!target) return -1;
+    HANDLE file = open_entry(from_directory, from, DELETE | SYNCHRONIZE, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (file == INVALID_HANDLE_VALUE) { free(target); return -1; }
+    size_t bytes = wcslen(target) * sizeof(wchar_t);
+    RenameEx *rename = malloc(sizeof(RenameEx) + bytes);
+    if (!rename) { CloseHandle(file); free(target); errno = ENOMEM; return -1; }
+    rename->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    rename->RootDirectory = NULL; rename->FileNameLength = (DWORD)bytes; memcpy(rename->FileName, target, bytes + sizeof(wchar_t));
+    BOOL done = SetFileInformationByHandle(file, FileRenameInfoEx, rename, (DWORD)(sizeof(RenameEx) + bytes));
+    DWORD error = GetLastError();
+    free(rename); CloseHandle(file);
+    if (!done && (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED)) {
+        /* A volume without POSIX renames (FAT): the plain move, which keeps no-replace. */
+        wchar_t *source = entry_path(from_directory, from);
+        if (!source) { free(target); return -1; }
+        done = MoveFileExW(source, target, replace ? MOVEFILE_REPLACE_EXISTING : 0); error = GetLastError(); free(source);
+    }
+    free(target);
+    return done ? 0 : failed(error);
+}
+int renameat(int from_directory, const char *from, int to_directory, const char *to) { return gizlang_win32_rename(from_directory, from, to_directory, to, 1); }
+int linkat(int from_directory, const char *from, int to_directory, const char *to, int flags) {
+    (void)flags;
+    wchar_t *source = entry_path(from_directory, from), *target = source ? entry_path(to_directory, to) : NULL;
+    if (!target) { free(source); return -1; }
+    BOOL made = CreateHardLinkW(target, source, NULL); DWORD error = GetLastError(); free(source); free(target);
+    return made ? 0 : failed(error);
+}
+/* Creating a link needs Developer Mode or the create-symbolic-link privilege; without either it is EPERM. */
+int symlinkat(const char *target, int directory, const char *name) {
+    wchar_t *path = entry_path(directory, name);
+    if (!path) return -1;
+    wchar_t *to = malloc(WIDE_PATH * sizeof(wchar_t));
+    if (!to || widen(target, to, WIDE_PATH) < 0) { free(path); free(to); if (!to) errno = ENOMEM; return -1; }
+    BOOL made = CreateSymbolicLinkW(path, to, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+    DWORD error = GetLastError(); free(path); free(to);
+    return made ? 0 : failed(error);
+}
+/* REPARSE_DATA_BUFFER for a symbolic link or junction (ntifs.h, which user-mode headers do not have). */
+typedef struct {
+    ULONG ReparseTag; USHORT ReparseDataLength, Reserved;
+    USHORT SubstituteNameOffset, SubstituteNameLength, PrintNameOffset, PrintNameLength;
+    ULONG Flags;  /* symbolic links only: 1 when relative */
+} LinkData;
+ssize_t readlinkat(int directory, const char *name, char *out, size_t size) {
+    HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    enum { CAPACITY = 16 * 1024 };
+    char *data = malloc(CAPACITY); DWORD got = 0;
+    if (!data) { CloseHandle(file); errno = ENOMEM; return -1; }
+    BOOL read = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, CAPACITY, &got, NULL);
+    DWORD error = GetLastError(); CloseHandle(file);
+    if (!read) { free(data); return failed(error); }
+    LinkData *link = (LinkData *)data;
+    const char *names;
+    if (link->ReparseTag == IO_REPARSE_TAG_SYMLINK) names = data + sizeof(LinkData);
+    else if (link->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) names = data + offsetof(LinkData, Flags);
+    else { free(data); errno = EINVAL; return -1; }
+    USHORT offset = link->PrintNameLength ? link->PrintNameOffset : link->SubstituteNameOffset;
+    USHORT length = link->PrintNameLength ? link->PrintNameLength : link->SubstituteNameLength;
+    const wchar_t *target = (const wchar_t *)(names + offset);
+    int n = WideCharToMultiByte(CP_UTF8, 0, target, length / (int)sizeof(wchar_t), out, (int)size, NULL, NULL);
+    free(data);
+    if (n <= 0) { errno = ENAMETOOLONG; return -1; }
+    if (link->ReparseTag == IO_REPARSE_TAG_SYMLINK && (link->Flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
+    return n;
+}
+/* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change. */
+static int set_mode(HANDLE file, int mode) {
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic)) return failed(GetLastError());
+    if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    DWORD attributes = (mode & 0200) ? basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY : basic.FileAttributes | FILE_ATTRIBUTE_READONLY;
+    if (attributes == basic.FileAttributes) return 0;
+    basic.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
+    basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = basic.LastWriteTime.QuadPart = basic.ChangeTime.QuadPart = 0;
+    return SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof basic) ? 0 : failed(GetLastError());
+}
+/* A second handle to the same file with attribute rights, whatever access its descriptor was opened with. */
+static HANDLE attributes_of(int fd) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return file; }
+    HANDLE again = ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (again == INVALID_HANDLE_VALUE) failed(GetLastError());
+    return again;
+}
+int fchmod(int fd, int mode) {
+    HANDLE file = attributes_of(fd);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    int result = set_mode(file, mode); CloseHandle(file); return result;
+}
+int fchmodat(int directory, const char *name, int mode, int flags) {
+    HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    int result = set_mode(file, mode); CloseHandle(file); return result;
+}
+/* A directory's entries need no flush: NTFS journals them, and a directory handle without write access cannot be
+ * flushed. */
+int fsync(int fd) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (FlushFileBuffers(file)) return 0;
+    DWORD error = GetLastError();
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileInformationByHandle(file, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return failed(error);
+}
+ssize_t pwrite(int fd, const void *data, size_t size, int64_t offset) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED at; memset(&at, 0, sizeof at);
+    at.Offset = (DWORD)offset; at.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+    DWORD written = 0;
+    if (!WriteFile(file, data, size > 0x7fffffff ? 0x7fffffff : (DWORD)size, &written, &at)) return failed(GetLastError());
+    return (ssize_t)written;
+}
+/* The lock is one byte far past any data, so it excludes other lockers without blocking reads and writes (a Windows
+ * lock is mandatory on its range). It belongs to the handle, as flock's to the open file. */
+int flock(int fd, int operation) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED at; memset(&at, 0, sizeof at); at.Offset = 0xffffffff; at.OffsetHigh = 0x7fffffff;
+    if (operation & LOCK_UN) return UnlockFileEx(file, 0, 1, 0, &at) ? 0 : failed(GetLastError());
+    DWORD flags = ((operation & LOCK_EX) ? LOCKFILE_EXCLUSIVE_LOCK : 0) | ((operation & LOCK_NB) ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (LockFileEx(file, flags, 0, 1, 0, &at)) return 0;
+    DWORD error = GetLastError();
+    if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) { errno = EWOULDBLOCK; return -1; }
+    return failed(error);
+}
+/* Only the current time (times NULL), the one use. */
+int futimens(int fd, const struct timespec times[2]) {
+    if (times) { errno = EINVAL; return -1; }
+    HANDLE file = attributes_of(fd);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    BOOL done = SetFileTime(file, NULL, &now, &now); DWORD error = GetLastError(); CloseHandle(file);
+    return done ? 0 : failed(error);
+}
+char *mkdtemp(char *pattern) {
+    size_t length = strlen(pattern);
+    if (length < 6 || strcmp(pattern + length - 6, "XXXXXX")) { errno = EINVAL; return NULL; }
+    static const char letters[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int attempt = 0; attempt < 100; attempt++) {
+        unsigned char bits[6];
+        if (BCryptGenRandom(NULL, bits, sizeof bits, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) { errno = EIO; return NULL; }
+        for (int i = 0; i < 6; i++) pattern[length - 6 + i] = letters[bits[i] % 36];
+        if (mkdirat(AT_FDCWD, pattern, 0700) == 0) return pattern;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST; return NULL;
+}
+
+struct gizlang_win32_dir { HANDLE find; int fd, done; WIN32_FIND_DATAW data; struct dirent entry; };
+DIR *fdopendir(int fd) {
+    wchar_t *path = entry_path(fd, ".");
+    if (!path) return NULL;
+    size_t length = wcslen(path);
+    if (length + 3 > WIDE_PATH) { free(path); errno = ENAMETOOLONG; return NULL; }
+    wcscpy(path + length, path[length - 1] == L'\\' ? L"*" : L"\\*");
+    DIR *folder = calloc(1, sizeof *folder);
+    if (!folder) { free(path); errno = ENOMEM; return NULL; }
+    folder->find = FindFirstFileExW(path, FindExInfoBasic, &folder->data, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    DWORD error = GetLastError(); free(path);
+    if (folder->find == INVALID_HANDLE_VALUE) {
+        if (error != ERROR_FILE_NOT_FOUND) { free(folder); failed(error); return NULL; }
+        folder->done = 1;
+    }
+    folder->fd = fd; return folder;
+}
+DIR *opendir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return NULL;
+    DIR *folder = fdopendir(fd);
+    if (!folder) _close(fd);
+    return folder;
+}
+struct dirent *readdir(DIR *folder) {
+    if (folder->done) return NULL;
+    int n = WideCharToMultiByte(CP_UTF8, 0, folder->data.cFileName, -1, folder->entry.d_name, (int)sizeof folder->entry.d_name, NULL, NULL);
+    if (n <= 0) folder->entry.d_name[0] = 0;
+    if (!FindNextFileW(folder->find, &folder->data)) {
+        DWORD error = GetLastError();
+        folder->done = 1;
+        if (error != ERROR_NO_MORE_FILES) { failed(error); return NULL; }
+    }
+    return &folder->entry;
+}
+int closedir(DIR *folder) {
+    if (folder->find != INVALID_HANDLE_VALUE) FindClose(folder->find);
+    int result = _close(folder->fd); free(folder); return result;
+}
+int gizlang_win32_descriptor_path(int fd, char *out, size_t size) {
+    wchar_t *path = entry_path(fd, ".");
+    if (!path) return -1;
+    const wchar_t *at = path;
+    if (!wcsncmp(at, L"\\\\?\\UNC\\", 8)) { at += 6; path[6] = L'\\'; }
+    else if (!wcsncmp(at, L"\\\\?\\", 4)) at += 4;
+    int n = WideCharToMultiByte(CP_UTF8, 0, at, -1, out, (int)size, NULL, NULL);
+    free(path);
+    if (n <= 0) { errno = ENAMETOOLONG; return -1; }
+    for (char *c = out; *c; c++) if (*c == '\\') *c = '/';
+    return 0;
+}
+/* RESOLVED, when given, holds PATH_MAX (4096) bytes, as on Linux. */
+char *realpath(const char *path, char *resolved) {
+    HANDLE file = open_entry(AT_FDCWD, path, FILE_READ_ATTRIBUTES, 0);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    int fd = _open_osfhandle((intptr_t)file, _O_RDONLY);
+    if (fd < 0) { CloseHandle(file); errno = EMFILE; return NULL; }
+    char *out = resolved ? resolved : malloc(WIDE_PATH * 3);
+    if (!out) { _close(fd); errno = ENOMEM; return NULL; }
+    int found = gizlang_win32_descriptor_path(fd, out, resolved ? 4096 : WIDE_PATH * 3);
+    int error = errno; _close(fd);
+    if (found < 0) { if (!resolved) free(out); errno = error; return NULL; }
+    return out;
+}
+
+/* FileAccessInformation (ntifs.h): the access the handle was opened with. */
+enum { FILE_ACCESS_INFORMATION_CLASS = 8 };
+int fcntl(int fd, int command, ...) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (command == F_DUPFD_CLOEXEC) {
+        HANDLE copy;
+        if (!DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return failed(GetLastError());
+        int duplicate = _open_osfhandle((intptr_t)copy, 0);
+        if (duplicate < 0) { CloseHandle(copy); errno = EMFILE; }
+        return duplicate;
+    }
+    if (command == F_SETFL) return 0;
+    if (command != F_GETFL) { errno = EINVAL; return -1; }
+    IO_STATUS_BLOCK status; ACCESS_MASK access = 0;
+    if (NtQueryInformationFile(file, &status, &access, sizeof access, (FILE_INFORMATION_CLASS)FILE_ACCESS_INFORMATION_CLASS) < 0) {
+        /* A console has no file access record: its input reads, its output writes. */
+        DWORD console;
+        if (!GetConsoleMode(file, &console)) { errno = EINVAL; return -1; }
+        return fd == 0 ? O_RDONLY : O_WRONLY;
+    }
+    int reads = (access & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) != 0;
+    int writes = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
+    return reads && writes ? O_RDWR : writes ? O_WRONLY : O_RDONLY;
+}
+
+/* One argument as CommandLineToArgvW and the C runtime split it back: quoted, backslashes doubled before a quote. */
+static size_t quote(char *out, const char *argument) {
+    size_t n = 0; out[n++] = '"';
+    for (const char *at = argument;; at++) {
+        size_t slashes = 0;
+        while (*at == '\\') { slashes++; at++; }
+        if (!*at) { while (slashes--) { out[n++] = '\\'; out[n++] = '\\'; } break; }
+        if (*at == '"') slashes = slashes * 2 + 1;
+        while (slashes--) out[n++] = '\\';
+        out[n++] = *at;
+    }
+    out[n++] = '"'; return n;
+}
+typedef struct Child { struct Child *next; DWORD pid; HANDLE process; } Child;
+static Child *children;
+static SRWLOCK children_lock = SRWLOCK_INIT;
+/* The child is given exactly its three standard handles (PROC_THREAD_ATTRIBUTE_HANDLE_LIST): an inheritable copy of
+ * each, so no other handle of this process, and no other thread's spawn, reaches it. */
+int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes, char *const argv[], char *const environment[]) {
+    (void)attributes; (void)environment;  /* the callers pass environ: the child takes this process's environment */
+    size_t size = 1;
+    for (int i = 0; argv[i]; i++) size += 2 * strlen(argv[i]) + 3;
+    char *line = malloc(size);
+    wchar_t *wide_line = malloc((size + 1) * sizeof(wchar_t)), *program = malloc(WIDE_PATH * sizeof(wchar_t)), *name = malloc(WIDE_PATH * sizeof(wchar_t));
+    int result = ENOMEM;
+    HANDLE standard[3] = { NULL, NULL, NULL }, unique[3]; int count = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST list = NULL;
+    if (!line || !wide_line || !program || !name) goto done;
+    size_t n = 0;
+    for (int i = 0; argv[i]; i++) { if (i) line[n++] = ' '; n += quote(line + n, argv[i]); }
+    line[n] = 0;
+    result = EINVAL;
+    if (!MultiByteToWideChar(CP_UTF8, 0, line, -1, wide_line, (int)size + 1) || !MultiByteToWideChar(CP_UTF8, 0, file, -1, name, WIDE_PATH)) goto done;
+    if (!wcspbrk(name, L"\\/:")) {
+        result = ENOENT;
+        if (!SearchPathW(NULL, name, L".exe", WIDE_PATH, program, NULL)) goto done;
+    } else wcscpy(program, name);
+    const DWORD ids[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+    for (int i = 0; i < 3; i++) {
+        HANDLE from = actions && actions->standard[i] >= 0 ? handle_of(actions->standard[i]) : GetStdHandle(ids[i]);
+        if (from && from != INVALID_HANDLE_VALUE && DuplicateHandle(GetCurrentProcess(), from, GetCurrentProcess(), &standard[i], 0, TRUE, DUPLICATE_SAME_ACCESS))
+            unique[count++] = standard[i];
+    }
+    SIZE_T list_size = 0; InitializeProcThreadAttributeList(NULL, 1, 0, &list_size);
+    list = malloc(list_size);
+    result = ENOMEM;
+    if (!list || !InitializeProcThreadAttributeList(list, 1, 0, &list_size)) { free(list); list = NULL; goto done; }
+    STARTUPINFOEXW start; memset(&start, 0, sizeof start);
+    start.StartupInfo.cb = sizeof start; start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    start.StartupInfo.hStdInput = standard[0]; start.StartupInfo.hStdOutput = standard[1]; start.StartupInfo.hStdError = standard[2];
+    if (count && !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unique, count * sizeof(HANDLE), NULL, NULL)) { result = EINVAL; goto done; }
+    start.lpAttributeList = list;
+    PROCESS_INFORMATION made;
+    if (!CreateProcessW(program, wide_line, NULL, NULL, count > 0, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &start.StartupInfo, &made)) {
+        result = errno_of(GetLastError()); goto done;
+    }
+    CloseHandle(made.hThread);
+    Child *child = malloc(sizeof *child);
+    if (!child) { TerminateProcess(made.hProcess, 1); CloseHandle(made.hProcess); result = ENOMEM; goto done; }
+    child->pid = made.dwProcessId; child->process = made.hProcess;
+    AcquireSRWLockExclusive(&children_lock); child->next = children; children = child; ReleaseSRWLockExclusive(&children_lock);
+    *pid = (pid_t)made.dwProcessId; result = 0;
+done:
+    if (list) { DeleteProcThreadAttributeList(list); free(list); }
+    for (int i = 0; i < 3; i++) if (standard[i]) CloseHandle(standard[i]);
+    free(line); free(wide_line); free(program); free(name);
+    return result;
+}
+pid_t waitpid(pid_t pid, int *status, int options) {
+    (void)options;
+    AcquireSRWLockExclusive(&children_lock);
+    Child **at = &children;
+    while (*at && (*at)->pid != (DWORD)pid) at = &(*at)->next;
+    Child *child = *at;
+    if (child) *at = child->next;
+    ReleaseSRWLockExclusive(&children_lock);
+    if (!child) { errno = ECHILD; return -1; }
+    WaitForSingleObject(child->process, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(child->process, &code);
+    CloseHandle(child->process); free(child);
+    if (status) *status = (int)code;
+    return pid;
+}
+#endif
