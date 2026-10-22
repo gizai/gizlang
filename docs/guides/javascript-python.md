@@ -119,6 +119,18 @@ mean 6
 
 A Python C module (a wheel's `.so`) runs in CPython 3.15, which `giz` builds once on the first run of a `.py` program.
 
+## Conformance
+
+The suites run on a release build of the VM, one process per test (`bench/compiler/conformance`: `conformance test262
+run` and `conformance cpython run`, each with `--engine` set to the VM).
+
+| Suite | Tests | Passed | Rate |
+| --- | ---: | ---: | ---: |
+| test262, all | 53,616 | 29,975 | 55.9% |
+| test262 without `Temporal` and `ShadowRealm` | 46,908 | 29,974 | 63.9% |
+| CPython 3.15 `Lib/test`, all test cases | 16,923 | 6,912 | 40.8% |
+| CPython 3.15 `Lib/test`, cases that ran (not skipped) | 14,956 | 6,912 | 46.2% |
+
 ## Speed
 
 Each program runs as a whole process, best of 5. Ratio is the reference time divided by the VM time: above 1, the VM
@@ -129,7 +141,7 @@ is faster.
 | fib.js, loop.js, obj.js, prop.js, method.js | Bun 1.3.11 | 1.08 to 1.86 |
 | fib.py, loop.py, nbody.py, attr.py, method.py | PyPy 7.3.20 | 1.10 to 1.90 |
 | An empty program (start and exit) | Bun, PyPy | 2.06 (JS), 6.08 (Python) |
-| classes.js, closures.js, collections.js, json.js, strings.js | Bun 1.3.11 | 0.09 to 0.63 |
+| callbacks.js, classes.js, closures.js, collections.js, json.js, strings.js | Bun 1.3.11 | 0.23 to 0.62 |
 | chaos.py, deltablue.py, go.py, nqueens.py, raytrace.py, richards.py | PyPy 7.3.20 | 0.11 to 0.84 |
 
 The first rows are small loops. The last two rows are real programs: there the VM is slower today.
