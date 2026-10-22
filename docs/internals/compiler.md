@@ -1,5 +1,5 @@
 ---
-description: How the compiler works: its modules, the bootstrap from the seed, golden cases and the build cache.
+description: "How the compiler works: its modules, the bootstrap from the seed, golden cases and the build cache."
 ---
 # Compiler
 

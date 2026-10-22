@@ -1,5 +1,5 @@
 ---
-description: How the C runtime works: the platform layer that every program links.
+description: "How the C runtime works: the platform layer that every program links."
 ---
 # Runtime
 

@@ -1,5 +1,5 @@
 ---
-description: How a program reaches outside itself: the System value, files, processes, sockets, foreign modules and effects.
+description: "How a program reaches outside itself: the System value, files, processes, sockets, foreign modules and effects."
 ---
 # System interface
 

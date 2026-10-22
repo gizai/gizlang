@@ -1,5 +1,5 @@
 ---
-description: The GHTML markup language: pages, components, state, events, styles and languages in .ghtml files.
+description: "The GHTML markup language: pages, components, state, events, styles and languages in .ghtml files."
 ---
 # GHTML
 

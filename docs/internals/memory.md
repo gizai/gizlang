@@ -1,5 +1,5 @@
 ---
-description: How Gizlang manages memory: values, references, regions, the collector and limits.
+description: "How Gizlang manages memory: values, references, regions, the collector and limits."
 ---
 # Memory
 

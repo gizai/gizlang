@@ -1,5 +1,5 @@
 ---
-description: The Gizlang language specification: the meaning of every form of a .giz file.
+description: "The Gizlang language specification: the meaning of every form of a .giz file."
 ---
 # Gizlang language reference
 
