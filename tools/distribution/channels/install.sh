@@ -90,8 +90,15 @@ download() { # URL FILE
 	elif command -v wget >/dev/null 2>&1; then
 		if [ -n "$KEY" ]; then wget --https-only -q --header="Authorization: Bearer $KEY" -O "$2" "$1"
 		else wget --https-only -q -O "$2" "$1"; fi
+	elif command -v node >/dev/null 2>&1; then
+		# The npm package runs this script, so Node.js is there even where curl and wget are not (node:*-slim, a minimal WSL).
+		node -e 'const [u, f, k] = process.argv.slice(1); if (!u.startsWith("https://")) { console.error("not https: " + u); process.exit(1); }
+require("https").get(u, { headers: k ? { Authorization: "Bearer " + k } : {} }, (r) => {
+	if (r.statusCode !== 200) { console.error("HTTP " + r.statusCode + " for " + u); process.exit(1); }
+	r.pipe(require("fs").createWriteStream(f)).on("error", (e) => { console.error(e.message); process.exit(1); });
+}).on("error", (e) => { console.error(e.message); process.exit(1); });' "$1" "$2" "$KEY"
 	else
-		fail "curl or wget is required"
+		fail "curl, wget or node is required"
 	fi
 }
 
