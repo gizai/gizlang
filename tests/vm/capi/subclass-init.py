@@ -25,3 +25,36 @@ class Plain(io.TextIOWrapper):
 p = Plain(io.BytesIO(b"x\ny\n"), "utf-8")
 print(p.readline(), end="")
 print(io.TextIOWrapper(io.BytesIO(b"z\n")).read(), end="")
+
+
+class Writer(io.BufferedIOBase):
+    def __init__(self, sink, label):
+        self.sink = sink
+        self.label = label
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        self.sink.append(bytes(b))
+        return len(b)
+
+
+sink = []
+w = Writer(sink, "w")
+w.write(b"ab")
+print(w.label, sink, w.writable(), w.closed)
+
+
+class Closing(io.BufferedIOBase):
+    def close(self):
+        print("close runs")
+        super().close()
+
+    def __repr__(self):
+        return "<Closing>"
+
+
+with Closing() as c:
+    print("open", c.closed)
+print("closed", c.closed, repr(c))

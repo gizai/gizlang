@@ -28,6 +28,7 @@ Flags go before the file:
 | `--jit-mir` | Prints each graph before and after the optimizer |
 | `--vm-stats` | Counts compiled code's slow operations by opcode, native calls by id, the generic paths and the keys that take them; writes them to standard error at the end |
 | `--dump` | Prints the bytecode and stops |
+| `--python` | The arguments after it are CPython's command line (`-c`, `-m`, a script, `-`), as `giz python` passes them |
 
 ## 2. Layers
 
