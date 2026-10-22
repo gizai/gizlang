@@ -157,6 +157,9 @@ ssize_t pwrite(int fd, const void *data, size_t size, int64_t offset);
 #define LOCK_UN 8
 int flock(int fd, int operation);
 int futimens(int fd, const struct timespec times[2]);
+int utimensat(int directory, const char *name, const struct timespec times[2], int flags);
+int link(const char *from, const char *to);
+int statfs(const char *path, uint8_t *out);
 char *mkdtemp(char *pattern);
 struct dirent { char d_name[MAX_PATH * 3 + 1]; };
 typedef struct gizlang_win32_dir DIR;

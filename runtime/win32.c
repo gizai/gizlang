@@ -320,6 +320,37 @@ int futimens(int fd, const struct timespec times[2]) {
     BOOL done = SetFileTime(file, NULL, &now, &now); DWORD error = GetLastError(); CloseHandle(file);
     return done ? 0 : failed(error);
 }
+int utimensat(int directory, const char *name, const struct timespec times[2], int flags) {
+    if (times) { errno = EINVAL; return -1; }
+    HANDLE file = open_entry(directory, name, FILE_WRITE_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    BOOL done = SetFileTime(file, NULL, &now, &now); DWORD error = GetLastError(); CloseHandle(file);
+    return done ? 0 : failed(error);
+}
+int link(const char *from, const char *to) {
+    wchar_t *existing = malloc(WIDE_PATH * sizeof(wchar_t)), *created = malloc(WIDE_PATH * sizeof(wchar_t));
+    if (!existing || !created || widen(from, existing, WIDE_PATH) < 0 || widen(to, created, WIDE_PATH) < 0) {
+        free(existing); free(created); errno = EINVAL; return -1;
+    }
+    BOOL made = CreateHardLinkW(created, existing, NULL);
+    DWORD error = GetLastError(); free(existing); free(created);
+    return made ? 0 : failed(error);
+}
+/* The Linux struct statfs fields the SDK reads (sdk/core/system.giz statFs): type, bsize, blocks, bfree, bavail, files,
+ * ffree, as 64-bit words. bsize is 1, so blocks and bfree are byte counts. */
+int statfs(const char *path, uint8_t *out) {
+    wchar_t *wide = malloc(WIDE_PATH * sizeof(wchar_t));
+    if (!wide) { errno = ENOMEM; return -1; }
+    if (widen(path, wide, WIDE_PATH) < 0) { free(wide); errno = EINVAL; return -1; }
+    ULARGE_INTEGER available, total, free_bytes;
+    BOOL got = GetDiskFreeSpaceExW(wide, &available, &total, &free_bytes);
+    DWORD error = GetLastError(); free(wide);
+    if (!got) return failed(error);
+    uint64_t words[7] = {0, 1, total.QuadPart, free_bytes.QuadPart, available.QuadPart, 0, 0};
+    memcpy(out, words, sizeof words);
+    return 0;
+}
 char *mkdtemp(char *pattern) {
     size_t length = strlen(pattern);
     if (length < 6 || strcmp(pattern + length - 6, "XXXXXX")) { errno = EINVAL; return NULL; }
