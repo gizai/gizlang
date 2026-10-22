@@ -35,6 +35,9 @@ else the script's folder. The first start unpacks the project into the cache and
 - Node's own `lib/` runs on the VM. It starts at the first built-in `require`, or at the first use of a Node global
   (`process`, `Buffer`, `URL`, `fetch`), so a plain script does not pay for it.
 - A `.ts` file runs with its types removed. Decorators follow TC39 2023.
+- `using`, `await using`, `DisposableStack` and `AsyncDisposableStack` work.
+- `Intl` formats for `en-US` only: numbers, dates (UTC and fixed offsets), plural rules, relative times, lists,
+  collation, segments, locales and display names. `Temporal` and `ShadowRealm` are not there.
 
 Add an npm package to a project with its exact version. Installation scripts never run:
 

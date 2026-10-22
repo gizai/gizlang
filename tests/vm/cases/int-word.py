@@ -48,3 +48,7 @@ try:
     f()
 except TypeError as e:
     print("TypeError", e)
+# bool & | ^ keep a bool; with an int they give an int.
+b = True
+for _ in range(3):
+    print(b & b, b | False, b ^ b, b & 1, False | 0)
