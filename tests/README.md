@@ -42,6 +42,7 @@ shape. Thus you do not need to add a new test to a list.
 A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
 a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host) or `ublk`
 (`/dev/ublk-control`). The slots file gives each host its capabilities (`caps=`, INFRA §2).
+`bin/giz test` and `bin/giz build -o DIR` wait for a free fleet build host, fail when none answers, and never fall back to this machine; `GIZLANG_LOCAL=1` runs them here, at most two at once. A plain `bin/giz build` has no fleet form, so it also needs `GIZLANG_LOCAL=1`.
 `bin/giz test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
 all of them. When no one build host serves every set of needs well, the run is one part per host: each set goes to the
 first host in the slots file that has it, one where no person works when one has it, and the parts run at once

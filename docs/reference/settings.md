@@ -93,6 +93,7 @@ These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
 | `GIZLANG_COLLECT`, `GIZLANG_INPUTS` | The folder that a warm-up run writes kernel sources to, and the file that notes the inputs a test observed. |
 | `GIZLANG_CI` | The folder of the CI runner. The default is `~/.cache/gizlang-ci`. |
 | `GIZLANG_SLOT`, `GIZLANG_SLOT_CLASS`, `GIZLANG_SLOTS`, `GIZLANG_SLOTS_DIR`, `GIZLANG_SLOTS_CONFIG` | The build slots: the slot of this run, its class, the local slot count, the slot folder, and the file of remote build hosts. |
+| `GIZLANG_LOCAL` | `1` runs a `test` or `build -o` on this machine's local slots, at most two at once, instead of waiting for a fleet build host. |
 | `GIZLANG_CAPS`, `GIZLANG_NEEDS_GROUP`, `GIZLANG_EXECUTION_SLICE`, `GIZLANG_MEMORY_MAX` | The capabilities of the test host, the `needs` sets of one part of a split run, the systemd slice and the memory limit of a test. |
 | `GIZLANG_FARM_SPOOL`, `GIZLANG_FARM_SLOTS`, `GIZLANG_FARM_RUN`, `GIZLANG_FARM_SHIPS`, `GIZLANG_FARM_MIN_SECONDS` | Tests that run on other hosts: the spool, its lanes, a run on a farm host, the data paths that it gets, and the shortest suite that goes there. |
 | `GIZLANG_BROWSER` | The Chromium that browser tests drive. The default is the newest headless shell in `~/.cache/ms-playwright`. |
