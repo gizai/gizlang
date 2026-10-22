@@ -357,7 +357,9 @@ grant, its person's grant and its ceiling.
 The Gate (`db/gate.giz`, used through `Data.as`) applies the Policy to the rows of a Shape, so a page, an API
 call, an agent's tool and a job that use one `Data.Scoped` are judged by one function. A table is the record
 `SPACE/table/NAME`; a row is `SPACE/NAME/KEY` below it, or below the row that its `@Model.Within` field names. A key
-of a judged Shape is a required text or integer of letters, digits and `- . _ ~`.
+of a judged Shape is a required text or integer. Any text is a key ("user:1", a URL): a part of other characters than
+letters, digits and `- . _ ~` is held in its reference as `:` and its UTF-8 bytes in hexadecimal. `Gate.record(scope,
+shape, values)` gives the reference of a row, to grant on it.
 
 | Annotation | Meaning |
 | --- | --- |
