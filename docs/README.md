@@ -4,8 +4,9 @@ aliases: /docs/guide
 ---
 # Gizlang documentation
 
-Each page has one kind, and each fact has one page. Other pages link to it. Every page states what a test checks
-today.
+New here: install and run a first program with [Start](start.md) (five minutes), then see each part in the
+[Tour](tour.md). If you know TypeScript, [the differences from TypeScript](reference/typescript.md) is the one page to
+read. A test checks every example on these pages.
 
 | Kind | You want to | Pages |
 | --- | --- | --- |
