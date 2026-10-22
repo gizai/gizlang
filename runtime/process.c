@@ -163,11 +163,12 @@ int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int
     int32_t closed=gizlang_process_close(&process);
     return status?status:closed;
 }
-/* Run one entry in a fresh World. */
-static int32_t run_once(Gizlang_Entry entry,int64_t *result,int64_t *leaked) {
+/* Run one entry in a fresh World. A program's fault ends the process (EXIT_ON_FAULT); a test's returns, so the runner
+ * reports it and runs the next test. */
+static int32_t run_once(Gizlang_Entry entry,int64_t *result,int64_t *leaked,int exit_on_fault) {
     Gizlang_Process process;*result=0;*leaked=0;
     int32_t status=gizlang_process_open(&process);if(status)return status;
-    process.exit_on_fault=1;
+    process.exit_on_fault=exit_on_fault;
     status=gizlang_process_call(&process,entry,result,leaked);
     int32_t closed=gizlang_process_close(&process);
     return status?status:closed;
@@ -425,7 +426,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     if(!argv){perror("giz");return 1;}
 #endif
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
-    int64_t result,leaked;int32_t status=run_once(entry,&result,&leaked);
+    int64_t result,leaked;int32_t status=run_once(entry,&result,&leaked,1);
     if(status){fflush(stdout);printf("runtime R%03d\n",status);return 1;}
     gizlang_print_value(result,kind);
     if(leaked){fflush(stdout);fprintf(stderr,"gizlang: %lld bytes not freed\n",(long long)leaked);return 70;}
@@ -456,7 +457,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     over_out=fileno(out);signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
 #endif
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
-    int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked);
+    int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked,0);
 #ifndef _WIN32
     alarm(0);
 #endif
