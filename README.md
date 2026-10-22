@@ -75,7 +75,7 @@ giz build main.giz -o server       # or one native binary, the web server and th
 
 Each row is a published result with its date, machine and method, and the command that measures it again:
 [benchmarks](https://gizstack.com/docs/benchmarks). We ran them on our own hardware. The same page shows where
-Gizlang is still behind, such as analytics against DuckDB and gzip against nginx.
+Gizlang is still behind, such as some analytics queries against DuckDB and gzip against nginx.
 
 ## Why Gizlang
 
