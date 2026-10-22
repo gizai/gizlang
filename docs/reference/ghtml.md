@@ -47,7 +47,7 @@ what each control changes, and which condition is a database query. There are no
 ```
 
 `create={todos}` adds a row whose fields are the named inputs. `value={filter}` is two-way, and `checked={t.done}` writes the row.
-The model is a normal `@Model.Table` type (tests/web/todo/model.giz). Its `@Model.MaxLength` and `@Model.Min` are the rules of the
+The model is a normal `@Model.Table` type (examples/todo/model.giz). Its `@Model.MaxLength` and `@Model.Min` are the rules of the
 form: a refusal is answered with status 422 and the reason in `<output role="alert">`.
 
 ## 2. Three kinds of file
