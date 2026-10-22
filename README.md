@@ -89,7 +89,7 @@ bin/giz test language                          # the language tests
 | `sdk/` | The standard library, imported as `gizlang:NAME`. |
 | `runtime/` | The C platform layer: heap, I/O on libuv, processes, files. |
 | `tools/` | The `giz` command and the developer tools, in Gizlang. |
-| `web/`, `db/`, `storage/` | GizWeb, GizDB and the shared storage layer. |
+| `db/`, `web/`, `storage/` | GizDB, GizWeb and GizFS, the global storage layer: packages imported as `gizdb`, `gizweb` and `gizfs` (`gizdb:typed` is `db/typed.giz`). |
 | `vm/` | The JavaScript and Python engines that run npm and Python code. |
 | `tests/`, `bench/`, `examples/` | Tests, benchmarks against other languages and systems, and programs that must build. |
 | `docs/` | The design documents and the developer documentation of gizstack.com. |
