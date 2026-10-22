@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install GizStack: curl -fsSL https://gizstack.com/install | sh
+# Install Gizlang: curl -fsSL https://gizstack.com/install | sh
 # Install it for the GizDB server: curl -fsSL https://gizstack.com/install | sh -s -- --only gizdb
 # While gizstack.com is in private preview, the command on your signed-in page adds
 # -H "Authorization: Bearer TOKEN": the script served for it carries that access token
@@ -57,9 +57,9 @@ detect_target() {
 			if ls /lib/ld-musl-* >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then libc=musl; fi
 			target="$arch-unknown-linux-$libc" ;;
 		Darwin)
-			# A shell under Rosetta reports x86_64 on Apple Silicon.
-			if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then arch=aarch64; fi
-			target="$arch-apple-darwin" ;;
+			# No macOS release until a Mac builds and tests it: say so instead of naming a missing target.
+			printf '%s\n' "macOS is coming; use the Playground ($SITE/play) or a Linux machine meanwhile" >&2
+			exit 1 ;;
 		MINGW* | MSYS* | CYGWIN* | Windows_NT)
 			fail "on Windows, run in PowerShell: irm $SITE/install.ps1 | iex" ;;
 		*) fail "unsupported operating system: $os. Supported platforms: $SITE/download" ;;
@@ -69,7 +69,7 @@ detect_target() {
 # Sets digest and version from the table, or explains what exists.
 select_release() {
 	digest=""
-	[ -n "$(releases)" ] || fail "no GizStack release supports this install script yet. Download an installer: $SITE/download"
+	[ -n "$(releases)" ] || fail "no Gizlang release supports this install script yet. Download an installer: $SITE/download"
 	found=$(releases | while read -r t v d; do
 		if [ "$t" = "$target" ] && { [ -z "$wanted" ] || [ "$v" = "$wanted" ]; }; then say "$v $d"; break; fi
 	done)
@@ -140,6 +140,12 @@ ENV
 		fishrc="$HOME/.config/fish/conf.d/$command.fish"
 		add_line "$fishrc" "$fishline"
 	fi
+	# The profile this shell reads, for the line that tells the person what to source now.
+	case "${SHELL:-}" in
+		*/zsh) rc=$zshrc ;;
+		*/fish) rc=${fishrc:-$HOME/.bashrc} ;;
+		*) rc="$HOME/.bashrc" ;;
+	esac
 }
 
 # The installer, `@COMMAND@ upgrade` and package reads send this token to gizstack.com.
@@ -184,7 +190,7 @@ main() {
 	if [ "$only" = gizdb ]; then
 		name=GizDB; command=gizdb; variable=GIZDB_INSTALL; root="${GIZDB_INSTALL:-}"; home=.gizdb
 	else
-		name=GizStack; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
+		name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	fi
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
@@ -216,7 +222,6 @@ main() {
 	if [ -n "$local_installer" ]; then
 		cp "$local_installer" "$installer" || fail "cannot read the installer $local_installer"
 	else
-		say "Downloading the $name $version installer for $target"
 		resolve_access
 		if ! download "$SITE/objects/sha256/$digest" "$installer"; then
 			[ -n "$KEY" ] || fail "the installer download was refused: $name is in private preview. Signed in at $SITE, your install command on $SITE/download carries your access key (or set GIZ_ACCESS_TOKEN). No invitation yet: $SITE/access-request"
@@ -226,41 +231,29 @@ main() {
 	actual=$(sha256 "$installer")
 	[ "$actual" = "$digest" ] || fail "the installer SHA-256 is $actual, not $digest; nothing was installed"
 	chmod u+x "$installer"
-	# A copy that came through a browser or an archive tool carries the macOS
-	# quarantine attribute, and Gatekeeper then refuses the ad-hoc signed program.
-	# The SHA-256 check above replaces what the attribute would have asked the user to trust.
-	if [ "$os" = Darwin ] && command -v xattr >/dev/null 2>&1; then xattr -d com.apple.quarantine "$installer" 2>/dev/null || :; fi
 
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
-	"$installer" --root "$root" || fail "the installer failed; the previous version, if any, stays active"
+	# The installer's own report is for a direct run; here the one summary line below says it.
+	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
 
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
-	say ""
 	if [ "$only" = gizdb ]; then
 		# gizdb has no --version; its usage proves the installed server runs here.
 		"$root/bin/gizdb" --help >/dev/null || fail "$root/bin/gizdb does not run on this computer"
-		say "GizDB $version for $target is installed: $root/bin/gizdb"
+		next="GIZDB_PASSWORD=... gizdb serve --dir ~/gizdb-data --port 5432"
 	else
-		"$root/bin/@COMMAND@" --version || fail "$root/bin/@COMMAND@ does not run on this computer"
+		"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
+		next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
 	fi
-	say ""
+	shown=$root
+	case "$root" in "${HOME:-/nonexistent}"/*) shown="~${root#"$HOME"}" ;; esac
+	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
+	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown). Next: $next"
+	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
-		say "Added $root/bin to PATH in:$changed"
-		say "Open a new terminal, or run:  . \"$root/env\""
-	elif [ "$path_changes" = 1 ]; then
-		say "$root/bin is already on PATH in your shell profiles."
-	else
-		say "Add $root/bin to PATH to run $command."
-	fi
-	say ""
-	if [ "$only" = gizdb ]; then
-		say "Next:  GIZDB_PASSWORD=... gizdb serve --dir ~/gizdb-data --port 5432"
-		say "Docs:  $SITE/docs/operations/gizdb-server (systemd unit, backups, upgrades)"
-	else
-		say "Next:  @COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
-		say "Docs:  $SITE/docs/start"
+		say "Added $shown/bin to PATH in:$(printf %s "$changed" | sed "s#$HOME/#~/#g"). Open a new terminal, or run: source $(printf %s "$rc" | sed "s#^$HOME/#~/#")"
 	fi
 }
 

@@ -1,3 +1,5 @@
+import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
@@ -11,8 +13,13 @@ function settings() {
   return vscode.workspace.getConfiguration("gizlang");
 }
 
+// The native launcher the installer and the npm package put in ~/.giz/bin (GIZ_INSTALL elsewhere): on PATH the npm
+// package's giz is a Node.js script that starts Node.js before every language server and task.
 function giz(): string {
-  return settings().get<string>("path", "giz");
+  const set = settings().get<string>("path", "");
+  if (set !== "" && set !== "giz") return set;
+  const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", "giz");
+  return fs.existsSync(native) ? native : "giz";
 }
 
 async function startServer(context: vscode.ExtensionContext): Promise<void> {
