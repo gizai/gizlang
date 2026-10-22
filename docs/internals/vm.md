@@ -83,6 +83,11 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   gives undefined after the map and epoch guards). A string's methods are cached on the map all strings share. An
   index key (`{0: x} = array`) names an element, which no map holds, so it fills no cache. A string's `length` is
   cached on the strings' map; the helper reads it (compiled code has no UTF-16 count to load).
+  Python's method load caches a function found on the class for the instance's map, an own attribute (a module's
+  function: `math.sqrt`) for the module's map, and a classmethod called on a plain class for the class itself
+  (classes with the same attribute names share a map). `super(...).m(...)` and `super().m(...)` compile to
+  `LOADSUPER`, which makes no super object while the global `super` is the builtin: its cache holds the instance's
+  maps, the class named and the function found after it.
 - **When.** A function compiles after enough calls; a loop compiles at its header after enough turns (OSR) and is
   entered from the running interpreter frame.
 - **Graph (MIR, `mir.giz`).** SSA over basic blocks, built from the bytecode and the inline-cache feedback. Types:
@@ -113,7 +118,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   code compiles like a loop's: each place it resumes is an entry, and a yield is an exit that returns to the resume.
   A generator expression that `list`, `tuple`, `set`, `sum` or another built-in consumer takes at once (and no
   assignment hides that name) compiles as a list comprehension, with no generator.
-- **Helpers.** A call of the builtin `len` or `range` calls its runtime helper with no native call. A call with
+- **Helpers.** A call of the builtin `len`, `range` or `int` calls its runtime helper with no native call, and so do
+  `list.append` and `list.pop` (`pop(i)` of an int too). `math.sqrt` of a number that is not negative is one
+  instruction; `min` and `max` of two ints are a compare. `object.__init__(self)` is no call. A call with
   keywords, `in` and `await` are helper calls too, and so are closures, object literal keys (a literal's own key
   takes its inline cache: the next map and a store), getters, setters, computed keys, `typeof`, `~`, template strings,
   `throw`, `instanceof` and the `arguments` array. A call of a frequent native (`builtins.giz` `nativeIntrinsic`: `toLowerCase`,
@@ -123,7 +130,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
 - **Calls.** A call of a known function, or of one FuncInfo, enters its compiled code. A JavaScript call of a simple
   function with another count of arguments is entered or inlined the same way: a missing argument is undefined, an
   extra one is dropped. JavaScript parameter defaults run in the function's prologue, so a function with them is still
-  simple. A call of a known native goes from the generic call straight to `callNative`. A callee seen only at run time
+  simple. A Python call of a known function that leaves out parameters with defaults passes the defaults as
+  constants (setting `__defaults__` moves the epoch). A Python class called with no arguments that is a list subclass
+  of list's own `__new__` and `__init__` is its new instance. A call of a known native goes from the generic call straight to `callNative`. A callee seen only at run time
   is checked inline (a compiled simple function of that many parameters) and entered the same way; any other callee
   takes the generic call.
 - **Exits.** A failed guard writes the live values of each frame (boxed), makes the objects and iterators the
@@ -161,7 +170,7 @@ is faster).
 | empty.js | 3.5 | Bun 7.2 | 2.06 |
 | empty.py | 4.0 | PyPy 24.3 | 6.08 |
 
-Real programs are slower than the references today. `bin/giz bench/vm/run.giz` runs every program of `bench/vm/js` and
+Most real programs are slower than the references today. `bin/giz bench/vm/run.giz` runs every program of `bench/vm/js` and
 `bench/vm/py` and checks that the VM prints what the reference prints. The table below is a release build on a build
 host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alternately.
 
@@ -173,12 +182,12 @@ host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alterna
 | collections.js | 272.1 | Bun 169.4 | 0.62 |
 | json.js | 352.0 | Bun 102.3 | 0.29 |
 | strings.js | 227.6 | Bun 103.4 | 0.45 |
-| chaos.py | 697.1 | PyPy 352.4 | 0.51 |
-| deltablue.py | 1731.9 | PyPy 629.0 | 0.36 |
-| go.py | 3396.8 | PyPy 2840.1 | 0.84 |
-| nqueens.py | 2852.8 | PyPy 1137.2 | 0.40 |
-| raytrace.py | 3269.0 | PyPy 367.2 | 0.11 |
-| richards.py | 1388.4 | PyPy 536.7 | 0.39 |
+| chaos.py | 423.6 | PyPy 336.7 | 0.79 |
+| deltablue.py | 677.3 | PyPy 598.6 | 0.88 |
+| go.py | 2095.6 | PyPy 2687.7 | 1.28 |
+| nqueens.py | 2578.1 | PyPy 1100.0 | 0.43 |
+| raytrace.py | 2488.5 | PyPy 330.8 | 0.13 |
+| richards.py | 1312.1 | PyPy 499.5 | 0.38 |
 
 The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
 still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
