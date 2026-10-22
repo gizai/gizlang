@@ -262,9 +262,10 @@ static void print_replay(const Gizlang_Context *context) {
                      name[0]>='a'&&name[0]<='z'?name[0]-32:name[0],name+1,name,call);
     free(call);
 }
-/* `gizlang: RNNN in inner line 1 <- outer line 2 <- main line 1` on stderr:
+/* `gizlang: RNNN in inner line 1 of a.giz <- outer line 2 of a.giz <- main line 1 of main.giz` on stderr:
  * the faulting call path by declaration name, the names diagnostics and
- * edits use, each with the line within that declaration (1 is its name's). */
+ * edits use, each with the line within that declaration (1 is its name's) and
+ * the file that declares it (after the name's zero byte: compiler/llvm.giz frameName). */
 void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     if(context->traced<=0)return;
     fflush(stdout);fprintf(stderr,"gizlang: R%03d in ",status);
@@ -272,6 +273,8 @@ void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     for(int64_t i=0;i<shown;i++){
         fprintf(stderr,"%s%s",i?" <- ":"",context->trace[i]);
         if(context->lines[i]>0)fprintf(stderr," line %lld",(long long)context->lines[i]);
+        const char *file=context->trace[i]+strlen(context->trace[i])+1;
+        if(*file)fprintf(stderr," of %s",file);
         if(i==0&&context->arguments){fputs(" (",stderr);write_arguments(stderr,context,0);fputc(')',stderr);}
     }
     if(context->traced>shown)fprintf(stderr," <- (%lld more)",(long long)(context->traced-shown));
