@@ -24,7 +24,8 @@ shape. Thus you do not need to add a new test to a list.
 | `tools/NAME/` | Each command: `bind`, `codec`, `edit`, `faults`, `levels` (portable CPU levels), `live`, `lsp`, `repl`, `scripts`, `stable`, `units`, `wasm`. |
 | `db/` | GizDB and the PostgreSQL protocol (`sdk/postgres/cluster/` runs the client against a real server). `db/execution/`, `db/kafka/` and `db/replication/` are nested scenario suites that the runner finds independently. |
 | `web/` | The web platform. `stack/` tests GizStack from end to end. `web/browser/` runs its journeys in a real browser, on desktop and phone, through the DevTools protocol (`cdp.giz`). |
-| `examples/` | That each official application in `examples/` checks and prints what it should, and that the web guide shows the notes app as it is. |
+| `examples/` | That each official program in `examples/` checks and prints what it should, and that each page that shows an example file shows it as it is. |
+| `docs/` | That each runnable example of the docs prints what its page says. |
 | `bench/` | That the benchmarks still build and agree. |
 
 ## How to run tests

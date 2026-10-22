@@ -2,7 +2,7 @@
 #define GIZLANG_REPLAY_H
 #include "runtime.h"
 #include "value_layout.h"
-/* Deterministic replay of a process's inputs (docs/RUNTIME.md "Replay").
+/* Deterministic replay of a process's inputs (docs/internals/runtime.md "Replay").
  * GIZLANG_RECORD=FILE logs, in the order they happen, each declared I/O
  * call's result (R: task, kind, status, value by its layout) and each batch
  * of tasks the I/O loop woke (W: where, the tasks). GIZLANG_REPLAY=FILE runs

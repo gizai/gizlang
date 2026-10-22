@@ -25,7 +25,7 @@ Gizlang than in TypeScript. This harness tests it.
 | [gizlang:collections](#depot-study-the-program-written-with-gizlangcollections-fixed-before-any-run-2026-10-09) | The same, shorter again | Not shown (-1.4%, in the noise). |
 | [Confirmation](#depot-confirmation-study-fixed-before-any-run-2026-10-09) | The claim, at 40 runs for each language | Not shown (3 against 2 of 40). |
 | [One-shot (H1)](#one-shot-protocol-researchmd-h1-fixed-before-any-run-2026-10-09) | Fewer tokens with whole-declaration edits? | Not shown by its own bar (-28%). Adopted by the judging rule. |
-| [Reference size (H3)](#reference-size-researchmd-h3-fixed-before-any-run-2026-10-10) | Does a short digest cost less? | Shown: -23%. The digest is now `docs/TYPESCRIPT.md`. |
+| [Reference size (H3)](#reference-size-researchmd-h3-fixed-before-any-run-2026-10-10) | Does a short digest cost less? | Shown: -23%. The digest is now `docs/reference/typescript.md`. |
 | [Rerun (H2)](#depot-rerun-the-current-toolchain-roadmap-aim-2-h2-fixed-before-any-run-2026-10-10) | Both primaries on the current toolchain | Neither holds. |
 | [Tests in their own file](#depot-rerun-with-tests-in-their-own-file-fixed-before-any-run-2026-10-10) | The same, without the tests confound | Neither holds. |
 | [One context read (H6)](#one-context-read-researchmd-h6-fixed-before-any-run-2026-10-10) | Fewer tokens with `./context`? | Not supported (+3%). |
@@ -276,8 +276,8 @@ guide and the program's size), not the number of tool calls.
 ## Reference size (RESEARCH.md H3), fixed before any run (2026-10-10)
 
 Depot, Gizlang only, GPT-6.1-Sol at medium effort, ten runs in each arm, both arms at the
-same time with the standard protocol. The control's `LANGUAGE.md` is docs/LANGUAGE.md (8.0k
-tokens); the treatment's (`--reference bench/compiler/agents/reference-compact.md`, since moved to `docs/TYPESCRIPT.md`) is a 0.8k-token
+same time with the standard protocol. The control's `LANGUAGE.md` is docs/reference/language.md (8.0k
+tokens); the treatment's (`--reference bench/compiler/agents/reference-compact.md`, since moved to `docs/reference/typescript.md`) is a 0.8k-token
 digest of what a TypeScript programmer must do differently, every example in it compiled and
 run. Primary: the treatment's median input tokens per change at least 15% below the
 control's. Guard: no more changes with a regression or acceptance failure than the control
@@ -299,7 +299,7 @@ Result of the reference-size study (`20261009-150756` control, `20261009-150758`
 Median input tokens per change 257k to 198k (-23%, bar -15%), uncached input 33.1k to 28.3k
 (-15%), cost as billed about 55k to 45k (-18%); no change regressed or failed acceptance in
 either arm (0 of 80 each); checks run 144 against 130. Adopted: the digest is
-`docs/TYPESCRIPT.md`, the first thing an agent writing Gizlang reads, and LANGUAGE.md the
+`docs/reference/typescript.md`, the first thing an agent writing Gizlang reads, and LANGUAGE.md the
 reference it looks things up in. For scale, TypeScript's control in the H1 study (another day)
 took 179k: the gap that was 1.43x is about 1.1x with the digest.
 
@@ -309,7 +309,7 @@ Since the confirmation study the toolchain removed every failure class its faile
 showed: spreading an element (`{ ...d.orders[i], ... }`, 17 failed checks) parses, code after
 `assert(false)` is a warning, and importing a method (`import {Result, unwrap}`, 9) names the
 line and says it is a method. Function and interface values exist, and agents read the digest
-(`docs/TYPESCRIPT.md`) first, now the harness's default. Setting as the confirmation study:
+(`docs/reference/typescript.md`) first, now the harness's default. Setting as the confirmation study:
 depot, both languages at once, GPT-6.1-Sol (medium) and GPT-5.6-Luna (low), twenty runs per
 model and language (80 sessions, 640 changes), standard protocol.
 

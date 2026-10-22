@@ -362,7 +362,7 @@ int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
 }
 /* A directory, relative to the working directory or absolute, with read,
  * write, create and truncate rights: System holds the process's authority,
- * and what it hands out is confined below the directory (docs/SYSTEM.md). */
+ * and what it hands out is confined below the directory (docs/internals/system.md). */
 int64_t gizlang_system_directory(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[GIZLANG_FS_PATH_BYTES];

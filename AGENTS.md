@@ -29,14 +29,14 @@ your change needs.
 
 | When working on | Read |
 | --- | --- |
-| Writing Gizlang (differences from TypeScript) | [TYPESCRIPT](docs/TYPESCRIPT.md), then [LANGUAGE](docs/LANGUAGE.md) |
-| Compiler, bootstrap, goldens | [COMPILER](docs/COMPILER.md) |
-| Runtime, memory, tasks, system | [RUNTIME](docs/RUNTIME.md), [MEMORY](docs/MEMORY.md), [SYSTEM](docs/SYSTEM.md) |
-| The command line and tools | [TOOLS](docs/TOOLS.md) |
-| Markup files (`.ghtml`, pages) | [GHTML](docs/GHTML.md) |
-| GizWeb | [WEB-ARCHITECTURE](docs/WEB-ARCHITECTURE.md), [web/README](web/README.md) |
-| GizDB | [DATABASE](docs/DATABASE.md) |
-| Measurements | [PERFORMANCE](docs/PERFORMANCE.md), `bench/*/README.md` |
+| Writing Gizlang (differences from TypeScript) | [TYPESCRIPT](docs/reference/typescript.md), then [LANGUAGE](docs/reference/language.md) |
+| Compiler, bootstrap, goldens | [COMPILER](docs/internals/compiler.md) |
+| Runtime, memory, tasks, system | [RUNTIME](docs/internals/runtime.md), [MEMORY](docs/internals/memory.md), [SYSTEM](docs/internals/system.md) |
+| The command line and tools | [TOOLS](docs/internals/tools.md) |
+| Markup files (`.ghtml`, pages) | [GHTML](docs/reference/ghtml.md) |
+| GizWeb | [WEB-ARCHITECTURE](docs/internals/web.md), [web/README](web/README.md) |
+| GizDB | [DATABASE](docs/internals/database.md) |
+| Measurements | [PERFORMANCE](docs/internals/performance.md), `bench/*/README.md` |
 
 ## Commands
 

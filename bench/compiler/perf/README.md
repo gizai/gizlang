@@ -1,7 +1,7 @@
 # Language performance against Rust and Bun
 
 Small programs in Gizlang, C, Rust and TypeScript (`*.giz`, `*.c`, `*.rs`, `*.ts`). This README owns
-these results; [PERFORMANCE](../../../docs/PERFORMANCE.md) owns the method and rules.
+these results; [PERFORMANCE](../../../docs/internals/performance.md) owns the method and rules.
 
 8. **Performance.** Faster than Rust wherever it costs no safety: overflow, bounds and stack checks
 stay. Bun is the floor (`bench/compiler/perf/run.giz`).
@@ -35,4 +35,4 @@ stay. Bun is the floor (`bench/compiler/perf/run.giz`).
     But it measured Sort::Self -3.3% against BWTEncode +2.5% (register allocation in the merge
     of the sort).
   - A `nsw` step measured Sieve +9%.
-  - Neither shipped. [Performance](../../../docs/PERFORMANCE.md) contains the rules that we learned.
+  - Neither shipped. [Performance](../../../docs/internals/performance.md) contains the rules that we learned.

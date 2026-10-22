@@ -87,7 +87,7 @@ what any language gets from better tools.
    the depot study again against the confirmation baseline.
 4. **H3, reference size** (2026-10-10). The full reference against a digest of 0.8k tokens, Gizlang
    only, both arms at the same time (`--reference`, fixed in [README.md](README.md)). Shown (2026-10-10):
-   -23% input tokens, no regressions. The digest is now `docs/TYPESCRIPT.md`.
+   -23% input tokens, no regressions. The digest is now `docs/reference/typescript.md`.
 5. **H5 and H6**, if experiment 1 shows reads or misreads as a large share.
    - H6 is not supported (2026-10-10).
    - H5 was fixed on 2026-10-11 ([README.md](README.md), `--facts`). The regressions of the depot

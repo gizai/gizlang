@@ -1,4 +1,4 @@
-// new Function (docs/COMPILER.md "Dynamic code"): `build --warmup ""` collects each source and compiles it in.
+// new Function (docs/internals/compiler.md "Dynamic code"): `build --warmup ""` collects each source and compiles it in.
 const add = new Function("a", "b", "return a + b");
 console.log(add(2, 3), add.name, typeof add, add !== new Function("a", "b", "return a + b"));
 const g = new Function("return typeof require + ':' + typeof module + ':' + (this === globalThis)");

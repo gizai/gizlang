@@ -9,7 +9,7 @@
 # This script downloads the official installer for your platform from its
 # content address, checks its SHA-256 against that address and runs it. The
 # installer verifies the release signature and every file hash before it
-# activates the version. Nothing needs root. Docs: https://gizstack.com/docs/install
+# activates the version. Nothing needs root. Docs: https://gizstack.com/docs/start
 #
 # Options (sh -s -- OPTION...):
 #   --only gizdb           install only the GizDB server (bin/gizdb): the same
@@ -169,8 +169,8 @@ main() {
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;
-			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--only gizdb] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/install"; exit 0 ;;
-			*) fail "unknown option: $1 (see $SITE/docs/install)" ;;
+			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--only gizdb] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/start"; exit 0 ;;
+			*) fail "unknown option: $1 (see $SITE/docs/start)" ;;
 		esac
 	done
 	# The GizDB server alone is its own installation, beside a toolchain's, never inside it.
@@ -250,7 +250,7 @@ main() {
 	say ""
 	if [ "$product" = gizdb ]; then
 		say "Next:  GIZDB_PASSWORD=... gizdb serve --dir ~/gizdb-data --port 5432"
-		say "Docs:  $SITE/docs/guide/db-operations (systemd unit, backups, upgrades)"
+		say "Docs:  $SITE/docs/operations/gizdb-server (systemd unit, backups, upgrades)"
 	else
 		say "Next:  @COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
 		say "Docs:  $SITE/docs/start"

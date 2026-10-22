@@ -427,7 +427,7 @@ for i in range(2**50, 2**50 + 2):
     total += i
 print(list(it), total, i)
 
-# A function body is one typed region (docs/PYTHON.md): if/elif/else, while True with break and continue, a return
+# A function body is one typed region (docs/guides/javascript-python.md): if/elif/else, while True with break and continue, a return
 # inside a for, a walrus test, a name that changes type (deopt mid-loop), an int that outgrows its lane, NaN as true,
 # and a nonlocal name kept in its cell.
 def region_acc(n):
