@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install GizStack: curl -fsSL https://gizstack.com/install | sh
-# Install the GizDB server alone: curl -fsSL https://gizstack.com/install | sh -s -- --only gizdb
+# Install it for the GizDB server: curl -fsSL https://gizstack.com/install | sh -s -- --only gizdb
 # While gizstack.com is in private preview, the command on your signed-in page adds
 # -H "Authorization: Bearer TOKEN": the script served for it carries that access token
 # and stores it in ~/.config/gizstack/access-token, where the installer and
@@ -12,8 +12,8 @@
 # activates the version. Nothing needs root. Docs: https://gizstack.com/docs/start
 #
 # Options (sh -s -- OPTION...):
-#   --only gizdb           install only the GizDB server (bin/gizdb): the same
-#                          signed release, without the compiler, into ~/.gizdb
+#   --only gizdb           install it for the GizDB server, into ~/.gizdb: bin/gizdb
+#                          runs the server, which compiles its scan kernels with it
 #   --version VERSION      install this published version (default: the newest)
 #   --no-modify-path       do not add the bin directory to shell profiles
 #   --installer FILE       use this downloaded installer (the npm and Homebrew
@@ -32,8 +32,7 @@ SITE="https://gizstack.com"
 # The access token this script was served for (the server writes it here), or empty.
 ACCESS=''
 
-# Published installers: product (toolchain, or gizdb for the server alone),
-# target, version, installer SHA-256.
+# Published installers: target, version, installer SHA-256.
 # Generated from $SITE/api/releases when this script was served.
 releases() {
 	cat <<'RELEASES'
@@ -71,13 +70,13 @@ detect_target() {
 select_release() {
 	digest=""
 	[ -n "$(releases)" ] || fail "no GizStack release supports this install script yet. Download an installer: $SITE/download"
-	found=$(releases | while read -r p t v d; do
-		if [ "$p" = "$product" ] && [ "$t" = "$target" ] && { [ -z "$wanted" ] || [ "$v" = "$wanted" ]; }; then say "$v $d"; break; fi
+	found=$(releases | while read -r t v d; do
+		if [ "$t" = "$target" ] && { [ -z "$wanted" ] || [ "$v" = "$wanted" ]; }; then say "$v $d"; break; fi
 	done)
 	if [ -n "$found" ]; then version=${found% *}; digest=${found#* }; return; fi
-	available=$(releases | while read -r p t v d; do if [ "$p" = "$product" ] && [ "$t" = "$target" ]; then printf ' %s' "$v"; fi; done)
+	available=$(releases | while read -r t v d; do if [ "$t" = "$target" ]; then printf ' %s' "$v"; fi; done)
 	if [ -n "$available" ]; then fail "$name $wanted is not published for $target. Published:$available"; fi
-	platforms=$(releases | while read -r p t v d; do if [ "$p" = "$product" ]; then printf '\n  %s' "$t"; fi; done)
+	platforms=$(releases | while read -r t v d; do printf '\n  %s' "$t"; done)
 	[ -n "$platforms" ] || fail "no $name release supports this install script yet. Release status: $SITE/download"
 	fail "no $name release for $target yet. Published platforms:$platforms
 Use the browser Playground meanwhile: $SITE/play. Release status: $SITE/download"
@@ -166,12 +165,12 @@ main() {
 	wanted=""
 	local_installer=""
 	if_missing=0
-	product=toolchain
+	only=""
 	path_changes=1
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--only) [ $# -ge 2 ] || fail "--only needs a value"; [ "$2" = gizdb ] || fail "--only takes gizdb (the GizDB server alone), not $2"; product=gizdb; shift 2 ;;
+			--only) [ $# -ge 2 ] || fail "--only needs a value"; [ "$2" = gizdb ] || fail "--only takes gizdb (the GizDB server), not $2"; only=gizdb; shift 2 ;;
 			--version) [ $# -ge 2 ] || fail "--version needs a value"; wanted=$2; shift 2 ;;
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
@@ -180,8 +179,9 @@ main() {
 			*) fail "unknown option: $1 (see $SITE/docs/start)" ;;
 		esac
 	done
-	# The GizDB server alone is its own installation, beside a toolchain's, never inside it.
-	if [ "$product" = gizdb ]; then
+	# For the GizDB server the toolchain goes to a folder of its own: its bin/gizdb runs the server, which compiles its
+	# scan kernels with that toolchain (a server without a compiler ran every query on the interpreter).
+	if [ "$only" = gizdb ]; then
 		name=GizDB; command=gizdb; variable=GIZDB_INSTALL; root="${GIZDB_INSTALL:-}"; home=.gizdb
 	else
 		name=GizStack; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
@@ -191,7 +191,7 @@ main() {
 		root="$HOME/$home"
 		# An install from before the command was gizstack (~/.gizlang) is upgraded in place: the installer then removes
 		# its gizlang command, and no second command stays on PATH.
-		if [ "$product" != gizdb ] && [ ! -e "$root" ] && [ -f "$HOME/.gizlang/active-toolchain" ]; then root="$HOME/.gizlang"; fi
+		if [ "$only" != gizdb ] && [ ! -e "$root" ] && [ -f "$HOME/.gizlang/active-toolchain" ]; then root="$HOME/.gizlang"; fi
 	fi
 	if [ "$wanted" = latest ]; then wanted=""; fi
 	case "$root" in
@@ -205,7 +205,7 @@ main() {
 	detect_target
 	select_release
 	if [ "$if_missing" = 1 ]; then
-		for installed in "$root/versions/$product-$target-$version-"*; do
+		for installed in "$root/versions/toolchain-$target-$version-"*; do
 			if [ -f "$installed/release.json" ]; then exit 0; fi
 		done
 	fi
@@ -238,7 +238,7 @@ main() {
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	say ""
-	if [ "$product" = gizdb ]; then
+	if [ "$only" = gizdb ]; then
 		# gizdb has no --version; its usage proves the installed server runs here.
 		"$root/bin/gizdb" --help >/dev/null || fail "$root/bin/gizdb does not run on this computer"
 		say "GizDB $version for $target is installed: $root/bin/gizdb"
@@ -255,7 +255,7 @@ main() {
 		say "Add $root/bin to PATH to run $command."
 	fi
 	say ""
-	if [ "$product" = gizdb ]; then
+	if [ "$only" = gizdb ]; then
 		say "Next:  GIZDB_PASSWORD=... gizdb serve --dir ~/gizdb-data --port 5432"
 		say "Docs:  $SITE/docs/operations/gizdb-server (systemd unit, backups, upgrades)"
 	else

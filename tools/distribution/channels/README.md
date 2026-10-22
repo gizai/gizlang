@@ -9,7 +9,8 @@ Every channel installs the same compiled, signed release through the same steps:
 
 No channel has its own verification or packaging logic. The scripts are templates with the catalog's channel
 releases written in (`channels.giz`). `packages.giz` makes the package channels from a catalog, for two products:
-`giz` (the toolchain) and `gizdb` (the GizDB server alone, the installer's `--only gizdb`):
+`giz` (the toolchain) and `gizdb` (the installer's `--only gizdb`: the toolchain in a folder of its own, for its GizDB
+server, which compiles its scan kernels with it):
 
 ```sh
 curl -fsSL https://gizstack.com/api/releases > catalog.json
