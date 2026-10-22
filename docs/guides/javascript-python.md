@@ -56,6 +56,66 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 - Any other C module, such as a wheel's `.so` or pydantic-core, runs in CPython 3.15 through a bridge. The VM loads
   it at the first such import.
 
+## Call them from Gizlang
+
+A Gizlang program calls JavaScript, TypeScript and Python modules in its own process with `gizvm`. There is no
+separate Node or Python process and no serialization through a pipe: a call costs about 0.7 µs.
+
+```ts title="shapes.ts"
+export interface Shape { kind: "square" | "circle"; size: number; }
+export function area(s: Shape): number { return s.kind === "square" ? s.size * s.size : Math.PI * s.size * s.size; }
+```
+
+```python title="stats.py"
+def mean(values):
+    return sum(values) / len(values)
+```
+
+```gizlang title="polyglot.giz"
+// Run it in the folder of shapes.ts and stats.py: giz polyglot.giz
+import {System} from "gizlang:system";
+import * as Vm from "gizvm";
+import {Value} from "gizvm";
+
+function main(sys: System): void {
+    try { run(sys); } catch (e) { print(`failed: ${e}`); }
+}
+
+function run(sys: System): void throws string {
+    const shapes = Vm.javascript(sys).load("./shapes.ts");
+    const square = Value.map(["kind", "size"], [Value.text("square"), Value.float(3.0)]);
+    print(`area ${shapes.call("area", [square]).toFloat()}`);
+
+    const stats = Vm.python(sys).load("./stats.py");
+    const scores = Value.list([Value.integer(3), Value.integer(5), Value.integer(10)]);
+    print(`mean ${stats.call("mean", [scores]).toFloat()}`);
+}
+```
+
+
+```text output
+area 9
+mean 6
+```
+
+- **Realms.** `Vm.javascript(sys)` and `Vm.python(sys)` give the realm of each language. Every call of them gives the
+  same realm.
+- **Modules.** `realm.load(spec)` loads a module: a path (`./shapes.ts`), an npm package of the project (`semver`), a
+  Node module (`node:path`) or a Python module (`json`). `realm.module(name, source)` loads a module from text.
+- **Calls.** On a module or an object: `call(name, args)`, `callNamed(name, args, names, values)` for Python keyword
+  arguments, `get(name)`, `construct(args)` for `new`, and `invoke(args)` on a function value.
+- **Values.** `Value.text`, `Value.integer`, `Value.float`, `Value.boolean`, `Value.binary`, `Value.list`,
+  `Value.map` and `Value.none()` make arguments; they are copied in. `toText`, `toInt`, `toFloat`, `toBool`,
+  `toBytes`, `toList`, `toTexts`, `toFloats` and `field(key)` read a result. An object or a function stays in its realm
+  as a handle; `release()` frees it.
+- **Errors.** Every call `throws string`: a JavaScript exception or a Python traceback is the text. Use `try`.
+- **Async.** A `Promise` or a Python coroutine is awaited before the call returns.
+
+`giz bind FILE.d.ts` writes typed Gizlang functions for the declarations of an npm package, so a program calls
+`satisfies(sys, "1.2.3", "^1.0.0")` with checked types instead of naming the function as text.
+
+A Python C module (a wheel's `.so`) runs in CPython 3.15, which `giz` builds once on the first run of a `.py` program.
+
 ## Speed
 
 Each program runs as a whole process, best of 5. Ratio is the reference time divided by the VM time: above 1, the VM

@@ -1,128 +1,140 @@
+<div align="center">
+
 # Gizlang
 
-Gizlang is a programming language with the syntax of TypeScript that compiles to native code through LLVM. Its types
-also record effects, ownership and contracts, so a change that breaks code it did not touch fails to compile. Values
-are counted, not collected.
+**Natively compiled TypeScript, with the whole stack built in: a modern web framework and server, OLTP and OLAP SQL
+(PostgreSQL- and Oracle-compatible), vector search, key-value, object storage, GPU tensors, and local LLM, image and
+video generation.**
 
-One toolchain gives the language and the libraries for the work around it: a database, a web framework, storage,
-tensors and AI models, and device access. It also runs JavaScript, TypeScript and Python programs.
+[Docs](https://gizstack.com/docs) · [Playground](https://gizstack.com/play) ·
+[Tour](https://gizstack.com/docs/tour) · [Benchmarks](https://gizstack.com/docs/benchmarks) ·
+[Discussions](https://github.com/gizai/gizlang/discussions)
 
-```gizlang
-type Shape = | { kind: "circle"; r: f64; } | { kind: "square"; side: f64; };
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![npm](https://img.shields.io/npm/v/@gizai/cli?label=npm%20%40gizai%2Fcli)](https://www.npmjs.com/package/@gizai/cli)
 
-function area(s: Shape): f64 {
-    match (s) {
-        Shape.circle(r) => { return 3.14159 * r * r; }
-        Shape.square(side) => { return side * side; }
-    }
-}
+</div>
 
-function main(): void {
-    for (const s of [Shape.circle(1.0), Shape.square(2.0)]) { print(`area ${area(s)}`); }
+You already know the syntax. Gizlang compiles it through LLVM to one native executable, and each part of a modern
+backend is a library of the same toolchain, not another server to run. There is no `node_modules` folder, no Docker
+and no separate database.
+
+```ts file="examples/visits/main.giz"
+import {System} from "gizlang:system";
+import * as Http from "gizlang:http";
+import * as Store from "gizdb:store";
+
+function main(sys: System): i64 {
+    const db = Store.open(sys, "visits").unwrap();
+    db.exec("CREATE TABLE IF NOT EXISTS visits (path TEXT)").unwrap();
+    const listener = sys.listen("127.0.0.1", 8080)!;
+    Http.serve(listener, (request: Http.Request): Http.Response => {
+        db.query("INSERT INTO visits VALUES ($1)", [request.path]).unwrap();
+        const count = db.query("SELECT count(*) FROM visits", []).unwrap().rows[0][0]!;
+        return Http.text(200, `Hello! You are visitor ${count}.\n`);
+    })!;
+    return 0;
 }
 ```
 
-Try it in the browser at [gizstack.com/play](https://gizstack.com/play), with no install.
+```sh
+giz run main.giz                 # then open http://127.0.0.1:8080
+giz build main.giz -o server       # or one native binary, the web server and the SQL database in it
+```
 
-## The parts
+## What is built in
 
-| Part | Import | What it gives | Start here |
-| --- | --- | --- | --- |
-| The language | | Records, unions, `match`, `Result`, generics, effects, contracts, markup | [Language guide](docs/guides/language.md) |
-| Standard library | `gizlang:NAME` | System, files, text, JSON, HTTP, crypto, tasks, time, tests, formats, network | [Reference](docs/reference/README.md) |
-| GizDB | `gizdb` | A SQL database in the program, or a PostgreSQL-protocol server: transactions, analytics, search, vectors, ML in SQL | [Use GizDB](docs/guides/data.md) |
-| GizWeb | `gizweb` | Server-rendered web apps from pages, models and actions, with live views | [Build a web app](docs/guides/web.md) |
-| GizFS | `gizfs` | Buckets and objects, embedded or on a range of machines | [Use storage](docs/guides/storage.md) |
-| GizML | `gizml` | Tensors on the CPU and GPU, gradients, GPU kernels, language, image and video models | [Compute](docs/guides/compute.md), [AI models](docs/guides/ai.md) |
-| GizHW | `gizhw` | GPUs, NPUs, cameras, audio, video codecs, sensors and other devices | [Compute](docs/guides/compute.md) |
-| The VM | | JavaScript, TypeScript and Python programs, with npm packages and Node's modules | [JavaScript and Python](docs/guides/javascript-python.md) |
-| The `giz` command | | Run, check, test, build, format, live code swap, packages, the language server | [Command line](docs/guides/command-line.md) |
+- **Language**: TypeScript syntax, compiled through LLVM to one native executable.
+- **Web**: GizWeb, a modern web stack in one process: pages from files, layouts and components, Web Components, typed
+  routes and actions, forms with validation, sessions and sign-in, live updates over one WebSocket, streaming, static
+  sites, and an HTTP/1.1, HTTP/2 and TLS 1.3 server. No client framework to ship, no hydration.
+- **Database**: GizDB, OLTP and OLAP SQL in the program, or a server that PostgreSQL and Oracle clients connect to
+  (both wire protocols, PL/SQL included), with vector and full-text search and a Redis-protocol key-value store.
+- **Storage**: GizFS, buckets and objects, embedded or over an S3 API.
+- **AI**: tensors and GPU kernels, LLM chat with an OpenAI API server, and image and video generation, on your GPU.
+- **JavaScript, TypeScript and Python**: a VM with a JIT that runs them, with npm packages, and calls them from
+  Gizlang.
+- **Tools**: tests, formatter, language server, live code reload, one command (`giz`).
 
-The [tour](docs/tour.md) shows each part in one short program that runs.
+## Measured against the best-known tools
+
+| Workload | Gizlang | The other tool |
+| --- | --- | --- |
+| [LangArena](https://github.com/kostya/LangArena), 50 programs, runtime score | **90.7** | Rust 90.6, C 90.2 |
+| Web app (same app, one CPU), requests/s | **1,739** | Next.js 16: 197 |
+| Web app, JavaScript sent to the browser | **26 KB** | Next.js 16: 593 KB |
+| Todo app JSON API, 8 CPUs, requests/s | **608k** | nextrs (Rust + React): 352k |
+| [HttpArena](https://www.http-arena.com/) baseline profile, requests/s | **303k** | Bun 270k, actix 212k |
+| HTTPS (TLS 1.3), requests/s | **202k** | nginx 193k |
+| 1,000,000 switches between 100 tasks | **18 ms** | Go: 73 ms |
+| Key-value writes, each on disk before its answer, /s | **9,616** | Redis: 4,989 |
+| pgbench TPC-B, one client, transactions/s | **394** | PostgreSQL 16: 340 |
+| Image edit, FLUX.3 klein, same GPU | **4.25 s** | ComfyUI: 6.63 s |
+| Text-to-video request, MiniMax H3, same GPU | **31.5 s** | WanGP: 85 s |
+| Start a JavaScript program that loads 3 npm packages | **2.1 ms** | Bun 6.9 ms, Node 17.7 ms |
+
+Each row is a published result with its date, machine and method, and the command that measures it again:
+[benchmarks](https://gizstack.com/docs/benchmarks). We ran them on our own hardware. The same page shows where
+Gizlang is still behind, such as analytics against DuckDB and gzip against nginx.
+
+## Why Gizlang
+
+- **One tool.** `giz` runs, tests, formats, checks, builds and live-reloads. The database is a library in your
+  program, or a server that `psql` and PostgreSQL drivers talk to. It also speaks the Redis protocol.
+- **Safe by type.** Unions with `match`, `Result` with `try`, and `Option` for a value that can be absent. Types also
+  record effects and ownership, so a change that breaks code it did not touch fails to compile.
+- **Use what exists.** Gizlang programs call JavaScript, TypeScript and Python libraries, and run `.js`, `.ts` and `.py`
+  programs, with npm packages.
+
+New to it? [Differences from TypeScript](https://gizstack.com/docs/reference/typescript) is the one page to read
+first.
 
 ## Install
 
 ```sh
-curl -fsSL https://gizstack.com/install | sh       # macOS and Linux
-```
-
-```powershell
-irm https://gizstack.com/install.ps1 | iex         # Windows
-```
-
-The installer puts `giz` in `~/.giz` and needs no administrator account. It checks the signature (Ed25519) and the
-SHA-256 of every file before it installs anything. Then:
-
-```sh
+npm install -g @gizai/cli
 giz init hello && cd hello
-giz run main.giz       # Hello, world
+giz run main.giz       # Hello, Gizlang!
 giz test               # runs main.test.giz
-giz live main.giz      # edit main.giz while it runs: the new code replaces the old
+giz live main.giz      # edit it while it runs
 ```
 
-[Start](docs/start.md) has the install options, the other channels and the next steps.
+The first `giz` command downloads the native toolchain (about 1 GB: compiler, LLVM, libraries) into `~/.giz` and
+checks its signature. It runs on Linux x86-64 (on Windows, in WSL 2); macOS comes later. Node is used only by npm.
+[Start](https://gizstack.com/docs/start) has the details, and the [Playground](https://gizstack.com/play) runs
+Gizlang in the browser with no install.
 
 ## Documentation
 
-| You want to | Read |
-| --- | --- |
-| See what Gizlang can do | [Tour](docs/tour.md) |
-| Install it and run a first program | [Start](docs/start.md) |
-| Do a task, from an empty folder to a result | [Guides](docs/README.md#guides) |
-| Run a server in production | [Operations](docs/README.md#operations) |
-| Find an exact fact | [Reference](docs/reference/README.md) |
-| Change Gizlang itself | [Internals](docs/README.md#internals), [CONTRIBUTING](CONTRIBUTING.md) |
+All documentation is at [gizstack.com/docs](https://gizstack.com/docs). The same pages are in [`docs/`](docs/README.md).
 
-Every page is listed in [the documentation index](docs/README.md). The same pages are at
-[gizstack.com/docs](https://gizstack.com/docs).
+## Status
 
-Gizlang is young. Versions are `0.y.z`: until 1.0, a new minor version can change the language, and the
-[changelog](docs/changelog.md) says what changed. The compiler, LLVM and the C runtime are trusted code with no
-independent security review yet; do not run code you do not trust in the same process.
+Gizlang is young: versions are `0.y.z`, and a new minor version can change the language until 1.0. The
+[changelog](docs/changelog.md) says what changed. Releases are for Linux x86-64 today. The compiler and runtime
+have had no independent security review yet, so do not run code you do not trust in the same process.
 
 ## Build from source
 
-You need Linux (the tested platform), `clang`, `cmake`, `xz` and `curl`.
+On Ubuntu or Debian:
 
 ```sh
-git clone https://github.com/gizai/gizlang
-cd gizlang
-bin/giz bootstrap                              # builds the compiler from its seed, to a fixed point
+sudo apt install clang cmake xz-utils curl libssl-dev libbrotli-dev libsqlite3-dev
+git clone https://github.com/gizai/gizlang && cd gizlang
+bin/giz bootstrap                              # builds the compiler from its seed (a few minutes)
 bin/giz tests/language/examples/norm.giz       # prints 15
 bin/giz test language                          # the language tests
 ```
 
 `bin/giz` builds the compiler and the CLI from this checkout and runs them. It takes every command of the released
-`giz`.
+`giz`. [CONTRIBUTING.md](CONTRIBUTING.md) explains the layout of the repository and how to send a change.
 
-| Folder | What |
-| --- | --- |
-| `compiler/` | The compiler, written in Gizlang. It compiles itself to a fixed point and emits LLVM IR. |
-| `bootstrap/` | The seed: the compiler's own LLVM IR. |
-| `runtime/` | The C platform layer: heap, I/O on libuv, processes, files. |
-| `sdk/` | The standard library (`gizlang:NAME`). |
-| `db/`, `web/`, `fs/`, `ml/`, `hw/` | The libraries `gizdb`, `gizweb`, `gizfs`, `gizml` and `gizhw`. |
-| `vm/` | The VM that runs JavaScript and Python. |
-| `tools/` | The `giz` command and the developer tools, in Gizlang. |
-| `tests/`, `bench/`, `examples/` | Tests, benchmarks with their published results, and programs that must build. |
-| `docs/` | The documentation. |
+## Community
 
-## Run it in the cloud
-
-[GizStack](https://gizstack.com) hosts Gizlang apps: `giz deploy` puts the app in the current folder online at its own
-address, with its database, storage and AI models. You do not need it to use Gizlang; everything in this repository
-works on your own machines.
-
-## Contribute
-
-Bug reports, fixes and new tests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and send
-a change, and [AGENTS.md](AGENTS.md) gives the rules of the code to people and coding agents alike. Questions go to
-[Discussions](https://github.com/gizai/gizlang/discussions), bugs to [Issues](https://github.com/gizai/gizlang/issues),
-and vulnerabilities to [SECURITY.md](SECURITY.md), never to an issue.
-
-## Sponsor
-
-Gizlang is free. If it saves you time, you can [sponsor its development](https://gizstack.com/sponsor).
+Questions and ideas go to [Discussions](https://github.com/gizai/gizlang/discussions), bugs to
+[Issues](https://github.com/gizai/gizlang/issues), and vulnerabilities to [SECURITY.md](SECURITY.md), never to an
+issue. [GizStack](https://gizstack.com) hosts Gizlang apps (`giz deploy`); you do not need it to use Gizlang. If
+Gizlang saves you time, you can [sponsor its development](https://gizstack.com/sponsor).
 
 ## License
 
