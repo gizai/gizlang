@@ -1,0 +1,396 @@
+// gizhw:metal: an Apple GPU through Metal, driven with Objective-C's runtime and gizlang:native (nothing links at
+// build time). gizhw:gpu opens it as kind "metal" and runs the MSL that Kernel.msl prints.
+//
+// Memory is unified: one MTLBuffer in shared storage is its `contents` on the CPU and its `gpuAddress` on the GPU,
+// so a copy to or from the device is a plain copy. The GPU address is a buffer's address everywhere (a view is that
+// address plus an offset, as with CUDA and HIP), and a kernel gets its arguments as one struct of 8-byte words, so
+// no buffer is bound by index. Every live buffer is made resident (useResources) for the commands that follow.
+//
+// The driver does not know any program: it calls what `Objc` gives. `system` gives the libraries' own; a test gives
+// a fake that records the calls.
+import {Native, Library} from "gizlang:native";
+import {Option, Result} from "gizlang:core";
+import * as Memory from "gizlang:memory";
+import * as Math from "gizlang:math";
+import {writeU64LE} from "gizlang:text";
+
+const SCRATCH_BYTES = 4096;
+// The arguments of a launch are written at the start of the scratch block; the two MTLSize values (3 words each) after.
+const SIZES_AT = 2048u;
+const SIZE_BYTES = 24u;
+const FRAMEWORK = "/System/Library/Frameworks/Metal.framework/Metal";
+const RUNTIME = "/usr/lib/libobjc.A.dylib";
+// MTLGPUFamilyApple7 (M1) to Apple10: the families are numbered 1000 + generation.
+const FAMILY_FIRST = 1007;
+const FAMILY_LAST = 1010;
+const FAMILY_BASE = 1000;
+const BOOL_MASK = 255u;
+const USAGE_READ_WRITE = 3u;
+const STATUS_COMPLETED = 4u;
+// MTLLanguageVersion3_0 and 3_1 (bfloat needs 3.1).
+const LANGUAGE_3_0 = 196608u;
+const LANGUAGE_3_1 = 196609u;
+// One command buffer takes this many launches: the GPU starts the first of them while the CPU encodes the rest.
+const COMMIT_EVERY = 128;
+
+/** What the driver needs from Objective-C's runtime and Metal. `send` is objc_msgSend (words: target, selector,
+ * integer arguments; a struct larger than 16 bytes is passed as the address of a copy); `device` is
+ * MTLCreateSystemDefaultDevice; `text` is the C string at an address. */
+export type Objc = {
+    send: (words: Vec<u64>) => u64 effects {io, fail, read, write};
+    selector: (name: string) => u64 effects {io, fail, read, write};
+    find: (name: string) => u64 effects {io, fail, read, write};
+    push: () => u64 effects {io, fail, read, write};
+    pop: (pool: u64) => void effects {io, fail, read, write};
+    device: () => u64 effects {io, fail, read, write};
+    text: (address: u64) => string effects {io, fail, read, write};
+    // C functions a Gizlang value can own memory with: objc_msgSend (a release) and free.
+    sendAddress: u64; freeAddress: u64;
+};
+/** One MTLBuffer: its GPU address (what a kernel gets), CPU address, size and object. */
+export type Alloc = { gpu: u64; cpu: u64; size: i64; handle: u64; };
+/** The command buffer being encoded and its compute encoder (0 when none), the launches in it, the pipeline set last,
+ * and the command buffers committed and not yet waited for. */
+export type Work = { buffer: u64; encoder: u64; launches: i64; last: u64; inflight: Vec<u64>; };
+/** The array of every buffer's object that useResources reads: `dirty` when a buffer came or went since it was made. */
+export type Resident = { array: u64; count: i64; dirty: bool; };
+/** A launch kept for Gpu.replay. */
+export type Launch = { pipeline: u64; blocks: i64; threads: i64; arguments: Vec<u64>; };
+/** The selectors of the calls made for every launch, found once. */
+export type Selectors = { retain: u64; release: u64; setPipeline: u64; setBytes: u64; dispatch: u64; };
+/** An opened Apple GPU: `arch` is "apple7" (M1) to "apple10", the instruction set Kernel.msl prints for. */
+export type Metal = {
+    arch: string; name: string;
+    _nat: Native; _objc: Objc; _sel: Selectors;
+    _device: u64; _queue: u64; _scratch: u64;
+    _text: u64; _options: u64;
+    _allocs: Ref<Vec<Alloc>>; _resident: Ref<Resident>; _work: Ref<Work>;
+    _recording: Ref<Option<Vec<Launch>>>; _recorded: Ref<Vec<Vec<Launch>>>;
+    _failure: Ref<string>;
+};
+
+function sym(name: string, library: Option<Library>): u64 {
+    const l = library;
+    if (l === undefined) { return 0u; }
+    return l.symbol(name) ?? 0u;
+}
+/** A new block that holds the C string of `text` (the caller frees it). */
+function cStringAt(nat: Native, text: string): u64 {
+    let bytes = utf8(text); bytes.push(0u);
+    const at = nat.allocate(bytes.length);
+    nat.write(at, bytes);
+    return at;
+}
+/** `target(text)` with the C string of `text` (the block lives for the call only). */
+function withText(nat: Native, target: u64, text: string): u64 {
+    const at = cStringAt(nat, text);
+    const result = nat.call(target, [at]);
+    nat.free(at);
+    return result;
+}
+/** Objective-C's runtime and Metal as this process has them, or none (not macOS, or no Metal). */
+export function system(nat: Native): Option<Objc> {
+    const metal = nat.open(FRAMEWORK); const runtime = nat.open(RUNTIME); const libc = nat.libc();
+    const send = sym("objc_msgSend", runtime);
+    const register = sym("sel_registerName", runtime);
+    const find = sym("objc_getClass", runtime);
+    const push = sym("objc_autoreleasePoolPush", runtime);
+    const pop = sym("objc_autoreleasePoolPop", runtime);
+    const device = sym("MTLCreateSystemDefaultDevice", metal);
+    const length = sym("strlen", libc);
+    const free = sym("free", libc);
+    if (send === 0u || register === 0u || find === 0u || push === 0u || pop === 0u) { return undefined; }
+    if (device === 0u || length === 0u || free === 0u) { return undefined; }
+    return {
+        send: (words: Vec<u64>): u64 => { return nat.call(send, words); },
+        selector: (name: string): u64 => { return withText(nat, register, name); },
+        find: (name: string): u64 => { return withText(nat, find, name); },
+        push: (): u64 => { return nat.call(push, []); },
+        pop: (pool: u64): void => { nat.call(pop, [pool]); },
+        device: (): u64 => { return nat.call(device, []); },
+        text: (address: u64): string => {
+            if (address === 0u) { return ""; }
+            return string(nat.read(address, i64(nat.call(length, [address]))));
+        },
+        sendAddress: send,
+        freeAddress: free
+    };
+}
+
+/** The message `selector` (a name) to `target`. */
+function call(self: Metal, target: u64, selector: string, arguments: Vec<u64>): u64 {
+    return send(self, target, self._objc.selector(selector), arguments);
+}
+/** The message of the selector `selector` (found before: Selectors) to `target`. */
+function send(self: Metal, target: u64, selector: u64, arguments: Vec<u64>): u64 {
+    let words: Vec<u64> = [target, selector];
+    for (const a of arguments) { words.push(a); }
+    return self._objc.send(words);
+}
+/** The Apple GPU `objc` finds, or none (no GPU, or one before the Apple7 family: Intel Macs, A-series). */
+export function open(nat: Native, objc: Objc): Option<Metal> {
+    const pool = objc.push();
+    const device = objc.device();
+    if (device === 0u) { objc.pop(pool); return undefined; }
+    let m = built(nat, objc, device);
+    let arch = "";
+    let family = FAMILY_FIRST;
+    while (family <= FAMILY_LAST) {
+        if ((call(m, device, "supportsFamily:", [u64(family)]) & BOOL_MASK) !== 0u) {
+            arch = `apple${family - FAMILY_BASE}`;
+        }
+        family += 1;
+    }
+    if (arch === "") { call(m, device, "release", []); objc.pop(pool); return undefined; }
+    m.name = objc.text(call(m, call(m, device, "name", []), "UTF8String", []));
+    m._queue = call(m, device, "newCommandQueue", []);
+    objc.pop(pool);
+    if (m._queue === 0u) { return undefined; }
+    m.arch = arch;
+    return m;
+}
+function built(nat: Native, objc: Objc, device: u64): Metal {
+    const sel: Selectors = {
+        retain: objc.selector("retain"), release: objc.selector("release"),
+        setPipeline: objc.selector("setComputePipelineState:"),
+        setBytes: objc.selector("setBytes:length:atIndex:"),
+        dispatch: objc.selector("dispatchThreadgroups:threadsPerThreadgroup:")
+    };
+    const allocs: Vec<Alloc> = []; const recorded: Vec<Vec<Launch>> = []; const idle: Option<Vec<Launch>> = undefined;
+    const none: Vec<u64> = [];
+    const empty: Resident = { array: 0u, count: 0, dirty: false };
+    const quiet: Work = { buffer: 0u, encoder: 0u, launches: 0, last: 0u, inflight: none };
+    return {
+        arch: "", name: "", _nat: nat, _objc: objc, _sel: sel, _device: device, _queue: 0u,
+        _scratch: nat.allocate(SCRATCH_BYTES),
+        _text: objc.find("NSString"), _options: objc.find("MTLCompileOptions"),
+        _allocs: Memory.create(allocs),
+        _resident: Memory.create(empty), _work: Memory.create(quiet),
+        _recording: Memory.create(idle), _recorded: Memory.create(recorded), _failure: Memory.create("")
+    };
+}
+
+/** The index of the last buffer whose GPU address is at most `address`, or -1. */
+function locate(allocs: Vec<Alloc>, address: u64): i64 {
+    let low = 0; let high = allocs.length;
+    while (low < high) {
+        const middle = (low + high) / 2;
+        if (allocs[middle].gpu <= address) { low = middle + 1; } else { high = middle; }
+    }
+    return low - 1;
+}
+/** A new buffer of `size` bytes (shared storage), contents undefined: its GPU address, or 0 when there is no room. */
+export function Metal.alloc(self: Metal, size: i64): u64 {
+    assert(size > 0);
+    const pool = self._objc.push();
+    const handle = call(self, self._device, "newBufferWithLength:options:", [u64(size), 0u]);
+    self._objc.pop(pool);
+    if (handle === 0u) { return 0u; }
+    const gpu = call(self, handle, "gpuAddress", []);
+    const allocs = Memory.load(self._allocs);
+    const at = locate(allocs, gpu) + 1;
+    let next: Vec<Alloc> = allocs.slice(0, at);
+    next.push({ gpu: gpu, cpu: call(self, handle, "contents", []), size: size, handle: handle });
+    for (const a of allocs.slice(at, allocs.length)) { next.push(a); }
+    Memory.store(self._allocs, next);
+    // An encoder that is open must see the new buffer too.
+    const work = Memory.load(self._work);
+    if (work.encoder !== 0u) { call(self, work.encoder, "useResource:usage:", [handle, USAGE_READ_WRITE]); }
+    let resident = Memory.load(self._resident); resident.dirty = true;
+    Memory.store(self._resident, resident);
+    return gpu;
+}
+/** Frees the buffer at GPU address `address` (after the work before: the GPU may still read it). */
+export function Metal.free(self: Metal, address: u64): void {
+    // A failed command buffer before faults here, as a sync would.
+    assert(self.sync() === 0u);
+    const allocs = Memory.load(self._allocs);
+    const at = locate(allocs, address);
+    assert(at >= 0 && allocs[at].gpu === address);
+    call(self, allocs[at].handle, "release", []);
+    let next: Vec<Alloc> = allocs.slice(0, at);
+    for (const a of allocs.slice(at + 1, allocs.length)) { next.push(a); }
+    Memory.store(self._allocs, next);
+    let resident = Memory.load(self._resident); resident.dirty = true;
+    Memory.store(self._resident, resident);
+}
+/** The CPU address of the byte at GPU address `address` (inside a buffer). */
+export function Metal.host(self: Metal, address: u64): u64 {
+    const allocs = Memory.load(self._allocs);
+    const at = locate(allocs, address);
+    assert(at >= 0 && address < allocs[at].gpu + u64(allocs[at].size));
+    return allocs[at].cpu + (address - allocs[at].gpu);
+}
+/** The size of the buffer at GPU address `address`. */
+export function Metal.sizeOf(self: Metal, address: u64): i64 {
+    const allocs = Memory.load(self._allocs);
+    const at = locate(allocs, address);
+    assert(at >= 0 && allocs[at].gpu === address);
+    return allocs[at].size;
+}
+/** The bytes the GPU lets this process use (its recommended working set), and those its buffers hold now. */
+export function Metal.workingSet(self: Metal): i64 {
+    return i64(call(self, self._device, "recommendedMaxWorkingSetSize", []));
+}
+export function Metal.allocated(self: Metal): i64 { return i64(call(self, self._device, "currentAllocatedSize", [])); }
+/** The size of the largest buffer. */
+export function Metal.maxBuffer(self: Metal): i64 { return i64(call(self, self._device, "maxBufferLength", [])); }
+/** The function a Gizlang value that owns a buffer is given (Native.own) and the free of host memory. */
+export function Metal.releaseFunction(self: Metal): u64 { return self._objc.sendAddress; }
+export function Metal.hostFree(self: Metal): u64 { return self._objc.freeAddress; }
+/** The text of the last failure of a command buffer or a compile. */
+export function Metal.failure(self: Metal): string { return Memory.load(self._failure); }
+
+function nsString(self: Metal, text: string): u64 {
+    const at = cStringAt(self._nat, text);
+    const made = call(self, self._text, "stringWithUTF8String:", [at]);
+    self._nat.free(at);
+    return made;
+}
+/** The text of an NSError (0: none). */
+function errorText(self: Metal, error: u64): string {
+    if (error === 0u) { return "no error"; }
+    return self._objc.text(call(self, call(self, error, "localizedDescription", []), "UTF8String", []));
+}
+/** The failure of a compile of `name`: the NSError the call left at scratch. */
+function failedCompile(self: Metal, pool: u64, name: string): u64 throws string {
+    const message = errorText(self, self._nat.read(self._scratch, 8).readU64LE(0));
+    self._objc.pop(pool);
+    Memory.store(self._failure, message);
+    return Result.err(`${name}: ${message}`);
+}
+/** The compute pipeline of the function `name` of the MSL `source`, compiled by the system compiler (no Xcode). */
+export function Metal.compile(self: Metal, source: string, name: string): u64 throws string {
+    const pool = self._objc.push();
+    const options = call(self, call(self, self._options, "alloc", []), "init", []);
+    // Fast math off: a result equals the CPU's. bfloat needs MSL 3.1.
+    call(self, options, "setFastMathEnabled:", [0u]);
+    call(self, options, "setLanguageVersion:", [source.indexOf("bfloat") >= 0 ? LANGUAGE_3_1 : LANGUAGE_3_0]);
+    self._nat.write(self._scratch, filled(8, 0u));
+    const library = call(
+        self, self._device, "newLibraryWithSource:options:error:", [nsString(self, source), options, self._scratch]
+    );
+    call(self, options, "release", []);
+    if (library === 0u) { return failedCompile(self, pool, name); }
+    const entry = call(self, library, "newFunctionWithName:", [nsString(self, name)]);
+    call(self, library, "release", []);
+    if (entry === 0u) { self._objc.pop(pool); return Result.err(`${name}: no such function in the program`); }
+    self._nat.write(self._scratch, filled(8, 0u));
+    const pipeline = call(self, self._device, "newComputePipelineStateWithFunction:error:", [entry, self._scratch]);
+    call(self, entry, "release", []);
+    if (pipeline === 0u) { return failedCompile(self, pool, name); }
+    self._objc.pop(pool);
+    return Result.ok(pipeline);
+}
+
+/** The compute encoder commands go to: a new command buffer and encoder when none is open. */
+function begin(self: Metal): u64 {
+    const work = Memory.load(self._work);
+    if (work.encoder !== 0u) { return work.encoder; }
+    const pool = self._objc.push();
+    const buffer = send(self, call(self, self._queue, "commandBuffer", []), self._sel.retain, []);
+    const encoder = send(self, call(self, buffer, "computeCommandEncoder", []), self._sel.retain, []);
+    self._objc.pop(pool);
+    let resident = Memory.load(self._resident);
+    if (resident.dirty) {
+        const allocs = Memory.load(self._allocs);
+        if (resident.array !== 0u) { self._nat.free(resident.array); }
+        let words: bytes = b"";
+        for (const a of allocs) { writeU64LE(words, a.handle); }
+        resident = { array: self._nat.allocate(Math.maxI64(words.length, 8)), count: allocs.length, dirty: false };
+        self._nat.write(resident.array, words);
+        Memory.store(self._resident, resident);
+    }
+    if (resident.count > 0) {
+        call(self, encoder, "useResources:count:usage:", [resident.array, u64(resident.count), USAGE_READ_WRITE]);
+    }
+    Memory.store(self._work, { buffer: buffer, encoder: encoder, launches: 0, last: 0u, inflight: work.inflight });
+    return encoder;
+}
+/** Ends the open encoder and commits its command buffer, without waiting. */
+function flush(self: Metal): void {
+    const work = Memory.load(self._work);
+    if (work.encoder === 0u) { return; }
+    call(self, work.encoder, "endEncoding", []);
+    send(self, work.encoder, self._sel.release, []);
+    call(self, work.buffer, "commit", []);
+    let inflight = work.inflight; inflight.push(work.buffer);
+    Memory.store(self._work, { buffer: 0u, encoder: 0u, launches: 0, last: 0u, inflight: inflight });
+}
+/** Waits for every launched kernel: 0, or 1 when a command buffer failed (Metal.failure says why). */
+export function Metal.sync(self: Metal): u64 {
+    flush(self);
+    const work = Memory.load(self._work);
+    let failed = 0u;
+    for (const buffer of work.inflight) {
+        call(self, buffer, "waitUntilCompleted", []);
+        if (call(self, buffer, "status", []) !== STATUS_COMPLETED) {
+            failed = 1u;
+            const pool = self._objc.push();
+            Memory.store(self._failure, errorText(self, call(self, buffer, "error", [])));
+            self._objc.pop(pool);
+        }
+        send(self, buffer, self._sel.release, []);
+    }
+    if (work.inflight.length > 0) {
+        const none: Vec<u64> = [];
+        Memory.store(self._work, { buffer: 0u, encoder: 0u, launches: 0, last: 0u, inflight: none });
+    }
+    return failed;
+}
+function encode(self: Metal, l: Launch): void {
+    // The words go to scratch before the sizes, and setBytes takes at most 4 KB.
+    assert(8 * l.arguments.length <= i64(SIZES_AT));
+    const encoder = begin(self);
+    let work = Memory.load(self._work);
+    let words: bytes = b"";
+    for (const a of l.arguments) { writeU64LE(words, a); }
+    self._nat.write(self._scratch, words);
+    // The MTLSize of the workgroups and of the threads: structs of 24 bytes are passed by address.
+    let sizes: bytes = b"";
+    writeU64LE(sizes, u64(l.blocks)); writeU64LE(sizes, 1u); writeU64LE(sizes, 1u);
+    writeU64LE(sizes, u64(l.threads)); writeU64LE(sizes, 1u); writeU64LE(sizes, 1u);
+    self._nat.write(self._scratch + SIZES_AT, sizes);
+    if (work.last !== l.pipeline) { send(self, encoder, self._sel.setPipeline, [l.pipeline]); }
+    send(self, encoder, self._sel.setBytes, [self._scratch, u64(8 * l.arguments.length), 0u]);
+    send(self, encoder, self._sel.dispatch, [self._scratch + SIZES_AT, self._scratch + SIZES_AT + SIZE_BYTES]);
+    work.last = l.pipeline; work.launches += 1;
+    Memory.store(self._work, work);
+    if (work.launches >= COMMIT_EVERY) { flush(self); }
+}
+/** Runs `pipeline` on `blocks` workgroups of `threads` threads with `arguments` (8-byte words): returns at once. */
+export function Metal.launch(self: Metal, pipeline: u64, blocks: i64, threads: i64, arguments: Vec<u64>): void {
+    const launch: Launch = { pipeline: pipeline, blocks: blocks, threads: threads, arguments: arguments };
+    const kept = Memory.load(self._recording);
+    if (kept !== undefined) {
+        let more = kept; more.push(launch);
+        Memory.store(self._recording, more);
+        return;
+    }
+    encode(self, launch);
+}
+/** From now on launches run nothing: they are kept for finishRecording. */
+export function Metal.startRecording(self: Metal): void {
+    const none: Vec<Launch> = [];
+    Memory.store(self._recording, none);
+}
+/** The launches kept since startRecording, as a recording to replay (a number); launches run again from now on. */
+export function Metal.finishRecording(self: Metal): i64 {
+    const kept = Memory.load(self._recording) ?? [];
+    const idle: Option<Vec<Launch>> = undefined;
+    Memory.store(self._recording, idle);
+    let all = Memory.load(self._recorded); all.push(kept);
+    Memory.store(self._recorded, all);
+    return all.length;
+}
+/** Runs the launches of recording `id` again, in order. */
+export function Metal.replay(self: Metal, id: i64): void {
+    for (const l of Memory.load(self._recorded)[id - 1]) { encode(self, l); }
+}
+/** Forgets recording `id`. */
+export function Metal.forget(self: Metal, id: i64): void {
+    let all = Memory.load(self._recorded);
+    const none: Vec<Launch> = [];
+    all[id - 1] = none;
+    Memory.store(self._recorded, all);
+}

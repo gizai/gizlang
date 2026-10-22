@@ -1,10 +1,10 @@
-/* gizlang:machine (sdk/hw/machine.giz): what this machine is, detected, never inferred from a model name.
+/* gizlang:machine (sdk/core/machine.giz): what this machine is, detected, never inferred from a model name.
  *
  * gizlang_machine_cpu gives the architecture, then the instruction-set features as LLVM names them, separated by
  * spaces. On x86-64 the features stop at the level that code runs at (runtime/levels.c, GIZLANG_CPU): a program
  * capped at v3 sees no AVX-512, so every choice made from the list (a kernel, a unit's -march) obeys the one cap.
  *
- * gizlang_machine_topology gives lines of text that sdk/hw/machine.giz reads:
+ * gizlang_machine_topology gives lines of text that sdk/core/machine.giz reads:
  *   cpus LIST                 the CPUs this process may run on (its affinity)
  *   cache LEVEL BYTES LIST    one cache instance (data or unified) and the CPUs that share it
  *   node BYTES LIST           one memory node and its CPUs (LIST empty: memory with no CPUs, as CXL memory)
