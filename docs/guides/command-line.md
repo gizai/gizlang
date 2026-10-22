@@ -127,7 +127,7 @@ compiler uses ([packages](packages.md)).
 | `name`, `version` | The package identity. `giz publish` uses them. |
 | `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../start.md#keep-the-toolchain-current)). `giz init` from a release writes it. |
 | `gizlang.entry` | The entry source. Necessary. Its `sha256` pin is optional (see below). |
-| `gizlang.modules` | The other sources, by module name, each with an optional pin. Use `{}` when there are no other sources. |
+| `gizlang.modules` | Optional: the sources that other packages import by name, each with an optional pin. A relative import (`"./shapes.giz"`) needs no entry. |
 | `gizlang.requires` | The lowest registry versions that the package needs, for example `{"geo": "1.0.0"}`. `giz get` writes it. |
 | `gizlang.dependencies` | Package folders inside this package (`vendor/NAME`), each pinned by the sha256 of its `package.json`. `giz get` writes it. |
 | `native` (on an entry or module) | The C libraries that the source can declare, for example `"native": ["m"]`. |

@@ -25,14 +25,13 @@ import * as Http from "gizlang:http";
 import * as Store from "gizdb:store";
 
 function main(sys: System): i64 {
-    const db = Store.open(sys, "visits").unwrap();
-    db.exec("CREATE TABLE IF NOT EXISTS visits (path TEXT)").unwrap();
-    const listener = sys.listen("127.0.0.1", 8080)!;
-    Http.serve(listener, (request: Http.Request): Http.Response => {
-        db.query("INSERT INTO visits VALUES ($1)", [request.path]).unwrap();
-        const count = db.query("SELECT count(*) FROM visits", []).unwrap().rows[0][0]!;
+    const db = Store.open(sys, "visits");
+    db.exec("CREATE TABLE IF NOT EXISTS visits (path TEXT)");
+    Http.serve(sys.listen("127.0.0.1", 8080), (request: Http.Request): Http.Response => {
+        db.query("INSERT INTO visits VALUES ($1)", [request.path]);
+        const count = db.query("SELECT count(*) FROM visits", []).rows[0][0];
         return Http.text(200, `Hello! You are visitor ${count}.\n`);
-    })!;
+    });
     return 0;
 }
 ```
@@ -102,8 +101,8 @@ giz test               # runs main.test.giz
 giz live main.giz      # edit it while it runs
 ```
 
-The first `giz` command downloads the native toolchain (about 1 GB: compiler, LLVM, libraries) into `~/.giz` and
-checks its signature. It runs on Linux x86-64 (on Windows, in WSL 2); macOS comes later. Node is used only by npm.
+The first `giz` command downloads the native toolchain (compiler, LLVM, libraries: about 190 MB, 1.2 GB installed)
+into `~/.giz` and checks its signature. It runs on Linux x86-64 (on Windows, in WSL 2); macOS comes later. Node is used only by npm.
 [Start](https://gizstack.com/docs/start) has the details, and the [Playground](https://gizstack.com/play) runs
 Gizlang in the browser with no install.
 

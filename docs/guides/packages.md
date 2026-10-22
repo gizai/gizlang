@@ -4,8 +4,9 @@ aliases: /packages /docs/packages
 ---
 # Packages
 
-A Gizlang package is a folder with a `package.json` manifest. The manifest pins every source by
-SHA-256, so a build reads exactly the bytes that you reviewed.
+A Gizlang package is a folder with a `package.json` manifest. `giz init` writes one. A source imports another
+file of the folder by its relative path (`import {area} from "./shapes.giz";`), with no entry in the manifest. A pin
+(the SHA-256 of a source) is optional: with pins, a build reads exactly the bytes that you reviewed.
 
 :::status{of="packages"}
 :::
@@ -17,9 +18,8 @@ SHA-256, so a build reads exactly the bytes that you reviewed.
   "name": "geo",
   "version": "1.0.0",
   "gizlang": {
-    "version": "0.2.0",
-    "entry": { "path": "main.giz", "sha256": "…" },
-    "modules": { "shapes": { "path": "shapes.giz", "sha256": "…" } }
+    "entry": { "path": "main.giz" },
+    "modules": { "shapes": { "path": "shapes.giz" } }
   }
 }
 ```
@@ -27,10 +27,10 @@ SHA-256, so a build reads exactly the bytes that you reviewed.
 | Field | Meaning |
 | --- | --- |
 | `gizlang.version` | The toolchain version that builds the package |
-| `gizlang.entry` | The main source and its pin |
-| `gizlang.modules` | The other sources, by module name, each with its pin |
+| `gizlang.entry` | The main source, with an optional pin |
+| `gizlang.modules` | Optional: the sources that other packages import by name (`"shapes"`), each with an optional pin |
 
-`giz pin DIR` refreshes the pins after you edit a source.
+`giz pin DIR` writes the pins, and refreshes them after you edit a pinned source.
 
 ## Use a package
 
