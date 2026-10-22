@@ -133,6 +133,8 @@ int64_t gizlang_memory_limit_bytes(int32_t *status, void *context) {
 }
 int64_t gizlang_memory_resident_bytes(int32_t *status, void *context) { (void)status; (void)context; return 0; }
 int64_t gizlang_memory_room_bytes(int32_t *status, void *context) { (void)status; (void)context; return INT64_MAX; }
+/* Wasm has its own allocator: Memory.census lists the heap's objects only. */
+void gizlang_block_census(Gizlang_BlockCensus *census) { memset(census, 0, sizeof(*census)); }
 int64_t gizlang_memory_set_essential(int32_t *status, void *context, int64_t on) { (void)status; (void)context; (void)on; return 0; }
 /* Replay (runtime/replay.h) is native only: it stays off, so generated code
  * never calls these. */
