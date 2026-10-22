@@ -126,5 +126,9 @@ is faster.
 | fib.js, loop.js, obj.js, prop.js, method.js | Bun 1.3.11 | 1.08 to 1.86 |
 | fib.py, loop.py, nbody.py, attr.py, method.py | PyPy 7.3.20 | 1.10 to 1.90 |
 | An empty program (start and exit) | Bun, PyPy | 2.06 (JS), 6.08 (Python) |
+| classes.js, closures.js, collections.js, json.js, strings.js | Bun 1.3.11 | 0.09 to 0.63 |
+| chaos.py, deltablue.py, go.py, nqueens.py, raytrace.py, richards.py | PyPy 7.3.20 | 0.11 to 0.84 |
+
+The first rows are small loops. The last two rows are real programs: there the VM is slower today.
 
 Each program and its number are in [the VM internals](../internals/vm.md#5-performance).

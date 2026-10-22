@@ -627,6 +627,6 @@ def delta_blue(n):
     projection_test(n)
 
 
-for i in range(60):
+for i in range(1200):
     delta_blue(100)
 print(planner is not None)

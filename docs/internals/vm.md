@@ -153,6 +153,28 @@ is faster).
 | empty.js | 3.5 | Bun 7.2 | 2.06 |
 | empty.py | 4.0 | PyPy 24.3 | 6.08 |
 
+Real programs are slower than the references today. `bin/giz bench/vm/run.giz` runs every program of `bench/vm/js` and
+`bench/vm/py` and checks that the VM prints what the reference prints. The table below is a release build on a build
+host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alternately.
+
+| Program | VM ms | Reference ms | Ratio |
+| --- | --- | --- | --- |
+| classes.js | 117.8 | Bun 38.3 | 0.33 |
+| closures.js | 602.2 | Bun 55.6 | 0.09 |
+| collections.js | 259.8 | Bun 162.8 | 0.63 |
+| json.js | 325.0 | Bun 98.8 | 0.30 |
+| strings.js | 218.1 | Bun 97.7 | 0.45 |
+| chaos.py | 662.4 | PyPy 328.5 | 0.50 |
+| deltablue.py | 2482.2 | PyPy 585.1 | 0.24 |
+| go.py | 3240.6 | PyPy 2718.7 | 0.84 |
+| nqueens.py | 2630.7 | PyPy 1098.2 | 0.42 |
+| raytrace.py | 3009.4 | PyPy 330.5 | 0.11 |
+| richards.py | 2437.3 | PyPy 514.6 | 0.21 |
+
+The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
+still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
+attribute reads of many classes.
+
 A named property read whose map the feedback saw is two loads: the map compare and the slot.
 
 FastAPI (`/bench` returning a small dict, the ASGI app called in process, 10000 calls after 3000): VM 45.3 us,
