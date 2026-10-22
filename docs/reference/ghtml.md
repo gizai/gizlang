@@ -166,10 +166,22 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 `$GIZLANG_CACHE/tailwind/v4.3.3/`, checked, and run from there (`GIZLANG_TAILWIND` names an executable of your own). The sheet is kept by the content of
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
-```ts
-const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("brand", brand)]), true)!;   // DTCG JSON -> @theme
-const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
-return Web.listen(sys, 8080, Pages.shell(css), Web.serving(), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
+```gizlang
+import {System} from "gizlang:system";
+import * as Web from "gizweb";
+import * as Pages from "gizweb:pages";
+import * as Tailwind from "gizweb:tailwind";
+import * as Tokens from "gizweb:tokens";
+
+/** The pages of the site. Each server thread makes its own. */
+function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
+
+/** Serves the site on port 8080, with the style sheet of the Tailwind classes that its files use. */
+export function serve(sys: System, brand: string): i64 {
+    const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("brand", brand)]), true)!;   // DTCG JSON -> @theme
+    const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
+    return Web.listen(sys, 8080, Pages.shell(css), Web.serving(), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
+}
 ```
 
 - `class="p-4 text-brand-500"` and `class:font-bold={bold}` both work: the compiler cannot see a `class:` directive, so the module lists the names after

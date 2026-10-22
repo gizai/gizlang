@@ -7,7 +7,7 @@ are counted, not collected.
 One toolchain gives the language and the libraries for the work around it: a database, a web framework, storage,
 tensors and AI models, and device access. It also runs JavaScript, TypeScript and Python programs.
 
-```typescript
+```gizlang
 type Shape = | { kind: "circle"; r: f64; } | { kind: "square"; side: f64; };
 
 function area(s: Shape): f64 {
