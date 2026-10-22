@@ -12,6 +12,9 @@ Thank you for helping. Bug reports, fixes, tests and documentation are all welco
 
 ## Build and test
 
+On Ubuntu or Debian, install the build tools first:
+`sudo apt install clang cmake xz-utils curl libssl-dev libbrotli-dev libsqlite3-dev`.
+
 ```sh
 bin/giz bootstrap                  # once, and after each change of compiler/
 bin/giz check FILE.giz             # errors with source lines, then the tests the edit affects
@@ -19,8 +22,10 @@ bin/giz test FILE.test.giz         # one test file
 bin/giz test NAME                  # the cases and suites under tests/NAME
 ```
 
-Run the tests of what you changed before you push; CI runs the rest. A behavior change comes with its test in `tests/`
-([tests/README](tests/README.md)), and a document under `docs/` states only what a test checks today.
+Run the tests of what you changed before you push. Test data that is not in git (`tests/data.lock`) comes by hash
+from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on the first test run. A behavior change
+comes with its test in `tests/` ([tests/README](tests/README.md)), and a document under `docs/` states only what a
+test checks today.
 
 ## The rules of the code
 
@@ -39,5 +44,6 @@ submit it under the MIT license. `git commit -s` adds it. Contributions are unde
 
 ## Review
 
-A maintainer answers a pull request within a few days. CI must pass. We may ask for changes, or make small ones
+A maintainer answers a pull request within a few days, and runs the full suite before the merge. We may ask for
+changes, or make small ones
 ourselves before we merge. A pull request that waits for its author for 30 days is closed; reopen it any time.
