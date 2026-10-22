@@ -88,7 +88,13 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
 - **Graph (MIR, `mir.giz`).** SSA over basic blocks, built from the bytecode and the inline-cache feedback. Types:
   Value, Int, F64, Bool, Obj, Word. Each instruction that can exit has a frame state: the interpreter frames (inlined
   ones too) and the SSA value of each live register. Calls to a known function are inlined up to depth 3; `new` of a
-  known class inlines the constructor with the new object as `this`.
+  known class inlines the constructor with the new object as `this`. A closure the code makes is a known function,
+  so a callback passed to an inlined function is inlined too. A call of `forEach`, `map`, `filter`, `some`, `every`,
+  `find`, `findIndex`, `reduce` or `reduceRight` on an array inlines that method's JavaScript form (`jseval.giz`
+  arrayInline, made and run once at the first such native call) in place of the native. A loop header has a phi only
+  for the registers the loop writes. A guard moved before its loop that fails marks the loop to keep its guards in
+  place, not its first instruction generic. A call from an inlined frame writes the link stack entries of the inlined
+  frames, so a stack a native captures shows them.
 - **Speculation.** A guard checks what the feedback saw: an int, a double, an object's map, a function's identity, the
   prototype epoch (prototypes and Python classes only; a JavaScript own property needs none). An int that enters a
   loop (an OSR register, a word the loop keeps in a register, an invariant read) is guarded to [0, B], with B at least
@@ -161,17 +167,18 @@ host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alterna
 
 | Program | VM ms | Reference ms | Ratio |
 | --- | --- | --- | --- |
-| classes.js | 117.8 | Bun 38.3 | 0.33 |
-| closures.js | 602.2 | Bun 55.6 | 0.09 |
-| collections.js | 259.8 | Bun 162.8 | 0.63 |
-| json.js | 325.0 | Bun 98.8 | 0.30 |
-| strings.js | 218.1 | Bun 97.7 | 0.45 |
-| chaos.py | 662.4 | PyPy 328.5 | 0.50 |
-| deltablue.py | 2482.2 | PyPy 585.1 | 0.24 |
-| go.py | 3240.6 | PyPy 2718.7 | 0.84 |
-| nqueens.py | 2630.7 | PyPy 1098.2 | 0.42 |
-| raytrace.py | 3009.4 | PyPy 330.5 | 0.11 |
-| richards.py | 2437.3 | PyPy 514.6 | 0.21 |
+| callbacks.js | 263.6 | Bun 60.9 | 0.23 |
+| classes.js | 121.6 | Bun 45.2 | 0.37 |
+| closures.js | 206.7 | Bun 59.6 | 0.29 |
+| collections.js | 272.1 | Bun 169.4 | 0.62 |
+| json.js | 352.0 | Bun 102.3 | 0.29 |
+| strings.js | 227.6 | Bun 103.4 | 0.45 |
+| chaos.py | 697.1 | PyPy 352.4 | 0.51 |
+| deltablue.py | 1731.9 | PyPy 629.0 | 0.36 |
+| go.py | 3396.8 | PyPy 2840.1 | 0.84 |
+| nqueens.py | 2852.8 | PyPy 1137.2 | 0.40 |
+| raytrace.py | 3269.0 | PyPy 367.2 | 0.11 |
+| richards.py | 1388.4 | PyPy 536.7 | 0.39 |
 
 The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
 still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
