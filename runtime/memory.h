@@ -103,6 +103,9 @@ extern void (*gizlang_memory_reclaim_loops)(void);
 int64_t gizlang_memory_resident(void);
 /* The bytes the host can still give before its kernel kills a process (cgroup and machine room); INT64_MAX where unknown. */
 int64_t gizlang_memory_room(void);
+/* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.c
+ * measured): a World collects when it moved. */
+uint64_t gizlang_memory_pressed(void);
 /* Marks the calling thread as one that must not fail while others still use the limit (a server's engine loop): it may take the
  * reserve. */
 void gizlang_memory_essential(int on);

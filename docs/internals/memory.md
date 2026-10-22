@@ -56,6 +56,10 @@ fails with fault 11 on the thread that asks (the table below).
   collection left (at least 4,096 objects or 4 MiB), or when the budget is below a quarter of the
   limit and has fallen by a sixteenth of the limit since the last collection. The budget shows
   dead buffers that a heap object held: the heap does not count them itself.
+- A buffer that came from another thread is shared, and the budget does not count it. So a Ref
+  allocation also collects once each time the allocator finds the process past 3/4 of its limit
+  and grown by 1/64 of the limit since the last such time (`gizlang_memory_pressed`). A process
+  that stays high with live data does not collect again until it grows.
 - When a call ends, the World's heap is collected into the call's budget before the leak check
   (`runtime/process.c`, `wasm.c`). A byte that is still taken is a leak (exit 70).
 - A task that faults, also with fault 11 (over the budget), fails alone: its joiner gets the
