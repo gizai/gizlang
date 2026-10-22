@@ -119,8 +119,8 @@ mean 6
 `satisfies(sys, "1.2.3", "^1.0.0")` with checked types instead of naming the function as text.
 
 A Python C module (a wheel's `.so`) runs in CPython 3.15, which the toolchain ships as `libgizpython` (a source checkout
-builds it once on the first run of a `.py` program). The shipped one lacks `zlib`, `ctypes`, `bz2`, `lzma`, `sqlite3`
-and `uuid` today: the release's sysroot has no headers for them.
+builds it once on the first run of a `.py` program). The shipped one has `zlib` and `sqlite3`. It lacks `ctypes`, `bz2`
+and `lzma` today, and `uuid` uses its pure-Python code: the release's sysroot has no libraries for them.
 
 ## Conformance
 
