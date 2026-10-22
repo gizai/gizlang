@@ -30,6 +30,7 @@ today.
 | [The command line](guides/command-line.md) | Make a project, then run, check, test and build it |
 | [Packages](guides/packages.md) | Use the manifest, pins, dependencies and npm packages, and publish a package |
 | [Web apps](guides/web.md) | Build a server-rendered web app with GizWeb |
+| [Accounts and sign-in](guides/auth.md) | People, sessions, teams, API tokens, passkeys and provider sign-in in a GizWeb app |
 | [Model your data](guides/model.md) | Give one record type its table, typed queries, forms and views |
 | [GizDB](guides/data.md) | Use the database in a program or as a server |
 | [Vector search](guides/vector.md) | Index embeddings and find the nearest rows with SQL |
