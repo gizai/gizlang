@@ -11,7 +11,7 @@ and local LLM, image and video generation.**
 [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![npm](https://img.shields.io/npm/v/@gizai/cli?label=npm%20%40gizai%2Fcli)](https://www.npmjs.com/package/@gizai/cli)
+[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/start)
 
 </div>
 
