@@ -7,7 +7,7 @@ goroutines of Go (ROADMAP §3). Do this before anyone uses a task for each conne
 - `main.go` does the same with goroutines on one OS thread (`GOMAXPROCS(1)`), as a Gizlang World runs its tasks.
 
 ```sh
-gizstack build bench/runtime/tasks/main.giz -o /tmp/tasks && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks
+giz build bench/runtime/tasks/main.giz -o /tmp/tasks && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks
 (cd bench/runtime/tasks && go build -o /tmp/tasks-go main.go) && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks-go
 ```
 

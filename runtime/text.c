@@ -10,7 +10,7 @@
 #include "win32.h"
 #endif
 
-/* A reader that closed the console (`gizstack work list | head -1`) ends the program as SIGPIPE ends a
+/* A reader that closed the console (`giz work list | head -1`) ends the program as SIGPIPE ends a
  * Unix filter: no fault (R006 was printed for every such pipe). Other write errors stay R006. */
 static int32_t console_failed(void) {
     if (errno != EPIPE) return GIZLANG_FAULT_CONSOLE;

@@ -2,7 +2,7 @@
 
 ## CRC-32C (crc32c.giz)
 
-`bin/gizstack bench/sdk/compress/crc32c.giz 40` checksums a 64 MiB buffer 40 times per batch, three batches, and
+`bin/giz bench/sdk/compress/crc32c.giz 40` checksums a 64 MiB buffer 40 times per batch, three batches, and
 prints the best. Host: AMD Ryzen AI MAX+ 395 (maximum clock 5.19 GHz), this machine, 2026-10-22.
 
 | Path | GB/s |

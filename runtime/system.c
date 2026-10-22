@@ -1799,7 +1799,7 @@ static char **environment_with(char **adds,int inherit,int spawned,int64_t *erro
         int replaced=0;
         if(gizlang_file_pool_set&&!strncmp(environ[i],"UV_THREADPOOL_SIZE=",19))continue;
         /* The descriptors this process was handed are its own (gizlang_system_handed), never a spawned child's; an exec keeps
-         * them (the same process), so `gizstack storage node start --listen HOST:handed` reaches the storage tool with them. */
+         * them (the same process), so `giz storage node start --listen HOST:handed` reaches the storage tool with them. */
         if(spawned&&!strncmp(environ[i],"GIZLANG_HANDED=",15))continue;
         for(size_t j=0;j<added;j++){size_t name=(size_t)(strchr(adds[j],'=')-adds[j])+1;if(!strncmp(environ[i],adds[j],name))replaced=1;}
         if(!replaced)env[count++]=environ[i];

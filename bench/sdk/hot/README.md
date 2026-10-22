@@ -28,10 +28,10 @@ compress imports to `./json.giz` and `./compress.giz`.
 export GIZLANG_SLOT=a build host-18
 export GIZLANG_BUILD="$PWD/../build-c12"
 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% sh -c '
-  bin/gizstack build bench/.work/sdk-before/run.giz -o bench/.work/sdk-before-bin &&
-  bin/gizstack build bench/sdk/hot/run.giz -o bench/.work/sdk-after-bin &&
+  bin/giz build bench/.work/sdk-before/run.giz -o bench/.work/sdk-before-bin &&
+  bin/giz build bench/sdk/hot/run.giz -o bench/.work/sdk-after-bin &&
   export GIZLANG_CPU=x86-64 &&
-  bin/gizstack bench/sdk/hot/measure.giz bench/.work/sdk-before-bin bench/.work/sdk-after-bin
+  bin/giz bench/sdk/hot/measure.giz bench/.work/sdk-before-bin bench/.work/sdk-after-bin
 '
 ```
 

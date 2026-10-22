@@ -60,8 +60,8 @@ partial payments, returns with credits, reorder levels for each location, edits 
 
 ```sh
 npm ci --include=dev --prefix bench
-bin/gizstack bench/compiler/agents/run.giz --suite depot --self-test   # reference solutions pass every stage
-bin/gizstack bench/compiler/agents/run.giz --suite depot --agent 'COMMAND' --runs 10 --jobs 8   # in parallel
+bin/giz bench/compiler/agents/run.giz --suite depot --self-test   # reference solutions pass every stage
+bin/giz bench/compiler/agents/run.giz --suite depot --agent 'COMMAND' --runs 10 --jobs 8   # in parallel
 ```
 
 - `--agent` copies the program into a new directory for each run and language. For each change, it
@@ -82,7 +82,7 @@ one time with GPT-5.6-Luna at low effort, and one time with GPT-6.1-Sol at mediu
 
 After each change, the harness records:
 
-- whether the program checks (`gizstack check`, `tsc --strict`);
+- whether the program checks (`giz check`, `tsc --strict`);
 - the hidden tests that fail: regressions;
 - the acceptance tests that fail, for this change and every earlier one;
 - wall time, the checks and tests that ran, and the report of the agent: the last JSON object line
@@ -95,7 +95,7 @@ After each change, the harness records:
 Results go to `results/`, which is not committed (raw output, AGENTS.md). The numbers of each run are
 recorded below. The files named here are in the git history (`git show cb0d7d2:bench/compiler/agents/results/NAME`).
 
-`bin/gizstack bench/compiler/agents/summary.giz results/FILE...` gives, for each file and language, the median
+`bin/giz bench/compiler/agents/summary.giz results/FILE...` gives, for each file and language, the median
 input, uncached and output tokens, commands and tool calls for each change, regressions and acceptance failures.
 
 ## Results
@@ -400,7 +400,7 @@ instead of "type mismatch".
 ## One context read (RESEARCH.md H6), fixed before any run (2026-10-10)
 
 Sol's Gizlang agents read 33 KB per change in the rerun above, 8.3 KB of it re-reading parts of
-the program found by `rg` and `sed -n`. `gizstack context FILE WORD...` prints, in one call, the
+the program found by `rg` and `sed -n`. `giz context FILE WORD...` prints, in one call, the
 declarations whose name or code mentions the words, in full, and the first line of each
 declaration they use or are used by (6 KB of depot's 21 KB for a request about holds).
 
@@ -443,7 +443,7 @@ acceptance (6 against 5 regressing runs before).
 In the tests-in-their-own-file rerun, 5 of Gizlang's 6 regressing Luna runs were one misread:
 `partial-pay` ("other lines do not change") appended the amount due to every unpaid
 statement line, breaking `testHiddenShipInvoices` from stage 4 on. The behaviour it broke was
-stated only in a comment, which no check sees. `gizstack check` now also runs the program's test
+stated only in a comment, which no check sees. `giz check` now also runs the program's test
 file (`depot.test.giz`) for every test whose meaning changed (1afdb06), so a fact written as a
 test fails the same call that checks types; TypeScript's `tsc` runs no tests.
 

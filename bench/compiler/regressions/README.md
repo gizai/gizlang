@@ -24,14 +24,14 @@ This benchmark finds where each language catches a mistaken agent edit.
 
 | Stage | Meaning |
 | --- | --- |
-| **static** | `gizstack check` or `tsc --strict --noImplicitReturns` rejects the program. |
+| **static** | `giz check` or `tsc --strict --noImplicitReturns` rejects the program. |
 | **tests** | The hidden tests (`tests.giz`, `tests.ts`, the same facts) fail, or the library prints. |
 | **missed** | The regression passes both. |
 | **correct** | The edit is not a regression in that language. |
 
 ```sh
 npm ci --include=dev --prefix bench
-bin/gizstack bench/compiler/regressions/run.giz # prints the table and writes results.expected
+bin/giz bench/compiler/regressions/run.giz # prints the table and writes results.expected
 ```
 
 ## Result

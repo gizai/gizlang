@@ -91,7 +91,7 @@ what any language gets from better tools.
 5. **H5 and H6**, if experiment 1 shows reads or misreads as a large share.
    - H6 is not supported (2026-10-10).
    - H5 was fixed on 2026-10-11 ([README.md](README.md), `--facts`). The regressions of the depot
-     rerun were misreads of facts that only comments stated. `gizstack check` now runs the tests of the program.
+     rerun were misreads of facts that only comments stated. `giz check` now runs the tests of the program.
 
 ### Sizes
 

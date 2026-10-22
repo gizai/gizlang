@@ -13,7 +13,7 @@ releases written in (`channels.giz`). `packages.giz` makes the package channels 
 
 ```sh
 curl -fsSL https://gizstack.com/api/releases > catalog.json
-bin/gizstack tools/distribution/channels/packages.giz catalog.json OUT
+bin/giz tools/distribution/channels/packages.giz catalog.json OUT
 (cd OUT/npm/giz && npm pack) && (cd OUT/npm/gizdb && npm pack)
 ```
 
