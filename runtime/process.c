@@ -270,28 +270,57 @@ static void print_replay(const Gizlang_Context *context) {
                      name[0]>='a'&&name[0]<='z'?name[0]-32:name[0],name+1,name,call);
     free(call);
 }
-/* `gizlang: RNNN in inner line 1 of a.giz <- outer line 2 of a.giz <- main line 1 of main.giz` on stderr:
- * the faulting call path by declaration name, the names diagnostics and
- * edits use, each with the line within that declaration (1 is its name's) and
- * the file that declares it (after the name's zero byte: compiler/llvm.giz frameName). */
+/* The source file of a one-file program, which its frames do not name (compiler/llvm.giz frameFile): the CLI that ran it
+ * says it in GIZLANG_SOURCE, which gizlang_run_main takes away so that no program it starts inherits it. */
+static char *source_name;
+static void take_source_name(void) {
+    const char *given=getenv("GIZLANG_SOURCE");
+    if(!given||!*given)return;
+    source_name=strdup(given);
+#ifdef _WIN32
+    _putenv("GIZLANG_SOURCE=");
+#else
+    unsetenv("GIZLANG_SOURCE");
+#endif
+}
+/* What each fault is, after its code on the report's first line (docs/reference/language.md). */
+static const char *fault_name(int32_t status) {
+    switch(status){
+    case 1:return "index out of bounds";case 2:return "division by zero";case 3:return "integer overflow or conversion";
+    case 4:return "assertion failed";case 5:return "shift out of range";case 6:return "console";case 7:return "ensures failed";
+    case 9:return "stack exhausted";case 10:return "no variant matched";case 11:return "memory limit";
+    case 12:return "task cancelled";case 13:return "deadlock";case 14:return "used after it ended or closed";
+    default:return "fault";
+    }
+}
+/* On stderr, as Node prints a stack: what failed (an uncaught throw by its text), then the faulting call path from the
+ * innermost frame, each `at NAME (FILE:LINE)` by declaration name, the names diagnostics and edits use. The innermost
+ * frame also shows its arguments. FILE is after the name's zero byte (compiler/llvm.giz frameName), or the program's
+ * own file; LINE is the file line (runtime/format.c gizlang_fault_frame).
+ *
+ *     gizlang: R001 index out of bounds
+ *         at inner (a.giz:7) (xs = [1, 2, 3], i = 5)
+ *         at main (a.giz:12) */
 void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     if(context->traced<=0)return;
-    fflush(stdout);fprintf(stderr,"gizlang: R%03d in ",status);
-    int64_t shown=context->traced<GIZLANG_TRACE?context->traced:GIZLANG_TRACE;
-    for(int64_t i=0;i<shown;i++){
-        fprintf(stderr,"%s%s",i?" <- ":"",context->trace[i]);
-        if(context->lines[i]>0)fprintf(stderr," line %lld",(long long)context->lines[i]);
-        const char *file=context->trace[i]+strlen(context->trace[i])+1;
-        if(*file)fprintf(stderr," of %s",file);
-        if(i==0&&context->arguments){fputs(" (",stderr);write_arguments(stderr,context,0);fputc(')',stderr);}
-    }
-    if(context->traced>shown)fprintf(stderr," <- (%lld more)",(long long)(context->traced-shown));
-    fputc('\n',stderr);
+    fflush(stdout);
     if(gizlang_thrown_length>=0){
         const int kept=gizlang_thrown_length<GIZLANG_THROWN_BYTES?(int)gizlang_thrown_length:GIZLANG_THROWN_BYTES;
-        fprintf(stderr,"gizlang: thrown %.*s%s\n",kept,gizlang_thrown_text,gizlang_thrown_length>kept?"...":"");
+        fprintf(stderr,"gizlang: R%03d thrown %.*s%s\n",status,kept,gizlang_thrown_text,gizlang_thrown_length>kept?"...":"");
         gizlang_thrown_length=-1;
+    } else fprintf(stderr,"gizlang: R%03d %s\n",status,fault_name(status));
+    int64_t shown=context->traced<GIZLANG_TRACE?context->traced:GIZLANG_TRACE;
+    for(int64_t i=0;i<shown;i++){
+        const char *file=context->trace[i]+strlen(context->trace[i])+1;
+        if(!*file&&source_name)file=source_name;
+        fprintf(stderr,"    at %s",context->trace[i]);
+        if(*file&&context->lines[i]>0)fprintf(stderr," (%s:%lld)",file,(long long)context->lines[i]);
+        else if(*file)fprintf(stderr," (%s)",file);
+        else if(context->lines[i]>0)fprintf(stderr," (line %lld)",(long long)context->lines[i]);
+        if(i==0&&context->arguments){fputs(" (",stderr);write_arguments(stderr,context,0);fputc(')',stderr);}
+        fputc('\n',stderr);
     }
+    if(context->traced>shown)fprintf(stderr,"    ... %lld more\n",(long long)(context->traced-shown));
     print_replay(context);
 }
 void gizlang_print_value(int64_t bits,int32_t kind) {
@@ -421,6 +450,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     }
 #endif
     gizlang_profile_if_asked();
+    take_source_name();
 #ifdef _WIN32
     argv=gizlang_win32_utf8_arguments(&argc);
     if(!argv){perror("giz");return 1;}
@@ -480,6 +510,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
  * own World; a worker's lines reach stdout whole, in test order per worker.
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
+    take_source_name();
     const char *selection=argc>1?argv[1]:NULL;size_t selected=selection?strlen(selection):0;
     int32_t chosen[count>0?count:1];int32_t picked=0;
     for(int32_t i=0;i<count;i++)if(!selection||((size_t)i<selected&&selection[i]=='1'))chosen[picked++]=i;

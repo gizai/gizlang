@@ -249,10 +249,11 @@ To see a failure, change `17` to `18` and run the tests:
 
 ```text
 fail testCartTotal R004
-    gizlang: R004 in equal line 2 (actual = 17, expected = 18) <- testCartTotal (cart.giz:44)
+    gizlang: R004 assertion failed
+        at equal (gizlang:test) (actual = 17, expected = 18)
+        at testCartTotal (cart.giz:44)
     gizlang: replay: function testReplayEqual(): void { equal(17, 18); }
-test runner failed or returned an incomplete verdict (1/1)
-1 cached, 1 run, 2 failed
+1 cached, 1 run, 1 failed
 ```
 
 - The failure shows the actual and expected values, and the line of the test.
@@ -325,7 +326,9 @@ function main(): void {
 ```
 
 ```text
-gizlang: R003 in double line 2 (x = 9223372036854775807) <- main line 2
+gizlang: R003 integer overflow or conversion
+    at double (main.giz:2) (x = 9223372036854775807)
+    at main (main.giz:5)
 gizlang: replay: function testReplayDouble(): void { double(9223372036854775807); }
 runtime R003
 ```
