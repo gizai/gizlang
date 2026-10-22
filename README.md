@@ -21,7 +21,7 @@ and no separate database.
 
 ## A local AI app in two files
 
-<p align="center"><img src="docs/images/chat.png" alt="The chat app: agents and chats on the left, a plan and an answer in the middle" width="820"></p>
+<p align="center"><img src="docs/images/chat.png" alt="The chat app: asked to draw a red fox in the snow and film it running, the agent drew the picture and filmed the clip on the local GPU" width="820"></p>
 
 An agent chat in the spirit of ChatGPT that also draws pictures and films video clips: conversations, plans,
 sub-agents, tools that wait for your approval, file attachments, MCP plugins, stop, and a choice of models. The language, image and
