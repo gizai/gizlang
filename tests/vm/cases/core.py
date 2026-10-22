@@ -297,15 +297,17 @@ out += [S().m(1), S().two(1, 2)]
 print(out)
 
 
+# Classes made in a loop beside garbage: each object keeps its class and its k through the collections (under
+# --gc-stress one at each allocation, so a few hundred rounds are enough).
 def make(k):
     class K:
         def __init__(self): self.v = k
         def m(self): return self.v + k
     return K()
 out = []
-for k in range(3000):
+for k in range(300):
     o = make(k)
-    if k % 1000 == 0:
+    if k % 100 == 0:
         out.append((o.v, o.m()))
     junk = [[j] for j in range(20)]
 print(out)
