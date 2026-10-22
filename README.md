@@ -19,6 +19,67 @@ You already know the syntax. Gizlang compiles it through LLVM to one native exec
 backend is a library of the same toolchain, not another server to run. There is no `node_modules` folder, no Docker
 and no separate database.
 
+## A local AI app in two files
+
+<p align="center"><img src="docs/images/chat.png" alt="The chat app: agents and chats on the left, a plan and an answer in the middle" width="820"></p>
+
+An agent chat in the spirit of ChatGPT: conversations, plans, sub-agents, tools that wait for your approval, file
+attachments, stop, and a choice of models. It runs on your computer with a local model, and every open tab shows the
+answer live. The program is this file, and the page is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), 90
+lines of HTML with state. There is no API route, no client script and no build step.
+
+```ts file="examples/chat/main.giz"
+// A local AI chat app of agents: conversations, plans, sub-agents, tools that wait for approval, attachments and a
+// choice of models. The models run on this computer, or come from your giz.ai account (`giz auth login`) or any
+// OpenAI-compatible API (AI_URL, AI_API_KEY). The page (pages/index.ghtml) writes a message as a row; Chat.serve runs
+// the agent and writes its answer as rows while it comes, and every open page shows them live.
+// Run: giz run main.giz, then open http://127.0.0.1:8080. With TLS_DOMAINS=chat.example.com set, it gets its
+// certificate and serves HTTPS with HTTP/2 and HTTP/3.
+import {System} from "gizlang:system";
+import * as Pages from "gizweb:pages";
+import * as Chat from "gizweb:chat";
+import * as Ai from "gizai:ai";
+import * as Agent from "gizai:agent";
+import {site} from "./pages/.routes";
+
+/** Draws a picture. */
+type Picture = {
+    /** What the picture shows, in detail: the subject, the place, the light and the style. */
+    prompt: string;
+};
+/** Films a video clip of about four seconds. */
+type Clip = {
+    /** What happens in the clip, in detail. */
+    prompt: string;
+};
+/** The address of the file the tool made. */
+type Made = { file: string; };
+
+function main(sys: System): i64 {
+    const app = Pages.app(sys, site, Chat.shapes());
+    const ai = Ai.studio(sys);
+    const draw = Agent.tool<Picture, Made>(
+        "draw", (p: Picture): Made => ({ file: app.file(ai.image(p.prompt), "png") })
+    );
+    const film = Agent.tool<Clip, Made>("film", (c: Clip): Made => ({ file: app.file(ai.video(c.prompt), "mp4") }));
+    Chat.serve(
+        app, ai, Agent.agent(ai.model(), "You are a helpful assistant. Draw or film when asked to.", [draw, film])
+    );
+    return app.listen(8080);
+}
+```
+
+```sh
+npm install -g @gizai/cli
+giz init my-chat --template chat && cd my-chat
+giz run main.giz                 # then open http://127.0.0.1:8080
+giz build main.giz -o chat       # or one native binary: server, database and model runtime in it
+```
+
+The first answer downloads Qwen 3.5 4B from Hugging Face (about 9 GB) into `~/.cache/gizlang`. It runs on the CPU, and
+much faster on an NVIDIA GPU. Pick another model in the page, or set `AI_URL` for any OpenAI-compatible API.
+
+## A web server and SQL in 14 lines
 ```ts file="examples/visits/main.giz"
 import {System} from "gizlang:system";
 import * as Http from "gizlang:http";

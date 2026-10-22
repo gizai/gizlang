@@ -39,6 +39,8 @@ usage: giz COMMAND [ARGUMENT...]
 
 `giz init NAME` makes a folder with `main.giz`, `main.test.giz` and a `package.json` that names the entry file and the
 toolchain version. It pins no hash of your own files, so you edit them and add new ones freely.
+`giz init NAME --template chat` copies an example app instead: `chat` (a local AI chat app of agents) or `visits` (a
+web server over SQL).
 You can also make the files yourself, as this section shows.
 
 ```sh
