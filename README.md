@@ -23,10 +23,11 @@ and no separate database.
 
 <p align="center"><img src="docs/images/chat.png" alt="The chat app: agents and chats on the left, a plan and an answer in the middle" width="820"></p>
 
-An agent chat in the spirit of ChatGPT: conversations, plans, sub-agents, tools that wait for your approval, file
-attachments, stop, and a choice of models. It runs on your computer with a local model, and every open tab shows the
-answer live. The program is this file, and the page is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), 90
-lines of HTML with state. There is no API route, no client script and no build step.
+An agent chat in the spirit of ChatGPT that also draws pictures and films video clips: conversations, plans,
+sub-agents, tools that wait for your approval, file attachments, stop, and a choice of models. The language, image and
+video models run on your computer, and every open tab shows the answer live. The program is this file, and the page
+is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), 90 lines of HTML with state. There is no API route, no
+client script and no build step.
 
 ```ts file="examples/chat/main.giz"
 // A local AI chat app of agents: conversations, plans, sub-agents, tools that wait for approval, attachments and a
@@ -76,30 +77,67 @@ giz run main.giz                 # then open http://127.0.0.1:8080
 giz build main.giz -o chat       # or one native binary: server, database and model runtime in it
 ```
 
-The first answer downloads Qwen 3.5 4B from Hugging Face (about 9 GB) into `~/.cache/gizlang`. It runs on the CPU, and
-much faster on an NVIDIA GPU. Pick another model in the page, or set `AI_URL` for any OpenAI-compatible API.
+The first answer downloads Qwen 3.5 4B from Hugging Face (about 9 GB) into `~/.cache/gizlang`. Chat runs on the CPU,
+and much faster on a GPU; pictures and video need one. Pick another model in the page, or set `AI_URL` for any
+OpenAI-compatible API.
 
-## A web server and SQL in 14 lines
-```ts file="examples/visits/main.giz"
-import {System} from "gizlang:system";
-import * as Http from "gizlang:http";
-import * as Store from "gizdb:store";
+## A live app over typed data
 
-function main(sys: System): i64 {
-    const db = Store.open(sys, "visits");
-    db.exec("CREATE TABLE IF NOT EXISTS visits (path TEXT)");
-    Http.serve(sys.listen("127.0.0.1", 8080), (request: Http.Request): Http.Response => {
-        db.query("INSERT INTO visits VALUES ($1)", [request.path]);
-        const count = db.query("SELECT count(*) FROM visits", []).rows[0][0];
-        return Http.text(200, `Hello! You are visitor ${count}.\n`);
-    });
-    return 0;
-}
+The data is a type. The page reads and writes its records with plain code, and the compiler turns each lambda in
+`where` and `count` into a SQL query with parameters. The form checks the type's rules, a change shows in every open
+tab by itself, and the person's filter is in the address. No SQL strings, no ORM, no API routes and no client code.
+
+```ts file="examples/todo/model.giz"
+import * as Model from "gizdb:model";
+
+/** A thing to do. The key is made when the record is added and sorts by time. */
+@Model.Table("todos")
+export type Todo = {
+    @Model.Key
+    id: string;
+    @Model.MaxLength(80) @Model.Min(1)
+    text: string;
+    done: bool;
+};
+```
+
+```html file="examples/todo/pages/index.ghtml"
+<script>
+import {Todo} from "../model.giz";
+
+let filter = "all" @url;
+const todos = table<Todo>("id desc");
+</script>
+
+<title>Todos ({todos.count(t => !t.done)} open)</title>
+<h1>Todos ({todos.count(t => !t.done)} open)</h1>
+<form create={todos}>
+  <input name="text" placeholder="What next?"/>
+  <button>Add</button>
+</form>
+<select value={filter}>
+  <option value="all">All</option>
+  <option value="open">Open</option>
+  <option value="done">Done</option>
+</select>
+<ul>
+  <li each={t of todos.where(t => filter === "all" || t.done === (filter === "done"))} key={t.id} class:done={t.done}>
+    <input type="checkbox" checked={t.done}/> {t.text}
+    <button onclick={todos.remove(t)}>Remove</button>
+  </li>
+</ul>
+<button onclick={todos.removeWhere(t => t.done)}>Clear done</button>
+<p if={todos.length === 0}>Nothing to do.</p>
+
+<style>
+  .done { text-decoration: line-through; }
+</style>
 ```
 
 ```sh
-giz run main.giz                 # then open http://127.0.0.1:8080
-giz build main.giz -o server       # or one native binary, the web server and the SQL database in it
+giz init todo --template todo && cd todo
+giz run main.giz                                     # http://127.0.0.1:8080
+TLS_DOMAINS=todo.example.com giz run main.giz        # HTTPS with HTTP/2 and HTTP/3, its certificate fetched for you
 ```
 
 ## What is built in
