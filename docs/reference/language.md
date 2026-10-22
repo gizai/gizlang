@@ -658,9 +658,9 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
 | Library | Folder | Holds |
 | --- | --- | --- |
 | `gizhw:NAME` | `hw/` | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
-| `gizml:NAME` | `ml/` | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
+| `gizai:NAME` | `ai/` | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
 
-`gizml` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
+`gizai` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
 `gizlang:` is the SDK, and a library name is a toolchain library, which no dependency can take.
 
 ### `gizlang:core`
@@ -966,7 +966,7 @@ coefficient row of `parity`.
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
   AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `gizml:tensor`
+### `gizai:tensor`
 
 A `Tensor` holds an n-dimensional array. The data is row-major `f32` `data` on the host, or a
 GPU buffer with empty `data`.
@@ -998,10 +998,10 @@ GPU buffer with empty `data`.
   multiply-adds, it runs in row blocks on every core.
 - `matmulT(a, transposeA, b, transposeB)` reads either side transposed in place, with no copy.
 - Rows and layout: `take` and `addRows`, `slice`, `concat` and `permute`, `batchMatmul`.
-- `gizml:netops` has the network operations on these tensors, in the same placement and order rules:
+- `gizai:netops` has the network operations on these tensors, in the same placement and order rules:
   `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyLoss` and `crossEntropyGrad`,
   keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
-  and INT8-row forms that gizml:diffusion uses.
+  and INT8-row forms that gizai:diffusion uses.
 
 GPU placement:
 
@@ -1060,15 +1060,15 @@ Random tensors come from keys, not from a hidden state:
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
 
-### `gizml:tile`
+### `gizai:tile`
 
 GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
 the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
 ```gizlang
-import * as T from "gizml:tensor";
-import * as Tile from "gizml:tile";
+import * as T from "gizai:tensor";
+import * as Tile from "gizai:tile";
 
 /** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
 export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
@@ -1100,9 +1100,9 @@ export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i6
   kind, arch, warps, body)` returns the PTX or AMDGPU LLVM a launch would run, with no GPU.
 - Elementwise results equal the CPU's bit for bit. Reductions and `dot` add in an order that depends on the device.
 
-### `gizml:grad` and `gizml:nn`
+### `gizai:grad` and `gizai:nn`
 
-`gizml:grad` calculates derivatives. A `Graph` records each operation on its `Var` values as
+`gizai:grad` calculates derivatives. A `Graph` records each operation on its `Var` values as
 it runs:
 
 - `input`, and `constant` for data that does not need a gradient.
@@ -1122,7 +1122,7 @@ it runs:
 - `g.custom(inputs, value, backward)` adds an operation with its own gradient.
 - `g.checkpoint(inputs, f)` keeps only the result of `f`, and runs `f` again for its gradient.
 
-`gizml:nn` trains with `gizml:grad`:
+`gizai:nn` trains with `gizai:grad`:
 
 - `linearInit` (the starting values of PyTorch) and `linear`, `mse`, `oneHot` and `accuracy`. Label
   cross-entropy is `Graph.crossEntropy`.
@@ -1145,7 +1145,7 @@ it runs:
 - CPU tests verify a decrease of finite training loss, a learned counting sequence, and
   KV-cache logits that agree with the full pass within 1e-4. GPU GPT training is not verified.
 
-### `gizml:tokenizer`
+### `gizai:tokenizer`
 
 - `parse(json)` reads a HuggingFace `tokenizer.json` with a WordPiece model, the BERT normalizer and pre-tokenizer,
   a template, BERT or RoBERTa post-processor, added tokens and the truncation length. Another model type is an
@@ -1162,9 +1162,9 @@ it runs:
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
   from huggingface.co (with `$HF_TOKEN`).
 
-### `gizml:onnx`
+### `gizai:onnx`
 
-- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizml:ml` model: linear models,
+- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml` model: linear models,
   summed or averaged tree ensembles, PCA and k-means. Other estimators are an error.
 - `decode(data)` is the model of an ONNX file with one ai.onnx.ml LinearRegressor, LinearClassifier,
   TreeEnsembleRegressor or TreeEnsembleClassifier. Its tree tests give the branch that ONNX Runtime gives after it
