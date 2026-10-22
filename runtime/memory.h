@@ -36,6 +36,15 @@ int64_t gizlang_stack_floor(void);
  * each World's budget, the bound on bytes shared between threads, and the
  * bound on all the process's blocks together (gizlang_memory_resident). */
 int64_t gizlang_memory_limit(void);
+/* The allocator's blocks for Memory.census, over all threads (read without locks, so a count may be off by the blocks
+ * a thread takes meanwhile): per size class the blocks in use and their bytes, the bytes of pages that hold some, of
+ * empty pages kept, and of empty pages given back; blocks past the largest class, and those kept for reuse. */
+enum { GIZLANG_BLOCK_CLASSES = 88 };
+typedef struct {
+    uint64_t size[GIZLANG_BLOCK_CLASSES], count[GIZLANG_BLOCK_CLASSES], bytes[GIZLANG_BLOCK_CLASSES];
+    uint64_t used_pages, empty_pages, released_pages, large_count, large_bytes, kept_bytes;
+} Gizlang_BlockCensus;
+void gizlang_block_census(Gizlang_BlockCensus *census);
 /* Buffers shared between threads (marked, compiler/ownership.giz) leave the
  * budget of the World that marked them: the mark adds their bytes to this
  * thread's gizlang_marked_bytes (a -2 reclaim taking one back subtracts
