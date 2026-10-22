@@ -1,5 +1,5 @@
 ---
-description: The Gizlang reference: the language, the differences from TypeScript, GHTML, the settings, the command line, the standard library and the libraries.
+description: "The Gizlang reference: the language, the differences from TypeScript, GHTML, the settings, the command line, the standard library and the libraries."
 ---
 # Reference
 

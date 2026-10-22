@@ -1,5 +1,5 @@
 ---
-description: How the VM runs JavaScript and Python: values, the collector, the interpreter, the JIT, Node and the CPython bridge.
+description: "How the VM runs JavaScript and Python: values, the collector, the interpreter, the JIT, Node and the CPython bridge."
 ---
 # VM
 

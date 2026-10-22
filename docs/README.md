@@ -1,5 +1,5 @@
 ---
-description: The Gizlang documentation: every page, by what you want to do.
+description: "The Gizlang documentation: every page, by what you want to do."
 aliases: /docs/guide
 ---
 # Gizlang documentation

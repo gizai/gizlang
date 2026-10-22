@@ -1,5 +1,5 @@
 ---
-description: Learn Gizlang if you know TypeScript, JavaScript or Go: a first program, then a tour of the language.
+description: "Learn Gizlang if you know TypeScript, JavaScript or Go: a first program, then a tour of the language."
 aliases: /docs/guide/language
 ---
 # Gizlang language guide

@@ -1,5 +1,5 @@
 ---
-description: How a page is translated: messages, catalogs, the language of a request and its cost.
+description: "How a page is translated: messages, catalogs, the language of a request and its cost."
 ---
 # Multilingual architecture
 

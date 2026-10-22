@@ -1,5 +1,5 @@
 ---
-description: How the toolchain is built and run: bin/giz, the command line and its caches.
+description: "How the toolchain is built and run: bin/giz, the command line and its caches."
 ---
 # Tools
 

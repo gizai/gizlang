@@ -1,5 +1,5 @@
 ---
-description: The daily work with the giz command: make a project, run it, check it, test it and build it.
+description: "The daily work with the giz command: make a project, run it, check it, test it and build it."
 aliases: /docs/guide/cli
 ---
 # Use the Gizlang command line
