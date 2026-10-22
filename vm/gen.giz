@@ -1,0 +1,1948 @@
+// The JIT's back end: linear-scan register allocation over MIR, and x86-64 code (docs/VM.md
+// §4.8-4.9).
+//
+// In all compiled code r12 holds the VM state, r13 the frame pointer, r14 DOUBLE_OFFSET and r15 INT_TAG. rax, rdx,
+// r10, r11, xmm14 and xmm15 are scratch. Values live in rcx, rsi, rdi, r8, r9, rbx, rbp and xmm0-xmm13; a value live
+// across a call takes rbx or rbp, else a stack slot (each value keeps one place for its whole life).
+//
+// A compiled function's entry takes the frame pointer in rsi. Its frame: the caller's r13, rbx and rbp pushed, then
+// 32 bytes of outgoing helper arguments, the slow-path save area and the spill slots. A guard that fails jumps to the
+// exit stub of its frame state: it writes each live register of each frame (boxed) to the interpreter frames, and
+// calls the exit helper, which resumes the interpreter there; its result is the function's.
+import {
+    V_FALSE,
+    V_TRUE,
+    V_EXCEPTION,
+    INT_TAG,
+    DOUBLE_OFFSET,
+    CANONICAL_NAN,
+    K_FUNCTION,
+    F_INFO,
+    S_EPOCH,
+    S_DEPTH,
+    S_RECURSION,
+    S_LINKS,
+    S_LINKS_CAP,
+    S_NATIVE_LIMIT,
+    S_VM_TOP,
+    S_VM_STACK_END,
+    S_STATUS,
+    S_CTX,
+    S_STRESS,
+    S_DOUBLE_SPAN,
+    R_EXIT_SCRATCH,
+    unsignedOf,
+    signedOf,
+    HEAP_AT,
+    HEAP_SPAN_SHIFT,
+    CARD_SHIFT
+} from "core";
+import * as B from "bytecode";
+import * as X from "x64";
+import {
+    Graph,
+    T_VOID,
+    T_VALUE,
+    T_INT,
+    T_F64,
+    T_BOOL,
+    T_WORD,
+    M_CONST,
+    M_PARAM,
+    M_LOADREG,
+    M_THIS,
+    M_CALLEE,
+    M_PHI,
+    M_UNBOX_INT,
+    M_UNBOX_F64,
+    M_TO_F64,
+    M_F64_TO_INT,
+    M_BOX,
+    M_GUARD_OBJ,
+    M_GUARD_MAP,
+    M_GUARD_KIND,
+    M_GUARD_EPOCH,
+    M_GUARD_IS,
+    M_GUARD_INFO,
+    M_GUARD_TRUE,
+    M_DEOPT,
+    M_GUARD_RANGE,
+    M_GUARD_MAPS,
+    M_IADD,
+    M_ISUB,
+    M_IMUL,
+    M_IMOD,
+    M_IDIV,
+    M_IAND,
+    M_IOR,
+    M_IXOR,
+    M_ISHL,
+    M_ISAR,
+    M_ISHR,
+    M_INEG,
+    M_INOT,
+    M_FADD,
+    M_FSUB,
+    M_FMUL,
+    M_FDIV,
+    M_FNEG,
+    M_FSQRT,
+    M_FPOW,
+    M_FMOD,
+    M_ICMP,
+    M_FCMP,
+    M_VEQ,
+    M_TRUTHY,
+    M_NOT,
+    M_LOAD,
+    M_STORE,
+    M_LOAD_INT,
+    M_STORE_INT,
+    M_LOAD_ELEM,
+    M_STORE_ELEM,
+    M_HELPER,
+    M_CALL,
+    M_SLOWOP,
+    M_VITER,
+    M_NEW_ITER,
+    M_RETURN,
+    M_NEW_OBJ,
+    M_VOBJ,
+    VIRTUAL_OBJECT,
+    M_JUMP,
+    M_BRANCH,
+    H_TRUTHY,
+    H_CALL,
+    H_SLOWOP,
+    H_EXIT,
+    H_OVERFLOW,
+    H_POW,
+    H_FMOD,
+    H_NEW_ITER,
+    H_NEW_OBJECT,
+    isGuard,
+    isVirtual,
+    newBlock,
+    newIns,
+    place
+} from "mir";
+
+// Locations: a GPR 0-15, an XMM 16-31, a spill slot SPILL + k.
+const XMM = 16;
+const SPILL = 100;
+const NONE = -1;
+const SAVE_AREA = 32; // 9 GPR and 14 XMM words for slow-path calls
+const SPILL_BASE = 216; // the save area's end: 32 + 23 * 8
+
+/** The registers values take (rcx, rsi, rdi, r8, r9, rbx, rbp), and the callee-saved ones among them. */
+function gprs(): Vec<i64> { return [1, 6, 7, 8, 9, 3, 5]; }
+function calleeSaved(): Vec<i64> { return [3, 5]; }
+
+/** An exit: its frame state, whether an exception is pending there, its label, whether it is the function's entry (no
+ * register is written yet: the arguments are in the frame), what it writes for the exit helper (VIRTUALS: per virtual
+ * value, its slot in the physical frame, its kind and its first scratch word), and whether range guards take it. */
+// The kind of a guard's exit beyond its state (jit.giz exit record flags): a range guard's (its failure stops only the
+// range guards there), or a yield's (no failure).
+export const EXIT_RANGE = 4u;
+export const EXIT_YIELD = 8u;
+export const EXIT_SENT = 16u; // with EXIT_YIELD: a yield from's iterator yielded R_YIELD_SENT
+export type ExitInfo = { state: i64; exc: bool; label: i64; entry: bool; virtuals: Vec<u64>; mark: u64; };
+
+type Cg = {
+    g: Graph;
+    a: X.Asm;
+    order: Vec<i64>;
+    pos: Vec<i64>;
+    bstart: Vec<i64>;
+    bend: Vec<i64>;
+    start: Vec<i64>;
+    end: Vec<i64>;
+    loc: Vec<i64>; calls: Vec<i64>; nspill: i64; labels: Vec<i64>; exits: Vec<ExitInfo>; exitOf: Vec<i64>;
+    excExitOf: Vec<i64>; helpers: Vec<u64>; epilogue: i64; frameSize: i64; uses: Vec<i64>; err: string; osr: bool;
+    stress: bool; maxDepth: i64; nregs: i64; firstExit: i64; overflow: i64; fused: Vec<bool>; colds: Vec<Cold>;
+};
+/** Code out of line, after the function: from LABEL for instruction INS on register FROM, back to BACK with the result
+ * in register TO. */
+type Cold = { label: i64; back: i64; ins: i64; from: i64; to: i64; };
+
+/** The result of code generation: the code in ASM, its exits (in order from FIRST_EXIT), or an error. */
+export type Code = { asm: X.Asm; exits: Vec<ExitInfo>; err: string; };
+
+/** Generates code for graph G. HELPERS holds the box address of each helper (H_*); exit numbers start at FIRST_EXIT. */
+export function generate(g: mut Graph, helpers: Vec<u64>, firstExit: i64): Code {
+    splitCriticalEdges(g);
+    let c = Cg(g, new X.Asm(), [], [], [], [], [], [], [], [], 0, [], [], [], [], helpers, 0, 0, [], "", g.osrPc >= 0,
+        g.stress, g.maxDepth, 0, firstExit, 0, [], []);
+    c.nregs = B.fiInt(g.frames[0].info, B.FI_REGS);
+    orderBlocks(c);
+    countUses(c);
+    intervals(c);
+    allocate(c);
+    if (c.err !== "") { return Code(c.a, [], c.err); }
+    emitFunction(c);
+    if (!X.finish(c.a)) { return Code(c.a, [], "an unbound label"); }
+    return Code(c.a, c.exits, c.err);
+}
+
+// ---- preparation -------------------------------------------------------------------------------------------------
+
+/** A block with two successors and a successor with two predecessors meet on a block of their own, so the phi moves
+ * of an edge have a place. */
+function splitCriticalEdges(g: mut Graph): void {
+    const n = g.blocks.length;
+    for (let b = 0; b < n; b++) {
+        if (g.blocks[b].succs.length < 2) { continue; }
+        for (let k = 0; k < g.blocks[b].succs.length; k++) {
+            const s = g.blocks[b].succs[k];
+            if (g.blocks[s].preds.length < 2) { continue; }
+            const e = newBlock(g, g.blocks[b].frame);
+            const j = newIns(g, M_JUMP, T_VOID, -1, -1, -1);
+            place(g, e, j);
+            g.blocks[e].preds.push(b);
+            g.blocks[e].succs.push(s);
+            g.blocks[b].succs[k] = e;
+            for (let p = 0; p < g.blocks[s].preds.length; p++) {
+                if (g.blocks[s].preds[p] === b) { g.blocks[s].preds[p] = e; break; }
+            }
+        }
+    }
+}
+
+/** Blocks in reverse postorder from block 0, each instruction numbered: a block's phis at its start position, its
+ * instructions two apart (uses at the even position, the definition at the odd one after it). */
+function orderBlocks(c: mut Cg): void {
+    const nb = c.g.blocks.length;
+    let visited: Vec<bool> = [];
+    for (let i = 0; i < nb; i++) { visited.push(false); c.bstart.push(-1); c.bend.push(-1); c.labels.push(-1); }
+    let post: Vec<i64> = [];
+    let stack: Vec<i64> = [0];
+    let next: Vec<i64> = [0];
+    let depth = 1;
+    visited[0] = true;
+    while (depth > 0) {
+        const b = stack[depth - 1];
+        const k = next[depth - 1];
+        const succs = c.g.blocks[b].succs;
+        if (k < succs.length) {
+            next[depth - 1] = k + 1;
+            // The false edge first, so the true edge lands next to its branch.
+            const s = succs[succs.length - 1 - k];
+            if (!visited[s]) {
+                visited[s] = true;
+                if (depth === stack.length) { stack.push(s); next.push(0); } else { stack[depth] = s; next[depth] = 0; }
+                depth += 1;
+            }
+        } else {
+            post.push(b);
+            depth -= 1;
+        }
+    }
+    let i = post.length - 1;
+    while (i >= 0) { c.order.push(post[i]); i -= 1; }
+    for (let v = 0; v < c.g.ins.length; v++) { c.pos.push(-1); }
+    let p = 0;
+    for (const b of c.order) {
+        c.bstart[b] = p;
+        for (const v of c.g.blocks[b].ins) {
+            if (c.g.ins[v].op === M_PHI || isVirtual(c.g.ins[v].op)) { c.pos[v] = p; continue; }
+            p += 2;
+            c.pos[v] = p;
+        }
+        p += 2;
+        c.bend[b] = p - 1;
+    }
+    for (const b of c.order) { c.labels[b] = X.newLabel(c.a); }
+}
+
+function needsValue(c: Cg, v: i64): bool {
+    if (v < 0) { return false; }
+    const op = c.g.ins[v].op;
+    return op !== M_CONST;
+}
+
+/** The values instruction I reads (operands, arguments; not its frame state). A virtual iterator reads as its
+ * fields; a compare fused into its branch reads as its own operands. */
+function operands(c: Cg, i: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const v of rawOperands(c, i)) { addUnfused(c, out, v); }
+    return out;
+}
+function addUnfused(c: Cg, out: mut Vec<i64>, v: i64): void {
+    if (c.fused.length > v && c.fused[v]) {
+        const ins = c.g.ins[v];
+        if (ins.a >= 0 && needsValue(c, ins.a)) { addUnfused(c, out, ins.a); }
+        if (ins.op !== M_NOT && ins.b >= 0 && needsValue(c, ins.b)) { addUnfused(c, out, ins.b); }
+        return;
+    }
+    out.push(v);
+}
+function rawOperands(c: Cg, i: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    const ins = c.g.ins[i];
+    if (ins.op === M_PHI || isVirtual(ins.op)) { return out; }
+    addValue(c, out, ins.a);
+    addValue(c, out, ins.b);
+    addValue(c, out, ins.c);
+    for (const v of ins.args) { addValue(c, out, v); }
+    return out;
+}
+function addValue(c: Cg, out: mut Vec<i64>, v: i64): void {
+    if (v < 0) { return; }
+    if (c.g.ins[v].op === M_VITER) {
+        addValue(c, out, c.g.ins[v].a);
+        addValue(c, out, c.g.ins[v].b);
+        addValue(c, out, c.g.ins[v].c);
+        return;
+    }
+    if (c.g.ins[v].op === M_VOBJ) {
+        for (const x of c.g.ins[v].args) { addValue(c, out, x); }
+        return;
+    }
+    if (needsValue(c, v)) { out.push(v); }
+}
+/** The values a frame state (and the states of its callers) keeps. */
+function stateValues(c: Cg, s: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    let k = s;
+    while (k >= 0) {
+        const st = c.g.states[k];
+        for (const v of st.regs) { addValue(c, out, v); }
+        if (st.frame !== 0) {
+            addValue(c, out, c.g.frames[st.frame].callee);
+            addValue(c, out, st.self);
+        }
+        k = st.parent;
+    }
+    return out;
+}
+function isCall(c: Cg, i: i64): bool {
+    const op = c.g.ins[i].op;
+    return op === M_HELPER
+        || op === M_CALL
+        || op === M_SLOWOP
+        || op === M_FPOW
+        || op === M_FMOD
+        || op === M_NEW_ITER
+        || op === M_NEW_OBJ;
+}
+
+function countUses(c: mut Cg): void {
+    let branchUses: Vec<i64> = [];
+    for (let v = 0; v < c.g.ins.length; v++) { c.uses.push(0); branchUses.push(0); }
+    for (const b of c.order) {
+        for (const i of c.g.blocks[b].ins) {
+            const ins = c.g.ins[i];
+            if (ins.op === M_PHI) { for (const v of ins.args) { if (v >= 0) { c.uses[v] += 1; } } continue; }
+            if (isVirtual(ins.op)) { continue; }
+            for (const v of rawOperands(c, i)) { c.uses[v] += 1; }
+            if ((ins.op === M_BRANCH || ins.op === M_GUARD_TRUE) && ins.a >= 0) { branchUses[ins.a] += 1; }
+            if (ins.fs >= 0) { for (const v of stateValues(c, ins.fs)) { c.uses[v] += 1; } }
+        }
+    }
+    // A compare (or a not) read only by branches is made again at each branch, as flags.
+    for (let v = 0; v < c.g.ins.length; v++) {
+        const op = c.g.ins[v].op;
+        c.fused.push(
+            (op === M_ICMP || op === M_FCMP || op === M_VEQ || op === M_NOT)
+                && c.uses[v] > 0
+                && c.uses[v] === branchUses[v]
+        );
+    }
+}
+
+// ---- liveness and intervals --------------------------------------------------------------------------------------
+
+function intervals(c: mut Cg): void {
+    const n = c.g.ins.length;
+    const words = (n + 63) / 64;
+    for (let v = 0; v < n; v++) { c.start.push(-1); c.end.push(-1); c.loc.push(NONE); }
+    let liveIn: Vec<Vec<u64>> = [];
+    for (let b = 0; b < c.g.blocks.length; b++) {
+        let row: Vec<u64> = [];
+        for (let k = 0; k < words; k++) { row.push(0u); }
+        liveIn.push(row);
+    }
+    let changed = true;
+    while (changed) {
+        changed = false;
+        let oi = c.order.length - 1;
+        while (oi >= 0) {
+            const b = c.order[oi];
+            let live = liveOut(c, b, liveIn, words);
+            const insList = c.g.blocks[b].ins;
+            let k = insList.length - 1;
+            while (k >= 0) {
+                const i = insList[k];
+                const ins = c.g.ins[i];
+                k -= 1;
+                if (ins.op === M_PHI) { live[i / 64] = live[i / 64] & ~(1u << u64(i % 64)); continue; }
+                if (isVirtual(ins.op)) { continue; }
+                live[i / 64] = live[i / 64] & ~(1u << u64(i % 64));
+                for (const v of operands(c, i)) { live[v / 64] = live[v / 64] | (1u << u64(v % 64)); }
+                if (ins.fs >= 0) {
+                    for (const v of stateValues(c, ins.fs)) { live[v / 64] = live[v / 64] | (1u << u64(v % 64)); }
+                }
+            }
+            for (let w = 0; w < words; w++) {
+                if (live[w] !== liveIn[b][w]) { liveIn[b][w] = live[w]; changed = true; }
+            }
+            oi -= 1;
+        }
+    }
+    // Intervals: from the definition (or the start of a block the value is live into) to the last use (or the end of
+    // a block it is live out of).
+    for (const b of c.order) {
+        const out = liveOut(c, b, liveIn, words);
+        for (let v = 0; v < n; v++) {
+            if ((liveIn[b][v / 64] & (1u << u64(v % 64))) !== 0u) { widen(c, v, c.bstart[b]); }
+            if ((out[v / 64] & (1u << u64(v % 64))) !== 0u) { widen(c, v, c.bend[b]); }
+        }
+        for (const i of c.g.blocks[b].ins) {
+            const ins = c.g.ins[i];
+            if (isVirtual(ins.op)) { continue; }
+            if (ins.op === M_PHI) { widen(c, i, c.bstart[b]); continue; }
+            const p = c.pos[i];
+            if (ins.ty !== T_VOID && !c.fused[i]) { widen(c, i, p + 1); }
+            for (const v of operands(c, i)) { widen(c, v, p); }
+            if (ins.fs >= 0) {
+                // A call's exception exit reads its state after the call: the state lives across it.
+                const at = isCall(c, i) || ins.op === M_TRUTHY ? p + 1 : p;
+                for (const v of stateValues(c, ins.fs)) { widen(c, v, at); }
+            }
+            if (isCall(c, i)) { c.calls.push(p); }
+        }
+    }
+}
+function widen(c: mut Cg, v: i64, p: i64): void {
+    if (c.start[v] < 0 || p < c.start[v]) { c.start[v] = p; }
+    if (p > c.end[v]) { c.end[v] = p; }
+}
+/** The values live at the end of block B: its successors' live-ins and the phi inputs of its edges. */
+function liveOut(c: Cg, b: i64, liveIn: Vec<Vec<u64>>, words: i64): Vec<u64> {
+    let live: Vec<u64> = [];
+    for (let w = 0; w < words; w++) { live.push(0u); }
+    for (const s of c.g.blocks[b].succs) {
+        for (let w = 0; w < words; w++) { live[w] = live[w] | liveIn[s][w]; }
+        let k = -1;
+        for (let p = 0; p < c.g.blocks[s].preds.length; p++) { if (c.g.blocks[s].preds[p] === b) { k = p; } }
+        for (const i of c.g.blocks[s].ins) {
+            const ins = c.g.ins[i];
+            if (ins.op !== M_PHI) { continue; }
+            live[i / 64] = live[i / 64] & ~(1u << u64(i % 64));
+            if (k >= 0 && k < ins.args.length) {
+                const v = ins.args[k];
+                if (needsValue(c, v) && !isVirtual(c.g.ins[v].op)) {
+                    live[v / 64] = live[v / 64] | (1u << u64(v % 64));
+                }
+            }
+        }
+    }
+    return live;
+}
+
+// ---- allocation --------------------------------------------------------------------------------------------------
+
+function crossesCall(c: Cg, v: i64): bool {
+    for (const p of c.calls) { if (p > c.start[v] && p < c.end[v]) { return true; } }
+    return false;
+}
+function allocate(c: mut Cg): void {
+    let vals: Vec<i64> = [];
+    for (let v = 0; v < c.g.ins.length; v++) {
+        if (c.start[v] < 0 || c.g.ins[v].op === M_CONST || isVirtual(c.g.ins[v].op) || c.g.ins[v].ty === T_VOID) {
+            continue;
+        }
+        vals.push(v);
+    }
+    const starts = c.start;
+    const sorted = vals.sorted((p, q) => starts[p] < starts[q] || (starts[p] === starts[q] && p < q));
+    let active: Vec<i64> = [];
+    for (const v of sorted) {
+        // Expire the intervals that ended.
+        let keep: Vec<i64> = [];
+        for (const u of active) { if (c.end[u] >= c.start[v]) { keep.push(u); } }
+        active = keep;
+        const xmm = c.g.ins[v].ty === T_F64;
+        const cross = crossesCall(c, v);
+        let cands: Vec<i64> = [];
+        if (xmm) { if (!cross) { for (let r = 0; r < 14; r++) { cands.push(XMM + r); } } }
+        else if (cross) { cands = calleeSaved(); }
+        else { cands = gprs(); }
+        let chosen = NONE;
+        for (const r of cands) {
+            let used = false;
+            for (const u of active) { if (c.loc[u] === r) { used = true; } }
+            if (!used) { chosen = r; break; }
+        }
+        if (chosen === NONE && cands.length > 0) {
+            // Spill the interval that ends last: this one, or an active one in a candidate register.
+            let victim = -1;
+            for (const u of active) {
+                if (cands.includes(c.loc[u]) && (victim < 0 || c.end[u] > c.end[victim])) { victim = u; }
+            }
+            if (victim >= 0 && c.end[victim] > c.end[v]) {
+                chosen = c.loc[victim];
+                c.loc[victim] = SPILL + c.nspill;
+                c.nspill += 1;
+                let rest: Vec<i64> = [];
+                for (const u of active) { if (u !== victim) { rest.push(u); } }
+                active = rest;
+            }
+        }
+        if (chosen === NONE) {
+            c.loc[v] = SPILL + c.nspill;
+            c.nspill += 1;
+            continue;
+        }
+        c.loc[v] = chosen;
+        active.push(v);
+    }
+    c.frameSize = (SPILL_BASE + c.nspill * 8 + 15) / 16 * 16;
+}
+
+// ---- operands ----------------------------------------------------------------------------------------------------
+
+function spillOff(l: i64): i64 { return SPILL_BASE + (l - SPILL) * 8; }
+function isGpr(l: i64): bool { return l >= 0 && l < XMM; }
+function isXmm(l: i64): bool { return l >= XMM && l < SPILL; }
+
+/** The word a constant has in a GPR: a value word, an Int's i64, a Word, an F64's bits. */
+function constBits(c: Cg, v: i64): u64 { return c.g.ins[v].imm; }
+
+/** A GPR holding value V (SCRATCH when it is a constant or spilled). */
+function src(c: mut Cg, v: i64, scratch: i64): i64 {
+    if (c.g.ins[v].op === M_CONST) { X.movRI(c.a, scratch, constBits(c, v)); return scratch; }
+    const l = c.loc[v];
+    if (isGpr(l)) { return l; }
+    if (isXmm(l)) { X.movqRX(c.a, scratch, l - XMM); return scratch; }
+    X.load(c.a, scratch, X.RSP, -1, spillOff(l));
+    return scratch;
+}
+/** Moves value V into GPR R. */
+function into(c: mut Cg, r: i64, v: i64): void {
+    const s = src(c, v, r);
+    X.movRR(c.a, r, s);
+}
+/** An XMM register holding F64 value V. */
+function srcX(c: mut Cg, v: i64, scratch: i64): i64 {
+    if (c.g.ins[v].op === M_CONST) {
+        X.movRI(c.a, X.R11, constBits(c, v));
+        X.movqXR(c.a, scratch, X.R11);
+        return scratch;
+    }
+    const l = c.loc[v];
+    if (isXmm(l)) { return l - XMM; }
+    if (isGpr(l)) { X.movqXR(c.a, scratch, l); return scratch; }
+    X.movsdLoad(c.a, scratch, X.RSP, -1, spillOff(l));
+    return scratch;
+}
+/** The GPR to compute unguarded instruction I in: its own register when operand B is not there, else RAX (DEF
+ * writes it back). A guarded one computes in RAX: its register may still hold a value its exit writes. */
+function target(c: Cg, i: i64): i64 {
+    const l = c.loc[i];
+    const b = c.g.ins[i].b;
+    if (isGpr(l) && (b < 0 || c.g.ins[b].op === M_CONST || c.loc[b] !== l)) { return l; }
+    return X.RAX;
+}
+/** The XMM register to compute unguarded F64 instruction I in: its own when operand B is not there, else xmm15. */
+function targetX(c: Cg, i: i64): i64 {
+    const l = c.loc[i];
+    const b = c.g.ins[i].b;
+    if (isXmm(l) && (b < 0 || c.g.ins[b].op === M_CONST || c.loc[b] !== l)) { return l - XMM; }
+    return 15;
+}
+/** Writes the f64 bits in GPR R as the value of F64 instruction V. */
+function defBits(c: mut Cg, v: i64, r: i64): void {
+    const l = c.loc[v];
+    if (isXmm(l)) { X.movqXR(c.a, l - XMM, r); return; }
+    def(c, v, r);
+}
+/** Writes GPR R as the value of instruction V. */
+function def(c: mut Cg, v: i64, r: i64): void {
+    const l = c.loc[v];
+    if (l === NONE) { return; }
+    if (isGpr(l)) { X.movRR(c.a, l, r); return; }
+    if (isXmm(l)) { X.movqXR(c.a, l - XMM, r); return; }
+    X.store(c.a, X.RSP, -1, spillOff(l), r);
+}
+function defX(c: mut Cg, v: i64, x: i64): void {
+    const l = c.loc[v];
+    if (l === NONE) { return; }
+    if (isXmm(l)) { X.movsd(c.a, l - XMM, x); return; }
+    if (isGpr(l)) { X.movqRX(c.a, l, x); return; }
+    X.movsdStore(c.a, X.RSP, -1, spillOff(l), x);
+}
+/** Whether V is a constant that fits a sign-extended 32-bit immediate. */
+function smallConst(c: Cg, v: i64): bool {
+    if (c.g.ins[v].op !== M_CONST) { return false; }
+    const n = signedOf(c.g.ins[v].imm);
+    return X.fits32(n);
+}
+
+// ---- helper calls ------------------------------------------------------------------------------------------------
+
+/** Calls helper H with the VM and ARGS (GPR values; F64 values as their bits). The result is in rax. */
+function callHelper(c: mut Cg, h: i64, args: Vec<i64>): void {
+    // Arguments past the third go on the stack, the first three into rcx, r8 and r9 (after the VM in rcx: the VM is
+    // argument 0 in rcx, so ARGS fill r8, r9, then the stack).
+    let k = 2;
+    while (k < args.length) {
+        const r = src(c, args[k], X.R11);
+        X.store(c.a, X.RSP, -1, (k - 2) * 8, r);
+        k += 1;
+    }
+    let dests: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    if (args.length > 0) { dests.push(X.R8); vals.push(args[0]); }
+    if (args.length > 1) { dests.push(X.R9); vals.push(args[1]); }
+    parallelLoad(c, dests, vals);
+    X.movRR(c.a, X.RCX, X.R12);
+    X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+    X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+    const box = c.helpers[h];
+    X.movRI(c.a, X.RDX, box);
+    X.movRI(c.a, X.RAX, _mem_load(box, 0));
+    X.callR(c.a, X.RAX);
+}
+/** Loads values VALS into registers DESTS at once (a source may be another destination). */
+function parallelLoad(c: mut Cg, dests: Vec<i64>, vals: Vec<i64>): void {
+    // Two destinations at most here: r8 and r9. A swap goes through r11.
+    if (dests.length === 2) {
+        const l0 = c.g.ins[vals[0]].op === M_CONST ? NONE : c.loc[vals[0]];
+        const l1 = c.g.ins[vals[1]].op === M_CONST ? NONE : c.loc[vals[1]];
+        if (l0 === dests[1] && l1 === dests[0]) {
+            X.movRR(c.a, X.R11, dests[0]);
+            X.movRR(c.a, dests[0], dests[1]);
+            X.movRR(c.a, dests[1], X.R11);
+            return;
+        }
+        if (l0 === dests[1]) {
+            into(c, dests[0], vals[0]);
+            into(c, dests[1], vals[1]);
+            return;
+        }
+        into(c, dests[1], vals[1]);
+        into(c, dests[0], vals[0]);
+        return;
+    }
+    for (let i = 0; i < dests.length; i++) { into(c, dests[i], vals[i]); }
+}
+
+/** The registers that hold values live across position P (saved around a slow-path call). */
+function liveAcross(c: Cg, p: i64, self: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (let v = 0; v < c.g.ins.length; v++) {
+        if (v === self || c.start[v] < 0 || c.start[v] > p || c.end[v] <= p) { continue; }
+        const l = c.loc[v];
+        if ((isGpr(l) && l !== X.RBX && l !== X.RBP) || isXmm(l)) { if (!out.includes(l)) { out.push(l); } }
+    }
+    return out;
+}
+function saveRegs(c: mut Cg, regs: Vec<i64>): void {
+    for (let i = 0; i < regs.length; i++) {
+        const l = regs[i];
+        if (isGpr(l)) {
+            X.store(c.a, X.RSP, -1, SAVE_AREA + i * 8, l);
+        } else {
+            X.movsdStore(c.a, X.RSP, -1, SAVE_AREA + i * 8, l - XMM);
+        }
+    }
+}
+function restoreRegs(c: mut Cg, regs: Vec<i64>): void {
+    for (let i = 0; i < regs.length; i++) {
+        const l = regs[i];
+        if (isGpr(l)) {
+            X.load(c.a, l, X.RSP, -1, SAVE_AREA + i * 8);
+        } else {
+            X.movsdLoad(c.a, l - XMM, X.RSP, -1, SAVE_AREA + i * 8);
+        }
+    }
+}
+
+// ---- exits -------------------------------------------------------------------------------------------------------
+
+/** The label of the exit of instruction I's frame state (EXC: the exception exit). */
+function exitLabel(c: mut Cg, i: i64, exc: bool): i64 {
+    const s = c.g.ins[i].fs;
+    if (s < 0) { c.err = "a guard without a frame state"; return X.newLabel(c.a); }
+    const ins = c.g.ins[i];
+    let mark = 0u;
+    if (ins.op === M_GUARD_RANGE) { mark = EXIT_RANGE; }
+    else if (ins.op === M_DEOPT && ins.imm2 === 1) { mark = EXIT_YIELD; }
+    else if (ins.op === M_GUARD_TRUE && ins.imm === 1u && !exc) { mark = EXIT_YIELD | EXIT_SENT; }
+    return stateExit(c, s, exc, mark);
+}
+/** The exit to state S, of kind MARK (EXIT_*). */
+function stateExit(c: mut Cg, s: i64, exc: bool, mark: u64): i64 {
+    for (const e of c.exits) { if (e.state === s && e.exc === exc && !e.entry && e.mark === mark) { return e.label; } }
+    const l = X.newLabel(c.a);
+    c.exits.push(ExitInfo(s, exc, l, false, [], mark));
+    return l;
+}
+/** The exit of the function's entry: the interpreter runs the call from its first instruction. */
+function entryExit(c: mut Cg): i64 {
+    for (const e of c.exits) { if (e.entry) { return e.label; } }
+    const l = X.newLabel(c.a);
+    c.exits.push(ExitInfo(c.g.entryState, false, l, true, [], 0u));
+    return l;
+}
+/** Jumps to instruction I's exit when condition CC holds (in --exit-stress mode a countdown also takes it). */
+function exitIf(c: mut Cg, i: i64, cc: i64): void {
+    const l = exitLabel(c, i, false);
+    X.jcc(c.a, cc, l);
+}
+function stressExit(c: mut Cg, i: i64): void {
+    if (!c.stress) { return; }
+    const l = exitLabel(c, i, false);
+    X.aluMI(c.a, X.ALU_SUB, X.R12, -1, S_STRESS, 1);
+    X.jcc(c.a, X.CC_E, l);
+}
+
+/** Marks the card of [BASE + INDEX*8 + DISP] after a value store there (core.giz written): R10 and R11 are free. */
+function cardMark(c: mut Cg, base: i64, index: i64, disp: i64): void {
+    X.lea(c.a, X.R11, base, index, disp);
+    X.movRR(c.a, X.R10, X.R11);
+    X.shiftI(c.a, X.SH_SHR, X.R10, HEAP_SPAN_SHIFT);
+    X.aluI(c.a, X.ALU_CMP, X.R10, i64(HEAP_AT >> u64(HEAP_SPAN_SHIFT)));
+    const skip = X.newLabel(c.a);
+    X.jcc(c.a, X.CC_NE, skip);
+    X.shiftI(c.a, X.SH_SHR, X.R11, CARD_SHIFT);
+    X.store8I(c.a, X.R11, -1, 0, 1);
+    X.bind(c.a, skip);
+}
+/** Stores value V boxed at [r13 + SLOT * 8] (an exit's frame write). */
+function storeBoxed(c: mut Cg, v: i64, base: i64, off: i64): void {
+    const ins = c.g.ins[v];
+    if (ins.op === M_CONST) {
+        let w = ins.imm;
+        if (ins.ty === T_INT) { w = INT_TAG | (ins.imm & 0xFFFFFFFFFFFFu); }
+        else if (ins.ty === T_F64) { w = boxF64Bits(ins.imm); }
+        else if (ins.ty === T_BOOL) { w = ins.imm === 0u ? V_FALSE : V_TRUE; }
+        X.movRI(c.a, X.R11, w);
+        X.store(c.a, base, -1, off, X.R11);
+        return;
+    }
+    if (ins.ty === T_INT) {
+        const r = src(c, v, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        boxInt(c, X.RAX);
+        X.store(c.a, base, -1, off, X.RAX);
+        return;
+    }
+    if (ins.ty === T_F64) {
+        const x = srcX(c, v, 15);
+        boxF64(c, x, X.RAX);
+        X.store(c.a, base, -1, off, X.RAX);
+        return;
+    }
+    if (ins.ty === T_BOOL) {
+        const r = src(c, v, X.RAX);
+        X.lea(c.a, X.RAX, r, -1, 6);
+        X.store(c.a, base, -1, off, X.RAX);
+        return;
+    }
+    const r = src(c, v, X.RAX);
+    X.store(c.a, base, -1, off, r);
+}
+function boxF64Bits(bits: u64): u64 {
+    const d = f64_from_bits(bits);
+    if (d !== d) { return CANONICAL_NAN + DOUBLE_OFFSET; }
+    return bits + DOUBLE_OFFSET;
+}
+/** r = the value word of the Int in r. */
+function boxInt(c: mut Cg, r: i64): void {
+    X.shiftI(c.a, X.SH_SHL, r, 16);
+    X.shiftI(c.a, X.SH_SHR, r, 16);
+    X.alu(c.a, X.ALU_OR, r, X.R15);
+}
+/** r = the value word of the double in xmm x (a NaN is the canonical one). */
+function boxF64(c: mut Cg, x: i64, r: i64): void {
+    const ok = X.newLabel(c.a);
+    X.movqRX(c.a, r, x);
+    X.ucomisd(c.a, x, x);
+    X.jcc(c.a, X.CC_NP, ok);
+    X.movRI(c.a, r, CANONICAL_NAN);
+    X.bind(c.a, ok);
+    X.alu(c.a, X.ALU_ADD, r, X.R14);
+}
+
+/** The exit stubs: each writes its state's registers to the interpreter frames and calls the exit helper. */
+/** What an exit wrote: the scratch words used, each virtual value made there and its first scratch word, and the exit
+ * record's virtual entries. */
+type ExitWrite = { scratch: i64; made: Vec<i64>; at: Vec<i64>; virtuals: Vec<u64>; };
+
+/** Writes value V of an exit to slot SLOT of the physical frame. A virtual value's fields go to the scratch words (once
+ * for each value: an iterator's target, index and end; an object's map and slots), and the exit helper makes it. */
+function exitValue(c: mut Cg, w: mut ExitWrite, v: i64, slot: i64): void {
+    const ins = c.g.ins[v];
+    if (!isVirtual(ins.op)) { storeBoxed(c, v, X.R13, slot * 8); return; }
+    let start = -1;
+    for (let k = 0; k < w.made.length; k++) { if (w.made[k] === v) { start = w.at[k]; } }
+    if (start < 0) {
+        start = w.scratch;
+        let k = start;
+        if (ins.op === M_VOBJ) {
+            if (k + 1 + ins.args.length > SCRATCH_WORDS) { c.err = "an exit with too many virtual fields"; return; }
+            X.movRI(c.a, X.R11, ins.imm);
+            X.store(c.a, X.R12, -1, R_EXIT_SCRATCH + k * 8, X.R11);
+            k += 1;
+            for (const f of ins.args) { storeBoxed(c, f, X.R12, R_EXIT_SCRATCH + k * 8); k += 1; }
+        } else {
+            if (k + 3 > SCRATCH_WORDS) { c.err = "an exit with too many virtual fields"; return; }
+            for (const f of [ins.a, ins.b, ins.c]) { storeBoxed(c, f, X.R12, R_EXIT_SCRATCH + k * 8); k += 1; }
+        }
+        w.scratch = k;
+        w.made.push(v);
+        w.at.push(start);
+    }
+    w.virtuals.push(u64(slot));
+    w.virtuals.push(u64(ins.op === M_VITER ? ins.imm2 : VIRTUAL_OBJECT + ins.args.length));
+    w.virtuals.push(u64(start));
+}
+/** The scratch words of an exit (R_EXIT_SCRATCH). */
+const SCRATCH_WORDS = 48;
+
+function emitExits(c: mut Cg): void {
+    let k = 0;
+    while (k < c.exits.length) {
+        const e = c.exits[k];
+        X.bind(c.a, e.label);
+        // Outer frames first: an inner frame's registers start above its caller's call registers.
+        let chain: Vec<i64> = [];
+        let s = e.state;
+        while (s >= 0) { chain.push(s); s = c.g.states[s].parent; }
+        let w = ExitWrite(0, [], [], []);
+        let i = e.entry ? -1 : chain.length - 1;
+        while (i >= 0) {
+            const st = c.g.states[chain[i]];
+            const f = c.g.frames[st.frame];
+            if (st.frame !== 0) {
+                storeBoxed(c, f.callee, X.R13, (f.slot - 2) * 8);
+                exitValue(c, w, st.self, f.slot - 1);
+            }
+            for (let r = 0; r < st.regs.length; r++) {
+                if (st.regs[r] >= 0) { exitValue(c, w, st.regs[r], f.slot + r); }
+            }
+            i -= 1;
+        }
+        c.exits[k].virtuals = w.virtuals;
+        // exit(vm, id, fp): the interpreter finishes the call; its result is this function's.
+        X.movRI(c.a, X.R8, u64(c.firstExit + k));
+        X.movRR(c.a, X.R9, X.R13);
+        X.movRR(c.a, X.RCX, X.R12);
+        X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+        X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+        const box = c.helpers[H_EXIT];
+        X.movRI(c.a, X.RDX, box);
+        X.movRI(c.a, X.RAX, _mem_load(box, 0));
+        X.callR(c.a, X.RAX);
+        X.jmp(c.a, c.epilogue);
+        k += 1;
+    }
+}
+
+// ---- the function ------------------------------------------------------------------------------------------------
+
+function emitFunction(c: mut Cg): void {
+    c.epilogue = X.newLabel(c.a);
+    c.overflow = X.newLabel(c.a);
+    // Prologue: the entry takes the frame pointer in rsi.
+    X.push(c.a, X.R13);
+    X.push(c.a, X.RBX);
+    X.push(c.a, X.RBP);
+    X.aluI(c.a, X.ALU_SUB, X.RSP, c.frameSize);
+    X.movRR(c.a, X.R13, X.RSI);
+    if (!c.osr) {
+        // The VM stack and the depth: the interpreter's limits, counted for each frame.
+        X.lea(c.a, X.RAX, X.R13, -1, c.nregs * 8 + 8192);
+        X.aluM(c.a, X.ALU_CMP, X.RAX, X.R12, -1, S_VM_STACK_END);
+        X.jcc(c.a, X.CC_A, c.overflow);
+        X.load(c.a, X.RAX, X.R12, -1, S_DEPTH);
+        X.aluM(c.a, X.ALU_CMP, X.RAX, X.R12, -1, S_RECURSION);
+        X.jcc(c.a, X.CC_GE, c.overflow);
+        X.aluI(c.a, X.ALU_ADD, X.RAX, 1);
+        X.store(c.a, X.R12, -1, S_DEPTH, X.RAX);
+        // The frame at this depth in the link stack (sys._getframe); past its room the interpreter runs the call.
+        X.aluM(c.a, X.ALU_CMP, X.RAX, X.R12, -1, S_LINKS_CAP);
+        X.jcc(c.a, X.CC_AE, entryExit(c));
+        X.load(c.a, X.R11, X.R12, -1, S_LINKS);
+        X.lea(c.a, X.R11, X.R11, X.RAX, 0);
+        X.store(c.a, X.R11, X.RAX, 0, X.R13);
+        // Low on native stack: the interpreter runs this call (its guest calls take none).
+        X.aluM(c.a, X.ALU_CMP, X.RSP, X.R12, -1, S_NATIVE_LIMIT);
+        X.jcc(c.a, X.CC_B, entryExit(c));
+        if (c.maxDepth > 0) {
+            // Too deep for the inlined frames: the interpreter runs this call (it raises at the right frame).
+            X.aluI(c.a, X.ALU_ADD, X.RAX, c.maxDepth - 1);
+            X.aluM(c.a, X.ALU_CMP, X.RAX, X.R12, -1, S_RECURSION);
+            X.jcc(c.a, X.CC_GE, entryExit(c));
+        }
+    }
+    X.lea(c.a, X.RAX, X.R13, -1, c.nregs * 8);
+    X.store(c.a, X.R12, -1, S_VM_TOP, X.RAX);
+    for (let k = 0; k < c.order.length; k++) {
+        const b = c.order[k];
+        X.bind(c.a, c.labels[b]);
+        const next = k + 1 < c.order.length ? c.order[k + 1] : -1;
+        for (const i of c.g.blocks[b].ins) { emitIns(c, b, i, next); }
+    }
+    // Epilogue: rax holds the result.
+    X.bind(c.a, c.epilogue);
+    if (!c.osr) { X.aluMI(c.a, X.ALU_SUB, X.R12, -1, S_DEPTH, 1); }
+    X.aluI(c.a, X.ALU_ADD, X.RSP, c.frameSize);
+    X.pop(c.a, X.RBP);
+    X.pop(c.a, X.RBX);
+    X.pop(c.a, X.R13);
+    X.ret(c.a);
+    // The recursion error (the depth was not counted).
+    X.bind(c.a, c.overflow);
+    callHelper(c, H_OVERFLOW, []);
+    X.aluI(c.a, X.ALU_ADD, X.RSP, c.frameSize);
+    X.pop(c.a, X.RBP);
+    X.pop(c.a, X.RBX);
+    X.pop(c.a, X.R13);
+    X.ret(c.a);
+    emitColds(c);
+    emitExits(c);
+}
+
+/** The out-of-line code: a JavaScript double that holds an int48 (not -0) becomes the int, else the instruction
+ * exits. */
+function emitColds(c: mut Cg): void {
+    for (const k of c.colds) {
+        const i = k.ins;
+        X.bind(c.a, k.label);
+        X.movRR(c.a, X.RAX, k.from);
+        X.alu(c.a, X.ALU_CMP, X.RAX, X.R14);
+        exitIf(c, i, X.CC_B);
+        X.alu(c.a, X.ALU_SUB, X.RAX, X.R14);
+        X.movqXR(c.a, 15, X.RAX);
+        X.cvttsd2si(c.a, X.RAX, 15);
+        X.cvtsi2sd(c.a, 14, X.RAX);
+        X.ucomisd(c.a, 14, 15);
+        exitIf(c, i, X.CC_NE);
+        exitIf(c, i, X.CC_P);
+        const nonzero = X.newLabel(c.a);
+        X.test(c.a, X.RAX, X.RAX);
+        X.jcc(c.a, X.CC_NE, nonzero);
+        X.movqRX(c.a, X.R11, 15);
+        X.test(c.a, X.R11, X.R11);
+        exitIf(c, i, X.CC_S);
+        X.bind(c.a, nonzero);
+        rangeCheck(c, i, X.RAX);
+        X.movRR(c.a, k.to, X.RAX);
+        X.jmp(c.a, k.back);
+    }
+}
+
+/** The x64 condition of a Bool-producing compare I, and emits the compare; -1 when I is not a fusable compare. */
+function compareFlags(c: mut Cg, i: i64): i64 {
+    const ins = c.g.ins[i];
+    if (ins.op === M_ICMP || ins.op === M_VEQ) {
+        const ra = src(c, ins.a, X.R10);
+        if (smallConst(c, ins.b)) { X.aluI(c.a, X.ALU_CMP, ra, signedOf(c.g.ins[ins.b].imm)); }
+        else { X.alu(c.a, X.ALU_CMP, ra, src(c, ins.b, X.R11)); }
+        if (ins.op === M_VEQ) { return ins.imm2 === 1 ? X.CC_NE : X.CC_E; }
+        return ins.imm2;
+    }
+    if (ins.op === M_FCMP) {
+        const xa = srcX(c, ins.a, 14);
+        const xb = srcX(c, ins.b, 15);
+        const cc = ins.imm2;
+        if (cc === X.CC_B) { X.ucomisd(c.a, xb, xa); return X.CC_A; }
+        if (cc === X.CC_BE) { X.ucomisd(c.a, xb, xa); return X.CC_AE; }
+        X.ucomisd(c.a, xa, xb);
+        return cc;
+    }
+    return -1;
+}
+/** Jumps to L when Bool I is true (WANT) or false. */
+function branchOn(c: mut Cg, i: i64, want: bool, l: i64): void {
+    const ins = c.g.ins[i];
+    if (ins.op === M_CONST) {
+        if ((ins.imm !== 0u) === want) { X.jmp(c.a, l); }
+        return;
+    }
+    if (ins.op === M_NOT && c.fused[i]) { branchOn(c, ins.a, !want, l); return; }
+    const fusable = (ins.op === M_ICMP || ins.op === M_VEQ || ins.op === M_FCMP) && c.fused[i];
+    if (fusable) {
+        const cc = compareFlags(c, i);
+        if (ins.op === M_FCMP && (cc === X.CC_E || cc === X.CC_NE)) {
+            // Unordered: E is false and NE is true.
+            if (cc === X.CC_E) {
+                if (want) {
+                    const skip = X.newLabel(c.a);
+                    X.jcc(c.a, X.CC_P, skip);
+                    X.jcc(c.a, X.CC_E, l);
+                    X.bind(c.a, skip);
+                }
+                else { X.jcc(c.a, X.CC_P, l); X.jcc(c.a, X.CC_NE, l); }
+            } else {
+                if (want) { X.jcc(c.a, X.CC_P, l); X.jcc(c.a, X.CC_NE, l); }
+                else {
+                    const skip = X.newLabel(c.a);
+                    X.jcc(c.a, X.CC_P, skip);
+                    X.jcc(c.a, X.CC_E, l);
+                    X.bind(c.a, skip);
+                }
+            }
+            return;
+        }
+        X.jcc(c.a, want ? cc : X.invert(cc), l);
+        return;
+    }
+    const r = src(c, i, X.R10);
+    X.test(c.a, r, r);
+    X.jcc(c.a, want ? X.CC_NE : X.CC_E, l);
+}
+
+/** Phi moves on the edge from block B to S (a parallel move: each source is read before any write). */
+function phiMoves(c: mut Cg, b: i64, s: i64): void {
+    let k = -1;
+    for (let p = 0; p < c.g.blocks[s].preds.length; p++) { if (c.g.blocks[s].preds[p] === b) { k = p; } }
+    if (k < 0) { return; }
+    let dst: Vec<i64> = [];
+    let srcs: Vec<i64> = [];
+    for (const i of c.g.blocks[s].ins) {
+        const ins = c.g.ins[i];
+        if (ins.op !== M_PHI) { continue; }
+        if (c.loc[i] === NONE || k >= ins.args.length) { continue; }
+        const v = ins.args[k];
+        if (c.g.ins[v].op !== M_CONST && c.loc[v] === c.loc[i]) { continue; }
+        dst.push(i);
+        srcs.push(v);
+    }
+    // Moves whose destination no other pending move reads go first; a cycle breaks through the scratch register.
+    let done: Vec<bool> = [];
+    for (let i = 0; i < dst.length; i++) { done.push(false); }
+    let left = dst.length;
+    while (left > 0) {
+        let progress = false;
+        for (let i = 0; i < dst.length; i++) {
+            if (done[i]) { continue; }
+            const dl = c.loc[dst[i]];
+            let blocked = false;
+            for (let j = 0; j < dst.length; j++) {
+                if (j !== i && !done[j] && c.g.ins[srcs[j]].op !== M_CONST && c.loc[srcs[j]] === dl) { blocked = true; }
+            }
+            if (blocked) { continue; }
+            moveValue(c, dst[i], srcs[i]);
+            done[i] = true;
+            left -= 1;
+            progress = true;
+        }
+        if (!progress) {
+            // A cycle: park one destination's value in scratch and point its readers there.
+            let i = 0;
+            while (done[i]) { i += 1; }
+            const dl = c.loc[dst[i]];
+            if (isXmm(dl)) {
+                X.movsd(c.a, 15, dl - XMM);
+            } else if (isGpr(dl)) {
+                X.movRR(c.a, X.R11, dl);
+            } else {
+                X.load(c.a, X.R11, X.RSP, -1, spillOff(dl));
+            }
+            for (let j = 0; j < dst.length; j++) {
+                if (!done[j] && c.g.ins[srcs[j]].op !== M_CONST && c.loc[srcs[j]] === dl) {
+                    // Read from the scratch copy instead.
+                    const tmp = newScratchValue(c, isXmm(dl));
+                    srcs[j] = tmp;
+                }
+            }
+        }
+    }
+}
+/** A pseudo value at the scratch register (r11, or xmm15). */
+function newScratchValue(c: mut Cg, xmm: bool): i64 {
+    const v = newIns(c.g, M_PARAM, xmm ? T_F64 : T_VALUE, -1, -1, -1);
+    c.loc.push(xmm ? XMM + 15 : X.R11);
+    c.start.push(-1);
+    c.end.push(-1);
+    c.uses.push(0);
+    c.pos.push(-1);
+    return v;
+}
+/** Moves value V into the place of value D (same type). */
+function moveValue(c: mut Cg, d: i64, v: i64): void {
+    const dl = c.loc[d];
+    if (c.g.ins[d].ty === T_F64) {
+        const x = srcX(c, v, 15);
+        defX(c, d, x);
+        return;
+    }
+    if (isGpr(dl)) { into(c, dl, v); return; }
+    const r = src(c, v, X.R11);
+    def(c, d, r);
+}
+
+function emitIns(c: mut Cg, b: i64, i: i64, next: i64): void {
+    const ins = c.g.ins[i];
+    const op = ins.op;
+    if (op === M_PHI || isVirtual(op) || op === M_CONST) { return; }
+    if (c.loc[i] === NONE && ins.ty !== T_VOID && !isGuard(op) && !hasEffect(op)) {
+        // A dead pure value (or a compare fused into its branch).
+        return;
+    }
+    if (op === M_PARAM || op === M_LOADREG || op === M_THIS || op === M_CALLEE) {
+        // A word of the frame: loaded when something reads it.
+        if (c.uses[i] === 0) { return; }
+        const t = target(c, i);
+        X.load(c.a, t, X.R13, -1, op === M_THIS ? -8 : (op === M_CALLEE ? -16 : ins.imm2 * 8));
+        def(c, i, t);
+        return;
+    }
+    if (op === M_UNBOX_INT) {
+        const r = src(c, ins.a, X.RAX);
+        // The int goes to the instruction's own register after its last exit: until then the register may hold a value
+        // an exit writes.
+        const t = isGpr(c.loc[i]) && c.loc[i] !== r ? c.loc[i] : X.RAX;
+        X.alu(c.a, X.ALU_CMP, r, X.R15);
+        let cold = -1;
+        if (ins.imm2 === 1) {
+            // JavaScript: a double that holds an int48 (not -0) is that int (out of line).
+            cold = X.newLabel(c.a);
+            X.jcc(c.a, X.CC_B, cold);
+        } else {
+            exitIf(c, i, X.CC_B);
+        }
+        stressExit(c, i);
+        X.movRR(c.a, t, r);
+        X.shiftI(c.a, X.SH_SHL, t, 16);
+        X.shiftI(c.a, X.SH_SAR, t, 16);
+        if (cold >= 0) {
+            const done = X.newLabel(c.a);
+            X.bind(c.a, done);
+            c.colds.push(Cold(cold, done, i, r, t));
+        }
+        def(c, i, t);
+        return;
+    }
+    if (op === M_UNBOX_F64) {
+        // The double goes to the instruction's own register after its exits.
+        stressExit(c, i);
+        const t = isXmm(c.loc[i]) ? c.loc[i] - XMM : 15;
+        const r = src(c, ins.a, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        const done = X.newLabel(c.a);
+        if (ins.imm2 === 1) {
+            const notInt = X.newLabel(c.a);
+            X.alu(c.a, X.ALU_CMP, X.RAX, X.R15);
+            X.jcc(c.a, X.CC_B, notInt);
+            X.shiftI(c.a, X.SH_SHL, X.RAX, 16);
+            X.shiftI(c.a, X.SH_SAR, X.RAX, 16);
+            X.cvtsi2sd(c.a, t, X.RAX);
+            X.jmp(c.a, done);
+            X.bind(c.a, notInt);
+        }
+        // A double less DOUBLE_OFFSET is below the span; an int is above it, and a pointer wraps above it.
+        X.alu(c.a, X.ALU_SUB, X.RAX, X.R14);
+        X.aluM(c.a, X.ALU_CMP, X.RAX, X.R12, -1, S_DOUBLE_SPAN);
+        exitIf(c, i, X.CC_AE);
+        X.movqXR(c.a, t, X.RAX);
+        X.bind(c.a, done);
+        defX(c, i, t);
+        return;
+    }
+    if (op === M_TO_F64) {
+        const t = targetX(c, i);
+        X.cvtsi2sd(c.a, t, src(c, ins.a, X.RAX));
+        defX(c, i, t);
+        return;
+    }
+    if (op === M_F64_TO_INT) {
+        const x = srcX(c, ins.a, 15);
+        X.cvttsd2si(c.a, X.RAX, x);
+        X.cvtsi2sd(c.a, 14, X.RAX);
+        X.ucomisd(c.a, 14, x);
+        exitIf(c, i, X.CC_NE);
+        exitIf(c, i, X.CC_P);
+        // -0 stays a double.
+        X.movqRX(c.a, X.R11, x);
+        X.test(c.a, X.R11, X.R11);
+        exitIf(c, i, X.CC_S);
+        rangeCheck(c, i, X.RAX);
+        stressExit(c, i);
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_BOX) {
+        const t = c.g.ins[ins.a].ty;
+        if (t === T_INT) {
+            const r = src(c, ins.a, X.RAX);
+            X.movRR(c.a, X.RAX, r);
+            boxInt(c, X.RAX);
+        } else if (t === T_F64) {
+            const x = srcX(c, ins.a, 15);
+            boxF64(c, x, X.RAX);
+        } else if (t === T_BOOL) {
+            const r = src(c, ins.a, X.RAX);
+            X.lea(c.a, X.RAX, r, -1, 6);
+        } else {
+            into(c, X.RAX, ins.a);
+        }
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_GUARD_OBJ) {
+        const r = src(c, ins.a, X.RAX);
+        X.aluI(c.a, X.ALU_CMP, r, 4096);
+        exitIf(c, i, X.CC_B);
+        X.alu(c.a, X.ALU_CMP, r, X.R14);
+        exitIf(c, i, X.CC_AE);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_MAP) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRI(c.a, X.R11, ins.imm);
+        X.aluM(c.a, X.ALU_CMP, X.R11, r, -1, 8);
+        exitIf(c, i, X.CC_NE);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_MAPS) {
+        // The map against each of the set's maps; the last miss exits.
+        const r = src(c, ins.a, X.RAX);
+        X.load(c.a, X.R11, r, -1, 8);
+        const n = i64(_mem_load(ins.imm, 0));
+        const ok = X.newLabel(c.a);
+        for (let k = 0; k < n; k++) {
+            X.movRI(c.a, X.R10, _mem_load(ins.imm, 8 + k * 8));
+            X.alu(c.a, X.ALU_CMP, X.R11, X.R10);
+            if (k + 1 < n) { X.jcc(c.a, X.CC_E, ok); } else { exitIf(c, i, X.CC_NE); }
+        }
+        X.bind(c.a, ok);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_KIND) {
+        const r = src(c, ins.a, X.RAX);
+        X.load8(c.a, X.R11, r, -1, 6);
+        X.aluI(c.a, X.ALU_CMP, X.R11, ins.imm2);
+        exitIf(c, i, X.CC_NE);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_EPOCH) {
+        X.aluMI(c.a, X.ALU_CMP, X.R12, -1, S_EPOCH, i64(ins.imm));
+        exitIf(c, i, X.CC_NE);
+        stressExit(c, i);
+        return;
+    }
+    if (op === M_GUARD_IS) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRI(c.a, X.R11, ins.imm);
+        X.alu(c.a, X.ALU_CMP, r, X.R11);
+        exitIf(c, i, X.CC_NE);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_INFO) {
+        const r = src(c, ins.a, X.RAX);
+        X.load8(c.a, X.R11, r, -1, 6);
+        X.aluI(c.a, X.ALU_CMP, X.R11, K_FUNCTION);
+        exitIf(c, i, X.CC_NE);
+        X.movRI(c.a, X.R11, ins.imm);
+        X.aluM(c.a, X.ALU_CMP, X.R11, r, -1, F_INFO);
+        exitIf(c, i, X.CC_NE);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_RANGE) {
+        const r = src(c, ins.a, X.RAX);
+        X.aluI(c.a, X.ALU_CMP, r, i64(ins.imm));
+        exitIf(c, i, X.CC_A);
+        stressExit(c, i);
+        def(c, i, r);
+        return;
+    }
+    if (op === M_GUARD_TRUE) {
+        const l = exitLabel(c, i, false);
+        branchOn(c, ins.a, ins.imm2 === 0, l);
+        if (ins.imm === 0u) { stressExit(c, i); }
+        return;
+    }
+    if (op === M_DEOPT) {
+        X.jmp(c.a, exitLabel(c, i, false));
+        return;
+    }
+    if (op === M_IADD || op === M_ISUB) {
+        if (ins.ty === T_WORD || c.g.ins[ins.a].ty === T_WORD) {
+            const r = src(c, ins.a, X.RAX);
+            X.movRR(c.a, X.RAX, r);
+            if (smallConst(c, ins.b)) {
+                X.aluI(c.a, op === M_IADD ? X.ALU_ADD : X.ALU_SUB, X.RAX, signedOf(c.g.ins[ins.b].imm));
+            }
+            else { X.alu(c.a, op === M_IADD ? X.ALU_ADD : X.ALU_SUB, X.RAX, src(c, ins.b, X.R11)); }
+            def(c, i, X.RAX);
+            return;
+        }
+        const t = ins.imm2 === 1 ? X.RAX : target(c, i);
+        X.movRR(c.a, t, src(c, ins.a, t));
+        if (smallConst(c, ins.b)) {
+            X.aluI(c.a, op === M_IADD ? X.ALU_ADD : X.ALU_SUB, t, signedOf(c.g.ins[ins.b].imm));
+        }
+        else { X.alu(c.a, op === M_IADD ? X.ALU_ADD : X.ALU_SUB, t, src(c, ins.b, X.R11)); }
+        if (ins.imm2 === 1) { rangeCheck(c, i, X.RAX); stressExit(c, i); }
+        def(c, i, t);
+        return;
+    }
+    if (op === M_IMUL) {
+        const t = ins.imm2 >= 1 ? X.RAX : target(c, i);
+        if (smallConst(c, ins.b)) { X.imulI(c.a, t, src(c, ins.a, t), signedOf(c.g.ins[ins.b].imm)); }
+        else { X.movRR(c.a, t, src(c, ins.a, t)); X.imul(c.a, t, src(c, ins.b, X.R11)); }
+        if (ins.imm2 >= 1) { exitIf(c, i, X.CC_O); rangeCheck(c, i, X.RAX); }
+        if (ins.imm2 === 2) {
+            // JavaScript: a zero product of a negative factor is -0.
+            const ok = X.newLabel(c.a);
+            X.test(c.a, X.RAX, X.RAX);
+            X.jcc(c.a, X.CC_NE, ok);
+            into(c, X.R10, ins.a);
+            X.alu(c.a, X.ALU_OR, X.R10, src(c, ins.b, X.R11));
+            exitIf(c, i, X.CC_S);
+            X.bind(c.a, ok);
+        }
+        if (ins.imm2 >= 1) { stressExit(c, i); }
+        def(c, i, t);
+        return;
+    }
+    if (op === M_IMOD || op === M_IDIV) { emitDivide(c, i); return; }
+    if (op === M_IAND || op === M_IOR || op === M_IXOR) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        let alu = X.ALU_AND;
+        if (op === M_IOR) { alu = X.ALU_OR; } else if (op === M_IXOR) { alu = X.ALU_XOR; }
+        if (smallConst(c, ins.b)) { X.aluI(c.a, alu, X.RAX, signedOf(c.g.ins[ins.b].imm)); }
+        else { X.alu(c.a, alu, X.RAX, src(c, ins.b, X.R11)); }
+        if (ins.imm2 === 0) { X.movsxd(c.a, X.RAX, X.RAX); }
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_ISHL || op === M_ISAR || op === M_ISHR) { emitShift(c, i); return; }
+    if (op === M_INEG) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        if (ins.imm2 === 1) {
+            X.test(c.a, X.RAX, X.RAX);
+            exitIf(c, i, X.CC_E);
+        }
+        X.neg(c.a, X.RAX);
+        rangeCheck(c, i, X.RAX);
+        stressExit(c, i);
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_INOT) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        X.not(c.a, X.RAX);
+        if (ins.imm2 === 0) { X.movsxd(c.a, X.RAX, X.RAX); }
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_FADD || op === M_FSUB || op === M_FMUL || op === M_FDIV) {
+        let sdop = X.SD_ADD;
+        if (op === M_FSUB) {
+            sdop = X.SD_SUB;
+        } else if (op === M_FMUL) {
+            sdop = X.SD_MUL;
+        } else if (op === M_FDIV) {
+            sdop = X.SD_DIV;
+        }
+        // A sum or product in operand B's register adds A to it.
+        let x = ins.a;
+        let y = ins.b;
+        if ((op === M_FADD || op === M_FMUL) && isXmm(c.loc[i]) && c.loc[y] === c.loc[i] && c.loc[x] !== c.loc[i]) {
+            x = ins.b;
+            y = ins.a;
+        }
+        const t = x === ins.a ? targetX(c, i) : c.loc[i] - XMM;
+        X.movsd(c.a, t, srcX(c, x, t));
+        // A spilled operand is read from its slot.
+        const ly = c.loc[y];
+        if (c.g.ins[y].op !== M_CONST && !isXmm(ly) && !isGpr(ly)) { X.sdM(c.a, sdop, t, X.RSP, -1, spillOff(ly)); }
+        else { X.sd(c.a, sdop, t, srcX(c, y, 14)); }
+        defX(c, i, t);
+        return;
+    }
+    if (op === M_FNEG) {
+        const xa = srcX(c, ins.a, 15);
+        X.movqRX(c.a, X.RAX, xa);
+        X.movRI(c.a, X.R11, 0x8000000000000000u);
+        X.alu(c.a, X.ALU_XOR, X.RAX, X.R11);
+        X.movqXR(c.a, 15, X.RAX);
+        defX(c, i, 15);
+        return;
+    }
+    if (op === M_FSQRT) {
+        const t = targetX(c, i);
+        X.sd(c.a, X.SD_SQRT, t, srcX(c, ins.a, 15));
+        defX(c, i, t);
+        return;
+    }
+    if (op === M_FPOW || op === M_FMOD) {
+        // The F64 operands pass as their bits.
+        if (c.g.ins[ins.b].op === M_CONST) {
+            X.movRI(c.a, X.R9, constBits(c, ins.b));
+        } else {
+            X.movqRX(c.a, X.R9, srcX(c, ins.b, 14));
+        }
+        if (c.g.ins[ins.a].op === M_CONST) {
+            X.movRI(c.a, X.R8, constBits(c, ins.a));
+        } else {
+            X.movqRX(c.a, X.R8, srcX(c, ins.a, 15));
+        }
+        if (op === M_FMOD) { X.storeI(c.a, X.RSP, -1, 0, ins.imm2); }
+        X.movRR(c.a, X.RCX, X.R12);
+        X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+        X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+        const box = c.helpers[op === M_FPOW ? H_POW : H_FMOD];
+        X.movRI(c.a, X.RDX, box);
+        X.movRI(c.a, X.RAX, _mem_load(box, 0));
+        X.callR(c.a, X.RAX);
+        defBits(c, i, X.RAX);
+        return;
+    }
+    if (op === M_ICMP || op === M_VEQ || op === M_FCMP) {
+        // A materialized Bool (a compare that is not only its branch's).
+        const cc = compareFlags(c, i);
+        if (op === M_FCMP && (cc === X.CC_E || cc === X.CC_NE)) {
+            X.setcc(c.a, cc, X.RAX);
+            X.setcc(c.a, X.CC_NP, X.R11);
+            if (cc === X.CC_E) { X.alu(c.a, X.ALU_AND, X.RAX, X.R11); }
+            else { X.aluI(c.a, X.ALU_XOR, X.R11, 1); X.alu(c.a, X.ALU_OR, X.RAX, X.R11); }
+        } else {
+            X.setcc(c.a, cc, X.RAX);
+        }
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_TRUTHY) { emitTruthy(c, i); return; }
+    if (op === M_NOT) {
+        const r = src(c, ins.a, X.RAX);
+        X.movRR(c.a, X.RAX, r);
+        X.aluI(c.a, X.ALU_XOR, X.RAX, 1);
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_LOAD) {
+        const t = target(c, i);
+        X.load(c.a, t, src(c, ins.a, t), -1, ins.imm2);
+        def(c, i, t);
+        return;
+    }
+    if (op === M_LOAD_INT) {
+        const t = target(c, i);
+        X.load(c.a, t, src(c, ins.a, t), -1, ins.imm2);
+        X.shiftI(c.a, X.SH_SHL, t, 16);
+        X.shiftI(c.a, X.SH_SAR, t, 16);
+        def(c, i, t);
+        return;
+    }
+    if (op === M_STORE || op === M_STORE_INT) {
+        const base = src(c, ins.a, X.R10);
+        if (op === M_STORE_INT) {
+            into(c, X.RAX, ins.b);
+            boxInt(c, X.RAX);
+            X.store(c.a, base, -1, ins.imm2, X.RAX);
+            return;
+        }
+        if (smallConst(c, ins.b) && c.g.ins[ins.b].ty !== T_INT) {
+            X.storeI(c.a, base, -1, ins.imm2, signedOf(c.g.ins[ins.b].imm));
+            return;
+        }
+        const v = src(c, ins.b, X.R11);
+        X.store(c.a, base, -1, ins.imm2, v);
+        cardMark(c, base, -1, ins.imm2);
+        return;
+    }
+    if (op === M_LOAD_ELEM) {
+        const t = target(c, i);
+        const base = src(c, ins.a, X.R10);
+        if (c.g.ins[ins.b].op === M_CONST) { X.load(c.a, t, base, -1, 8 + signedOf(c.g.ins[ins.b].imm) * 8); }
+        else { X.load(c.a, t, base, src(c, ins.b, X.R11), 8); }
+        def(c, i, t);
+        return;
+    }
+    if (op === M_STORE_ELEM) {
+        const base = src(c, ins.a, X.R10);
+        const v = src(c, ins.c, X.RAX);
+        if (c.g.ins[ins.b].op === M_CONST) {
+            const disp = 8 + signedOf(c.g.ins[ins.b].imm) * 8;
+            X.store(c.a, base, -1, disp, v);
+            cardMark(c, base, -1, disp);
+            return;
+        }
+        const index = src(c, ins.b, X.R11);
+        X.store(c.a, base, index, 8, v);
+        cardMark(c, base, index, 8);
+        return;
+    }
+    if (op === M_NEW_OBJ) {
+        const args: Vec<i64> = [ins.a];
+        callHelper(c, H_NEW_OBJECT, args);
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_HELPER) {
+        callHelper(c, ins.imm2, ins.args);
+        if (ins.fs >= 0) {
+            X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_EXCEPTION));
+            X.jcc(c.a, X.CC_E, exitLabel(c, i, true));
+        }
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_CALL) { emitCall(c, i); return; }
+    if (op === M_SLOWOP) {
+        let k = 0;
+        while (k < ins.args.length) {
+            const r = src(c, ins.args[k + 1], X.R11);
+            X.store(c.a, X.R13, -1, (-2 - ins.args[k]) * 8, r);
+            k += 2;
+        }
+        X.movRR(c.a, X.R8, X.R13);
+        X.movRI(c.a, X.R9, u64(ins.imm2));
+        X.movRR(c.a, X.RCX, X.R12);
+        X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+        X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+        const box = c.helpers[H_SLOWOP];
+        X.movRI(c.a, X.RDX, box);
+        X.movRI(c.a, X.RAX, _mem_load(box, 0));
+        X.callR(c.a, X.RAX);
+        X.lea(c.a, X.R11, X.R13, -1, c.nregs * 8);
+        X.store(c.a, X.R12, -1, S_VM_TOP, X.R11);
+        X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_EXCEPTION));
+        X.jcc(c.a, X.CC_E, exitLabel(c, i, true));
+        return;
+    }
+    if (op === M_NEW_ITER) {
+        // new iterator (target, index, end, kind): r8, r9, then the stack; the ints pass as values. The sources are
+        // read into scratch first, as they may sit in r8 or r9.
+        const it = ins.a;
+        into(c, X.RAX, c.g.ins[it].c);
+        boxInt(c, X.RAX);
+        X.store(c.a, X.RSP, -1, 0, X.RAX);
+        X.storeI(c.a, X.RSP, -1, 8, c.g.ins[it].imm2);
+        into(c, X.R10, c.g.ins[it].b);
+        boxInt(c, X.R10);
+        into(c, X.R11, c.g.ins[it].a);
+        X.movRR(c.a, X.R8, X.R11);
+        X.movRR(c.a, X.R9, X.R10);
+        X.movRR(c.a, X.RCX, X.R12);
+        X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+        X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+        const box = c.helpers[H_NEW_ITER];
+        X.movRI(c.a, X.RDX, box);
+        X.movRI(c.a, X.RAX, _mem_load(box, 0));
+        X.callR(c.a, X.RAX);
+        def(c, i, X.RAX);
+        return;
+    }
+    if (op === M_RETURN) {
+        into(c, X.RAX, ins.a);
+        X.jmp(c.a, c.epilogue);
+        return;
+    }
+    if (op === M_JUMP) {
+        const s = c.g.blocks[b].succs[0];
+        phiMoves(c, b, s);
+        if (s !== next) { X.jmp(c.a, c.labels[s]); }
+        return;
+    }
+    if (op === M_BRANCH) {
+        const t = c.g.blocks[b].succs[0];
+        const f = c.g.blocks[b].succs[1];
+        if (t === next) { branchOn(c, ins.a, false, c.labels[f]); return; }
+        branchOn(c, ins.a, true, c.labels[t]);
+        if (f !== next) { X.jmp(c.a, c.labels[f]); }
+        return;
+    }
+    c.err = `no code for MIR op ${op}`;
+}
+
+function hasEffect(op: i64): bool {
+    return op === M_STORE
+        || op === M_STORE_INT
+        || op === M_STORE_ELEM
+        || op === M_HELPER
+        || op === M_CALL
+        || op === M_SLOWOP ||
+        op === M_RETURN || op === M_JUMP || op === M_BRANCH || op === M_TRUTHY || op === M_NEW_ITER || op === M_NEW_OBJ;
+}
+
+/** Exits unless the i64 in R is an int48. */
+function rangeCheck(c: mut Cg, i: i64, r: i64): void {
+    X.movRR(c.a, X.R11, r);
+    X.shiftI(c.a, X.SH_SHL, X.R11, 16);
+    X.shiftI(c.a, X.SH_SAR, X.R11, 16);
+    X.alu(c.a, X.ALU_CMP, X.R11, r);
+    exitIf(c, i, X.CC_NE);
+}
+
+/** The multiplier and shift of signed division by a constant: q = the high word of n * M (corrected by n when M's
+ * sign is not the divisor's), shifted right by S, plus one when negative. */
+type Magic = { m: u64; s: i64; };
+/** The magic numbers of division by D (|D| >= 2), by Hacker's Delight §10-1 on 64 bits. */
+function magicOf(d: i64): Magic {
+    const two63 = 0x8000000000000000u;
+    const ad = u64(d < 0 ? -d : d);
+    const t = two63 + (d < 0 ? 1u : 0u);
+    const anc = t - 1u - t % ad;
+    let p = 63;
+    let q1 = two63 / anc;
+    let r1 = two63 - q1 * anc;
+    let q2 = two63 / ad;
+    let r2 = two63 - q2 * ad;
+    while (true) {
+        p += 1;
+        q1 = wrapping_mul(q1, 2u);
+        r1 = wrapping_mul(r1, 2u);
+        if (r1 >= anc) { q1 = wrapping_add(q1, 1u); r1 = wrapping_sub(r1, anc); }
+        q2 = wrapping_mul(q2, 2u);
+        r2 = wrapping_mul(r2, 2u);
+        if (r2 >= ad) { q2 = wrapping_add(q2, 1u); r2 = wrapping_sub(r2, ad); }
+        const delta = ad - r2;
+        if (!(q1 < delta || (q1 === delta && r1 === 0u))) { break; }
+    }
+    let m = wrapping_add(q2, 1u);
+    if (d < 0) { m = wrapping_sub(0u, m); }
+    return Magic(m, p - 64);
+}
+/** Division by a constant D (|D| >= 2) without idiv: rdx = the truncated quotient of r11 (kept), r10 = the
+ * remainder. */
+function divideByConstant(c: mut Cg, d: i64, nonnegative: bool): void {
+    const mg = magicOf(d);
+    const negative = (mg.m >> 63u) === 1u;
+    X.movRI(c.a, X.RAX, mg.m);
+    X.mulWide(c.a, X.R11, true);
+    if (d > 0 && negative) { X.alu(c.a, X.ALU_ADD, X.RDX, X.R11); }
+    if (d < 0 && !negative) { X.alu(c.a, X.ALU_SUB, X.RDX, X.R11); }
+    if (mg.s > 0) { X.shiftI(c.a, X.SH_SAR, X.RDX, mg.s); }
+    if (!nonnegative) {
+        // Toward zero: a negative quotient moves up by one.
+        X.movRR(c.a, X.RAX, X.RDX);
+        X.shiftI(c.a, X.SH_SHR, X.RAX, 63);
+        X.alu(c.a, X.ALU_ADD, X.RDX, X.RAX);
+    }
+    // The remainder: n - q * d.
+    if (X.fits32(d)) { X.imulI(c.a, X.RAX, X.RDX, d); }
+    else { X.movRI(c.a, X.R10, unsignedOf(d)); X.movRR(c.a, X.RAX, X.RDX); X.imul(c.a, X.RAX, X.R10); }
+    X.movRR(c.a, X.R10, X.R11);
+    X.alu(c.a, X.ALU_SUB, X.R10, X.RAX);
+}
+/** Division (IDIV, IMOD) by a constant: the same results as emitDivide. */
+function emitDivideConstant(c: mut Cg, i: i64, d: i64): void {
+    const ins = c.g.ins[i];
+    const py = ins.imm2 === 1;
+    if (ins.imm === 2u) {
+        // A dividend and a divisor below 2^32 (Lemire, Kaser, Kurz 2019): with c = ceil(2^64 / D), the quotient is the
+        // high word of c * n, and the remainder the high word of (c * n mod 2^64) * D.
+        X.movRI(c.a, X.RAX, 0xFFFFFFFFFFFFFFFFu / u64(d) + 1u);
+        const n = src(c, ins.a, X.R11);
+        if (ins.op === M_IMOD) {
+            X.imul(c.a, X.RAX, n);
+            X.movRI(c.a, X.R10, u64(d));
+            X.mulWide(c.a, X.R10, false);
+        } else {
+            X.mulWide(c.a, n, false);
+        }
+        def(c, i, X.RDX);
+        return;
+    }
+    into(c, X.R11, ins.a);
+    // A dividend that is not negative (imm 1) by a positive divisor: truncation is floor, and the remainder is not -0.
+    const nonnegative = ins.imm === 1u && d > 0;
+    divideByConstant(c, d, nonnegative);
+    if (nonnegative) {
+        def(c, i, ins.op === M_IMOD ? X.R10 : X.RDX);
+        return;
+    }
+    const ok = X.newLabel(c.a);
+    X.test(c.a, X.R10, X.R10);
+    if (ins.op === M_IMOD && !py) {
+        // JavaScript: a zero remainder of a negative dividend is -0.
+        X.jcc(c.a, X.CC_NE, ok);
+        X.test(c.a, X.R11, X.R11);
+        exitIf(c, i, X.CC_S);
+        X.bind(c.a, ok);
+        stressExit(c, i);
+        def(c, i, X.R10);
+        return;
+    }
+    // Floor: a remainder of the other sign than the divisor moves the result.
+    X.jcc(c.a, X.CC_E, ok);
+    if (d > 0) { X.jcc(c.a, X.CC_NS, ok); } else { X.jcc(c.a, X.CC_S, ok); }
+    if (ins.op === M_IMOD) { X.movRI(c.a, X.RAX, unsignedOf(d)); X.alu(c.a, X.ALU_ADD, X.R10, X.RAX); }
+    else { X.aluI(c.a, X.ALU_SUB, X.RDX, 1); }
+    X.bind(c.a, ok);
+    stressExit(c, i);
+    def(c, i, ins.op === M_IMOD ? X.R10 : X.RDX);
+}
+
+function emitDivide(c: mut Cg, i: i64): void {
+    const ins = c.g.ins[i];
+    if (c.g.ins[ins.b].op === M_CONST) {
+        const d = signedOf(c.g.ins[ins.b].imm);
+        if (d >= 2 || d <= -2) { emitDivideConstant(c, i, d); return; }
+    }
+    const py = ins.imm2 === 1;
+    into(c, X.RAX, ins.a);
+    const d = src(c, ins.b, X.R10);
+    X.movRR(c.a, X.R10, d);
+    X.test(c.a, X.R10, X.R10);
+    exitIf(c, i, X.CC_E);
+    X.cqo(c.a);
+    X.idiv(c.a, X.R10);
+    if (ins.op === M_IMOD) {
+        if (py) {
+            // Floor: a remainder of the other sign than the divisor moves by the divisor.
+            const ok = X.newLabel(c.a);
+            X.test(c.a, X.RDX, X.RDX);
+            X.jcc(c.a, X.CC_E, ok);
+            X.movRR(c.a, X.R11, X.RDX);
+            X.alu(c.a, X.ALU_XOR, X.R11, X.R10);
+            X.jcc(c.a, X.CC_NS, ok);
+            X.alu(c.a, X.ALU_ADD, X.RDX, X.R10);
+            X.bind(c.a, ok);
+        } else {
+            // JavaScript: a zero remainder of a negative dividend is -0.
+            const ok = X.newLabel(c.a);
+            X.test(c.a, X.RDX, X.RDX);
+            X.jcc(c.a, X.CC_NE, ok);
+            into(c, X.R11, ins.a);
+            X.test(c.a, X.R11, X.R11);
+            exitIf(c, i, X.CC_S);
+            X.bind(c.a, ok);
+        }
+        stressExit(c, i);
+        def(c, i, X.RDX);
+        return;
+    }
+    // Floor division: a remainder of the other sign than the divisor takes one off.
+    const ok = X.newLabel(c.a);
+    X.test(c.a, X.RDX, X.RDX);
+    X.jcc(c.a, X.CC_E, ok);
+    X.alu(c.a, X.ALU_XOR, X.RDX, X.R10);
+    X.jcc(c.a, X.CC_NS, ok);
+    X.aluI(c.a, X.ALU_SUB, X.RAX, 1);
+    X.bind(c.a, ok);
+    rangeCheck(c, i, X.RAX);
+    stressExit(c, i);
+    def(c, i, X.RAX);
+}
+
+function emitShift(c: mut Cg, i: i64): void {
+    const ins = c.g.ins[i];
+    const op = ins.op;
+    const mode = ins.imm2;
+    into(c, X.RAX, ins.a);
+    let sh = X.SH_SHL;
+    if (op === M_ISAR) { sh = X.SH_SAR; } else if (op === M_ISHR) { sh = X.SH_SHR; }
+    if (c.g.ins[ins.b].op === M_CONST) {
+        let n = signedOf(c.g.ins[ins.b].imm);
+        if (mode === 0) {
+            n = n & 31;
+            if (op === M_ISHR) {
+                X.mov32(c.a, X.RAX, X.RAX);
+                X.shiftI(c.a, X.SH_SHR, X.RAX, n);
+                def(c, i, X.RAX);
+                return;
+            }
+            X.shift32I(c.a, sh, X.RAX, n);
+            X.movsxd(c.a, X.RAX, X.RAX);
+            def(c, i, X.RAX);
+            return;
+        }
+        if (n < 0) { X.jmp(c.a, exitLabel(c, i, false)); return; }
+        if (op === M_ISAR) { X.shiftI(c.a, X.SH_SAR, X.RAX, n > 63 ? 63 : n); def(c, i, X.RAX); return; }
+        if (n > 47) { X.jmp(c.a, exitLabel(c, i, false)); return; }
+        X.movRR(c.a, X.R10, X.RAX);
+        X.shiftI(c.a, X.SH_SHL, X.RAX, n);
+        if (mode === 1) {
+            X.movRR(c.a, X.R11, X.RAX);
+            X.shiftI(c.a, X.SH_SAR, X.R11, n);
+            X.alu(c.a, X.ALU_CMP, X.R11, X.R10);
+            exitIf(c, i, X.CC_NE);
+            rangeCheck(c, i, X.RAX);
+        }
+        def(c, i, X.RAX);
+        return;
+    }
+    // A variable count goes through cl; rcx's value waits in r10.
+    X.movRR(c.a, X.R10, X.RCX);
+    const cnt = src(c, ins.b, X.R11);
+    X.movRR(c.a, X.R11, cnt);
+    if (cnt === X.RCX) { X.movRR(c.a, X.R11, X.R10); }
+    if (mode === 0) {
+        X.movRR(c.a, X.RCX, X.R11);
+        if (op === M_ISHR) { X.mov32(c.a, X.RAX, X.RAX); X.shift32Cl(c.a, X.SH_SHR, X.RAX); }
+        else { X.shift32Cl(c.a, sh, X.RAX); X.movsxd(c.a, X.RAX, X.RAX); }
+        X.movRR(c.a, X.RCX, X.R10);
+        def(c, i, X.RAX);
+        return;
+    }
+    // Python: a negative count raises; a left shift must stay an int48.
+    X.test(c.a, X.R11, X.R11);
+    const bad = X.newLabel(c.a);
+    const ok = X.newLabel(c.a);
+    X.jcc(c.a, X.CC_S, bad);
+    if (op === M_ISAR) {
+        X.aluI(c.a, X.ALU_CMP, X.R11, 63);
+        const small = X.newLabel(c.a);
+        X.jcc(c.a, X.CC_LE, small);
+        X.movRI(c.a, X.R11, 63u);
+        X.bind(c.a, small);
+        X.movRR(c.a, X.RCX, X.R11);
+        X.shiftCl(c.a, X.SH_SAR, X.RAX);
+        X.movRR(c.a, X.RCX, X.R10);
+        X.jmp(c.a, ok);
+    } else {
+        X.aluI(c.a, X.ALU_CMP, X.R11, 47);
+        X.jcc(c.a, X.CC_G, bad);
+        X.movRR(c.a, X.RCX, X.R11);
+        X.movRR(c.a, X.R11, X.RAX);
+        X.shiftCl(c.a, X.SH_SHL, X.RAX);
+        X.movRR(c.a, X.RDX, X.RAX);
+        X.shiftCl(c.a, X.SH_SAR, X.RDX);
+        X.movRR(c.a, X.RCX, X.R10);
+        X.alu(c.a, X.ALU_CMP, X.RDX, X.R11);
+        X.jcc(c.a, X.CC_NE, bad);
+        X.movRR(c.a, X.R11, X.RAX);
+        X.shiftI(c.a, X.SH_SHL, X.R11, 16);
+        X.shiftI(c.a, X.SH_SAR, X.R11, 16);
+        X.alu(c.a, X.ALU_CMP, X.R11, X.RAX);
+        X.jcc(c.a, X.CC_E, ok);
+    }
+    X.bind(c.a, bad);
+    X.movRR(c.a, X.RCX, X.R10);
+    X.jmp(c.a, exitLabel(c, i, false));
+    X.bind(c.a, ok);
+    def(c, i, X.RAX);
+}
+
+/** The truth of a value: TRUE, FALSE, ints and the nullish words inline; the rest through the helper, with the live
+ * caller-saved registers kept in the save area. */
+function emitTruthy(c: mut Cg, i: i64): void {
+    const ins = c.g.ins[i];
+    const r = src(c, ins.a, X.RAX);
+    X.movRR(c.a, X.RAX, r);
+    const yes = X.newLabel(c.a);
+    const no = X.newLabel(c.a);
+    const done = X.newLabel(c.a);
+    const slow = X.newLabel(c.a);
+    X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_TRUE));
+    X.jcc(c.a, X.CC_E, yes);
+    X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_FALSE));
+    X.jcc(c.a, X.CC_E, no);
+    X.alu(c.a, X.ALU_CMP, X.RAX, X.R15);
+    X.jcc(c.a, X.CC_E, no);
+    X.jcc(c.a, X.CC_A, yes);
+    X.aluI(c.a, X.ALU_CMP, X.RAX, 16);
+    X.jcc(c.a, X.CC_B, no);
+    X.bind(c.a, slow);
+    const saved = liveAcross(c, c.pos[i], i);
+    saveRegs(c, saved);
+    X.movRR(c.a, X.R8, X.RAX);
+    X.movRR(c.a, X.RCX, X.R12);
+    X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+    X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+    const box = c.helpers[H_TRUTHY];
+    X.movRI(c.a, X.RDX, box);
+    X.movRI(c.a, X.RAX, _mem_load(box, 0));
+    X.callR(c.a, X.RAX);
+    restoreRegs(c, saved);
+    X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_EXCEPTION));
+    X.jcc(c.a, X.CC_E, exitLabel(c, i, true));
+    X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_TRUE));
+    X.jcc(c.a, X.CC_E, yes);
+    X.bind(c.a, no);
+    X.movRI(c.a, X.RAX, 0u);
+    X.jmp(c.a, done);
+    X.bind(c.a, yes);
+    X.movRI(c.a, X.RAX, 1u);
+    X.bind(c.a, done);
+    def(c, i, X.RAX);
+}
+
+/** A call through the frame: the callee, this and the arguments go to the frame slots; a known simple callee's
+ * compiled code is called directly, anything else through the generic call. */
+function emitCall(c: mut Cg, i: i64): void {
+    const ins = c.g.ins[i];
+    const slot = ins.imm2;
+    for (let k = 0; k < ins.args.length; k++) {
+        const r = src(c, ins.args[k], X.R11);
+        X.store(c.a, X.R13, -1, (slot + k) * 8, r);
+    }
+    const argc = ins.args.length - 2;
+    const fr = c.g.states[ins.fs].frame;
+    const depth = c.g.frames[fr].depth;
+    if (depth > 0) { X.aluMI(c.a, X.ALU_ADD, X.R12, -1, S_DEPTH, depth); }
+    const after = X.newLabel(c.a);
+    if (ins.imm !== 0u) {
+        const generic = X.newLabel(c.a);
+        X.movRI(c.a, X.R11, ins.imm + u64(B.FI_JIT));
+        X.load(c.a, X.RAX, X.R11, -1, 0);
+        X.test(c.a, X.RAX, X.RAX);
+        X.jcc(c.a, X.CC_E, generic);
+        X.lea(c.a, X.RSI, X.R13, -1, (slot + 2) * 8);
+        X.callR(c.a, X.RAX);
+        X.jmp(c.a, after);
+        X.bind(c.a, generic);
+    } else if (ins.c === 0) {
+        // A callee seen only now: a compiled simple function of ARGC parameters is entered as a known one is; anything
+        // else (a native, a bound function, keywords, other arguments) takes the generic call.
+        const generic = X.newLabel(c.a);
+        X.load(c.a, X.RAX, X.R13, -1, slot * 8);
+        X.alu(c.a, X.ALU_CMP, X.RAX, X.R14);
+        X.jcc(c.a, X.CC_AE, generic);
+        X.aluI(c.a, X.ALU_CMP, X.RAX, 4096);
+        X.jcc(c.a, X.CC_B, generic);
+        X.load8(c.a, X.R11, X.RAX, -1, 6);
+        X.aluI(c.a, X.ALU_CMP, X.R11, K_FUNCTION);
+        X.jcc(c.a, X.CC_NE, generic);
+        X.load(c.a, X.R11, X.RAX, -1, F_INFO);
+        X.load(c.a, X.RAX, X.R11, -1, B.FI_FLAGS);
+        X.aluI(c.a, X.ALU_AND, X.RAX, B.FI_SIMPLE | B.FI_CTOR | B.FI_GENERATOR | B.FI_COROUTINE | B.FI_ASYNC_GEN);
+        X.aluI(c.a, X.ALU_CMP, X.RAX, B.FI_SIMPLE);
+        X.jcc(c.a, X.CC_NE, generic);
+        X.movRI(c.a, X.RAX, INT_TAG | u64(argc));
+        X.aluM(c.a, X.ALU_CMP, X.RAX, X.R11, -1, B.FI_PARAMS);
+        X.jcc(c.a, X.CC_NE, generic);
+        X.load(c.a, X.RAX, X.R11, -1, B.FI_JIT);
+        X.test(c.a, X.RAX, X.RAX);
+        X.jcc(c.a, X.CC_E, generic);
+        X.lea(c.a, X.RSI, X.R13, -1, (slot + 2) * 8);
+        X.callR(c.a, X.RAX);
+        X.jmp(c.a, after);
+        X.bind(c.a, generic);
+    }
+    X.lea(c.a, X.R8, X.R13, -1, (slot + 2) * 8);
+    // The call's instruction rides above the count (jitCall): the line of this frame in a stack a native callee
+    // captures. An inlined frame has no link of its own, so it passes none.
+    const site = depth === 0 ? u64(c.g.states[ins.fs].pc + 1) << 32u : 0u;
+    // A new (mark 2) sets bit 31 of the count, a known native (mark 3) bit 30 (jit.giz jitCall).
+    const mark = ins.c === 2 ? 0x80000000u : ins.c === 3 ? 0x40000000u : 0u;
+    X.movRI(c.a, X.R9, u64(argc) | mark | site);
+    X.movRR(c.a, X.RCX, X.R12);
+    X.load(c.a, X.RDI, X.R12, -1, S_STATUS);
+    X.load(c.a, X.RSI, X.R12, -1, S_CTX);
+    const box = c.helpers[H_CALL];
+    X.movRI(c.a, X.RDX, box);
+    X.movRI(c.a, X.R11, _mem_load(box, 0));
+    X.callR(c.a, X.R11);
+    X.bind(c.a, after);
+    if (depth > 0) { X.aluMI(c.a, X.ALU_SUB, X.R12, -1, S_DEPTH, depth); }
+    X.lea(c.a, X.R11, X.R13, -1, c.nregs * 8);
+    X.store(c.a, X.R12, -1, S_VM_TOP, X.R11);
+    X.aluI(c.a, X.ALU_CMP, X.RAX, i64(V_EXCEPTION));
+    X.jcc(c.a, X.CC_E, exitLabel(c, i, true));
+    def(c, i, X.RAX);
+}

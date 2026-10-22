@@ -1,0 +1,56 @@
+# Tests
+
+The tests are the specification. Their layout follows the layout of what they test. The
+runner (`bin/gizstack test`, `survey` in `tools/cli/test.giz`) finds each kind of test by its
+shape. Thus you do not need to add a new test to a list.
+
+## Kinds of tests
+
+| Kind | Shape | What it checks |
+|---|---|---|
+| Golden case | `X.giz`, a package folder `X/` or `X.gizgraph`, beside `X.expected` | What the language accepts, rejects and prints. The `.expected` file contains `ok`, `error CODE`, the output, or `runtime RNNN`. The canonical projection of a `.giz` case must also be a fixed point that prints the same output at -O2. |
+| Test file | `NAME.test.giz` | Test functions, `function testName(): void`, that assert with `gizlang:test`. A failed assertion shows its values and a replay. Only a test that the compiler certifies as pure can use a passing meaning hash again. Tests with effects run again. |
+| Scenario suite | A folder with `run.giz` | A tool or system from end to end. Its `main` is void, and a failure ends it with `sys.exit(1)` or `Suite.fail`: a scalar `main` prints its value and exits with 0, so the runner refuses it. It passes when it exits with 0. A pass is reused while every input it observed is unchanged: the runner as built, each library unit it loads, each file it read, listed or inspected and each variable it read (the runtime notes them, `GIZLANG_INPUTS`). A Gizlang program a suite starts notes its inputs too, and clang and lld count by their files; a run that started any other program (sh, git, node), connected past its own listeners, resolved a name, or wrote a file it had read, always runs again, and every suite runs at least once a UTC day. Suites share `tools/harness.giz`. The other files of a suite are its fixtures. |
+
+## Folders
+
+| Folder | Holds |
+|---|---|
+| `language/` | The language: `core/` (the numbered cases of the specification), `values/`, `types/`, `functions/`, `control/`, `ownership/`, `syntax/`, `markup/`, `programs/`, `corpus/` (generated programs), `graphs/` (graph input), `packages/` (manifests and dependencies). |
+| `language/typescript/` | TypeScript forms lowered onto the core: templates, conditional and coalescing expressions, arrows, switch, braceless bodies, logical assignment, call spread, const contents, numeric literals and separators, union narrowing, `for (;;)` loops and `++`, destructuring, optional values (`x?: T`, `T \| undefined`, `?.`, `!`) and parameter defaults. |
+| `sdk/MODULE/` | Each `gizlang:MODULE`. |
+| `compiler/MODULE/` | Compiler module tests, including npm resolution and lockfile readers. |
+| `runtime/` | `system/` (files, network, processes, TLS), `tasks/` (tasks, channels, cells, threads, parallel), `ffi/` (C calls). |
+| `tools/NAME/` | Each command: `bind`, `codec`, `edit`, `faults`, `levels` (portable CPU levels), `live`, `lsp`, `repl`, `scripts`, `stable`, `units`, `wasm`. |
+| `db/` | GizDB and the PostgreSQL protocol (`sdk/postgres/cluster/` runs the client against a real server). `db/execution/`, `db/kafka/` and `db/replication/` are nested scenario suites that the runner finds independently. |
+| `web/` | The web platform. `stack/` tests GizStack from end to end. `web/browser/` runs its journeys in a real browser, on desktop and phone, through the DevTools protocol (`cdp.giz`). |
+| `examples/` | That each official application in `examples/` checks and prints what it should, and that the web guide shows the notes app as it is. |
+| `bench/` | That the benchmarks still build and agree. |
+
+## How to run tests
+
+| Command | Runs |
+|---|---|
+| `bin/gizstack test` | Everything, when run inside this checkout (outside one, the `*.test.giz` files of the current folder). |
+| `bin/gizstack test FOLDER` | The cases and suites under `tests/FOLDER`, for example `sdk/json` or `tools`. |
+| `bin/gizstack test FILE` | The tests of one file. |
+| `bin/gizstack test WORD` | The cases whose path contains `WORD`. |
+
+## Capabilities
+
+A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
+a line, for example `node` (it starts Node: a foreign module, `gizstack wasm`, the edge host) or `ublk`
+(`/dev/ublk-control`). The slots file gives each host its capabilities (`caps=`, INFRA §2).
+`bin/gizstack test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
+all of them. When no one build host serves every set of needs well, the run is one part per host: each set goes to the
+first host in the slots file that has it, one where no person works when one has it, and the parts run at once
+(`test_split`). When no host has them, it fails at once and names them. On a host that lacks one, the runner fails that
+case or suite with `needs CAP: not on this host`. A test never passes without a run.
+
+## Rules
+
+- A change of behavior comes with its test in this folder.
+- Never relax a check, a limit or a golden to make a failure pass.
+- A test function takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`): a slower one fails
+  as `over` and stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
+  a tool or system end to end, not for many checks in one program.

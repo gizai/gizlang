@@ -1,0 +1,1594 @@
+// Node's network bindings (internalBinding tcp_wrap and stream_wrap) on SDK sockets, so Node's own lib/net.js runs
+// unchanged above them. A handle is a JavaScript object whose hidden slot names a connection in this module's table.
+// Blocking work (accept, read, connect) runs in a task that only sends plain events on the realm's I/O channel
+// (JS.ioPort); the loop then calls the handle's callback (onconnection, onread, oncomplete) on the JavaScript side.
+// Writes are synchronous: kLastWriteWasAsync stays 0.
+import {System, Stream, Listener, IoError, Child, ExitStatus, Stdio, ProcessGrant, spawnOptions} from "gizlang:system";
+import * as Sys from "gizlang:system";
+import * as Text from "gizlang:text";
+import {Result, Option} from "gizlang:core";
+import * as Task from "gizlang:task";
+import * as Memory from "gizlang:memory";
+import * as JS from "host";
+import * as Web from "gizlang:http";
+import {floor} from "gizlang:math";
+import {clockSeconds} from "heap";
+import {name, getName, setName, int, arg, argInt, argText, textOf, bufferOf} from "node_common";
+
+// libuv's error numbers as Node sees them.
+const UV_EOF = -4095;
+const UV_EBADF = -9;
+const UV_EINVAL = -22;
+const UV_ENOTSUP = -95;
+const UV_ENOBUFS = -105;
+// What an I/O event does, in its kind's low byte; the connection index is above it.
+const ACCEPTED = 1;
+const READ = 2;
+const CONNECTED = 3;
+const SHUT = 4;
+const EXITED = 5;
+// A reader task that readStop ended: the loop clears the connection's reader, and starts a new one when a readStart
+// came while it was still blocked in its last read (that readStart saw a reader and started none).
+const STOPPED = 6;
+// An EXITED event's number: the exit code, or this plus the signal that ended the child.
+const SIGNALLED = 1000000;
+// Frames on an IPC pipe: a kind byte, a 4-byte little-endian length, then the payload. There is no descriptor
+// passing: a sent TCP handle travels as its address, and the receiver listens there again with SO_REUSEPORT.
+const FRAME_DATA = 0u;
+const FRAME_HANDLE = 1u;
+const FRAME_HEAD = 5;
+// libuv's bind flag.
+const UV_TCP_REUSEPORT = 2;
+// pipe_wrap's type of an IPC pipe.
+const PIPE_IPC = 2;
+const READ_SIZE = 65536;
+// streamBaseState slots (src/stream_base.h).
+const K_READ_BYTES_OR_ERROR = 0;
+const K_ARRAY_BUFFER_OFFSET = 1;
+const K_BYTES_WRITTEN = 2;
+const K_LAST_WRITE_WAS_ASYNC = 3;
+const K_STATE_FIELDS = 5;
+
+/** One handle: a listener or a stream, where it binds, its JavaScript object, whether a reader task runs (and should
+ * go on), the connections its accept task has taken that the loop has not handed out, and the bytes written this turn
+ * that have not gone out (OUT). */
+type Conn = { handle: JS.JsValue; listener: Option<Listener>; stream: Option<Stream>; host: string; port: i64;
+    reading: Task.Atomic; reader: bool; refed: bool; counted: bool; accepted: Task.Channel<Stream>; open: bool;
+    ipc: bool; framed: bool; shared: bool; carry: bytes; child: Option<Child>; out: bytes; written: i64; parser: i64; };
+/** An HTTPParser: its feed, whether it is paused, the bytes of the read it parses (getCurrentBuffer), its object, the
+ * connection it consumes (-1 for none) and its native request path's record (HTTP: Net.https, -1 before its first
+ * request, -2 for a connection Node's code serves). A consumed connection's reads go to the parser natively, as Node's
+ * C++ parser takes a stream it consumes: no Buffer, 'data' event or execute call per read. */
+type Parser = { feed: Web.Feed; paused: bool; current: bytes; self: JS.JsValue; conn: i64; };
+/** The realm's network state, each part that changes in a Ref of its own: the connections, the parsers and the rest
+ * (MISC); and the two set once, the hidden slot key and streamBaseState. NET itself is a value passed around: a Memory.update moves its
+ * value out and back and retains and drops every managed field of it, so one record of everything cost each of a
+ * request's twenty reads its fourteen managed fields, about 12% of Express's CPU (10/16 profile). */
+type Net = { conns: Ref<Vec<Conn>>; parsers: Ref<Vec<Parser>>;
+    misc: Ref<Misc>;
+    second: Ref<i64>;
+    date: Ref<bytes>;
+    slot: JS.JsValue;
+    state: JS.JsValue;
+    blank: Web.Feed;
+};
+/** The I/O target of the connections' events, the TCP prototype (an accepted connection is a TCP object), the
+ * connections with bytes in OUT (DIRTY), and the free native http records (the first SPARES of SPARE: a Vec has no pop). */
+type Misc = { target: i64; tcpPrototype: JS.JsValue; dirty: Vec<i64>; spare: Vec<i64>; spares: i64; sweepAt: i64; };
+// A turn's writes to one connection go out in one system call when the loop is about to wait (JS.onPoll), as a
+// libuv write queue drains: a response's head and body, and the responses to pipelined requests, share a send. More
+// than OUT_LIMIT bytes go out at once.
+const OUT_LIMIT = 65536;
+
+function fieldText(heap: mut JS.Heap, obj: JS.JsValue, text: string): Result<string, string> {
+    const value = try getName(heap, obj, text);
+    return textOf(heap, value);
+}
+function listOf(heap: mut JS.Heap, obj: JS.JsValue, text: string): Result<Vec<JS.JsValue>, string> {
+    const list = try getName(heap, obj, text);
+    return Result.ok(JS.argsOf(heap, list));
+}
+function fail(error: IoError): JS.JsValue { return int(error.code); }
+
+/** The connection index in THIS's hidden slot, or -1. */
+function indexOf(heap: mut JS.Heap, net: Net, self: JS.JsValue): i64 {
+    const slot = slotOf(net);
+    match (JS.get(heap, self, slot)) {
+        Result.ok(v) => { if (JS.tag(v) === JS.NUMBER) { return i64(JS.number(v)); } }
+        Result.err(e) => {}
+    }
+    return -1;
+}
+// Each accessor moves one part of the Net out and back and copies what it returns. A path run per request reads the
+// fields it needs, and changes a record in place inside one Memory.update: a copy of a record shares its buffers, so a
+// write to the copy (the parser's feed, the connection's OUT) copied the buffer first. Never call one of these inside
+// another update of the same part (the part is out then).
+function conn(net: Net, at: i64): Conn { return Memory.update(net.conns, (v: mut Vec<Conn>) => { return v[at]; }); }
+function slotOf(net: Net): JS.JsValue { return net.slot; }
+function targetOf(net: Net): i64 { return Memory.update(net.misc, (m: mut Misc) => { return m.target; }); }
+function stateOf(net: Net): JS.JsValue { return net.state; }
+function tcpPrototypeOf(net: Net): JS.JsValue {
+    return Memory.update(net.misc, (m: mut Misc) => { return m.tcpPrototype; });
+}
+function update(net: Net, at: i64, c: Conn): void {
+    Memory.update(net.conns, (v: mut Vec<Conn>) => { v[at] = c; return 0; });
+}
+/** A new connection entry for HANDLE (and STREAM, for an accepted one), written into HANDLE's slot. */
+function attach(heap: mut JS.Heap, net: Net, handle: JS.JsValue, stream: Option<Stream>): Result<i64, string> {
+    const c: Conn = { handle: handle, listener: undefined, stream: stream, host: "", port: 0, reading: Task.atomic(
+        0
+    ), reader: false,
+        refed: true,
+        counted: false,
+        accepted: Task.channel<Stream>(1),
+        open: true,
+        ipc: false,
+        framed: false,
+        shared: false,
+        carry: b"",
+        child: undefined,
+        out: b"",
+        written: 0,
+        parser: -1 };
+    const at = Memory.update(net.conns, (v: mut Vec<Conn>) => { v.push(c); return v.length - 1; });
+    try JS.defineData(heap, handle, slotOf(net), int(at));
+    try setName(heap, handle, "writeQueueSize", int(0));
+    return Result.ok(at);
+}
+/** Counts the handle as a live source of the loop (as uv_ref), once. */
+/** Handle AT counted as a live source of the loop while ON (reading, listening or a running child) and referenced: an
+ * unref'd handle stays uncounted when it starts later (uv_unref is a flag of its own, as signal.giz keeps it). */
+function hold(heap: mut JS.Heap, net: Net, at: i64, on0: bool): void {
+    let c = conn(net, at);
+    const on = on0 && c.refed;
+    if (c.counted === on) { return; }
+    c.counted = on;
+    update(net, at, c);
+    if (on) { JS.ioRef(heap, 1); } else { JS.ioRef(heap, -1); }
+}
+function send(heap: JS.Heap, net: Net, at: i64, kind: i64, n: i64, data: bytes): bool {
+    return JS.post(JS.ioPort(heap), JS.IoEvent(targetOf(net), kind + at * 256, n, data));
+}
+function state(heap: mut JS.Heap, net: Net, slot: i64, value: i64): Result<JS.JsValue, string> {
+    return JS.set(heap, stateOf(net), int(slot), int(value), true);
+}
+
+/** The loop's side of every event: hands out an accepted connection, delivers read bytes (or EOF or an error) to
+ * onread or to the parser consuming the connection, and ends a connect or shutdown request. */
+function onEvent(heap: mut JS.Heap, net: Net, word: i64, n: i64, data: bytes): Result<JS.JsValue, string> {
+    const kind = word % 256;
+    const at = word / 256;
+    if (kind === READ && n > 0) {
+        // The parser consuming the connection, -1 for none, -2 when it is closed,.
+        const route = Memory.update(net.conns, (v: mut Vec<Conn>) => {
+            if (!v[at].open) { return -2; }
+            return v[at].parser;
+        });
+        if (route >= 0) { return consumed(heap, net, route, data); }
+        if (route === -2) { return JS.ok(JS.undefinedValue()); }
+    }
+    const c = conn(net, at);
+    if (!c.open) { return JS.ok(JS.undefinedValue()); }
+    if (kind === ACCEPTED) {
+        match (Task.receive(c.accepted)) {
+            Option.some(stream) => {
+                const client = JS.newObject(heap, tcpPrototypeOf(net));
+                try attach(heap, net, client, stream);
+                const callback = try getName(heap, c.handle, "onconnection");
+                try JS.call(heap, callback, c.handle, [int(0), client]);
+            }
+            Option.none() => {}
+        }
+    } else if (kind === READ && n > 0 && c.parser >= 0) {
+        return consumed(heap, net, c.parser, data);
+    } else if (kind === READ) {
+        let c2 = conn(net, at);
+        if (n <= 0) { c2.reader = false; update(net, at, c2); hold(heap, net, at, false); }
+        let buffer = JS.undefinedValue();
+        let count = n;
+        if (n > 0 && c.ipc && c.framed) {
+            const rest = try received(heap, net, at, data);
+            if (rest.length === 0) { return JS.ok(JS.undefinedValue()); }
+            count = rest.length;
+            const view = try JS.uint8ArrayOf(heap, rest);
+            buffer = try getName(heap, view, "buffer");
+        } else if (n > 0) { const view = try JS.uint8ArrayOf(heap, data); buffer = try getName(heap, view, "buffer"); }
+        try state(heap, net, K_READ_BYTES_OR_ERROR, count);
+        try state(heap, net, K_ARRAY_BUFFER_OFFSET, 0);
+        const callback = try getName(heap, c.handle, "onread");
+        try JS.call(heap, callback, c.handle, [buffer]);
+    } else if (kind === STOPPED) {
+        let c2 = conn(net, at);
+        if (c2.reader) { c2.reader = false; update(net, at, c2); hold(heap, net, at, false); }
+        if (c2.reading.load() === 1) { const r = startReading(heap, net, at); }
+    } else if (kind === EXITED) {
+        hold(heap, net, at, false);
+        // onexit(exitCode, signalCode): the signal name, or "" after a normal exit.
+        let code = n;
+        let signal = "";
+        if (n >= SIGNALLED) { code = 0; signal = signalName(n - SIGNALLED); }
+        const callback = try getName(heap, c.handle, "onexit");
+        const signalText = name(heap, signal);
+        try JS.call(heap, callback, c.handle, [int(code), signalText]);
+    } else {
+        // CONNECTED and SHUT: the request object waits in the handle's pending slot.
+        const req = try getName(heap, c.handle, "__gizlangRequest");
+        const callback = try getName(heap, req, "oncomplete");
+        hold(heap, net, at, false);
+        if (kind === CONNECTED && n === 0) {
+            match (Task.receive(c.accepted)) {
+                Option.some(stream) => { let made = conn(net, at); made.stream = stream; update(net, at, made); }
+                Option.none() => {}
+            }
+        }
+        if (kind === CONNECTED) {
+            try JS.call(heap, callback, req, [int(n), c.handle, req, JS.booleanValue(true), JS.booleanValue(true)]);
+        }
+        else { try JS.call(heap, callback, req, [int(n)]); }
+    }
+    return JS.ok(JS.undefinedValue());
+}
+
+/** Starts the reader task of connection AT: reads until EOF, an error or readStop, each read one event. */
+function startReading(heap: mut JS.Heap, net: Net, at: i64): i64 {
+    let c = conn(net, at);
+    match (c.stream) {
+        Option.some(stream) => {
+            c.reading.store(1);
+            if (c.reader) { return 0; }
+            c.reader = true;
+            update(net, at, c);
+            hold(heap, net, at, true);
+            const events = JS.ioPort(heap);
+            const target = targetOf(net);
+            const flag = c.reading;
+            Task.spawn(() => {
+                let going = true;
+                while (going) {
+                    match (stream.read(READ_SIZE)) {
+                        Result.ok(data) => {
+                            if (data.length === 0) {
+                                JS.post(events, JS.IoEvent(target, READ + at * 256, UV_EOF, b""));
+                                going = false;
+                            }
+                            else {
+                                JS.post(events, JS.IoEvent(target, READ + at * 256, data.length, data));
+                                going = flag.load() === 1;
+                                if (!going) { JS.post(events, JS.IoEvent(target, STOPPED + at * 256, 0, b"")); }
+                            }
+                        }
+                        Result.err(e) => {
+                            JS.post(events, JS.IoEvent(target, READ + at * 256, e.code, b""));
+                            going = false;
+                        }
+                    }
+                }
+                return 0;
+            });
+            return 0;
+        }
+        Option.none() => { return UV_EBADF; }
+    }
+}
+
+/** Writes DATA on connection AT at once, and tells streamBaseState how much. On an IPC pipe DATA goes in a frame,
+ * after a frame with the address of SENT when it is a TCP handle. */
+function write(heap: mut JS.Heap, net: Net, at: i64, data: bytes, sent: JS.JsValue): Result<JS.JsValue, string> {
+    // 1: an IPC pipe; 2: open for writing (a stream).
+    const kind = Memory.update(net.conns, (v: mut Vec<Conn>) => {
+        let k = 0;
+        if (v[at].ipc && v[at].framed) { k = 1; }
+        if (v[at].stream !== undefined) { k = k + 2; }
+        return k;
+    });
+    let out = data;
+    if (kind === 1 || kind === 3) {
+        out = frame(FRAME_DATA, data);
+        const handle = indexOf(heap, net, sent);
+        if (handle >= 0) { const h = conn(net, handle); out = frame(FRAME_HANDLE, utf8(`${h.host}\n${h.port}`)) + out; }
+    }
+    if (kind < 2) { return JS.ok(int(UV_EBADF)); }
+    try state(heap, net, K_LAST_WRITE_WAS_ASYNC, 0);
+    try state(heap, net, K_BYTES_WRITTEN, data.length);
+    append(heap, net, at, out);
+    return JS.ok(int(0));
+}
+/** Gathers DATA to send on connection AT before the loop waits (flushAll), or now once OUT_LIMIT bytes wait. */
+function append(heap: mut JS.Heap, net: Net, at: i64, data: bytes): void {
+    const size = Memory.update(net.conns, (v: mut Vec<Conn>) => {
+        v[at].out += data;
+        v[at].written += data.length;
+        return v[at].out.length;
+    });
+    if (size === data.length) { Memory.update(net.misc, (m: mut Misc) => { m.dirty.push(at); return 0; }); }
+    if (size >= OUT_LIMIT) { flush(heap, net, at); }
+}
+/** Sends what connection AT gathered (OUT). A failed send reaches the handle as a read error, as libuv reports a
+ * write that failed after it returned. */
+function flush(heap: mut JS.Heap, net: Net, at: i64): void {
+    const out = Memory.update(net.conns, (v: mut Vec<Conn>) => { const o = v[at].out; v[at].out = b""; return o; });
+    if (out.length === 0) { return; }
+    match (Memory.update(net.conns, (v: mut Vec<Conn>) => { return v[at].stream; })) {
+        Option.some(stream) => {
+            match (stream.write(out)) {
+                Result.ok(n) => {}
+                Result.err(e) => { hold(heap, net, at, true); send(heap, net, at, READ, e.code, b""); }
+            }
+        }
+        Option.none() => {}
+    }
+}
+/** Sends every connection's gathered bytes: the loop calls it before it waits (JS.onPoll). */
+function flushAll(heap: mut JS.Heap, net: Net): void {
+    const dirty = Memory.update(net.misc, (m: mut Misc) => { const d = m.dirty; m.dirty = []; return d; });
+    for (const at of dirty) { flush(heap, net, at); }
+}
+function frame(kind: u64, payload: bytes): bytes {
+    let out = b"";
+    out.push(kind);
+    Text.writeU32LE(out, u64(payload.length));
+    return out + payload;
+}
+/** The data frames of what arrived on IPC pipe AT, joined; a handle frame becomes the pipe's pendingHandle (a TCP
+ * handle bound to the sent address, to listen shared). A frame cut short waits for the next read. */
+function received(heap: mut JS.Heap, net: Net, at: i64, data: bytes): Result<bytes, string> {
+    let c = conn(net, at);
+    const all = c.carry + data;
+    let out = b"";
+    let i = 0;
+    let going = true;
+    while (going && i + FRAME_HEAD <= all.length) {
+        const end = i + FRAME_HEAD + i64(all.readU32LE(i + 1));
+        if (end > all.length) { going = false; }
+        else {
+            const payload = all.slice(i + FRAME_HEAD, end);
+            if (all[i] === FRAME_HANDLE) {
+                const parts = string(payload).split("\n");
+                const handle = JS.newObject(heap, tcpPrototypeOf(net));
+                const made = try attach(heap, net, handle, undefined);
+                let h = conn(net, made);
+                h.host = parts[0];
+                h.port = try portOf(parts[1]);
+                h.shared = true;
+                update(net, made, h);
+                try setName(heap, c.handle, "pendingHandle", handle);
+            } else { out += payload; }
+            i = end;
+        }
+    }
+    c = conn(net, at);
+    c.carry = all.slice(i, all.length);
+    update(net, at, c);
+    return Result.ok(out);
+}
+function portOf(text: string): Result<i64, string> {
+    match (Text.parseI64(text)) {
+        Text.IntegerParse.ok(n) => { return Result.ok(n); }
+        Text.IntegerParse.invalid(at) => {}
+        Text.IntegerParse.overflow(at) => {}
+    }
+    return Result.err(`a bad port in an IPC handle frame: ${text}`);
+}
+/** A chunk of writev or a write*String argument as bytes: a buffer source as it is, a string in ENCODING. */
+function chunkBytes(heap: mut JS.Heap, value: JS.JsValue, encoding: string): Result<bytes, string> {
+    if (JS.tag(value) !== JS.STRING) { return JS.bufferSourceBytes(heap, value); }
+    // Node writes its header block as latin1 and a body string as utf8: a narrow string is its own bytes for both.
+    if (encoding === "latin1" || encoding === "binary" || encoding === "ascii") {
+        return Result.ok(JS.latin1Bytes(heap, value));
+    }
+    if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16le" || encoding === "utf-16le") {
+        let out = b"";
+        for (const unit of JS.stringUnits(heap, value)) { out.push(unit & 255u); out.push(unit >> 8u); }
+        return Result.ok(out);
+    }
+    return Result.ok(JS.utf8Bytes(heap, value));
+}
+
+/** Methods every stream handle has (LibuvStreamWrap): reading, writing, shutdown. */
+function streamMethods(heap: mut JS.Heap, net: Net, proto: JS.JsValue): Result<bool, string> {
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    try method(heap, proto, "readStart", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        return JS.ok(int(startReading(h, net, at)));
+    });
+    try method(heap, proto, "readStop", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0) { conn(net, at).reading.store(0); }
+        return JS.ok(int(0));
+    });
+    try method(heap, proto, "writeBuffer", 2, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        const data = try JS.bufferSourceBytes(h, arg(args, 1));
+        return write(h, net, at, data, arg(args, 2));
+    });
+    for (const encoding of ["utf8", "latin1", "ascii", "ucs2"]) {
+        let named = "writeUtf8String";
+        if (encoding === "latin1") {
+            named = "writeLatin1String";
+        } else if (encoding === "ascii") {
+            named = "writeAsciiString";
+        } else if (encoding === "ucs2") {
+            named = "writeUcs2String";
+        }
+        try method(heap, proto, named, 2, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            const at = which(h, receiver);
+            const data = try chunkBytes(h, arg(args, 1), encoding);
+            return write(h, net, at, data, arg(args, 2));
+        });
+    }
+    // writev(req, chunks, allBuffers): all buffers, or chunk and encoding pairs.
+    try method(heap, proto, "writev", 3, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        const chunks = JS.argsOf(h, arg(args, 1));
+        let data = b"";
+        if (JS.toBoolean(h, arg(args, 2))) {
+            for (const chunk of chunks) { data += try JS.bufferSourceBytes(h, chunk); }
+        }
+        else {
+            let i = 0;
+            while (i + 1 < chunks.length) {
+                const coding = try JS.toString(h, chunks[i + 1]);
+                const encoding = try JS.text(h, coding);
+                data += try chunkBytes(h, chunks[i], encoding);
+                i += 2;
+            }
+        }
+        return write(h, net, at, data, JS.undefinedValue());
+    });
+    // shutdown(req): the write side ends now (a FIN, so the peer ends and Node's socket gets its 'end'); the request
+    // completes with its status on the next turn of the loop.
+    try method(heap, proto, "shutdown", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        try JS.defineData(h, conn(net, at).handle, name(h, "__gizlangRequest"), arg(args, 0));
+        flush(h, net, at);
+        let status = 0;
+        match (conn(net, at).stream) {
+            Option.some(stream) => {
+                match (stream.shutdown()) { Result.ok(done) => {} Result.err(e) => { status = e.code; } }
+            }
+            Option.none() => { status = UV_EBADF; }
+        }
+        hold(h, net, at, true);
+        send(h, net, at, SHUT, status, b"");
+        return JS.ok(int(0));
+    });
+    // bytesWritten: what the handle took to write (LibuvStreamWrap's), which net.Socket's bytesWritten counts on.
+    const written = JS.newFunction(heap, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(0)); }
+        return JS.ok(int(conn(net, at).written));
+    });
+    const done = try JS.defineProperty(
+        heap, proto, name(heap, "bytesWritten"), JS.accessorDescriptor(written, JS.undefinedValue(), false, true)
+    );
+    // writeHttp(status, reason, headers, body, flags, keepAliveMs, maxRequests): a server response of node:http's face.
+    try method(heap, proto, "writeHttp", 7, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        return writeHttp(h, net, at, args);
+    });
+    try method(heap, proto, "useUserBuffer", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(JS.undefinedValue());
+    });
+    return Result.ok(true);
+}
+// ---- node:http's face (vm/node/http.giz) writes a server response with writeHttp: the head Node's _storeHeader makes,
+// from the response's own fields, and the body framed as Node frames it, into the connection's turn of writes.
+
+// writeHttp's flags. In: HEAD (the head is not out yet), END (the response's last write), KEEP (shouldKeepAlive and
+// below maxRequestsPerSocket), NO_BODY (no _hasBody: HEAD, 1xx, 204, 304), DATE (sendDate), HTTP10 (no chunked
+// encoding by default), CHUNKED (the body is chunked: what the head chose) and LENGTH (the head gives the body's length:
+// end() came before any head). Out: CHUNKED and CLOSE (the connection ends after this response: Node's _last).
+const H_HEAD = 1;
+const H_END = 2;
+const H_KEEP = 4;
+const H_NO_BODY = 8;
+const H_DATE = 16;
+const H_HTTP10 = 32;
+const H_CHUNKED = 64;
+const H_CLOSE = 128;
+const H_LENGTH = 256;
+
+/** One write of a response on connection AT: its head first when HEAD, then its body (a string as UTF-8, or bytes). */
+function writeHttp(heap: mut JS.Heap, net: Net, at: i64, args: Vec<JS.JsValue>): Result<JS.JsValue, string> {
+    let flags = i64(JS.number(arg(args, 4)));
+    const body = arg(args, 3);
+    // A string body is copied once, into OUT.
+    const text = JS.tag(body) === JS.STRING;
+    let data = b"";
+    if (!text && !JS.isNullish(body)) { data = try JS.bufferSourceBytes(heap, body); }
+    const size = text ? JS.utf8Length(heap, body) : data.length;
+    let out = b"";
+    if ((flags & H_HEAD) !== 0) { flags = try httpHead(heap, net, out, args, flags, size); }
+    if ((flags & H_NO_BODY) === 0) {
+        if ((flags & H_CHUNKED) !== 0 && size > 0) { Web.chunkHead(out, size); }
+        if (text) { JS.appendUtf8(heap, out, body); } else { out += data; }
+        if ((flags & H_CHUNKED) !== 0) {
+            if (size > 0) { out += b"\r\n"; }
+            if ((flags & H_END) !== 0) { out += b"0\r\n\r\n"; }
+        }
+    }
+    append(heap, net, at, out);
+    return JS.ok(int(flags & (H_CHUNKED | H_CLOSE)));
+}
+/** Appends the decimal digits of N (not negative) to OUT. */
+function appendNumber(out: mut bytes, n: i64): void {
+    let p = 1;
+    while (p * 10 <= n) { p *= 10; }
+    while (p > 0) { out.push(u64(48 + (n / p) % 10)); p /= 10; }
+}
+/** The head of a response (status, reason, the headers object's [name, value] entries) into OUT, as _storeHeader
+ * writes it; SIZE is the body's length when this write ends the response. The flags with CHUNKED and CLOSE set. */
+function httpHead(
+    heap: mut JS.Heap, net: Net, out: mut bytes, args: Vec<JS.JsValue>, flags0: i64, size: i64
+): Result<i64, string> {
+    let flags = flags0;
+    const reason = arg(args, 1);
+    if (JS.tag(reason) !== JS.STRING) { return Result.err("TypeError: a string is expected"); }
+    out += b"HTTP/1.1 ";
+    appendNumber(out, i64(JS.number(arg(args, 0))));
+    out.push(32u);
+    JS.appendUtf8(heap, out, reason);
+    out += b"\r\n";
+    let length = false;
+    let te = false;
+    let date = false;
+    let connection = false;
+    const headers = arg(args, 2);
+    if (JS.tag(headers) === JS.OBJECT) {
+        for (const k of JS.objectKeys(heap, headers)) {
+            const entry = try JS.get(heap, headers, k);
+            const field = JS.denseValue(heap, entry, 0);
+            if (JS.tag(field) !== JS.STRING) { return Result.err("TypeError: a string is expected"); }
+            const value = JS.denseValue(heap, entry, 1);
+            // One value, or each of an array's (Set-Cookie): a line each, the header's bytes copied from the strings.
+            const many = JS.isArrayValue(heap, value);
+            const values = many ? JS.argsOf(heap, value) : [];
+            const count = many ? values.length : 1;
+            for (let i = 0; i < count; i++) {
+                const v = try JS.toString(heap, many ? values[i] : value);
+                JS.appendUtf8(heap, out, field);
+                out += b": ";
+                JS.appendUtf8(heap, out, v);
+                out += b"\r\n";
+                if (JS.isText(k, "connection")) {
+                    connection = true;
+                    if ((try JS.text(heap, v)).toLowerCase().includes("close")) {
+                        flags = flags | H_CLOSE;
+                    } else {
+                        flags = flags | H_KEEP;
+                    }
+                } else if (JS.isText(k, "content-length")) {
+                    length = true;
+                } else if (JS.isText(k, "transfer-encoding")) {
+                    te = true;
+                    if ((try JS.text(heap, v)).toLowerCase().includes("chunked")) { flags = flags | H_CHUNKED; }
+                } else if (JS.isText(k, "date")) {
+                    date = true;
+                }
+            }
+        }
+    }
+    if ((flags & H_DATE) !== 0 && !date) {
+        out += Web.dateField("Date", i64(clockSeconds(false) * 1000.0), net.second, net.date);
+    }
+    if (!connection) {
+        if ((flags & H_KEEP) !== 0 && (length || (flags & H_HTTP10) === 0)) {
+            out += b"Connection: keep-alive\r\n";
+            const ms = i64(JS.number(arg(args, 5)));
+            const most = i64(JS.number(arg(args, 6)));
+            if (ms > 0 && most > 0) { out += utf8(`Keep-Alive: timeout=${ms / 1000}, max=${most}\r\n`); }
+            else if (ms > 0) { out += utf8(`Keep-Alive: timeout=${ms / 1000}\r\n`); }
+        } else {
+            flags = flags | H_CLOSE;
+            out += b"Connection: close\r\n";
+        }
+    }
+    if (!length && !te && (flags & H_NO_BODY) === 0) {
+        if ((flags & H_HTTP10) !== 0) { flags = flags | H_CLOSE; }
+        else if ((flags & H_LENGTH) !== 0) {
+            out += b"Content-Length: ";
+            appendNumber(out, size);
+            out += b"\r\n";
+        }
+        else { out += b"Transfer-Encoding: chunked\r\n"; flags = flags | H_CHUNKED; }
+    }
+    out += b"\r\n";
+    return Result.ok(flags);
+}
+
+/** Methods of every handle (HandleWrap): close, ref, unref, hasRef, getAsyncId. */
+function handleMethods(heap: mut JS.Heap, net: Net, proto: JS.JsValue): Result<bool, string> {
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    try method(heap, proto, "close", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(JS.undefinedValue()); }
+        let c = conn(net, at);
+        if (!c.open) { return JS.ok(JS.undefinedValue()); }
+        flush(h, net, at);
+        c = conn(net, at);
+        c.open = false;
+        c.reading.store(0);
+        match (c.stream) { Option.some(s) => { s.close(); } Option.none() => {} }
+        match (c.listener) { Option.some(l) => { l.close(); } Option.none() => {} }
+        update(net, at, c);
+        hold(h, net, at, false);
+        if (JS.isCallable(h, arg(args, 0))) { try JS.call(h, arg(args, 0), c.handle, []); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "ref", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver); if (at < 0) { return JS.ok(JS.undefinedValue()); }
+        let c = conn(net, at); c.refed = true; update(net, at, c);
+        if (c.reader || isListening(net, at) || c.child !== undefined) { hold(h, net, at, true); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "unref", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver); if (at < 0) { return JS.ok(JS.undefinedValue()); }
+        hold(h, net, at, false); let c = conn(net, at); c.refed = false; update(net, at, c);
+        return JS.ok(JS.undefinedValue());
+    });
+    // HandleWrap::HasRef: an open handle's ref flag, active or not.
+    try method(heap, proto, "hasRef", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        return JS.ok(JS.booleanValue(at >= 0 && conn(net, at).open && conn(net, at).refed));
+    });
+    try method(heap, proto, "getAsyncId", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(which(h, receiver) + 1));
+    });
+    try method(heap, proto, "getProviderType", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(0));
+    });
+    return Result.ok(true);
+}
+function isListening(net: Net, at: i64): bool { return conn(net, at).listener !== undefined; }
+
+/** bind and bind6 keep the address; listen binds and listens at once (libuv also reports a bind error at listen). */
+function tcpMethods(heap: mut JS.Heap, net: Net, sys: System, proto: JS.JsValue): Result<bool, string> {
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    const bind = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        let c = conn(net, at);
+        c.host = try argText(h, args, 0);
+        c.port = try argInt(h, args, 1);
+        if (JS.tag(arg(args, 2)) === JS.NUMBER) { c.shared = (i64(JS.number(arg(args, 2))) & UV_TCP_REUSEPORT) !== 0; }
+        update(net, at, c);
+        return JS.ok(int(0));
+    };
+    try method(heap, proto, "bind", 3, bind);
+    try method(heap, proto, "bind6", 3, bind);
+    try method(heap, proto, "listen", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        let c = conn(net, at);
+        // One listen: a plain one before the shared one held the port, so every cluster worker's shared bind failed.
+        const listening = c.shared ? sys.listenShared(c.host, c.port) : sys.listen(c.host, c.port);
+        match (listening) {
+            Result.ok(listener) => {
+                c.listener = listener;
+                c.port = listener.port();
+                // Made here, not in attach: each accepted connection is a handle too, and never accepts.
+                c.accepted = Task.channel<Stream>(1024);
+                update(net, at, c);
+                hold(h, net, at, true);
+                const events = JS.ioPort(h);
+                const target = targetOf(net);
+                const accepted = c.accepted;
+                Task.spawn(() => {
+                    let going = true;
+                    while (going) {
+                        match (listener.accept()) {
+                            Result.ok(stream) => {
+                                void stream.detach();
+                                Task.send(accepted, stream);
+                                JS.post(events, JS.IoEvent(target, ACCEPTED + at * 256, 0, b""));
+                            }
+                            Result.err(e) => { going = false; }
+                        }
+                    }
+                    return 0;
+                });
+                return JS.ok(int(0));
+            }
+            Result.err(e) => { return JS.ok(fail(e)); }
+        }
+    });
+    // connect(req, address, port): the connection is made in a task; req.oncomplete(status, handle, req, true, true).
+    const connect = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        const host = try argText(h, args, 1);
+        const port = try argInt(h, args, 2);
+        try JS.defineData(h, conn(net, at).handle, name(h, "__gizlangRequest"), arg(args, 0));
+        hold(h, net, at, true);
+        const made = Task.channel<Stream>(1);
+        let c = conn(net, at);
+        c.accepted = made;
+        update(net, at, c);
+        const events = JS.ioPort(h);
+        const target = targetOf(net);
+        Task.spawn(() => {
+            match (sys.connect(host, port)) {
+                Result.ok(stream) => {
+                    void stream.detach();
+                    Task.send(made, stream);
+                    JS.post(events, JS.IoEvent(target, CONNECTED + at * 256, 0, b""));
+                }
+                Result.err(e) => { JS.post(events, JS.IoEvent(target, CONNECTED + at * 256, e.code, b"")); }
+            }
+            return 0;
+        });
+        return JS.ok(int(0));
+    };
+    try method(heap, proto, "connect", 3, connect);
+    try method(heap, proto, "connect6", 3, connect);
+    try method(heap, proto, "getsockname", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        const c = conn(net, at);
+        let family = "IPv4";
+        if (c.host.includes(":")) { family = "IPv6"; }
+        const out = arg(args, 0);
+        try setName(h, out, "address", name(h, c.host));
+        try setName(h, out, "family", name(h, family));
+        try setName(h, out, "port", int(c.port));
+        return JS.ok(int(0));
+    });
+    // The SDK does not report a socket's peer yet: net.js then leaves remoteAddress undefined.
+    try method(heap, proto, "getpeername", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(UV_ENOTSUP));
+    });
+    for (const named of ["setNoDelay", "setKeepAlive", "setSimultaneousAccepts", "setBlocking"]) {
+        try method(heap, proto, named, 1, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(int(0));
+        });
+    }
+    try method(heap, proto, "open", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(UV_ENOTSUP));
+    });
+    try method(heap, proto, "reset", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const close = try getName(h, receiver, "close");
+        try JS.call(h, close, receiver, [arg(args, 0)]);
+        return JS.ok(int(0));
+    });
+    return Result.ok(true);
+}
+
+function method(
+    heap: mut JS.Heap, obj: JS.JsValue, named: string, length: i64, call: JS.NativeCall
+): Result<bool, string> {
+    JS.nativeMethod(heap, obj, named, length, call);
+    return Result.ok(true);
+}
+/** A class NAME; a handle class gives each instance a connection entry. */
+function constructor(heap: mut JS.Heap, net: Net, named: string, handle: bool): Result<JS.JsValue, string> {
+    return Result.ok(JS.nativeClass(heap, named, 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        if (handle) { try attach(h, net, receiver, undefined); }
+        return JS.ok(receiver);
+    }));
+}
+function prototypeOf(heap: mut JS.Heap, ctor: JS.JsValue): Result<JS.JsValue, string> {
+    return getName(heap, ctor, "prototype");
+}
+
+/** The realm's network state, made once: the shared table, its I/O target and streamBaseState. */
+function realmNet(heap: mut JS.Heap): Result<Net, string> {
+    const ctor = try JS.globalLookup(heap, name(heap, "Int32Array"));
+    const state = try JS.construct(heap, ctor, [int(K_STATE_FIELDS)], ctor);
+    const conns: Vec<Conn> = [];
+    const parsers: Vec<Parser> = [];
+    const net: Net = { conns: Memory.create(conns), parsers: Memory.create(parsers),
+        misc: Memory.create<Misc>(
+            { target: -1, tcpPrototype: JS.undefinedValue(), dirty: [], spare: [], spares: 0, sweepAt: 0 }
+        ),
+        second: Memory.create(0),
+        date: Memory.create(b""),
+        slot: JS.symbolValue(heap, name(heap, "gizlang.net")),
+        state: state,
+        blank: Web.feed() };
+    JS.onPoll(heap, (h: mut JS.Heap): Result<bool, string> => { flushAll(h, net); return Result.ok(true); });
+    const target = JS.ioTarget(heap, (h: mut JS.Heap, word: i64, n: i64, data: bytes): Result<JS.JsValue, string> => {
+        return onEvent(h, net, word, n, data);
+    });
+    Memory.update(net.misc, (m: mut Misc) => { m.target = target; return 0; });
+    // An open connection's handle gets its events even when no script value refers to it.
+    JS.addRoots(heap, (): Vec<JS.JsValue> => {
+        let out: Vec<JS.JsValue> = [net.slot, tcpPrototypeOf(net), net.state];
+        for (const c of Memory.load(net.conns)) { if (c.open) { out.push(c.handle); } }
+        for (const p of Memory.load(net.parsers)) { if (p.conn >= 0) { out.push(p.self); } }
+        return out;
+    });
+    return Result.ok(net);
+}
+
+/** A Pipe is a stream handle; an IPC pipe (type IPC) frames what it carries. open(fd) takes an inherited descriptor, as
+ * a forked child opens NODE_CHANNEL_FD. A named pipe server or client is not made yet. */
+function pipeMethods(heap: mut JS.Heap, net: Net, sys: System, proto: JS.JsValue): Result<bool, string> {
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    try method(heap, proto, "open", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        const fd = try argInt(h, args, 0);
+        // A stdio pipe is one-way: the import refuses an access the descriptor lacks, so narrow as uv_pipe_open does.
+        let imported = sys.importDescriptor(fd, Sys.READ | Sys.WRITE);
+        if (!imported.isOk()) { imported = sys.importDescriptor(fd, Sys.WRITE); }
+        if (!imported.isOk()) { imported = sys.importDescriptor(fd, Sys.READ); }
+        match (imported) {
+            Result.ok(stream) => { let c = conn(net, at); c.stream = stream; update(net, at, c); return JS.ok(int(0)); }
+            Result.err(e) => { return JS.ok(fail(e)); }
+        }
+    });
+    for (const named of ["bind", "listen", "connect", "fchmod"]) {
+        try method(heap, proto, named, 1, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(int(UV_ENOTSUP));
+        });
+    }
+    try method(heap, proto, "setPendingInstances", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(JS.undefinedValue());
+    });
+    return Result.ok(true);
+}
+
+// Linux signal names by number, as onexit reports a signal.
+function signalName(signal: i64): string {
+    const names = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGSTKFLT",
+        "SIGCHLD",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGURG",
+        "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"];
+    if (signal > 0 && signal < names.length) { return names[signal]; }
+    return `SIG${signal}`;
+}
+/** One stdio entry of Process.spawn as SDK stdio. A pipe entry gets a stream pair: the child takes one end, the
+ * entry's Pipe handle the other. */
+type Piped = { handle: JS.JsValue; mine: Stream; theirs: Stream; };
+function stdioOf(
+    heap: mut JS.Heap, net: Net, sys: System, entry: JS.JsValue, index: i64, piped: mut Vec<Piped>
+): Result<Option<Stdio>, string> {
+    const kind = try fieldText(heap, entry, "type");
+    if (kind === "ignore") { return Result.ok(Stdio.ignore()); }
+    if (kind === "inherit") { return Result.ok(Stdio.inherit()); }
+    if (kind === "fd" && i64(JS.number(try getName(heap, entry, "fd"))) === index) {
+        return Result.ok(Stdio.inherit());
+    }
+    if (kind === "pipe") {
+        match (sys.streamPair()) {
+            Result.ok(pair) => {
+                const handle = try getName(heap, entry, "handle");
+                piped.push({ handle: handle, mine: pair.first, theirs: pair.second });
+                return Result.ok(Stdio.stream(pair.second));
+            }
+            Result.err(e) => { return Result.ok(undefined); }
+        }
+    }
+    return Result.ok(undefined);
+}
+/** The program that runs `FILE ARGS`. A spawn of process.execPath with another script (mocha 4 runs
+ * `execPath _mocha ...`) means "node SCRIPT" in Node, but this program's executable runs only itself, so it would start
+ * itself again without end; the `node` on the child's PATH runs it instead when there is one. A fork of the program
+ * itself (cluster, child_process.fork) names the executable as the script and stays as it is. */
+function nodeFor(sys: System, file: string, args: Vec<string>, environment: Vec<string>): string {
+    let exe = ""; match (sys.executable()) { Result.ok(p) => { exe = p; } Result.err(e) => {} }
+    if (exe === "" || file !== exe) { return file; }
+    let script = ""; for (const a of args) { if (script === "" && !a.startsWith("-")) { script = a; } }
+    // Under `gizstack run` argv[1] is the script (GIZLANG_SCRIPT): a fork of it (cluster) is a fork of the program itself.
+    const mine = sys.environment("GIZLANG_SCRIPT") ?? exe;
+    if (script === "" || script === exe || script === mine) { return file; }
+    // The child's PATH first, then this process's: execa's `extendEnv: false` hands a child no PATH, and Node runs its
+    // execPath whatever the environment.
+    let path = "";
+    for (const pair of environment) { if (pair.startsWith("PATH=")) { path = pair.slice(5, pair.length); } }
+    match (sys.environment("PATH")) { Option.some(own) => { path = `${path}:${own}`; } Option.none() => {} }
+    for (const folder of path.split(":")) {
+        if (folder === "") { continue; }
+        const node = `${folder}/node`;
+        if (node !== exe && sys.info(node).isOk()) { return node; }
+    }
+    return file;
+}
+/** ENVIRONMENT with this process's HOME, PATH and toolchain GIZLANG_ entries that it does not name. */
+function toolchainEnvironment(sys: System, environment: Vec<string>): Vec<string> {
+    let out = environment;
+    for (const variable of sys.environmentVariables()) {
+        const name = variable.name;
+        const toolchain = name.startsWith("GIZLANG_")
+            && name !== "GIZLANG_SCRIPT"
+            && name !== "GIZLANG_EVAL"
+            && name !== "GIZLANG_HANDED"
+            && name !== "GIZLANG_IPC";
+        if (name !== "HOME" && name !== "PATH" && !toolchain) { continue; }
+        let named = false; for (const pair of out) { if (pair.startsWith(`${name}=`)) { named = true; } }
+        if (!named) { out.push(`${name}=${variable.value}`); }
+    }
+    return out;
+}
+/** Process.spawn(options): file, args (args[0] is the program), cwd, envPairs and stdio. Entries past 2 are handed in
+ * order as descriptors 3, 4, ... . It gives 0 or a libuv error and sets pid; the child's end calls onexit. */
+function spawn(heap: mut JS.Heap, net: Net, sys: System, at: i64, options: JS.JsValue): Result<i64, string> {
+    const file = try fieldText(heap, options, "file");
+    const argv = try listOf(heap, options, "args");
+    let args: Vec<string> = [];
+    for (const i of range(1, argv.length)) { args.push(try textOf(heap, argv[i])); }
+    let environment: Vec<string> = [];
+    for (const pair of try listOf(heap, options, "envPairs")) { environment.push(try textOf(heap, pair)); }
+    let cwd: Option<string> = undefined;
+    const where = try getName(heap, options, "cwd");
+    if (JS.tag(where) === JS.STRING) { cwd = try JS.text(heap, where); }
+    let piped: Vec<Piped> = [];
+    let standard: Vec<Stdio> = [Stdio.inherit(), Stdio.inherit(), Stdio.inherit()];
+    let handed: Vec<ProcessGrant> = [];
+    const entries = try listOf(heap, options, "stdio");
+    for (const i of range(0, entries.length)) {
+        const before = piped.length;
+        match (try stdioOf(heap, net, sys, entries[i], i, piped)) {
+            Option.some(mode) => {
+                if (i < 3) { standard[i] = mode; }
+                else if (piped.length > before) { handed.push(ProcessGrant.stream(piped[before].theirs)); }
+                else { return Result.ok(UV_ENOTSUP); }
+            }
+            Option.none() => { return Result.ok(UV_ENOTSUP); }
+        }
+    }
+    const program = nodeFor(sys, file, args, environment);
+    // The `node` nodeFor found starts the toolchain (the npm shim), which needs this process's HOME, PATH and GIZLANG_
+    // settings: an environment without them (execa's `extendEnv: false`, chalk's color fixtures) stopped it with
+    // "HOME: parameter not set". Node itself runs in any environment, so the child gets the ones it lacks.
+    if (program !== file) { environment = toolchainEnvironment(sys, environment); }
+    // Frames (FRAME_DATA, FRAME_HANDLE) are only between Gizlang programs: a real Node peer (the `node` nodeFor picks)
+    // speaks Node's raw JSON lines, so its pipe stays unframed or the parent drops every message.
+    let exe = ""; match (sys.executable()) { Result.ok(p) => { exe = p; } Result.err(e) => {} }
+    const framed = program === exe;
+    let ipc = false;
+    for (const p of piped) {
+        const end = indexOf(heap, net, p.handle);
+        if (end >= 0 && conn(net, end).ipc) {
+            ipc = true;
+            let c = conn(net, end);
+            c.framed = framed;
+            update(net, end, c);
+        }
+    }
+    let kept: Vec<string> = [];
+    for (const pair of environment) { if (!pair.startsWith("GIZLANG_IPC=")) { kept.push(pair); } }
+    environment = kept;
+    if (ipc && framed) { environment.push("GIZLANG_IPC=1"); }
+    const defaults = spawnOptions();
+    const made = sys.spawn(program, args, { ...defaults, stdin: standard[
+        0
+    ], stdout: standard[
+        1
+    ], stderr: standard[
+        2
+    ], cwd: cwd,
+        environment: environment, inheritEnvironment: false, handed: handed });
+    for (const p of piped) { p.theirs.close(); }
+    match (made) {
+        Result.ok(child) => {
+            for (const p of piped) {
+                const end = indexOf(heap, net, p.handle);
+                if (end >= 0) { let c = conn(net, end); c.stream = p.mine; update(net, end, c); }
+            }
+            let c = conn(net, at);
+            c.child = child;
+            update(net, at, c);
+            try setName(heap, c.handle, "pid", int(child.pid()));
+            hold(heap, net, at, true);
+            const events = JS.ioPort(heap);
+            const target = targetOf(net);
+            Task.spawn(() => {
+                let n = 0;
+                match (child.wait()) {
+                    Result.ok(status) => {
+                        match (status) {
+                            ExitStatus.code(code) => { n = code; }
+                            ExitStatus.signal(s) => { n = SIGNALLED + s; }
+                        }
+                    }
+                    Result.err(e) => { n = e.code; }
+                }
+                JS.post(events, JS.IoEvent(target, EXITED + at * 256, n, b""));
+                return 0;
+            });
+            return Result.ok(0);
+        }
+        Result.err(e) => { for (const p of piped) { p.mine.close(); } return Result.ok(e.code); }
+    }
+}
+/** spawn_sync.spawn(options), under spawnSync, execSync and execFileSync: OPTIONS as Process.spawn takes them, each
+ * stdio entry {type: 'pipe' | 'ignore' | 'inherit' | 'fd'} (a pipe's `input` written to the child), timeout and
+ * maxBuffer. The result is Node's: pid, status or signal (a name), output [null, Buffer or null, Buffer or null],
+ * and error, a libuv error number (ETIMEDOUT past the timeout, ENOBUFS past maxBuffer, the spawn's own). */
+function spawnSync(heap: mut JS.Heap, sys: System, options: JS.JsValue): Result<JS.JsValue, string> {
+    const file = try fieldText(heap, options, "file");
+    const argv = try listOf(heap, options, "args");
+    let args: Vec<string> = [];
+    for (const i of range(1, argv.length)) { args.push(try textOf(heap, argv[i])); }
+    let environment: Vec<string> = [];
+    for (const pair of try listOf(heap, options, "envPairs")) { environment.push(try textOf(heap, pair)); }
+    let cwd: Option<string> = undefined;
+    const where = try getName(heap, options, "cwd");
+    if (JS.tag(where) === JS.STRING) { cwd = try JS.text(heap, where); }
+    let standard: Vec<Stdio> = [Stdio.pipe(), Stdio.pipe(), Stdio.pipe()];
+    let input = b"";
+    const entries = try listOf(heap, options, "stdio");
+    for (const i of range(0, 3)) {
+        if (i >= entries.length || JS.tag(entries[i]) !== JS.OBJECT) { continue; }
+        const kind = try fieldText(heap, entries[i], "type");
+        if (kind === "ignore") { standard[i] = Stdio.ignore(); }
+        else if (kind === "inherit" || kind === "fd") { standard[i] = Stdio.inherit(); }
+        if (kind === "pipe" && i === 0) {
+            const given = try getName(heap, entries[i], "input");
+            if (JS.tag(given) === JS.OBJECT) { input = try JS.bufferSourceBytes(heap, given); }
+            else if (JS.tag(given) === JS.STRING) { input = utf8(try JS.text(heap, given)); }
+        }
+    }
+    let milliseconds = 0;
+    const timeout = try getName(heap, options, "timeout");
+    if (JS.tag(timeout) === JS.NUMBER && JS.number(timeout) > 0.0) { milliseconds = i64(JS.number(timeout)); }
+    let most = -1;
+    const maxBuffer = try getName(heap, options, "maxBuffer");
+    if (JS.tag(maxBuffer) === JS.NUMBER && JS.number(maxBuffer) >= 0.0 && JS.number(maxBuffer) < 9007199254740992.0) {
+        most = i64(JS.number(maxBuffer));
+    }
+    const program = nodeFor(sys, file, args, environment);
+    if (program !== file) { environment = toolchainEnvironment(sys, environment); }
+    let kept: Vec<string> = [];
+    for (const pair of environment) { if (!pair.startsWith("GIZLANG_IPC=")) { kept.push(pair); } }
+    const defaults = spawnOptions();
+    const ran = sys.runStreams(program, args, { ...defaults, stdin: standard[
+        0
+    ], stdout: standard[
+        1
+    ], stderr: standard[
+        2
+    ], cwd: cwd,
+        environment: kept, inheritEnvironment: false }, input, milliseconds, most);
+    const result = JS.newPlain(heap);
+    const none = JS.nullValue();
+    try setName(heap, result, "pid", int(0));
+    match (ran) {
+        Result.ok(done) => {
+            match (done.output.status) {
+                ExitStatus.code(code) => {
+                    try setName(heap, result, "status", int(code));
+                    try setName(heap, result, "signal", none);
+                }
+                ExitStatus.signal(s) => {
+                    try setName(heap, result, "status", none);
+                    try setName(heap, result, "signal", JS.stringValue(heap, signalName(s)));
+                }
+            }
+            let outputs: Vec<JS.JsValue> = [none];
+            if (standard[1].kind === "pipe") {
+                outputs.push(try bufferOf(heap, done.output.stdout));
+            } else {
+                outputs.push(none);
+            }
+            if (standard[2].kind === "pipe") {
+                outputs.push(try bufferOf(heap, done.output.stderr));
+            } else {
+                outputs.push(none);
+            }
+            try setName(heap, result, "output", JS.newArray(heap, outputs));
+            if (done.outputLimit) { try setName(heap, result, "error", int(UV_ENOBUFS)); }
+        }
+        Result.err(e) => {
+            try setName(heap, result, "status", none); try setName(heap, result, "output", none);
+            if (e.code === Sys.TIMED_OUT) {
+                try setName(heap, result, "signal", JS.stringValue(heap, "SIGTERM"));
+            } else {
+                try setName(heap, result, "signal", none);
+            }
+            try setName(heap, result, "error", int(e.code));
+        }
+    }
+    return Result.ok(result);
+}
+function processMethods(heap: mut JS.Heap, net: Net, sys: System, proto: JS.JsValue): Result<bool, string> {
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    try method(heap, proto, "spawn", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        return JS.ok(int(try spawn(h, net, sys, at, arg(args, 0))));
+    });
+    try method(heap, proto, "kill", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(UV_EBADF)); }
+        const signal = try argInt(h, args, 0);
+        match (conn(net, at).child) {
+            Option.some(child) => {
+                match (child.kill(signal)) {
+                    Result.ok(b) => { return JS.ok(int(0)); }
+                    Result.err(e) => { return JS.ok(fail(e)); }
+                }
+            }
+            Option.none() => { return JS.ok(int(UV_EBADF)); }
+        }
+    });
+    return Result.ok(true);
+}
+
+/** The bindings of one realm. stream_wrap, tcp_wrap, pipe_wrap and process_wrap share its handle table; http_parser
+ * parses with gizlang:http. */
+export type Bindings = {
+    streamWrap: JS.JsValue;
+    tcpWrap: JS.JsValue;
+    pipeWrap: JS.JsValue;
+    processWrap: JS.JsValue;
+    httpParser: JS.JsValue;
+    spawnSync: JS.JsValue;
+};
+export function bindings(heap: mut JS.Heap, sys: System): Result<Bindings, string> {
+    const net = try realmNet(heap);
+    const streamWrap = JS.newPlain(heap);
+    const stream = try constructor(heap, net, "LibuvStreamWrap", true);
+    const streamProto = try prototypeOf(heap, stream);
+    try handleMethods(heap, net, streamProto);
+    try streamMethods(heap, net, streamProto);
+    // As StreamBase's prototypes: an http server's parser consumes such a handle (consume).
+    try setName(heap, streamProto, "isStreamBase", JS.booleanValue(true));
+    try setName(heap, streamWrap, "LibuvStreamWrap", stream);
+    const writeWrap = try constructor(heap, net, "WriteWrap", false);
+    try setName(heap, streamWrap, "WriteWrap", writeWrap);
+    const shutdownWrap = try constructor(heap, net, "ShutdownWrap", false);
+    try setName(heap, streamWrap, "ShutdownWrap", shutdownWrap);
+    const baseState = stateOf(net);
+    try setName(heap, streamWrap, "streamBaseState", baseState);
+    try setName(heap, streamWrap, "kReadBytesOrError", int(K_READ_BYTES_OR_ERROR));
+    try setName(heap, streamWrap, "kArrayBufferOffset", int(K_ARRAY_BUFFER_OFFSET));
+    try setName(heap, streamWrap, "kBytesWritten", int(K_BYTES_WRITTEN));
+    try setName(heap, streamWrap, "kLastWriteWasAsync", int(K_LAST_WRITE_WAS_ASYNC));
+
+    const tcpWrap = JS.newPlain(heap);
+    const tcp = try constructor(heap, net, "TCP", true);
+    const proto = try prototypeOf(heap, tcp);
+    JS.setPrototype(heap, proto, streamProto);
+    try tcpMethods(heap, net, sys, proto);
+    Memory.update(net.misc, (m: mut Misc) => { m.tcpPrototype = proto; return 0; });
+    try setName(heap, tcpWrap, "TCP", tcp);
+    const connectWrap = try constructor(heap, net, "TCPConnectWrap", false);
+    try setName(heap, tcpWrap, "TCPConnectWrap", connectWrap);
+    const constants = JS.newPlain(heap);
+    try setName(heap, constants, "SOCKET", int(0));
+    try setName(heap, constants, "SERVER", int(1));
+    try setName(heap, constants, "UV_TCP_IPV6ONLY", int(1));
+    try setName(heap, constants, "UV_TCP_REUSEPORT", int(UV_TCP_REUSEPORT));
+    try setName(heap, tcpWrap, "constants", constants);
+    const pipeWrap = JS.newPlain(heap);
+    const pipe = JS.nativeClass(heap, "Pipe", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = try attach(h, net, receiver, undefined);
+        if (JS.tag(arg(args, 0)) === JS.NUMBER && i64(JS.number(arg(args, 0))) === PIPE_IPC) {
+            let c = conn(net, at);
+            c.ipc = true;
+            c.framed = sys.environment("GIZLANG_IPC") !== undefined;
+            update(net, at, c);
+        }
+        return JS.ok(receiver);
+    });
+    const pipeProto = try prototypeOf(heap, pipe);
+    JS.setPrototype(heap, pipeProto, streamProto);
+    try pipeMethods(heap, net, sys, pipeProto);
+    try setName(heap, pipeWrap, "Pipe", pipe);
+    const pipeConnect = try constructor(heap, net, "PipeConnectWrap", false);
+    try setName(heap, pipeWrap, "PipeConnectWrap", pipeConnect);
+    const pipeConstants = JS.newPlain(heap);
+    const pipeNames = ["SOCKET", "SERVER", "IPC", "UV_READABLE", "UV_WRITABLE"];
+    const pipeValues = [0, 1, PIPE_IPC, 1, 2];
+    for (const i of range(0, pipeNames.length)) { try setName(heap, pipeConstants, pipeNames[i], int(pipeValues[i])); }
+    try setName(heap, pipeWrap, "constants", pipeConstants);
+
+    const processWrap = JS.newPlain(heap);
+    const process = try constructor(heap, net, "Process", true);
+    const processProto = try prototypeOf(heap, process);
+    try handleMethods(heap, net, processProto);
+    try processMethods(heap, net, sys, processProto);
+    try setName(heap, processWrap, "Process", process);
+    // Output written before a sync child (stdio inherit) leaves first, as Node's blocking stdout writes do.
+    const spawnSyncBinding = JS.newPlain(heap);
+    try method(heap, spawnSyncBinding, "spawn", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        flushAll(h, net);
+        return spawnSync(h, sys, arg(args, 0));
+    });
+    const parser = try httpParser(heap, net);
+    return Result.ok(Bindings(streamWrap, tcpWrap, pipeWrap, processWrap, parser, spawnSyncBinding));
+}
+
+// llhttp's method names in its order: HTTPParser reports a request's method as an index into allMethods.
+/** METHOD's index in methodNames (llhttp's numbering), or -1: GET and POST without building the list. */
+function methodIndex(method: string): i64 {
+    if (method === "GET") { return 1; }
+    if (method === "POST") { return 3; }
+    const known = methodNames();
+    for (const i of range(0, known.length)) { if (known[i] === method) { return i; } }
+    return -1;
+}
+function methodNames(): Vec<string> { return ["DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE",
+    "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK", "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT",
+    "MERGE",
+    "M-SEARCH",
+    "NOTIFY",
+    "SUBSCRIBE",
+    "UNSUBSCRIBE",
+    "PATCH",
+    "PURGE",
+    "MKCALENDAR",
+    "LINK",
+    "UNLINK",
+    "SOURCE",
+    "QUERY"]; }
+// The callback slots of a parser object (src/node_http_parser.cc).
+const RESPONSE = 2;
+const K_ON_HEADERS_COMPLETE = 2;
+const K_ON_BODY = 3;
+const K_ON_MESSAGE_COMPLETE = 4;
+const K_ON_EXECUTE = 5;
+
+/** The parser index in THIS's hidden slot, or -1. */
+function parserOf(heap: mut JS.Heap, net: Net, self: JS.JsValue): i64 { return indexOf(heap, net, self); }
+function feedOf(net: Net, at: i64): Web.Feed {
+    return Memory.update(net.parsers, (v: mut Vec<Parser>) => { return v[at].feed; });
+}
+function setFeed(net: Net, at: i64, f: Web.Feed): void {
+    Memory.update(net.parsers, (v: mut Vec<Parser>) => { v[at].feed = f; return 0; });
+}
+function parserAt(net: Net, at: i64): Parser {
+    return Memory.update(net.parsers, (v: mut Vec<Parser>) => { return v[at]; });
+}
+function setParser(net: Net, at: i64, p: Parser): void {
+    Memory.update(net.parsers, (v: mut Vec<Parser>) => { v[at] = p; return 0; });
+}
+/** DATA joins parser AT's feed in place. */
+function feedPush(net: Net, at: i64, data: bytes): void {
+    Memory.update(net.parsers, (v: mut Vec<Parser>) => { v[at].feed.push(data); return 0; });
+}
+/** Bytes read on a connection parser AT consumes: parsed at once (unless paused), then kOnExecute(bytes or Error),
+ * as node_http_parser's OnStreamRead. EOF and errors go to the handle's onread, which ends the socket. */
+function consumed(heap: mut JS.Heap, net: Net, at: i64, data: bytes): Result<JS.JsValue, string> {
+    const self = Memory.update(net.parsers, (v: mut Vec<Parser>): Option<JS.JsValue> => {
+        v[at].feed.push(data);
+        v[at].current = data;
+        if (v[at].paused) { return undefined; }
+        return v[at].self;
+    });
+    match (self) {
+        Option.some(s) => { return executed(heap, net, s, at, data.length); }
+        Option.none() => { return JS.ok(JS.undefinedValue()); }
+    }
+}
+function executed(heap: mut JS.Heap, net: Net, self: JS.JsValue, at: i64, taken: i64): Result<JS.JsValue, string> {
+    const ret = try execute(heap, net, self, at, taken);
+    return slotCall(heap, self, K_ON_EXECUTE, [ret]);
+}
+/** Ends parser AT's hold on its connection: the connection's reads go to onread again. */
+function unconsume(net: Net, at: i64): void {
+    let p = parserAt(net, at);
+    if (p.conn < 0) { return; }
+    let c = conn(net, p.conn);
+    if (c.parser === at) { c.parser = -1; update(net, p.conn, c); }
+    p.conn = -1;
+    p.self = JS.undefinedValue();
+    setParser(net, at, p);
+}
+function slotCall(heap: mut JS.Heap, self: JS.JsValue, slot: i64, args: Vec<JS.JsValue>): Result<JS.JsValue, string> {
+    const fn = try JS.get(heap, self, int(slot));
+    if (!JS.isCallable(heap, fn)) { return JS.ok(JS.undefinedValue()); }
+    return JS.call(heap, fn, self, args);
+}
+/** An Error as llhttp's: CODE (HPE_...), the reason, and bytesParsed. */
+function parseError(heap: mut JS.Heap, code: string, reason: string, parsed: i64): Result<JS.JsValue, string> {
+    const ctor = try JS.globalLookup(heap, name(heap, "Error"));
+    const message = name(heap, `Parse Error: ${reason}`);
+    const error = try JS.construct(heap, ctor, [message], ctor);
+    try setName(heap, error, "code", name(heap, code));
+    try setName(heap, error, "reason", name(heap, reason));
+    try setName(heap, error, "bytesParsed", int(parsed));
+    return Result.ok(error);
+}
+/** Runs the feed of parser AT over what was pushed, calling the parser's slots: kOnHeadersComplete(major, minor,
+ * [name, value, ...], method index, url, undefined, undefined, upgrade, keep-alive), kOnBody(bytes) and
+ * kOnMessageComplete(). Returns the bytes taken, or an Error. Header names come lowered (gizlang:http lowers them). */
+function execute(heap: mut JS.Heap, net: Net, self: JS.JsValue, at: i64, taken: i64): Result<JS.JsValue, string> {
+    let going = true;
+    while (going) {
+        const step = Memory.update(net.parsers, (v: mut Vec<Parser>) => { return v[at].feed.next(); });
+        match (step) {
+            Web.Parsed.head(request, http10, keep, upgrade) => {
+                let fields: Vec<JS.JsValue> = [];
+                for (const h of request.headers) { fields.push(name(heap, h.name)); fields.push(name(heap, h.value)); }
+                const method = methodIndex(request.method);
+                if (method < 0) { return parseError(heap, "HPE_INVALID_METHOD", "Invalid method encountered", 0); }
+                let minor = 1;
+                if (http10) { minor = 0; }
+                const list = JS.newArray(heap, fields);
+                const url = name(heap, request.path);
+                try slotCall(
+                    heap,
+                    self,
+                    K_ON_HEADERS_COMPLETE,
+                    [
+                        int(1),
+                        int(minor),
+                        list,
+                        int(method),
+                        url,
+                        JS.undefinedValue(),
+                        JS.undefinedValue(),
+                        JS.booleanValue(upgrade),
+                        JS.booleanValue(keep)
+                    ]
+                );
+            }
+            // A response: (major, minor, headers, undefined, undefined, status, reason, upgrade, keep). A true result
+            // skips the body (the response to HEAD).
+            Web.Parsed.status(status, reason, headers, http10, keep, upgrade) => {
+                let fields: Vec<JS.JsValue> = [];
+                for (const h of headers) { fields.push(name(heap, h.name)); fields.push(name(heap, h.value)); }
+                let minor = 1;
+                if (http10) { minor = 0; }
+                const list = JS.newArray(heap, fields);
+                const phrase = name(heap, reason);
+                const skip = try slotCall(
+                    heap,
+                    self,
+                    K_ON_HEADERS_COMPLETE,
+                    [
+                        int(1),
+                        int(minor),
+                        list,
+                        JS.undefinedValue(),
+                        JS.undefinedValue(),
+                        int(status),
+                        phrase,
+                        JS.booleanValue(upgrade),
+                        JS.booleanValue(keep)
+                    ]
+                );
+                if (JS.toBoolean(heap, skip)) {
+                    Memory.update(net.parsers, (v: mut Vec<Parser>) => { v[at].feed.skipBody(); return 0; });
+                }
+            }
+            Web.Parsed.body(data) => {
+                const piece = try JS.uint8ArrayOf(heap, data);
+                try slotCall(heap, self, K_ON_BODY, [piece]);
+            }
+            Web.Parsed.end() => { try slotCall(heap, self, K_ON_MESSAGE_COMPLETE, []); }
+            Web.Parsed.more() => { going = false; }
+            Web.Parsed.failed(error) => {
+                let code = "HPE_INVALID_HEADER_TOKEN";
+                if (error.status === 431) { code = "HPE_HEADER_OVERFLOW"; }
+                if (error.status === 413) { code = "HPE_INVALID_CONTENT_LENGTH"; }
+                return parseError(heap, code, error.message, 0);
+            }
+        }
+    }
+    return JS.ok(int(taken));
+}
+/** internalBinding('http_parser'): HTTPParser over Web.Feed (initialize(REQUEST) or initialize(RESPONSE)),
+ * methods, allMethods and ConnectionsList (no connection timeouts are checked yet: its lists stay empty). */
+function httpParser(heap: mut JS.Heap, net: Net): Result<JS.JsValue, string> {
+    const binding = JS.newPlain(heap);
+    const parser = JS.nativeClass(heap, "HTTPParser", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const record: Parser = { feed: Web.feed(), paused: false, current: b"", self: JS.undefinedValue(), conn: -1 };
+        const at = Memory.update(net.parsers, (v: mut Vec<Parser>) => { v.push(record); return v.length - 1; });
+        try JS.defineData(h, receiver, slotOf(net), int(at));
+        return JS.ok(receiver);
+    });
+    const proto = try prototypeOf(heap, parser);
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return parserOf(h, net, receiver); };
+    try method(heap, proto, "initialize", 5, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        const kind = arg(args, 0);
+        if (at >= 0) {
+            unconsume(net, at);
+            let p = parserAt(net, at);
+            p.paused = false;
+            p.current = b"";
+            setParser(net, at, p);
+        }
+        if (at >= 0 && JS.tag(kind) === JS.NUMBER && i64(JS.number(kind)) === RESPONSE) {
+            setFeed(net, at, Web.responseFeed());
+        }
+        else if (at >= 0) { setFeed(net, at, Web.feed()); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "execute", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(int(0)); }
+        const data = try JS.bufferSourceBytes(h, arg(args, 0));
+        feedPush(net, at, data);
+        return execute(h, net, receiver, at, data.length);
+    });
+    // The end of the input: it ends a body read until close; a message cut short is an error, else nothing.
+    try method(heap, proto, "finish", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0 && feedOf(net, at).untilClose()) {
+            Memory.update(net.parsers, (v: mut Vec<Parser>) => { v[at].feed.skipBody(); return 0; });
+            return execute(h, net, receiver, at, 0);
+        }
+        if (at >= 0 && feedOf(net, at).pending() > 0) {
+            return parseError(h, "HPE_INVALID_EOF_STATE", "Invalid EOF state", 0);
+        }
+        return JS.ok(JS.undefinedValue());
+    });
+    // consume(handle): the connection's reads come to this parser (consumed); unconsume, close, free and remove end that.
+    try method(heap, proto, "consume", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        const handle = indexOf(h, net, arg(args, 0));
+        if (at < 0 || handle < 0) { return JS.ok(JS.undefinedValue()); }
+        unconsume(net, at);
+        let p = parserAt(net, at);
+        p.conn = handle;
+        p.self = receiver;
+        setParser(net, at, p);
+        let c = conn(net, handle);
+        c.parser = at;
+        update(net, handle, c);
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "unconsume", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0) { unconsume(net, at); }
+        return JS.ok(JS.undefinedValue());
+    });
+    for (const named of ["close", "free", "remove"]) {
+        try method(heap, proto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            const at = which(h, receiver);
+            if (at >= 0) { unconsume(net, at); }
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    // pause keeps what a consumed connection reads unparsed; resume parses it.
+    try method(heap, proto, "pause", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0) { let p = parserAt(net, at); p.paused = true; setParser(net, at, p); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "resume", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.ok(JS.undefinedValue()); }
+        let p = parserAt(net, at);
+        const was = p.paused;
+        p.paused = false;
+        setParser(net, at, p);
+        if (was && p.conn >= 0 && p.feed.pending() > 0) { try executed(h, net, receiver, at, p.feed.pending()); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "getCurrentBuffer", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at < 0) { return JS.uint8ArrayOf(h, b""); }
+        return JS.uint8ArrayOf(h, parserAt(net, at).current);
+    });
+    const names = [
+        "REQUEST",
+        "RESPONSE",
+        "kOnMessageBegin",
+        "kOnHeaders",
+        "kOnHeadersComplete",
+        "kOnBody",
+        "kOnMessageComplete",
+        "kOnExecute",
+        "kOnTimeout",
+        "kLenientNone",
+        "kLenientAll"
+    ];
+    const values = [1, 2, 0, 1, 2, 3, 4, 5, 6, 0, 1023];
+    for (const i of range(0, names.length)) { try setName(heap, parser, names[i], int(values[i])); }
+    try setName(heap, binding, "HTTPParser", parser);
+    let methods: Vec<JS.JsValue> = [];
+    for (const m of methodNames()) { methods.push(name(heap, m)); }
+    try setName(heap, binding, "methods", JS.newArray(heap, methods));
+    try setName(heap, binding, "allMethods", JS.newArray(heap, methods));
+    // Each http.Server makes one (setupConnectionsTracking): the native path is ready before its first connection, which
+    // serveConnection takes (emit of 'connection' is the path's once installed).
+    const list = JS.nativeClass(heap, "ConnectionsList", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(receiver);
+    });
+    const listProto = try prototypeOf(heap, list);
+    for (const named of ["all", "idle", "active", "expired"]) {
+        try method(heap, listProto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.newArray(h, []));
+        });
+    }
+    for (const named of ["push", "pop"]) {
+        try method(heap, listProto, named, 1, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    try setName(heap, binding, "ConnectionsList", list);
+    return Result.ok(binding);
+}

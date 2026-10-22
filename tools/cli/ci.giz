@@ -1,0 +1,651 @@
+// giz ci: the repository's own CI, on our machine (not
+// GitHub). A commit is checked in a fresh clone of origin, so nothing in the
+// shared checkout (another session's edits, a warm build folder) can make it
+// pass: its seed bootstraps the compiler to a fixed point (with its pinned SDK and the current one), bench's npm
+// packages are installed, and every golden case, test file and suite runs.
+// Generated files are checked by those steps (pins, sdk_sources).
+//
+//   giz ci run [COMMIT]   check COMMIT (default: origin's main)
+//   giz ci next           check origin's main; retry an error at most twice:
+//                             the tests its changes affect (the rest are cached),
+//                             or all of them when the last full run is an hour old.
+//                             Nothing schedules it: the periodic run of main is the
+//                             patch queue's health run, which writes the same rows
+//                             (publishResult; docs/INFRA.md section 6)
+//   giz ci status [N]     the last N results (default 10)
+//   giz ci suites [PATH...] the scenario suites that PATH... affect by their
+//                             imports (affectedSuites); every suite without PATH
+//   giz ci alert COMMIT   mail COMMIT's recorded result (to check alert.env)
+//   giz ci gate [BASE HEAD] what a push of HEAD over BASE (default origin/main and
+//                             HEAD) may not bring (tools/hooks/pre-push; see gate)
+//   giz ci layout [BASE HEAD] lay out the files the gate refuses (wt.giz land runs it)
+//
+// Results live in $GIZLANG_CI (default ~/.cache/gizlang-ci): results/COMMIT.log
+// with launcher output (failed suites include step output), and one line per
+// run in results/index.tsv:
+// time, commit, pass|fail|error, seconds, summary, attempt identity.
+//
+// A failure is mailed through Giz's email_send tool when $GIZLANG_CI/alert.env
+// (owner-only) has TOKEN= (a Giz API key with the email:send scope) and TO=,
+// optionally HOST= (www.giz.ai) and ORGANIZATION=.
+import * as Path from "gizlang:path";
+import {System, Stream, WRITE, CREATE} from "gizlang:system";
+import {characters, clip, parseI64, hexEncode} from "gizlang:text";
+import * as Task from "gizlang:task";
+import * as Time from "gizlang:time";
+import * as Http from "gizlang:http";
+import * as Tls from "gizlang:tls";
+import {Json, parse, stringify} from "gizlang:json";
+import {
+    call,
+    capture,
+    complain,
+    Env,
+    lines,
+    makeFolders,
+    readText,
+    remove,
+    stop,
+    unique,
+    usage,
+    writePath
+} from "./files.giz";
+import {compile} from "./compile.giz";
+import {normal} from "./sources.giz";
+import {remoteSlots} from "./slots.giz";
+import {sdkFiles} from "./toolchain.giz";
+import {suiteNames} from "./test.giz";
+import {formatted, laidOut, sameTokens} from "./format.giz";
+import * as Changes from "../distribution/changes.giz";
+
+/** The variables bin/gizstack sets for the CLI: a clone's own bin/gizstack
+ * must find its own root, build folder and compiler instead. */
+const INHERITED = "GIZLANG_CHECKED GIZLANG_ROOT GIZLANG_BUILD GIZLANG_COMPILER GIZLANG_COMPILER_ID GIZLANG_RUNTIME_ID GIZLANG_RUNTIME_ABI GIZLANG_CLI";
+const EXECUTION_SLICE = "gizlang-ci.slice";
+const MEMORY_BYTES = 8589934592;
+const RESERVE_BYTES = 4294967296;
+const MAX_ATTEMPTS = 3;
+const SLOT_WAIT_SECONDS = "3600";
+const EXECUTION_SUITE = "ci-execution";
+/** A full run (no cached test results) at most this often; between them a
+ * commit runs only the tests that its changes affect. */
+const FULL_EVERY_MS = 3600000;
+
+/** CI owns one kernel-enforced budget, including delegated suite scopes.
+ * A nonblocking inode lock also covers direct `ci run` invocations. */
+function admission(sys: System): Result<Stream, string> {
+    const runtime = sys.environment("XDG_RUNTIME_DIR") ?? "";
+    if (!runtime.startsWith("/")) { return Result.err("XDG_RUNTIME_DIR must identify the systemd user manager"); }
+    const opened = sys.directory(runtime);
+    if (!opened.isOk()) { return Result.err("systemd runtime directory is unavailable"); }
+    const dir = opened.unwrap(); const locked = dir.open("gizlang-ci-admission.lock", WRITE | CREATE); dir.close();
+    if (!locked.isOk()) { return Result.err("execution budget lock is unavailable"); } const lock = locked.unwrap();
+    const held = lock.lock();
+    if (!held.isOk() || !held.unwrap()) { lock.close(); return Result.err("another run owns the execution budget"); }
+    // Remote slots already have a bounded scope and the fleet headroom policy.
+    // Do not compare their own 8 GiB scope with an additional 12 GiB budget.
+    if ((sys.environment("GIZLANG_SLOT") ?? "local").startsWith("local")) {
+        const available = sys.availableMemory();
+        if (!available.isOk()) { lock.close(); return Result.err("physical memory headroom is unavailable"); }
+        const reason = headroomReason(available.unwrap());
+        if (reason !== "") { lock.close(); return Result.err(reason); }
+    }
+    if (call(sys, "systemctl", ["--user", "is-system-running"]).out.trim() === "") {
+        lock.close(); return Result.err("a systemd user manager is required for the execution budget");
+    }
+    const started = call(sys, "systemctl", ["--user", "start", EXECUTION_SLICE]);
+    const limited = call(sys, "systemctl", ["--user", "set-property", "--runtime", EXECUTION_SLICE,
+        "MemoryMax=" + string(MEMORY_BYTES),
+        "MemoryHigh=6442450944",
+        "MemorySwapMax=0",
+        "TasksMax=128",
+        "CPUQuota=200%"]);
+    if (started.code !== 0 || limited.code !== 0) {
+        call(sys, "systemctl", ["--user", "stop", EXECUTION_SLICE]);
+        lock.close();
+        return Result.err(`execution budget could not be enforced: ${started.err}${limited.err}`);
+    }
+    return Result.ok(lock);
+}
+
+export function headroomReason(available: i64): string {
+    if (available >= MEMORY_BYTES + RESERVE_BYTES) { return ""; }
+    return `insufficient shared memory headroom: available=${available} budget=${MEMORY_BYTES} reserve=${RESERVE_BYTES} required=${MEMORY_BYTES+RESERVE_BYTES}`;
+}
+
+function home(sys: System): string {
+    return sys.environment("GIZLANG_CI") ?? `${sys.environment("HOME") ?? ""}/.cache/gizlang-ci`;
+}
+/** origin's main as a commit, read from origin itself. */
+function originMain(sys: System, env: Env): string {
+    const url = call(sys, "git", ["-C", env.root, "remote", "get-url", "origin"]).out.trim();
+    const listed = call(sys, "git", ["ls-remote", url, "refs/heads/main"]);
+    if (listed.code !== 0 || listed.out.length < 40) {
+        complain(sys, `ci: cannot read origin's main: ${listed.err.trim()}`);
+        stop(sys, 1);
+    }
+    return listed.out.slice(0, 40);
+}
+type Outcome = {verdict: string; reason: string;};
+function exited(name: string, code: i64, testFailure: bool): Outcome {
+    if (code === 0) { return Outcome("pass", ""); }
+    let verdict = "error"; if (code === 1 && testFailure) { verdict = "fail"; }
+    let reason = `step ${name}: exit ${code}`;
+    if (code > 128 && code < 193) { reason += ` (signal ${code-128})`; }
+    return Outcome(verdict, reason);
+}
+/** One step on the selected host, inside the CI slice. */
+function step(sys: System, log: mut string, work: string, store: string, program: string, args: Vec<string>): Outcome {
+    let command: Vec<string> = [];
+    for (const name of INHERITED.split(" ")) { command.push("-u"); command.push(name); }
+    command.push(`GIZLANG_BUILD=${work}/build`); command.push(`GIZLANG_CACHE=${store}`);
+    command.push("GIZLANG_THREADS=1"); command.push(`GIZLANG_EXECUTION_SLICE=${EXECUTION_SLICE}`);
+    command.push(program);
+    for (const arg of args) { command.push(arg); }
+    const none: Vec<string> = [];
+    let scoped = ["--user", "--scope", "--quiet", "--collect", `--slice=${EXECUTION_SLICE}`,
+        `--unit=gizlang-ci-step-${hexEncode(sys.randomBytes(6).unwrap())}`,
+        "-p",
+        "Delegate=yes",
+        "-p",
+        "OOMPolicy=continue",
+        "env"];
+    for (const word of command) { scoped.push(word); }
+    const done = capture(sys, "systemd-run", scoped, work, none, undefined);
+    log += "$ " + program + " " + args.join(" ") + "\n" + done.out + done.err + "(exit " + string(done.code) + ")\n";
+    return exited(`${program} ${args.join(" ")}`, done.code, program === "bin/gizstack");
+}
+
+/** Whether TEXT is a full commit id: 40 lowercase hex digits. */
+function fullCommit(text: string): bool {
+    if (text.length !== 40) { return false; }
+    for (const c of utf8(text)) { if (!((c >= 48u && c <= 57u) || (c >= 97u && c <= 102u))) { return false; } }
+    return true;
+}
+/** The temporary suite runs on the host that bin/gizstack selects. */
+export function execute(sys: System): i64 {
+    const work = sys.currentDirectory().unwrap(); const store = `${home(sys)}/store`;
+    const full = readText(sys, `${work}/ci-full`) === "true";
+    remove(sys, `${work}/tests/${EXECUTION_SUITE}`); remove(sys, `${work}/ci-full`); remove(sys, `${work}/ci.slots`);
+    let log = "";
+    const admitted = admission(sys);
+    match (admitted) {
+        Result.err(reason) => { print(`ci-result\terror\tstep admission: ${reason}`); return 3; }
+        Result.ok(value) => {}
+    }
+    const lock = admitted.unwrap();
+    if (full) { remove(sys, `${store}/tests`); }
+    let result = step(sys, log, work, store, "bin/gizstack", ["bootstrap"]);
+    // The compiler is built from its pinned SDK (compiler/sdk.pin); this proves the fixed point against the current one.
+    if (result.verdict === "pass") {
+        result = step(sys, log, work, store, "bin/gizstack", ["bootstrap", "--current-sdk"]);
+    }
+    if (result.verdict === "pass") {
+        result = step(
+            sys, log, work, store, "npm", ["ci", "--include=dev", "--no-audit", "--no-fund", "--prefix", "bench"]
+        );
+    }
+    if (result.verdict === "pass") { result = step(sys, log, work, store, "bin/gizstack", ["test"]); }
+    const closed = call(sys, "systemctl", ["--user", "stop", EXECUTION_SLICE]);
+    if (closed.code !== 0) {
+        result = Outcome("error", `${result.reason}; step cleanup: exit ${closed.code} ${closed.err}`);
+    }
+    lock.close();
+    if (result.verdict === "pass") { return 0; }
+    print(log); print(`ci-result\t${result.verdict}\t${result.reason}`); return 1;
+}
+
+/** One row of results/index.tsv: time, commit, pass|fail|error, seconds, summary (one line), attempt identity. */
+export function ciRow(
+    stamp: string, commit: string, verdict: string, seconds: i64, reason: string, id: string
+): string {
+    return `${stamp}\t${commit}\t${verdict}\t${seconds}\t${reason.replaceAll("\n"," ").replaceAll("\t"," ")}\t${id}\n`;
+}
+/** VERDICT of COMMIT from another producer, as a row of results/index.tsv and results/COMMIT.log (LOG). The health run of
+ * the patch queue is the periodic producer (docs/INFRA.md section 6); `ci next` then counts the row as the commit's result. */
+export function publishResult(
+    sys: System, commit: string, verdict: string, seconds: i64, reason: string, id: string, log: string
+): void {
+    makeFolders(sys, `${home(sys)}/results`);
+    const dir = sys.directory(`${home(sys)}/results`).unwrap();
+    const lock = dir.open("index.lock", WRITE | CREATE).unwrap();
+    while (!lock.lock().unwrap()) { Task.sleep(10); }
+    const index = readText(sys, `${home(sys)}/results/index.tsv`);
+    dir.replaceFile(
+        "index.tsv", utf8(index + ciRow(Time.iso(sys.time()), commit, verdict, seconds, reason, id))
+    ).unwrap();
+    dir.replaceFile(`${commit}.log`, utf8(`${log}${reason}\n`)).unwrap();
+    lock.close(); dir.close();
+}
+type CiRun = {commit: string; stamp: string; id: string; started: i64; automatic: bool; row: string; log: string;};
+/** Publish before each step. A killed coordinator leaves this error row. */
+function record(sys: System, run: mut CiRun, result: Outcome): void {
+    const dir = sys.directory(`${home(sys)}/results`).unwrap();
+    const lock = dir.open("index.lock", WRITE | CREATE).unwrap();
+    while (!lock.lock().unwrap()) { Task.sleep(10); }
+    const index = readText(sys, `${home(sys)}/results/index.tsv`);
+    if (run.row === "" && run.automatic && !retryable(index, run.commit)) { lock.close(); dir.close(); return; }
+    const row = ciRow(run.stamp, run.commit, result.verdict, (Task.now() - run.started) / 1000, result.reason, run.id);
+    let updated = index + row; if (run.row !== "") { updated = index.replaceAll(run.row, "") + row; }
+    dir.replaceFile("index.tsv", utf8(updated)).unwrap();
+    dir.replaceFile(`${run.commit}.log`, utf8(`${run.log}${result.reason}\n`)).unwrap();
+    run.row = row; lock.close(); dir.close();
+}
+function pending(sys: System, run: mut CiRun, name: string): void {
+    record(
+        sys, run, Outcome("error", `step ${name}: interrupted; signal or exit code unavailable until the step returns`)
+    );
+}
+/** COMMIT checked in a fresh clone; the coordinator stays outside its budget. */
+function check(sys: System, env: Env, commit: string, full: bool, automatic: bool): i64 {
+    const root = home(sys);
+    makeFolders(sys, `${root}/results`);
+    let run = CiRun(
+        commit,
+        Time.iso(sys.time()),
+        hexEncode(sys.randomBytes(6).unwrap()),
+        Task.now(),
+        automatic,
+        "",
+        `commit ${commit}\n`
+    );
+    pending(sys, run, "admission");
+    if (run.row === "") { return 0; }
+    const dir = sys.directory(root).unwrap();
+    const lock = dir.open("runner.lock", WRITE | CREATE).unwrap();
+    dir.close();
+    if (!lock.lock().unwrap()) {
+        record(sys, run, Outcome("error", "step admission: another run owns the execution budget"));
+        lock.close();
+        print(run.row.trim());
+        return 3;
+    }
+    // CI runs where builds and tests run: bin/gizstack places it on the remote build slot with the most free slots and
+    // memory, and waits while all are full. Only without remote slots does it run here, within the local headroom.
+    const config = sys.environment("GIZLANG_SLOTS_CONFIG") ?? `${sys.environment("HOME") ?? ""}/.config/gizlang/slots`;
+    const slots = remoteSlots(readText(sys, config), 1);
+    if (slots === "") {
+        let headroom = "physical memory headroom is unavailable";
+        const available = sys.availableMemory();
+        if (available.isOk()) { headroom = headroomReason(available.unwrap()); }
+        if (headroom !== "") {
+            record(sys, run, Outcome("error", `step admission: ${headroom}; no remote build slot configured`));
+            lock.close();
+            print(run.row.trim());
+            return 3;
+        }
+    }
+    // Only the newest failed clone is kept: the logs keep every result.
+    for (const name of sys.directory(root).unwrap().list("").unwrap()) {
+        if (name.startsWith("work-")) { remove(sys, `${root}/${name}`); }
+    }
+    const work = `${root}/work-${commit.slice(0, 12)}`;
+    const url = call(sys, "git", ["-C", env.root, "remote", "get-url", "origin"]).out.trim();
+    let result = Outcome("pass", "");
+    for (
+        const args of [["clone", "--quiet", "--no-checkout", url, work], ["-C", work, "checkout", "--quiet", commit]]
+    ) {
+        pending(sys, run, `git ${args.join(" ")}`);
+        const done = call(sys, "git", args); run.log += done.out + done.err;
+        result = exited(`git ${args.join(" ")}`, done.code, false); if (result.verdict !== "pass") { break; }
+    }
+    if (result.verdict === "pass") {
+        // Copy the current coordinator into the disposable clone, beside its suite: the commit's compiler and SDK build
+        // it. Not into tools/cli: the launcher builds that folder, and a second ci.giz there failed it ("tools/cli does
+        // not build", every CI run of 10/13). execute() deletes the suite before testing.
+        makeFolders(sys, `${work}/tests/${EXECUTION_SUITE}`);
+        const coordinator = readText(
+            sys, `${env.root}/tools/cli/ci.giz`
+        ).replaceAll(
+            "from \"./", "from \"../../tools/cli/"
+        );
+        writePath(sys, `${work}/tests/${EXECUTION_SUITE}/ci.giz`, utf8(coordinator));
+        writePath(
+            sys,
+            `${work}/tests/${EXECUTION_SUITE}/run.giz`,
+            utf8(
+                "import {System} from \"gizlang:system\";\nimport {execute} from \"./ci.giz\";\nfunction main(sys:System):void{sys.exit(execute(sys)).unwrap();}\n"
+            )
+        );
+        writePath(sys, `${work}/ci-full`, utf8(string(full)));
+        let command: Vec<string> = [];
+        for (const name of `${INHERITED} GIZLANG_SLOT GIZLANG_NEEDS GIZLANG_HOSTS GIZLANG_EXECUTION_SLICE`.split(" ")) {
+            command.push("-u");
+            command.push(name);
+        }
+        command.push(`GIZLANG_BUILD=${work}/build`); command.push("GIZLANG_THREADS=1");
+        if (slots !== "") {
+            writePath(sys, `${work}/ci.slots`, utf8(slots));
+            command.push(`GIZLANG_SLOTS_CONFIG=${work}/ci.slots`);
+        }
+        command.push("bin/gizstack"); command.push("test"); command.push(EXECUTION_SUITE);
+        pending(sys, run, `bin/gizstack test ${EXECUTION_SUITE}`);
+        let timed = ["--kill-after=30", SLOT_WAIT_SECONDS, "env"]; for (const word of command) { timed.push(word); }
+        const done = capture(sys, "timeout", timed, work, [], undefined);
+        run.log += done.out + done.err;
+        result = exited(`bin/gizstack test ${EXECUTION_SUITE}`, done.code, false);
+        for (const line of lines(done.out + done.err)) {
+            const fields = line.split("\t");
+            if (fields.length === 3 && fields[0] === "ci-result" && (fields[1] === "error" || fields[1] === "fail")) {
+                result = Outcome(fields[1], fields[2]);
+            }
+        }
+        if (result.verdict === "pass") { result.reason = "all CI steps passed"; }
+    }
+    record(sys, run, result);
+    if (full && result.verdict !== "error") { writePath(sys, `${root}/results/full.time`, utf8(string(sys.time()))); }
+    // The clone goes; its log stays. A failure keeps the clone to look into
+    // until the next run.
+    if (result.verdict === "pass") {
+        remove(sys, work);
+    } else if (result.verdict === "fail") {
+        alert(sys, commit, result.reason, run.log);
+    }
+    print(run.row.trim());
+    lock.close();
+    if (result.verdict === "pass") { return 0; } if (result.verdict === "error") { return 3; } return 1;
+}
+/** A failed COMMIT mailed as alert.env says; whether it went. */
+function alert(sys: System, commit: string, summary: string, log: string): bool {
+    const file = `${home(sys)}/alert.env`;
+    if (!sys.exists(file)) { complain(sys, `ci: no alert sent: ${file} is missing`); return false; }
+    let token = ""; let to = ""; let host = "www.giz.ai"; let organization = "";
+    for (const line of lines(readText(sys, file))) {
+        if (line.startsWith("TOKEN=")) { token = line.slice(6, line.length); }
+        if (line.startsWith("TO=")) { to = line.slice(3, line.length); }
+        if (line.startsWith("HOST=")) { host = line.slice(5, line.length); }
+        if (line.startsWith("ORGANIZATION=")) { organization = line.slice(13, line.length); }
+    }
+    if (token === "" || to === "") { complain(sys, `ci: no alert sent: ${file} needs TOKEN= and TO=`); return false; }
+    const rows = lines(log);
+    let from = rows.length - 40;
+    if (from < 0) { from = 0; }
+    let tail: Vec<string> = [];
+    for (const k of range(from, rows.length)) { tail.push(rows[k]); }
+    const body = Json.object([
+        "to", "subject", "body"
+    ], [Json.string(to), Json.string(`[gizlang CI] failed ${commit.slice(0, 10)}: ${summary}`),
+        Json.string(
+            `Commit ${commit}\n${summary}\nFull log: ${home(sys)}/results/${commit}.log\n\n${tail.join("\n")}`
+    )]);
+    let headers: Vec<Http.Header> = [
+        Http.Header("authorization", `Bearer ${token}`),
+        Http.Header("content-type", "application/json"),
+        Http.Header("accept", "application/json")
+    ];
+    if (organization !== "") { headers.push(Http.Header("x-giz-organization", organization)); }
+    match (
+        Tls.fetch(
+            sys,
+            Http.Origin(true, host, 443),
+            Http.Request("POST", "/api/tools/email_send", headers, utf8(stringify(body)))
+        )
+    ) {
+        Result.ok(response) => {
+            if (response.status === Http.STATUS_OK) { return true; }
+            complain(sys, `ci: the alert was refused (${response.status}): ${clip(string(response.body), 300)}`);
+            return false;
+        }
+        Result.err(e) => { complain(sys, `ci: the alert could not be sent: ${e.message}`); return false; }
+    }
+}
+/** A result log is not a verdict. Count attempts and use the last row. */
+export function retryable(index: string, commit: string): bool {
+    let attempts = 0; let verdict = "";
+    for (const line of lines(index)) {
+        const fields = line.split("\t");
+        if (fields.length >= 3 && fields[1] === commit) { attempts += 1; verdict = fields[2]; }
+    }
+    return attempts === 0 || (verdict === "error" && attempts<MAX_ATTEMPTS);
+}
+/** Retry older errors after main has a terminal result. */
+export function nextCommit(index: string, main: string): string {
+    if (retryable(index, main)) { return main; }
+    for (const line of lines(index)) {
+        const fields = line.split("\t");
+        if (fields.length >= 3 && fields[2] === "error" && retryable(index, fields[1])) { return fields[1]; }
+    }
+    return "";
+}
+/** Whether the last full run is FULL_EVERY_MS old, or there is none. */
+function due(sys: System): bool {
+    const stamp = `${home(sys)}/results/full.time`;
+    if (!sys.exists(stamp)) { return true; }
+    match (parseI64(readText(sys, stamp).trim())) {
+        IntegerParse.ok(at) => { return sys.time() - at >= FULL_EVERY_MS; }
+        IntegerParse.invalid(e) => { return true; }
+        IntegerParse.overflow(e) => { return true; }
+    }
+}
+
+/** The import specifiers of FILE, from the compiler's imports mode. */
+function importsOf(sys: System, env: Env, file: string): Result<Vec<string>, string> {
+    const output = `${unique(sys,env,"imports")}.json`;
+    const made = compile(sys, env, "imports", file, output);
+    const text = readText(sys, output); if (sys.exists(output)) { remove(sys, output); }
+    if (made.code !== 0) { return Result.err(`${file}: ${clip(made.out+made.err,300)}`); }
+    let found: Vec<string> = [];
+    match (parse(text)) {
+        Result.err(error) => { return Result.err(`${file}: invalid imports metadata`); }
+        Result.ok(value) => { match (value) {
+            Json.array(items) => { for (const item of items) { match (item) {
+                Json.string(specifier) => { found.push(specifier); }
+                Json.null() => {}
+                Json.boolean(flag) => {}
+                Json.number(number) => {}
+                Json.array(inner) => {}
+                Json.object(keys, values) => {}
+            }}}
+            Json.null() => {}
+            Json.boolean(flag) => {}
+            Json.number(number) => {}
+            Json.string(single) => {}
+            Json.object(keys, values) => {}
+        }}
+    }
+    return Result.ok(found);
+}
+/** The scenario suites that CHANGED (paths below the root, present or deleted) affect: a suite is affected when its folder
+ * holds one of them, or when its run.giz imports one, directly or through other files (relative imports, and SDK modules
+ * `gizlang:NAME` as sdk/NAME.giz). A suite whose imports cannot be read is affected too. With no CHANGED, every suite. The
+ * patch queue runs these besides the suites that a patch names (docs/INFRA.md §6). */
+export function affectedSuites(sys: System, env: Env, changed: Vec<string>): Vec<string> {
+    const names = suiteNames(sys, env);
+    if (changed.length === 0) { return names; }
+    let touched = new Set<string>(); for (const path of changed) { touched.add(normal(`${env.root}/${path}`)); }
+    // Each file's imports are read once for all suites: the storage suites share most of their closure.
+    let edges = new Map<string, Vec<string>>();
+    const sdk = sdkFiles(sys, env);
+    let affected: Vec<string> = [];
+    for (const name of names) {
+        const folder = `${normal(`${env.root}/tests/${name}`)}/`;
+        let hit = false;
+        for (const path of changed) { if (normal(`${env.root}/${path}`).startsWith(folder)) { hit = true; } }
+        const entry = `${folder}run.giz`;
+        let seen = new Set<string>();
+        seen.add(entry);
+        let pending: Vec<string> = [entry];
+        let at = 0;
+        while (!hit && at < pending.length) {
+            const file = pending[at]; at += 1;
+            if (touched.has(file)) { hit = true; break; }
+            if (!edges.has(file)) {
+                let next: Vec<string> = [];
+                match (importsOf(sys, env, file)) {
+                    Result.err(error) => { next.push(""); }
+                    Result.ok(specifiers) => { for (const specifier of specifiers) {
+                        if (specifier.startsWith("./") || specifier.startsWith("../")) {
+                            next.push(normal(`${Path.dirname(file)}/${specifier}`));
+                        }
+                        else if (specifier.startsWith("gizlang:")) {
+                            const module = sdk.get(specifier.slice(8, specifier.length)) ?? "";
+                            if (module !== "") { next.push(module); }
+                        }
+                    }}
+                }
+                edges.set(file, next);
+            }
+            const empty: Vec<string> = [];
+            for (const path of (edges.get(file) ?? empty)) {
+                // "": the imports of FILE could not be read (a deleted or broken import): affected.
+                if (path === "") { hit = true; break; }
+                if (!seen.has(path)) { seen.add(path); pending.push(path); }
+            }
+        }
+        if (hit) { affected.push(name); }
+    }
+    return affected;
+}
+
+/** The longest commit subject a push may bring, in characters. */
+const MOST_SUBJECT = 72;
+/** Whether a push of HEAD over BASE keeps what is clean clean: each new commit subject is at most MOST_SUBJECT
+ * characters, each Changelog trailer is a changelog line, and a .giz file that BASE has laid out by giz fmt, or that BASE does not have, is laid out.
+ * Generated files (.gitattributes) are not laid out by hand. Both take a second to check and to fix, so they are checked
+ * before the push; structure and warnings take minutes under load, so CI's health run checks them after it. */
+function gate(sys: System, repo: string, base: string, head: string): bool {
+    let ok = true;
+    const span = `${base}..${head}`;
+    const subjects = call(sys, "git", ["-C", repo, "log", "--format=%s", span]);
+    if (subjects.code !== 0) {
+        complain(sys, `ci gate: no commits ${span} (fetch first): ${subjects.err.trim()}`);
+        return false;
+    }
+    for (const subject of lines(subjects.out)) {
+        if (characters(subject) > MOST_SUBJECT) {
+            complain(
+                sys,
+                `ci gate: a subject is over ${MOST_SUBJECT} characters; say the rest in the body (git commit --amend): ${subject}`
+            );
+            ok = false;
+        }
+    }
+    // A Changelog trailer is a line of the site's changelog (tools/distribution/changes.giz).
+    for (const c of Changes.fromLog(call(sys, "git", Changes.logArgs(repo, span)).out)) {
+        const why = Changes.problem(c.text);
+        if (why !== "") { complain(sys, `ci gate: ${c.commit}: ${why} (git commit --amend)`); ok = false; }
+    }
+    for (const file of unlaid(sys, repo, base, head)) {
+        complain(sys, `ci gate: ${file} is not laid out; run bin/gizstack ci layout and commit it`);
+        ok = false;
+    }
+    return ok;
+}
+/** The .giz files HEAD changes over BASE that must be laid out and are not: each that BASE has laid out or does not
+ * have. Generated files (.gitattributes) are not laid out by hand. */
+function unlaid(sys: System, repo: string, base: string, head: string): Vec<string> {
+    let out: Vec<string> = [];
+    // Each line is a status, the path at BASE (for a move) and the path at HEAD, tab separated.
+    for (
+        const change of lines(
+            call(
+                sys, "git", ["-C", repo, "diff", "--name-status", "--diff-filter=AMR", base, head, "--", "*.giz"]
+            ).out
+        )
+    ) {
+        const paths = change.split("\t");
+        const file = paths[paths.length - 1];
+        if (
+            call(
+                sys, "git", ["-C", repo, "check-attr", "linguist-generated", "--", file]
+            ).out.trim().endsWith(
+                ": set"
+            )
+        ) {
+            continue;
+        }
+        const before = call(sys, "git", ["-C", repo, "show", `${base}:${paths[1]}`]);
+        if (before.code === 0 && !laidOut(before.out)) { continue; }
+        if (!laidOut(call(sys, "git", ["-C", repo, "show", `${head}:${file}`]).out)) { out.push(file); }
+    }
+    return out;
+}
+/** `ci layout`: lays out in the working tree each file the gate refuses (layout only: no check, no lock), so a land
+ * needs no fmt run first. tools/fleet/wt.giz land runs it and commits what it changed. A layout
+ * that does not lex to the same tokens is a formatter defect: the file stays, and the gate refuses it (a land once
+ * committed a db/sql/ddl.giz that did not lex). */
+function layOut(sys: System, env: Env, repo: string, base: string, head: string): void {
+    for (const file of unlaid(sys, repo, base, head)) {
+        const path = `${repo}/${file}`;
+        const after = formatted(string(sys.readFile(path).unwrap()));
+        if (!sameTokens(sys, env, path, after)) {
+            complain(sys, `${file}: not laid out: the layout would change a token (a formatter defect)`);
+            continue;
+        }
+        writePath(sys, path, utf8(after));
+        print(file);
+    }
+}
+/** The characters of TEXT (UTF-8 bytes that start one). */
+
+export function ci(sys: System, env: Env, given: Vec<string>): void {
+    if (given.length === 0) {
+        usage(sys, ciUsage());
+    }
+    const command = given[0];
+    if (command === "run") {
+        let commit = "";
+        // A full commit id needs no git: a build slot's tree has no .git (tests/tools/scheduling).
+        if (given.length > 1) {
+            commit = given[1];
+            if (!fullCommit(commit)) { commit = call(sys, "git", ["-C", env.root, "rev-parse", given[1]]).out.trim(); }
+        } else {
+            commit = originMain(sys, env);
+        }
+        if (commit.length !== 40) { complain(sys, "ci: no such commit"); stop(sys, 2); }
+        const code = check(sys, env, commit, false, false); if (code !== 0) { stop(sys, code); }
+        return;
+    }
+    if (command === "next") {
+        const commit = nextCommit(readText(sys, `${home(sys)}/results/index.tsv`), originMain(sys, env));
+        if (commit === "") { return; }
+        const code = check(sys, env, commit, due(sys), true); if (code !== 0) { stop(sys, code); }
+        return;
+    }
+    if (command === "alert" && given.length > 1) {
+        let commit = given[1];
+        if (commit.length !== 40) { commit = call(sys, "git", ["-C", env.root, "rev-parse", given[1]]).out.trim(); }
+        if (!sys.exists(`${home(sys)}/results/${commit}.log`)) {
+            complain(sys, `ci: no result for ${given[1]}`);
+            stop(sys, 2);
+        }
+        if (!alert(sys, commit, "alert check", readText(sys, `${home(sys)}/results/${commit}.log`))) { stop(sys, 1); }
+        print("ci: alert sent");
+        return;
+    }
+    if (command === "suites") {
+        let changed: Vec<string> = [];
+        for (const k of range(1, given.length)) { changed.push(given[k]); }
+        for (const name of affectedSuites(sys, env, changed)) { print(name); }
+        return;
+    }
+    if (command === "status") {
+        let count = 10;
+        if (given.length > 1) {
+            count = parseI64(given[1]).valueOr(count);
+        }
+        const index = `${home(sys)}/results/index.tsv`;
+        if (!sys.exists(index)) { print(`no CI results yet in ${home(sys)}`); return; }
+        const rows = lines(readText(sys, index));
+        let from = rows.length - count;
+        if (from < 0) { from = 0; }
+        for (const k of range(from, rows.length)) { print(rows[k]); }
+        return;
+    }
+    // gate and layout work on the git repository of the current folder: the pre-push hook's and a land's worktree.
+    if ((command === "gate" || command === "layout") && (given.length === 1 || given.length === 3)) {
+        const top = call(sys, "git", ["rev-parse", "--show-toplevel"]);
+        if (top.code !== 0) { complain(sys, `ci ${command}: not in a git repository`); stop(sys, 2); }
+        const repo = top.out.trim();
+        let base = "origin/main";
+        let head = "HEAD";
+        if (given.length === 3) { base = given[1]; head = given[2]; }
+        if (command === "layout") { layOut(sys, env, repo, base, head); return; }
+        if (!gate(sys, repo, base, head)) { stop(sys, 1); }
+        return;
+    }
+    usage(sys, ciUsage());
+}
+function ciUsage(): string {
+    return "giz ci run [COMMIT] | next | status [N] | alert COMMIT | suites [PATH...] | gate [BASE HEAD]" + " | layout [BASE HEAD]";
+}

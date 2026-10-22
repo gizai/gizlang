@@ -1,0 +1,610 @@
+// tools/cli/toolchain.giz: The toolchain: LLVM tools, runtime objects, part compiling and linking of programs and shared units.
+import {digest} from "gizlang:security";
+import * as Path from "gizlang:path";
+import {System, Ran, READ} from "gizlang:system";
+import {parseI64, hexEncode} from "gizlang:text";
+import {sorted} from "gizlang:collections";
+import {llvmSymbolByte as symbolByte} from "../../compiler/layout.giz";
+import * as Task from "gizlang:task";
+import {Json} from "gizlang:json";
+import {Release} from "../distribution/release.giz";
+import {toolchainLayout} from "../distribution/native.giz";
+import {target as releaseTarget, apple} from "../distribution/targets.giz";
+import {splitNotes, Notes, starts} from "./split.giz";
+import {DEBUG_MARK} from "./debuginfo.giz";
+import {
+    Env,
+    call,
+    complain,
+    distinct,
+    entries,
+    installedLayout,
+    linkingRecipe,
+    liveUnitToolchain,
+    makeFolders,
+    move,
+    ran,
+    readText,
+    remove,
+    touch,
+    unique,
+    writePath,
+    installedSuffix
+} from "./files.giz";
+import {buildJobs, slotCores} from "./slots.giz";
+import {
+    EXECUTABLE_MODE_BITS, buildStore, copiedInPlace, fetchUnits, readManifest, sharedFile, signBuilt, storeSend
+} from "./buildstore.giz";
+
+/** The libraries IR asks for (`; gizlang-link: "NAME"` lines), as -l flags, each once. Found by search, not by line: a
+ * release asked three times of gizdb's 174 MB of IR, and splitting it into lines was a fifth of a one-line edit (2026-10-16). */
+export function libraries(ir: string): Vec<string> {
+    let out: Vec<string> = [];
+    const data = utf8(ir); const mark = b"\n; gizlang-link: \"";
+    // The first line too, as if a line ended before it.
+    let at = 0; if (!ir.startsWith("; gizlang-link: \"")) { at = data.indexOf(mark, 0); if (at >= 0) { at = at + 1; } }
+    while (at >= 0) {
+        let end = data.indexOf(b"\n", at);
+        if (end < 0) { end = data.length; }
+        const line = `${slice(data, at, end)}`;
+        if (line.endsWith("\"") && line.length > 17) {
+            const flag = `-l${line.slice(17, line.length - 1)}`;
+            let seen = false;
+            for (const known of out) { if (known === flag) { seen = true; } }
+            if (!seen) { out.push(flag); }
+        }
+        at = data.indexOf(mark, end); if (at >= 0) { at = at + 1; }
+    }
+    return out;
+}
+/** The clang target of a release target. A bare aarch64-apple-darwin triple names no macOS version, and clang then
+ * targets one older than the release's minimum. */
+export function clangTarget(targetId: string): string {
+    const selected = releaseTarget(targetId);
+    if (selected === undefined || selected.os !== "macos") { return targetId; }
+    return apple(selected.unwrap().architecture)!.clangTarget;
+}
+export function nativeCompilerArgs(root: string, release: Release): Vec<string> {
+    const layout = toolchainLayout(release.target)!;
+    return [`--target=${clangTarget(release.target)}`, `--sysroot=${root}/${layout.sysroot}`,
+        `-resource-dir=${root}/${layout.resources}`, `-B${Path.dirname(`${root}/${layout.backend}`)}`];
+}
+/** The admitted release target owns OS and architecture. Source builds retain
+ * the existing Linux backend until their runtime supports another host. */
+export function linkOS(env: Env): string {
+    const release = env.distribution;
+    if (release !== undefined) { return releaseTarget(release.target)!.os; } else { return env.host; }
+}
+// A part per MB of IR, by size alone: one source always splits the same way, so an edit recompiles only the
+// parts it touched (the rest come from the units store), and a large module compiles on every core (the
+// compiler's 33 MB at -O2: 34 s as one module, 7 s in parts).
+const OPTIMIZED_PART_IR_BYTES = 1048576;
+/** The inliner threshold of a ThinLTO link, LLVM's for an inlinehint function (its default is 225). A Gizlang function carries
+ * the bounds and overflow checks that a C function of the same work does not, and the small SDK guards of the JS
+ * runtime (codeAt, globalHit) stayed calls at cost 245 to 250: about 45% of a call-heavy script. */
+export const INLINE_THRESHOLD = "-inline-threshold=325";
+/** A call site LLVM finds cold gets the cold threshold (45) instead: with no profile that is a block under 2% of the function's
+ * entry frequency, and every fault check (llvm.expect, 2000:1) multiplies the frequency below it, so the rest of a function of
+ * a few thousand checks, a typed Python loop body, was cold and kept its helper calls (extElement, sequenceExt: 90 and 49
+ * instructions of a nbody step's 66K). 0 makes no site cold. */
+export const INLINE_COLD = "-cold-callsite-rel-freq=0";
+const WHOLE_IR_BYTES = 8388608;
+/** Resolve executable tools through the process PATH without a shell parser. */
+export function toolPath(sys: System, name: string): string {
+    if (name.includes("/")) { return name; }
+    for (const folder of (sys.environment("PATH") ?? "").split(":")) {
+        let base = folder; if (base === "") { base = "."; } const dir = sys.directory(base);
+        match (dir) {
+            Result.ok(open) => {
+                const info = open.info(name);
+                open.close();
+                match (info) {
+                    Result.ok(found) => {
+                        if (
+                            (found.kind === "file" || found.kind === "link")
+                                && (found.mode & EXECUTABLE_MODE_BITS) !== 0
+                        ) {
+                            return `${base}/${name}`;
+                        }
+                    }
+                    Result.err(error) => {}
+                }
+            }
+            Result.err(error) => {}
+        }
+    } return "";
+}
+export function clangProgram(sys: System, env: Env): string {
+    const release = env.distribution;
+    if (release !== undefined) {
+        return `${env.root}/${installedLayout(release).backend}`;
+    } else {
+        return sys.environment("CLANG") ?? (sys.environment("GIZLANG_CLANG") ?? "clang");
+    }
+}
+export function llvmTool(sys: System, env: Env, name: string, version: string): string {
+    if (env.distribution !== undefined) { return `${env.root}/libexec/llvm/${name}${installedSuffix(env)}`; }
+    // Debian and Ubuntu name a version's programs NAME-VERSION; an upstream LLVM release (as on macOS) names them NAME.
+    const versioned = toolPath(sys, `${name}-${version}`);
+    return versioned !== "" ? versioned : toolPath(sys, name);
+}
+/** Failed tool answers are returned, never admitted to the cache. */
+export function clangAnswer(sys: System, env: Env, args: Vec<string>): Ran {
+    const clang = clangProgram(sys, env);
+    let binary = toolPath(sys, clang);
+    match (sys.realPath(binary)) { Result.ok(resolved) => { binary = resolved; } Result.err(error) => {} }
+    let identity = binary; const dir = sys.directory(Path.dirname(binary));
+    match (dir) {
+        Result.ok(open) => {
+            const file = open.open(Path.basename(binary), READ);
+            open.close();
+            match (file) {
+                Result.ok(stream) => {
+                    const info = stream.info();
+                    stream.close();
+                    match (info) {
+                        Result.ok(found) => { identity += `:${found.size}:${found.modified}`; }
+                        Result.err(error) => {}
+                    }
+                }
+                Result.err(error) => {}
+            }
+        }
+        Result.err(error) => {}
+    }
+    // No question asked here depends on this machine's CPU: nothing is compiled for it (LANGUAGE.md, "The compiler
+    // does not know the CPU").
+    const key = digest(utf8(`${identity}\n${args.join("\n")}`)).slice(0, 32);
+    const folder = `${env.cache}/clang`; const path = `${folder}/gizlang-${key}`;
+    if (sys.exists(path)) { touch(sys, path); return Ran(0, readText(sys, path), ""); }
+    const answer = call(sys, clang, args);
+    if (answer.code === 0) { makeFolders(sys, folder); sys.replaceFile(path, utf8(answer.out + answer.err))!; }
+    return answer;
+}
+/** BACKEND is the identity of the C/LLVM backend (its --version answer): with the exact arguments and the input bytes,
+ * all that an object compiled from IR depends on (perf todo 6.1). */
+export type LinkConfig = {
+    clang: string;
+    linker: string;
+    version: string;
+    backend: string;
+    target: Vec<string>;
+    machine: string;
+    jobs: i64;
+    cores: i64;
+    recipe: string;
+};
+export function linkConfig(sys: System, env: Env): LinkConfig {
+    const clang = clangProgram(sys, env); const versionText = clangAnswer(sys, env, ["--version"]).out;
+    let version = ""; const marker = "clang version "; const start = versionText.indexOf(marker);
+    if (start >= 0) {
+        const rest = versionText.slice(start + marker.length, versionText.length);
+        version = rest.split(".")[0];
+    }
+    const jobs = buildJobs(sys);
+    let flags: Vec<string>= []; let linker = "";
+    const release = env.distribution;
+    if (release !== undefined) {
+        const layout = installedLayout(release); linker = `-fuse-ld=${env.root}/${layout.linker}`;
+        for (const flag of nativeCompilerArgs(env.root, release)) { flags.push(flag); }
+    } else { if (toolPath(sys, "ld.lld") !== "") { linker = "-fuse-ld=lld"; } }
+    return {
+        clang: clang,
+        linker: linker,
+        version: version,
+        backend: digest(utf8(versionText)),
+        target: flags,
+        machine: digest(utf8(flags.join("\n"))),
+        jobs: jobs,
+        cores: slotCores(sys),
+        recipe: digest(linkingRecipe(sys, env))
+    };
+}
+export type ToolCommand = {program: string; output: string; destination: string; args: Vec<string>;};
+/** At most JOBS children at once, each worker taking the next command as it finishes one: in waves of JOBS, one slow
+ * command (a large part) held its whole wave (perf todo 6.10). After a failure no command starts; the first error is
+ * returned. */
+export function runTools(sys: System, jobs: i64, commands: Vec<ToolCommand>): Ran {
+    const next = Task.atomic(0); const failed = Task.atomic(0);
+    let count = jobs; if (count > commands.length) { count = commands.length; } if (count < 1) { count = 1; }
+    let workers: Vec<Task.Task<Ran>>= [];
+    for (const worker of range(0, count)) { workers.push(Task.spawn((): Ran => {
+        while (failed.load() === 0) {
+            const index = next.fetchAdd(1); if (index >= commands.length) { break; }
+            const command = commands[index]; let result = call(sys, command.program, command.args);
+            if (result.code !== 0) { if (command.output !== "") { remove(sys, `${command.output}.tmp`); } }
+            else if (command.destination !== "") { result = move(sys, `${command.output}.tmp`, command.destination); }
+            if (result.code !== 0) { failed.store(1); return result; }
+        }
+        return Ran(0, "", "");
+    }));}
+    let error = Ran(0, "", "");
+    for (const task of workers) {
+        match (Task.join(task)) {
+            Result.ok(result) => { if (result.code !== 0 && error.code === 0) { error = result; } }
+            Result.err(fault) => { if (error.code === 0) { error = Ran(1, "", "toolchain task failed\n"); } }
+        }
+    }
+    return error;
+}
+/** How partObjects compiles: its CLANG, the target FLAGS of each compile, JOBS at once,
+ * and KEY, what else an object depends on (the backend's identity, target and machine). SUFFIX ends its name. */
+export type PartBackend = {clang: string; flags: Vec<string>; key: string; suffix: string; jobs: i64;};
+/** IR's objects: OBJECTS, the PARTS they were compiled from (none when IR is its own object), and LINKS, the
+ * libraries its `; gizlang-link:` lines name (split.giz Notes; empty when IR is its own object). */
+export type Parts = {objects: Vec<string>; parts: Vec<string>; links: Vec<string>;};
+/** The one way IR becomes cached objects (programs, SDK modules, library units, toolchain programs, live
+ * generations): the compiler's units (split.giz: `; gizlang-unit: N`, each function by its name, and the base and data
+ * units), each compiled at OPTIMIZATION once and kept in the units store by its bytes and flags. An edit keeps every
+ * other unit byte-identical, so an unchanged unit is a hit in every build (dev, test, release) and keeps its ThinLTO
+ * backend. llvm-split parts moved functions between them: one edit changed 7 of 32, and gizdb's release link
+ * optimized almost all again (2026-10-14). THIN compiles for ThinLTO. IR below OPTIMIZED_PART_IR_BYTES is its own
+ * object, unless LIVE: a live generation omits the units whose keys it was given (compiler/units.giz), and each such
+ * unit is the object stored by its key (`kKEY-ID-LEVEL-TARGET.o`), which an emitted keyed unit is stored as too. */
+export function partObjects(
+    sys: System,
+    env: Env,
+    ir: string,
+    read: Option<bytes>,
+    work: string,
+    backend: PartBackend,
+    optimization: string,
+    thin: bool,
+    live: bool
+): Result<Parts, Ran> {
+    const info = sys.info(ir);
+    const none: Vec<string>= [];
+    // A debug build (debuginfo.giz) is one module: the split would not carry its metadata.
+    const debug = read !== undefined && starts(read!, 0, read!.length, DEBUG_MARK);
+    if (!live && (debug || info!.size <= OPTIMIZED_PART_IR_BYTES)) {
+        return Result.ok({objects: [ir], parts: none, links: none});
+    }
+    // The split reads the IR once and hands back its keys and link lines: no second read of hundreds of MB.
+    let notes: Notes = {keys: [], links: [], units: []};
+    // A release (THIN) splits each function into a module of its own (split.giz EACH): ThinLTO optimizes again only what an edit reaches.
+    match (splitNotes(sys, work, ir, read, thin && !live, !live)) {
+        Result.ok(found) => { const n = found;
+            if (n !== undefined) {
+                notes = n;
+            } else {
+                return Result.err(Ran(1, "", `gizlang: ${ir}: a bad unit mark\n`));
+        }}
+        Result.err(error) => { return Result.err(Ran(1, "", `gizlang: split ${ir}: ${error.message()}\n`)); }
+    }
+    // An EACH split keeps its units in memory: only a unit with no object is written, so a release after an edit writes
+    // and reads a few of gizdb's 17,403 units, not all (split 9.6 s of an 18 s release on a 2-core slot).
+    let parts: Vec<string>= [];
+    let held = new Map<string, bytes>();
+    for (const unit of notes.units) { held.set(`${work}/${unit.name}`, unit.data); }
+    for (const name of entries(sys, work).sorted((a, b) => { return a < b; })) {
+        if (name.startsWith("unit-") && name.endsWith(".ll")) { parts.push(`${work}/${name}`); }
+    }
+    for (const unit of notes.units) { parts.push(`${work}/${unit.name}`); }
+    let compile = [optimization];
+    if (thin) { compile.push("-flto=thin"); }
+    for (const flag of backend.flags) { compile.push(flag); }
+    for (const flag of ["-w", "-c", "-x", "ir"]) { compile.push(flag); }
+    let native: Vec<string>= []; for (const flag of compile) { if (flag !== "-flto=thin") { native.push(flag); } }
+    let objects: Vec<string>= []; let commands: Vec<ToolCommand>= []; makeFolders(sys, `${env.cache}/units`);
+    // A live generation's keyed unit is the object of its key: from this store, a trusted machine's
+    // (GIZLANG_SHARED_CACHE), or compiled under that name when emitted (and signed when this machine signs what it
+    // shares). One the compiler left out must be one of the first two. Other builds name every unit by its bytes.
+    let keyedUnits = new Set<string>(); let signed: Vec<string>= [];
+    // Keyed units this host lacks come from the build store before any is compiled: one the compiler left out is
+    // compiled nowhere else.
+    let level = optimization; if (thin) { level += "t"; } let unitToolchain = ""; let fetched = new Set<string>();
+    if (live) {
+        unitToolchain = liveUnitToolchain(sys, env);
+        let absent: Vec<string>= [];
+        for (const line of notes.keys) {
+            const name = `k${line.split(" ")[3]}-${unitToolchain}${level}.o`;
+            // A unit the compiler emitted is compiled here: only one it left out has to come from elsewhere.
+            if (sys.exists(`${work}/unit-${line.split(" ")[2]}.ll`)) { continue; }
+            if (!sys.exists(`${env.cache}/units/${name}`) || !sys.exists(`${env.cache}/units/${name}.needs`)) {
+                absent.push(name);
+                absent.push(`${name}.needs`);
+            }
+        }
+        for (const name of fetchUnits(sys, env, absent).values()) { if (name.endsWith(".o")) { fetched.add(name); } }
+    }
+    if (live) { for (const line of notes.keys) {
+        const words = line.split(" "); const unit = `${work}/unit-${words[2]}.ll`;
+        const object = `${env.cache}/units/k${words[3]}-${unitToolchain}${level}.o`; objects.push(object);
+        if (sys.exists(unit)) { keyedUnits.add(unit); }
+        if (
+            sys.exists(object)
+                || sharedFile(sys, `units/${Path.basename(object)}`, `units/${Path.basename(object)}`, object)
+        ) {
+            touch(sys, object);
+            if (sys.exists(unit) && !sys.exists(`${object}.needs`)) {
+                writePath(sys, `${object}.needs`, utf8(unitNeeds(sys.readFile(unit)!)));
+            }
+            continue;
+        }
+        if (!sys.exists(unit)) {
+            return Result.err(Ran(1, "", `gizlang: unit ${words[2]} (${words[3]}) is neither emitted nor compiled\n`));
+        }
+        // What the unit uses from the rest of the generation: a generation that does not emit it keeps them (unitNeeds).
+        writePath(sys, `${object}.needs`, utf8(unitNeeds(sys.readFile(unit)!)));
+        const temporary = unique(sys, env, "keyed-object");
+        let args: Vec<string>= [];
+        for (const flag of compile) { args.push(flag); }
+        for (const flag of [unit, "-o", `${temporary}.tmp`]) { args.push(flag); }
+        commands.push({program: backend.clang, output: temporary, destination: object, args: args});
+        signed.push(object);
+    }}
+    if (parts.length === 0 && objects.length === 0) {
+        return Result.err(Ran(1, "", `gizlang: split ${ir} gave no units\n`));
+    }
+    for (const part of parts) {
+        if (keyedUnits.has(part)) { continue; }
+        // The data unit (every global, each string by its content) is native code, outside ThinLTO: each unit that
+        // read a global imported it, so its key held the data unit's hash, and an edited literal optimized all again.
+        let used = compile; if (Path.basename(part) === "unit-data.ll") { used = native; }
+        // Not the link's flags: a key with --thinlto-jobs=N missed on every machine with another core count.
+        let data = b""; const kept = held.get(part);
+        if (kept !== undefined) { data = kept; } else { data = sys.readFile(part)!; }
+        const key = digest(utf8(`${backend.key}\n${used.join("\n")}\n`) + data).slice(0, 40);
+        const object = `${env.cache}/units/${key}${optimization}-${backend.suffix}.o`; objects.push(object);
+        if (sys.exists(object)) { touch(sys, object); } else { if (held.has(part)) { writePath(sys, part, data); }
+            const temporary = unique(sys, env, "part-object");
+            let args: Vec<string>= [];
+            for (const flag of used) { args.push(flag); }
+            for (const flag of [part, "-o", `${temporary}.tmp`]) { args.push(flag); }
+            commands.push({program: backend.clang, output: temporary, destination: object, args: args});
+        }
+    }
+    // An -O0 part compile holds tens of MB, not the 2 GiB of an optimized one (buildJobs): it takes every core of the slot.
+    // A memory-bounded count compiled the 309 parts of gizdb one at a time on an 8-core host.
+    // So does a release's one-function unit: a few MB each, not a 2 GiB part.
+    let jobs = backend.jobs;
+    if ((((optimization === "-O0" || optimization === "-O1") && !thin) || (thin && !live)) && slotCores(sys) > jobs) {
+        jobs = slotCores(sys);
+    }
+    // What another host compiled is fetched from the build store first (storeFetch), and what is compiled here is sent.
+    // A live edit's few units are its own: no host has them, and none will want them. The store's fetch and send were
+    // 400 ms of a 1 s edit of a 100,000-line program (2026-10-22); a live build uses it only for more than four rounds
+    // of the cores (a first generation).
+    const shared = !live || commands.length > 4 * jobs;
+    let wanted: Vec<string>= [];
+    if (shared) { for (const command of commands) { wanted.push(Path.basename(command.destination)); } }
+    let fromStore = fetchUnits(sys, env, wanted);
+    for (const name of fetched.values()) { fromStore.add(name); wanted.push(name); }
+    let missing: Vec<ToolCommand>= [];
+    let made: Vec<string>= [];
+    for (const command of commands) {
+        if (!fromStore.has(Path.basename(command.destination))) {
+            missing.push(command);
+            made.push(command.destination);
+        }
+    }
+    const compiled = runTools(sys, jobs, missing); if (compiled.code !== 0) { return Result.err(compiled); }
+    // A keyed unit goes with what it needs (unitNeeds).
+    let sent = made;
+    for (const object of signed) {
+        if (!fromStore.has(Path.basename(object)) && sys.exists(`${object}.needs`)) { sent.push(`${object}.needs`); }
+    }
+    if (shared) { storeSend(sys, env, "units", sent); }
+    // The one line of a build step: how much the store held.
+    if (fromStore.size() > 0 || (made.length > 0 && (buildStore(sys) !== undefined))) {
+        complain(sys, `store: ${fromStore.size()} of ${wanted.length} units fetched, ${made.length} compiled and sent`);
+    }
+    if ((sys.environment("GIZLANG_SIGNING_KEY") ?? "") !== "") {
+        for (const object of signed) { signBuilt(sys, `units/${Path.basename(object)}`, object); }
+    }
+    return Result.ok({objects: distinct(objects.sorted((a, b) => {
+        return a < b;
+    })), parts: parts, links: notes.links});
+}
+/** The symbols a split unit (tools/cli/split.giz) takes from the other units of its generation, separated by spaces:
+ * its `declare hidden` functions and `external hidden` globals. The compiler keeps them in a generation that does not
+ * emit the unit (compiler/prune.giz), so its compiled object still links. */
+export function unitNeeds(unit: bytes): string {
+    let names: Vec<string>= []; let line = 0;
+    while (line < unit.length) {
+        let end = unit.indexOf(b"\n", line); if (end < 0) { end = unit.length; }
+        let at = -1;
+        if (unit.length - line > 15 && `${slice(unit,line,line+15)}` === "declare hidden ") {
+            at = unit.indexOf(b"@", line);
+        }
+        else if (unit[line] === 64u) {
+            const external = unit.indexOf(b" = external hidden ", line);
+            if (external > 0 && external < end) { at = line; }
+        }
+        if (at >= 0 && at < end) {
+            let stop = at + 1;
+            while (stop < end && symbolByte(unit[stop])) { stop += 1; }
+            names.push(`${slice(unit,at+1,stop)}`);
+        }
+        line = end + 1;
+    }
+    return names.join(" ");
+}
+/** OUTPUT from the linked store when it holds the output of DATA (all that the link reads), else made by LINK and
+ * then kept there: an unchanged program is a copy, in a dev, CI or release build. */
+export function storedLink(sys: System, env: Env, data: bytes, output: string, link: () => Ran): Ran {
+    return storedLinkOf(sys, env, digest(data), output, link);
+}
+/** As storedLink, by KEY: the SHA-256 in hex of all that the link reads. */
+export function storedLinkOf(sys: System, env: Env, key: string, output: string, link: () => Ran): Ran {
+    const cached = `${env.cache}/linked/${key.slice(0,40)}`; makeFolders(sys, `${env.cache}/linked`);
+    // Both files stay as written when OUTPUT is in the store too (a program in runs/), so they may share one inode.
+    const immutable = output.startsWith(`${env.cache}/`);
+    if (sys.exists(cached)) { touch(sys, cached); return placed(sys, cached, output, immutable); }
+    const linked = link();
+    if (linked.code === 0) {
+        const published = placed(sys, output, cached, immutable);
+        if (published.code !== 0) { return published; }
+    }
+    return linked;
+}
+/** TO as a copy of FROM, renamed into place whole: a reflink where the file system has one, a hard link when both files
+ * stay as written (IMMUTABLE), else a byte copy. Each link-store hit read, wrote and synced the whole program. */
+function placed(sys: System, from: string, to: string, immutable: bool): Ran {
+    const temporary = `${to}.placed-${hexEncode(sys.randomBytes(6)!)}`;
+    match (sys.directory(Path.dirname(from))) { Result.err(error) => {} Result.ok(source) => {
+        match (sys.directory(Path.dirname(to))) { Result.err(error) => {} Result.ok(target) => {
+            const cloned = source.cloneFile(Path.basename(from), target, Path.basename(temporary), immutable);
+            target.close();
+            if (cloned.isOk()) {
+                source.close();
+                const moved = move(sys, temporary, to);
+                if (moved.code === 0) { return moved; }
+                remove(sys, temporary);
+                return copiedInPlace(sys, from, to);
+            }
+        }}
+        source.close();
+    }}
+    return copiedInPlace(sys, from, to);
+}
+/** Builds a prebuilt folder in WORK: the compiler with the projected SDK interfaces beside it, and every SDK
+ * module compiled to one object of the archive. */
+/** The modules of sdk/package.json: their NAMES and PATHS, in its order. */
+export type SDKModules = {names: Vec<string>; paths: Vec<string>;};
+export function sdkModules(sys: System, env: Env): SDKModules {
+    let names: Vec<string>= []; let paths: Vec<string>= [];
+    const modules = readManifest(sys, `${env.root}/sdk`).field("gizlang").get("modules");
+    if (modules !== undefined) {
+        match (modules) {
+            Json.object(keys, values) => {
+                names = keys;
+                for (const value of values) { paths.push(value.field("path").text()); }
+            }
+            Json.null() => {}
+            Json.boolean(b) => {}
+            Json.number(n) => {}
+            Json.string(s) => {}
+            Json.array(a) => {}
+        }
+    }
+    return {names: names, paths: paths};
+}
+/** The file of each SDK module by its name (`gizlang:NAME`): sdk/ and the path sdk/package.json gives it. */
+export function sdkFiles(sys: System, env: Env): Map<string, string> {
+    const sdk = sdkModules(sys, env); let out = new Map<string, string>();
+    for (const i of range(0, sdk.names.length)) {
+        const key = sdk.names[i];
+        if (key.startsWith("_gizlang_sdk_")) { out.set(key.slice(13, key.length), `${env.root}/sdk/${sdk.paths[i]}`); }
+    }
+    return out;
+}
+/** One module's interface (or IR) in a bundle of them, as bytes: the SDK's 110 MB of IR made strings and back again. */
+export type FramedInterface = {name: string; body: bytes;};
+/** The interfaces of BUNDLE, as --interface-module-package and --sdk-interface-package write them (compiler/sdk.giz
+ * libraryInterfaces): the module name, the byte length and the interface, each on its own line. */
+export function framedInterfaces(bundle: bytes): Result<Vec<FramedInterface>, string> {
+    let found: Vec<FramedInterface>= []; let at = 0;
+    while (at < bundle.length) {
+        const nameEnd = bundle.indexOf(utf8("\n"), at);
+        if (nameEnd < 0) { return Result.err("invalid library interface bundle"); }
+        const sizeEnd = bundle.indexOf(utf8("\n"), nameEnd + 1);
+        if (sizeEnd < 0) { return Result.err("invalid library interface bundle"); }
+        const size = parseI64(`${bundle.slice(nameEnd+1,sizeEnd)}`).valueOr(-1);
+        if (size < 0 || sizeEnd + 1 + size > bundle.length) { return Result.err("invalid library interface bundle"); }
+        found.push({name: `${bundle.slice(at,nameEnd)}`, body: bundle.slice(sizeEnd + 1, sizeEnd + 1 + size)});
+        at = sizeEnd + 2 + size;
+    }
+    return Result.ok(found);
+}
+/** What moduleObjects compiles a module with: BACKEND for its parts, and the ELF LINKER and OBJCOPY that join them
+ * ("" when the target is not ELF or they are missing: the module then compiles whole), at LEVEL: "-O2" (ThinLTO parts) or a
+ * faster one. LOCALIZE: the joined object's hidden symbols become local (objcopy), for a static link beside other objects. */
+export type ModuleTools = {
+    backend: PartBackend;
+    linker: string;
+    objcopy: string;
+    thinCache: string;
+    level: string;
+    localize: bool;
+};
+/** One module's IR and the store path of its object. */
+export type ModuleObject = {ir: string; object: string;};
+/** Compiles each missing OBJECT from its IR at tools.level with FLAGS. A large module (an SDK module is up to 21 MB of IR)
+ * compiles as ThinLTO parts (partObjects), joined by the linker into one relocatable object; the symbols that the
+ * split made global are made local again, so each module keeps its own internal helpers. One clang compiled the
+ * largest module for minutes (221 s under load, 2026-10-13), the critical path of a cold build; split, it takes
+ * about a third of that on 8 cores, and an edit compiles only its changed parts again. */
+export function moduleObjects(
+    sys: System, env: Env, tools: ModuleTools, flags: Vec<string>, modules: Vec<ModuleObject>
+): Ran {
+    let small: Vec<ToolCommand>= []; let large: Vec<ModuleObject>= []; let whole: Vec<ToolCommand>= [];
+    for (const item of modules) {
+        if (sys.exists(item.object)) { touch(sys, item.object); continue; }
+        const size = sys.info(item.ir)!.size;
+        if (tools.linker !== "" && tools.objcopy !== "" && size > OPTIMIZED_PART_IR_BYTES) {
+            large.push(item);
+            continue;
+        }
+        const temporary = unique(sys, env, "module-object");
+        let args = [tools.level, "-w"];
+        for (const flag of flags) { args.push(flag); }
+        for (const word of ["-c", "-x", "ir", item.ir, "-o", `${temporary}.tmp`]) { args.push(word); }
+        const command: ToolCommand = {
+            program: tools.backend.clang, output: temporary, destination: item.object, args: args
+        };
+        // Without a part linker (Mach-O, wasm) a large module compiles whole, about 30 bytes per IR byte (gizdb: 6.7 GB): several at once
+        // ran the macOS release build out of its 16 GB (2026-10-14), so they run one after another.
+        if (size > WHOLE_IR_BYTES) { whole.push(command); } else { small.push(command); }
+    }
+    // The small modules and each large one run at once. One after another, the largest modules set the time of a
+    // cold build while most cores waited.
+    makeFolders(sys, tools.thinCache);
+    let tasks: Vec<Task.Task<Ran>>= []; const smallCommands = small;
+    tasks.push(Task.spawn((): Ran => { return runTools(sys, tools.backend.jobs, smallCommands); }));
+    const wholeCommands = whole; tasks.push(Task.spawn((): Ran => { return runTools(sys, 1, wholeCommands); }));
+    for (const each of large) {
+        const item = each;
+        tasks.push(Task.spawn((): Ran => { return joinedObject(sys, env, tools, flags, item); }));
+    }
+    let failed = Ran(0, "", "");
+    for (const task of tasks) {
+        match (Task.join(task)) {
+            Result.ok(ran) => { if (ran.code !== 0 && failed.code === 0) { failed = ran; } }
+            Result.err(fault) => {
+                if (failed.code === 0) { failed = Ran(1, "", "gizlang: a module object task failed\n"); }
+            }
+        }
+    }
+    return failed;
+}
+/** The link arguments that name OBJECTS. A release links one object per function (17,402 for gizdb; a toolchain library
+ * unit joined 11,525 and its ld.lld failed with "argument list too long"): past 1,000 they go in a response
+ * file in WORK, which clang and lld both read. */
+export function objectArguments(sys: System, work: string, objects: Vec<string>): Vec<string> {
+    if (objects.length <= 1000) { return objects; }
+    writePath(sys, `${work}/objects.rsp`, utf8(`${objects.join("\n")}\n`)); return [`@${work}/objects.rsp`];
+}
+/** One large module compiled as ThinLTO parts and joined into ITEM.object (moduleObjects). */
+function joinedObject(sys: System, env: Env, tools: ModuleTools, flags: Vec<string>, item: ModuleObject): Ran {
+    const work = unique(sys, env, "module-parts"); makeFolders(sys, work);
+    const parts = partObjects(
+        sys, env, item.ir, undefined, work, {...tools.backend, flags: flags}, tools.level, tools.level === "-O2", false
+    );
+    match (parts) { Result.err(error) => { remove(sys, work); return error; } Result.ok(found) => {} }
+    const temporary = unique(sys, env, "module-object");
+    // --threads too: without it lld threads on every core of the host (2205 % on a shared server, which serves production, 2026-10-14).
+    let args = [
+        "-r",
+        `--threads=${slotCores(sys)}`,
+        `--thinlto-jobs=${slotCores(sys)}`,
+        `--thinlto-cache-dir=${tools.thinCache}${INLINE_CACHE}`,
+        "-mllvm",
+        INLINE_THRESHOLD,
+        "-mllvm",
+        INLINE_COLD
+    ];
+    // A relocatable link takes the relocation model from the bitcode, and IR compiled by clang -x ir has none: the
+    // joined object was static code and a shared link refused it.
+    if (flags.join(" ").includes("-fPIC")) { args.push("-mllvm"); args.push("-relocation-model=pic"); }
+    for (const word of objectArguments(sys, work, parts!.objects)) { args.push(word); }
+    args.push("-o");
+    args.push(temporary);
+    let joined = call(sys, tools.linker, args);
+    if (joined.code === 0 && tools.localize) { joined = call(sys, tools.objcopy, ["--localize-hidden", temporary]); }
+    if (joined.code === 0) { joined = move(sys, temporary, item.object); }
+    remove(sys, work); if (joined.code !== 0) { remove(sys, temporary); }
+    return joined;
+}
+/** Ends each ThinLTO cache folder: LLVM's cache key leaves out -mllvm options, and an old folder gives old inlining. */
+export const INLINE_CACHE = "-inline325-hot";

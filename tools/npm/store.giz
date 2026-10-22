@@ -1,0 +1,553 @@
+// Package sources: Subresource Integrity, the content-addressed source store,
+// the bounded registry fetcher and the install of a lockfile into
+// node_modules. The store keeps each tarball once, named by its sha512, and
+// checks the bytes again on each read. A fetcher sends one request at a
+// time, at most one each `interval` milliseconds (an install runs INSTALL_LANES), and waits as long as a 429
+// response asks (npm's registry terms ask clients to limit their rate).
+import {System, Dir, IoError, spawnOptions} from "gizlang:system";
+import {sha256, sha512, digest as namedDigest} from "gizlang:crypto";
+import {base64Encode, base64Decode, hexEncode, parseI64} from "gizlang:text";
+import * as Http from "gizlang:http";
+import * as TLS from "gizlang:tls";
+import * as Task from "gizlang:task";
+import * as Path from "gizlang:path";
+import {gunzip, untar, TarMember} from "gizlang:compress";
+import {Files, Lockfile, Locked, tarballUrl} from "./resolve.giz";
+import {CompiledRegistry, PackageStore, packageStore, checkRevocations, unitName} from "./cache.giz";
+
+/** The npm registry. */
+export const REGISTRY = "https://registry.npmjs.org";
+/** Files on the disk of `sys`. */
+export function diskFiles(sys: System): Files {
+    return Files(
+        (path: string): string => {
+            match (sys.realPath(path)) {
+                Result.err(e) => { return ""; }
+                Result.ok(real) => {
+                    if (real === "/") { return "directory"; }
+                    match (sys.directory(Path.dirname(real))) {
+                        Result.err(e) => { return ""; }
+                        Result.ok(dir) => {
+                            const info = dir.info(Path.basename(real));
+                            dir.close();
+                            match (info) {
+                                Result.ok(i) => {
+                                    if (i.kind === "file" || i.kind === "directory") { return i.kind; }
+                                    return "";
+                                }
+                                Result.err(e) => { return ""; }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        (path: string): Option<string> => {
+            match (sys.realPath(path)) {
+                Result.err(e) => { return undefined; }
+                Result.ok(real) => {
+                    match (sys.directory(Path.dirname(real))) {
+                        Result.err(e) => { return undefined; }
+                        Result.ok(dir) => {
+                            const data = dir.readFile(Path.basename(real));
+                            dir.close();
+                            match (data) {
+                                Result.ok(d) => { if (d.isUtf8(0, d.length)) { return string(d); } return undefined; }
+                                Result.err(e) => { return undefined; }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        (path: string): string => { return sys.realPath(path).valueOr(path); });
+}
+/** The least time between two registry requests, in milliseconds. */
+export const INTERVAL_MS = 100;
+/** The largest tarball and the largest unpacked package, in bytes. */
+export const MOST_TARBALL_BYTES = 268435456;
+export const MOST_PACKAGE_BYTES = 1073741824;
+const MOST_REDIRECTS = 3;
+const MOST_RETRIES = 3;
+const MOST_RETRY_WAIT_MS = 60000;
+
+/** One hash of an integrity string: "sha512", "sha256" or "sha1", and the digest. */
+export type Integrity = { algorithm: string; digest: bytes; };
+/** The strongest supported hash of an SRI string ("sha512-BASE64 ..."). sha1
+ * counts only when nothing stronger is given: packages published before npm 5
+ * have only it, and npm installs them by it. md5 alone is refused. */
+export function integrity(sri: string): Result<Integrity, string> {
+    let best: Option<Integrity> = undefined;
+    for (const part of sri.trim().split(" ")) {
+        const dash = part.indexOf("-");
+        if (dash <= 0) { continue; }
+        const algorithm = part.slice(0, dash);
+        let value = part.slice(dash + 1, part.length);
+        const q = value.indexOf("?"); if (q >= 0) { value = value.slice(0, q); }
+        let width = 0;
+        if (algorithm === "sha512") {
+            width = 64;
+        } else if (algorithm === "sha256") {
+            width = 32;
+        } else if (algorithm === "sha1") {
+            width = 20;
+        } else {
+            continue;
+        }
+        match (base64Decode(value)) {
+            Option.none() => { return Result.err(`integrity ${part} is not Base64`); }
+            Option.some(digest) => {
+                if (digest.length !== width) { return Result.err(`integrity ${part} has the wrong length`); }
+                if (best === undefined || strength(algorithm) > strength(best!.algorithm)) {
+                    best = Integrity(algorithm, digest);
+                }
+            }
+        }
+    }
+    match (best) {
+        Option.some(i) => { return Result.ok(i); }
+        Option.none() => { return Result.err(`integrity "${sri}" has no sha512, sha256 or sha1 hash`); }
+    }
+}
+function strength(algorithm: string): i64 {
+    if (algorithm === "sha512") { return 3; }
+    if (algorithm === "sha256") { return 2; }
+    return 1;
+}
+/** Whether `data` has this hash. */
+export function Integrity.matches(self: Integrity, data: bytes): bool {
+    if (self.algorithm === "sha512") { return sha512(data) === self.digest; }
+    if (self.algorithm === "sha1") {
+        match (namedDigest("sha1", data)) {
+            Option.some(d) => { return d === self.digest; }
+            Option.none() => { return false; }
+        }
+    }
+    return sha256(data) === self.digest;
+}
+/** The SRI text: "sha512-BASE64". */
+export function Integrity.text(self: Integrity): string { return `${self.algorithm}-${base64Encode(self.digest)}`; }
+/** The SRI of `data` with sha512. */
+export function integrityOf(data: bytes): Integrity { return Integrity("sha512", sha512(data)); }
+
+/** The content-addressed source store below `root` (CACHE/sources): one file
+ * ALGORITHM/XX/HEX.tgz for each tarball. */
+export type SourceStore = { root: string; };
+export function sourceStore(cache: string): SourceStore { return SourceStore(`${cache}/sources`); }
+/** The store path of a tarball, relative to the root. */
+export function SourceStore.name(self: SourceStore, i: Integrity): string {
+    const hex = hexEncode(i.digest);
+    return `${i.algorithm}/${hex.slice(0, 2)}/${hex}.tgz`;
+}
+/** The tarball of `i` when the store has it. A stored file whose bytes do not
+ * match is an error, never a hit. */
+export function SourceStore.get(self: SourceStore, sys: System, i: Integrity): Result<Option<bytes>, string> {
+    const name = self.name(i);
+    match (sys.directory(self.root)) {
+        Result.err(e) => { return Result.ok(undefined); }
+        Result.ok(dir) => {
+            const data = dir.readBounded(name, MOST_TARBALL_BYTES); dir.close();
+            match (data) {
+                Result.err(e) => { return Result.ok(undefined); }
+                Result.ok(d) => {
+                    if (!i.matches(d)) {
+                        return Result.err(`stored tarball ${self.root}/${name} does not match its integrity`);
+                    }
+                    return Result.ok(d);
+                }
+            }
+        }
+    }
+}
+/** Store `data` under `i`, after a check that it matches. The write is atomic. */
+export function SourceStore.put(self: SourceStore, sys: System, i: Integrity, data: bytes): Result<bool, string> {
+    if (!i.matches(data)) { return Result.err(`tarball does not match ${i.text()}`); }
+    const name = self.name(i);
+    match (sys.makeDirectories(`${self.root}/${Path.dirname(name)}`)) {
+        Result.ok(b) => {}
+        Result.err(e) => { return Result.err(`cannot make ${self.root}: ${e.message()}`); }
+    }
+    match (sys.directory(`${self.root}/${Path.dirname(name)}`)) {
+        Result.err(e) => { return Result.err(`cannot open ${self.root}: ${e.message()}`); }
+        Result.ok(dir) => {
+            const written = dir.replaceFile(Path.basename(name), data);
+            dir.close();
+            match (written) {
+                Result.ok(n) => { return Result.ok(true); }
+                Result.err(e) => { return Result.err(`cannot write ${name}: ${e.message()}`); }
+            }
+        }
+    }
+}
+
+/** The registry client state: the time of the last request and the counts. */
+/** `pool` keeps the connections to the registry open between requests (install sets one): a new TLS connection per
+ * tarball cost a handshake each. */
+export type Fetcher = { interval: i64; last: i64; requests: i64; bytes: i64; agent: string; pool: Option<Http.Pool>; };
+export function fetcher(interval: i64): Fetcher {
+    return Fetcher(interval, 0, 0, 0, "gizlang (+https://gizstack.com)", undefined);
+}
+function retryAfter(headers: Vec<Http.Header>): i64 {
+    match (Http.header(headers, "retry-after")) {
+        Option.none() => { return 1000; }
+        Option.some(text) => {
+            match (parseI64(text.trim())) {
+                IntegerParse.ok(n) => {
+                    if (n < 0) { return 1000; }
+                    if (n * 1000 > MOST_RETRY_WAIT_MS) { return MOST_RETRY_WAIT_MS; }
+                    return n * 1000;
+                }
+                IntegerParse.invalid(p) => { return 1000; }
+                IntegerParse.overflow(p) => { return MOST_RETRY_WAIT_MS; }
+            }
+        }
+    }
+}
+/** One response: its status, its Location and Retry-After, and the body of a 200. */
+type Reply = { status: i64; location: string; wait: i64; body: bytes; };
+function opened(
+    sys: System, pool: Option<Http.Pool>, u: Http.Url, request: Http.Request
+): Result<Http.Incoming, Http.HttpError> {
+    match (pool) {
+        Option.some(p) => { return p.open(Http.Origin(u.secure, u.host, u.port), request); }
+        Option.none() => { return TLS.openUrl(sys, u, request); }
+    }
+}
+function exchange(
+    sys: System, pool: Option<Http.Pool>, u: Http.Url, headers: Vec<Http.Header>, most: i64
+): Result<Reply, string> {
+    match (opened(sys, pool, u, Http.Request("GET", u.target, headers, b""))) {
+        Result.err(e) => { return Result.err(`GET ${u.text()}: ${e.message}`); }
+        Result.ok(opened) => {
+            let incoming = opened;
+            const status = incoming.status;
+            if (status !== Http.STATUS_OK) {
+                const location = Http.header(incoming.headers, "location") ?? "";
+                const wait = retryAfter(incoming.headers);
+                incoming.close();
+                return Result.ok(Reply(status, location, wait, b""));
+            }
+            let body = b"";
+            while (true) {
+                match (incoming.next()) {
+                    Result.err(e) => { incoming.close(); return Result.err(`GET ${u.text()}: ${e.message}`); }
+                    Result.ok(piece) => {
+                        match (piece) {
+                            Option.none() => { incoming.close(); return Result.ok(Reply(status, "", 0, body)); }
+                            Option.some(data) => {
+                                if (body.length + data.length > most) {
+                                    incoming.close();
+                                    return Result.err(`GET ${u.text()}: body is larger than ${most} bytes`);
+                                }
+                                body += data;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+/** GET `url` over HTTPS, at most `most` bytes. Waits for the interval
+ * first. Follows up to three redirects to HTTPS. Waits and asks again when
+ * the server answers 429 or 503, up to three times, as long as Retry-After
+ * asks (at most a minute). */
+export function Fetcher.get(self: mut Fetcher, sys: System, url: string, most: i64): Result<bytes, string> {
+    let at = url; let redirects = 0; let retries = 0;
+    while (true) {
+        const parsed = Http.url(at);
+        if (parsed === undefined || !parsed.secure) { return Result.err(`refused: not an https URL: ${at}`); }
+        const u = parsed;
+        const wait = self.last + self.interval - Task.now();
+        if (wait > 0) { Task.sleep(wait); }
+        self.last = Task.now(); self.requests += 1;
+        const reply = try exchange(
+            sys, self.pool, u, [Http.Header("user-agent", self.agent), Http.Header("accept", "*/*")], most
+        );
+        if (reply.status === Http.STATUS_OK) { self.bytes += reply.body.length; return Result.ok(reply.body); }
+        if (
+            (reply.status === Http.STATUS_TOO_MANY_REQUESTS || reply.status === Http.STATUS_SERVICE_UNAVAILABLE)
+                && retries < MOST_RETRIES
+        ) {
+            retries += 1; Task.sleep(reply.wait); continue;
+        }
+        if (reply.status >= 300 && reply.status < 400 && reply.location !== "" && redirects < MOST_REDIRECTS) {
+            const next = u.resolve(reply.location);
+            if (next === undefined) { return Result.err(`GET ${at}: bad redirect ${reply.location}`); }
+            redirects += 1; at = next.text(); continue;
+        }
+        return Result.err(`GET ${at}: status ${reply.status}`);
+    }
+}
+
+/** The tarball of `p`: from the store, else from its `resolved` URL (or the
+ * registry's tarball URL), checked against its integrity and then stored. */
+export function source(
+    sys: System, f: mut Fetcher, store: SourceStore, p: Locked, registry: string
+): Result<bytes, string> {
+    if (p.kind !== "registry") {
+        return Result.err(`${p.name}@${p.version} is a ${p.kind} package, not a registry tarball`);
+    }
+    const i = try integrity(p.integrity);
+    match (try store.get(sys, i)) { Option.some(data) => { return Result.ok(data); } Option.none() => {} }
+    let url = p.resolved;
+    if (url === "") { url = tarballUrl(registry, p.name, p.version); }
+    const data = try f.get(sys, url, MOST_TARBALL_BYTES);
+    if (!i.matches(data)) {
+        return Result.err(`${p.name}@${p.version}: tarball from ${url} does not match ${i.text()}`);
+    }
+    try store.put(sys, i, data);
+    return Result.ok(data);
+}
+
+/** A file of an unpacked package: its path in the package, its mode and data. */
+export type PackageFile = { path: string; mode: i64; data: bytes; };
+/** The files of a package tarball, with the first path part ("package/")
+ * removed, as npm unpacks it. Links and other kinds are left out, as npm
+ * leaves them out. A path that leaves the package is refused. */
+export function unpack(tarball: bytes): Result<Vec<PackageFile>, string> {
+    let tar = b"";
+    match (gunzip(tarball, MOST_PACKAGE_BYTES)) {
+        Result.ok(data) => { tar = data; }
+        Result.err(e) => { return Result.err(`package tarball: ${e.message}`); }
+    }
+    let entries: Vec<TarMember> = [];
+    match (untar(tar, MOST_PACKAGE_BYTES)) {
+        Result.ok(found) => { entries = found; }
+        Result.err(e) => { return Result.err(`package tarball: ${e.message}`); }
+    }
+    let out: Vec<PackageFile> = [];
+    for (const e of entries) {
+        if (e.kind !== "file") { continue; }
+        const slash = e.path.indexOf("/");
+        if (slash < 0) { continue; }
+        const path = e.path.slice(slash + 1, e.path.length);
+        if (path === "" || Path.isAbsolute(path) || path.includes("\\")) {
+            return Result.err(`tarball path ${e.path} is not a package path`);
+        }
+        // A "." part and an empty part ("a//b") name the same folder: npm drops them (a dev dependency of semver 7.8.5
+        // packs package/./dist/index.js, object-inspect 1.13.4 packs package/lib//breadth.js).
+        let parts: Vec<string> = [];
+        for (const part of path.split("/")) {
+            if (part === "..") { return Result.err(`tarball path ${e.path} is not a package path`); }
+            if (part !== "." && part !== "") { parts.push(part); }
+        }
+        if (parts.length === 0) { return Result.err(`tarball path ${e.path} is not a package path`); }
+        out.push(PackageFile(parts.join("/"), e.mode, e.data));
+    }
+    return Result.ok(out);
+}
+/** PATH below DIR, folder by folder, without a sync (install: node_modules is rebuilt from the lockfile). Through
+ * Dir.makeDirectories, which syncs each folder it passes, each file of an install cost a directory fsync. */
+function folder(dir: Dir, path: string): Result<bool, IoError> {
+    let at = "";
+    for (const part of path.split("/")) {
+        if (at !== "") { at += "/"; }
+        at += part;
+        match (dir.makeDir(at)) {
+            Result.ok(b) => {}
+            Result.err(e) => {
+                const found = try dir.info(at);
+                if (found.kind !== "directory") { return Result.err(e); }
+            }
+        }
+    }
+    return Result.ok(true);
+}
+/** File F at PATH below DIR; MADE holds the folders made for this package so far. */
+function write(dir: Dir, path: string, f: PackageFile, made: mut Map<string, bool>): Result<bool, IoError> {
+    const parent = Path.dirname(path);
+    if (parent !== "." && !made.has(parent)) { try folder(dir, parent); made.set(parent, true); }
+    // A later entry of the same path replaces the earlier one, as tar does.
+    try dir.writeFile(path, f.data);
+    let mode = 420; if ((f.mode & 73) !== 0) { mode = 493; }
+    try dir.setMode(path, mode);
+    return Result.ok(true);
+}
+/** The symbolic link of a project folder (a `file:` dependency or a workspace), relative, as npm makes it. */
+function link(sys: System, project: string, p: Locked): Result<bool, string> {
+    if (
+        !p.path.startsWith("node_modules/")
+            || p.path.includes("..")
+            || p.resolved === ""
+            || Path.isAbsolute(p.resolved)
+            || p.resolved.startsWith("..")
+    ) {
+        return Result.err(`${p.name} is not a link inside the project`);
+    }
+    const parent = Path.dirname(p.path);
+    match (sys.makeDirectories(`${project}/${parent}`)) {
+        Result.ok(b) => {}
+        Result.err(e) => { return Result.err(`cannot make ${parent}: ${e.message()}`); }
+    }
+    match (sys.directory(`${project}/${parent}`)) {
+        Result.err(e) => { return Result.err(`cannot open ${parent}: ${e.message()}`); }
+        Result.ok(dir) => {
+            const name = Path.basename(p.path);
+            void dir.remove(name);
+            const made = dir.makeLink(name, Path.relative(parent, p.resolved)); dir.close();
+            match (made) {
+                Result.ok(b) => { return Result.ok(true); }
+                Result.err(e) => { return Result.err(`cannot link ${p.path}: ${e.message()}`); }
+            }
+        }
+    }
+}
+/** Install the registry packages of `lock` into `project` (its node_modules
+ * folders), each from the store or the registry, and its links. A folder that exists is
+ * replaced file by file. An optional package for another platform (its os, cpu
+ * or libc) is left out, as npm leaves it out. Gives the count of packages.
+ * INSTALL_LANES packages at once, over one pool of registry connections. Files are
+ * plain writes: node_modules is rebuilt from the lockfile, and npm and bun do not
+ * sync it either; the source store's tarballs stay durable (SourceStore.put). */
+export function install<R extends CompiledRegistry>(
+    sys: System,
+    project: string,
+    lock: Lockfile,
+    f: mut Fetcher,
+    store: SourceStore,
+    registry: string,
+    units: R,
+    trusted: Vec<string>
+): Result<i64, string> {
+    // Revocations act only on compiled units in the machine store, and obtain() checks before any fetch, so a
+    // store without units has nothing to evict: a source install must not wait on the unit registry.
+    const compiled = packageStore(Path.dirname(store.root));
+    if (holdsUnits(sys, compiled)) { try checkRevocations(sys, compiled, units, trusted, true); }
+    const here = hostOf(sys);
+    let count = 0;
+    let work: Vec<Locked> = [];
+    for (const p of lock.packages) {
+        if (p.kind === "link") { try link(sys, project, p); count += 1; continue; }
+        if (p.kind !== "registry") { continue; }
+        if (p.path === "" || !p.path.startsWith("node_modules/") || p.path.includes("..")) {
+            return Result.err(p.name + " has no node_modules install path");
+        }
+        if (p.optional && !fits(p, here)) { continue; }
+        work.push(p);
+    }
+    // A pool made here is closed here: parked connections left open fail the program's exit (IO_BUSY).
+    const made = !f.pool.isSome();
+    if (made) { f.pool = Option.some(TLS.pool(sys, Http.poolDefaults())); }
+    const jobs = work; const base = f;
+    const next = Task.atomic(0); const failed = Task.atomic(0);
+    let lanes: Vec<Task.Task<Lane>> = [];
+    let width = INSTALL_LANES; if (width > jobs.length) { width = jobs.length; }
+    for (const lane of range(0, width)) {
+        lanes.push(Task.spawn((): Lane => {
+            let mine = base; mine.requests = 0; mine.bytes = 0;
+            let error = "";
+            while (failed.load() === 0) {
+                const index = next.fetchAdd(1); if (index >= jobs.length) { break; }
+                match (unpacked(sys, project, mine, store, jobs[index], registry)) {
+                    Result.ok(b) => {}
+                    Result.err(e) => { error = e; failed.store(1); }
+                }
+            }
+            return Lane(mine.requests, mine.bytes, error);
+        }));
+    }
+    let error = "";
+    for (const lane of lanes) {
+        match (Task.join(lane)) {
+            Result.ok(l) => {
+                f.requests += l.requests;
+                f.bytes += l.bytes;
+                if (error === "" && l.error !== "") { error = l.error; }
+            }
+            Result.err(fault) => { if (error === "") { error = "an install lane faulted"; } }
+        }
+    }
+    if (made) { f.pool.unwrap().close(); f.pool = Option.none<Http.Pool>(); }
+    if (error !== "") { return Result.err(error); }
+    return Result.ok(count + jobs.length);
+}
+/** Packages installed at once. */
+const INSTALL_LANES = 8;
+type Lane = { requests: i64; bytes: i64; error: string; };
+/** Package P from the store or the registry, unpacked into its folder below PROJECT. */
+function unpacked(
+    sys: System, project: string, f: mut Fetcher, store: SourceStore, p: Locked, registry: string
+): Result<bool, string> {
+    const data = try source(sys, f, store, p, registry);
+    let files: Vec<PackageFile> = [];
+    match (unpack(data)) {
+        Result.ok(found) => { files = found; }
+        Result.err(e) => { return Result.err(`${p.name}@${p.version}: ${e}`); }
+    }
+    match (sys.directory(project)) {
+        Result.err(e) => { return Result.err(`cannot open ${project}: ${e.message()}`); }
+        Result.ok(root) => {
+            const made = folder(root, p.path);
+            root.close();
+            match (made) {
+                Result.ok(b) => {}
+                Result.err(e) => { return Result.err(`cannot make ${p.path}: ${e.message()}`); }
+            }
+        }
+    }
+    match (sys.directory(`${project}/${p.path}`)) {
+        Result.err(e) => { return Result.err(`cannot open ${p.path}: ${e.message()}`); }
+        Result.ok(dir) => {
+            let made = new Map<string, bool>();
+            for (const file of files) {
+                match (write(dir, file.path, file, made)) {
+                    Result.ok(b) => {}
+                    Result.err(e) => {
+                        dir.close();
+                        return Result.err(`cannot write ${p.path}/${file.path}: ${e.message()}`);
+                    }
+                }
+            }
+            dir.close();
+        }
+    }
+    return Result.ok(true);
+}
+/** The platform npm names for this machine: os (linux, darwin), cpu (x64, arm64) and libc (glibc, musl; "" off Linux). */
+export type Host = { os: string; cpu: string; libc: string; };
+export function hostOf(sys: System): Host {
+    let os = ""; let cpu = "";
+    match (sys.runWith("uname", ["-s", "-m"], spawnOptions(), undefined)) {
+        Result.ok(ran) => {
+            const words = string(ran.stdout).trim().split(" ");
+            if (words.length === 2) {
+                os = words[0].toLowerCase();
+                cpu = words[1];
+                if (cpu === "x86_64" || cpu === "amd64") { cpu = "x64"; } else if (cpu === "aarch64") { cpu = "arm64"; }
+            }
+        }
+        Result.err(e) => {}
+    }
+    let libc = "";
+    if (os === "linux") {
+        libc = "glibc";
+        for (const name of ["/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"]) {
+            if (sys.files().unwrap().exists(name)) { libc = "musl"; }
+        }
+    }
+    return Host(os, cpu, libc);
+}
+/** Whether package P runs on H: each of its lists is empty, names H's value, or only excludes others ("!x"). An
+ * unknown host value fits every list. */
+export function fits(p: Locked, h: Host): bool {
+    return listed(p.os, h.os) && listed(p.cpu, h.cpu) && listed(p.libc, h.libc);
+}
+function listed(list: Vec<string>, value: string): bool {
+    if (list.length === 0 || value === "") { return true; }
+    let positive = false;
+    for (const item of list) {
+        if (item === `!${value}`) { return false; }
+        if (!item.startsWith("!")) { positive = true; if (item === value) { return true; } }
+    }
+    return !positive;
+}
+/** Whether the compiled store holds any unit (a folder named by a unit key). */
+function holdsUnits(sys: System, compiled: PackageStore): bool {
+    const opened = sys.directory(compiled.root);
+    if (!opened.isOk()) { return false; }
+    const dir = opened.unwrap(); const names = dir.list(""); dir.close();
+    if (!names.isOk()) { return false; }
+    for (const name of names.unwrap()) { if (unitName(name)) { return true; } }
+    return false;
+}

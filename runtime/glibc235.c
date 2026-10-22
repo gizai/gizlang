@@ -1,0 +1,45 @@
+/* Linked into every program (tools/cli/common.giz targetRuntime, bin/gizstack TARGET_CHECK),
+ * so it runs on glibc 2.35 and later. glibc 2.38's headers
+ * turn strtol, strtoll, strtoul, sscanf and fscanf into __isoc23_* symbols
+ * whenever _GNU_SOURCE is defined, which the runtime and libuv need, and no
+ * flag undoes that. These definitions satisfy those references with the
+ * functions every glibc has: this file is compiled without _GNU_SOURCE, so its
+ * calls are not redirected (each would otherwise call itself). The only
+ * difference is C23's 0b prefix in the base-0 and %i forms, which the runtime
+ * never parses. tools/levels checks the binary needs no symbol of glibc 2.36+. */
+#undef _GNU_SOURCE
+#undef _ISOC2X_SOURCE
+#undef _DEFAULT_SOURCE
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#if defined(__GLIBC__) && __STDC_VERSION__ <= 201710L
+long __isoc23_strtol(const char *text, char **end, int base) { return strtol(text, end, base); }
+long long __isoc23_strtoll(const char *text, char **end, int base) { return strtoll(text, end, base); }
+unsigned long __isoc23_strtoul(const char *text, char **end, int base) { return strtoul(text, end, base); }
+unsigned long long __isoc23_strtoull(const char *text, char **end, int base) { return strtoull(text, end, base); }
+int __isoc23_sscanf(const char *text, const char *format, ...) {
+    va_list values;
+    va_start(values, format);
+    int read = vsscanf(text, format, values);
+    va_end(values);
+    return read;
+}
+int __isoc23_fscanf(FILE *stream, const char *format, ...) {
+    va_list values;
+    va_start(values, format);
+    int read = vfscanf(stream, format, values);
+    va_end(values);
+    return read;
+}
+#endif
+
+#ifdef _WIN32
+#include <stdint.h>
+/* Windows: the thread's marked bytes live in the program, which generated code reads and writes directly
+ * (compiler/ownership.giz). A thread-local variable cannot be imported from a DLL, so the runtime DLL reaches it
+ * through this exported address (memory.h gizlang_win32_marked); without it the DLL could not settle shares. */
+__thread int64_t gizlang_marked_bytes;
+__declspec(dllexport) int64_t *gizlang_marked_bytes_address(void) { return &gizlang_marked_bytes; }
+#endif

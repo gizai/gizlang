@@ -1,0 +1,44 @@
+# Install GizStack on Windows: irm https://gizstack.com/install.ps1 | iex
+# The same steps as https://gizstack.com/install: download the official
+# installer from its content address, check its SHA-256 against that address
+# and run it. The installer verifies the release signature and every file hash.
+# Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
+#   NO_MODIFY_PATH.
+& {
+	$ErrorActionPreference = 'Stop'
+	$Site = 'https://gizstack.com'
+	# Published Windows installers: target, version, installer SHA-256.
+	$Releases = @'
+@RELEASES@
+'@ -split "`n" | Where-Object { $_.Trim() -ne '' }
+	# throw, not exit: under irm | iex, exit would close the terminal.
+	function Fail($Message) { throw "@COMMAND@-install: $Message" }
+	$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+	$Target = "$Arch-pc-windows-gnu"
+	$Wanted = "$env:@VARIABLES@_VERSION"
+	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
+	if (-not $Row) { Fail "no GizStack release for $Target $Wanted. Supported platforms: $Site/download" }
+	$Version = $Row[1]; $Digest = $Row[2]
+	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
+	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
+	New-Item -ItemType Directory -Path $Work | Out-Null
+	try {
+		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
+		Write-Host "Downloading the GizStack $Version installer for $Target"
+		Invoke-WebRequest -UseBasicParsing -Uri "$Site/objects/sha256/$Digest" -OutFile $Installer
+		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
+		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
+		& $Installer --root $Root
+		if ($LASTEXITCODE -ne 0) { Fail 'the installer failed; the previous version, if any, stays active' }
+	} finally { Remove-Item -Recurse -Force $Work }
+	$Bin = Join-Path $Root 'bin'
+	if (-not $env:NO_MODIFY_PATH) {
+		$UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+		if (($UserPath -split ';') -notcontains $Bin) { [Environment]::SetEnvironmentVariable('Path', "$Bin;$UserPath", 'User'); Write-Host "Added $Bin to your user PATH. Open a new terminal." }
+	}
+	$env:Path = "$Bin;$env:Path"
+	& (Join-Path $Bin '@COMMAND@.exe') --version
+	Write-Host ''
+	Write-Host 'Next:  @COMMAND@ init hello; cd hello; @COMMAND@ run main.giz'
+	Write-Host "Docs:  $Site/docs/start"
+}

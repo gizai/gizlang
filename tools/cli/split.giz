@@ -1,0 +1,393 @@
+// Split one LLVM module from the Gizlang compiler into units that compile
+// separately (units.giz, a live generation). A function after a line
+// `; gizlang-unit: N` goes to unit N (compiler/units.giz assigns them and
+// keys them); other functions (helpers, entries) go to the base unit and
+// globals to the data unit, unless they follow such a line (they are then
+// unit N's, as its frame names and live cells are). Every unit gets the module's type definitions and
+// declarations of what it references from other units, in first-use order,
+// so an unchanged unit is byte-identical. Internal and private symbols become
+// hidden so units can reference each other. Other comment lines are
+// dropped.
+//
+//   split(sys, DIR, MODULE.ll)  ->  DIR/unit-data.ll, unit-base.ll, unit-N.ll
+//
+// A body or global is a span of the one module buffer, not a copy: a cold app
+// generation's IR is hundreds of MB, and copies of it took most of a build's
+// memory (STACK-APP-BUILD-OOM).
+//
+// The symbol characters are compiler/layout.giz llvmSymbolByte, as compiler/prune.giz reads them.
+import {System, IoError} from "gizlang:system";
+import {parseI64, newlines} from "gizlang:text";
+import {llvmSymbolByte as symbolByte} from "../../compiler/layout.giz";
+
+const MOST = 2048;
+/** The base functions (helpers and entries, with no unit mark) go to this many base units by the hash of their name,
+ * stable across edits. As one unit, the base was 7 MB of gizdb's IR (16,558 type helpers): a 22 s, 700 MB clang on the
+ * critical path of every cold build, and one ThinLTO module that every unit imports from (2026-10-14). */
+const BASE_PARTS = 16;
+/** The size above which a function compiles unoptimized: the largest the Express app's link finished at -O2 was 76k lines. */
+const HUGE = 80000;
+const HUGE_BYTES = 2000000;
+/** OWN: a function of more IR bytes than this is a unit of its own. Units take functions by their name's hash, and an edit to
+ * oracleFormat (178 KB) compiled Parser.statement (477 KB) again with it, 1.7 s of a 10.7 s --fast db edit. */
+const OWN_BYTES = 131072;
+// Below a release (a library unit at -O1 for `--fast` and tests), a function of more lines than FAST_HUGE compiles unoptimized too:
+// db's Parser.statement (11,033 lines) took 88.6 s at -O1 and 2.2 s as optnone, and every db edit that reached its unit waited
+// for it. A release keeps HUGE: the parser runs on every statement.
+const FAST_HUGE = 8000;
+const FAST_HUGE_BYTES = 300000;
+
+/** A symbol: how another unit declares it ("" when none is known), its
+ * defining unit (1 data, 2 base, 3 + N unit N; 0 none) and the last unit that
+ * referenced it. */
+type Symbol = { declaration: bytes; unit: i64; seen: i64; };
+type Table = { index: Map<string, i64>; symbols: Vec<Symbol>; };
+/** A unit line: PREFIX (a rewritten linkage) then the module's bytes from START to END. */
+type Piece = { prefix: bytes; start: i64; end: i64; };
+/** What a split module tells its linker: its `; gizlang-unit-key: ` lines (before the first
+ * function) and the libraries of its `; gizlang-link: ` lines, whole, without their newlines. */
+/** An EACH unit kept in memory: its file name and bytes. */
+export type UnitFile = { name: string; data: bytes; };
+/** UNITS: an EACH split's units, not written: the caller writes only those it has no object for (partObjects). */
+export type Notes = { keys: Vec<string>; links: Vec<string>; units: Vec<UnitFile>; };
+
+function intern(t: mut Table, name: bytes): i64 {
+    const fresh = t.symbols.length;
+    const at = t.index.merge(string(name), fresh, (old, unused) => { return old; });
+    if (at === fresh) { t.symbols.push({ declaration: b"", unit: 0, seen: 0 }); }
+    return at;
+}
+/** The end of the symbol starting at `at` (its '@'). */
+function symbolEnd(data: bytes, at: i64, end: i64): i64 {
+    let stop = at + 1;
+    while (stop < end && symbolByte(data[stop])) { stop += 1; }
+    return stop;
+}
+export function starts(data: bytes, at: i64, end: i64, prefix: bytes): bool {
+    if (end - at < prefix.length) { return false; }
+    for (const i of range(0, prefix.length)) { if (data[at + i] !== prefix[i]) { return false; } }
+    return true;
+}
+/** `define [internal ]SIGNATURE {` or `declare SIGNATURE` as `declare [hidden ]SIGNATURE`
+ * without parameter names, so a function declares the same whether this module
+ * defines it or only declares it (a unit compiled before). */
+function functionDeclaration(data: bytes, line: i64, lineEnd: i64, internal: bool): bytes {
+    const defined = starts(data, line, lineEnd, b"define ");
+    let at = line + 8;
+    if (internal) { at = line + 16; } else if (defined) { at = line + 7; }
+    let end = lineEnd;
+    // A definition's attributes after its parameters ("frame-pointer"="all") are not part of the declaration: a unit
+    // compiled before declares the function without them, so they would make the base unit depend on the cache.
+    if (defined) { end -= 2; while (end > at && data[end - 1] !== 41u) { end -= 1; } }
+    let out = b"declare ";
+    if (internal) { out = b"declare hidden "; }
+    while (at < end) {
+        if (data[at] === 32u && at + 1 < end && data[at + 1] === 37u) {
+            let stop = at + 2;
+            while (stop < end && symbolByte(data[stop]) && data[stop] !== 46u && data[stop] !== 36u) { stop += 1; }
+            if (stop > at + 2 && stop < end && (data[stop] === 44u || data[stop] === 41u)) { at = stop; continue; }
+        }
+        out.push(data[at]);
+        at += 1;
+    }
+    return out;
+}
+/** The length of a global's type: the first bracketed aggregate or word of its initializer. */
+function initializerType(data: bytes, at: i64, end: i64): i64 {
+    if (at < end && (data[at] === 91u || data[at] === 123u)) {
+        let depth = 0;
+        for (const i of range(at, end)) {
+            const c = data[i];
+            if (c === 91u || c === 123u) { depth += 1; }
+            else if (c === 93u || c === 125u) { depth -= 1; if (depth === 0) { return i + 1 - at; } }
+        }
+        return end - at;
+    }
+    let i = at;
+    while (i < end && data[i] !== 32u) { i += 1; }
+    return i - at;
+}
+function indexOfByte(data: bytes, c: u64, at: i64, end: i64): i64 {
+    for (const i of range(at, end)) { if (data[i] === c) { return i; } }
+    return -1;
+}
+
+export function split(sys: System, folder: string, input: string): Result<bool, IoError> {
+    const notes = try splitNotes(sys, folder, input, undefined, false, false);
+    return Result.ok(notes !== undefined);
+}
+/** split, and the module's notes; none when the module has a bad unit mark. EACH (a release's ThinLTO link) puts each
+ * function, with the globals marked with it, in a unit of its own (`unit-eN.ll`) that holds only the types it uses:
+ * ThinLTO keys a module by every module it imports from, so with about 70 functions a unit, one body edit to gizdb
+ * optimized 51 of its 335 modules again (158 s on a 2-core slot). */
+export function splitNotes(
+    sys: System, folder: string, input: string, read: Option<bytes>, each: bool, own: bool
+): Result<Option<Notes>, IoError> {
+    // READ is the IR when the caller has read it already (slotLink).
+    let module = b"";
+    match (read) {
+        Option.some(given) => { module = given; }
+        Option.none() => {
+            const slash = input.lastIndexOf("/");
+            let parent = "."; if (slash >= 0) { parent = input.slice(0, slash); } if (slash === 0) { parent = "/"; }
+            const dir = try sys.directory(parent);
+            module = try dir.readFile(input.slice(slash + 1, input.length));
+            dir.close();
+        }
+    }
+    const size = module.length;
+    let t: Table = { index: new Map<string, i64>(), symbols: [] };
+    let notes: Notes = { keys: [], links: [], units: [] };
+    let defined = false;
+    let prologue: Vec<bytes> = [];
+    let types: Vec<bytes> = [];
+    let data: Vec<Piece> = [];
+    let dataNames: Vec<string> = [];
+    let bodies: Vec<Piece> = [];
+    let bodyNames: Vec<string> = [];
+    let members: Vec<Vec<i64>> = [];
+    for (const m of range(0, MOST + BASE_PARTS)) { members.push([]); }
+    let pending = -1;
+    // EACH: the members slot of the function after the current unit mark, made by its first global or the function.
+    let marked = -1;
+    let line = 0;
+    // Pass 1: classify lines; a function's body is kept whole, its first line
+    // rewritten when its linkage becomes hidden.
+    while (line < size) {
+        let end = module.indexOf(b"\n", line);
+        if (end < 0) { end = size; }
+        const next = end + 1;
+        if (starts(module, line, end, b"define ")) {
+            const internal = starts(module, line, end, b"define internal ");
+            const at = indexOfByte(module, 64u, line, end);
+            const name = slice(module, at, symbolEnd(module, at, end));
+            const symbol = intern(t, name);
+            t.symbols[symbol].declaration = functionDeclaration(module, line, end, internal);
+            let body: Piece = { prefix: b"", start: line, end: end };
+            if (internal) { body = { prefix: b"define hidden ", start: line + 16, end: end }; }
+            let stop = size;
+            if (starts(module, next, size, b"}\n")) { stop = next + 1; }
+            else { const close = module.indexOf(b"\n}\n", next); if (close >= 0) { stop = close + 2; } }
+            if (next < stop) { body.end = stop; }
+            // A function of more lines than HUGE compiles unoptimized: -O2 and ThinLTO are superlinear in one function, and
+            // the Express app's two (Node's internal/errors.js top level, 134k lines; AJV's generated validate10, 96k)
+            // held a link on one thread for over 23 minutes. Code that size is straight-line code that runs once.
+            let hugeBytes = FAST_HUGE_BYTES;
+            let hugeLines = FAST_HUGE;
+            if (each) { hugeBytes = HUGE_BYTES; hugeLines = HUGE; }
+            if (stop - next > hugeBytes && newlines(module, next, stop) > hugeLines) {
+                let close = end; while (close > line && module[close - 1] !== 123u) { close -= 1; }
+                if (close > line) {
+                    body = {
+                        prefix: body.prefix + slice(module, body.start, close - 1) + b" noinline optnone {",
+                        start: close,
+                        end: body.end
+                    };
+                }
+            }
+            defined = true;
+            bodies.push(body);
+            bodyNames.push(string(name));
+            let slot = 1 + pending; if (pending < 0) { slot = baseSlot(name); }
+            if (each) { slot = marked; if (slot < 0) { slot = members.length; members.push([]); } marked = -1; }
+            else if (own && body.end - body.start > OWN_BYTES) { slot = members.length; members.push([]); }
+            t.symbols[symbol].unit = 2 + slot;
+            members[slot].push(bodies.length - 1);
+            pending = -1;
+            line = stop + 1;
+            continue;
+        }
+        // A global defined elsewhere (the runtime's, ownership.giz) is a declaration, as `declare` is.
+        if (end > line && module[line] === 64u && slice(module, line, end).indexOf(b" = external ", 0) >= 0) {
+            const symbol = intern(t, slice(module, line, symbolEnd(module, line, end)));
+            if (t.symbols[symbol].declaration.length === 0) {
+                t.symbols[symbol].declaration = slice(module, line, end);
+            }
+        } else if (end > line && module[line] === 64u) {
+            const nameEnd = symbolEnd(module, line, end);
+            const name = slice(module, line, nameEnd);
+            const symbol = intern(t, name);
+            let rest = nameEnd + 3;
+            const isPrivate = starts(module, rest, end, b"private ");
+            const local = isPrivate || starts(module, rest, end, b"internal ");
+            if (isPrivate) { rest += 8; } else if (local) { rest += 9; }
+            // Exported globals (the entry the host looks up) keep default visibility.
+            let rewritten = name + b" = ";
+            if (local) { rewritten = name + b" = hidden "; }
+            // A global between a unit mark and its function (a frame name, a
+            // live cell) is that unit's, compiled and cached with it.
+            let owner = 1 + pending;
+            if (pending >= 0 && each) { if (marked < 0) { marked = members.length; members.push([]); } owner = marked; }
+            if (pending >= 0) {
+                bodies.push({ prefix: rewritten, start: rest, end: end });
+                bodyNames.push(string(name));
+                members[owner].push(bodies.length - 1);
+            } else { data.push({ prefix: rewritten, start: rest, end: end }); dataNames.push(string(name)); }
+            let kind = rest;
+            // `thread_local` and `unnamed_addr` come before `global TYPE`: the declaration keeps them and needs the type
+            // after them (a thread_local [2 x ptr] redeclared without its type broke every unit using a native callback).
+            let scan = kind;
+            if (starts(module, scan, end, b"thread_local ")) { scan += 13; }
+            if (starts(module, scan, end, b"unnamed_addr ")) { scan += 13; }
+            const space = indexOfByte(module, 32u, scan, end);
+            let initializer = end;
+            if (space >= 0) { initializer = space + 1; }
+            const typeLength = initializerType(module, initializer, end);
+            let declaration = name + b" = external ";
+            if (local) { declaration += b"hidden "; }
+            declaration += slice(module, kind, initializer);
+            declaration += slice(module, initializer, initializer + typeLength);
+            t.symbols[symbol].declaration = declaration;
+            t.symbols[symbol].unit = 1;
+            if (pending >= 0) { t.symbols[symbol].unit = 2 + owner; }
+        } else if (end > line && module[line] === 37u && slice(module, line, end).indexOf(b" = type ", 0) >= 0) {
+            types.push(slice(module, line, end));
+        } else if (starts(module, line, end, b"declare ")) {
+            const at = indexOfByte(module, 64u, line, end);
+            const symbol = intern(t, slice(module, at, symbolEnd(module, at, end)));
+            if (t.symbols[symbol].declaration.length === 0) {
+                t.symbols[symbol].declaration = functionDeclaration(module, line, end, false);
+            }
+        } else if (starts(module, line, end, b"; gizlang-unit: ")) {
+            match (parseI64(string(slice(module, line + 16, end)))) {
+                IntegerParse.ok(n) => { pending = n; }
+                IntegerParse.invalid(at) => { pending = -2; }
+                IntegerParse.overflow(at) => { pending = -2; }
+            }
+            if (pending < 0 || pending >= MOST) {
+                sys.printError("gizlang: split: bad unit");
+                return Result.ok(undefined);
+            }
+        } else if (!defined && starts(module, line, end, b"; gizlang-unit-key: ")) {
+            notes.keys.push(string(slice(module, line, end)));
+        } else if (starts(module, line, end, b"; gizlang-link: ")) {
+            notes.links.push(string(slice(module, line, end)));
+        } else if (end > line && module[line] !== 59u) {
+            prologue.push(slice(module, line, end));
+        }
+        line = next;
+    }
+    // A unit's functions in name order, so its text does not depend on where
+    // they are in the source.
+    const names = bodyNames;
+    for (const m of range(0, members.length)) { members[m].sort((a, b) => { return names[a] < names[b]; }); }
+    // The data unit's globals in name order too: a live generation that leaves out cached units asks for the layouts in
+    // another order, and its data unit differed from the whole generation's (tests/tools/units).
+    let order: Vec<i64> = []; for (const i of range(0, data.length)) { order.push(i); }
+    const globalNames = dataNames; order.sort((a, b) => { return globalNames[a] < globalNames[b]; });
+    let ordered: Vec<Piece> = []; for (const i of order) { ordered.push(data[i]); }
+    data = ordered;
+    // Pass 2: write each unit with declarations of what it uses from others.
+    const out = try sys.directory(folder);
+    // Each unit defines only the types it uses (typeTable): with all of them, a field added to one record changed every
+    // unit, and gizdb compiled 315 of 315 units again.
+    let typeDefs = typeTable(types);
+    for (const unit of range(1, members.length + 2)) {
+        let lines: Vec<Piece> = [];
+        if (unit === 1) { lines = data; } else { for (const b of members[unit - 2]) { lines.push(bodies[b]); } }
+        if (lines.length === 0) { continue; }
+        let used: Vec<i64> = [];
+        for (const piece of lines) {
+            uses(t, piece.prefix, 0, piece.prefix.length, unit, used);
+            uses(t, module, piece.start, piece.end, unit, used);
+        }
+        let file = b"";
+        for (const p of prologue) { file += p; file.push(10u); }
+        for (const p of usedTypes(module, typeDefs, lines, t, used, unit, types)) { file += p; file.push(10u); }
+        for (const s of used) {
+            if (t.symbols[s].unit !== unit && t.symbols[s].declaration.length > 0) {
+                file += t.symbols[s].declaration;
+                file.push(10u);
+            }
+        }
+        for (const p of lines) { file += p.prefix; file += slice(module, p.start, p.end); file.push(10u); }
+        let name = `unit-${unit - 3}.ll`;
+        if (unit === 1) {
+            name = "unit-data.ll";
+        } else if (unit === 2) {
+            name = "unit-base.ll";
+        } else if (unit > MOST + 2) {
+            name = `unit-base-${unit - MOST - 2}.ll`;
+        }
+        if (unit - 2 >= MOST + BASE_PARTS) { name = `unit-e${unit - 2 - MOST - BASE_PARTS}.ll`; }
+        if (each) { notes.units.push({ name: name, data: file }); } else { try out.writeFile(name, file); }
+    }
+    return Result.ok(notes);
+}
+/** Each symbol DATA references from START to END, in first-use order, once for UNIT. */
+function uses(t: mut Table, data: bytes, start: i64, end: i64, unit: i64, used: mut Vec<i64>): void {
+    let at = data.indexOf(b"@", start);
+    while (at >= 0 && at < end) {
+        const stop = symbolEnd(data, at, end);
+        const symbol = intern(t, slice(data, at, stop));
+        if (t.symbols[symbol].seen !== unit) { t.symbols[symbol].seen = unit; used.push(symbol); }
+        at = data.indexOf(b"@", stop);
+    }
+}
+/** The members slot of a base function NAME: 0 (unit-base) or MOST + K for the base unit K (unit-base-K), by an FNV-1a
+ * hash of the name. */
+function baseSlot(name: bytes): i64 {
+    let hash = 2166136261u;
+    for (const i of range(0, name.length)) { hash = ((hash ^ u64(name[i])) * 16777619u) & 4294967295u; }
+    const part = i64(hash % u64(BASE_PARTS));
+    if (part === 0) { return 0; }
+    return MOST + part;
+}
+/** The type definitions of a module by name (`%NAME = type ...`), for EACH units. LEADS marks the two bytes after the
+ * `%` of each name (256 × first + second): a body names a local value at almost every `%`, and only a `%` whose two
+ * bytes some type starts with is looked up. MARK is a scratch stamp for each type. */
+type TypeTable = { index: Map<string, i64>; leads: Vec<bool>; uses: Vec<Vec<i64>>; mark: Vec<i64>; };
+function typeTable(types: Vec<bytes>): TypeTable {
+    let table: TypeTable = { index: new Map<string, i64>(), leads: [], uses: [], mark: [] };
+    for (const i of range(0, 65536)) { table.leads.push(false); }
+    for (const i of range(0, types.length)) {
+        const p = types[i];
+        table.index.merge(string(slice(p, 0, symbolEnd(p, 0, p.length))), i, (old, unused) => { return old; });
+        if (p.length > 2) { table.leads[i64(p[1]) * 256 + i64(p[2])] = true; }
+        table.mark.push(-1);
+    }
+    for (const p of types) { let found: Vec<i64> = []; typesIn(table, p, 0, p.length, found); table.uses.push(found); }
+    return table;
+}
+/** Each type of TABLE that DATA names from START to END (a `%NAME`; local values match none), added to FOUND. */
+function typesIn(table: TypeTable, data: bytes, start: i64, end: i64, found: mut Vec<i64>): void {
+    let at = data.indexOf(b"%", start);
+    while (at >= 0 && at < end) {
+        if (at + 2 < end && table.leads[i64(data[at + 1]) * 256 + i64(data[at + 2])]) {
+            const stop = symbolEnd(data, at, end);
+            match (table.index.get(string(slice(data, at, stop)))) {
+                Option.some(i) => { found.push(i); }
+                Option.none() => {}
+            }
+            at = data.indexOf(b"%", stop);
+        } else { at = data.indexOf(b"%", at + 1); }
+    }
+}
+/** The type definitions a unit's LINES and its declarations (USED, from other units than UNIT) need, with the types
+ * those name in turn, in the module's order. */
+function usedTypes(
+    module: bytes, table: mut TypeTable, lines: Vec<Piece>, t: Table, used: Vec<i64>, unit: i64, types: Vec<bytes>
+): Vec<bytes> {
+    let found: Vec<i64> = [];
+    for (const p of lines) {
+        typesIn(table, p.prefix, 0, p.prefix.length, found);
+        typesIn(table, module, p.start, p.end, found);
+    }
+    for (const s of used) {
+        const d = t.symbols[s].declaration;
+        if (t.symbols[s].unit !== unit && d.length > 0) { typesIn(table, d, 0, d.length, found); }
+    }
+    let wanted: Vec<i64> = []; let at = 0;
+    while (at < found.length) {
+        const i = found[at];
+        at += 1;
+        if (table.mark[i] !== unit) {
+            table.mark[i] = unit;
+            wanted.push(i);
+            for (const j of table.uses[i]) { found.push(j); }
+        }
+    }
+    wanted.sort((a, b) => { return a < b; });
+    let out: Vec<bytes> = []; for (const i of wanted) { out.push(types[i]); }
+    return out;
+}

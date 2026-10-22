@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.3.0
+
+- Debugging: F5 or Debug File builds the file with `giz build --debug` and runs it under gdb (`-i=dap`) or lldb-dap,
+  with breakpoints in `.giz` files, stepping, the call stack, and arguments and locals by their Gizlang names.
+- Inlay hints of the types of locals, and quick fixes from the compiler.
+
+## 0.2.0
+
+- Completion, signature help, rename, formatting, semantic highlighting, folding and workspace symbols from `giz lsp`.
+- The Test Explorer runs the tests of `*.test.giz` files with `giz test`.
+- Diagnostics come from one resident compiler per project.
+
+## 0.1.0
+
+- Syntax highlighting, snippets, language server client, tasks.

@@ -1,0 +1,881 @@
+/* TLS over a TCP stream of gizlang:system, behind gizlang:tls (sdk/net/tls.giz).
+ *
+ * OpenSSL runs over memory BIOs: it never touches the socket. Its records go
+ * through the stream's own transport (runtime/stream.h), so a handshake,
+ * read or write suspends only the calling task and cancellation behaves as
+ * on any stream. Once the handshake succeeds the TLS state becomes the
+ * stream's layer; the program keeps using the same Stream.
+ *
+ * Failures are IoError codes: GIZLANG_TLS_VERIFY - (X509 verify result) when
+ * the peer's certificate is rejected, GIZLANG_TLS_PROTOCOL - (OpenSSL reason)
+ * otherwise. Only programs that import gizlang:tls link this file and
+ * libssl/libcrypto. */
+#include "stream.h"
+#include "runtime.h"
+#ifdef _WIN32
+#include "win32.h"
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <unistd.h>
+#endif
+#include <limits.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <openssl/err.h>
+#include <openssl/ocsp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#include <string.h>
+#include <uv.h>
+/* OPENSSL_malloc and OPENSSL_free name this file (__FILE__) in the object, which a release must not hold. */
+#define tls_malloc(size) CRYPTO_malloc((size), "", 0)
+#define tls_free(pointer) CRYPTO_free((pointer), "", 0)
+#ifdef __APPLE__
+/* The C interface of CoreFoundation and Security that native trust uses, as
+ * Apple documents it. The release SDK stub has no headers of these frameworks
+ * (no open-source CoreFoundation matches the macOS 14 Security headers); it
+ * links them through TBD stubs (tools/macos). */
+typedef const void *CFTypeRef; typedef const struct __CFAllocator *CFAllocatorRef; typedef long CFIndex;
+typedef unsigned char Boolean; typedef int32_t OSStatus; typedef uint32_t CFStringEncoding;
+typedef const struct __CFData *CFDataRef; typedef const struct __CFString *CFStringRef; typedef struct __CFError *CFErrorRef;
+typedef struct __CFArray *CFMutableArrayRef; typedef struct CFArrayCallBacks CFArrayCallBacks;
+typedef struct __SecCertificate *SecCertificateRef; typedef struct __SecPolicy *SecPolicyRef; typedef struct __SecTrust *SecTrustRef;
+#define kCFAllocatorDefault ((CFAllocatorRef)NULL)
+enum { kCFStringEncodingUTF8 = 0x08000100, errSecSuccess = 0 };
+extern const CFArrayCallBacks kCFTypeArrayCallBacks;
+void CFRelease(CFTypeRef value);
+CFDataRef CFDataCreate(CFAllocatorRef allocator, const uint8_t *bytes, CFIndex length);
+CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef allocator, CFIndex capacity, const CFArrayCallBacks *callBacks);
+void CFArrayAppendValue(CFMutableArrayRef array, const void *value);
+CFStringRef CFStringCreateWithCString(CFAllocatorRef allocator, const char *text, CFStringEncoding encoding);
+SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator, CFDataRef data);
+SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname);
+OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates, CFTypeRef policies, SecTrustRef *trust);
+OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef trust, Boolean allowFetch);
+bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error);
+#endif
+
+enum { GIZLANG_TLS_PROTOCOL = -46000, GIZLANG_TLS_VERIFY = -47000, GIZLANG_TLS_LAST = -47999 };
+enum { CHUNK = 16384, MOST_AUTHORITY_BYTES = 65536 };
+
+#ifdef __APPLE__
+/* Native trust is a policy decision, not a copied/root-store snapshot. Only
+ * this SSL owner's private application data contains retained verification. */
+enum { MOST_PEER_CERTIFICATES=32, MOST_PEER_CERTIFICATE_BYTES=65536, MOST_PEER_CHAIN_BYTES=262144 };
+typedef struct { SecTrustRef trust; int done; int32_t result; } DarwinTrust;
+static void darwin_trust_release(SSL *ssl){
+    DarwinTrust *state=SSL_get_app_data(ssl);
+    if(state){SSL_set_app_data(ssl,NULL);if(state->trust)CFRelease(state->trust);free(state);}
+}
+static int darwin_certificate(CFMutableArrayRef chain,X509 *certificate,size_t *total){
+    if(!certificate)return 0;
+    int size=i2d_X509(certificate,NULL);
+    if(size<=0||size>MOST_PEER_CERTIFICATE_BYTES||(size_t)size>MOST_PEER_CHAIN_BYTES-*total)return 0;
+    unsigned char *data=tls_malloc((size_t)size);if(!data)return 0;
+    unsigned char *at=data;int written=i2d_X509(certificate,&at);
+    CFDataRef der=written==size?CFDataCreate(kCFAllocatorDefault,data,size):NULL;tls_free(data);
+    SecCertificateRef value=der?SecCertificateCreateWithData(kCFAllocatorDefault,der):NULL;
+    if(der)CFRelease(der);if(!value)return 0;
+    CFArrayAppendValue(chain,value);CFRelease(value);*total+=(size_t)size;return 1;
+}
+static SecTrustRef darwin_peer_trust(X509_STORE_CTX *store,SSL *ssl){
+    X509_VERIFY_PARAM *params=SSL_get0_param(ssl);
+    const char *host=X509_VERIFY_PARAM_get0_host(params,0);char *ip=NULL;
+    if(!host){ip=X509_VERIFY_PARAM_get1_ip_asc(params);host=ip;}
+    CFStringRef name=host?CFStringCreateWithCString(kCFAllocatorDefault,host,kCFStringEncodingUTF8):NULL;
+    tls_free(ip);if(!name)return NULL;
+    SecPolicyRef policy=SecPolicyCreateSSL(true,name);CFRelease(name);if(!policy)return NULL;
+    X509 *leaf=X509_STORE_CTX_get0_cert(store);STACK_OF(X509) *untrusted=X509_STORE_CTX_get0_untrusted(store);
+    int count=untrusted?sk_X509_num(untrusted):0;
+    if(!leaf||count<0||count>=MOST_PEER_CERTIFICATES){CFRelease(policy);return NULL;}
+    CFMutableArrayRef chain=CFArrayCreateMutable(kCFAllocatorDefault,count+1,&kCFTypeArrayCallBacks);
+    if(!chain){CFRelease(policy);return NULL;}
+    size_t total=0;int ready=darwin_certificate(chain,leaf,&total);
+    for(int index=0;ready&&index<count;index++){
+        X509 *certificate=sk_X509_value(untrusted,index);
+        if(!certificate){ready=0;break;}
+        if(X509_cmp(certificate,leaf)!=0)ready=darwin_certificate(chain,certificate,&total);
+    }
+    SecTrustRef trust=NULL;
+    if(ready&&SecTrustCreateWithCertificates(chain,policy,&trust)!=errSecSuccess){if(trust)CFRelease(trust);trust=NULL;}
+    CFRelease(chain);CFRelease(policy);
+    if(trust&&SecTrustSetNetworkFetchAllowed(trust,false)!=errSecSuccess){CFRelease(trust);trust=NULL;}
+    return trust;
+}
+/* Runs only on the common libuv worker. No SSL/World/Task or language callback
+ * crosses into this procedure; SecTrust and its immutable peer policy are held
+ * until the existing I/O completion and cancellation settlement return. */
+static int32_t darwin_evaluate(void *data){
+    DarwinTrust *state=data;CFErrorRef error=NULL;
+    Boolean accepted=SecTrustEvaluateWithError(state->trust,&error);
+    if(error)CFRelease(error);
+    return accepted?0:GIZLANG_TLS_VERIFY-X509_V_ERR_CERT_UNTRUSTED;
+}
+static int darwin_verify(X509_STORE_CTX *store,void *unused){
+    (void)unused;SSL *ssl=X509_STORE_CTX_get_ex_data(store,SSL_get_ex_data_X509_STORE_CTX_idx());
+    if(!ssl){X509_STORE_CTX_set_error(store,X509_V_ERR_APPLICATION_VERIFICATION);return 0;}
+    DarwinTrust *state=SSL_get_app_data(ssl);
+    if(!state){
+        SecTrustRef trust=darwin_peer_trust(store,ssl);
+        if(!trust){X509_STORE_CTX_set_error(store,X509_V_ERR_APPLICATION_VERIFICATION);return 0;}
+        state=calloc(1,sizeof(*state));if(!state){CFRelease(trust);X509_STORE_CTX_set_error(store,X509_V_ERR_OUT_OF_MEM);return 0;}
+        state->trust=trust;
+        if(SSL_set_app_data(ssl,state)!=1){CFRelease(trust);free(state);X509_STORE_CTX_set_error(store,X509_V_ERR_OUT_OF_MEM);return 0;}
+    }
+    if(!state->done){
+        if(SSL_set_retry_verify(ssl)!=1){X509_STORE_CTX_set_error(store,X509_V_ERR_APPLICATION_VERIFICATION);return 0;}
+        return 1;
+    }
+    X509_STORE_CTX_set_error(store,state->result?X509_V_ERR_CERT_UNTRUSTED:X509_V_OK);
+    return state->result==0;
+}
+#endif
+static void release_ssl(SSL *ssl){
+    if(!ssl)return;
+#ifdef __APPLE__
+    darwin_trust_release(ssl);
+#endif
+    SSL_free(ssl);
+}
+
+/* Send everything OpenSSL has queued; 0 or a negative code. */
+/* One write from the memory BIO's own bytes: copying them out 16 KiB at a time
+ * cost a copy of every record and a system call per 16 KiB of output. */
+static int64_t flush(int32_t *status, Gizlang_Context *context, SSL *ssl, int64_t handle) {
+    BIO *out = SSL_get_wbio(ssl);
+    char *pending = NULL;
+    long count = BIO_get_mem_data(out, &pending);
+    if (count <= 0) return 0;
+    int64_t sent = gizlang_stream_transmit(status, context, handle, pending, count);
+    if (*status || sent < 0) return sent < 0 ? sent : 0;
+    (void)BIO_reset(out);
+    return 0;
+}
+/* The failure OpenSSL reports for `ssl` (or for loading, when NULL). */
+static int64_t failure(SSL *ssl) {
+    long verify = ssl ? SSL_get_verify_result(ssl) : X509_V_OK;
+    unsigned long error = ERR_peek_last_error(); ERR_clear_error();
+    if (verify != X509_V_OK && verify > 0 && verify < 1000) return GIZLANG_TLS_VERIFY - verify;
+    return GIZLANG_TLS_PROTOCOL - (int64_t)(ERR_GET_REASON(error) % 1000);
+}
+static int handshake(SSL *ssl, void *data, int length) { (void)data; (void)length; return SSL_do_handshake(ssl); }
+static int receive(SSL *ssl, void *data, int length) { return SSL_read(ssl, data, length); }
+static int send_bytes(SSL *ssl, void *data, int length) { return SSL_write(ssl, data, length); }
+/* Run `step` until it succeeds, feeding OpenSSL what the peer sends: its
+ * result, 0 when the peer closed, or a negative code. */
+static int64_t drive(int32_t *status, Gizlang_Context *context, SSL *ssl, int64_t handle,
+                     int (*step)(SSL *, void *, int), void *data, int length) {
+    for (;;) {
+        ERR_clear_error();
+        int result = step(ssl, data, length);
+        int reason = result > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, result);
+        int64_t error = flush(status, context, ssl, handle);
+        if (*status) return 0;
+        if (error < 0) return error;
+        if (result > 0) return result;
+        if (reason == SSL_ERROR_ZERO_RETURN) return 0;
+#ifdef __APPLE__
+        if(reason==SSL_ERROR_WANT_RETRY_VERIFY){
+            DarwinTrust *state=SSL_get_app_data(ssl);
+            if(!state||!state->trust||state->done)return GIZLANG_TLS_VERIFY-X509_V_ERR_APPLICATION_VERIFICATION;
+            int64_t evaluated=gizlang_native_work(status,context,darwin_evaluate,state);
+            if(*status)return 0;
+            // Admission/cancellation/backend errors fail before accepting TLS.
+            if(evaluated<0&&evaluated!=GIZLANG_TLS_VERIFY-X509_V_ERR_CERT_UNTRUSTED)return evaluated;
+            state->result=(int32_t)evaluated;state->done=1;continue;
+        }
+#endif
+        if (reason != SSL_ERROR_WANT_READ) return failure(ssl);
+        char chunk[CHUNK];
+        int64_t count = gizlang_stream_receive(status, context, handle, chunk, sizeof(chunk));
+        if (*status) return 0;
+        if (count < 0) return count;
+        /* A peer that closes without close_notify ends a read like a clean
+         * end; during a handshake or write it is a reset. */
+        if (count == 0) return step == receive ? 0 : UV_ECONNRESET;
+        BIO_write(SSL_get_rbio(ssl), chunk, (int)count);
+    }
+}
+
+static int64_t layer_read(int32_t *status, Gizlang_Context *context, void *state, int64_t handle, void *into, int64_t limit) {
+    return drive(status, context, state, handle, receive, into, limit > INT_MAX ? INT_MAX : (int)limit);
+}
+static int64_t layer_write(int32_t *status, Gizlang_Context *context, void *state, int64_t handle, const void *data, int64_t length) {
+    int64_t written = 0;
+    while (written < length) {
+        int64_t part = length - written > INT_MAX ? INT_MAX : length - written;
+        int64_t result = drive(status, context, state, handle, send_bytes, (char *)data + written, (int)part);
+        if (*status) return 0;
+        if (result <= 0) return result ? result : UV_ECONNRESET;
+        written += result;
+    }
+    return written;
+}
+static void layer_finish(int32_t *status, Gizlang_Context *context, void *state, int64_t handle) {
+    SSL_shutdown(state); flush(status, context, state, handle);
+}
+static void layer_release(void *state) { release_ssl(state); }
+/* Records or plaintext that OpenSSL holds, or bytes in its input BIO: a read takes them without the connection. */
+static int layer_pending(void *state) { SSL *ssl = state; return SSL_has_pending(ssl) || BIO_ctrl_pending(SSL_get_rbio(ssl)) > 0; }
+static const char *layer_describe(int64_t code) {
+    if (code <= GIZLANG_TLS_VERIFY) return X509_verify_cert_error_string(GIZLANG_TLS_VERIFY - code);
+    const char *reason = ERR_reason_error_string(ERR_PACK(ERR_LIB_SSL, 0, (int)(GIZLANG_TLS_PROTOCOL - code)));
+    return reason ? reason : "TLS handshake failed";
+}
+static const Gizlang_StreamLayer layer = {
+    layer_read, layer_write, layer_finish, layer_release, layer_describe, GIZLANG_TLS_PROTOCOL, GIZLANG_TLS_LAST, layer_pending,
+};
+
+/* Handshake on a context ready for one side; 0 or a negative code. A lazy
+ * server installs the layer at once and its first read runs the handshake
+ * (SSL_read does), so accepting never waits on a client. */
+static int64_t start(int32_t *status, Gizlang_Context *context, int64_t handle, SSL_CTX *settings, const char *host, int lazy) {
+    SSL *ssl = SSL_new(settings);
+    SSL_CTX_free(settings);
+    BIO *in = BIO_new(BIO_s_mem()), *out = BIO_new(BIO_s_mem());
+    if (!ssl || !in || !out) { release_ssl(ssl); BIO_free(in); BIO_free(out); *status = GIZLANG_FAULT_MEMORY; return 0; }
+    SSL_set_bio(ssl, in, out);
+    if (host) {
+        unsigned char numeric[16];
+        int literal = inet_pton(AF_INET, host, numeric) == 1 || inet_pton(AF_INET6, host, numeric) == 1;
+        /* Names go in SNI; an address literal may not (RFC 6066). */
+        int identified=literal?X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl),host):SSL_set1_host(ssl,host);
+        if ((!literal && !SSL_set_tlsext_host_name(ssl, host)) || identified!=1) { int64_t error = failure(ssl); release_ssl(ssl); return error; }
+        SSL_set_connect_state(ssl);
+    } else SSL_set_accept_state(ssl);
+    if (lazy) { int64_t installed = gizlang_stream_layer(status, handle, &layer, ssl); if (*status || installed) release_ssl(ssl); return *status ? 0 : installed; }
+    int64_t result = drive(status, context, ssl, handle, handshake, NULL, 0);
+    if (!*status && result > 0) result = gizlang_stream_layer(status, handle, &layer, ssl);
+    else if (!*status && result == 0) result = UV_ECONNRESET;
+    if (*status || result) release_ssl(ssl);
+    return *status ? 0 : result;
+}
+/* Each PEM certificate in the bytes, given to `add`; how many. */
+static int certificates(const void *data, int64_t length, SSL_CTX *settings, int (*add)(SSL_CTX *, X509 *, int),int public_ca) {
+    BIO *source = BIO_new_mem_buf(data, (int)length);
+    int count = 0;
+    while(source){
+        if(public_ca){
+            char *remaining=NULL;long available=BIO_get_mem_data(source,&remaining);
+            while(available>0&&(*remaining==' '||*remaining=='\t'||*remaining=='\r'||*remaining=='\n')){char skipped;BIO_read(source,&skipped,1);available=BIO_get_mem_data(source,&remaining);}
+            if(!available)break;
+            const char marker[]="-----BEGIN CERTIFICATE-----";
+            if(available<(long)sizeof(marker)-1||memcmp(remaining,marker,sizeof(marker)-1)){count=-1;break;}
+        }
+        X509 *certificate=PEM_read_bio_X509(source,NULL,NULL,NULL);
+        if(!certificate){if(public_ca)count=-1;break;}
+        if(public_ca==1&&X509_check_ca(certificate)<=0){X509_free(certificate);count=-1;break;}
+        // add consumes the certificate on success and failure.
+        if(add(settings,certificate,count++)!=1){count=-1;break;}
+    }
+    BIO_free(source); ERR_clear_error();
+    return count;
+}
+static int trust(SSL_CTX *settings, X509 *certificate, int index) {
+    (void)index; int added = X509_STORE_add_cert(SSL_CTX_get_cert_store(settings), certificate);
+    X509_free(certificate); return added;
+}
+static int chain(SSL_CTX *settings, X509 *certificate, int index) {
+    if(index>0){int added=(int)SSL_CTX_add_extra_chain_cert(settings,certificate);if(added!=1)X509_free(certificate);return added;}
+    int used = SSL_CTX_use_certificate(settings, certificate);
+    X509_free(certificate); return used;
+}
+/* One client context owner serves offline authority admission and handshakes.
+ * Explicit authority never reads or falls back to a host root store. */
+static SSL_CTX *client_settings(int32_t *status,const void *authority,int64_t length,int64_t *error){
+    *error=0;SSL_CTX *settings=SSL_CTX_new(TLS_client_method());
+    if(!settings){*status=GIZLANG_FAULT_MEMORY;return NULL;}
+    SSL_CTX_set_min_proto_version(settings,TLS1_2_VERSION);SSL_CTX_set_verify(settings,SSL_VERIFY_PEER,NULL);
+    int loaded=0;
+    if(length){loaded=certificates(authority,length,settings,trust,1)>0;}
+    else{
+#ifdef __APPLE__
+        // SecTrust owns system trust; no OpenSSL paths, env overrides, copied
+        // anchors, permissive callback or trust exception. Legacy renegotiation
+        // is disabled so retained peer evaluation belongs to one handshake.
+        SSL_CTX_set_options(settings,SSL_OP_NO_RENEGOTIATION);
+        SSL_CTX_set_cert_verify_callback(settings,darwin_verify,NULL);loaded=1;
+#elif defined(_WIN32)
+        // The system ROOT store (OpenSSL 3.2+ winstore): OpenSSL's default paths name the build machine's folders.
+        loaded=SSL_CTX_load_verify_store(settings,"org.openssl.winstore://")==1;
+#else
+        // The distribution's roots: OpenSSL's default paths name the folder it was built in (a managed or release
+        // OpenSSL found no root on the hosts and every https fetch failed, 10/19). SSL_CERT_FILE or SSL_CERT_DIR still wins.
+        if(getenv("SSL_CERT_FILE")||getenv("SSL_CERT_DIR")){loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
+        else{
+            static const char *const bundles[]={"/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/ssl/ca-bundle.pem","/etc/pki/tls/cacert.pem","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem","/etc/ssl/cert.pem"};
+            for(size_t i=0;!loaded&&i<sizeof(bundles)/sizeof(bundles[0]);i++){loaded=access(bundles[i],R_OK)==0&&SSL_CTX_load_verify_locations(settings,bundles[i],NULL)==1;}
+            if(!loaded){ERR_clear_error();loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
+        }
+#endif
+    }
+    if(!loaded){SSL_CTX_free(settings);ERR_clear_error();*error=GIZLANG_TLS_VERIFY-X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;return NULL;}return settings;
+}
+int64_t gizlang_tls_authority(int32_t *status,Gizlang_Context *context,int64_t address,int64_t length){
+    (void)context;if(length<=0||length>MOST_AUTHORITY_BYTES)return UV_EINVAL;
+    int64_t error=0;SSL_CTX *settings=client_settings(status,(const void *)(uintptr_t)address,length,&error);if(settings)SSL_CTX_free(settings);return error;
+}
+
+/* Secure a connected stream as the client of `host`, verifying the server's
+ * certificate against the PEM `authority`, or the system's roots when empty. */
+int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
+                           int64_t authority, int64_t authority_length) {
+    char host[256];
+    if (host_length <= 0 || host_length >= (int64_t)sizeof(host) || authority_length < 0 || authority_length > MOST_AUTHORITY_BYTES) return UV_EINVAL;
+    memcpy(host, (const void *)(uintptr_t)host_address, (size_t)host_length); host[host_length] = 0;
+    if (memchr(host, 0, (size_t)host_length)) return UV_EINVAL;
+    int64_t error=0;SSL_CTX *settings=client_settings(status,(const void *)(uintptr_t)authority,authority_length,&error);if(!settings)return error;
+    return start(status, context, handle, settings, host, 0);
+}
+/* ALPN (RFC 7301): h2 when the client offers it, else http/1.1. gizlang:http
+ * serves HTTP/2 on a connection that starts with its preface; a client that
+ * offers neither gets no protocol, as before ALPN. */
+static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *out_length,
+                       const unsigned char *offered, unsigned int offered_length, void *argument) {
+    (void)ssl; (void)argument;
+    static const unsigned char preferred[] = "\x02h2\x08http/1.1";
+    unsigned char *selected = NULL;
+    if (SSL_select_next_proto(&selected, out_length, preferred, sizeof(preferred) - 1, offered, offered_length) != OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_NOACK;
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+/* Secure an accepted stream as a server presenting the PEM certificate chain
+ * (the server's own certificate first) and its PEM private key. */
+/* HTTP/3 transport (RFC 9000, RFC 9114): the QUIC server of OpenSSL 3.5 or later, found at run time (dlsym), so a host with an older
+ * OpenSSL still runs everything else and `gizlang_quic_supported` says 0. OpenSSL owns the UDP socket; gizlang:http3 drives it:
+ * `wait` sleeps off the event loop until a datagram or the next timer, `events` runs the engine, and the connections and streams
+ * are non-blocking handles. A handle belongs to the thread that opened it. */
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+enum { QUIC_LISTENER = 1, QUIC_CONNECTION, QUIC_STREAM };
+enum { QUIC_ACCEPT_NO_BLOCK = 1, QUIC_STREAM_UNI = 1, QUIC_STREAM_NO_BLOCK = 2, QUIC_WRITE_CONCLUDE = 1, QUIC_STREAM_BIDI_TYPE = 3, QUIC_NO_DEFAULT_STREAM = 0 };
+typedef struct { uint64_t error_code; } QuicReset;
+typedef struct { uint64_t error_code; const char *reason; } QuicShutdown;
+static struct QuicApi {
+    int checked, supported;
+    const SSL_METHOD *(*server_method)(void);
+    SSL *(*new_listener)(SSL_CTX *, uint64_t);
+    int (*listen)(SSL *);
+    SSL *(*accept_connection)(SSL *, uint64_t);
+    SSL *(*accept_stream)(SSL *, uint64_t);
+    SSL *(*new_stream)(SSL *, uint64_t);
+    int (*handle_events)(SSL *);
+    int (*get_event_timeout)(SSL *, struct timeval *, int *);
+    int (*write_ex2)(SSL *, const void *, size_t, uint64_t, size_t *);
+    int (*conclude)(SSL *, uint64_t);
+    int (*stream_type)(SSL *);
+    int (*stream_reset)(SSL *, const QuicReset *, size_t);
+    int (*shutdown_ex)(SSL *, uint64_t, const QuicShutdown *, size_t);
+    int (*set_blocking)(SSL *, int);
+    int (*set_default_stream_mode)(SSL *, uint32_t);
+} quic_api;
+static void *quic_symbol(const char *name) { return dlsym(RTLD_DEFAULT, name); }
+static int quic_ready(void) {
+    if (!quic_api.checked) {
+        quic_api.server_method = quic_symbol("OSSL_QUIC_server_method"); quic_api.new_listener = quic_symbol("SSL_new_listener");
+        quic_api.listen = quic_symbol("SSL_listen"); quic_api.accept_connection = quic_symbol("SSL_accept_connection");
+        quic_api.accept_stream = quic_symbol("SSL_accept_stream"); quic_api.new_stream = quic_symbol("SSL_new_stream");
+        quic_api.handle_events = quic_symbol("SSL_handle_events"); quic_api.get_event_timeout = quic_symbol("SSL_get_event_timeout");
+        quic_api.write_ex2 = quic_symbol("SSL_write_ex2"); quic_api.conclude = quic_symbol("SSL_stream_conclude");
+        quic_api.stream_type = quic_symbol("SSL_get_stream_type"); quic_api.stream_reset = quic_symbol("SSL_stream_reset");
+        quic_api.shutdown_ex = quic_symbol("SSL_shutdown_ex"); quic_api.set_blocking = quic_symbol("SSL_set_blocking_mode");
+        quic_api.set_default_stream_mode = quic_symbol("SSL_set_default_stream_mode");
+        quic_api.supported = quic_api.server_method && quic_api.new_listener && quic_api.listen && quic_api.accept_connection && quic_api.accept_stream
+            && quic_api.new_stream && quic_api.handle_events && quic_api.get_event_timeout && quic_api.write_ex2 && quic_api.conclude && quic_api.stream_type
+            && quic_api.stream_reset && quic_api.shutdown_ex && quic_api.set_blocking && quic_api.set_default_stream_mode;
+        quic_api.checked = 1;
+    }
+    return quic_api.supported;
+}
+/* h3 only (RFC 9114 §3.1). */
+static int alpn_select_h3(SSL *ssl, const unsigned char **out, unsigned char *out_length,
+                          const unsigned char *offered, unsigned int offered_length, void *argument) {
+    (void)ssl; (void)argument;
+    static const unsigned char preferred[] = "\x02h3";
+    unsigned char *selected = NULL;
+    if (SSL_select_next_proto(&selected, out_length, preferred, sizeof(preferred) - 1, offered, offered_length) != OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+#endif
+
+typedef int (*AlpnSelect)(SSL *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *);
+static SSL_CTX *server_settings_for(const SSL_METHOD *method, AlpnSelect select, int32_t *status, int64_t chain_address, int64_t chain_length,
+                               int64_t key_address, int64_t key_length, int64_t *error) {
+    *error=0;
+    if (chain_length <= 0 || chain_length > MOST_AUTHORITY_BYTES || key_length <= 0 || key_length > MOST_AUTHORITY_BYTES) { *error=UV_EINVAL; return NULL; }
+    SSL_CTX *settings = SSL_CTX_new(method);
+    if (!settings) { *status = GIZLANG_FAULT_MEMORY; return NULL; }
+    SSL_CTX_set_min_proto_version(settings, TLS1_2_VERSION);
+    SSL_CTX_set_alpn_select_cb(settings, select, NULL);
+    BIO *source = BIO_new_mem_buf((const void *)(uintptr_t)key_address, (int)key_length);
+    EVP_PKEY *key = source ? PEM_read_bio_PrivateKey(source, NULL, NULL, NULL) : NULL;
+    BIO_free(source);
+    int ready = certificates((const void *)(uintptr_t)chain_address, chain_length, settings, chain,2) > 0
+             && key && SSL_CTX_use_PrivateKey(settings, key) == 1 && SSL_CTX_check_private_key(settings) == 1;
+    EVP_PKEY_free(key);
+    if (!ready) { *error = failure(NULL); SSL_CTX_free(settings); return NULL; }
+    return settings;
+}
+static SSL_CTX *server_settings(int32_t *status, int64_t chain_address, int64_t chain_length, int64_t key_address, int64_t key_length, int64_t *error) {
+    return server_settings_for(TLS_server_method(), alpn_select, status, chain_address, chain_length, key_address, key_length, error);
+}
+
+typedef struct Alias { char *pattern; int64_t id; struct Alias *next; } Alias;
+/* OpenSSL contexts cannot be source values. This one TLS primitive owns them.
+ * The creating task owns the cell until its children settle. A locked registry
+ * validates monotonically issued IDs, including IDs shared with Task.thread.
+ * SSL_new retains a snapshot; replacement never alters an established SSL. */
+typedef struct Credentials {
+    Gizlang_TaskDefer end;
+    int64_t id;
+    SSL_CTX *settings;
+    unsigned char *staple; long staple_length;
+    uint64_t generation;  /* how often the credentials were replaced */
+    SSL_CTX *quic;  /* the same certificate for QUIC (HTTP/3); NULL when the OpenSSL has no QUIC server */
+    struct Alias *aliases;  /* the names that other credentials answer for */
+    struct Credentials *next;
+} Credentials;
+static uv_once_t credentials_once=UV_ONCE_INIT;
+static uv_mutex_t credentials_lock;
+static Credentials *credentials_head;
+static int64_t credentials_id;
+static void credentials_init(void){uv_mutex_init(&credentials_lock);}
+static void credentials_end(Gizlang_Context *context,Gizlang_TaskDefer *end){
+    (void)context;Credentials *value=(Credentials *)end;
+    uv_mutex_lock(&credentials_lock);
+    Credentials **at=&credentials_head;while(*at&&*at!=value)at=&(*at)->next;
+    if(*at)*at=value->next;
+    SSL_CTX *old=value->settings;uv_mutex_unlock(&credentials_lock);
+    SSL_CTX_free(old);SSL_CTX_free(value->quic);free(value->staple);
+    while(value->aliases){struct Alias *gone=value->aliases;value->aliases=gone->next;free(gone->pattern);free(gone);}
+    free(value);
+}
+/* Server names: other credentials that answer for a name (RFC 6066 server_name) a client asks for. A name is exact or "*.suffix" (one label or
+ * more before the suffix). They are looked up by id at each handshake, so a renewal of either credentials is seen at once. */
+static int fold(int c){return c>='A'&&c<='Z'?c+32:c;}
+static int name_matches(const char *pattern,const char *name){
+    size_t length=strlen(name);
+    if(pattern[0]=='*'&&pattern[1]=='.'){
+        size_t tail=strlen(pattern+1);if(length<=tail)return 0;name+=length-tail;pattern++;
+    }
+    for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
+    return *pattern==0&&*name==0;
+}
+/* The credentials NAME selects among those that VALUE answers for, with the lock held; NULL when none. */
+static Credentials *alias_target(Credentials *value,const char *name){
+    for(Alias *a=value->aliases;a;a=a->next)if(name_matches(a->pattern,name)){
+        Credentials *at=credentials_head;while(at&&at->id!=a->id)at=at->next;return at;
+    }
+    return NULL;
+}
+/* TLS over TCP: the handshake continues with the context of the credentials that answer for the name (its certificate, its stapled status). */
+static int sni_tls(SSL *ssl,int *alert,void *argument){
+    (void)alert;const char *name=SSL_get_servername(ssl,TLSEXT_NAMETYPE_host_name);
+    if(!name)return SSL_TLSEXT_ERR_OK;
+    uv_mutex_lock(&credentials_lock);
+    Credentials *target=alias_target(argument,name);SSL_CTX *other=target?target->settings:NULL;if(other)SSL_CTX_up_ref(other);
+    uv_mutex_unlock(&credentials_lock);
+    if(other){SSL_set_SSL_CTX(ssl,other);SSL_CTX_free(other);}
+    return SSL_TLSEXT_ERR_OK;
+}
+/* QUIC: the connection takes the certificate, key and chain of the credentials that answer for the name. */
+static int sni_quic(SSL *ssl,int *alert,void *argument){
+    (void)alert;const char *name=SSL_get_servername(ssl,TLSEXT_NAMETYPE_host_name);
+    if(!name)return SSL_TLSEXT_ERR_OK;
+    uv_mutex_lock(&credentials_lock);
+    Credentials *target=alias_target(argument,name);SSL_CTX *other=target?target->settings:NULL;
+    if(other){STACK_OF(X509) *extra=NULL;SSL_CTX_get_extra_chain_certs(other,&extra);
+        SSL_use_cert_and_key(ssl,SSL_CTX_get0_certificate(other),SSL_CTX_get0_privatekey(other),extra,1);}
+    uv_mutex_unlock(&credentials_lock);
+    return SSL_TLSEXT_ERR_OK;
+}
+static void sni_use(SSL_CTX *settings,SSL_CTX *quic,Credentials *value){
+    SSL_CTX_set_tlsext_servername_callback(settings,sni_tls);SSL_CTX_set_tlsext_servername_arg(settings,value);
+    if(quic){SSL_CTX_set_tlsext_servername_callback(quic,sni_quic);SSL_CTX_set_tlsext_servername_arg(quic,value);}
+}
+/* Credentials CREDENTIALS answer for NAME with credentials OTHER (0: no longer). */
+int64_t gizlang_tls_alias(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t name_address,int64_t name_length,int64_t other){
+    (void)context;uv_once(&credentials_once,credentials_init);
+    if(name_length<=0||name_length>253)return -UV_EINVAL;
+    char *pattern=malloc((size_t)name_length+1);if(!pattern){*status=GIZLANG_FAULT_MEMORY;return 0;}
+    memcpy(pattern,(const void *)(uintptr_t)name_address,(size_t)name_length);pattern[name_length]=0;
+    uv_mutex_lock(&credentials_lock);
+    Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
+    Credentials *target=credentials_head;while(target&&target->id!=other)target=target->next;
+    int64_t result=0;
+    if(!at||(other&&!target))result=-UV_EINVAL;
+    else{
+        Alias **link=&at->aliases;while(*link&&strcmp((*link)->pattern,pattern)!=0)link=&(*link)->next;
+        if(!other){if(*link){Alias *gone=*link;*link=gone->next;free(gone->pattern);free(gone);}}
+        else if(*link)(*link)->id=other;
+        else{Alias *added=calloc(1,sizeof(*added));
+            if(!added)result=-UV_ENOMEM;else{added->pattern=pattern;pattern=NULL;added->id=other;added->next=at->aliases;at->aliases=added;}}
+    }
+    uv_mutex_unlock(&credentials_lock);free(pattern);return result;
+}
+/* OCSP stapling: the response of the certificate's responder is kept with the credentials, and a client that asks for the status
+ * gets it in the handshake. A replacement of the credentials drops it, since the certificate changed. */
+static int staple_send(SSL *ssl, void *arg){
+    Credentials *value=arg;unsigned char *copy=NULL;long length=0;
+    uv_mutex_lock(&credentials_lock);
+    if(value->staple&&(copy=tls_malloc((size_t)value->staple_length))){memcpy(copy,value->staple,(size_t)value->staple_length);length=value->staple_length;}
+    uv_mutex_unlock(&credentials_lock);
+    if(!copy)return SSL_TLSEXT_ERR_NOACK;
+    if(!SSL_set_tlsext_status_ocsp_resp(ssl,copy,length)){tls_free(copy);return SSL_TLSEXT_ERR_NOACK;}
+    return SSL_TLSEXT_ERR_OK;
+}
+static void staple_use(SSL_CTX *settings,Credentials *value){SSL_CTX_set_tlsext_status_cb(settings,staple_send);SSL_CTX_set_tlsext_status_arg(settings,value);}
+/* The settings of credentials CREDENTIALS with a reference, its certificate and its issuer (the next of the chain). */
+static SSL_CTX *staple_parts(int32_t *status,int64_t credentials,X509 **leaf,X509 **issuer){
+    uv_once(&credentials_once,credentials_init);uv_mutex_lock(&credentials_lock);
+    Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
+    SSL_CTX *settings=at?at->settings:NULL;if(settings)SSL_CTX_up_ref(settings);
+    uv_mutex_unlock(&credentials_lock);
+    if(!settings){*status=GIZLANG_FAULT_TASK;return NULL;}
+    STACK_OF(X509) *extra=NULL;*leaf=SSL_CTX_get0_certificate(settings);SSL_CTX_get_extra_chain_certs(settings,&extra);
+    *issuer=extra&&sk_X509_num(extra)>0?sk_X509_value(extra,0):NULL;
+    return settings;
+}
+/* The OCSP request of the credentials' certificate as "URL\n" and its DER; empty when the certificate names no responder. */
+void gizlang_tls_ocsp_request(int32_t *status,Gizlang_Context *context,int64_t credentials,Gizlang_OwnedSlice *out){
+    out->address=0;out->length=0;X509 *leaf,*issuer;SSL_CTX *settings=staple_parts(status,credentials,&leaf,&issuer);
+    if(!settings)return;
+    STACK_OF(OPENSSL_STRING) *urls=leaf&&issuer?X509_get1_ocsp(leaf):NULL;
+    if(urls&&sk_OPENSSL_STRING_num(urls)>0){
+        OCSP_REQUEST *request=OCSP_REQUEST_new();OCSP_CERTID *id=OCSP_cert_to_id(NULL,leaf,issuer);
+        if(request&&id&&OCSP_request_add0_id(request,id)){
+            id=NULL;const char *url=sk_OPENSSL_STRING_value(urls,0);size_t head=strlen(url)+1;int der=i2d_OCSP_REQUEST(request,NULL);
+            unsigned char *data=der>0?gizlang_buffer_allocate(context,(uint64_t)head+(uint64_t)der):NULL;
+            if(data){memcpy(data,url,head-1);data[head-1]='\n';unsigned char *at=data+head;i2d_OCSP_REQUEST(request,&at);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,(int64_t)head+der};}
+            else *status=GIZLANG_FAULT_MEMORY;
+        }
+        OCSP_CERTID_free(id);OCSP_REQUEST_free(request);
+    }
+    X509_email_free(urls);SSL_CTX_free(settings);
+}
+/* Keeps a responder's answer for stapling after it checks it: successful, signed by the issuer (or a responder the issuer signed),
+ * good for the certificate, and current. The seconds until its next update, or a negative error. */
+int64_t gizlang_tls_ocsp_staple(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t address,int64_t length){
+    (void)context;X509 *leaf,*issuer;SSL_CTX *settings=staple_parts(status,credentials,&leaf,&issuer);
+    if(!settings)return 0;
+    int64_t result=-UV_EINVAL;
+    const unsigned char *cursor=(const unsigned char *)(uintptr_t)address;
+    OCSP_RESPONSE *response=length>0&&leaf&&issuer?d2i_OCSP_RESPONSE(NULL,&cursor,(long)length):NULL;
+    OCSP_BASICRESP *basic=response&&OCSP_response_status(response)==OCSP_RESPONSE_STATUS_SUCCESSFUL?OCSP_response_get1_basic(response):NULL;
+    X509_STORE *store=basic?X509_STORE_new():NULL;OCSP_CERTID *id=basic?OCSP_cert_to_id(NULL,leaf,issuer):NULL;
+    int state=0,reason=0;ASN1_GENERALIZEDTIME *revoked=NULL,*this_update=NULL,*next_update=NULL;
+    if(store&&id&&X509_STORE_add_cert(store,issuer)==1&&OCSP_basic_verify(basic,NULL,store,0)==1
+       &&OCSP_resp_find_status(basic,id,&state,&reason,&revoked,&this_update,&next_update)==1
+       &&state==V_OCSP_CERTSTATUS_GOOD&&OCSP_check_validity(this_update,next_update,300,-1)==1){
+        int days=0,seconds=0;result=3600;
+        if(next_update&&ASN1_TIME_diff(&days,&seconds,NULL,next_update)==1)result=(int64_t)days*86400+seconds;
+        unsigned char *copy=malloc((size_t)length);
+        if(!copy)result=-UV_ENOMEM;
+        else{
+            memcpy(copy,(const void *)(uintptr_t)address,(size_t)length);
+            uv_mutex_lock(&credentials_lock);
+            Credentials *at=credentials_head;while(at&&at->settings!=settings)at=at->next;
+            if(at){free(at->staple);at->staple=copy;at->staple_length=(long)length;}else{free(copy);result=-UV_EINVAL;}
+            uv_mutex_unlock(&credentials_lock);
+        }
+    }
+    OCSP_CERTID_free(id);X509_STORE_free(store);OCSP_BASICRESP_free(basic);OCSP_RESPONSE_free(response);SSL_CTX_free(settings);ERR_clear_error();
+    return result;
+}
+
+int64_t gizlang_tls_credentials(int32_t *status,Gizlang_Context *context,int64_t chain_address,int64_t chain_length,
+                               int64_t key_address,int64_t key_length,int64_t previous){
+    uv_once(&credentials_once,credentials_init);
+    int64_t error;SSL_CTX *settings=server_settings(status,chain_address,chain_length,key_address,key_length,&error);
+    if(!settings)return error;
+    SSL_CTX *quic=NULL;
+#ifndef _WIN32
+    if(quic_ready()){int64_t ignored;quic=server_settings_for(quic_api.server_method(),alpn_select_h3,status,chain_address,chain_length,key_address,key_length,&ignored);ERR_clear_error();}
+#endif
+    uv_mutex_lock(&credentials_lock);
+    if(previous){
+        Credentials *at=credentials_head;while(at&&at->id!=previous)at=at->next;
+        if(!at){uv_mutex_unlock(&credentials_lock);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_TASK;return 0;}
+        SSL_CTX *old_quic=at->quic;at->quic=quic;at->generation++;
+        SSL_CTX *old=at->settings;staple_use(settings,at);sni_use(settings,quic,at);at->settings=settings;free(at->staple);at->staple=NULL;at->staple_length=0;
+        uv_mutex_unlock(&credentials_lock);SSL_CTX_free(old);SSL_CTX_free(old_quic);return previous;
+    }
+    Credentials *value=calloc(1,sizeof(*value));
+    if(!value||credentials_id==INT64_MAX){free(value);uv_mutex_unlock(&credentials_lock);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_MEMORY;return 0;}
+    value->id=++credentials_id;value->settings=settings;value->quic=quic;
+    staple_use(settings,value);sni_use(settings,quic,value);value->next=credentials_head;credentials_head=value;
+    uv_mutex_unlock(&credentials_lock);
+    value->end.run=credentials_end;gizlang_task_defer(context,&value->end);return value->id;
+}
+/* The QUIC context of credentials CREDENTIALS with a reference (NULL when there is none), and its generation: how often the credentials
+ * were replaced. */
+static SSL_CTX *quic_settings(int64_t credentials,uint64_t *generation){
+    uv_once(&credentials_once,credentials_init);uv_mutex_lock(&credentials_lock);
+    Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
+    SSL_CTX *settings=at?at->quic:NULL;if(settings)SSL_CTX_up_ref(settings);*generation=at?at->generation:0;
+    uv_mutex_unlock(&credentials_lock);return settings;
+}
+#ifndef _WIN32
+typedef struct { SSL *ssl; SSL_CTX *ctx; int kind, fd, fin, bidi; int64_t error; uint32_t generation; int64_t credentials; uint64_t issued; } Quic;
+static GIZLANG_TLS Quic **quic_table;
+static GIZLANG_TLS uint32_t quic_count, quic_capacity, quic_generation;
+enum { QUIC_INDEX_BITS = 20 };
+static Quic *quic_find(int32_t *status, int64_t handle, int kind) {
+    uint32_t index = (uint32_t)(handle & ((1 << QUIC_INDEX_BITS) - 1)); uint32_t generation = (uint32_t)(handle >> QUIC_INDEX_BITS);
+    if (index == 0 || index > quic_count || !quic_table[index - 1] || quic_table[index - 1]->generation != generation || quic_table[index - 1]->kind != kind) { *status = GIZLANG_FAULT_TASK; return NULL; }
+    return quic_table[index - 1];
+}
+static int64_t quic_add(int32_t *status, SSL *ssl, SSL_CTX *ctx, int kind, int fd, int bidi) {
+    Quic *entry = calloc(1, sizeof(*entry));
+    if (!entry) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    uint32_t index = 0;
+    while (index < quic_count && quic_table[index]) index++;
+    if (index == quic_count) {
+        if (quic_count == quic_capacity) {
+            uint32_t capacity = quic_capacity ? quic_capacity * 2 : 64;
+            Quic **grown = realloc(quic_table, capacity * sizeof(*grown));
+            if (!grown || capacity >= (1u << QUIC_INDEX_BITS)) { free(entry); *status = GIZLANG_FAULT_MEMORY; return 0; }
+            quic_table = grown; quic_capacity = capacity;
+        }
+        quic_count++;
+    }
+    entry->ssl = ssl; entry->ctx = ctx; entry->kind = kind; entry->fd = fd; entry->bidi = bidi; entry->generation = ++quic_generation & 0x3fffffff;
+    quic_table[index] = entry;
+    return ((int64_t)entry->generation << QUIC_INDEX_BITS) | (int64_t)(index + 1);
+}
+int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return quic_ready(); }
+/* A listener on host:port (UDP) with the QUIC side of credentials CREDENTIALS. */
+int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) {
+    (void)context;
+    if (!quic_ready()) return -UV_ENOTSUP;
+    uint64_t generation;
+    SSL_CTX *settings = quic_settings(credentials, &generation);
+    if (!settings) return -UV_ENOTSUP;
+    char host[64];
+    if (host_length < 0 || host_length >= (int64_t)sizeof(host) || port < 0 || port > 65535) { SSL_CTX_free(settings); return -UV_EINVAL; }
+    memcpy(host, (const void *)(uintptr_t)host_address, (size_t)host_length); host[host_length] = 0;
+    struct sockaddr_storage address; socklen_t size = 0; memset(&address, 0, sizeof(address));
+    struct sockaddr_in *v4 = (struct sockaddr_in *)&address; struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&address;
+    if (host[0] == 0) { v6->sin6_family = AF_INET6; v6->sin6_addr = in6addr_any; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
+    else if (inet_pton(AF_INET, host, &v4->sin_addr) == 1) { v4->sin_family = AF_INET; v4->sin_port = htons((uint16_t)port); size = sizeof(*v4); }
+    else if (inet_pton(AF_INET6, host, &v6->sin6_addr) == 1) { v6->sin6_family = AF_INET6; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
+    else { SSL_CTX_free(settings); return -UV_EINVAL; }
+    int fd = socket(address.ss_family, SOCK_DGRAM, 0);
+    int on = 1, off = 0;
+    if (fd < 0) { SSL_CTX_free(settings); return -errno; }
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)); setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+    if (address.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, host[0] == 0 ? &off : &on, sizeof(on));
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    if (bind(fd, (struct sockaddr *)&address, size) != 0) { int error = errno; close(fd); SSL_CTX_free(settings); return -error; }
+    SSL *listener = quic_api.new_listener(settings, 0);
+    if (!listener || !SSL_set_fd(listener, fd) || !quic_api.set_blocking(listener, 0) || !quic_api.listen(listener)) {
+        if (listener) SSL_free(listener);
+        close(fd); SSL_CTX_free(settings); ERR_clear_error(); return -UV_EIO;
+    }
+    int64_t handle = quic_add(status, listener, settings, QUIC_LISTENER, fd, 0);
+    if (handle) { Quic *q = quic_table[(handle & ((1 << QUIC_INDEX_BITS) - 1)) - 1]; q->credentials = credentials; q->issued = generation; }
+    if (!handle) { SSL_free(listener); close(fd); SSL_CTX_free(settings); }
+    return handle;
+}
+/* The UDP port a listener is bound to. */
+int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
+    if (!q) return 0;
+    struct sockaddr_storage address; socklen_t size = sizeof(address);
+    if (getsockname(q->fd, (struct sockaddr *)&address, &size) != 0) return 0;
+    return ntohs(address.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&address)->sin6_port : ((struct sockaddr_in *)&address)->sin_port);
+}
+typedef struct { int fd; int milliseconds; } QuicWait;
+static int32_t quic_poll(void *state) {
+    QuicWait *wait = state; struct pollfd p = { wait->fd, POLLIN, 0 };
+    poll(&p, 1, wait->milliseconds);
+    return 0;
+}
+/* Sleeps off the event loop until the listener's socket has a datagram or `limit` milliseconds pass (the engine's own timer, when
+ * sooner). */
+int64_t gizlang_quic_wait(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit) {
+    Quic *q = quic_find(status, handle, QUIC_LISTENER);
+    if (!q) return 0;
+    struct timeval timer; int infinite = 1;
+    int64_t milliseconds = limit < 0 ? 0 : limit;
+    if (quic_api.get_event_timeout(q->ssl, &timer, &infinite) == 1 && !infinite) {
+        int64_t soon = (int64_t)timer.tv_sec * 1000 + (timer.tv_usec + 999) / 1000;
+        if (soon < milliseconds) milliseconds = soon;
+    }
+    ERR_clear_error();
+    QuicWait wait = { q->fd, (int)milliseconds };
+    gizlang_native_work(status, context, quic_poll, &wait);
+    return 0;
+}
+/* A listener keeps the context it was opened with, which new handshakes copy their certificate from: when the credentials were replaced,
+ * the certificate and key of their context go into it. This runs on the listener's thread, the one that makes the handshakes. */
+static void quic_refresh(Quic *q) {
+    uint64_t generation;
+    SSL_CTX *current = quic_settings(q->credentials, &generation);
+    if (!current) return;
+    if (generation != q->issued) {
+        X509 *certificate = SSL_CTX_get0_certificate(current); EVP_PKEY *key = SSL_CTX_get0_privatekey(current); STACK_OF(X509) *chain = NULL;
+        SSL_CTX_get0_chain_certs(current, &chain);
+        if (certificate && key && SSL_CTX_use_certificate(q->ctx, certificate) == 1 && SSL_CTX_use_PrivateKey(q->ctx, key) == 1) {
+            SSL_CTX_clear_chain_certs(q->ctx);
+            for (int i = 0; chain && i < sk_X509_num(chain); i++) SSL_CTX_add1_chain_cert(q->ctx, sk_X509_value(chain, i));
+            q->issued = generation;
+        }
+        ERR_clear_error();
+    }
+    SSL_CTX_free(current);
+}
+/* Runs the engine (receives, sends, timers); the milliseconds until its next timer, or -1 when it has none. */
+int64_t gizlang_quic_events(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
+    if (!q) return 0;
+    quic_refresh(q);
+    quic_api.handle_events(q->ssl);
+    struct timeval timer; int infinite = 1;
+    ERR_clear_error();
+    if (quic_api.get_event_timeout(q->ssl, &timer, &infinite) != 1 || infinite) return -1;
+    return (int64_t)timer.tv_sec * 1000 + (timer.tv_usec + 999) / 1000;
+}
+/* The next connection whose handshake is done, or 0. */
+int64_t gizlang_quic_accept(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
+    if (!q) return 0;
+    SSL *connection = quic_api.accept_connection(q->ssl, QUIC_ACCEPT_NO_BLOCK);
+    ERR_clear_error();
+    if (!connection) return 0;
+    quic_api.set_default_stream_mode(connection, QUIC_NO_DEFAULT_STREAM);
+    int64_t added = quic_add(status, connection, NULL, QUIC_CONNECTION, -1, 0);
+    if (!added) SSL_free(connection);
+    return added;
+}
+static int64_t quic_stream(int32_t *status, SSL *stream) {
+    if (!stream) { ERR_clear_error(); return 0; }
+    SSL_ctrl(stream, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, NULL);
+    int64_t added = quic_add(status, stream, NULL, QUIC_STREAM, -1, quic_api.stream_type(stream) == QUIC_STREAM_BIDI_TYPE);
+    if (!added) SSL_free(stream);
+    return added;
+}
+/* The next stream that the peer opened on a connection, or 0. */
+int64_t gizlang_quic_accept_stream(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
+    return q ? quic_stream(status, quic_api.accept_stream(q->ssl, QUIC_ACCEPT_NO_BLOCK)) : 0;
+}
+/* A stream that only this side writes. */
+int64_t gizlang_quic_open_uni(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
+    return q ? quic_stream(status, quic_api.new_stream(q->ssl, QUIC_STREAM_UNI | QUIC_STREAM_NO_BLOCK)) : 0;
+}
+/* Whether a stream carries data both ways (a request), not one (a control stream). */
+int64_t gizlang_quic_bidirectional(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
+    return q ? q->bidi : 0;
+}
+/* Whether a connection is open: 0 once either side closed it. */
+int64_t gizlang_quic_alive(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
+    return q && SSL_get_shutdown(q->ssl) == 0;
+}
+/* At most `limit` bytes that arrived on a stream; empty when none did (see state). */
+void gizlang_quic_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    Quic *q = quic_find(status, handle, QUIC_STREAM);
+    if (!q || limit <= 0 || q->fin || q->error) return;
+    if (limit > 65536) limit = 65536;
+    /* Read into a scratch buffer of the thread, and copy out only what arrived: most polls find nothing. */
+    static GIZLANG_TLS unsigned char *scratch;
+    if (!scratch && !(scratch = malloc(65536))) { *status = GIZLANG_FAULT_MEMORY; return; }
+    size_t got = 0;
+    if (SSL_read_ex(q->ssl, scratch, (size_t)limit, &got) == 1 && got > 0) {
+        unsigned char *data = gizlang_buffer_allocate(context, (uint64_t)got);
+        if (!data) { *status = GIZLANG_FAULT_MEMORY; return; }
+        memcpy(data, scratch, got);
+        *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)got};
+        return;
+    }
+    int reason = SSL_get_error(q->ssl, 0);
+    if (reason == SSL_ERROR_ZERO_RETURN) q->fin = 1;
+    else if (reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) q->error = -UV_ECONNRESET;
+    ERR_clear_error();
+}
+/* 0 while a stream may deliver more; 1 once the peer finished it and every byte was read; -1 if it was reset or the connection closed. */
+int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
+    return q ? (q->error ? -1 : q->fin) : -1;
+}
+/* Writes at most `length` bytes; the count written, 0 when flow control blocks, or a negative error. With `last`, the stream ends
+ * (FIN) once all of them are written. */
+int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
+    if (!q) return 0;
+    if (length == 0) { if (last && !quic_api.conclude(q->ssl, 0)) { ERR_clear_error(); return -UV_EPIPE; } return 0; }
+    size_t written = 0;
+    if (quic_api.write_ex2(q->ssl, (const void *)(uintptr_t)address, (size_t)length, last ? QUIC_WRITE_CONCLUDE : 0, &written) == 1) return (int64_t)written;
+    int reason = SSL_get_error(q->ssl, 0);
+    ERR_clear_error();
+    return reason == SSL_ERROR_WANT_WRITE || reason == SSL_ERROR_WANT_READ ? 0 : -UV_EPIPE;
+}
+/* Stops sending on a stream with an application error code (RFC 9114 §8.1). */
+int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
+    if (!q) return 0;
+    QuicReset args = { (uint64_t)code };
+    int done = quic_api.stream_reset(q->ssl, &args, sizeof(args));
+    ERR_clear_error();
+    return done == 1;
+}
+/* Starts closing a connection with an application error code, without waiting for the peer. */
+int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) {
+    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
+    if (!q) return 0;
+    QuicShutdown args = { (uint64_t)code, "" };
+    quic_api.shutdown_ex(q->ssl, 1u << 2, &args, sizeof(args));
+    ERR_clear_error();
+    return 1;
+}
+/* Releases a listener, connection or stream handle. */
+int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; uint32_t index = (uint32_t)(handle & ((1 << QUIC_INDEX_BITS) - 1));
+    if (index == 0 || index > quic_count || !quic_table[index - 1] || quic_table[index - 1]->generation != (uint32_t)(handle >> QUIC_INDEX_BITS)) { *status = GIZLANG_FAULT_TASK; return 0; }
+    Quic *q = quic_table[index - 1]; quic_table[index - 1] = NULL;
+    SSL_free(q->ssl);
+    if (q->kind == QUIC_LISTENER) { close(q->fd); SSL_CTX_free(q->ctx); }
+    free(q);
+    return 1;
+}
+#else
+int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 0; }
+int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) { (void)status; (void)context; (void)credentials; (void)host_address; (void)host_length; (void)port; return -UV_ENOTSUP; }
+int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+int64_t gizlang_quic_wait(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit) { (void)status; (void)context; (void)handle; (void)limit; return 0; }
+int64_t gizlang_quic_events(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
+int64_t gizlang_quic_accept(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+int64_t gizlang_quic_accept_stream(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+int64_t gizlang_quic_open_uni(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+int64_t gizlang_quic_bidirectional(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+int64_t gizlang_quic_alive(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+void gizlang_quic_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) { (void)status; (void)context; (void)handle; (void)limit; out->address = 0; out->length = 0; }
+int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
+int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) { (void)status; (void)context; (void)handle; (void)address; (void)length; (void)last; return -UV_ENOTSUP; }
+int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
+int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
+int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
+#endif
+
+int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t credentials,int64_t lazy){
+    uv_once(&credentials_once,credentials_init);uv_mutex_lock(&credentials_lock);
+    Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
+    SSL_CTX *settings=at?at->settings:NULL;
+    if(settings)SSL_CTX_up_ref(settings);
+    uv_mutex_unlock(&credentials_lock);
+    if(!settings){*status=GIZLANG_FAULT_TASK;return 0;}
+    return start(status,context,handle,settings,NULL,lazy);
+}

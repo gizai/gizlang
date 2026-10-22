@@ -1,0 +1,21 @@
+// CommonJS modules: require, caching, cycles, JSON, packages, require.resolve and the module object.
+const a = require('./modules/a.cjs');
+console.log(a, require('./modules/a.cjs') === a);
+console.log(require('./modules/data.json'), require('./modules/plain.cjs')(4), require('./modules/plain.cjs').extra);
+console.log(require('./modules/pkgs.cjs').report);
+console.log(require.resolve('./modules/a.cjs').endsWith('/modules/a.cjs'), require.main === module, typeof module.exports, this === module.exports);
+console.log(__filename.endsWith('/modules.js'), __dirname.endsWith('/cases'), module.id === __filename || module.id === '.');
+console.log(module.children.length > 0, Object.keys(require.cache).some((k) => k.endsWith('b.cjs')));
+for (const bad of ['./missing', 'no-such-package']) {
+    try { require(bad); } catch (e) { console.log(e.code, e.message.split('\n')[0]); }
+}
+// A module's top-level names are its own, not the global object's.
+var moduleVar = 1;
+console.log(typeof globalThis.moduleVar);
+// Dynamic import of an ES module: its names are live, and a CommonJS module is its default.
+import('./modules/esm.mjs').then((ns) => {
+    console.log(Object.keys(ns).filter((k) => k !== 'module.exports').sort().join());
+    console.log(ns.answer, ns.default(), ns.first, ns.renamed, ns.shown, ns.extra, ns.meta, ns.fromJson, ns.bnsName);
+    console.log(ns.counter, ns.bump(), ns.bump(), ns.counter, new ns.Shape().area(), ns.name, ns.ns.aSeen);
+    return import('./modules/plain.cjs');
+}).then((ns) => console.log(typeof ns.default, ns.extra, ns.default(5)));

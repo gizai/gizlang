@@ -1,0 +1,406 @@
+// ACME v2 (RFC 8555). One account and one domain set per private Dir.
+// Mount challenge(dir, request) on the caller's public HTTP port 80 before
+// certificate() runs. No listener, HTTP codec or JSON codec is owned here.
+import {Result, Option} from "gizlang:core";
+import {System, Dir, IoError, READ, WRITE, CREATE, NOT_FOUND} from "gizlang:system";
+import * as Crypto from "gizlang:crypto";
+import * as Text from "gizlang:text";
+import * as Json from "gizlang:json";
+import * as Http from "gizlang:http";
+import * as Tls from "gizlang:tls";
+import * as Task from "gizlang:task";
+import {sorted} from "gizlang:collections";
+/** The time limit for one whole certificate issue, in milliseconds. */
+export const TIMEOUT_MS = 120000;
+/** The time limit for one request to the ACME server, in milliseconds. */
+export const REQUEST_TIMEOUT_MS = 10000;
+/** The most times an order or authorization is polled before the issue fails. */
+export const MAX_POLLS = 30;
+/** The largest ACME response body and stored file that are read, in bytes. */
+export const MAX_RESPONSE_BYTES = 65536;
+/** Why an issue failed: the stage, the HTTP status (0 without one), the ACME problem type and a detail. */
+export type AcmeError = {stage: string; status: i64; problem: string; detail: string;};
+/** An issued certificate: the PEM chain, the PEM private key, and its validity in milliseconds since the epoch. */
+export type Certificate = {chain: bytes; key: bytes; from: i64; until: i64;};
+type Client = {sys: System; key: bytes; kid: string; nonce: string; nonceUrl: string;};
+function error(stage: string, detail: string): AcmeError { return AcmeError(stage, 0, "", detail); }
+function io(stage: string, e: IoError): AcmeError { return error(stage, e.message()); }
+function field(value: Json.Json, name: string): string throws AcmeError {
+    const member = value.field(name);
+    match (member) {
+        Json.Json.string(text) => { if (text.length > 0) { return Result.ok(text); } }
+        Json.Json.null() => {}
+        Json.Json.boolean(v) => {}
+        Json.Json.number(v) => {}
+        Json.Json.array(v) => {}
+        Json.Json.object(k, v) => {}
+    }
+    return Result.err(error("protocol", `missing string field: ${name}`));
+}
+function parse(
+    response: Http.Response
+): Json.Json throws AcmeError {if (!response.body.isUtf8(0, response.body.length)) {
+    return Result.err(error("protocol", "response is not UTF-8"));
+} match (Json.parseUnique(string(response.body))) {
+    Result.ok(value) => { return Result.ok(value); }
+    Result.err(e) => { return Result.err(error("protocol", e.message)); }
+}}
+function object(keys: Vec<string>, values: Vec<Json.Json>): string {
+    return Json.stringify(Json.Json.object(keys, values));
+}
+/** One flattened JWS. An empty payload is POST-as-GET; kid and jwk are exclusive. */
+export function jws(key: bytes, kid: string, nonce: string, url: string, payload: string): string throws AcmeError {
+    if (nonce.length === 0 || Http.url(url) === undefined) {
+        return Result.err(error("jws", "nonce or URL is missing"));
+    }
+    let keys = ["alg", "nonce", "url"];
+    let values = [Json.Json.string("ES256"), Json.Json.string(nonce), Json.Json.string(url)];
+    if (kid.length === 0) {
+        keys.push("jwk");
+        const publicKey = Crypto.p256PublicKey(key);
+        if (publicKey === undefined) { return Result.err(error("jws", "invalid P-256 key")); }
+        values.push(Crypto.p256Jwk(publicKey));
+    } else {
+        keys.push("kid");
+        values.push(Json.Json.string(kid));
+    }
+    const protected64 = Text.base64UrlEncode(utf8(object(keys, values)));
+    const encoded = Text.base64UrlEncode(utf8(payload));
+    const signature = Crypto.es256Sign(key, utf8(`${protected64}.${encoded}`));
+    if (signature === undefined) { return Result.err(error("jws", "signature failed")); }
+    return Result.ok(
+        object(
+            ["protected", "payload", "signature"],
+            [
+                Json.Json.string(protected64),
+                Json.Json.string(encoded),
+                Json.Json.string(Text.base64UrlEncode(signature))
+            ]
+        )
+    );
+}
+function fetch(sys: System, url: string, method: string, body: string): Http.Response throws AcmeError {
+    const parsed = Http.url(url);
+    if (parsed === undefined || !parsed.secure) {
+        return Result.err(error("transport", "ACME requires an absolute HTTPS URL"));
+    }
+    const target = parsed;
+    const work = Task.within(REQUEST_TIMEOUT_MS, (): Result<Http.Response, AcmeError> => {
+        const request = Http.Request(
+            method,
+            target.target,
+            [
+                Http.Header("content-type", "application/jose+json"),
+                Http.Header("accept", "application/json, application/pem-certificate-chain"),
+                Http.Header("connection", "close")
+            ],
+            utf8(body)
+        );
+        match (Tls.openUrl(sys, target, request)) {
+            Result.ok(incoming) => { return bounded(incoming); }
+            Result.err(e) => { return Result.err(AcmeError("transport", e.status, "", e.message)); }
+        }
+    });
+    match (work) {
+        Result.ok(value) => { return value; }
+        Result.err(fault) => { return Result.err(error("transport", `request timed out or faulted: ${fault.code}`)); }
+    }
+}
+function bounded(incoming: Http.Incoming): Http.Response throws AcmeError {
+    let response = incoming; let data = b""; let ended = false;
+    while (!ended) {
+        match (response.next()) {
+            Result.err(e) => { response.close(); return Result.err(error("transport", e.message)); }
+            Result.ok(piece) => {
+                match (piece) {
+                    Option.none() => { ended = true; }
+                    Option.some(bytes) => {
+                        if (bytes.length > MAX_RESPONSE_BYTES - data.length) {
+                            response.close();
+                            return Result.err(error("transport", "response exceeds byte limit"));
+                        }
+                        data += bytes;
+                    }
+                }
+            }
+        }
+    }
+    response.close(); return Result.ok(Http.Response(response.status, response.headers, data));
+}
+function accepted(response: Http.Response): Http.Response throws AcmeError {
+    if (response.status >= 200 && response.status < 300) { return Result.ok(response); }
+    let problem = "";
+    let detail = "ACME request refused";
+    match (parse(response)) {
+        Result.ok(value) => { problem = value.field("type").text(); detail = value.field("detail").text(); }
+        Result.err(e) => {}
+    }
+    return Result.err(AcmeError("protocol", response.status, problem, detail));
+}
+function post(client: mut Client, url: string, payload: string): Http.Response throws AcmeError {
+    for (const attempt of range(0, 3)) {
+        if (client.nonce.length === 0) {
+            const nonce = try accepted(try fetch(client.sys, client.nonceUrl, "HEAD", ""));
+            client.nonce = Http.header(nonce.headers, "replay-nonce") ?? "";
+        }
+        const body = try jws(client.key, client.kid, client.nonce, url, payload);
+        client.nonce = "";
+        const response = try fetch(client.sys, url, "POST", body);
+        client.nonce = Http.header(response.headers, "replay-nonce") ?? "";
+        match (accepted(response)) {
+            Result.ok(value) => { return Result.ok(value); }
+            Result.err(e) => {
+                if (e.problem !== "urn:ietf:params:acme:error:badNonce") { return Result.err(e); }
+                if (attempt === 2) { return Result.err(e); }
+            }
+        }
+    } return Result.err(error("nonce", "nonce retries exhausted"));
+}
+/** Retry-After is either delta seconds or an HTTP date; cap the wait. */
+export function retryAfter(headers: Vec<Http.Header>, now: i64): i64 throws AcmeError {
+    const value = Http.header(headers, "retry-after") ?? "1"; let delay = 1000;
+    match (Text.parseI64(value)) {
+        Text.IntegerParse.ok(seconds) => {
+            if (seconds < 0 || seconds > 30) { return Result.err(error("poll", "Retry-After exceeds wait limit")); }
+            delay = seconds * 1000;
+        }
+        Text.IntegerParse.invalid(at) => {
+            const date = Http.parseHttpDate(value, now);
+            if (date === undefined) { return Result.err(error("poll", "invalid Retry-After")); }
+            delay = date - now;
+            if (delay < 0) { delay = 0; }
+            if (delay > 30000) { return Result.err(error("poll", "Retry-After exceeds wait limit")); }
+        }
+        Text.IntegerParse.overflow(at) => { return Result.err(error("poll", "Retry-After exceeds wait limit")); }
+    }
+    return Result.ok(delay);
+}
+function poll(client: mut Client, url: string, wanted: string): Json.Json throws AcmeError {
+    for (const i of range(0, MAX_POLLS)) {
+        const response = try post(client, url, "");
+        const value = try parse(response);
+        const status = try field(value, "status");
+        if (status === wanted) { return Result.ok(value); }
+        if (status !== "pending" && status !== "processing" && status !== "ready") {
+            return Result.err(
+                AcmeError("poll", response.status, value.field("error").field("type").text(), `ACME state: ${status}`)
+            );
+        }
+        Task.sleep(try retryAfter(response.headers, client.sys.time()));
+    }
+    return Result.err(error("poll", "poll limit exceeded"));
+}
+/** Exact HTTP-01 token lookup. It cannot select a filesystem path. */
+export function challenge(dir: Dir, request: Http.Request): Http.Response {
+    const prefix = "/.well-known/acme-challenge/";
+    if (!request.path.startsWith(prefix)) { return Http.text(404, "Not found"); }
+    if (request.method !== "GET" && request.method !== "HEAD") { return Http.text(405, "Method not allowed"); }
+    match (dir.readBounded("http-01.json", MAX_RESPONSE_BYTES)) {
+        Result.err(e) => {}
+        Result.ok(data) => {
+            if (data.isUtf8(0, data.length)) {
+                match (Json.parseUnique(string(data))) {
+                    Result.err(e) => {}
+                    Result.ok(value) => {
+                        if (request.path === prefix + value.field("token").text()) {
+                            return Http.text(200, value.field("answer").text());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Http.text(404, "Not found");
+}
+function readKey(sys: System, dir: Dir, path: string): bytes throws AcmeError {
+    match (dir.readBounded(path, 32)) {
+        Result.ok(key) => {
+            if (Crypto.p256PublicKey(key) !== undefined) { return Result.ok(key); }
+            return Result.err(error("storage", `invalid private key: ${path}`));
+        }
+        Result.err(e) => { if (e.code !== NOT_FOUND) { return Result.err(io("storage", e)); } }
+    }
+    match (Crypto.p256Key(sys)) {
+        Result.err(e) => { return Result.err(io("key", e)); }
+        Result.ok(key) => { try write(dir, path, key); return Result.ok(key); }
+    }
+}
+function write(dir: Dir, path: string, data: bytes): bool throws AcmeError { match (dir.replaceFile(path, data)) {
+    Result.ok(n) => {
+        match (dir.setMode(path, 384)) {
+            Result.ok(ok) => { return Result.ok(true); }
+            Result.err(e) => { return Result.err(io("storage", e)); }
+        }
+    }
+    Result.err(e) => { return Result.err(io("storage", e)); }
+}}
+function authorize(client: mut Client, dir: Dir, url: string): bool throws AcmeError {
+    const value = try parse(try post(client, url, ""));
+    const status = try field(value, "status");
+    if (status === "valid") { return Result.ok(true); }
+    if (status !== "pending") { return Result.err(error("authorization", "authorization is not pending")); }
+    for (const item of value.field("challenges").list()) { if (item.field("type").text() === "http-01") {
+        const token = try field(item, "token");
+        if (token.length < 22 || token.length > 256) { return Result.err(error("challenge", "invalid token length")); }
+        for (const i of range(0, token.length)) {
+            const c = utf8(token)[i];
+            if (
+                !((c >= 65u && c <= 90u) || (c >= 97u && c <= 122u) || (c >= 48u && c <= 57u) || c === 45u || c === 95u)
+            ) {
+                return Result.err(error("challenge", "invalid token"));
+            }
+        }
+        const answer = `${token}.${Crypto.p256Thumbprint(Crypto.p256PublicKey(client.key)!)}`;
+        try write(
+            dir, "http-01.json", utf8(object(["token", "answer"], [Json.Json.string(token), Json.Json.string(answer)]))
+        );
+        const triggered = post(client, try field(item, "url"), "{}");
+        match (triggered) {
+            Result.ok(response) => {}
+            Result.err(e) => { void dir.remove("http-01.json"); return Result.err(e); }
+        }
+        Task.sleep(try retryAfter(triggered.unwrap().headers, client.sys.time()));
+        const checked = poll(client, url, "valid");
+        void dir.remove("http-01.json");
+        try checked;
+        return Result.ok(true);
+    }} return Result.err(error("challenge", "HTTP-01 is unavailable"));
+}
+function obtain(
+    sys: System, dir: Dir, directoryUrl: string, domains: Vec<string>, contact: string
+): Certificate throws AcmeError {
+    const identity = object([
+        "directory", "domains"
+    ], [Json.Json.string(directoryUrl), Json.Json.array(domains.map(name => {
+        return Json.Json.string(name);
+    }))]);
+    match (dir.readBounded("identity.json", MAX_RESPONSE_BYTES)) {
+        Result.ok(data) => {
+            if (string(data) !== identity) {
+                return Result.err(error("storage", "Dir belongs to another directory or domain set"));
+            }
+        }
+        Result.err(e) => {
+            if (e.code !== NOT_FOUND) { return Result.err(io("storage", e)); }
+            try write(dir, "identity.json", utf8(identity));
+        }
+    }
+    const domainKey = try readKey(sys, dir, "domain.scalar"); const key = Crypto.p256PrivatePem(domainKey)!;
+    match (dir.readBounded("chain.pem", MAX_RESPONSE_BYTES)) {
+        Result.ok(chain) => {
+            const lifetime = Crypto.certificateValidity(chain);
+            if (lifetime === undefined) { return Result.err(error("storage", "invalid stored certificate")); }
+            const valid = lifetime;
+            const now = sys.time();
+            if (now >= valid.from && now < valid.until && (valid.until - now) > (valid.until - valid.from) / 3) {
+                return Result.ok(Certificate(chain, utf8(key), valid.from, valid.until));
+            }
+        }
+        Result.err(e) => { if (e.code !== NOT_FOUND) { return Result.err(io("storage", e)); } }
+    }
+    const accountKey = try readKey(sys, dir, "account.key");
+    const directory = try parse(try accepted(try fetch(sys, directoryUrl, "GET", "")));
+    let client = Client(sys, accountKey, "", "", try field(directory, "newNonce"));
+    let contacts: Vec<Json.Json> = []; if (contact.length > 0) { contacts.push(Json.Json.string(contact)); }
+    const account = try post(
+        client,
+        try field(directory, "newAccount"),
+        object(["termsOfServiceAgreed", "contact"], [Json.Json.boolean(true), Json.Json.array(contacts)])
+    );
+    client.kid = Http.header(account.headers, "location") ?? "";
+    if (client.kid.length === 0) { return Result.err(error("account", "account Location is missing")); }
+    const identifiers = domains.map(name => {
+        return Json.Json.object(["type", "value"], [Json.Json.string("dns"), Json.Json.string(name)]);
+    });
+    const ordered = try post(
+        client, try field(directory, "newOrder"), object(["identifiers"], [Json.Json.array(identifiers)])
+    );
+    const orderUrl = Http.header(ordered.headers, "location") ?? "";
+    if (orderUrl.length === 0) { return Result.err(error("order", "order Location is missing")); }
+    let order = try parse(ordered);
+    if (order.field("status").text() === "pending") {
+        const authorizations = order.field("authorizations").list();
+        if (authorizations.length !== domains.length) {
+            return Result.err(error("order", "authorization count differs from domain count"));
+        }
+        for (const authorization of authorizations) { try authorize(client, dir, authorization.text()); }
+        order = try poll(client, orderUrl, "ready");
+    }
+    if (order.field("status").text() !== "valid") {
+        if (order.field("status").text() !== "ready") { return Result.err(error("order", "order is not ready")); }
+        const csr = Crypto.p256Csr(domainKey, domains)!;
+        const finalized = try post(
+            client, try field(order, "finalize"), object(["csr"], [Json.Json.string(Text.base64UrlEncode(csr))])
+        );
+        Task.sleep(try retryAfter(finalized.headers, sys.time()));
+        order = try poll(client, orderUrl, "valid");
+    }
+    const chain = (try post(client, try field(order, "certificate"), "")).body;
+    const lifetime = Crypto.certificateValidity(chain);
+    if (lifetime === undefined) { return Result.err(error("certificate", "invalid certificate chain")); }
+    const valid = lifetime;
+    if (valid.from > sys.time() || valid.until <= sys.time()) {
+        return Result.err(error("certificate", "certificate is outside its validity interval"));
+    }
+    try write(dir, "domain.key", utf8(key));
+    try write(dir, "chain.pem", chain);
+    return Result.ok(Certificate(chain, utf8(key), valid.from, valid.until));
+}
+/** Return the stored certificate until two thirds of its lifetime have elapsed.
+ * Calling this entry agrees to the directory's terms of service. */
+export function certificate(
+    sys: System, dir: Dir, directoryUrl: string, domains: Vec<string>, contact: string
+): Certificate throws AcmeError {
+    if (domains.length === 0 || domains.length > 100) {
+        return Result.err(error("input", "require 1 to 100 DNS names"));
+    }
+    for (const domain of domains) {
+        if (!Crypto.dnsName(domain)) { return Result.err(error("input", `invalid DNS name: ${domain}`)); }
+    }
+    if (contact.length > 0 && !contact.startsWith("mailto:")) {
+        return Result.err(error("input", "contact must be a mailto URL"));
+    }
+    const names = domains.map(name => { return name.toLowerCase(); }).sorted((a, b) => { return a < b; });
+    for (const i of range(1, names.length)) {
+        if (names[i] === names[i - 1]) { return Result.err(error("input", "duplicate DNS name")); }
+    }
+    if (names[0].length > 64) { return Result.err(error("input", "common name exceeds 64 bytes")); }
+    match (dir.open("acme.lock", READ | WRITE | CREATE)) {
+        Result.err(e) => { return Result.err(io("storage", e)); }
+        Result.ok(lock) => {
+            const acquired = Task.cell(false);
+            const work = Task.within(TIMEOUT_MS, (): Result<Certificate, AcmeError> => {
+                match (lock.lock()) {
+                    Result.ok(ok) => { acquired.store(true); }
+                    Result.err(e) => { return Result.err(io("storage", e)); }
+                }
+                return obtain(sys, dir, directoryUrl, names, contact);
+            });
+            if (acquired.load()) { void dir.remove("http-01.json"); } lock.close();
+            match (work) {
+                Result.ok(value) => { return value; }
+                Result.err(fault) => {
+                    return Result.err(error("certificate", `operation timed out or faulted: ${fault.code}`));
+                }
+            }
+        }
+    }
+}
+/** Renew at two thirds of the lifetime and publish to the shared TLS cell.
+ * Errors are returned by the task. The caller must join or monitor it. */
+export function renew(
+    sys: System, dir: Dir, directoryUrl: string, domains: Vec<string>, contact: string, credentials: Tls.Credentials
+): Task.Task<Result<bool, AcmeError>> {
+    return Task.spawn((): Result<bool, AcmeError> => {
+        while (true) {
+            const cert = try certificate(sys, dir, directoryUrl, domains, contact);
+            match (credentials.replace(cert.chain, cert.key)) {
+                Result.ok(ok) => {}
+                Result.err(e) => { return Result.err(io("tls", e)); }
+            }
+            let delay = cert.until - (cert.until - cert.from) / 3 - sys.time();
+            if (delay < 1000) { delay = 1000; }
+            Task.sleep(delay);
+        }
+    });
+}

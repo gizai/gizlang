@@ -1,0 +1,355 @@
+/* A process isolated from the machine (ROADMAP Goal: a process per tenant).
+ * A program started with GIZLANG_ISOLATE=1 in its environment (gizlang:system
+ * SpawnOptions.isolated) confines itself before any of its code runs, while
+ * it still has one thread (gizlang_run_main):
+ *
+ * - new user, mount, network, IPC, UTS and cgroup namespaces, its user
+ *   mapped to itself, so it is no one outside and owns nothing there;
+ * - a PID namespace (below), so no process outside is in reach;
+ * - its working directory as the whole filesystem (pivot_root), so no other
+ *   file, device or /proc is visible; libraries are already loaded;
+ * - a network namespace with no interface up: only descriptors it inherited
+ *   (its pipes) reach anything;
+ * - no capabilities, no_new_privs, and a seccomp filter refusing the calls
+ *   that change namespaces, mounts or credentials, load kernel code, trace
+ *   other processes, or reach kernel interfaces with a history of escapes
+ *   (bpf, perf, userfaultfd, keyrings, io_uring);
+ * - no new machine code: executable mappings come only from files, files are
+ *   executable only in its code folder (gizlang_isolate's CODE, read-only
+ *   inside: a live host's generations, written by its builder outside), and
+ *   anonymous executable memory, mprotect to executable and memfd are refused.
+ *
+ * If any step fails the process exits with status 71 and runs nothing: it
+ * never continues unconfined. Not reviewed independently yet (RUNTIME.md). */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <stdint.h>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/capability.h>
+#include "replay.h"
+
+static int write_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, text, strlen(text));
+    close(fd);
+    return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+#if defined(__x86_64__)
+#define ISOLATE_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define ISOLATE_ARCH AUDIT_ARCH_AARCH64
+#endif
+
+/* Refused with EPERM; another architecture's calls kill the process. */
+static const long refused[] = {
+    SYS_mount, SYS_umount2, SYS_pivot_root, SYS_unshare, SYS_setns, SYS_chroot,
+    SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev,
+    SYS_kexec_load, SYS_kexec_file_load, SYS_init_module, SYS_finit_module, SYS_delete_module,
+    SYS_bpf, SYS_perf_event_open, SYS_userfaultfd, SYS_keyctl, SYS_add_key, SYS_request_key,
+    SYS_open_by_handle_at, SYS_name_to_handle_at, SYS_reboot, SYS_swapon, SYS_swapoff, SYS_acct,
+    SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
+    SYS_setgroups, SYS_capset, SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register,
+    SYS_fsopen, SYS_fsmount, SYS_move_mount, SYS_open_tree, SYS_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
+};
+
+static int filter(void) {
+#ifndef ISOLATE_ARCH
+    return -1;
+#else
+    enum { COUNT = sizeof(refused) / sizeof(refused[0]) };
+    /* arch check, load nr, per call: jeq -> EPERM; clone with namespace
+     * flags -> EPERM; allow. */
+    struct sock_filter program[64 + 2 * COUNT];
+    int n = 0;
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ISOLATE_ARCH, 1, 0);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+    /* x32 shares the audit architecture but uses different syscall numbers. */
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+#endif
+    for (int i = 0; i < COUNT; i++) {
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)refused[i], 0, 1);
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    }
+    /* Only pathname unix sockets can add a capability after confinement.
+     * Handed TCP listeners and their accepted sockets need no socket call. */
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 4);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    /* New machine code: mprotect to executable, and executable memory not
+     * backed by a file, are refused (files are executable only in CODE). */
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 4);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 0, 6);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 3);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    /* clone3 is not available, so threads come from clone (glibc falls back
+     * on ENOSYS), whose flags in arg 0 the filter can see: threads are
+     * allowed, new namespaces are not. */
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 3);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K,
+        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog fprog = { (unsigned short)n, program };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog);
+#endif
+}
+
+/* A PID namespace of its own: every app runs as the same user, so without
+ * one an app could signal another app or the platform (kill(pid, 0) of a
+ * process outside succeeded). The process the spawner started stays outside
+ * and waits; inside, a small init (PID 1, which reaps what the program leaves
+ * and ignores signals it has no handler for) runs the program as PID 2. Both
+ * relay SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1 and SIGUSR2 to the program,
+ * end with its status (128 + signal when one ended it), and the program and
+ * init die with their parent (PR_SET_PDEATHSIG). */
+static pid_t relayed;
+static void relay(int sig) { if (relayed > 0) kill(relayed, sig); }
+static void relay_to(pid_t pid) {
+    static const int signals[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
+    struct sigaction action; memset(&action, 0, sizeof(action)); action.sa_handler = relay;
+    relayed = pid;
+    for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) sigaction(signals[i], &action, NULL);
+}
+static int status_of(int state) { return WIFEXITED(state) ? WEXITSTATUS(state) : 128 + WTERMSIG(state); }
+static int separate(void) {
+    pid_t init = fork();
+    if (init < 0) return -1;
+    if (init > 0) {
+        relay_to(init);
+        int state;
+        while (waitpid(init, &state, 0) < 0) if (errno != EINTR) _exit(70);
+        _exit(status_of(state));
+    }
+    /* Linux only (PID namespaces): the kernel parent-death signal ends init and the program with their parent. The
+     * portable lifeline pipe of process.c would add a poll thread to init for the same guarantee. */
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    pid_t program = fork();
+    if (program < 0) _exit(71);
+    if (program == 0) { prctl(PR_SET_PDEATHSIG, SIGKILL); return 0; }
+    relay_to(program);
+    for (;;) {
+        int state; pid_t done = wait(&state);
+        if (done == program) _exit(status_of(state));
+        if (done < 0 && errno != EINTR) _exit(70);
+    }
+}
+/* A pivot does not revoke an open file or socket. Retain only explicit
+ * capabilities: stdio, handed resource grants, and the live builder's two pipes. */
+static int descriptors(int input, int output) {
+    gizlang_replay_confined();
+    const char *text = getenv("GIZLANG_HANDED");
+    char *end; long handed = text ? strtol(text, &end, 10) : 0;
+    if (text && (!*text || *end || handed < 0 || handed > 16)) { errno = EINVAL; return -1; }
+    for (int fd = 3; fd < 3 + handed; fd++) {
+        struct stat info;
+        if (fstat(fd,&info)<0 || S_ISDIR(info.st_mode)) { errno = EINVAL; return -1; }
+    }
+    DIR *folder = opendir("/proc/self/fd");
+    if (!folder) return -1;
+    struct dirent *entry;
+    while ((entry = readdir(folder))) {
+        char *tail; long fd = strtol(entry->d_name, &tail, 10);
+        if (*tail || fd < 3 || fd < 3 + handed || fd == input || fd == output || fd == dirfd(folder)) continue;
+        close((int)fd);
+    }
+    closedir(folder);
+    return 0;
+}
+static int confine(const char *code, int input, int output) {
+    uid_t uid = getuid(); gid_t gid = getgid();
+    char map[64];
+    if (descriptors(input, output)) return -1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP | CLONE_NEWPID)) return -1;
+    if (write_file("/proc/self/setgroups", "deny")) return -1;
+    snprintf(map, sizeof(map), "%u %u 1\n", (unsigned)uid, (unsigned)uid);
+    if (write_file("/proc/self/uid_map", map)) return -1;
+    snprintf(map, sizeof(map), "%u %u 1\n", (unsigned)gid, (unsigned)gid);
+    if (write_file("/proc/self/gid_map", map)) return -1;
+    /* The working directory becomes "/": a bind mount of itself, pivoted to,
+     * and the old root detached (pivot_root(2): new and put_old the same). */
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return -1;
+    char here[4096];
+    if (!getcwd(here, sizeof(here))) return -1;
+    /* Do not import submounts (a proc/device/host bind under an app folder). */
+    if (mount(here, here, NULL, MS_BIND, NULL) || chdir(here)) return -1;
+    if (mount(NULL, here, NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL)) return -1;
+    if (code) {
+        /* CODE, inside the folder: executable, and read-only from inside. */
+        char path[8200];
+        snprintf(path, sizeof(path), "%s/%s", here, code);
+        if (mount(path, path, NULL, MS_BIND, NULL)) return -1;
+        if (mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL)) return -1;
+    }
+    /* Its temporary files (System.temporaryDir: an in-process GizDB's pending
+     * pages) stay in the folder, on its disk and quota: no /tmp is inside, and
+     * without this every hosted app's store failed to start (QA 2026-10-16). */
+    if (mkdir(".tmp", 0700) && errno != EEXIST) return -1;
+    if (syscall(SYS_pivot_root, ".", ".")) return -1;
+    if (umount2(".", MNT_DETACH)) return -1;
+    if (chdir("/")) return -1;
+    if (setenv("TMPDIR", "/.tmp", 1)) return -1;
+    /* The namespace's capabilities, which the steps above used, go. */
+    struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct none[2] = {{0}};
+    if (syscall(SYS_capset, &header, none)) return -1;
+    if (filter()) return -1;
+    return separate();
+}
+#endif
+
+/* CODE: a folder under the working directory whose files may be executed
+ * (NULL: none). */
+void gizlang_isolate_if_asked(const char *code, int input, int output) {
+    const char *asked = getenv("GIZLANG_ISOLATE");
+    if (!asked || strcmp(asked, "1")) return;
+#if defined(__linux__)
+    /* Only a folder below the working directory: an absolute or upward CODE would make outside files executable. */
+    if (code && (!code[0] || code[0] == '/' || strstr(code, ".."))) { fprintf(stderr, "gizlang: the isolated code folder must be a name under the working directory\n"); exit(71); }
+    if (confine(code, input, output) == 0) { unsetenv("GIZLANG_ISOLATE"); unsetenv("GIZLANG_ISOLATE_CODE"); return; }
+    fprintf(stderr, "gizlang: cannot isolate this process: %s\n", strerror(errno));
+#else
+    (void)code;
+    (void)input; (void)output;
+    fprintf(stderr, "gizlang: cannot isolate this process: only Linux can\n");
+#endif
+    exit(71);
+}
+
+/* Resource limits for a process per tenant (SpawnOptions.limits): the child
+ * runs in a cgroup (v2) of its own below the spawner's, which must be
+ * delegated (systemd Delegate=yes): memory.max, cpu.max in thousandths of
+ * a core, pids.max. The spawner makes the cgroup and passes it as
+ * GIZLANG_CGROUP; the child moves itself in before any of its code runs
+ * (gizlang_limits_enter_if_asked), so nothing it forks starts outside. A child that cannot move in exits 71 and runs nothing.
+ * An OOM kills the cgroup's largest process, not the whole cgroup: a live
+ * host's optimizer (clang, 2 GB for gizstack.com's www) dies alone and the host
+ * goes on serving its unoptimized generation; with memory.oom.group the host
+ * died with it, restarted cold and optimized again (10/14, every ~10 min).
+ * A child that dies leaves no process behind: gizlang_limits_remove kills them. */
+#if defined(__linux__)
+static char limits_base[4096];
+/* The spawner's own cgroup, once made a parent: its processes move to a leaf
+ * ("self"), since cgroup v2 enables controllers for children only in a cgroup
+ * without processes of its own. */
+static int limits_prepare(void) {
+    if (limits_base[0]) return 0;
+    char line[4096]; FILE *file = fopen("/proc/self/cgroup", "r");
+    if (!file) return -1;
+    int found = 0;
+    while (fgets(line, sizeof(line), file)) if (!strncmp(line, "0::", 3)) { found = 1; break; }
+    fclose(file);
+    if (!found) { errno = ENOTSUP; return -1; }
+    line[strcspn(line, "\n")] = 0;
+    char base[4096], leaf[4200];
+    snprintf(base, sizeof(base), "/sys/fs/cgroup%s", strcmp(line + 3, "/") ? line + 3 : "");
+    snprintf(leaf, sizeof(leaf), "%s/cgroup.subtree_control", base);
+    /* Every process in it moves (the service's others too); one started
+     * meanwhile is moved on the next round. */
+    for (int round = 0; write_file(leaf, "+cpu +memory +pids"); round++) {
+        if (errno != EBUSY || round == 8) return -1;
+        char self[4200], procs[4200], pid[32];
+        snprintf(self, sizeof(self), "%s/self", base);
+        if (mkdir(self, 0755) && errno != EEXIST) return -1;
+        snprintf(self, sizeof(self), "%s/self/cgroup.procs", base);
+        snprintf(procs, sizeof(procs), "%s/cgroup.procs", base);
+        FILE *members = fopen(procs, "r");
+        if (!members) return -1;
+        while (fgets(pid, sizeof(pid), members)) { pid[strcspn(pid, "\n")] = 0; write_file(self, pid); }
+        fclose(members);
+    }
+    snprintf(limits_base, sizeof(limits_base), "%s", base);
+    return 0;
+}
+static int limit_file(const char *dir, const char *name, const char *value) {
+    char path[4200]; snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return write_file(path, value);
+}
+#endif
+/* A new cgroup with these limits (0: that one unlimited) in PATH (size
+ * bytes); 0, or -1 with errno. */
+int gizlang_limits_create(int64_t memory, int64_t millicores, int64_t processes, char *path, size_t size) {
+#if defined(__linux__)
+    static unsigned long sequence;
+    if (memory < 0 || millicores < 0 || processes < 0) { errno = EINVAL; return -1; }
+    if (limits_prepare()) return -1;
+    snprintf(path, size, "%s/child-%ld-%lu", limits_base, (long)getpid(), ++sequence);
+    if (mkdir(path, 0755)) return -1;
+    char value[64];
+    int failed = 0;
+    if (memory) {
+        snprintf(value, sizeof(value), "%lld", (long long)memory);
+        failed |= limit_file(path, "memory.max", value);
+        /* Swap would let it pass memory.max; absent without swap accounting. */
+        if (limit_file(path, "memory.swap.max", "0") && errno != ENOENT) failed = 1;
+    }
+    if (millicores) { snprintf(value, sizeof(value), "%lld 100000", (long long)millicores * 100); failed |= limit_file(path, "cpu.max", value); }
+    if (processes) { snprintf(value, sizeof(value), "%lld", (long long)processes); failed |= limit_file(path, "pids.max", value); }
+    if (failed) { int error = errno; rmdir(path); errno = error; return -1; }
+    return 0;
+#else
+    (void)memory; (void)millicores; (void)processes; (void)path; (void)size;
+    errno = ENOTSUP; return -1;
+#endif
+}
+/* The cgroup's processes killed (the child's leftover descendants) and the
+ * cgroup removed, once the child has ended. */
+void gizlang_limits_remove(const char *path) {
+#if defined(__linux__)
+    limit_file(path, "cgroup.kill", "1");
+    for (int tries = 0; tries < 100 && rmdir(path) && errno == EBUSY; tries++) usleep(1000);
+#else
+    (void)path;
+#endif
+}
+void gizlang_limits_enter_if_asked(void) {
+    const char *path = getenv("GIZLANG_CGROUP");
+    if (!path) return;
+#if defined(__linux__)
+    if (limit_file(path, "cgroup.procs", "0") == 0) { unsetenv("GIZLANG_CGROUP"); return; }
+    fprintf(stderr, "gizlang: cannot enter its resource limits: %s\n", strerror(errno));
+#else
+    fprintf(stderr, "gizlang: cannot enter its resource limits: only Linux can\n");
+#endif
+    exit(71);
+}

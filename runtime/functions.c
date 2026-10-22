@@ -1,0 +1,322 @@
+/* kernel units (gizlang:functions load, tools/cli/common.giz functionUnit): the entry of the compiled unit of one
+ * kernel source, found by its sha256. A unit is a shared object in GIZLANG_CACHE/functions/HASH-TOOLCHAIN.so
+ * (HASH-TOOLCHAIN-v4.so when compiled for that x86-64 level); a cache hit is one dlopen. A miss runs
+ * `$GIZLANG_CLI function HASH` with the source on its standard input, which compiles the unit
+ * and prints its path. The unit's SDK and runtime calls bind to this program, which exports them, and a unit of
+ * another toolchain fails to load (its guard symbol is not here), so a stale unit is compiled again once. Without
+ * GIZLANG_CLI, or when the unit cannot compile, the entry is 0. Each hash loads once per process. A release links the
+ * units of the sources its warm-up recorded (tools/cli/common.giz staticUnits): their entries, by hash, are in
+ * gizlang_function_units, which is looked up first and is absent (weak, null) from any other program. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* SCHED_IDLE */
+#endif
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include "win32.h"
+#define UNIT_SUFFIX "dll"
+#define UNIT_ABSOLUTE(path) ((path)[0] && (path)[1] == ':')
+#else
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sched.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define UNIT_SUFFIX "so"
+#define UNIT_ABSOLUTE(path) ((path)[0] == '/')
+#endif
+#include "runtime.h"
+#include "replay.h"
+
+extern char **environ;
+
+enum { FUNCTION_HASH_BYTES = 64, FUNCTION_PATH_CAPACITY = 4096 };
+static const char FUNCTION_ENTRY_SYMBOL[] = "gizlang_function";
+
+typedef struct StaticUnit { const char *hash; void *entry; } StaticUnit;
+extern const StaticUnit gizlang_function_units[] __attribute__((weak));
+extern const int64_t gizlang_function_unit_count __attribute__((weak));
+
+static int64_t static_entry(const char *hash) {
+    if (!&gizlang_function_unit_count) return 0;
+    for (int64_t at = 0; at < gizlang_function_unit_count; at++)
+        if (memcmp(gizlang_function_units[at].hash, hash, FUNCTION_HASH_BYTES) == 0) return (int64_t)(uintptr_t)gizlang_function_units[at].entry;
+    return 0;
+}
+
+typedef struct Loaded { struct Loaded *next; char hash[FUNCTION_HASH_BYTES]; int64_t entry; } Loaded;
+static Loaded *loaded;
+static pthread_mutex_t loaded_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int hex_hash(const char *hash, size_t length) {
+    if (length != FUNCTION_HASH_BYTES) return 0;
+    for (size_t i = 0; i < length; i++) if (!((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f'))) return 0;
+    return 1;
+}
+/* The units' folder of the CLI's store (tools/cli/common.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang,
+ * else ~/.cache/gizlang. */
+static int units_folder(char *path) {
+    const char *cache = getenv("GIZLANG_CACHE"); const char *xdg = getenv("XDG_CACHE_HOME"); const char *home = getenv("HOME");
+    int n;
+    if (cache && *cache) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/functions", cache);
+    else if (xdg && *xdg) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/gizlang/functions", xdg);
+    else if (home && *home) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/.cache/gizlang/functions", home);
+    else return 0;
+    return n > 0 && n < FUNCTION_PATH_CAPACITY;
+}
+/* Why the last load under loaded_lock found no entry (gizlang_function_error): a unit that is there but does not load
+ * (an undefined SDK symbol, another toolchain) reads otherwise as "no compiler is reachable". */
+static char load_error[512];
+static int64_t entry_of(const char *path) {
+    gizlang_inputs_library(path);
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!library) { const char *why = dlerror(); snprintf(load_error, sizeof load_error, "%s", why ? why : path); return 0; }
+    void *entry = dlsym(library, FUNCTION_ENTRY_SYMBOL);
+    if (!entry) { snprintf(load_error, sizeof load_error, "%s has no %s", path, FUNCTION_ENTRY_SYMBOL); dlclose(library); return 0; }
+    return (int64_t)(uintptr_t)entry;
+}
+/* The folder's units (HASH-TOOLCHAIN.so), read once per process and sorted, so a lookup is a binary search: the folder
+ * keeps every unit any tree on the host built (37k files on backup), and a readdir of it per lookup made a warm npm CLI
+ * start take seconds (ava --version loads 2,474 units; 10/17). A unit made after the read is a miss here, and its
+ * compile (compile_unit) finds it in the store and gives its path. Called under loaded_lock. */
+static char **unit_names;
+static size_t unit_count;
+static int units_read;
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void read_units(const char *folder) {
+    units_read = 1;
+    DIR *listing = opendir(folder);
+    if (!listing) return;
+    size_t capacity = 0;
+    const size_t suffix = strlen("." UNIT_SUFFIX);
+    for (struct dirent *item = readdir(listing); item; item = readdir(listing)) {
+        const char *name = item->d_name;
+        /* Only units: the folder also keeps each warmed module's object (HASH-TOOLCHAIN.o) for release links, which no
+         * dlopen loads (a fast build died on internal/errors' .o, 10/16). */
+        size_t length = strlen(name);
+        if (length <= FUNCTION_HASH_BYTES + suffix || name[FUNCTION_HASH_BYTES] != '-' || strcmp(name + length - suffix, "." UNIT_SUFFIX) != 0) continue;
+        if (unit_count == capacity) {
+            capacity = capacity ? capacity * 2 : 4096;
+            char **grown = realloc(unit_names, capacity * sizeof *grown);
+            if (!grown) abort();
+            unit_names = grown;
+        }
+        char *copy = strdup(name);
+        if (!copy) abort();
+        unit_names[unit_count++] = copy;
+    }
+    closedir(listing);
+    qsort(unit_names, unit_count, sizeof *unit_names, by_name);
+}
+/* The entry of this program's unit of HASH among the folder's HASH-TOOLCHAIN units (each toolchain writes its own, so
+ * two trees on a host do not compile each other's over again): the first that loads. A unit of another toolchain fails
+ * on its guard symbol and is no error of this program's: without GIZLANG_CLI it reads as none there, as a release
+ * without the source in its warm-up should (it loaded a stale unit of the host's cache and died, 10/16). */
+int32_t gizlang_cpu_level(void);
+/* The x86-64 level a unit was compiled for, from its name's suffix (HASH-TOOLCHAIN-v4.so, tools/cli/functions.giz
+ * unitPath): 4, 3, or 2 for the baseline. */
+static int32_t unit_level(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot - name < 3 || dot[-3] != '-' || dot[-2] != 'v') return 2;
+    return dot[-1] == '4' ? 4 : dot[-1] == '3' ? 3 : 2;
+}
+static int64_t cached_entry(const char *hash) {
+    char folder[FUNCTION_PATH_CAPACITY], path[FUNCTION_PATH_CAPACITY];
+    if (!units_folder(folder)) return 0;
+    if (!units_read) read_units(folder);
+    size_t low = 0, high = unit_count;
+    while (low < high) { size_t mid = low + (high - low) / 2; if (strncmp(unit_names[mid], hash, FUNCTION_HASH_BYTES) < 0) low = mid + 1; else high = mid; }
+    int64_t entry = 0;
+    for (size_t at = low; at < unit_count && !entry && strncmp(unit_names[at], hash, FUNCTION_HASH_BYTES) == 0; at++) {
+        if (unit_level(unit_names[at]) > gizlang_cpu_level()) continue;
+        int n = snprintf(path, sizeof path, "%s/%s", folder, unit_names[at]);
+        if (n <= 0 || n >= (int)sizeof path) continue;
+        entry = entry_of(path);
+        if (!entry && strstr(load_error, "gizlang_toolchain_")) load_error[0] = 0;
+    }
+    return entry;
+}
+/* `$GIZLANG_CLI function HASH` with SOURCE on its standard input: the unit's path on its first output line, else "".
+ * IDLE (a compile in the background, gizlang_function_ready) runs it, and the compilers it starts, at the idle
+ * priority: they use only CPU time the program leaves, so a database's queries do not wait for their own kernels. */
+static int compile_unit(char *path, const char *hash, const char *source, size_t length, int idle) {
+    const char *cli = getenv("GIZLANG_CLI");
+    if (!cli || !*cli) return 0;
+    int input[2], output[2];
+    if (pipe(input) != 0) return 0;
+    if (pipe(output) != 0) { close(input[0]); close(input[1]); return 0; }
+    posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, input[0], 0); posix_spawn_file_actions_adddup2(&actions, output[1], 1);
+    posix_spawn_file_actions_addclose(&actions, input[1]); posix_spawn_file_actions_addclose(&actions, output[0]);
+    char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
+    char *argv[] = { (char *)cli, "function", word, NULL };
+    pid_t child;
+    gizlang_inputs_spawn(cli, NULL, NULL);
+    posix_spawnattr_t *chosen = NULL;
+#if defined(__linux__) && defined(SCHED_IDLE)
+    posix_spawnattr_t attributes; posix_spawnattr_init(&attributes);
+    if (idle) {
+        struct sched_param param; memset(&param, 0, sizeof param);
+        posix_spawnattr_setschedpolicy(&attributes, SCHED_IDLE); posix_spawnattr_setschedparam(&attributes, &param);
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSCHEDULER); chosen = &attributes;
+    }
+#else
+    (void)idle;
+#endif
+    const int spawned = posix_spawnp(&child, cli, &actions, chosen, argv, environ) == 0;
+#if defined(__linux__) && defined(SCHED_IDLE)
+    posix_spawnattr_destroy(&attributes);
+#endif
+    posix_spawn_file_actions_destroy(&actions);
+    close(input[0]); close(output[1]);
+    if (spawned) {
+        size_t written = 0;
+        while (written < length) {
+            ssize_t n = write(input[1], source + written, length - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            written += (size_t)n;
+        }
+    }
+    close(input[1]);
+    size_t got = 0;
+    while (spawned && got + 1 < FUNCTION_PATH_CAPACITY) {
+        ssize_t n = read(output[0], path + got, FUNCTION_PATH_CAPACITY - 1 - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(output[0]);
+    path[got] = 0;
+    char *end = strchr(path, '\n'); if (end) *end = 0;
+    int status = 0;
+    if (!spawned) return 0;
+    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 0;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && UNIT_ABSOLUTE(path);
+}
+/* Collect mode (`gizstack build --warmup`, tools/cli/common.giz collectFunctions): a kernel source the program does
+ * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
+static void collect_source(const char *hash, const char *source, size_t length, const char *ext) {
+    const char *folder = getenv("GIZLANG_COLLECT");
+    if (!folder || !*folder) return;
+    char path[FUNCTION_PATH_CAPACITY];
+    int n = snprintf(path, sizeof path, "%s/%.*s.%s", folder, FUNCTION_HASH_BYTES, hash, ext);
+    if (n <= 0 || n >= (int)sizeof path) return;
+    FILE *out = fopen(path, "wb");
+    if (!out) return;
+    fwrite(source, 1, length, out);
+    fclose(out);
+}
+int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
+    (void)status; (void)ctx;
+    const char *word = (const char *)(uintptr_t)hash;
+    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || source_length < 0) return 0;
+    pthread_mutex_lock(&loaded_lock);
+    for (Loaded *found = loaded; found; found = found->next) {
+        if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
+    }
+    int64_t entry = static_entry(word);
+    if (entry) { pthread_mutex_unlock(&loaded_lock); return entry; }
+    char path[FUNCTION_PATH_CAPACITY];
+    load_error[0] = 0;
+    entry = cached_entry(word);
+    if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path);
+    if (entry) {
+        Loaded *made = malloc(sizeof *made);
+        if (!made) abort();
+        memcpy(made->hash, word, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made;
+    }
+    pthread_mutex_unlock(&loaded_lock);
+    return entry;
+}
+/* Why the last gizlang_function_load returned 0, when its unit failed to load: "" when there was none, or it loaded. */
+void gizlang_function_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
+    pthread_mutex_lock(&loaded_lock);
+    char text[sizeof load_error]; memcpy(text, load_error, sizeof text); text[sizeof text - 1] = 0;
+    pthread_mutex_unlock(&loaded_lock);
+    /* A unit that is not there yet is the usual miss: only a present one that fails says why. */
+    if (strstr(text, "No such file")) text[0] = 0;
+    const size_t used = strlen(text);
+    void *data = gizlang_buffer_allocate(ctx, (int64_t)used);
+    if (!data && used) { *status = GIZLANG_FAULT_MEMORY; return; }
+    memcpy(data, text, used);
+    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)used};
+}
+
+/* gizlang:functions ready: the entry of a unit this process loaded, links or finds in the cache, else 0 at once. On the
+ * first miss of a hash its unit joins a queue that one thread compiles in order, at the idle priority, and loads
+ * (compile_unit, entry_of), so a later call finds it; a database statement runs without the unit meanwhile
+ * (db/sql/exec/compiled.giz). A compile per miss, all at once at normal priority, took the cores of the queries that followed
+ * (ClickBench at 1M rows: 12 units, the small queries after them 2 to 20 times slower). A hash whose compile failed is
+ * not tried again in this process. */
+typedef struct Pending { struct Pending *next; char hash[FUNCTION_HASH_BYTES]; } Pending;
+static Pending *pending;
+typedef struct Job { struct Job *next; char hash[FUNCTION_HASH_BYTES]; char *source; size_t length; } Job;
+/* The units to compile, first in first out, and whether the thread that compiles them runs (both under loaded_lock). */
+static Job *queued, *queued_last;
+static int compiling;
+
+static int64_t remember(const char *hash, int64_t entry) {
+    Loaded *made = malloc(sizeof *made);
+    if (!made) abort();
+    memcpy(made->hash, hash, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made;
+    return entry;
+}
+static void *compile_jobs(void *argument) {
+    (void)argument;
+    for (;;) {
+        pthread_mutex_lock(&loaded_lock);
+        Job *job = queued;
+        if (!job) { compiling = 0; pthread_mutex_unlock(&loaded_lock); return NULL; }
+        queued = job->next; if (!queued) queued_last = NULL;
+        pthread_mutex_unlock(&loaded_lock);
+        char path[FUNCTION_PATH_CAPACITY];
+        const int64_t entry = compile_unit(path, job->hash, job->source, job->length, 1) ? entry_of(path) : 0;
+        if (entry) { pthread_mutex_lock(&loaded_lock); remember(job->hash, entry); pthread_mutex_unlock(&loaded_lock); }
+        free(job->source); free(job);
+    }
+}
+int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
+    (void)status; (void)ctx;
+    const char *word = (const char *)(uintptr_t)hash;
+    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || source_length < 0) return 0;
+    pthread_mutex_lock(&loaded_lock);
+    for (Loaded *found = loaded; found; found = found->next) {
+        if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
+    }
+    for (Pending *found = pending; found; found = found->next) {
+        if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { pthread_mutex_unlock(&loaded_lock); return 0; }
+    }
+    collect_source(word, (const char *)(uintptr_t)source, (size_t)source_length, "giz");
+    int64_t entry = static_entry(word);
+    if (!entry) entry = cached_entry(word);
+    if (entry) { remember(word, entry); pthread_mutex_unlock(&loaded_lock); return entry; }
+    Pending *mark = malloc(sizeof *mark);
+    Job *job = malloc(sizeof *job);
+    char *copy = malloc(source_length > 0 ? (size_t)source_length : 1);
+    if (!mark || !job || !copy) abort();
+    memcpy(mark->hash, word, FUNCTION_HASH_BYTES); mark->next = pending; pending = mark;
+    memcpy(job->hash, word, FUNCTION_HASH_BYTES); memcpy(copy, (const char *)(uintptr_t)source, (size_t)source_length);
+    job->source = copy; job->length = (size_t)source_length; job->next = NULL;
+    if (queued_last) queued_last->next = job; else queued = job;
+    queued_last = job;
+    if (!compiling) {
+        pthread_attr_t attributes; pthread_t thread;
+        pthread_attr_init(&attributes); pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        compiling = pthread_create(&thread, &attributes, compile_jobs, NULL) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!compiling) { queued = queued_last = NULL; free(copy); free(job); }
+    }
+    pthread_mutex_unlock(&loaded_lock);
+    return 0;
+}
+/* gizlang:functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
+ * (status, context, the address of io) is this declaration's own after ENTRY, so the call forwards them unchanged. */
+void gizlang_function_kernel(int32_t *status, Gizlang_Context *ctx, int64_t entry, void *io) {
+    ((void (*)(int32_t *, Gizlang_Context *, void *))(uintptr_t)entry)(status, ctx, io);
+}
