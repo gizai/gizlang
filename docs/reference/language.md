@@ -27,7 +27,7 @@ read [TYPESCRIPT](typescript.md) first. It shows on one page what you write diff
 
 ## Declarations
 
-```typescript
+```gizlang
 const ANSWER = 40;                      // module constant
 export const SCALE: f64 = 1;            // annotated constant
 
@@ -227,7 +227,7 @@ The compiler applies these alias rules:
 
 ## Comments, docs, annotations and aliases
 
-```typescript
+```gizlang
 /** Stores the record in a table. */
 export type Table = { name: string; };
 export type Key = {};                   // a marker: only annotations use it
@@ -242,6 +242,7 @@ export type Person = {
     /** Its key. */
     @Key
     id: i64;
+    name: string;
     tags: Ids;
 };
 
@@ -257,7 +258,7 @@ export type Person = {
  * ```
  * @deprecated use Person.label
  */
-export function Person.name(self: Person): string { ... }
+export function Person.name(self: Person): string { return self.name.trim(); }
 ```
 
 ### Comments
@@ -347,10 +348,14 @@ reads any record without generated code.
   same function. Owned locals bound after the start of the loop are released on the way out.
 - The exhaustive statement `match (value) { ... }`:
 
-```typescript
-match (shape) {
-    Shape.circle(radius) => { return 3.0 * radius * radius; }
-    Shape.square(side) => { return side * side; }
+```gizlang
+type Shape = | { kind: "circle"; radius: f64; } | { kind: "square"; side: f64; };
+
+export function area(shape: Shape): f64 {
+    match (shape) {
+        Shape.circle(radius) => { return 3.0 * radius * radius; }
+        Shape.square(side) => { return side * side; }
+    }
 }
 ```
 
@@ -399,8 +404,14 @@ namespace import through the namespace: `Text.IntegerParse.ok(n)`.
 
 Markup (TSX) is an expression of type `Html` from `gizlang:html`. Write it as in React:
 
-```typescript
-<li class="todo" data-k={t.id}><input type="checkbox" checked={t.done}/>{t.title}</li>
+```gizlang
+import {Html} from "gizlang:html";
+
+type Todo = { id: string; title: string; done: bool; };
+
+export function item(t: Todo): Html {
+    return <li class="todo" data-k={t.id}><input type="checkbox" checked={t.done}/>{t.title}</li>;
+}
 ```
 
 ### Holes and attributes
@@ -452,7 +463,7 @@ A function that can fail says so in its signature: `function half(n: i64): i64 t
 `Result<i64, string>`, and its callers take the value (`i64`) of a call: a failure returns from the caller as the
 same failure, so a caller that throws the same type needs no code for it.
 
-```typescript
+```gizlang
 function half(n: i64): i64 throws string {
     if (n % 2 !== 0) { throw "odd"; }
     return n / 2;
@@ -498,9 +509,14 @@ A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gi
 `try e` unwraps that first case. Any other case of `e` returns from the function. It becomes the case with the same
 name in the declared result type. That case must have the same payload types.
 
-```typescript
+```gizlang
 import {Result} from "gizlang:core";
-function ratio(a: i64, b: i64): Result<i64, string> {
+
+function divide(a: i64, b: i64): Result<i64, string> {
+    if (b === 0) { return Result.err("division by zero"); }
+    return Result.ok(a / b);
+}
+export function ratio(a: i64, b: i64): Result<i64, string> {
     const q = try divide(a, b);           // returns Result.err(...) when divide fails
     return Result.ok(q * 100);
 }
@@ -604,7 +620,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `len`, `sqrt`, `wrapping_add/sub/mul`, `mul_high`, `trailing_zeros`, `leading_zeros`, `count_ones` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). It never faults, also past the end. True. |
 
-```typescript
+```gizlang
 function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
     let count = 0;
     let i = 0;
@@ -1050,15 +1066,20 @@ GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program say
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
 the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
-```typescript
+```gizlang
+import * as T from "gizml:tensor";
 import * as Tile from "gizml:tile";
-const c2 = Tile.run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], (p: Tile.Program): void => {
-    const i = p.id(0); const j = p.id(1);
-    const A = p.read(a, [128, 32]); const B = p.read(b, [32, 128]);
-    const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
-        (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
-    p.write(c, [128, 128]).put(acc.relu(), [i, j]);
-})[0];
+
+/** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
+export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
+    return Tile.run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], (p: Tile.Program): void => {
+        const i = p.id(0); const j = p.id(1);
+        const A = p.read(a, [128, 32]); const B = p.read(b, [32, 128]);
+        const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
+            (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
+        p.write(c, [128, 128]).put(acc.relu(), [i, j]);
+    })[0];
+}
 ```
 
 - `run(grid, body)`: `body` once per grid point (1 to 3 sizes, axis 0 fastest). It returns the tensors written, in
@@ -1449,9 +1470,14 @@ with `hash` (interface `Key`).
 
 `PageDirectory<T>` stores indexed immutable versions behind a persistent 32-way radix directory:
 
-```typescript
-let pages = newPageDirectory<Vec<i64>>();
-pages.append([1])!;
+```gizlang
+import {newPageDirectory} from "gizlang:collections";
+
+function main(): void {
+    let pages = newPageDirectory<Vec<i64>>();
+    pages.append([1])!;
+    print(`${pages.count()}`);
+}
 ```
 
 - Use `count()`, `capacity()`, `get(index): Option<T>`, `set(index, value): bool`,
@@ -1529,7 +1555,7 @@ it started with.
 
 ## Effects and contracts
 
-```typescript
+```gizlang
 function increment(x: i64): i64
 requires x < 100
 ensures result > x

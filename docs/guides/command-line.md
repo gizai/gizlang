@@ -53,7 +53,7 @@ Make a folder `hello` with these three files.
 
 `main.giz`:
 
-```typescript
+```gizlang title="main.giz"
 import {System} from "gizlang:system";
 import {greeting} from "./greet.giz";
 
@@ -67,7 +67,7 @@ function main(sys: System): void {
 
 `greet.giz`:
 
-```typescript
+```gizlang title="greet.giz"
 export function greeting(name: string): string {
     return "Hello, " + name + ".";
 }
@@ -75,7 +75,7 @@ export function greeting(name: string): string {
 
 `greet.test.giz` (the tests of `greet.giz`):
 
-```typescript
+```gizlang title="greet.test.giz"
 import {equal} from "gizlang:test";
 import {greeting} from "./greet.giz";
 
@@ -331,7 +331,7 @@ giz fmt messy.giz
 
 Before:
 
-```typescript
+```gizlang
 function twice(x:i64):i64{
 return x*2;
 }
@@ -339,7 +339,7 @@ return x*2;
 
 After:
 
-```typescript
+```gizlang
 function twice(x: i64): i64 {
     return x * 2;
 }
@@ -428,7 +428,7 @@ always tests a change.
 
 `tick.giz`:
 
-```typescript
+```gizlang
 import * as Task from "gizlang:task";
 
 function message(): string {
@@ -578,7 +578,7 @@ to publish". Get the token at [gizstack.com/token](https://gizstack.com/token) a
 
 Make a package `app` that uses `geo`. `app/main.giz`:
 
-```typescript
+```gizlang error=E_MODULE
 import {Point, distance} from "geo:shapes";
 function main(): void {
     print(string(distance(Point(6.0, 8.0))));

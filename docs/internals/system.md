@@ -22,17 +22,25 @@ in [LANGUAGE](../reference/language.md).
 
 ## Tasks
 
-```typescript
+```gizlang
+import {System} from "gizlang:system";
 import * as Task from "gizlang:task";
-const a = Task.spawn(() => { return fib(20); });
-const b = Task.spawn(() => { Task.sleep(5); return "done"; });
-const total = Task.join(a);   // Result<i64, Task.Fault>
-const lines = Task.channel<string>(16);
-Task.spawn(() => { Task.send(lines, "hello"); Task.close(lines); return 0; });
-const first = Task.receive(lines);   // Option<string>
-const rows = Task.parallel(4, (band: i64): Vec<f64> => { return multiplyRows(left, right, band); });
-const counted = Task.thread((own: System): i64 => { return countLines(own, "big.log"); });
-const many = counted.join();   // Result<i64, Task.Fault>
+
+function fib(n: i64): i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+function countLines(sys: System, path: string): i64 { return string(sys.readFile(path)!).split("\n").length; }
+
+function main(sys: System): void {
+    const a = Task.spawn(() => { return fib(20); });
+    const b = Task.spawn(() => { Task.sleep(5); return "done"; });
+    const total = Task.join(a);   // Result<i64, Task.Fault>
+    const lines = Task.channel<string>(16);
+    Task.spawn(() => { Task.send(lines, "hello"); Task.close(lines); return 0; });
+    const first = Task.receive(lines);   // Option<string>
+    const rows = Task.parallel(4, (band: i64): Vec<f64> => { return [f64(band)]; });
+    const counted = Task.thread((own: System): i64 => { return countLines(own, "big.log"); });
+    const many = counted.join();   // Result<i64, Task.Fault>
+    print(`${total.unwrap()} ${first ?? ""} ${rows.length} ${Task.join(b).unwrap()} ${many.unwrap()}`);
+}
 ```
 
 ### Tasks on one thread
@@ -211,7 +219,7 @@ reach anything that it was not given.
 | `sys.printError(line)` | Writes `line` and a newline on standard error, for diagnostics. |
 | `sys.exit(code)` | Ends the process. Refer to [Temporary directories and exit](#temporary-directories-and-exit). |
 
-```typescript
+```gizlang
 import {System, IoError} from "gizlang:system";
 import {Result} from "gizlang:core";
 function count(sys: System): Result<i64, IoError> {
@@ -422,8 +430,14 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 `gizlang:tls` secures a TCP `Stream` in place. Only a program that imports the module links OpenSSL.
 
-```typescript
-const page = try Tls.client(try sys.connect("example.com", 443), "example.com");
+```gizlang
+import {System, Stream, IoError} from "gizlang:system";
+import * as Tls from "gizlang:tls";
+
+/** A TLS stream to example.com. */
+export function secure(sys: System): Stream throws IoError {
+    return try Tls.client(try sys.connect("example.com", 443), "example.com");
+}
 ```
 
 | Function | Meaning |
@@ -521,11 +535,22 @@ does this for `Web.listen`. Turn it on only for a port that nothing but a balanc
 threads of their own (`Task.thread`), each with its own `System`, `Ready` set and memory. Each call listens on the same port with
 `listenShared`, and the kernel spreads the connections among them. This is the way for a server of any protocol, not only HTTP:
 
-```typescript
-const ended = serveThreads(sys, Task.cores(), (own: System, i: i64): Result<i64, IoError> => {
-    const listener = own.listenShared("0.0.0.0", port)!;
-    return Http.serve(listener, handlerOf(own));   // or your own loop over ready(), accept and wait
-});
+```gizlang
+import {System, IoError, serveThreads} from "gizlang:system";
+import * as Task from "gizlang:task";
+import * as Http from "gizlang:http";
+
+function handlerOf(own: System): (request: Http.Request) => Http.Response {
+    return (request: Http.Request): Http.Response => { return Http.text(200, "hello"); };
+}
+function main(sys: System): void {
+    const port = 8080;
+    const ended = serveThreads(sys, Task.cores(), (own: System, i: i64): Result<i64, IoError> => {
+        const listener = own.listenShared("0.0.0.0", port)!;
+        return Http.serve(listener, handlerOf(own));   // or your own loop over ready(), accept and wait
+    });
+    print(`${ended.unwrap()} requests`);
+}
 ```
 
 - It returns the sum of the counts, or the first error. A thread that faults is `IO_FAILURE`.
@@ -588,11 +613,17 @@ full physical access rights of the OS descriptor, as a stream grant does. Native
 can use either direction, whatever the standard name of the descriptor is. Thus a narrowed
 capability cannot export broader access.
 
-```typescript
-const output = try sys.run("printf", ["hello %s", "world"]);
-const defaults = spawnOptions();
-const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
-const child = try sys.spawn("cat", [], options);
+```gizlang
+import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang:system";
+
+export function runBoth(sys: System): i64 throws IoError {
+    const output = try sys.run("printf", ["hello %s", "world"]);
+    const defaults = spawnOptions();
+    const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
+    const child = try sys.spawn("cat", [], options);
+    print(string(output.stdout));
+    return (try child.wait()).exitCode();
+}
 ```
 
 ### Child processes
@@ -617,7 +648,7 @@ both output pipes concurrently, closes them, and returns `Result<Output, IoError
 
 A program reads process signals as a stream in a task. It does not install handlers:
 
-```ts
+```gizlang
 import {System, TERM, INT, HUP} from "gizlang:system";
 
 function main(sys: System): void {
@@ -719,7 +750,7 @@ threads. 0 leaves a limit off.
 `declare function name(params): T effects {...} from "library";` binds a C function. It is
 linked with `-llibrary`. The `from` clause is optional for the C library.
 
-```typescript
+```gizlang
 declare function cbrt(x: f64): f64 effects {} from "m";
 declare function compress2(dest: mut bytes, destLen: mut u64, source: bytes, sourceLen: u64, level: i32): i32 effects {} from "z";
 type Tm = { sec: i32; min: i32; hour: i32; mday: i32; mon: i32; year: i32; wday: i32; yday: i32; isdst: i32; gmtoff: i64; zone: u64; };
@@ -789,7 +820,7 @@ Rules:
 - A foreign module gets no grant by default. The entry too can declare one only when its
   module is listed under `"native"`.
 
-```typescript
+```gizlang error=E_MODULE
 declare function basename(path: string): string from "node:path";
 ```
 
@@ -834,21 +865,27 @@ A ring belongs to one thread: its submitter and its reaper.
 Gizlang code serves its requests. It is a storage module, as `fs/fuse.giz` is, not an SDK module. Use it to attach a volume on the local host. For a volume
 on a different host, use NBD: it is the network wire only.
 
-```typescript
-import * as Ublk from "../fs/ublk.giz";
-const defaults = Ublk.options(16384);   // 8 MiB in 512-byte sectors
-const options = {...defaults, queues: 2, depth: 32};
-const device = Ublk.create(sys, options, (own: System, queue: i64): Ublk.Handler => {
-    const file = own.directory(folder)!.open("disk", READ | WRITE)!;
-    return (request: Ublk.Request, data: mut bytes): Result<i64, i64> => {
-        if (request.op === Ublk.READ) { data = file.readAt(request.offset, request.length)!; return Result.ok(data.length); }
-        if (request.op === Ublk.WRITE) { return Result.ok(file.writeAt(request.offset, slice(data, 0, request.length))!); }
-        return Result.ok(0);
-    };
-})!;
-// ... use device.path ...
-device.stop(sys)!;
-device.delete(sys)!;
+```gizlang
+import {System, READ, WRITE} from "gizlang:system";
+import {Result} from "gizlang:core";
+import * as Ublk from "gizfs:ublk";
+
+/** Serves the file disk of FOLDER as a block device, then removes the device. */
+export function serveDisk(sys: System, folder: string): void {
+    const defaults = Ublk.options(16384);   // 8 MiB in 512-byte sectors
+    const options = {...defaults, queues: 2, depth: 32};
+    const device = Ublk.create(sys, options, (own: System, queue: i64): Ublk.Handler => {
+        const file = own.directory(folder)!.open("disk", READ | WRITE)!;
+        return (request: Ublk.Request, data: mut bytes): Result<i64, i64> => {
+            if (request.op === Ublk.READ) { data = file.readAt(request.offset, request.length)!; return Result.ok(data.length); }
+            if (request.op === Ublk.WRITE) { return Result.ok(file.writeAt(request.offset, slice(data, 0, request.length))!); }
+            return Result.ok(0);
+        };
+    })!;
+    // ... use device.path ...
+    device.stop(sys)!;
+    device.delete(sys)!;
+}
 ```
 
 | Item | Meaning |
@@ -910,7 +947,7 @@ Access:
 `name`. The first time, it creates the object from `initial`. Under `giz live`, every
 generation sees the same named state.
 
-```typescript
+```gizlang
 import * as Live from "gizlang:live";
 import * as Memory from "gizlang:memory";
 type Counter = { count: i64; label: string; };   // label added while running

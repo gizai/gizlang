@@ -20,12 +20,19 @@ the fields of records, unions and Vecs. `===` on class instances (`Ref` values) 
 
 **Records and unions** are values. Assignment copies them. They are never shared: where TypeScript would show a change of a copy through another name (`const b = a; b.x = 1;`, or `m = a; m.x = 1;` with `a` read after), the compiler refuses it and names a class, which is shared. An operator on a
 record calls its method of that name: `a + b` is `a.add(b)` (`- * / ** < <= > >= -x`: sub mul div pow lt le gt ge neg).
-```typescript
+```gizlang
 type Line = { sku: string; qty: i64; };
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
-const s = Status.paid(5);                   // or an object literal with an expected type
-const l2 = { ...line, qty: 2 };             // spread a value
-const all = [0, ...xs, 9, ...ys];          // join vectors in order: [0].concat(xs).concat([9]).concat(ys)
+
+function main(): void {
+    const s = Status.paid(5);                  // or an object literal with an expected type
+    const line: Line = { sku: "A1", qty: 1 };
+    const l2 = { ...line, qty: 2 };            // spread a value
+    const xs = [1, 2];
+    const ys = [3];
+    const all = [0, ...xs, 9, ...ys];          // join vectors in order: [0].concat(xs).concat([9]).concat(ys)
+    print(`${s.kind === "paid"} ${l2.qty} ${all.length}`);
+}
 ```
 A `let` local changes in place at any path: `o.lines[i].qty = 3; o.lines.push(l);`. A
 function changes the value of its caller only through a `mut` parameter:
@@ -52,13 +59,19 @@ rejects a call spread when holding it before the statement would change this ord
 - A generic class `class Box<T>` is generic in its record, constructor and methods: `new Box(3)` is a `Box<i64>`, and a
   method can have type parameters of its own.
 - There is no `extends` (no inheritance). `implements` names interfaces that the methods implement.
-```typescript
+```gizlang
 class Counter {
     constructor(private count: i64) {}
     add(n: i64): void { this.count += n; }
     get value(): i64 { return this.count; }
 }
-const c = new Counter(1); const d = c; d.add(2); print(`${c.value}`);   // 3
+
+function main(): void {
+    const c = new Counter(1);
+    const d = c;
+    d.add(2);
+    print(`${c.value}`);   // 3
+}
 ```
 **Enums** are numbers or strings. `enum Color { Red, Green = 5, Blue }` makes `Color.Blue` 6, and the type `Color` is an
 `i64`. `enum Dir { Up = "UP" }` makes a `string`. A **literal union** (`"a" | "b"`, `1 | 2`) is the type of its
@@ -90,8 +103,12 @@ nothing, and `readonly` on a field or a type changes nothing: a value is never c
 
 **match** reads a union. Write one arm for each case and `{}` for no action. There is no
 default arm. `status.kind === "paid"` (or `!==`) tests one case, and the compiler checks the name.
-```typescript
-match (status) { Status.open() => { return 0; } Status.paid(amount) => { return amount; } }
+```gizlang
+type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
+
+export function paid(status: Status): i64 {
+    match (status) { Status.open() => { return 0; } Status.paid(amount) => { return amount; } }
+}
 ```
 `status.kind === "paid"` also narrows a `const` or parameter, so `r.value` reads the case:
 - in `if (r.kind === "ok") { ... }`;
@@ -131,17 +148,23 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
 - A thrown Error or string that nothing catches is printed after the fault trace.
 
 See [LANGUAGE: Errors](language.md#errors).
-```typescript
+```gizlang
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
 Errors that are values are `Result<T, E>` and `Option<T>` from `gizlang:core` (`Result.ok(v)`,
 `Result.err(e)`, `Option.some(v)`, `Option.none()`). `try e` unwraps `ok` or `some`. It
 returns any other case from the function. The result type of the function must have that case.
-```typescript
-import {Result, Option} from "gizlang:core";
-function find(id: string): Result<Line, string> { ... }
-function total(id: string): Result<i64, string> { const o = try find(id); return Result.ok(o.qty); }
+```gizlang
+import {Result} from "gizlang:core";
+
+type Line = { sku: string; qty: i64; };
+
+function find(id: string): Result<Line, string> {
+    if (id === "") { return Result.err("no id"); }
+    return Result.ok({ sku: id, qty: 1 });
+}
+export function total(id: string): Result<i64, string> { const o = try find(id); return Result.ok(o.qty); }
 ```
 Use `opt ?? fallback`, `res.valueOr(fallback)` and `x!`. `x!` faults when
 the value is absent.
@@ -226,12 +249,17 @@ method, with no annotation, and compiles to a direct call.
   `parseF64`, an `Option`, and `fixed(x, digits)`) and `gizlang:math` (`floor`, `round`, `min`, `max`, `pow`, ...).
 
 **Markup** is TSX that compiles to `Html` (`gizlang:html`). It is escaped by default.
-```typescript
+```gizlang
 import {Html, each, when} from "gizlang:html";
+
+type Todo = { id: string; title: string; done: bool; };
 function Row(t: Todo): Html { return <li class="todo" data-k={t.id}>{t.title}{when(t.done, () => <b>done</b>)}</li>; }
 type ListProps = { title: string; };
 function List(p: ListProps, children: Html): Html { return <section><h2>{p.title}</h2>{children}</section>; }
-const page = <List title="Todos"><ul>{each(todos, (t: Todo) => Row(t))}</ul></List>;
+
+export function page(todos: Vec<Todo>): Html {
+    return <List title="Todos"><ul>{each(todos, (t: Todo) => Row(t))}</ul></List>;
+}
 ```
 Holes take text, numbers and `Html`. A `bool` attribute is present or absent. Markup has no
 spread, `&&`, `? :` or `.map`. Use `when`, `each` and `raw(trusted)`. `h.text()` is the

@@ -25,7 +25,7 @@ You need:
 A model is a record type. Annotations from `gizdb:model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
-```typescript
+```gizlang
 import {Option} from "gizlang:core";
 import * as Model from "gizdb:model";
 import {Dec} from "gizdb";
@@ -69,7 +69,7 @@ This program uses a record type with no web app. It reads the Shape, makes the t
 with three problems, turns a record into a row and the row into JSON, and flattens a record to words and back.
 It is `examples/cli/orders.giz`, and a test checks its output.
 
-```gizlang
+```gizlang file="examples/cli/orders.giz"
 // A model without a web app: one record type is the table, the form check, the stored row and the JSON.
 // The program reads the type while it runs (`Model.shape`, `Memory.describe`), so no file is generated.
 // Run: giz examples/cli/orders.giz
@@ -115,7 +115,6 @@ function main(): void {
     const again = Memory.unflatten<Order>(Memory.flatten(order));
     print(string(again.id));
 }
-
 ```
 
 ```text output
@@ -126,7 +125,6 @@ cents: 0 is the minimum.
 {"id":7,"state":"paid","cents":1250,"note":"gift"}
 paid 1250
 7
-
 ```
 
 The program reads the type while it runs. `Memory.describe<T>()` (`gizlang:memory`) gives the declaration of a type
@@ -188,20 +186,34 @@ the highest level that does the job, and go down for one query, not for the whol
 
 At level 1, the records of a Shape are read with a filter whose values are bound.
 
-```typescript
-const shape = Model.shape<Note>();
-const notes = Data.find(site.db, shape, "title = $1", [title], Model.rowReader<Note>(shape))!;
+```gizlang
+import * as Model from "gizdb:model";
+import * as Data from "gizdb:data";
+
+/** A saved note. */
+@Model.Table("notes")
+export type Note = { @Model.Key id: string; title: string; body: string; };
+
+/** The notes with the title TITLE. */
+export function titled(db: Data.Db, title: string): Vec<Note> {
+    const shape = Model.shape<Note>();
+    return Data.find(db, shape, "title = $1", [title], Model.rowReader<Note>(shape))!;
+}
 ```
 
 At level 5 you map each column yourself. SQLite gives every column as optional text, and you bind the
 values (`$1`), never put them into the SQL text:
 
-```typescript
+```gizlang
+import {Option} from "gizlang:core";
 import * as Sqlite from "gizlang:sqlite";
 
-const db = Sqlite.open("notes.db")!;
-db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)")!;
-const rows = db.query("SELECT id, title FROM notes WHERE title = $1", [Option.some("Milk")])!.rows;
+function main(): void {
+    const db = Sqlite.open("notes.db")!;
+    db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)")!;
+    const rows = db.query("SELECT id, title FROM notes WHERE title = $1", [Option.some("Milk")])!.rows;
+    print(`${rows.length} notes`);
+}
 ```
 
 
