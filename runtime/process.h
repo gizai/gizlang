@@ -6,7 +6,8 @@ extern "C" {
 #endif
 /* A generated entry: a scalar result as i64 bits, failure in *status. */
 typedef int64_t (*Gizlang_Entry)(int32_t *status,Gizlang_Context *context);
-typedef struct { Gizlang_Services *services; Gizlang_WorldServices *world; Gizlang_Scheduler *scheduler; } Gizlang_Process;
+/* EXIT_ON_FAULT: a fault of the call ends the process at once (a program's main, process.c run_once). */
+typedef struct { Gizlang_Services *services; Gizlang_WorldServices *world; Gizlang_Scheduler *scheduler; int exit_on_fault; } Gizlang_Process;
 typedef struct { const char *name; uint64_t fingerprint; Gizlang_Entry run; } Gizlang_Test;
 
 /* The CPUs this process may use (its affinity), at least 1 (parallel.c). */

@@ -1626,7 +1626,7 @@ The codes are the stable error vocabulary of the language. `compiler/layout.giz`
 
 ### Run-time faults
 
-A run-time fault prints `runtime RNNN` and exits with status 1. On stderr it names the call
+A run-time fault prints `runtime RNNN` and exits with status 1 at once: tasks, threads and devices that are still open do not delay the exit. On stderr it names the call
 path of the fault by declaration name, innermost first. Each frame has the line in that
 declaration where it failed (line 1 is the line of its name). The innermost frame also shows
 a maximum of six argument values:
