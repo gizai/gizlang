@@ -44,6 +44,28 @@ void *memmem(const void *haystack, size_t length, const void *needle, size_t nee
     for (size_t i = 0; i + needle_length <= length; i++) if (!memcmp(h + i, needle, needle_length)) return (void *)(h + i);
     return 0;
 }
+static void wasm_swap(unsigned char *x, unsigned char *y, size_t size) {
+    for (size_t i = 0; i < size; i++) { unsigned char c = x[i]; x[i] = y[i]; y[i] = c; }
+}
+static void wasm_sift(unsigned char *a, size_t root, size_t end, size_t size, int (*compare)(const void *, const void *)) {
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= end) return;
+        if (child + 1 < end && compare(a + child * size, a + (child + 1) * size) < 0) child++;
+        if (compare(a + root * size, a + child * size) >= 0) return;
+        wasm_swap(a + root * size, a + child * size, size);
+        root = child;
+    }
+}
+/* A heapsort: equal keys may come out in another order than the native qsort gives them; the census sorts by one key. */
+void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *)) {
+    unsigned char *a = base;
+    for (size_t root = count / 2; root-- > 0;) wasm_sift(a, root, count, size, compare);
+    for (size_t end = count; end > 1; end--) {
+        wasm_swap(a, a + (end - 1) * size, size);
+        wasm_sift(a, 0, end - 1, size, compare);
+    }
+}
 /* 128-bit products (i64 overflow checks, mul_high), from 32-bit halves so the
  * compiler does not call this again. */
 typedef unsigned __int128 u128;
