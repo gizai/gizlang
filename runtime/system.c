@@ -1736,6 +1736,14 @@ void gizlang_system_describe(int32_t *status, Gizlang_Context *context, int64_t 
                      : code == GIZLANG_FS_DENIED ? "access outside the granted directory"
                      : code == GIZLANG_FS_PATH ? "invalid path"
                      : code < 0 && code > -SYSTEM_ERROR_BOUND ? uv_strerror((int)native_error(code)) : "unknown error";
+    /* libuv names only the errors it maps; another (EDQUOT: "disk quota exceeded") takes the C library's text, in
+     * libuv's lower case, or a full disk quota reads as "Unknown system error -122". */
+    char named[128];
+    if (!layered && code < 0 && code > -SYSTEM_ERROR_BOUND && strncmp(text, "Unknown system error", 20) == 0) {
+        snprintf(named, sizeof named, "%s", strerror((int)-native_error(code)));
+        if (strncmp(named, "Unknown error", 13) != 0) { text = named; }
+        if (named[0] >= 'A' && named[0] <= 'Z' && !(named[1] >= 'A' && named[1] <= 'Z')) { named[0] = (char)(named[0] - 'A' + 'a'); }
+    }
     owned(context, status, text, (int64_t)strlen(text), out);
 }
 
