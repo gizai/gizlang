@@ -78,8 +78,10 @@ giz build main.giz -o chat       # or one native binary: server, database and mo
 ```
 
 The first answer downloads Qwen 3.5 4B from Hugging Face (about 9 GB) into `~/.cache/gizlang`. Chat runs on the CPU,
-and much faster on a GPU; pictures and video need one. Pick another model in the page, or set `AI_URL` for any
-OpenAI-compatible API.
+and much faster on a GPU (NVIDIA, or AMD through ROCm). Pictures and video need a GPU and download their models on
+first use: Z-Image Turbo, then LTX-2.5, whose license you accept on Hugging Face before you set `HF_TOKEN`. On a Radeon
+8060S a picture takes about 40 s and a 4 s clip about 4 minutes. Pick another model in the page, or set `AI_URL` for
+any OpenAI-compatible API.
 
 ## A live app over typed data
 
