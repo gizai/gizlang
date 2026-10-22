@@ -268,16 +268,21 @@ ssize_t readlinkat(int directory, const char *name, char *out, size_t size) {
     if (link->ReparseTag == IO_REPARSE_TAG_SYMLINK && (link->Flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
     return n;
 }
-/* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change. */
+/* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change, so it returns
+ * before a write-attribute handle is opened. FILE must allow reading attributes. */
 static int set_mode(HANDLE file, int mode) {
     FILE_BASIC_INFO basic;
     if (!GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic)) return failed(GetLastError());
     if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
     DWORD attributes = (mode & 0200) ? basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY : basic.FileAttributes | FILE_ATTRIBUTE_READONLY;
     if (attributes == basic.FileAttributes) return 0;
+    HANDLE writable = ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (writable == INVALID_HANDLE_VALUE) return failed(GetLastError());
     basic.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
     basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = basic.LastWriteTime.QuadPart = basic.ChangeTime.QuadPart = 0;
-    return SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof basic) ? 0 : failed(GetLastError());
+    int result = SetFileInformationByHandle(writable, FileBasicInfo, &basic, sizeof basic) ? 0 : failed(GetLastError());
+    CloseHandle(writable);
+    return result;
 }
 /* A second handle to the same file with attribute rights, whatever access its descriptor was opened with. */
 static HANDLE attributes_of(int fd) {
@@ -288,12 +293,12 @@ static HANDLE attributes_of(int fd) {
     return again;
 }
 int fchmod(int fd, int mode) {
-    HANDLE file = attributes_of(fd);
-    if (file == INVALID_HANDLE_VALUE) return -1;
-    int result = set_mode(file, mode); CloseHandle(file); return result;
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    return set_mode(file, mode);
 }
 int fchmodat(int directory, const char *name, int mode, int flags) {
-    HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
     if (file == INVALID_HANDLE_VALUE) return -1;
     int result = set_mode(file, mode); CloseHandle(file); return result;
 }
