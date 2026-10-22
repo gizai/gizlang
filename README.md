@@ -203,7 +203,7 @@ giz test               # runs main.test.giz
 giz live main.giz      # edit it while it runs
 ```
 
-The first `giz` command downloads the native toolchain (compiler, LLVM, libraries, the VM and the Python and Node libraries it runs: about 1.1 GB, 1.2 GB installed)
+The first `giz` command downloads the native toolchain (compiler, LLVM, libraries, the VM and the Python and Node libraries it runs: about 190 MB to download, 1.2 GB installed)
 into `~/.giz` and checks its signature. It runs on Linux x86-64 (on Windows, in WSL 2); macOS comes later. Node is used only by npm.
 [Start](https://gizstack.com/docs/start) has the details, and the [Playground](https://gizstack.com/play) runs
 Gizlang in the browser with no install.
