@@ -3,7 +3,7 @@
 # Gizlang
 
 **Natively compiled TypeScript, with the whole stack built in: a modern web framework and server, OLTP and OLAP SQL
-(PostgreSQL- and Oracle-compatible), vector search, key-value, object storage, GPU tensors, and local LLM, image and
+(PostgreSQL- and Oracle-compatible), vector search, key-value, distributed POSIX and S3 storage, GPU tensors, and local LLM, image and
 video generation.**
 
 [Docs](https://gizstack.com/docs) · [Playground](https://gizstack.com/play) ·
