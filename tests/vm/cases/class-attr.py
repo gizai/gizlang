@@ -45,3 +45,11 @@ try:
     isinstance(1, 2)
 except TypeError as e:
     print("TypeError", e)
+
+# A method descriptor of a built-in type binds by __get__, as attrs binds object.__setattr__ to each Attribute.
+class Frozen:
+    pass
+f = Frozen()
+bound = object.__setattr__.__get__(f)
+bound("name", "set")
+print(f.name, object.__setattr__.__get__(None, Frozen) is object.__setattr__)
