@@ -184,8 +184,9 @@ Gizlang is still behind, such as some analytics queries against DuckDB and gzip 
 
 - **One tool.** `giz` runs, tests, formats, checks, builds and live-reloads. The database is a library in your
   program, or a server that `psql` and PostgreSQL drivers talk to. It also speaks the Redis protocol.
-- **Safe by type.** Unions with `match`, `Result` with `try`, and `Option` for a value that can be absent. Types also
-  record effects and ownership, so a change that breaks code it did not touch fails to compile.
+- **Safe by type.** A union narrows by its `kind` and `match` must cover every case, `throw` and `try`/`catch`
+  handle failures, and a value that can be absent is `T | undefined`. Types also record effects and ownership, so a
+  change that breaks code it did not touch fails to compile.
 - **Use what exists.** Gizlang programs call JavaScript, TypeScript and Python libraries, and run `.js`, `.ts` and `.py`
   programs, with npm packages.
 
