@@ -94,7 +94,7 @@ new message is added with an empty translation, a key no file shows is removed, 
 
 ## Formatter
 
-`giz fmt [--check] FILE...` lays out each line by its bracket depth: 4 spaces for each
+`giz fmt [--check | --bytes] FILE...` lays out each line by its bracket depth: 4 spaces for each
 level, and one more level for a continued statement. It puts spaces between tokens by rule:
 
 - after `,` `;` `:`;
@@ -109,7 +109,9 @@ Before the layout, `fmt` rewrites old spellings to the modern ones that the chec
 same (`Option.some(x)` to `x`, `x.unwrap()` to `x!`, `join(v, s)` to `v.join(s)`, string `+`
 chains to template strings, and unused imports removed;
 [COMPILER](compiler.md#modernize)). `--check` does not rewrite. It changes only the files it is given; the
-files of one program share each round's one check. A land needs no `fmt`: `wt.giz land` lays out the changed files
+files of one program share each round's one check. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`,
+`s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`,
+`s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`, which always count UTF-8 bytes. A land needs no `fmt`: `wt.giz land` lays out the changed files
 that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler

@@ -781,6 +781,9 @@ types and meaning:
 - The request holds no other edit. The base may be empty. `{"modernize": "lambdas"}` makes only the lambda
   rewrites, so a lambda whose types do not come back without its annotations keeps the other rewrites of its file;
   `giz fmt` sends it after the other rounds.
+- `{"modernize": "bytes"}` (`giz fmt --bytes`) makes only the byte-name rewrites of a string's members: `s.length`,
+  `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`,
+  `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`. The other passes make none of them.
 - A module whose rewritten program fails the check keeps its old text; the others change.
 
 #### Transaction rules
