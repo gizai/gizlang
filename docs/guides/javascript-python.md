@@ -53,7 +53,8 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 ## Python
 
 - `sys.path` is the script's folder, then `PYTHONPATH`, then the `site-packages` of `$VIRTUAL_ENV` or of the nearest
-  `.venv` above the script, then the standard library of CPython 3.15 (fetched once into the cache).
+  `.venv` above the script, then the standard library of CPython 3.15, which the toolchain ships (a source checkout
+  fetches it once into the cache). Python needs no system Python, git or compiler.
 - Python source (your program, the standard library and site-packages) runs on the VM. The hot C modules (`sys`,
   `math`, `itertools`, `_json`, `_sre`, `_struct` and others) are native in the VM.
 - Any other C module, such as a wheel's `.so` or pydantic-core, runs in CPython 3.15 through a bridge. The VM loads
@@ -117,7 +118,9 @@ mean 6
 `giz bind FILE.d.ts` writes typed Gizlang functions for the declarations of an npm package, so a program calls
 `satisfies(sys, "1.2.3", "^1.0.0")` with checked types instead of naming the function as text.
 
-A Python C module (a wheel's `.so`) runs in CPython 3.15, which `giz` builds once on the first run of a `.py` program.
+A Python C module (a wheel's `.so`) runs in CPython 3.15, which the toolchain ships as `libgizpython` (a source checkout
+builds it once on the first run of a `.py` program). The shipped one lacks `zlib`, `ctypes`, `bz2`, `lzma`, `sqlite3`
+and `uuid` today: the release's sysroot has no headers for them.
 
 ## Conformance
 

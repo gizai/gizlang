@@ -701,7 +701,9 @@ static int initialize(void) {
     PyConfig config; PyConfig_InitIsolatedConfig(&config);
     config.install_signal_handlers = 0; config.site_import = 0; config.write_bytecode = 0; config.int_max_str_digits = 0;
     config.module_search_paths_set = 1;
-    wchar_t *lib = Py_DecodeLocale(GIZPYTHON_LIB, NULL);
+    /* An installed toolchain's library has no build path: the CLI passes its standard library (tools/cli/build.giz). */
+    const char *given = getenv("GIZPYTHONLIB");
+    wchar_t *lib = Py_DecodeLocale(given && *given ? given : GIZPYTHON_LIB, NULL);
     PyStatus st = PyWideStringList_Append(&config.module_search_paths, lib);
     if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config); PyMem_RawFree(lib);
