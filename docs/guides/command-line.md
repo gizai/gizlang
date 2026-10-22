@@ -37,7 +37,8 @@ usage: giz COMMAND [ARGUMENT...]
 
 ## Make a project
 
-`giz init NAME` makes a folder with `main.giz`, `main.test.giz` and a pinned `package.json`.
+`giz init NAME` makes a folder with `main.giz`, `main.test.giz` and a `package.json` that names the entry file and the
+toolchain version. It pins no hash of your own files, so you edit them and add new ones freely.
 You can also make the files yourself, as this section shows.
 
 ```sh
