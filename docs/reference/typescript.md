@@ -136,7 +136,8 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
 - An integer literal beside an `f64` is an `f64`: `x / 2`, `n === 0`.
 
 **Errors** work as in TypeScript, with the type in the signature.
-- `function f(): T throws E` returns a `Result<T, E>`. `throw e;` fails it.
+- `function f(): T throws E` returns a `Result<T, E>`. `throw e;` fails it. An arrow takes the same `(x: X): T throws E => ...`;
+  an arrow that declares `T` where a function returning `Result<T, E>` is expected throws E the same way.
 - Without `throws`, a function whose own `throw` no `try` block in it catches throws what it throws: X for
   `throw new X(...)`, `string` for a string, else `Error`. A call of it propagates the same way only where the caller
   throws too.
