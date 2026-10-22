@@ -1,0 +1,1484 @@
+// gizhw:gpu: a GPU found at run time through its vendor's driver library, opened
+// with gizlang:native (nothing is linked or required at build time). AMD GPUs run
+// LLVM IR compiled in-process by ROCm's code object manager (comgr, no clang);
+// NVIDIA GPUs run PTX the CUDA driver compiles; Apple GPUs run the MSL that the system compiler turns into a pipeline
+// (gizhw:metal, unified memory: a copy to the device is a plain copy). A program uses one `Gpu` for
+// device memory (`Buffer`, freed when its last copy is dropped), kernels compiled
+// once per source and launches; gizml:tensor generates the kernels.
+import {System} from "gizlang:system";
+import {native, Native, Library, Owned} from "gizlang:native";
+import {Metal, Objc, system as appleSystem, open as appleOpen} from "./metal.giz";
+import {Option, Result} from "gizlang:core";
+import * as Memory from "gizlang:memory";
+import {writeU64LE, parseI64} from "gizlang:text";
+import {Kernel, STATIC_SHARED_BYTES} from "./kernel.giz";
+import * as K from "./kernel.giz";
+import * as Math from "gizlang:math";
+import * as Collections from "gizlang:collections";
+const DRIVER_SCRATCH_BYTES = 4096;
+const DRIVER_NAME_BYTES = 256;
+const HIP_PROPERTIES_BYTES = 8192;
+const DRIVER_U32_MASK = 4294967295u;
+const CUDA_CAPABILITY_MAJOR = 75u;
+const CUDA_CAPABILITY_MINOR = 76u;
+const CUDA_MAX_DYNAMIC_SHARED = 8u;
+const CUDA_MULTIPROCESSORS = 16u;
+const COMGR_CODEGEN_RELOCATABLE = 4u;
+const COMGR_LINK_EXECUTABLE = 7u;
+const COMGR_EXECUTABLE_DATA = 8u;
+const COMGR_BITCODE_DATA = 6u;
+const COMGR_OPTIONS_POINTER = 64u;
+const COMGR_OPTIONS_TEXT = 128u;
+const KERNEL_ARGUMENT_POINTERS = 1024u;
+const KERNEL_ARGUMENT_VALUES = 2048u;
+const MAX_KERNEL_ARGUMENTS = 64;
+// cuLaunchKernelEx's CUlaunchConfig (56 bytes) and its one CUlaunchAttribute (72 bytes), then cuTensorMapEncodeTiled's
+// arrays and its 128-byte map (64-byte aligned) in the scratch.
+const LAUNCH_CONFIG = 3072u; const LAUNCH_ATTRIBUTE = 3136u; const MAP_ARRAYS = 3216u; const MAP_OUT = 3264u;
+const CUDA_PROGRAMMATIC_SERIALIZATION = 6u;
+// Dropped blocks kept for reuse (exact size). A model step holds hundreds of buffers of a few dozen sizes; at 32 the
+// pool freed some each step, and cuMemFree waits for the GPU: a FLUX.3 block took 16.5 ms for 7.3 ms of kernels.
+// Out of memory gives the whole pool back (Gpu.bytes), Gpu.trim on request.
+const MAX_POOLED_BLOCKS = 1024;
+const TUNING_TRIALS = 3;
+const UNMEASURED_NS = 1.0e18;
+// CU_STREAM_CAPTURE_MODE_RELAXED (hipStreamCaptureModeRelaxed): a recording may allocate device memory.
+const CAPTURE_RELAXED = 2u;
+// CU_STREAM_NON_BLOCKING (hipStreamNonBlocking).
+const STREAM_NON_BLOCKING = 1u;
+/** An event without timing (CU_EVENT_DISABLE_TIMING, hipEventDisableTiming): it only orders streams. */
+const EVENT_NO_TIMING = 2u;
+// cuBLAS (Gpu.useVendorBlas): CUBLAS_COMPUTE_32F, the cudaDataType codes and CUBLAS_GEMM_DEFAULT.
+const BLAS_COMPUTE_32F = 68u;
+const BLAS_R_32F = 0u;
+const BLAS_R_16F = 2u;
+const BLAS_R_16BF = 14u;
+const BLAS_GEMM_DEFAULT = 4294967295u;
+
+/** The driver calls, the same on both vendors (CUDA's are the `_v2` ones); `attribute` sets a kernel's dynamic
+ * workgroup memory limit (CUDA only: AMD declares all of it). CUDA also gives `occupancy` (the workgroups of a kernel
+ * a multiprocessor holds) and `units` (its multiprocessors); 0 elsewhere. */
+type Calls = {
+    alloc: u64;
+    free: u64;
+    toDevice: u64;
+    toHost: u64;
+    load: u64;
+    entry: u64;
+    launch: u64;
+    sync: u64;
+    attribute: u64;
+    stream: u64;
+    capture: u64;
+    captured: u64;
+    instantiate: u64;
+    replay: u64;
+    dropGraph: u64;
+    dropExec: u64;
+    copyAsync: u64;
+    streamSync: u64;
+    hostAlloc: u64;
+    hostFree: u64;
+    occupancy: u64;
+    units: i64;
+    memory: u64;
+    eventCreate: u64;
+    eventRecord: u64;
+    streamWait: u64;
+    launchEx: u64;
+    encodeMap: u64;
+    // CUDA: the device's ordinal, its primary context and cuCtxSetCurrent, which Gpu.enter calls (0 elsewhere).
+    ordinal: i64;
+    context: u64;
+    current: u64;
+};
+/** What only one vendor has: HIP's comgr, which compiles; Metal's driver, whose calls are Objective-C messages. */
+export type Vendor = { compiler: Option<Library>; metal: Option<Metal>; sources: Option<Sources>; };
+/** GIZLANG_GPU_SOURCES: the folder each compiled kernel's source is written to (to read its PTX, SASS or IR). */
+export type Sources = { sys: System; folder: string; };
+const SOURCES_ENV = "GIZLANG_GPU_SOURCES";
+type Compiled = { key: string; entry: u64; };
+type Tuned = { key: string; choice: i64; };
+/** The time of one kernel's launches on `blocks` workgroups while profiling: `key` as compiled, `entry` its address. */
+export type KernelTime = { key: string; entry: u64; blocks: i64; launches: i64; ns: i64; };
+/** Device memory of `size` bytes no Buffer holds, kept for the next of that size. */
+type Block = { size: i64; address: u64; };
+/** A kernel's launch facts: `shared` bytes of dynamic workgroup memory, `after` its programmatic dependency (awaitGrid). */
+export type Launching = { entry: u64; shared: i64; after: bool; };
+/** cuBLAS's cublasGemmEx, a handle whose stream is the Gpu's, and whether products may use it. */
+type Blas = { gemm: u64; handle: u64; on: bool; };
+/** An opened GPU: `kind` is "hip" (AMD, ROCm), "cuda" (NVIDIA) or "metal" (Apple), `arch` its
+ * instruction set ("gfx1151", "sm_120", "apple9"), the features its kernels are made for. */
+export type Gpu = {
+    kind: string; arch: string; name: string;
+    // The driver calls, behind a Ref so a Gpu (and each Tensor on it) is a small record.
+    // Behind a Ref as well: a Gpu is inside every Tensor, and a compiler limit counts the leaves of a record.
+    _nat: Native; _calls: Ref<Calls>; _vendor: Ref<Vendor>;
+    _cache: Ref<Vec<Compiled>>;
+    _tuned: Ref<Vec<Tuned>>;
+    // Dropped Buffers come back through _queue into _pool: device memory is reused
+    // by size instead of freed, since allocating it takes the driver longer than
+    // a kernel over it. Launches run in order, so a reused block is written only
+    // after the kernels launched before have read it.
+    _queue: u64; _pool: Ref<Vec<Block>>;
+    // Host memory transfers pass through, kept between them (a new block costs page faults).
+    _staging: Ref<Block>;
+    // 4 KB of host memory for out-parameters and launch arguments.
+    _scratch: u64;
+    // The kernels whose workgroup memory is dynamic: its bytes (size) for each entry (address).
+    _launching: Ref<Vec<Launching>>;
+    // While profiling, each launch waits for the work before it and for itself, and adds its time here.
+    _profile: Ref<Option<Vec<KernelTime>>>;
+    // The stream of every launch (a created one: only those can be recorded), and a non-blocking one for the copies
+    // to the device made while recording.
+    // Gpu.copyAhead: the side stream waits at _ahead for the work before; Gpu.awaitCopies: the stream at _landed.
+    _stream: u64; _side: u64;
+    _ahead: u64; _landed: u64;
+    // While Gpu.record runs, the blocks it is given. The blocks of each recording are pinned: when their Buffers are
+    // dropped they wait in _held, not in the pool, as the recorded kernels use them again.
+    _recording: Ref<Option<Vec<Block>>>; _pinned: Ref<Vec<Block>>; _held: Ref<Vec<Block>>;
+    // Gpu.force: the position every tune picks, or -1.
+    _forced: Ref<i64>;
+    // Gpu.useVendorBlas: cuBLAS once loaded, and whether products may use it.
+    _blas: Ref<Option<Blas>>;
+    // The bytes taken from the driver (in use or pooled) and the most taken since Gpu.resetPeak.
+    _usage: Ref<GpuUsage>;
+    // 1 while Gpu.tune measures a choice, 2 once a launch of that choice was refused (launched).
+    _trial: Ref<i64>;
+};
+/** `bytes` of device memory (`count` f32s), freed when the last copy is dropped. */
+export type Buffer = { count: i64; bytes: i64; _owned: Owned; };
+/** A kernel's device address for launch arguments. */
+export function Buffer.address(self: Buffer): u64 { return self._owned.get(); }
+/** Bytes [at, at + size) of the buffer as a buffer of their own on the same memory (no copy); it keeps this one. */
+export function Buffer.view(self: Buffer, at: i64, size: i64): Buffer {
+    assert(at >= 0 && size >= 0 && at + size <= self.bytes);
+    return { count: size / 4, bytes: size, _owned: self._owned.past(u64(at)) };
+}
+
+function symbolOf(lib: Library, name: string): u64 { return lib.symbol(name) ?? 0u; }
+function word(nat: Native, at: u64): u64 { return nat.read(at, 8).readU64LE(0); }
+function cString(text: string): bytes { let out = utf8(text); out.push(0u); return out; }
+
+/** The name of the environment variable that chooses the device. */
+export const DEVICE_ENV = "GIZLANG_DEVICE";
+const DEVICE_AUTO = "auto";
+const DEVICE_CPU = "cpu";
+const DEVICE_GPU = "gpu";
+const DRIVER_HIP = "hip";
+const DRIVER_CUDA = "cuda";
+const DRIVER_METAL = "metal";
+/** Placement policy, distinct from whether a driver can be opened. */
+export type Selection = | {
+    kind: "auto";
+} | {
+    kind: "cpu";
+} | {
+    kind: "gpu";
+} | {
+    kind: "hip";
+} | {
+    kind: "cuda";
+} | {
+    kind: "metal";
+};
+/** The Selection a name gives: "auto" (or empty), "cpu", "gpu", "hip", "cuda" or "metal". */
+export function parseSelection(value: string): Selection throws string {
+    if (value === "" || value === DEVICE_AUTO) { return Result.ok(Selection.auto()); }
+    if (value === DEVICE_CPU) { return Result.ok(Selection.cpu()); }
+    if (value === DEVICE_GPU) { return Result.ok(Selection.gpu()); }
+    if (value === DRIVER_HIP) { return Result.ok(Selection.hip()); }
+    if (value === DRIVER_CUDA) { return Result.ok(Selection.cuda()); }
+    if (value === DRIVER_METAL) { return Result.ok(Selection.metal()); }
+    return Result.err(`${DEVICE_ENV} must be auto, cpu, gpu, hip, cuda or metal: ${value}`);
+}
+/** Whether the selection fails without a GPU: `gpu`, `hip`, `cuda` and `metal` do; `auto` and `cpu` do not. */
+export function Selection.required(self: Selection): bool { return self.kind !== "auto" && self.kind !== "cpu"; }
+/** The GPU that `GIZLANG_DEVICE` selects (`auto` or unset: HIP, else CUDA, else Metal, else none; `cpu`: none). Tensors
+ * go there with Tensor.on, and each operation runs where its operands are. An invalid value, or a required GPU
+ * that does not open, faults rather than falling back to the CPU. */
+export function open(sys: System): Option<Gpu> {
+    let wanted = Selection.auto();
+    const value = sys.environment(DEVICE_ENV);
+    if (value !== undefined) { wanted = parseSelection(value)!; }
+    if (wanted.kind === "cpu") { return undefined; }
+    const nat = native(sys);
+    const any = wanted.kind === "auto" || wanted.kind === "gpu";
+    let g: Option<Gpu> = undefined;
+    if (any || wanted.kind === "hip") { g = openHip(nat); }
+    if (g === undefined && (any || wanted.kind === "cuda")) { g = openCuda(nat); }
+    if (g === undefined && (any || wanted.kind === "metal")) { g = openMetal(nat); }
+    assert(!wanted.required() || g !== undefined);
+    const folder = sys.environment(SOURCES_ENV);
+    if (g !== undefined && folder !== undefined) {
+        let vendor = Memory.load(g!._vendor);
+        vendor.sources = Option.some({ sys: sys, folder: folder! });
+        Memory.store(g!._vendor, vendor);
+    }
+    return g;
+}
+/** The driver's other GPUs, in its order (CUDA: each device CUDA_VISIBLE_DEVICES shows but this one; none elsewhere
+ * yet). Each opened is its own Gpu, current on this thread after it opens: Gpu.enter makes one current again. One of
+ * this GPU's model shares its tunings (Gpu.tune). */
+export function Gpu.others(self: Gpu): Vec<Gpu> {
+    const c = calls(self);
+    if (c.current === 0u) { return []; }
+    const nat = self._nat; const lib = Memory.load(self._vendor).compiler!;
+    nat.call(symbolOf(lib, "cuDeviceGetCount"), [self._scratch]);
+    const count = i64(word(nat, self._scratch) & DRIVER_U32_MASK);
+    let out: Vec<Gpu> = [];
+    for (const i of range(0, count)) {
+        if (i === c.ordinal) { continue; }
+        let g = cudaWith(nat, lib, i);
+        if (g === undefined) { continue; }
+        // A GPU of the same model takes the same choices (Gpu.tune): a model across them gives the same results as on
+        // one, and tunes each shape once.
+        let other = g!; if (other.arch === self.arch && other.name === self.name) { other._tuned = self._tuned; }
+        out.push(other);
+    }
+    return out;
+}
+/** Makes this GPU the one the thread's calls go to (CUDA: its context current; nothing elsewhere, one GPU only). */
+export function Gpu.enter(self: Gpu): void {
+    const c = calls(self);
+    if (c.current !== 0u) { self._nat.call(c.current, [c.context]); }
+}
+function newGpu(
+    nat: Native,
+    kind: string,
+    arch: string,
+    name: string,
+    calls: Calls,
+    compiler: Option<Library>,
+    metal: Option<Metal>,
+    scratch: u64
+): Gpu {
+    const empty: Vec<Compiled> = [];
+    const tuning: Vec<Tuned> = [];
+    const blocks: Vec<Block> = []; const dynamic: Vec<Launching> = [];
+    const off: Option<Vec<KernelTime>> = Option.none();
+    const none: Block = { size: 0, address: 0u };
+    // Metal has no streams or events: its launches are ordered, and a copy waits for them.
+    let stream = 0u; let side = 0u; let ahead = 0u; let landed = 0u;
+    if (calls.stream !== 0u) {
+        check(nat.call(calls.stream, [scratch, 0u]), "stream");
+        stream = word(nat, scratch);
+        check(nat.call(calls.stream, [scratch, STREAM_NON_BLOCKING]), "stream");
+        side = word(nat, scratch);
+        check(nat.call(calls.eventCreate, [scratch, EVENT_NO_TIMING]), "event");
+        ahead = word(nat, scratch);
+        check(nat.call(calls.eventCreate, [scratch, EVENT_NO_TIMING]), "event");
+        landed = word(nat, scratch);
+    }
+    const idle: Option<Vec<Block>> = Option.none(); const pinned: Vec<Block> = []; const held: Vec<Block> = [];
+    const noBlas: Option<Blas> = Option.none();
+    const noUsage: GpuUsage = { taken: 0, used: 0, peak: 0 };
+    const vendor: Vendor = { compiler: compiler, metal: metal, sources: undefined };
+    return { kind: kind, arch: arch, name: name, _nat: nat, _calls: Memory.create(
+        calls
+    ), _vendor: Memory.create(vendor), _cache: Memory.create(
+        empty
+    ),
+        _queue: nat.queue(),
+        _pool: Memory.create(blocks),
+        _staging: Memory.create(none),
+        _scratch: scratch,
+        _tuned: Memory.create(tuning),
+        _launching: Memory.create(dynamic),
+        _profile: Memory.create(off),
+        _forced: Memory.create(-1),
+        _blas: Memory.create(noBlas),
+        _stream: stream,
+        _side: side,
+        _ahead: ahead,
+        _landed: landed,
+        _recording: Memory.create(idle),
+        _pinned: Memory.create(pinned),
+        _held: Memory.create(held),
+        _usage: Memory.create(noUsage),
+        _trial: Memory.create(0) };
+}
+/** The text at `at` up to its NUL, at most `limit` bytes. */
+function cText(nat: Native, at: u64, limit: i64): string {
+    const raw = nat.read(at, limit);
+    let n = 0;
+    while (n < limit && raw[n] !== 0u) { n += 1; }
+    return string(raw.slice(0, n));
+}
+function openHip(nat: Native): Option<Gpu> {
+    match (nat.open("libamdhip64.so")) {
+        Option.some(lib) => {
+            match (nat.open("libamd_comgr.so")) {
+                Option.some(comgr) => { return hipWith(nat, lib, comgr); }
+                Option.none() => {}
+            }
+        }
+        Option.none() => {}
+    }
+    return Option.none();
+}
+function hipWith(nat: Native, lib: Library, comgr: Library): Option<Gpu> {
+    if (nat.call(symbolOf(lib, "hipInit"), [0u]) !== 0u) { return Option.none(); }
+    const scratch = nat.allocate(DRIVER_SCRATCH_BYTES);
+    nat.write(scratch, filled(8, 0u));
+    nat.call(symbolOf(lib, "hipGetDeviceCount"), [scratch]);
+    if ((word(nat, scratch) & DRIVER_U32_MASK) === 0u) { nat.free(scratch); return Option.none(); }
+    nat.call(symbolOf(lib, "hipDeviceGetName"), [scratch, u64(DRIVER_NAME_BYTES), 0u]);
+    const name = cText(nat, scratch, DRIVER_NAME_BYTES);
+    // The ISA is the properties' gcnArchName ("gfx1151:sramecc-:xnack-"): found
+    // by its text, so no copy of the struct's layout lives here.
+    const propsAt = nat.allocate(HIP_PROPERTIES_BYTES);
+    nat.write(propsAt, filled(HIP_PROPERTIES_BYTES, 0u));
+    nat.call(symbolOf(lib, "hipGetDevicePropertiesR0600"), [propsAt, 0u]);
+    const props = nat.read(propsAt, HIP_PROPERTIES_BYTES);
+    nat.free(propsAt);
+    const found = props.indexOf(utf8("gfx"), 0);
+    if (found < 0) { nat.free(scratch); return Option.none(); }
+    let end = found + 3;
+    while (
+        end < props.length && ((props[end] >= 48u && props[end] <= 57u) || (props[end] >= 97u && props[end] <= 122u))
+    ) {
+        end += 1;
+    }
+    const arch = string(props.slice(found, end));
+    const calls: Calls = {
+        alloc: symbolOf(lib, "hipMalloc"), free: symbolOf(lib, "hipFree"),
+        toDevice: symbolOf(lib, "hipMemcpyHtoD"), toHost: symbolOf(lib, "hipMemcpyDtoH"),
+        load: symbolOf(lib, "hipModuleLoadData"), entry: symbolOf(lib, "hipModuleGetFunction"),
+        launch: symbolOf(lib, "hipModuleLaunchKernel"), sync: symbolOf(lib, "hipDeviceSynchronize"), attribute: 0u,
+        stream: symbolOf(lib, "hipStreamCreateWithFlags"),
+        capture: symbolOf(lib, "hipStreamBeginCapture"),
+        captured: symbolOf(lib, "hipStreamEndCapture"),
+        instantiate: symbolOf(lib, "hipGraphInstantiateWithFlags"),
+        replay: symbolOf(lib, "hipGraphLaunch"),
+        dropGraph: symbolOf(lib, "hipGraphDestroy"),
+        dropExec: symbolOf(lib, "hipGraphExecDestroy"),
+        copyAsync: symbolOf(lib, "hipMemcpyHtoDAsync"), streamSync: symbolOf(lib, "hipStreamSynchronize"),
+        hostAlloc: symbolOf(lib, "hipHostMalloc"),
+        hostFree: symbolOf(lib, "hipHostFree"),
+        occupancy: 0u,
+        units: 0,
+        memory: symbolOf(lib, "hipMemGetInfo"),
+        eventCreate: symbolOf(lib, "hipEventCreateWithFlags"),
+        eventRecord: symbolOf(lib, "hipEventRecord"),
+        streamWait: symbolOf(lib, "hipStreamWaitEvent"),
+        launchEx: 0u, encodeMap: 0u, ordinal: 0, context: 0u, current: 0u,
+    };
+    return Option.some(newGpu(nat, "hip", arch, name, calls, Option.some(comgr), Option.none(), scratch));
+}
+function openCuda(nat: Native, ordinal: i64 = 0): Option<Gpu> {
+    match (nat.open("libcuda.so.1")) {
+        Option.some(lib) => { return cudaWith(nat, lib, ordinal); } Option.none() => {}
+    }
+    return Option.none();
+}
+/** CUDA device `ordinal` (of those CUDA_VISIBLE_DEVICES shows), its primary context current on this thread. */
+function cudaWith(nat: Native, lib: Library, ordinal: i64 = 0): Option<Gpu> {
+    if (nat.call(symbolOf(lib, "cuInit"), [0u]) !== 0u) { return Option.none(); }
+    const scratch = nat.allocate(DRIVER_SCRATCH_BYTES);
+    nat.write(scratch, filled(64, 0u));
+    if (nat.call(symbolOf(lib, "cuDeviceGet"), [scratch, u64(ordinal)]) !== 0u) {
+        nat.free(scratch);
+        return Option.none();
+    }
+    const device = word(nat, scratch) & DRIVER_U32_MASK;
+    if (nat.call(symbolOf(lib, "cuDevicePrimaryCtxRetain"), [scratch, device]) !== 0u) {
+        nat.free(scratch);
+        return Option.none();
+    }
+    const context = word(nat, scratch); const current = symbolOf(lib, "cuCtxSetCurrent");
+    nat.call(current, [context]);
+    nat.call(symbolOf(lib, "cuDeviceGetAttribute"), [scratch, CUDA_CAPABILITY_MAJOR, device]);
+    const major = word(nat, scratch) & DRIVER_U32_MASK;
+    nat.call(symbolOf(lib, "cuDeviceGetAttribute"), [scratch, CUDA_CAPABILITY_MINOR, device]);
+    const minor = word(nat, scratch) & DRIVER_U32_MASK;
+    nat.call(symbolOf(lib, "cuDeviceGetAttribute"), [scratch, CUDA_MULTIPROCESSORS, device]);
+    const units = i64(word(nat, scratch) & DRIVER_U32_MASK);
+    nat.call(symbolOf(lib, "cuDeviceGetName"), [scratch, u64(DRIVER_NAME_BYTES), device]);
+    const name = cText(nat, scratch, DRIVER_NAME_BYTES);
+    const calls: Calls = {
+        alloc: symbolOf(lib, "cuMemAlloc_v2"), free: symbolOf(lib, "cuMemFree_v2"),
+        toDevice: symbolOf(lib, "cuMemcpyHtoD_v2"), toHost: symbolOf(lib, "cuMemcpyDtoH_v2"),
+        load: symbolOf(lib, "cuModuleLoadData"), entry: symbolOf(lib, "cuModuleGetFunction"),
+        launch: symbolOf(lib, "cuLaunchKernel"),
+        sync: symbolOf(lib, "cuCtxSynchronize"),
+        attribute: symbolOf(lib, "cuFuncSetAttribute"),
+        stream: symbolOf(lib, "cuStreamCreate"),
+        capture: symbolOf(lib, "cuStreamBeginCapture_v2"),
+        captured: symbolOf(lib, "cuStreamEndCapture"),
+        instantiate: symbolOf(lib, "cuGraphInstantiateWithFlags"),
+        replay: symbolOf(lib, "cuGraphLaunch"),
+        dropGraph: symbolOf(lib, "cuGraphDestroy"),
+        dropExec: symbolOf(lib, "cuGraphExecDestroy"),
+        copyAsync: symbolOf(lib, "cuMemcpyHtoDAsync_v2"), streamSync: symbolOf(lib, "cuStreamSynchronize"),
+        hostAlloc: symbolOf(lib, "cuMemAllocHost_v2"), hostFree: symbolOf(lib, "cuMemFreeHost"),
+        occupancy: symbolOf(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor"),
+        units: units,
+        memory: symbolOf(lib, "cuMemGetInfo_v2"),
+        eventCreate: symbolOf(lib, "cuEventCreate"),
+        eventRecord: symbolOf(lib, "cuEventRecord"),
+        streamWait: symbolOf(lib, "cuStreamWaitEvent"),
+        launchEx: symbolOf(lib, "cuLaunchKernelEx"), encodeMap: symbolOf(lib, "cuTensorMapEncodeTiled"),
+        ordinal: ordinal, context: context, current: current,
+    };
+    return Option.some(
+        newGpu(
+            nat, "cuda", "sm_" + string(major) + string(minor), name, calls, Option.some(lib), Option.none(), scratch
+        )
+    );
+}
+function openMetal(nat: Native): Option<Gpu> {
+    const objc = appleSystem(nat);
+    if (objc === undefined) { return Option.none(); }
+    return openApple(nat, objc!);
+}
+/** The Apple GPU that `objc` (gizhw:metal's Objc: the system's, or a test's) finds, opened as a Gpu. */
+export function openApple(nat: Native, objc: Objc): Option<Gpu> {
+    const found = appleOpen(nat, objc);
+    if (found === undefined) { return Option.none(); }
+    const m = found!;
+    // Every call is a message: the addresses are only what a Gizlang value owns its memory with (Native.own).
+    const calls: Calls = {
+        alloc: 0u, free: m.releaseFunction(), toDevice: 0u, toHost: 0u, load: 0u, entry: 0u, launch: 0u, sync: 0u,
+        attribute: 0u, stream: 0u, capture: 0u, captured: 0u, instantiate: 0u, replay: 0u, dropGraph: 0u, dropExec: 0u,
+        copyAsync: 0u, streamSync: 0u, hostAlloc: 0u, hostFree: m.hostFree(), occupancy: 0u, units: 0, memory: 0u,
+        eventCreate: 0u,
+        eventRecord: 0u,
+        streamWait: 0u,
+        launchEx: 0u,
+        encodeMap: 0u,
+        ordinal: 0,
+        context: 0u,
+        current: 0u,
+    };
+    return Option.some(
+        newGpu(
+            nat, DRIVER_METAL, m.arch, m.name, calls, Option.none(), Option.some(m), nat.allocate(DRIVER_SCRATCH_BYTES)
+        )
+    );
+}
+function calls(self: Gpu): Calls { return Memory.load(self._calls); }
+function isMetal(self: Gpu): bool { return self.kind === DRIVER_METAL; }
+function metal(self: Gpu): Metal { return Memory.load(self._vendor).metal!; }
+/** A block of `size` bytes of device memory: its address, or 0 when there is no room. */
+function allocBlock(self: Gpu, size: i64): u64 {
+    if (isMetal(self)) { return metal(self).alloc(size); }
+    if (self._nat.call(calls(self).alloc, [self._scratch, u64(size)]) !== 0u) { return 0u; }
+    return word(self._nat, self._scratch);
+}
+/** Gives a block of allocBlock back (CUDA and Metal wait for the GPU first). */
+function freeBlock(self: Gpu, address: u64): void {
+    if (isMetal(self)) { metal(self).free(address); return; }
+    self._nat.call(calls(self).free, [address]);
+}
+/** Host memory the GPU copies by DMA (CUDA, HIP), or plain host memory (Metal: its copies are not DMA). */
+function hostBlock(self: Gpu, size: i64): u64 {
+    if (isMetal(self)) { return self._nat.allocate(size); }
+    // hipHostMalloc takes flags (0: the default); cuMemAllocHost ignores the third word.
+    check(self._nat.call(calls(self).hostAlloc, [self._scratch, u64(size), 0u]), "host memory");
+    return word(self._nat, self._scratch);
+}
+/** Copies `size` bytes from host memory at `source` to device memory at `target`, after the work before. */
+function copyIn(self: Gpu, target: u64, source: u64, size: i64): void {
+    if (isMetal(self)) {
+        check(metal(self).sync(), "kernel");
+        self._nat.copy(metal(self).host(target), source, size);
+        return;
+    }
+    check(self._nat.call(calls(self).toDevice, [target, source, u64(size)]), "copy to device");
+}
+/** Copies `size` bytes from device memory at `source` to host memory at `target`, after the work before. */
+function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
+    if (isMetal(self)) {
+        check(metal(self).sync(), "kernel");
+        self._nat.copy(target, metal(self).host(source), size);
+        return;
+    }
+    check(self._nat.call(calls(self).sync, []), "kernel");
+    check(self._nat.call(calls(self).toHost, [target, source, u64(size)]), "copy to host");
+}
+/** Device bytes of a Gpu: `taken` from the driver now (in use or pooled), `used` by live buffers now, and `peak` the
+ * most used since Gpu.resetPeak. A pooled block is not used: a peak of taken bytes counted the pool's idle blocks of
+ * other sizes and grew with the free memory (flux3-klein refused every job, 10/21). */
+export type GpuUsage = { taken: i64; used: i64; peak: i64; };
+/** Why a device call failed: the card has no room for `requested` bytes (`room` it has: its free bytes less the reserve),
+ * or the driver gave the status `code` for the call `what`. A program that cannot go on without the card lets it fault
+ * (R004 at the call); one that can, catches it: `try { ... } catch (e) { ... }`. */
+export type GpuError = | { kind: "memory"; requested: i64; room: i64; } | { kind: "driver"; what: string; code: i64; };
+/** The error as one line for a person. */
+export function GpuError.message(self: GpuError): string {
+    match (self) {
+        GpuError.memory(requested, room) => { return `out of device memory: ${requested} bytes asked, ${room} free`; }
+        GpuError.driver(what, code) => { return `the GPU driver refused ${what}: status ${code}`; }
+    }
+}
+/** The part of a card's memory an allocation leaves free for the driver and the card's other processes: a cuMemAlloc
+ * driven to fail can take the card down with it (Xid 79/154 on an RTX 40 card shared with another service). */
+const RESERVE_SHARE = 64;
+/** The device bytes a new allocation may take now: the free bytes less the card's reserve (what a caller that sizes
+ * its work by free memory must compare with: Gpu.memory's free includes the reserve). */
+export function Gpu.room(self: Gpu): i64 throws GpuError {
+    const m = self.memory();
+    return m.free - m.total / RESERVE_SHARE;
+}
+function taking(self: Gpu, size: i64): void {
+    const u = Memory.load(self._usage);
+    Memory.store(self._usage, { taken: u.taken + size, used: u.used, peak: u.peak });
+}
+function freeing(self: Gpu, b: Block): void {
+    freeBlock(self, b.address);
+    const u = Memory.load(self._usage);
+    Memory.store(self._usage, { taken: u.taken - b.size, used: u.used, peak: u.peak });
+}
+/** `size` bytes given to a buffer (`size` > 0) or back from a dropped one (< 0). */
+function using(self: Gpu, size: i64): void {
+    const u = Memory.load(self._usage);
+    const used = u.used + size;
+    Memory.store(self._usage, { taken: u.taken, used: used, peak: Math.maxI64(u.peak, used) });
+}
+/** The device bytes this Gpu holds from the driver now: its buffers and its pool of dropped ones. */
+export function Gpu.taken(self: Gpu): i64 { return Memory.load(self._usage).taken; }
+/** The device bytes of this Gpu's live buffers now (not its pool). */
+export function Gpu.used(self: Gpu): i64 { return Memory.load(self._usage).used; }
+/** The most device bytes of live buffers since the last Gpu.resetPeak: what a piece of work needs, measured. */
+export function Gpu.peak(self: Gpu): i64 { return Memory.load(self._usage).peak; }
+/** Starts measuring Gpu.peak from the bytes used now. */
+export function Gpu.resetPeak(self: Gpu): void {
+    const u = Memory.load(self._usage);
+    Memory.store(self._usage, { taken: u.taken, used: u.used, peak: u.used });
+}
+/** Whether `size` more bytes fit on the card now: its free memory, with the pool of dropped buffers given back, less
+ * the reserve kept for the driver and the card's other processes. Where they do not, the values no one reaches are
+ * collected first (collected). */
+export function Gpu.fits(self: Gpu, size: i64): bool throws GpuError {
+    for (const turn of range(0, 2)) {
+        if (turn === 1) { collected(); }
+        const pool = returned(self, Memory.load(self._pool));
+        Memory.store(self._pool, pool);
+        let pooled = 0;
+        for (const b of pool) { pooled += b.size; }
+        if (size <= self.room() + pooled) { return true; }
+    }
+    return false;
+}
+/** Collects the managed values no one reaches, so the buffers they hold come back to the pool. A Ref is freed only by
+ * a collection (a `let` that a lambda names is one), and the managed heap collects on its own bytes, not the card's. */
+function collected(): void { void Memory.collect(); }
+/** A driver call that failed throws its status. */
+function check(rc: u64, what: string): void throws GpuError {
+    if (rc !== 0u) { throw GpuError.driver(what, i64(rc)); }
+}
+
+/** `count` f32s of device memory, contents undefined. */
+export function Gpu.buffer(self: Gpu, count: i64): Buffer throws GpuError {
+    assert(count >= 0);
+    const b = self.bytes(count * 4);
+    return { count: count, bytes: b.bytes, _owned: b._owned };
+}
+/** `size` bytes of device memory, contents undefined (`count` is size / 4). */
+export function Gpu.bytes(self: Gpu, size0: i64): Buffer throws GpuError {
+    assert(size0 >= 0);
+    let size = size0;
+    if (size === 0) { size = 4; }
+    let pool = returned(self, Memory.load(self._pool));
+    let address = 0u;
+    let kept: Vec<Block> = [];
+    for (const b of pool) { if (address === 0u && b.size === size) { address = b.address; } else { kept.push(b); } }
+    const recording = Memory.load(self._recording);
+    if (address === 0u) {
+        // The driver is never asked for more than the room (room): first the pool goes back (not while recording: a
+        // free waits for the GPU), and where it still does not fit this throws with the sizes, before the driver.
+        // Whatever throws, the pool is whole.
+        Memory.store(self._pool, kept);
+        let free = self.room();
+        if (size > free && recording === undefined) {
+            for (const b of kept) { freeing(self, b); }
+            kept = [];
+            Memory.store(self._pool, kept);
+            free = self.room();
+            if (size > free) {
+                collected();
+                for (const b of returned(self, kept)) { freeing(self, b); }
+                free = self.room();
+            }
+        }
+        if (size > free) { throw GpuError.memory(size, free); }
+        address = allocBlock(self, size);
+        if (address === 0u) { throw GpuError.memory(size, free); }
+        taking(self, size);
+    }
+    const given = recording;
+    if (given !== undefined) {
+        let more = given;
+        more.push({ size: size, address: address });
+        Memory.store(self._recording, more);
+    } else {
+        // At most MAX_POOLED_BLOCKS blocks wait, the oldest freed first.
+        while (kept.length > MAX_POOLED_BLOCKS) {
+            freeing(self, kept[0]);
+            kept = kept.slice(1, kept.length);
+        }
+    }
+    Memory.store(self._pool, kept);
+    using(self, size);
+    return {
+        count: size0 / 4,
+        bytes: size0,
+        _owned: self._nat.own(address, calls(self).free, address, u64(size), self._queue)
+    };
+}
+/** Gives the blocks of dropped buffers back to the GPU (Gpu.memory then counts them free), after the work before. */
+export function Gpu.trim(self: Gpu): void {
+    assert(Memory.load(self._recording) === undefined);
+    for (const b of returned(self, Memory.load(self._pool))) { freeing(self, b); }
+    const none: Vec<Block> = [];
+    Memory.store(self._pool, none);
+}
+/** `pool` with the blocks of dropped Buffers: a pinned one waits in _held instead. */
+function returned(self: Gpu, pool0: Vec<Block>): Vec<Block> {
+    let pool = pool0;
+    const back = self._nat.drain(self._queue);
+    if (back.length === 0) { return pool; }
+    const pinned = Memory.load(self._pinned);
+    let held = Memory.load(self._held); let holds = false;
+    for (const r of back) {
+        using(self, -i64(r.b));
+        let pin = false; for (const p of pinned) { if (p.address === r.a) { pin = true; } }
+        if (pin) {
+            held.push({ size: i64(r.b), address: r.a });
+            holds = true;
+        } else {
+            pool.push({ size: i64(r.b), address: r.a });
+        }
+    }
+    if (holds) { Memory.store(self._held, held); }
+    return pool;
+}
+/** Host memory of at least `size` bytes for one transfer, grown by doubling. */
+function stagingOf(self: Gpu, size: i64): u64 {
+    const held = Memory.load(self._staging);
+    if (held.size >= size) { return held.address; }
+    // Page-locked host memory: the GPU copies it by DMA at the bus's rate, and pageable memory goes through the
+    // driver's own staging at half that or less.
+    if (held.address !== 0u) {
+        const freed = self._nat.call(calls(self).hostFree, [held.address]);
+        // C free returns nothing.
+        if (!isMetal(self)) { check(freed, "host memory"); }
+    }
+    let grown = Math.maxI64(size, held.size * 2);
+    const address = hostBlock(self, grown);
+    Memory.store(self._staging, { size: grown, address: address });
+    return address;
+}
+/** Bytes of device memory: `free` for new buffers now (the pool of dropped buffers not counted), `total` of the GPU. */
+export type DeviceMemory = { free: i64; total: i64; };
+/** The free and total bytes of the GPU's memory now (DeviceMemory). */
+export function Gpu.memory(self: Gpu): DeviceMemory throws GpuError {
+    if (isMetal(self)) {
+        const total = metal(self).workingSet();
+        return { free: Math.maxI64(total - metal(self).allocated(), 0), total: total };
+    }
+    self._nat.write(self._scratch, filled(16, 0u));
+    check(self._nat.call(calls(self).memory, [self._scratch, self._scratch + 8u]), "memory");
+    return { free: i64(word(self._nat, self._scratch)), total: i64(word(self._nat, self._scratch + 8u)) };
+}
+/** A device copy of `data`. */
+export function Gpu.upload(self: Gpu, data: Vec<f32>): Buffer throws GpuError {
+    const out = self.buffer(data.length);
+    self.write(out, data);
+    return out;
+}
+/** `count` f32s of the buffer from f32 `at` (to its end when -1), after every kernel launched before. */
+export function Gpu.download(self: Gpu, buffer: Buffer, count: i64 = -1, at: i64 = 0): Vec<f32> {
+    assert(at >= 0 && at <= buffer.count);
+    let n = buffer.count - at; if (count >= 0 && count < n) { n = count; }
+    if (n === 0) { self.sync(); return []; }
+    const staging = stagingOf(self, n * 4);
+    copyOut(self, staging, buffer.address() + u64(at * 4), n * 4);
+    return self._nat.readF32(staging, n);
+}
+/** Page-locked host memory of `bytes`: the GPU copies it by DMA at the bus's rate (Gpu.copyAhead). Freed when the
+ * last copy is dropped. */
+export type Pinned = { bytes: i64; _owned: Owned; };
+export function Pinned.address(self: Pinned): u64 { return self._owned.get(); }
+/** `size` bytes of page-locked host memory, contents undefined. */
+export function Gpu.pinned(self: Gpu, size: i64): Pinned {
+    assert(size > 0);
+    const address = hostBlock(self, size);
+    return { bytes: size, _owned: self._nat.own(address, calls(self).hostFree, address, 0u, 0u) };
+}
+/** Copies `buffer` to `p` from byte `at`, after every kernel launched before. */
+export function Gpu.readInto(self: Gpu, buffer: Buffer, p: Pinned, at: i64): void {
+    assert(at >= 0 && at + buffer.bytes <= p.bytes);
+    if (buffer.bytes > 0) {
+        copyOut(self, p.address() + u64(at), buffer.address(), buffer.bytes);
+    } else {
+        self.sync();
+    }
+}
+/** Starts a copy of `target.bytes` bytes of `p` from byte `at` to `target` once the work launched before is done (so
+ * the kernels before may still read `target`). The copy runs beside the kernels launched after it: the first that
+ * reads `target` comes after Gpu.awaitCopies. */
+export function Gpu.copyAhead(self: Gpu, target: Buffer, p: Pinned, at: i64): void {
+    assert(at >= 0 && at + target.bytes <= p.bytes);
+    // Metal has one ordered queue and plain copies: the copy waits for the work before and is done at once.
+    if (isMetal(self)) { copyIn(self, target.address(), p.address() + u64(at), target.bytes); return; }
+    check(self._nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event");
+    check(self._nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event");
+    check(
+        self._nat.call(calls(self).copyAsync, [target.address(), p.address() + u64(at), u64(target.bytes), self._side]),
+        "copy to device"
+    );
+}
+/** The kernels launched after this run once every copy Gpu.copyAhead started before is done. */
+export function Gpu.awaitCopies(self: Gpu): void {
+    if (isMetal(self)) { return; }
+    check(self._nat.call(calls(self).eventRecord, [self._landed, self._side]), "event");
+    check(self._nat.call(calls(self).streamWait, [self._stream, self._landed, 0u]), "event");
+}
+/** Nanoseconds of a monotonic clock, for timing work on the GPU. */
+export function Gpu.now(self: Gpu): i64 { return self._nat.now(); }
+/** The stream every kernel launches on (CUDA, HIP), for a vendor library whose work must take its place in order with
+ * them; 0 on Metal. */
+export function Gpu.stream(self: Gpu): u64 { return isMetal(self) ? 0u : self._stream; }
+/** Waits for every launched kernel (a fault in one fails here). */
+export function Gpu.sync(self: Gpu): void throws GpuError {
+    if (isMetal(self)) { check(metal(self).sync(), "kernel"); return; }
+    check(self._nat.call(calls(self).sync, []), "kernel");
+}
+/** Kernels that Gpu.record launched once, launched again all together by Gpu.replay (CUDA and HIP graphs; Metal keeps
+ * the launches and encodes them again). */
+export type Recording = { _exec: u64; _blocks: Vec<u64>; };
+/** Records the kernels that `work` launches, after the work before it is done. Each replay runs them again on the
+ * same buffers: the buffers made in `work` stay the recording's until release, and the ones made before that it reads
+ * must live as long. `work` must not wait for the GPU: no download, sync, profile, or tune that is not known yet
+ * (run `work` once before). An upload in `work` is copied once, while recording: its values are the recording's. */
+export function Gpu.record<F>(self: Gpu, work: F): Recording { return recorded(self, (): void => { work(); }); }
+function recorded(self: Gpu, work: () => void): Recording {
+    self.sync();
+    assert(Memory.load(self._profile) === undefined && Memory.load(self._recording) === undefined);
+    const none: Vec<Block> = []; const idle: Option<Vec<Block>> = undefined;
+    Memory.store(self._recording, none);
+    let exec = 0u;
+    if (isMetal(self)) {
+        metal(self).startRecording();
+        work();
+        exec = u64(metal(self).finishRecording());
+    } else {
+        check(self._nat.call(calls(self).capture, [self._stream, CAPTURE_RELAXED]), "record");
+        work();
+        check(self._nat.call(calls(self).captured, [self._stream, self._scratch]), "record");
+        const graph = word(self._nat, self._scratch);
+        check(self._nat.call(calls(self).instantiate, [self._scratch, graph, 0u]), "record");
+        exec = word(self._nat, self._scratch);
+        self._nat.call(calls(self).dropGraph, [graph]);
+    }
+    let blocks: Vec<Block> = Memory.load(self._recording) ?? [];
+    Memory.store(self._recording, idle);
+    let pinned = Memory.load(self._pinned); let addresses: Vec<u64> = [];
+    for (const b of blocks) { pinned.push(b); addresses.push(b.address); }
+    Memory.store(self._pinned, pinned);
+    // Blocks dropped while recording wait in the pool: they are held now.
+    let kept: Vec<Block> = []; let held = Memory.load(self._held);
+    for (const b of returned(self, Memory.load(self._pool))) {
+        if (addresses.includes(b.address)) { held.push(b); } else { kept.push(b); }
+    }
+    Memory.store(self._pool, kept); Memory.store(self._held, held);
+    return { _exec: exec, _blocks: addresses };
+}
+/** Runs the recorded kernels again, after the work before (returns at once, as a launch does). */
+export function Gpu.replay(self: Gpu, r: Recording): void {
+    if (isMetal(self)) { metal(self).replay(i64(r._exec)); return; }
+    check(self._nat.call(calls(self).replay, [r._exec, self._stream]), "replay");
+}
+/** Frees a recording after the work before. Its buffers that were dropped go back to the pool, and the others do
+ * when they are dropped. */
+export function Gpu.release(self: Gpu, r: Recording): void {
+    self.sync();
+    if (isMetal(self)) { metal(self).forget(i64(r._exec)); } else {
+        check(self._nat.call(calls(self).dropExec, [r._exec]), "release");
+    }
+    let pinned: Vec<Block> = [];
+    for (const p of Memory.load(self._pinned)) { if (!r._blocks.includes(p.address)) { pinned.push(p); } }
+    Memory.store(self._pinned, pinned);
+    let held: Vec<Block> = []; let pool = Memory.load(self._pool);
+    for (const b of Memory.load(self._held)) {
+        if (r._blocks.includes(b.address)) { pool.push(b); } else { held.push(b); }
+    }
+    Memory.store(self._pool, pool); Memory.store(self._held, held);
+}
+/** Copies `data` into the f32s of `buffer` from f32 `at`, after the work before. */
+export function Gpu.write(self: Gpu, buffer: Buffer, data: Vec<f32>, at: i64 = 0): void {
+    assert(at >= 0 && at + data.length <= buffer.count);
+    if (data.length === 0) { return; }
+    const staging = stagingOf(self, data.length * 4);
+    self._nat.writeF32(staging, data);
+    toDevice(self, buffer.address() + u64(at * 4), staging, data.length * 4);
+}
+/** A copy of `size` bytes to the device after the work before. While recording it is made at once on the side stream
+ * (a copy on the default stream would join the recorded one): its values are then the recording's, and its target is
+ * a block no kernel uses yet, as recording starts once the work before is done. */
+function toDevice(self: Gpu, target: u64, source: u64, size: i64): void {
+    if (Memory.load(self._recording) !== undefined && !isMetal(self)) {
+        check(self._nat.call(calls(self).copyAsync, [target, source, u64(size), self._side]), "copy to device");
+        check(self._nat.call(calls(self).streamSync, [self._side]), "copy to device");
+        return;
+    }
+    copyIn(self, target, source, size);
+}
+
+/** The kernel `name` of the program `source()` makes (LLVM IR for "hip", PTX for
+ * "cuda"), made and compiled the first time this Gpu sees `key`: a key names one
+ * program, and costs less to compare than the program to make. */
+export function Gpu.kernel<F>(self: Gpu, key: string, name: string, source: F): u64 {
+    return cachedKernel(self, key, name, (): string => { return source(); });
+}
+function cachedKernel(self: Gpu, key: string, name: string, source: () => string): u64 {
+    const known = cached(self, key);
+    if (known !== 0u) { return known; }
+    const text: string = source();
+    keepSource(self, key, name, text);
+    if (isMetal(self)) { return compiledMetal(self, key, name, text); }
+    let image = cString(text);
+    if (self.kind === "hip") { image = comgrCompile(self, text); }
+    return loadImage(self, key, name, image);
+}
+/** The pipeline of the function `name` of the MSL `text`, kept under `key`. */
+function compiledMetal(self: Gpu, key: string, name: string, text: string): u64 {
+    match (metal(self).compile(text, name)) {
+        Result.ok(pipeline) => { return remember(self, key, pipeline); }
+        // The fault shows `why`: the system compiler's message.
+        Result.err(why) => { assert(why === ""); return 0u; }
+    }
+}
+/** With GIZLANG_GPU_SOURCES, `text` (the source of kernel `name` under `key`) into FOLDER/NAME-HASH.ptx (.ll on AMD,
+ * .metal on Apple), the key on its first line as a comment. */
+function keepSource(self: Gpu, key: string, name: string, text: string): void {
+    match (Memory.load(self._vendor).sources) {
+        Option.some(s) => {
+            let ext = "ptx"; if (self.kind === "hip") { ext = "ll"; } if (isMetal(self)) { ext = "metal"; }
+            const note = self.kind === "hip" ? ";" : "//";
+            const path = `${s.folder}/${name}-${key.hash()}.${ext}`;
+            // A source that cannot be written is left out: the kernel runs the same.
+            match (s.sys.replaceFile(path, utf8(`${note} ${key}\n${text}`))) { Result.ok(_) => {} Result.err(_) => {} }
+        }
+        Option.none() => {}
+    }
+}
+function remember(self: Gpu, key: string, entry: u64): u64 {
+    let next = Memory.load(self._cache);
+    next.push({ key: key, entry: entry });
+    Memory.store(self._cache, next);
+    return entry;
+}
+function cached(self: Gpu, key: string): u64 {
+    for (const c of Memory.load(self._cache)) { if (c.key === key) { return c.entry; } }
+    return 0u;
+}
+/** A compiled image's entry `name`, kept under `key`. */
+function loadImage(self: Gpu, key: string, name: string, image: bytes): u64 {
+    const nat = self._nat;
+    const imageAt = nat.allocate(image.length);
+    nat.write(imageAt, image);
+    check(nat.call(calls(self).load, [self._scratch, imageAt]), "kernel load");
+    nat.free(imageAt);
+    const loaded = word(nat, self._scratch);
+    const nameAt = nat.allocate(name.length + 1);
+    nat.write(nameAt, cString(name));
+    check(nat.call(calls(self).entry, [self._scratch, loaded, nameAt]), `kernel ${name}`);
+    nat.free(nameAt);
+    return remember(self, key, word(nat, self._scratch));
+}
+/** LLVM IR to an AMD code object: comgr's codegen then link actions (amd_comgr.h). */
+function comgrCompile(self: Gpu, source: string): bytes {
+    const nat = self._nat;
+    const lib = Memory.load(self._vendor).compiler!;
+    const s = self._scratch;
+    const ir = utf8(source);
+    const irAt = nat.allocate(ir.length);
+    nat.write(irAt, ir);
+    // Data kinds: BC 6 (textual IR is accepted), relocatable 7, executable 8.
+    check(nat.call(symbolOf(lib, "amd_comgr_create_data"), [COMGR_BITCODE_DATA, s]), "comgr data");
+    const data = word(nat, s);
+    check(nat.call(symbolOf(lib, "amd_comgr_set_data"), [data, u64(ir.length), irAt]), "comgr set");
+    const dataName = cString("kernel.bc"); const nameAt = nat.allocate(dataName.length);
+    nat.write(nameAt, dataName);
+    check(nat.call(symbolOf(lib, "amd_comgr_set_data_name"), [data, nameAt]), "comgr name");
+    let sets: Vec<u64> = [];
+    for (const i of range(0, 3)) {
+        check(nat.call(symbolOf(lib, "amd_comgr_create_data_set"), [s]), "comgr set");
+        sets.push(word(nat, s));
+    }
+    check(nat.call(symbolOf(lib, "amd_comgr_data_set_add"), [sets[0], data]), "comgr add");
+    check(nat.call(symbolOf(lib, "amd_comgr_create_action_info"), [s]), "comgr action");
+    const info = word(nat, s);
+    const isa = cString(`amdgcn-amd-amdhsa--${self.arch}`); const isaAt = nat.allocate(isa.length);
+    nat.write(isaAt, isa);
+    check(nat.call(symbolOf(lib, "amd_comgr_action_info_set_isa_name"), [info, isaAt]), "comgr isa");
+    // One option, -O3: an array of one char pointer at s+64, the text at s+128.
+    nat.write(s + COMGR_OPTIONS_TEXT, cString("-O3"));
+    let pointer: bytes = b"";
+    writeU64LE(pointer, s + COMGR_OPTIONS_TEXT);
+    nat.write(s + COMGR_OPTIONS_POINTER, pointer);
+    check(
+        nat.call(symbolOf(lib, "amd_comgr_action_info_set_option_list"), [info, s + COMGR_OPTIONS_POINTER, 1u]),
+        "comgr options"
+    );
+    check(
+        nat.call(symbolOf(lib, "amd_comgr_do_action"), [COMGR_CODEGEN_RELOCATABLE, info, sets[0], sets[1]]),
+        "comgr codegen"
+    );
+    check(nat.call(symbolOf(lib, "amd_comgr_action_info_set_option_list"), [info, 0u, 0u]), "comgr options");
+    check(
+        nat.call(symbolOf(lib, "amd_comgr_do_action"), [COMGR_LINK_EXECUTABLE, info, sets[1], sets[2]]), "comgr link"
+    );
+    check(
+        nat.call(symbolOf(lib, "amd_comgr_action_data_get_data"), [sets[2], COMGR_EXECUTABLE_DATA, 0u, s]),
+        "comgr result"
+    );
+    const executable = word(nat, s);
+    nat.write(s + 8u, filled(8, 0u));
+    check(nat.call(symbolOf(lib, "amd_comgr_get_data"), [executable, s + 8u, 0u]), "comgr size");
+    const size = i64(word(nat, s + 8u));
+    const imageAt = nat.allocate(size);
+    check(nat.call(symbolOf(lib, "amd_comgr_get_data"), [executable, s + 8u, imageAt]), "comgr data");
+    const image = nat.read(imageAt, size);
+    nat.free(imageAt); nat.free(irAt); nat.free(nameAt); nat.free(isaAt);
+    nat.call(symbolOf(lib, "amd_comgr_release_data"), [executable]);
+    nat.call(symbolOf(lib, "amd_comgr_release_data"), [data]);
+    for (const set of sets) { nat.call(symbolOf(lib, "amd_comgr_destroy_data_set"), [set]); }
+    nat.call(symbolOf(lib, "amd_comgr_destroy_action_info"), [info]);
+    return image;
+}
+/** Launches `kernel` on `blocks` blocks of `threads` threads (one dimension) with
+ * `arguments`, each one 8-byte value (a Buffer's address or an i64); returns at
+ * once, the work done by the next download or sync. */
+/** A launch's status: a launch the driver refuses throws, but while Gpu.tune measures a choice it marks the choice. */
+function launched(self: Gpu, rc: u64): void throws GpuError {
+    if (rc === 0u) { return; }
+    if (Memory.load(self._trial) === 1) { Memory.store(self._trial, 2); return; }
+    throw GpuError.driver("launch", i64(rc));
+}
+export function Gpu.launch(
+    self: Gpu, kernel: u64, blocks: i64, threads: i64, arguments: Vec<u64>
+): void throws GpuError {
+    assert(arguments.length <= MAX_KERNEL_ARGUMENTS && blocks >= 0 && threads > 0);
+    if (blocks === 0) { return; }
+    const times = Memory.load(self._profile);
+    if (times === undefined) { enqueue(self, kernel, blocks, threads, arguments); return; }
+    self.sync(); const start = self.now();
+    enqueue(self, kernel, blocks, threads, arguments);
+    self.sync(); const took = self.now() - start;
+    let next = times; let found = false;
+    for (const j of range(0, next.length)) {
+        if (next[j].entry === kernel && next[j].blocks === blocks) {
+            next[j].launches += 1;
+            next[j].ns += took;
+            found = true;
+        }
+    }
+    if (!found) { next.push({ key: keyOf(self, kernel), entry: kernel, blocks: blocks, launches: 1, ns: took }); }
+    Memory.store(self._profile, next);
+}
+/** The driver's launch: the argument values are at scratch+2048, and pointers to them at scratch+1024. */
+function enqueue(self: Gpu, kernel: u64, blocks: i64, threads: i64, arguments: Vec<u64>): void throws GpuError {
+    if (isMetal(self)) { metal(self).launch(kernel, blocks, threads, arguments); return; }
+    let shared = 0u; let after = false;
+    for (const d of Memory.load(self._launching)) {
+        if (d.entry === kernel) { shared = u64(d.shared); after = d.after; }
+    }
+    let values: bytes = b"";
+    let pointers: bytes = b"";
+    for (const i of range(0, arguments.length)) {
+        writeU64LE(values, arguments[i]);
+        writeU64LE(pointers, self._scratch + KERNEL_ARGUMENT_VALUES + u64(i * 8));
+    }
+    self._nat.write(self._scratch + KERNEL_ARGUMENT_VALUES, values);
+    self._nat.write(self._scratch + KERNEL_ARGUMENT_POINTERS, pointers);
+    if (after) {
+        // The programmatic dependency: the kernel may start before the grid before it ends, and waits at awaitGrid.
+        let config: bytes = b"";
+        for (const v of [u64(blocks) | 1u << 32u, 1u | u64(threads) << 32u, 1u | 1u << 32u, shared, self._stream]) {
+            writeU64LE(config, v);
+        }
+        writeU64LE(config, self._scratch + LAUNCH_ATTRIBUTE); writeU64LE(config, 1u);
+        let attribute: bytes = b""; writeU64LE(attribute, CUDA_PROGRAMMATIC_SERIALIZATION); writeU64LE(attribute, 1u);
+        self._nat.write(self._scratch + LAUNCH_CONFIG, config);
+        self._nat.write(self._scratch + LAUNCH_ATTRIBUTE, attribute + filled(56, 0u));
+        launched(
+            self,
+            self._nat.call(
+                calls(self).launchEx,
+                [self._scratch + LAUNCH_CONFIG, kernel, self._scratch + KERNEL_ARGUMENT_POINTERS, 0u]
+            )
+        );
+        return;
+    }
+    launched(
+        self,
+        self._nat.call(
+            calls(self).launch,
+            [kernel, u64(blocks), 1u, 1u, u64(threads), 1u, 1u, shared, self._stream,
+                self._scratch + KERNEL_ARGUMENT_POINTERS, 0u]
+        )
+    );
+}
+/** The copy engine's map (NVIDIA, Kernel.hasTma) of `rows` rows of `rowBytes` bytes, `pitch` bytes apart, in `b`:
+ * Kernel.tensorLoad copies boxes of `boxRows` rows of `boxBytes` bytes (a multiple of 16, at most 256) from it, with
+ * zeros past its edges. `swizzle` 0, 32, 64 or 128 permutes the 16-byte chunks of each box row in that span (boxBytes
+ * at most `swizzle`), as the chunk XOR of ldmatrix reads wants. The map is in a buffer of its own; its address is the
+ * kernel's argument. */
+export function Gpu.tensorMap(
+    self: Gpu, b: Buffer, rowBytes: i64, rows: i64, pitch: i64, boxBytes: i64, boxRows: i64, swizzle: i64
+): Buffer throws GpuError {
+    assert(self.kind === "cuda" && calls(self).encodeMap !== 0u);
+    assert(
+        boxBytes % 16 === 0
+            && boxBytes <= 256
+            && boxRows <= 256
+            && pitch % 16 === 0
+            && (swizzle === 0 || boxBytes <= swizzle)
+    );
+    let mode = 0u;
+    if (swizzle === 32) { mode = 1u; } else if (swizzle === 64) { mode = 2u; } else if (swizzle === 128) { mode = 3u; }
+    assert(swizzle === 0 || mode !== 0u);
+    // globalDim (2 x u64), globalStrides (1 x u64), boxDim (2 x u32), elementStrides (2 x u32).
+    let arrays: bytes = b"";
+    for (const v of [u64(rowBytes), u64(rows), u64(pitch), u64(boxBytes) | u64(boxRows) << 32u, 1u | 1u << 32u]) {
+        writeU64LE(arrays, v);
+    }
+    const nat = self._nat; const at = self._scratch + MAP_ARRAYS;
+    nat.write(at, arrays);
+    const out = (self._scratch + MAP_OUT + 63u) / 64u * 64u;
+    // UINT8 elements, rank 2, no interleave, L2 promotion of 128 bytes, zero fill.
+    const rc = nat.call(
+        calls(self).encodeMap, [out, 0u, 2u, b.address(), at, at + 16u, at + 24u, at + 32u, 0u, mode, 2u, 0u]
+    );
+    if (rc !== 0u) { throw GpuError.driver("tensor map", i64(rc)); }
+    return self.uploadBytes(nat.read(out, 128));
+}
+/** Starts profiling (and clears the times): each launch from now on waits for the work before it and for itself, so
+ * the times are the kernels' own, and the program runs slower. */
+export function Gpu.startProfile(self: Gpu): void {
+    const none: Vec<KernelTime> = [];
+    Memory.store(self._profile, none);
+}
+/** Whether startProfile is on (a recording cannot be made then). */
+export function Gpu.profiling(self: Gpu): bool { return Memory.load(self._profile) !== undefined; }
+/** The time of each kernel launched since startProfile, the slowest first; profiling stops. */
+export function Gpu.profile(self: Gpu): Vec<KernelTime> {
+    let times: Vec<KernelTime> = Memory.load(self._profile) ?? [];
+    const off: Option<Vec<KernelTime>> = undefined; Memory.store(self._profile, off);
+    times.sort((x, y) => { return x.ns > y.ns; });
+    return times;
+}
+function keyOf(self: Gpu, entry: u64): string {
+    for (const c of Memory.load(self._cache)) { if (c.entry === entry) { return c.key; } }
+    return "?";
+}
+/** Buffers of `sizes` bytes in one block of device memory, each from a multiple of 256 bytes. The driver gives each block
+ * in pages of 2 MiB: many large buffers of their own lose up to a page each (the 1146 weights of q27-4 lost 475 MiB). */
+export function Gpu.slab(self: Gpu, sizes: Vec<i64>): Vec<Buffer> {
+    // A Metal buffer has a largest size: the buffers fill one block after another.
+    let limit = 4611686018427387904;
+    if (isMetal(self)) { limit = metal(self).maxBuffer(); }
+    let out: Vec<Buffer> = []; let first = 0;
+    while (first < sizes.length) {
+        let end = first; let total = 0;
+        while (end < sizes.length && (end === first || total + (sizes[end] + 255) / 256 * 256 <= limit)) {
+            total += (sizes[end] + 255) / 256 * 256;
+            end += 1;
+        }
+        const block = self.bytes(total); let at = 0;
+        for (const j of range(first, end)) { out.push(block.view(at, sizes[j])); at += (sizes[j] + 255) / 256 * 256; }
+        first = end;
+    }
+    return out;
+}
+/** A device copy of `data`'s bytes. */
+export function Gpu.uploadBytes(self: Gpu, data: bytes): Buffer {
+    const out = self.bytes(data.length);
+    if (data.length > 0) {
+        const staging = stagingOf(self, data.length);
+        self._nat.write(staging, data);
+        toDevice(self, out.address(), staging, data.length);
+    }
+    return out;
+}
+/** Bytes a piece of uploadFile reads and copies: two pieces of page-locked memory, one read while the other copies. */
+const UPLOAD_PIECE = 67108864;
+/** A device buffer of `size` bytes of the open file `fd` from byte `offset`: pread straight into page-locked memory a
+ * piece at a time, each piece copied by DMA while the next one reads (no other copy on the host). */
+export function Gpu.uploadFile(self: Gpu, fd: i64, offset: i64, size: i64): Result<Buffer, string> {
+    assert(Memory.load(self._recording) === undefined);
+    const out = self.bytes(size);
+    if (size === 0) { return Result.ok(out); }
+    // The copies run on the side stream: kernels launched before may still use a pooled buffer that `out` reuses.
+    self.sync();
+    let pread = 0u;
+    const lib = self._nat.libc();
+    if (lib !== undefined) { pread = symbolOf(lib, "pread"); }
+    if (pread === 0u) { return Result.err(`uploadFile: no pread in the C library`); }
+    if (isMetal(self)) {
+        // Unified memory: the file is read straight into the buffer.
+        const host = metal(self).host(out.address());
+        let read = 0;
+        while (read < size) {
+            const n = Math.minI64(size - read, UPLOAD_PIECE);
+            const r = i64(self._nat.call(pread, [u64(fd), host + u64(read), u64(n), u64(offset + read)]));
+            if (r <= 0) { return Result.err(`uploadFile: pread at ${offset + read} gave ${r}`); }
+            read += r;
+        }
+        return Result.ok(out);
+    }
+    const piece = Math.minI64(size, UPLOAD_PIECE);
+    const staging = stagingOf(self, 2 * piece);
+    let done = 0; let turn = 0;
+    while (done < size) {
+        const n = Math.minI64(piece, size - done);
+        const at = staging + u64((turn % 2) * piece);
+        // The copy that read this half two turns ago (and the one after it) is done before the half is read again.
+        if (turn >= 2) { check(self._nat.call(calls(self).streamSync, [self._side]), "copy to device"); }
+        let got = 0;
+        while (got < n) {
+            const r = i64(self._nat.call(pread, [u64(fd), at + u64(got), u64(n - got), u64(offset + done + got)]));
+            if (r <= 0) { return Result.err(`uploadFile: pread at ${offset + done + got} gave ${r}`); }
+            got += r;
+        }
+        check(
+            self._nat.call(calls(self).copyAsync, [out.address() + u64(done), at, u64(n), self._side]), "copy to device"
+        );
+        done += n; turn += 1;
+    }
+    check(self._nat.call(calls(self).streamSync, [self._side]), "copy to device");
+    return Result.ok(out);
+}
+/** One read of Gpu.readFiles: `size` bytes of the file from byte `offset` into `buffer` from byte `at`. */
+export type FileRead = { buffer: Buffer; at: i64; offset: i64; size: i64; };
+/** Reads each of `reads` from the open file `fd`, after every kernel launched before. On unified memory (Metal) the
+ * reads go straight into the buffers, else through the staging memory. */
+export function Gpu.readFiles(self: Gpu, fd: i64, reads: Vec<FileRead>): Result<bool, string> {
+    let pread = 0u;
+    const lib = self._nat.libc();
+    if (lib !== undefined) { pread = symbolOf(lib, "pread"); }
+    if (pread === 0u) { return Result.err(`readFiles: no pread in the C library`); }
+    self.sync();
+    const nat = self._nat; const call = pread;
+    const readAt = (host: u64, offset: i64, size: i64): i64 => {
+        let read = 0;
+        while (read < size) {
+            const r = i64(nat.call(call, [u64(fd), host + u64(read), u64(size - read), u64(offset + read)]));
+            if (r <= 0) { return offset + read; }
+            read += r;
+        }
+        return -1;
+    };
+    if (isMetal(self)) {
+        let hosts: Vec<u64> = [];
+        for (const r of reads) {
+            assert(r.at >= 0 && r.at + r.size <= r.buffer.bytes);
+            hosts.push(metal(self).host(r.buffer.address() + u64(r.at)));
+        }
+        for (const i of range(0, reads.length)) {
+            const f = readAt(hosts[i], reads[i].offset, reads[i].size);
+            if (f >= 0) { return Result.err(`readFiles: pread at ${f} failed`); }
+        }
+        return Result.ok(true);
+    }
+    for (const r of reads) {
+        assert(r.at >= 0 && r.at + r.size <= r.buffer.bytes);
+        if (r.size === 0) { continue; }
+        const host = stagingOf(self, r.size);
+        const f = readAt(host, r.offset, r.size);
+        if (f >= 0) { return Result.err(`readFiles: pread at ${f} failed`); }
+        toDevice(self, r.buffer.address() + u64(r.at), host, r.size);
+    }
+    return Result.ok(true);
+}
+/** `size` bytes of the buffer from byte `at` (to its end when -1), after every kernel launched before. */
+export function Gpu.downloadBytes(self: Gpu, buffer: Buffer, size: i64 = -1, at: i64 = 0): bytes {
+    assert(at >= 0 && at <= buffer.bytes);
+    let n = buffer.bytes - at; if (size >= 0 && size < n) { n = size; }
+    if (n === 0) { self.sync(); return b""; }
+    const staging = stagingOf(self, n);
+    copyOut(self, staging, buffer.address() + u64(at), n);
+    return self._nat.read(staging, n);
+}
+/** Copies `data` into the buffer from byte `at`, after the work before. */
+export function Gpu.writeBytes(self: Gpu, buffer: Buffer, data: bytes, at: i64 = 0): void {
+    assert(at >= 0 && at + data.length <= buffer.bytes);
+    if (data.length === 0) { return; }
+    const staging = stagingOf(self, data.length);
+    self._nat.write(staging, data);
+    toDevice(self, buffer.address() + u64(at), staging, data.length);
+}
+/** The Kernel `make()` builds, compiled for this GPU the first time it sees `key`
+ * (a key names one kernel, and costs less to compare than the kernel to build). */
+export function Gpu.compile<F>(self: Gpu, key: string, make: F): u64 {
+    return cachedProgram(self, key, (): Kernel => { return make(); });
+}
+function cachedProgram(self: Gpu, key: string, make: () => Kernel): u64 {
+    const known = cached(self, key);
+    if (known !== 0u) { return known; }
+    const k: Kernel = make();
+    if (self.kind === "hip") {
+        const ir = k.llvm(self.arch); keepSource(self, key, k.name, ir);
+        return loadImage(self, key, k.name, comgrCompile(self, ir));
+    }
+    if (isMetal(self)) {
+        const msl = k.msl(self.arch);
+        keepSource(self, key, k.name, msl);
+        return compiledMetal(self, key, k.name, msl);
+    }
+    const ptx = k.ptx(self.arch); keepSource(self, key, k.name, ptx);
+    const entry = loadImage(self, key, k.name, cString(ptx));
+    let shared = k.sharedBytes();
+    if (shared > STATIC_SHARED_BYTES) {
+        check(
+            self._nat.call(calls(self).attribute, [entry, CUDA_MAX_DYNAMIC_SHARED, u64(shared)]), "kernel shared memory"
+        );
+    } else { shared = 0; }
+    if (shared > 0 || k.awaitsGrid()) {
+        let dynamic = Memory.load(self._launching);
+        dynamic.push({ entry: entry, shared: shared, after: k.awaitsGrid() });
+        Memory.store(self._launching, dynamic);
+    }
+    return entry;
+}
+/** The workgroups of `threads` threads of `kernel` that run at once on the whole GPU (one wave), or 0 where the
+ * driver does not say (AMD). */
+export function Gpu.slots(self: Gpu, kernel: u64, threads: i64): i64 {
+    const c = calls(self);
+    if (c.occupancy === 0u) { return 0; }
+    let shared = 0u;
+    for (const d of Memory.load(self._launching)) { if (d.entry === kernel) { shared = u64(d.shared); } }
+    self._nat.write(self._scratch, filled(8, 0u));
+    check(self._nat.call(c.occupancy, [self._scratch, kernel, u64(threads), shared]), "occupancy");
+    return c.units * i64(word(self._nat, self._scratch) & DRIVER_U32_MASK);
+}
+/** Runs `kernel` on `blocks` workgroups of `threads` threads: its buffer
+ * parameters are `buffers` in order, then its scalars. */
+export function Gpu.run(
+    self: Gpu, kernel: u64, blocks: i64, threads: i64, buffers: Vec<Buffer>, scalars: Vec<u64>
+): void {
+    let arguments: Vec<u64> = [];
+    for (const b of buffers) { arguments.push(b.address()); }
+    for (const v of scalars) { arguments.push(v); }
+    self.launch(kernel, blocks, threads, arguments);
+}
+/** dst[o * dstRow + dstOff + j] = src[o * srcRow + srcOff + j] for o < outer, j < len (`dtype` elements). */
+export function Gpu.copyRows(
+    self: Gpu,
+    dtype: i64,
+    dst: Buffer,
+    src: Buffer,
+    outer: i64,
+    len: i64,
+    srcRow: i64,
+    srcOff: i64,
+    dstRow: i64,
+    dstOff: i64
+): void {
+    if (outer * len === 0) { return; }
+    const kernel = self.compile(`copy ${dtype}`, (): Kernel => { return copyKernel(dtype); });
+    self.run(
+        kernel,
+        (outer * len + 255) / 256,
+        256,
+        [dst, src],
+        [u64(len), u64(outer * len), u64(srcRow), u64(srcOff), u64(dstRow), u64(dstOff)]
+    );
+}
+function copyKernel(dtype: i64): Kernel {
+    let k = K.kernel("copy", 256);
+    const dst = k.buffer("dst", dtype); const src = k.buffer("src", dtype);
+    const len = k.scalar("len"); const total = k.scalar("total");
+    const srcRow = k.scalar("srcRow");
+    const srcOff = k.scalar("srcOff");
+    const dstRow = k.scalar("dstRow");
+    const dstOff = k.scalar("dstOff");
+    const i = k.global();
+    k.when(k.lt(i, total));
+    const o = k.udiv(i, len); const j = k.urem(i, len);
+    k.store(dst, k.add(k.add(k.mul(o, dstRow), dstOff), j), k.load(src, k.add(k.add(k.mul(o, srcRow), srcOff), j)));
+    k.end();
+    return k;
+}
+/** Zeroes `count` words of 4 bytes of b from word `first`. */
+export function Gpu.zero(self: Gpu, b: Buffer, first: i64, count: i64): void {
+    if (count === 0) { return; }
+    const kernel = self.compile("zero", (): Kernel => { return zeroKernel(); });
+    self.run(kernel, (count + 255) / 256, 256, [b], [u64(first), u64(count)]);
+}
+function zeroKernel(): Kernel {
+    let k = K.kernel("zero", 256);
+    const y = k.buffer("y", K.E_I32); const first = k.scalar("first"); const count = k.scalar("count");
+    const i = k.global();
+    k.when(k.lt(i, count)); k.store(y, k.add(first, i), k.int(0)); k.end();
+    return k;
+}
+/** The fastest candidate, measured after compilation and cached on this opened GPU.
+ * `key` names one operation, shape, layout and dtype; candidates must give the same result.
+ * `work` may overwrite its output and runs once per choice to warm up, then three timed times per choice, the
+ * choices in turn: work of another process on the GPU then slows each choice alike. */
+export function Gpu.tune<F>(self: Gpu, key: string, choices: Vec<i64>, work: F): i64 {
+    return tunedChoice(self, key, choices, (choice: i64): void => { work(choice); });
+}
+/** The choices tune measured on this GPU, one "CHOICE KEY" line each: a later process takes them (Gpu.learn) instead
+ * of measuring again. */
+export function Gpu.tunings(self: Gpu): string {
+    let out = "";
+    for (const t of Memory.load(self._tuned)) { out = `${out}${t.choice} ${t.key}\n`; }
+    return out;
+}
+/** Takes choices of Gpu.tunings' text (lines it cannot read are skipped): tune measures only keys it has not seen. A
+ * key names an operation and its shape, not the GPU, so keep a text for each GPU model (tuningsFile). */
+export function Gpu.learn(self: Gpu, text: string): void {
+    let saved = Memory.load(self._tuned);
+    for (const line of text.split("\n")) {
+        const space = line.indexOf(" ");
+        if (space <= 0) { continue; }
+        const choice = parseI64(line.slice(0, space));
+        if (choice.kind !== "ok") { continue; }
+        const key = line.slice(space + 1, len(line));
+        let known = false;
+        for (const t of saved) { if (t.key === key) { known = true; } }
+        if (!known) { saved.push({ key: key, choice: choice.value }); }
+    }
+    Memory.store(self._tuned, saved);
+}
+/** The file under `folder` that keeps this GPU model's tunings. */
+export function Gpu.tuningsFile(self: Gpu, folder: string): string {
+    let name: bytes = b"";
+    for (const c of utf8(`${self.arch}-${self.name}`)) {
+        const keep = (c >= 48u && c <= 57u) || (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u) || c === 45u;
+        name.push(keep ? c : 95u);
+    }
+    return `${folder}/${string(name)}.tune`;
+}
+/** Takes this GPU model's tunings kept under `folder`, when there are any. */
+export function loadTunings(sys: System, gpu: Gpu, folder: string): void {
+    const r = sys.readFile(gpu.tuningsFile(folder));
+    if (r.kind === "ok") { gpu.learn(string(r.value)); }
+}
+/** Keeps what this GPU has measured under `folder` for the next process (loadTunings). */
+export function saveTunings(sys: System, gpu: Gpu, folder: string): bool throws string {
+    match (sys.makeDirectories(folder)) {
+        Result.ok(x) => {}
+        Result.err(e) => { return Result.err(`${folder}: ${e.message()}`); }
+    }
+    match (sys.replaceFile(gpu.tuningsFile(folder), utf8(gpu.tunings()))) {
+        Result.ok(x) => {}
+        Result.err(e) => { return Result.err(e.message()); }
+    }
+    return Result.ok(true);
+}
+/** From now on each tune picks its candidate at `position` (the last where it has fewer), measures nothing and keeps
+ * nothing; -1 tunes again. A test runs each candidate with it. */
+export function Gpu.force(self: Gpu, position: i64): void { Memory.store(self._forced, position); }
+/** On: from now on a product without an epilogue may also run as cuBLAS's (cublasGemmEx, as PyTorch's matmul), where
+ * the dynamic loader finds libcublas.so.12 and the tuner measures it faster. Its order of additions is NVIDIA's, so
+ * its bits can differ from the CPU's. Off (the default): every product has the CPU's bits. */
+export function Gpu.useVendorBlas(self: Gpu, on: bool): void {
+    match (Memory.load(self._blas)) {
+        Option.some(blas) => { let b = blas; b.on = on; Memory.store(self._blas, b); return; }
+        Option.none() => {}
+    }
+    if (on && self.kind === "cuda") {
+        let lib: Option<Library> = self._nat.open("libcublas.so.12");
+        if (lib === undefined) { lib = self._nat.open("libcublas.so"); }
+        const l = lib;
+        if (l !== undefined) {
+            const s = self._scratch;
+            check(self._nat.call(symbolOf(l, "cublasCreate_v2"), [s]), "cublas");
+            const handle = word(self._nat, s);
+            check(self._nat.call(symbolOf(l, "cublasSetStream_v2"), [handle, self._stream]), "cublas");
+            const blas: Blas = { gemm: symbolOf(l, "cublasGemmEx"), handle: handle, on: true };
+            Memory.store(self._blas, blas);
+        }
+    }
+}
+/** Whether products may run as cuBLAS's: useVendorBlas(true) was called and the library loaded. */
+export function Gpu.vendorBlas(self: Gpu): bool { const b = Memory.load(self._blas);
+    if (b !== undefined) { return b.on; } else { return false; } }
+/** Whether two Gpus are one opened GPU (copies of it). */
+export function Gpu.same(self: Gpu, other: Gpu): bool { return self._scratch === other._scratch; }
+function blasType(dtype: string): u64 {
+    if (dtype === "f16") { return BLAS_R_16F; }
+    if (dtype === "bf16") { return BLAS_R_16BF; }
+    assert(dtype === "f32");
+    return BLAS_R_32F;
+}
+/** C = op(A) op(B) by cuBLAS (Gpu.vendorBlas must be true): row-major m x n C of `output`, A m x k (stored k x m if
+ * transposeA) and B k x n (stored n x k if transposeB) of `input` ("f32", "f16" or "bf16"), added in f32. */
+export function Gpu.vendorMatmul(
+    self: Gpu,
+    c: Buffer,
+    a: Buffer,
+    b: Buffer,
+    input: string,
+    output: string,
+    m: i64,
+    k: i64,
+    n: i64,
+    transposeA: bool,
+    transposeB: bool
+): void {
+    const blas = Memory.load(self._blas);
+    if (blas !== undefined) {
+        const s = self._scratch;
+        // Column-major, cuBLAS computes C^T = op(B)^T op(A)^T: its A is our B and its B is our A.
+        let opA = 0u; let lda = n; if (transposeB) { opA = 1u; lda = k; }
+        let opB = 0u; let ldb = k; if (transposeA) { opB = 1u; ldb = m; }
+        // alpha = 1.0f and beta = 0.0f, read when the call is made.
+        const scale: Vec<f32> = [1.0, 0.0]; self._nat.writeF32(s, scale);
+        const it = blasType(input);
+        check(self._nat.call(blas.gemm, [blas.handle, opA, opB, u64(n), u64(m), u64(k), s, b.address(), it, u64(lda),
+            a.address(),
+            it,
+            u64(ldb),
+            s + 4u,
+            c.address(),
+            blasType(output),
+            u64(n),
+            BLAS_COMPUTE_32F,
+            BLAS_GEMM_DEFAULT]), "cublas");
+    } else { assert(false); }
+}
+/** Runs `work(choice)` and waits for it: false when the driver refused a launch of it or the wait, a choice Gpu.tune
+ * then does not pick. The Gpu stays usable. */
+function tried(self: Gpu, choice: i64, work: (choice: i64) => void): bool {
+    Memory.store(self._trial, 1);
+    work(choice);
+    let waited = true;
+    try { self.sync(); } catch { waited = false; }
+    const refused = Memory.load(self._trial) === 2;
+    Memory.store(self._trial, 0);
+    return waited && !refused;
+}
+function tunedChoice(self: Gpu, key: string, choices: Vec<i64>, work: (choice: i64) => void): i64 {
+    const forced = Memory.load(self._forced);
+    if (forced >= 0) { return choices[Math.minI64(forced, choices.length - 1)]; }
+    // A choice kept for the key is taken only where the caller still allows it: a key names a shape, and what a caller
+    // allows can also depend on its buffers (as a split's scratch room).
+    for (const known of Memory.load(self._tuned)) {
+        if (known.key === key && choices.includes(known.choice)) { return known.choice; }
+    }
+    assert(choices.length > 0);
+    let best: Vec<f64> = [];
+    for (const choice of choices) { tried(self, choice, work); best.push(UNMEASURED_NS); }
+    for (const trial of range(0, TUNING_TRIALS)) {
+        for (const j of range(0, choices.length)) {
+            const start = self.now();
+            const ran = tried(self, choices[j], work);
+            const took = f64(self.now() - start);
+            if (ran && took < best[j]) { best[j] = took; }
+        }
+    }
+    let picked = choices[0]; let fastest = UNMEASURED_NS;
+    for (const j of range(0, choices.length)) { if (best[j] < fastest) { fastest = best[j]; picked = choices[j]; } }
+    let saved = Memory.load(self._tuned).filter(t => t.key !== key);
+    saved.push({ key: key, choice: picked });
+    Memory.store(self._tuned, saved);
+    return picked;
+}
