@@ -94,7 +94,7 @@ int32_t gizlang_process_open(Gizlang_Process *process) {
     /* Broken standard/child pipes are IoErrors, not process termination.
      * libuv restores default signal dispositions in spawned children. */
     signal(SIGPIPE,SIG_IGN);
-    process->world=NULL;process->scheduler=NULL;process->services=gizlang_services_create_with_limits(&process_limits);
+    process->world=NULL;process->scheduler=NULL;process->exit_on_fault=0;process->services=gizlang_services_create_with_limits(&process_limits);
     if(!process->services)return GIZLANG_SERVICES_MEMORY;
     int32_t error=gizlang_world_services_create(process->services,1,&process->world);
     if(!error&&!(process->scheduler=gizlang_scheduler_create(process->services,process->world))){gizlang_world_services_release(&process->world);error=GIZLANG_SERVICES_MEMORY;}
@@ -121,6 +121,10 @@ int32_t gizlang_process_call(Gizlang_Process *process,Gizlang_Entry entry,int64_
     gizlang_scheduler_bind(process->scheduler,&call.context);
     int32_t status=0;*result=entry(&status,&call.context);
     if(status)gizlang_fault_report(&call.context,status);
+    /* A program's fault ends its process now: what is still open (a server's tasks, a GPU context, pinned memory, a
+     * pool) is the system's to free. The shutdown below waited on it, and a GPU worker hung 14 minutes after its trace,
+     * its port silent, until systemd stopped it (2026-10-22). */
+    if(status&&process->exit_on_fault){fflush(stdout);printf("runtime R%03d\n",status);fflush(NULL);_Exit(1);}
     gizlang_scheduler_finish(&call.context);
     gizlang_live_release(gizlang_world_services_heap(process->world));
     int32_t collected=collect_world(process->world,&call.context);if(!status)status=collected;
@@ -161,6 +165,7 @@ int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int
 static int32_t run_once(Gizlang_Entry entry,int64_t *result,int64_t *leaked) {
     Gizlang_Process process;*result=0;*leaked=0;
     int32_t status=gizlang_process_open(&process);if(status)return status;
+    process.exit_on_fault=1;
     status=gizlang_process_call(&process,entry,result,leaked);
     int32_t closed=gizlang_process_close(&process);
     return status?status:closed;
