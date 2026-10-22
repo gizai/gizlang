@@ -433,7 +433,8 @@ export function item(t: Todo): Html {
 
 - A tag that starts with an upper-case letter or has a dot (`<Card title="x">...</Card>`,
   `<Ui.Card/>`) calls that function. The attributes are one record argument. The children,
-  if any, are one `Html` argument.
+  if any, are one `Html` argument after it; with children and no attribute, the record is `{}`. A component that may
+  be used without either gives them defaults: `function Card(p: Props = {}, children: Html = empty()): Html`.
 - A bare attribute on a component is `E_PARSE`.
 
 ### Helpers

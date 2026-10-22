@@ -188,7 +188,9 @@ and `T | null` are `Option<T>`.
 - `x!` is `x.unwrap()`: a fault when there is none. Of a value that is never absent (not an Option or Result), `x!` is `x`, as in TypeScript (`v[0]!`).
 - `x === undefined` and `x !== undefined` test the case and narrow `x`, as `x.kind` tests do. Where `x` is some, `x`
   reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option.
-- A parameter default is a literal, `[]` or `undefined`: `function f(n: i64 = 1, tag?: string)`.
+- A parameter default is any expression: `function f(n: i64 = 1, tag?: string, items: Vec<i64> = make(n))`. A
+  literal, `[]` or `undefined` is filled in at the call; any other default is computed in the function when the call
+  leaves it out, and may read the parameters before it.
 
 **Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`
 bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
