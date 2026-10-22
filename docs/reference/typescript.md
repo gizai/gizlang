@@ -170,7 +170,7 @@ export function total(id: string): Result<i64, string> { const o = try find(id);
 Use `opt ?? fallback`, `res.valueOr(fallback)` and `x!`. `x!` faults when
 the value is absent.
 
-**Loops**: `for (const x of v)`, `for (const i of range(0, n))`, `for (let i = 0; i < n; i++)` (a `continue` runs the
+**Loops**: `for (const x of v)` (`for (let x of v)` when the body assigns `x`), `for (const i of range(0, n))`, `for (let i = 0; i < n; i++)` (a `continue` runs the
 update first), `while`, `break`, `continue`. `i++`, `i--`, `++i` and `--i` are statements, not values.
 `for (const [k, v] of m)` and `for (const { a } of xs)` destructure each element. A `Map` gives its `[key, value]`
 entries and a `Set` its values, in insertion order. A label (`outer: for (...)`) names the loop that
