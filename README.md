@@ -24,9 +24,9 @@ and no separate database.
 <p align="center"><img src="docs/images/chat.png" alt="The chat app: agents and chats on the left, a plan and an answer in the middle" width="820"></p>
 
 An agent chat in the spirit of ChatGPT that also draws pictures and films video clips: conversations, plans,
-sub-agents, tools that wait for your approval, file attachments, stop, and a choice of models. The language, image and
+sub-agents, tools that wait for your approval, file attachments, MCP plugins, stop, and a choice of models. The language, image and
 video models run on your computer, and every open tab shows the answer live. The program is this file, and the page
-is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), 90 lines of HTML with state. There is no API route, no
+is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), one file of HTML with state. There is no API route, no
 client script and no build step.
 
 ```ts file="examples/chat/main.giz"
