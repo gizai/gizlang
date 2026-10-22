@@ -125,6 +125,7 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
   newlines; `` \` `` and `\$` are the characters.
 - `c ? a : b` runs only the branch it picks.
 - `x ?? y` takes an `Option<T>` x (TypeScript's `T | undefined`). It gives the value of x when there is one, else y.
+- `x === v` with an `Option<T>` x and a `T` v holds when x has the value v (`x.contains(v)`); `x !== v` is its negation.
   y runs only then.
 - `switch (x) { case a: case b: ...; break; default: ... }` is an `if (x === a || x === b)` chain.
   A case ends with `break`, `return` or `continue`, or is the last. There is no fall-through
