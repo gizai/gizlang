@@ -140,9 +140,10 @@ with the `giz-grid` enhancement ([components](https://github.com/gizai/gizlang/b
 filter, range selection, copy, paste, fill, export), and an edit changes the cell's control. A page with a design writes its own markup.
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
-`curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader, a
-connection holds 128 of them and a view that is not polled keeps its own for the 60 s lease; a page that finds no free watch is served
-static until it is loaded again. A watch shared by pages with one query needs a feed in Data and is not built.
+`curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader.
+An engine holds 128 cursors (reads and watches). A page whose socket closes ends its watches at once (`Data.unfollow`). A watch that is not
+polled keeps its place for the 60 s lease, until a new cursor needs it: then the watch read longest ago goes, and a page still on it loads
+again. A watch shared by pages with one query needs a feed in Data and is not built.
 
 `tbl.where(row => cond, { order: "text desc", limit: 5 })` reads the first rows of that order (`order` is a literal of field names, `limit` a
 value of the page). `tbl.removeWhere(row => cond)` deletes every row that the condition selects, as the person may, and stops at the first refusal.
