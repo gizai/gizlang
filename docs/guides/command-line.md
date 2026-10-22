@@ -198,7 +198,8 @@ giz geo/package.json
 5
 ```
 
-When `main` returns a value, the CLI prints it. Here `main` returns `distance(Point(3.0, 4.0))`.
+Here `main` prints `distance(Point(3.0, 4.0))`. When `main` returns a number, that number is the exit status of
+the process; nothing prints it.
 
 ### Scripts
 

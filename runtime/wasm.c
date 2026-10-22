@@ -232,10 +232,9 @@ static int32_t close_world(void) {
     world_heap = 0; resources = 0;
     return closed;
 }
-/* A process main, as process.c runs one: its result printed, or `runtime
- * RNNN` and 1; bytes still taken when main returns are a compiler defect (70),
- * and a World still busy when it closes is a fault. An f64 main prints its
- * own result (compiler/entry.giz), as on native. */
+/* A process main, as process.c runs one: its result is the exit status, or it prints `runtime
+ * RNNN` and gives 1; bytes still taken when main returns are a compiler defect (70),
+ * and a World still busy when it closes is a fault. */
 int gizlang_run_main(Gizlang_Entry entry, int32_t kind, int argc, char **argv) {
     (void)argc; (void)argv;
     int32_t status = open_world();
@@ -249,10 +248,8 @@ int gizlang_run_main(Gizlang_Entry entry, int32_t kind, int argc, char **argv) {
     int64_t leaked = status ? 0 : limit - context.memory_remaining;
     if (!status) status = closed;
     if (status) { fault(status); return 1; }
-    if (kind == 1 || kind == 4) { decimal(1, result < 0 ? 0 - (uint64_t)result : (uint64_t)result, result < 0); say(1, "\n"); }
-    else if (kind == 2) { decimal(1, (uint64_t)result, 0); say(1, "\n"); }
     if (leaked) { say(2, "gizlang: "); decimal(2, (uint64_t)leaked, 0); say(2, " bytes not freed\n"); return 70; }
-    return 0;
+    return kind == 0 ? 0 : (int)(result & 255);
 }
 
 /* Host calls: the entry module's `export function NAME(input: bytes): bytes`

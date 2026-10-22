@@ -11,10 +11,12 @@ This page is about `.giz` files: every form compiles to static native code. A `.
 TypeScript meaning on the JavaScript compatibility engine, with the types erased ([COMPILER: JavaScript entry](../internals/compiler.md#javascript-entry)).
 
 **Types.** `i64` and `f64` (`number` is `f64`), `u64`, `bool`, `string`, `bytes`, `Vec<T>`
-(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count bytes. There are no implicit
-conversions. Use `i64(x)`, `f64(x)` and `string(x)` (a number or bool as text). Integer `/`
-truncates. An integer literal is an `i64`: a `let sum = 0` that later adds a `number` is `let sum = 0.0` or
-`let sum: number = 0`. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault).
+(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count bytes. The one implicit conversion is an integer
+where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
+number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
+truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
+fraction or a `number`, and a class field `n = 0` that a method returns as a `number`. `%` of numbers is the
+remainder, as in TypeScript. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault).
 Overflow and bad indexes stop the program: they are faults, not values. `===` compares content: scalars, strings, and
 the fields of records, unions and Vecs. `===` on class instances (`Ref` values) compares identity. Records with hidden fields, views and functions have no `===`.
 
@@ -125,6 +127,7 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
   newlines; `` \` `` and `\$` are the characters.
 - `c ? a : b` runs only the branch it picks.
 - `x ?? y` takes an `Option<T>` x (TypeScript's `T | undefined`). It gives the value of x when there is one, else y.
+  In a template hole or a `console.log` argument, y may have another type (`${u.age ?? "?"}`): either one prints.
 - `x === v` with an `Option<T>` x and a `T` v holds when x has the value v (`x.contains(v)`); `x !== v` is its negation.
   y runs only then.
 - `switch (x) { case a: case b: ...; break; default: ... }` is an `if (x === a || x === b)` chain.
@@ -269,7 +272,12 @@ Holes take text, numbers and `Html`. A `bool` attribute is present or absent. Ma
 spread, `&&`, `? :` or `.map`. Use `when`, `each` and `raw(trusted)`. `h.text()` is the
 response body.
 
-**Functions**: `function f(x: T): R { ... }`, and `: void` for no result. Declare a method as
+**Functions**: `function f(x: T): R { ... }`, and `: void` for no result. A function with no result type and no
+`return` of a value is `void`.
+
+**Programs**: statements at the top of a file are its program, as in a Deno or Bun script; its `const` and `let`
+declarations stay the module's, which its functions read. A file with `function main()` runs main. A number that
+`main` returns is the exit status of the process; nothing prints it. Declare a method as
 `function Order.total(self: Order): i64` and call it as `o.total()`. The compiler infers effects.
 
 **Tests** are `export function testName(): void` in a `*.test.giz` file. They assert with

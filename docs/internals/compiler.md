@@ -283,8 +283,8 @@ the module whole: the unit split does not carry the metadata.
 - An error that has one sure fix carries `fix`: `{"location": L, "text": T}`, which replaces the span L with T.
   Today only `E_IMMUTABLE` of an assigned `const` local has one: `let` in place of its `const`. Editors offer it
   as a quick fix.
-- If `main` has no parameters, the program gets a process `main` that prints the result:
-  `%lld`, `%llu`, `%.17g`, or 0 or 1 for a `bool`.
+- If `main` has no parameters, the program gets a process `main`. A number result is the exit status (its low byte;
+  an `f64` truncated), and nothing prints it.
 
 ### Docs and annotations
 

@@ -29,7 +29,7 @@ int32_t gizlang_process_close(Gizlang_Process *);
  * when it returns. *leaked is the memory not returned by a successful entry. */
 int32_t gizlang_process_call(Gizlang_Process *,Gizlang_Entry,int64_t *result,int64_t *leaked);
 /* kind: 0 void (nothing printed), 1 i64, 2 u64, 3 f64, 4 bool. */
-void gizlang_print_value(int64_t bits,int32_t kind);
+int gizlang_main_status(int64_t bits,int32_t kind);
 void gizlang_fault_report(const Gizlang_Context *context,int32_t status);
 int gizlang_run_main(Gizlang_Entry,int32_t kind,int argc,char **argv);
 /* Task.thread's body on the calling OS thread, in a fresh World as a process's
