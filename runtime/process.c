@@ -413,6 +413,10 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     }
 #endif
     gizlang_profile_if_asked();
+#ifdef _WIN32
+    argv=gizlang_win32_utf8_arguments(&argc);
+    if(!argv){perror("giz");return 1;}
+#endif
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
     int64_t result,leaked;int32_t status=run_once(entry,&result,&leaked);
     if(status){fflush(stdout);printf("runtime R%03d\n",status);return 1;}

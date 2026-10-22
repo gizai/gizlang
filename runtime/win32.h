@@ -169,6 +169,7 @@ struct dirent *readdir(DIR *folder);
 int closedir(DIR *folder);
 /* A directory descriptor's path, UTF-8 with forward slashes and no \\?\ prefix: what gizlang_inputs_note records. */
 int gizlang_win32_descriptor_path(int fd, char *out, size_t size);
+char **gizlang_win32_utf8_arguments(int *argc);
 static inline int unsetenv(const char *name) { return _putenv_s(name, "") == 0 ? 0 : -1; }
 static inline int setenv(const char *name, const char *value, int overwrite) {
     if (!overwrite && getenv(name)) return 0;

@@ -7,6 +7,7 @@
 #include "win32.h"
 #include <winioctl.h>
 #include <winternl.h>
+#include <shellapi.h>
 #include <stdarg.h>
 
 enum { WIDE_PATH = 32768 };  /* UTF-16 units of the longest \\?\ path */
@@ -39,6 +40,24 @@ static int widen(const char *text, wchar_t *out, int capacity) {
     if (n <= 0) { errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EINVAL; return -1; }
     for (wchar_t *at = out; *at; at++) if (*at == L'/') *at = L'\\';
     return n - 1;
+}
+/* mingw's argv is in the ANSI code page, which loses non-ASCII arguments: the command line's words as UTF-8, each
+ * malloc'd, the list NULL-terminated; NULL with errno set when memory runs out. */
+char **gizlang_win32_utf8_arguments(int *argc) {
+    int count = 0;
+    wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!words) { errno = ENOMEM; return NULL; }
+    char **out = malloc((size_t)(count + 1) * sizeof(char *));
+    if (!out) { LocalFree(words); errno = ENOMEM; return NULL; }
+    for (int i = 0; i < count; i++) {
+        int size = WideCharToMultiByte(CP_UTF8, 0, words[i], -1, NULL, 0, NULL, NULL);
+        out[i] = size > 0 ? malloc(size) : NULL;
+        if (!out[i] || !WideCharToMultiByte(CP_UTF8, 0, words[i], -1, out[i], size, NULL, NULL)) { LocalFree(words); errno = ENOMEM; return NULL; }
+    }
+    out[count] = NULL;
+    LocalFree(words);
+    *argc = count;
+    return out;
 }
 static int absolute(const char *path) {
     return path[0] == '/' || path[0] == '\\' || (((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z') && path[1] == ':');
