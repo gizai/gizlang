@@ -323,12 +323,9 @@ void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     if(context->traced>shown)fprintf(stderr,"    ... %lld more\n",(long long)(context->traced-shown));
     print_replay(context);
 }
-void gizlang_print_value(int64_t bits,int32_t kind) {
-    if(kind==0)return; /* a void main */
-    if(kind==2)printf("%llu\n",(unsigned long long)bits);
-    else printf("%lld\n",(long long)bits);
-}
-/* A process main prints its result, or `runtime RNNN` and exits 1. Bytes
+/* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
+int gizlang_main_status(int64_t bits,int32_t kind) { return kind==0?0:(int)(bits&255); }
+/* A process main exits with its result, or prints `runtime RNNN` and exits 1. Bytes
  * still taken when main returns are a compiler defect: exit 70. */
 #ifdef _WIN32
 static int run_workers(void) {
@@ -458,9 +455,8 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
     int64_t result,leaked;int32_t status=run_once(entry,&result,&leaked,1);
     if(status){fflush(stdout);printf("runtime R%03d\n",status);return 1;}
-    gizlang_print_value(result,kind);
     if(leaked){fflush(stdout);fprintf(stderr,"gizlang: %lld bytes not freed\n",(long long)leaked);return 70;}
-    return 0;
+    return gizlang_main_status(result,kind);
 }
 /* A test takes at most this long (tests/db/run.giz ran 33 minutes with no verdict). A slower one fails as
  * `over`, and its worker stops: the worker's later tests print no line, and the cli calls the verdict incomplete. */

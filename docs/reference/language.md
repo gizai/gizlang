@@ -875,7 +875,7 @@ A `Dir` adds `rename`, atomic `replaceFile` (staging in the same directory, fsyn
 `info` (`FileInfo.size`, `modified`, `kind`, `mode`), `setMode`, `sub`, and a deterministic
 `walk` that does not follow links.
 
-A `void` `main` prints nothing of its own (a script). The compiler ignores a first line that
+`main` prints nothing of its own. Its number result, if any, is the exit status of the process (as `exit(n)`). The compiler ignores a first line that
 starts with `#!`. A script imports its own files by relative path (`"./util.giz"`,
 `"../lib/x.giz"`). `gizlang FILE` builds them as one package. For more, refer to
 [SYSTEM](../internals/system.md#processes-and-standard-streams).
