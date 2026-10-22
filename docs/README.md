@@ -51,7 +51,7 @@ today.
 ## Reference
 
 [The reference index](reference/README.md) lists the language specification, the differences from TypeScript, GHTML,
-the command line and each module of the standard library.
+the settings, the error codes, the command line, and each module of the standard library and of the libraries.
 
 ## Internals
 
@@ -66,6 +66,7 @@ the command line and each module of the standard library.
 | [Web](internals/web.md) | GizWeb: the request path, pages, models, actions and live views |
 | [Localization](internals/localization.md) | Messages, catalogs and the language of a request |
 | [Database](internals/database.md) | GizDB: storage, transactions, SQL, analytics, search and the server |
+| [Storage](internals/storage.md) | GizFS: chunks, consensus, the file, block, object and S3 profiles |
 | [ML in SQL](internals/sql-ml.md) | The PostgresML interface of GizDB |
 | [Compute](internals/compute.md) | SIMD, tensors, GPU kernels and models on each device class |
 | [Performance](internals/performance.md) | The rules of measurement, the suites and their published results |

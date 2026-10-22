@@ -8,10 +8,10 @@ One VM runs JavaScript and Python programs: `vm/`, built as `gizvm`. This docume
 ## 1. Run
 
 ```sh
-bin/giz FILE.py ARG...                                # a Python program: run builds the VM and runs it (PYTHON.md)
+bin/giz FILE.py ARG...                                # a Python program: run builds the VM and runs it
 bin/giz FILE.js|FILE.ts ARG...                        # a JavaScript or TypeScript program, the same way
 bin/giz build FILE.js -o app                          # the VM with the script's project, see below
-bin/giz build --fast vm/package.json -o /tmp/gizvm    # DEV-LIVE build
+bin/giz build --fast vm/package.json -o /tmp/gizvm    # a fast build of the VM
 /tmp/gizvm FILE.js|FILE.py ARG...
 bin/giz test vm                                       # tests/vm/run.giz
 ```

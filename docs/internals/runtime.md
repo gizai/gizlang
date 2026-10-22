@@ -143,7 +143,7 @@ Verification:
 - `tests/runtime/tasks/owned-blob-kernels` uses the same fixtures as a scenario that always
   runs, at `-O2`. It passed with two-core admission, independently of the `-O0` checks of the
   normal test-file runner. The two-core admission of the runtime was checked independently.
-- These fixtures do not prove multicore SQL throughput. Combined acceptance of the repository is pending.
+- These fixtures do not prove multicore SQL throughput.
 
 ### I/O lifetime
 
@@ -152,7 +152,7 @@ Verification:
 - Cancellation from a different thread goes through retained tokens and one wakeup queue on
   the owner loop.
 
-### Live source contract (verification pending)
+### Live code swap
 
 - One publication shows the complete function table.
 - Named dispatch and indirect callable invocation pin one table for their execution boundary.

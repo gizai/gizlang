@@ -162,7 +162,7 @@ giz engine run claude "Add input validation to the signup form" --dir .
 ## Update
 
 `giz update` updates an npm installation with the package manager that installed it. A toolchain installed
-with the installer updates with `giz upgrade` ([install guide](../start.md#upgrade)).
+with the installer updates with `giz upgrade` ([install guide](../start.md#keep-the-toolchain-current)).
 
 ## Next steps
 

@@ -124,7 +124,7 @@ compiler uses ([packages](packages.md)).
 | Key | Meaning |
 | --- | --- |
 | `name`, `version` | The package identity. `giz publish` uses them. |
-| `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../start.md#pin-the-version-of-a-project)). `giz init` from a release writes it. |
+| `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../start.md#keep-the-toolchain-current)). `giz init` from a release writes it. |
 | `gizlang.entry` | The entry source. Necessary. Its `sha256` pin is optional (see below). |
 | `gizlang.modules` | The other sources, by module name, each with an optional pin. Use `{}` when there are no other sources. |
 | `gizlang.requires` | The lowest registry versions that the package needs, for example `{"geo": "1.0.0"}`. `giz get` writes it. |
@@ -304,7 +304,7 @@ test runner failed or returned an incomplete verdict (1/1)
 - `giz test` with no argument runs every `*.test.giz` file under the current folder, outside
   hidden folders and `node_modules`.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
-  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([maintenance commands](#toolchain-maintenance-commands)).
+  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](../../tests/README.md)).
 
 ## Format source files
 

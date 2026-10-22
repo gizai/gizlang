@@ -5,8 +5,7 @@ description: How Gizlang manages memory: values, references, regions, the collec
 
 This document owns the memory model of Gizlang: what each part of memory management does, the
 one owner of each part, and the rules between them. [RUNTIME](runtime.md) owns the C files and
-their ABI. [COMPILER](compiler.md) owns code generation. The
-[audit](#audit-of-the-research-note) below answers the checklist of a memory and GC review with evidence.
+their ABI. [COMPILER](compiler.md) owns code generation.
 
 ## The model in one paragraph
 
@@ -139,99 +138,28 @@ A guest language (JavaScript, Python) runs on the VM and keeps its values in the
 a non-moving generational collector, and a conservative scan of the native stack. Gizlang heap structures that the VM
 holds are invisible to it, so the VM roots them by hand. The VM's memory counts under the one budget.
 
-## What was deleted
-
-| Deleted | Why |
-| --- | --- |
-| The heap byte quota (16 MiB) and object limit (100,000) per World, and `objects_per_world`, `bytes_per_world` | A second budget beside `GIZLANG_MEMORY_LIMIT`. A ManagedPageDirectory of 100,000 entries failed with 4 GiB free. |
-| Heap objects in the resource table, the resource borrow per mark edge, managed resource kinds and owners | Two owners of one handle. Each mark edge did a borrow and a return in the table. |
-| Promotion of a stored value into one private block, and the snapshot on each load | Each load copied every buffer of the value. Counting makes both copies unnecessary. |
-| Pins (`gizlang_heap_pin`) | A second registration list. A live state binding is a hold. |
-| The unkeyed heap API, trace callbacks, `Gizlang_HeapValue`, `gizlang_services_hold`, `gizlang_heap_push_roots` | No caller. |
-| The constant identity fingerprint in heap types | Typed access compares the exact key. |
-
 ## Measurements
 
-`bench/memory/main.giz`, best of 3, both builds run alternately on one loaded machine
-(load 10), `GIZLANG_GC_STRESS=0`:
+`bench/memory/main.giz`, best of 3, `GIZLANG_GC_STRESS=0`:
 
-| Load | Before (origin/main b57571d) | After |
-| --- | --- | --- |
-| graph: 20 rounds of a 20,000-node ring | 51 ms, 16 MiB peak | 35 ms, 12 MiB peak |
-| directory: 200,000 sets in a ManagedPageDirectory of 4,096 | 972 ms | 382 ms |
-| record: 1,000,000 load and store of one 12-field record | 274 ms | 192 ms |
+| Load | Time |
+| --- | --- |
+| graph: 20 rounds of a 20,000-node ring | 35 ms, 12 MiB peak |
+| directory: 200,000 sets in a ManagedPageDirectory of 4,096 | 382 ms |
+| record: 1,000,000 load and store of one 12-field record | 192 ms |
 
-Cases still to judge the design on (targets of the next steps, not yet measured here):
+## Limits
 
-| Case | Now | Reference |
-| --- | --- | --- |
-| COPY of 1M keyless rows (review-fix) | 825 rows/s, `walk_value` 34% | |
-| `drv/copyprof.sh 50000`, keyless / keyed | before step C 2,316 / 1,058 rows/s; step C 8,139 / 4,252; step D 9,704 / 5,775 | |
-
-## Target model and the next steps
-
-0. **Guest heaps.** The VM owns the heap of JavaScript and Python values ([VM](vm.md)); its collector runs at safepoints
-   in compiled code and at the event loop.
-1. **Tasks.** A task costs 4.4 KB at 100,000 tasks (`bench/tasks`), against 2.5 KB for a goroutine.
-   Each task has its own guarded stack, and a stack costs at least one 4 KiB page. A task cannot
-   cost less than a page until small tasks share a stack. Their used part would be copied out
-   at a switch. That needs the parked root frames, channel waits and task boxes to stop pointing
-   into a stack that is not running. This is the next design step. It is not done.
-2. **Regions.** Done for Ref objects (`Memory.region`, above). Counted buffers are freed at
-   their last drop already; a bump arena would only change how blocks are taken. Measure first:
-   `memory.c` takes a block from a thread-local page in a few instructions.
-3. **Escape analysis.** The compiler borrows const bindings and reuses unique buffers. A Ref
-   whose object does not escape a function could be a local value. Do this only when a profile
-   shows Ref allocation as a cost.
-4. **Allocator.** One allocator API (`gizlang_block_alloc`) has every block. A replacement such as
-   mimalloc goes behind that API only, with `bench/memory` and the bench suites before and after.
-5. **Long-lived data and bulk loads** (review-fix: a keyless COPY of 1M rows at 825 rows/s,
-   `walk_value` 34% of the time). Three parts, in this order:
-   - Leaf objects: done. A Ref to bytes, a string or a column vector of scalars is never walked.
-   - No full re-mark of old objects: done (generations, above).
-   - A region for a batch: `Memory.region`, for DB to wrap each COPY batch in.
-   - Measured after these (a build host, instrumented): marking is about 3% of a COPY's CPU, one
-     collection per 45 rows. The rest is Ref loads and stores that copy whole values (226
-     DirectoryNode loads per row): perf's per-type dup and drop, and reads that do not copy.
-6. **Sanitizers.** No ASan, UBSan or TSan build exists in `giz test`. `task.c` has the ASan
-   fiber hooks. Add a sanitized runtime build to CI.
-
-## Audit of the research note
-
-| Note §18 item | Status | Evidence |
-| --- | --- | --- |
-| Number of allocation APIs, duplicates | One block allocator (`memory.c`) since this change. `resources.c`, task tables and libuv use malloc for runtime metadata. | `runtime/heap.c` uses `gizlang_block_alloc` |
-| Where roots register; stack maps | Compiler root frames, which generated code links onto the World heap's chain itself (`gizlang_services_roots_push` only for a call bound to no World), no LLVM stack maps. Ref temporaries are copied into `%managed` slots. | `compiler/managed.giz` managedPlan, `compiler/emit.giz` `dropTemporaries` |
-| Moving or not; pins | Non-moving. No pins. Shared borrows are roots. | `runtime/heap.c` |
-| Roots across calls, suspension, FFI, swap | Calls: frames. Suspension: parked chains. FFI: values cross only by copy or borrow. Swap: holds. | `heap.c` park/resume, `state.c` |
-| One metadata for layout | `Gizlang_ValueLayout`, emitted by the compiler. The heap type adds the exact key. | `runtime/heap.h` |
-| Escape analysis, last use, scalar replacement | Last use and unique reuse: yes (counting). Escape analysis of Refs: no. LLVM does scalar replacement of locals. | `compiler/ownership.giz` |
-| Regions | No. Only explicit Refs are collected. | Target 2 |
-| Cycles, weak refs, finalizers | Cycles of Refs: collected (tracing). Cycles of counted buffers cannot form: a buffer cannot point to itself without a Ref. No weak refs or finalizers. | `bench/memory` graph |
-| Web, DB, Agent separation | Each thread has a World and heap. No request heaps. | `runtime/process.c` |
-| Large DB buffers in the GC heap | No: storage buffers are native allocations or counted bytes, never traced. `ManagedPageDirectory` is one heap object per entry. | `sdk/core/collections.giz` |
-| Live swap lifetime | Old code stays loaded. State bindings are holds. `runtime/state/nested` fails `R-40206` on main before and after this change: a nested state type does not migrate. | `tests/runtime/state/nested` |
-| JS object lifetime, cross-language cycles | The guest heap rule above: the guest collects its arenas; host code roots the guest values it keeps (`JS.addRoots`), so a cycle through host code is kept. | |
-| Allocator replaceable, measured | Yes, behind `gizlang_block_alloc`. `bench/memory`. | |
-| ASan, TSan, UBSan, stress, fuzz, long runs | Stress: yes, now the default of `giz test` (bounded). Sanitizers: no. Fuzz: regex and compression differential suites. | `tools/cli/test.giz` |
-| Baseline, p99.9, RSS, I/O | `bench/memory`, `bench/tasks`, `bench/perf` give time and peak RSS. No p99.9. | |
-
-### Where the evidence disagrees with the note
-
-- The note puts escape analysis and regions first, to keep values out of the collected heap.
-  In Gizlang, values are already out of it. Only `Memory.create` makes a heap object. The cost
-  that the evidence showed was copying, not collection: each load copied every buffer
-  (`record` and `directory` above).
-- The note asks for one global budget. It is now one budget for each World call, plus the
-  shared total for buffers that threads share. That was the design of `memory.c`. The heap quota
-  was the exception, and it is deleted.
-- The note says not to force one physical heap on guest languages. Measured, it is right: a
-  boxed value costs a Ref operation of about 96 ns on every property access. The JS realm's
-  arenas never freed (`obj` at 288 MB against Bun's 100 MB); they now have their own collector
-  instead (the guest heap rule).
-- The note's root failures (a missed root, a false root) are both possible here. The first one
-  was real: R-40103 in storage was a root slot that outlived its buffer (9cab057). Collection
-  now fails on a bad edge with `-40207`, and stress is on by default in tests. The second and
-  third were the same kind: R-40403 in GizDB (a place, `s.clients[slot].portals`) and a `let`
-  local named as an argument, each copied into a slot that outlived a reassignment of its
-  binding. The fix is the kind: a slot never holds a borrow.
+- **Tasks.** A task costs 4.4 KB at 100,000 tasks (`bench/tasks`), against 2.5 KB for a goroutine. Each task has its
+  own guarded stack, and a stack costs at least one 4 KiB page.
+- **Escape analysis.** The compiler borrows const bindings and reuses unique buffers. A Ref whose object does not escape
+  a function is still a heap object.
+- **Allocator.** One allocator API (`gizlang_block_alloc`) has every block. A replacement goes behind that API only, and
+  is measured with `bench/memory` and the bench suites.
+- **Bulk loads.** Leaf objects (a Ref to bytes, a string or a column vector of scalars) are never walked, and old objects
+  are not marked again (generations, above). A batch can run in `Memory.region`. In a database COPY, marking is about 3%
+  of the CPU; the rest is Ref loads and stores that copy whole values.
+- **Weak references and finalizers** do not exist. Cycles of Refs are collected. Cycles of counted buffers cannot form: a
+  buffer cannot point to itself without a Ref.
+- **Sanitizers.** `giz test` has no ASan, UBSan or TSan build. Stress collection is the default of `giz test`, and a
+  bad edge fails with `-40207`.

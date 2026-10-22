@@ -300,8 +300,6 @@ word was added for them.
 - Graph v8 imports documentation and nominal annotations into the same roots. This includes
   the field and function `@was` names that Live migration uses.
 - Graph v7 keeps its explicit three-field schema and has no metadata.
-- The metadata acceptance suite is `tests/tools/graph-metadata`. Its execution is pending the
-  final combined verification.
 
 ### Packages
 
@@ -371,11 +369,9 @@ read-only. A tool payload cannot request files.
 | `regenerate-sdk` | `sdk_sources.giz`, the module names of `sdk/package.json`. The module sources are not in the compiler: the host appends them to each request (the bundle beside the binary, `BINARY.sdk`). |
 | `imports` | A JSON array of the import and re-export specifiers, in source order, before resolution. |
 
-`imports` parses source declarations with the same lexer, parser and Unicode string decoder.
-The native driver gives it as `--imports FILE -o OUTPUT`. The script traversal of the CLI
-uses this metadata. It does not interpret source lines. Empty named imports stay
-dependencies. Native library declarations are not included. These dependency-discovery
-regressions wait for the final combined verification.
+`imports` parses source declarations with the same lexer, parser and Unicode string decoder. The native driver gives it
+as `--imports FILE -o OUTPUT`. The script traversal of the CLI uses this metadata. It does not interpret source lines.
+Empty named imports stay dependencies. Native library declarations are not included.
 
 ### Resident check
 
@@ -466,9 +462,7 @@ Verification:
   changes and scratch refusal.
 - The `tools/units` scenario also compiles an internal Gizlang range fixture through the
   compiler transport driver. This is a prerequisite of representation only.
-- The full integration gate is pending. Persistent callers must require exactly 32 digest bytes.
-- Checked-arena retention, incremental rechecking and the 50 ms acceptance of the resident
-  compiler are pending.
+- Persistent callers must require exactly 32 digest bytes.
 
 ### IR names
 
@@ -591,7 +585,7 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 
 - `bin/giz` keeps bootstrapped compilers in `$GIZLANG_CACHE/compilers/KEY` (the binary and its
   IR). KEY is the hash of the compiler sources, `runtime/glibc235.c` and the clang version. No CPU
-  identity enters a key: every build is for the baseline CPU (LANGUAGE.md). It does not include the
+  identity enters a key: every build is for the baseline CPU ([the language reference](../reference/language.md)). It does not include the
   seed, because the fixed point makes one compiler from one source.
   A changed compiler source gives a new KEY, so a stored compiler is never used for other sources.
 - The compiler sources include `compiler/sdk.pin`, not the SDK. The compiler is built from the SDK
@@ -659,7 +653,6 @@ the same outline:
 - Unsupported targets have no binding.
 - Diagnostic byte locations also include the exact selected source span when it is available.
   Otherwise the span is null.
-- This source contract waits for the final combined compiler, tool and release gate.
 
 ### Completion
 
@@ -873,7 +866,7 @@ The execution host requires a systemd user manager. CI owns `gizlang-ci.slice` o
 - `$GIZLANG_CI/runner.lock` serializes coordinator runs. On the execution host,
   `$XDG_RUNTIME_DIR/gizlang-ci-admission.lock` protects the slice.
 - CI runs where builds and tests run. The coordinator writes a temporary slots file with only the
-  remote `build` hosts of `GIZLANG_SLOTS_CONFIG` (refer to INFRA). The slot scheduler
+  remote `build` hosts of `GIZLANG_SLOTS_CONFIG`. The slot scheduler
   selects the host with the most free slots and memory, and waits while all are full.
 - Only when the file has no remote `build` host does CI run locally. Then the coordinator checks
   local physical headroom against the 8 GiB budget plus a 4 GiB reserve, and refuses with exit
@@ -938,8 +931,7 @@ and checks that `sdk_sources.giz` agrees with `sdk/package.json`.
 - Every scenario suite (a folder of `tests/` with `run.giz`) runs on each selected run.
 - A repository read set does not prove that the environment, hardware, external services,
   cgroups or clocks are unchanged.
-- The revised admission and artifact policies wait for the final combined verification.
-  Earlier cache timings do not certify this implementation.
+- Earlier cache timings do not certify this implementation.
 
 ### Sharding and optimized links
 
@@ -949,7 +941,7 @@ and checks that `sdk_sources.giz` agrees with `sdk/package.json`.
   32 parts. Smaller IR uses one `clang -O2` (`tools/cli/toolchain.giz`).
 - CPU admission independently limits concurrent optimizer children and ThinLTO jobs, also for
   a single worker. The LLVM splitter sets the actual balance of the parts.
-- This is a source policy. Acceptance of peak memory and latency for the integrated cohort is pending.
+- This is a source policy.
 
 ### Ownership of link and file operations
 
@@ -963,14 +955,13 @@ and checks that `sdk_sources.giz` agrees with `sdk/package.json`.
   CI timestamps use `Time.iso`.
 - The compression of the seed still runs the external `xz` tool, because the SDK has no XZ
   encoder. Its output uses the same staged publisher.
-- These utility regressions wait for the final combined verification.
 
 ### How goldens are written
 
 - Write a golden by hand from the specification. Check it against the native run.
 - Each `tests/language/graphs/NAME.giz` keeps its committed canonical `NAME.gizgraph`.
-- Each case also has a second route to its golden, with no second implementation to maintain
-  (ROADMAP §4): its canonical projection must be a fixed point and print the golden at -O2.
+- Each case also has a second route to its golden, with no second implementation to maintain:
+  its canonical projection must be a fixed point and print the golden at -O2.
   Thus this check is sharded and cached with the case.
 
 ## Canonical graph
