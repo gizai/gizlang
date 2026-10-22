@@ -184,7 +184,7 @@ and `T | null` are `Option<T>`.
   fields, and a call without an optional parameter.
 - `a?.b`, `a?.[i]` and `a?.m()` give the Option of the rest of the chain. `a` runs once, in its order in the
   expression.
-- `x!` is `x.unwrap()`: a fault when there is none.
+- `x!` is `x.unwrap()`: a fault when there is none. Of a value that is never absent (not an Option or Result), `x!` is `x`, as in TypeScript (`v[0]!`).
 - `x === undefined` and `x !== undefined` test the case and narrow `x`, as `x.kind` tests do. Where `x` is some, `x`
   reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option.
 - A parameter default is a literal, `[]` or `undefined`: `function f(n: i64 = 1, tag?: string)`.
