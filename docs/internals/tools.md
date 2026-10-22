@@ -111,7 +111,7 @@ chains to template strings, and unused imports removed;
 [COMPILER](compiler.md#modernize)). `--check` does not rewrite. It changes only the files it is given; the
 files of one program share each round's one check. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`,
 `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`,
-`s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`, which always count UTF-8 bytes. A land needs no `fmt`: `wt.giz land` lays out the changed files
+`s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. A land needs no `fmt`: `wt.giz land` lays out the changed files
 that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler
