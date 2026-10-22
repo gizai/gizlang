@@ -47,6 +47,7 @@ Flags go before the file:
 | Decorators | `jsdecorate.giz`, `compile.giz` | A class with decorators or `accessor` elements is compiled to a call of a JavaScript runtime (TC39 2023: kinds, `context`, `addInitializer`, `access`, `metadata`) that the first such class evaluates; a `.ts` file takes the same path |
 | Node | `host.giz`, `node/*.giz` | Node's own `lib/` runs on the VM, fetched by tag and commit into the cache. `host.giz` is the embedding API of the bindings; each `node/*.giz` is one `internalBinding` (`fs`, `buffer`, `net`, `crypto`, `zlib`, `os`, `url`, `v8` serialization, ...). Node starts at the first builtin `require` or the first read of a Node global (`process`, `Buffer`, `URL`, `fetch`, `structuredClone`, ...), so a plain script pays nothing |
 | Script programs | `app.giz` | A binary built from a script: the VM, the files of the script's project and a trailer |
+| Embedding | `main.giz`, `cli.giz` | `main.giz` is the library `gizvm`: a Gizlang program opens a JavaScript realm and a Python realm in its own process and calls them ([SYSTEM](system.md#javascript-and-python)). Each realm has its own heap (`HEAP_AT + slot << 37`); handles are rooted in `R_HANDLES`; a task enters a realm under `R_ENTERED`, and the collector scans that task's stack (`Task.stackTop`). `cli.giz` is the `gizvm` executable |
 | JIT | `flow.giz`, `mir.giz`, `opt.giz`, `gen.giz`, `x64.giz`, `jit.giz` | Below |
 
 `build FILE.js -o app` (also `.ts` and `.py`) copies the VM and appends the files of the script's project (the folder of

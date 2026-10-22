@@ -129,7 +129,7 @@ compiler uses ([packages](packages.md)).
 | `gizlang.modules` | The other sources, by module name, each with an optional pin. Use `{}` when there are no other sources. |
 | `gizlang.requires` | The lowest registry versions that the package needs, for example `{"geo": "1.0.0"}`. `giz get` writes it. |
 | `gizlang.dependencies` | Package folders inside this package (`vendor/NAME`), each pinned by the sha256 of its `package.json`. `giz get` writes it. |
-| `native` (on an entry or module) | The C libraries or foreign modules that the source can declare, for example `"native": ["m"]`. |
+| `native` (on an entry or module) | The C libraries that the source can declare, for example `"native": ["m"]`. |
 
 A module imports another module of its package by name (`"shapes"`), or a module of a
 dependency as `"geo:shapes"`.
@@ -656,9 +656,9 @@ gizlang: vendor/geo/shapes.giz is missing or does not match its sha256
 
 `giz get DIR npm:NAME@SPEC` runs
 `npm install --prefix DIR --save-exact --ignore-scripts` and records the package in the npm
-`dependencies` of `DIR/package.json`. Installation scripts never run. A program calls it
-through a foreign declaration `from "npm:NAME"`, and the manifest must grant the module in
-`native`.
+`dependencies` of `DIR/package.json`. Installation scripts never run. A program loads it
+on the VM in its own process: `Vm.javascript(sys).load("NAME")`
+([SYSTEM](../internals/system.md#javascript-and-python)).
 
 ## The REPL
 

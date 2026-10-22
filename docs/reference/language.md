@@ -222,8 +222,8 @@ The compiler applies these alias rules:
 - A new major version is a new name.
 - npm resolves `npm:NAME@SPEC` items. `giz get` runs `npm install` in `DIR`. npm records
   them in the `dependencies` and lock file of that `package.json`, and installs them in
-  `DIR/node_modules` for foreign `from "npm:NAME"` functions
-  ([SYSTEM](../internals/system.md#native-functions)).
+  `DIR/node_modules`, where `Vm.javascript(sys).load("NAME")` finds them
+  ([SYSTEM](../internals/system.md#javascript-and-python)).
 
 ## Comments, docs, annotations and aliases
 

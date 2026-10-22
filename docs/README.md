@@ -60,7 +60,7 @@ the settings, the error codes, the command line, and each module of the standard
 | [Compiler](internals/compiler.md) | Modules, the bootstrap from the seed, golden cases and the build cache |
 | [Runtime](internals/runtime.md) | The C platform layer that every program links |
 | [Memory](internals/memory.md) | Values, references, the collector of `Ref` objects and the memory limit |
-| [System](internals/system.md) | Files, processes, sockets, foreign modules and effects |
+| [System](internals/system.md) | Files, processes, sockets, JavaScript and Python, and effects |
 | [Tools](internals/tools.md) | `bin/giz`, the command line and their caches |
 | [VM](internals/vm.md) | The interpreter, the JIT, Node and the CPython bridge |
 | [Web](internals/web.md) | GizWeb: the request path, pages, models, actions and live views |
