@@ -343,7 +343,7 @@ node b/table.mjs b.json
 The Gizlang program is built from a gizlang checkout and copied to `~jsbench/bin/bench`:
 
 ```sh
-bin/gizstack build bench/compiler/js/b/bench.giz -o /tmp/js-bench
+bin/giz build bench/compiler/js/b/bench.giz -o /tmp/js-bench
 /tmp/js-bench check                                       # the fallback paths
 ```
 

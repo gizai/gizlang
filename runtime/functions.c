@@ -199,7 +199,7 @@ static int compile_unit(char *path, const char *hash, const char *source, size_t
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 && UNIT_ABSOLUTE(path);
 }
-/* Collect mode (`gizstack build --warmup`, tools/cli/common.giz collectFunctions): a kernel source the program does
+/* Collect mode (`giz build --warmup`, tools/cli/common.giz collectFunctions): a kernel source the program does
  * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
 static void collect_source(const char *hash, const char *source, size_t length, const char *ext) {
     const char *folder = getenv("GIZLANG_COLLECT");

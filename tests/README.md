@@ -1,7 +1,7 @@
 # Tests
 
 The tests are the specification. Their layout follows the layout of what they test. The
-runner (`bin/gizstack test`, `survey` in `tools/cli/test.giz`) finds each kind of test by its
+runner (`bin/giz test`, `survey` in `tools/cli/test.giz`) finds each kind of test by its
 shape. Thus you do not need to add a new test to a list.
 
 ## Kinds of tests
@@ -31,17 +31,17 @@ shape. Thus you do not need to add a new test to a list.
 
 | Command | Runs |
 |---|---|
-| `bin/gizstack test` | Everything, when run inside this checkout (outside one, the `*.test.giz` files of the current folder). |
-| `bin/gizstack test FOLDER` | The cases and suites under `tests/FOLDER`, for example `sdk/json` or `tools`. |
-| `bin/gizstack test FILE` | The tests of one file. |
-| `bin/gizstack test WORD` | The cases whose path contains `WORD`. |
+| `bin/giz test` | Everything, when run inside this checkout (outside one, the `*.test.giz` files of the current folder). |
+| `bin/giz test FOLDER` | The cases and suites under `tests/FOLDER`, for example `sdk/json` or `tools`. |
+| `bin/giz test FILE` | The tests of one file. |
+| `bin/giz test WORD` | The cases whose path contains `WORD`. |
 
 ## Capabilities
 
 A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
-a line, for example `node` (it starts Node: a foreign module, `gizstack wasm`, the edge host) or `ublk`
+a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host) or `ublk`
 (`/dev/ublk-control`). The slots file gives each host its capabilities (`caps=`, INFRA §2).
-`bin/gizstack test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
+`bin/giz test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
 all of them. When no one build host serves every set of needs well, the run is one part per host: each set goes to the
 first host in the slots file that has it, one where no person works when one has it, and the parts run at once
 (`test_split`). When no host has them, it fails at once and names them. On a host that lacks one, the runner fails that
