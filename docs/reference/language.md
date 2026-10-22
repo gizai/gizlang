@@ -61,8 +61,9 @@ export function main(): i64 { return ANSWER + 2; }
   literal when a reader needs the field names (more than three fields, or fields of one type); the constructor
   is for short records and annotations.
 - A field name can be a reserved word, as in TypeScript: `{ type: string; if: bool; }`, `ref.type` and
-  `{ type: "doc" }`. A shorthand field or pattern binding (`{ type }`) reads or binds a variable, so a reserved word is
-  refused there (`E_NAME`).
+  `{ type: "doc" }`. A shorthand field or pattern binding (`{ if }`) reads or binds a variable, so a reserved word is
+  refused there (`E_NAME`). `type` is not reserved: it starts a declaration only at the start of a statement, so
+  `const type = "a"` names a variable.
 
 ### Unions
 
