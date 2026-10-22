@@ -15,6 +15,7 @@ The written specifications are in this folder. The command line, the standard li
 | [Command line](cli.md) | Every `giz` command with its options, examples and exit status (generated) |
 | [Settings](settings.md) | Every environment variable that Gizlang reads |
 | [Compile errors and run-time faults](language.md#diagnostics) | Every error code and fault code |
+| [SQL functions](sql.md) | Every SQL function that GizDB runs, by subject |
 | [Standard library](sdk.md) | Every `gizlang:NAME` module with its public declarations (generated) |
 | [gizdb](gizdb.md) | The database: open, query, typed queries, the server (generated) |
 | [gizweb](gizweb.md) | The web framework: pages, models, actions, live views (generated) |
