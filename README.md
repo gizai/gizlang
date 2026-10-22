@@ -3,8 +3,8 @@
 # Gizlang
 
 **Natively compiled TypeScript, with the whole stack built in: a modern web framework and server, OLTP and OLAP SQL
-(PostgreSQL- and Oracle-compatible), vector search, key-value, distributed POSIX and S3 storage, GPU tensors, and local LLM, image and
-video generation.**
+(PostgreSQL- and Oracle-compatible), vector search, key-value, distributed POSIX and S3 storage, GPU tensors,
+and local LLM, image and video generation.**
 
 [Docs](https://gizstack.com/docs) · [Playground](https://gizstack.com/play) ·
 [Tour](https://gizstack.com/docs/tour) · [Benchmarks](https://gizstack.com/docs/benchmarks) ·
@@ -47,10 +47,13 @@ giz build main.giz -o server       # or one native binary, the web server and th
 - **Language**: TypeScript syntax, compiled through LLVM to one native executable.
 - **Web**: GizWeb, a modern web stack in one process: pages from files, layouts and components, Web Components, typed
   routes and actions, forms with validation, sessions and sign-in, live updates over one WebSocket, streaming, static
-  sites, and an HTTP/1.1, HTTP/2 and TLS 1.3 server. No client framework to ship, no hydration.
+  sites, and an HTTP/1.1, HTTP/2 and HTTP/3 server with automatic TLS certificates. No client framework to ship,
+  no hydration.
 - **Database**: GizDB, OLTP and OLAP SQL in the program, or a server that PostgreSQL and Oracle clients connect to
   (both wire protocols, PL/SQL included), with vector and full-text search and a Redis-protocol key-value store.
-- **Storage**: GizFS, buckets and objects, embedded or over an S3 API.
+- **Storage**: GizFS, a distributed file system for one disk or many regions. One store serves POSIX files (a FUSE
+  mount), S3 objects and block volumes at the same time. It replicates with Raft, places data by the measured cost and
+  latency of each region, moves cold files to object storage, and takes snapshots and clones.
 - **AI**: tensors and GPU kernels, LLM chat with an OpenAI API server, and image and video generation, on your GPU.
 - **JavaScript, TypeScript and Python**: a VM with a JIT that runs them, with npm packages, and calls them from
   Gizlang.
