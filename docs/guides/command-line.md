@@ -293,10 +293,11 @@ A failed assert shows the values, the line of the test, and a replay test:
 
 ```text
 fail testAdd R004
-    gizlang: R004 in equal line 2 (actual = 4, expected = 5) <- testAdd (fail.test.giz:4)
+    gizlang: R004 assertion failed
+        at equal (gizlang:test) (actual = 4, expected = 5)
+        at testAdd (fail.test.giz:4)
     gizlang: replay: function testReplayEqual(): void { equal(4, 5); }
-test runner failed or returned an incomplete verdict (1/1)
-0 cached, 1 run, 2 failed
+0 cached, 1 run, 1 failed
 ```
 
 - `giz test FILE` runs only the tests in FILE. `giz test greet.giz` does not run

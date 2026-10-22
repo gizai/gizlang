@@ -485,8 +485,9 @@ function describe(n: i64): string {
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
   (a function that does not throw, with no `try` block around), it is a fault (R004).
 - `return v;` in a function that throws returns `Result.ok(v)`. `: void throws E` returns no value.
-- A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. A thrown string is
-  said on stderr after the fault's trace (`gizlang: thrown odd 7`).
+- A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
+  report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
+  (`gizlang: R004 thrown odd 7`).
 - A call that throws is the `Result` itself where a `Result` is expected:
   - a typed `const` (`const r: Result<i64, string> = half(n)`), an argument (a generic `Result<T, E>` one too), or a
     `return` of a function that returns a `Result`;
@@ -1521,7 +1522,9 @@ replay test:
 
 ```text
 fail testAdd R004
-    gizlang: R004 in equal line 2 (actual = 4, expected = 5) <- testAdd (app.giz:12)
+    gizlang: R004 assertion failed
+        at equal (gizlang:test) (actual = 4, expected = 5)
+        at testAdd (app.giz:12)
     gizlang: replay: function testReplayEqual(): void { equal(4, 5); }
 ```
 
@@ -1654,10 +1657,11 @@ The codes are the stable error vocabulary of the language. `compiler/layout.giz`
 
 ### Run-time faults
 
-A run-time fault prints `runtime RNNN` and exits with status 1 at once: tasks, threads and devices that are still open do not delay the exit. On stderr it names the call
-path of the fault by declaration name, innermost first. Each frame has the line in that
-declaration where it failed (line 1 is the line of its name). The innermost frame also shows
-a maximum of six argument values:
+A run-time fault prints `runtime RNNN` and exits with status 1 at once: tasks, threads and devices that are still open do
+not delay the exit. In a test, the fault fails that test and the other tests still run. On stderr, the first line
+says what failed: the fault's code and name, or what was thrown. The call path of the fault follows as a stack,
+innermost first. Each frame is `at NAME (FILE:LINE)`: the declaration name, its file and the line of that file
+where it failed. The innermost frame also shows a maximum of six argument values:
 
 - Numbers and bools.
 - The first 32 bytes of a string.
@@ -1666,13 +1670,17 @@ a maximum of six argument values:
 - Records, by their fields.
 
 ```text
-gizlang: R001 in inner line 3 (xs = [1, 2, 3], i = 5) <- outer line 4 <- main line 1
+gizlang: R001 index out of bounds
+    at inner (main.giz:3) (xs = [1, 2, 3], i = 5)
+    at outer (main.giz:8)
+    at main (main.giz:11)
 ```
 
-A closure shows as `f closure` with the lines of `f`. A receiver function shows as
-`Type.name`. The path has a maximum of 16 frames, then a count.
-In a program of more than one file, each frame also names its file: `check line 2 of b.giz`, and
-`of gizlang:test` for the SDK. `giz test` shows such a frame at that file's line.
+A closure shows as `f closure`. A receiver function shows as `Type.name`. The stack has a maximum of 16 frames, then
+a count. A one-file program's frames name the file as `giz` was given it. An SDK frame names its module only, as in
+`at equal (gizlang:test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
+the program's data, apart from each function's code, so a live edit does not compile again the functions below
+the lines it moves.
 
 When every argument of that frame was kept exactly, a second line gives the call as a test
 that repeats it. Exact arguments are numbers, bools, strings of a maximum of 32 printable
