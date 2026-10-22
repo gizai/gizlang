@@ -260,10 +260,7 @@ Behavior:
 - Headers have a limit of 8 KiB. Bodies have a limit of 16 MiB.
 - Incremental sync and range formatting are not advertised.
 
-### 2026-10-12 source batch (pending)
-
-This batch extends the contracts above. Its execution and public release acceptance wait for
-the final combined gate.
+### Editor buffers and the checked closure
 
 - Full buffers become immutable overlays through the source snapshot owner of the CLI.
 - Relative imports keep their original layout.
@@ -272,7 +269,7 @@ the final combined gate.
 - Manifest, import and native grants come from disk, never from editor buffers. Preview hashes
   exist only in the temporary snapshot. User sources and manifests are never written.
 - The compiler outline gives checked file spans and resolved declaration bindings
-  ([COMPILER](compiler.md#outline)). Definitions, hover and references use those bindings across
+  ([the compiler internals](compiler.md#outline)). Definitions, hover and references use those bindings across
   the checked closure. An unresolved or unsupported binding returns no result.
 - Open buffers invalidate the affected contexts. Their checked closure can share one outline.
 - When a document closes, its overlay is discarded, and the remaining documents are read from
@@ -335,9 +332,7 @@ the binary's DWARF; the test hosts have no debugger. `tests/tools/vscode/manifes
 
 ## Private native release construction
 
-The source-checkout entry has a private construction adapter. Its source and specifications
-are implemented. Target builds and release acceptance are not verified until the combined
-verification phase.
+The source-checkout entry has a private construction adapter. Its source and specifications are implemented.
 
 ### Construct a candidate
 
@@ -403,7 +398,6 @@ Environment and output:
 The adapter gives machine JSON with `signed:false` and `verified:false`. It writes only the
 unsigned canonical `Release.metadata` to `metadataOutput`.
 
-- It never signs, makes a catalog, changes download readiness, or certifies native or OS acceptance.
 - The supplied evidence digest stays an input of the release identity. It is not a new proof
   that construction makes.
 - Signing, an installer bound to the signed envelope, actual target execution and verified
@@ -457,8 +451,8 @@ A successful installer output is machine JSON with `operation:"installer"`,
 
 - You can give its observed path, hash, size and executable pin directly to the private
   publication owner. Construction does not approve that publication.
-- The flags refer to the installer artifact. It still needs platform signing and acceptance
-  evidence from outside. The flags do not deny the authenticated release envelope that was an input.
+- It never signs, makes a catalog, changes download readiness, or certifies native or OS acceptance.
+- The flags refer to the installer artifact. The flags do not deny the authenticated release envelope that was an input.
 
 ### Installer trust
 
@@ -482,9 +476,6 @@ compares the canonical `Release.metadata` identity with the constructed candidat
 - It does no host lookup of `-lssl`, `-lcrypto`, `-lsqlite3` or a separate `-luv`.
 - The final private installer output is published without replacement, through the atomic file owner.
 
-These source contracts are not executed. Before public availability, these external
-acceptance items are necessary: Linux and macOS dependency inspection, execution on a clean
-host, minimum OS support, and platform signing and notarization.
 
 ### Specifications
 

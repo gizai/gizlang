@@ -235,10 +235,9 @@ CPU microseconds, and physical disk bytes, from `getrusage` and `/proc`.
 
 ### Memory limit
 
-`gizlang:memory.limitBytes()` gives the configured World and shared memory limit of the
-allocator. It is not free RAM, and it is not the remaining allocation credit. The DB resource
-policy gets the limit from this owner. It does not parse the environment and defaults again.
-Logical reservations still require acceptance with measured physical memory.
+`gizlang:memory.limitBytes()` gives the configured World and shared memory limit of the allocator. It is not free RAM,
+and it is not the remaining allocation credit. The DB resource policy gets the limit from this owner. It does not parse
+the environment and defaults again.
 
 ## Files and directories
 
@@ -257,7 +256,6 @@ Logical reservations still require acceptance with measured physical memory.
 - `sys.removeTree(path)` and `dir.removeTree(relativePath)` remove children through the
   directory capability. They never follow child links. A missing tree is already removed.
   File system roots and dot roots are refused.
-- The new path and directory cases wait for the final combined verification.
 
 ### Copy, move and links
 
@@ -293,7 +291,6 @@ Logical reservations still require acceptance with measured physical memory.
   append, also after a seek to zero.
 - `dir.appendFile(path, bytes)` uses this mode. It works with independent append writers
   without cooperative locks, and it does not replace an existing inode.
-- These utility cases wait for the final combined verification.
 
 ### `Dir` operations
 
@@ -319,7 +316,6 @@ Replace and publish failures:
 
 - A failure before the rename removes the staging file and keeps the old entry.
 - A failure after the rename reports an uncertain publication. It does not remove the new entry.
-- The new file publication specifications wait for the final combined verification.
 
 `FileInfo` has:
 
@@ -398,9 +394,8 @@ A `Stream` is a file or a connection.
 - I/O suspends only the calling task. When the task is cancelled, its pending operation is cancelled.
 - A handle has one pending operation at a time. A second operation from a different task fails
   immediately (busy). Thus one task accepts connections and gives them to other tasks.
-- For files and imported native descriptors, `close()` returns `false` while an operation is
-  pending. Seek, read, write and sync refuse concurrent use with busy. Finish the pending
-  operation before you close.
+- For files and imported native descriptors, `close()` returns `false` while an operation is pending. Seek, read, write
+  and sync refuse concurrent use with busy. Finish the pending operation before you close.
 - A positionless OS read that has already started can need input or the end of input to
   finish, also after the task is cancelled.
 
@@ -440,7 +435,7 @@ const page = try Tls.client(try sys.connect("example.com", 443), "example.com");
 | `credentials.replace(chain, key)` | Validates PEM bytes, then swaps the TLS context atomically. A failed replacement keeps the current context. |
 | `credentials.reload()` | Reads the configured files and replaces the context. |
 | `Tls.server(stream, credentials)` | Secures any accepted byte stream with the current credentials. |
-| `Tls.serve(listener, credentials, handler)` | Serves HTTPS with the handler of [HTTP serve](../reference/language.md#gizlanghttp); `Tls.serveStreamed(listener, credentials, handler, onHead)` adds its request-head hook. ALPN offers h2 and http/1.1, so a browser can choose HTTP/2. |
+| `Tls.serve(listener, credentials, handler)` | Serves HTTPS with the handler of [HTTP serve](../reference/language.md#gizlang-http); `Tls.serveStreamed(listener, credentials, handler, onHead)` adds its request-head hook. ALPN offers h2 and http/1.1, so a browser can choose HTTP/2. |
 | `Tls.authority(pem)` | An explicit trust authority. |
 | `Tls.openUrlTrusting(system, url, request, pem)`, `openAtTrusting` | HTTPS with explicit trust. `openAtTrusting` takes an admitted connection address. |
 
@@ -480,9 +475,6 @@ The Darwin source path is not executed yet.
 - A `SecTrustEvaluateWithError` that is already running cannot be interrupted. Thus its
   settlement is not an absolute guarantee of wall time.
 - Legacy renegotiation is disabled for this system-trust context.
-- Final acceptance requires native framework linkage, HTTPS on a clean Mac with hostile
-  `SSL_CERT_FILE` and `SSL_CERT_DIR`, and proof of the worker quota and cancellation lifetime.
-  Source inspection is not evidence for Mac.
 
 ## Many connections
 

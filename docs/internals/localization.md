@@ -4,7 +4,7 @@ description: How a page is translated: messages, catalogs, the language of a req
 # Multilingual architecture
 
 This document owns the localization contract of Gizlang pages: how a developer writes text once, how it is translated, how a request
-gets its language, and what that costs. The web stack is owned by [WEB-ARCHITECTURE](web.md) and the page language by
+gets its language, and what that costs. The web stack is owned by [the web internals](web.md) and the page language by
 [GHTML](../reference/ghtml.md#9-languages).
 
 | Part | Owner |
@@ -153,14 +153,10 @@ The extra time is the site's own extra work, not the messages: the picker's thre
 negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µs). A translated message costs one integer comparison.
 `L.locale("ko")` takes 3.3 µs and Accept-Language matching 3.0 µs (binary search over the sorted CLDR tables; it was 16 µs).
 
-## 7. Not yet built
+## 7. Limits
 
-- **Mail, notifications and queued work** render with the recipient's locale kept on the job, through the same `Locale`.
-- **Content language**: multilingual content stays with its record, its language and its revision; a change of interface language
-  never rewrites content.
-- **Collation and search** follow an explicit, versioned index policy; the display language never changes equality, uniqueness or sort.
-- **Time zones** are a user or application preference; stored instants stay UTC.
-- Mixed attributes (`title="Hi {name}"`) are not messages yet.
+- Mixed attributes (`title="Hi {name}"`) are not messages.
+- Mail, notifications and queued work have no locale of their own.
 
 ## Primary specifications
 

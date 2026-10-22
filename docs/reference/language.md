@@ -334,7 +334,7 @@ reads any record without generated code.
 - Assignment and the statement `.push(x);` work at any path of fields and cells in a `let`
   local: `o.name = n`, `o.rows[i][j] = x`, `ps[0].x = 1`, `o.items.push(x)`. They change
   only the value of that local, in place. Copies made before keep their values. On a parameter
-  that is not `mut`, or a `const` that stays a `const` ([TYPESCRIPT](TYPESCRIPT.md)), both are
+  that is not `mut`, or a `const` that stays a `const` ([TYPESCRIPT](typescript.md)), both are
   refused: `v.push(x)` with `E_IMMUTABLE`, and `p.items.push(x)` with `E_BORROW`. The longer Vec
   would be lost.
 
@@ -518,7 +518,7 @@ function ratio(a: i64, b: i64): Result<i64, string> {
 | --- | --- |
 | `i64`, `u64` | Checked integers. Overflow, division by zero and out-of-range shifts fail. `wrapping_add`, `wrapping_sub` and `wrapping_mul` are modular. |
 | `f64` (`number`) | Strict IEEE double. There is no fast-math. |
-| `i8` to `i32`, `u8` to `u32`, `f32` | Storage widths for record fields, union fields and Vec elements. A `Ref` can hold records of them. `Ref<u8>` alone is an error. A read widens to `i64`, `u64` or `f64`. A write that does not fit fails (R003, as for a byte of `bytes`). An `f32` write rounds. Locals, parameters and results are 64-bit. The exception is a native function, which uses its C types ([SYSTEM](SYSTEM.md#native-functions)). |
+| `i8` to `i32`, `u8` to `u32`, `f32` | Storage widths for record fields, union fields and Vec elements. A `Ref` can hold records of them. `Ref<u8>` alone is an error. A read widens to `i64`, `u64` or `f64`. A write that does not fit fails (R003, as for a byte of `bytes`). An `f32` write rounds. Locals, parameters and results are 64-bit. The exception is a native function, which uses its C types ([SYSTEM](../internals/system.md#native-functions)). |
 | `bool` (`boolean`) | True or false. |
 | `string` | Valid UTF-8. `len` and indexes count **bytes**. An indexed byte is a `u64`. Literal escapes are `\n \r \t \b \f \" \' \\ \/`, `\uHHHH` (a surrogate pair gives one scalar) and `\xHH` (U+00HH, as in TypeScript). `\'` is only in a `'...'` literal. Any other escape is `E_LITERAL`. |
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
@@ -622,7 +622,7 @@ function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
 
 Import an SDK module by name: `import {join} from "gizlang:text";`. The SDK modules are written
 in Gizlang, unless this section says otherwise. Tasks, files, the network, native libraries
-and live state are in [SYSTEM](SYSTEM.md).
+and live state are in [SYSTEM](../internals/system.md).
 
 The module `gizlang:NAME` is the file `sdk/LAYER/NAME.giz`, as `sdk/package.json` gives its path. The layers are
 packages of `PACKAGES`, and a module imports only its own layer and those below it:
@@ -636,7 +636,7 @@ packages of `PACKAGES`, and a module imports only its own layer and those below 
 
 A package outside the SDK names the layers it imports in its `depends`.
 
-Hardware and models are toolchain libraries, imported by their own names as GizDB is ([COMPILER](COMPILER.md)
+Hardware and models are toolchain libraries, imported by their own names as GizDB is ([COMPILER](../internals/compiler.md)
 "Library modules"). Their sections below use those names.
 
 | Library | Folder | Holds |
@@ -859,7 +859,7 @@ A `Dir` adds `rename`, atomic `replaceFile` (staging in the same directory, fsyn
 A `void` `main` prints nothing of its own (a script). The compiler ignores a first line that
 starts with `#!`. A script imports its own files by relative path (`"./util.giz"`,
 `"../lib/x.giz"`). `gizlang FILE` builds them as one package. For more, refer to
-[SYSTEM](SYSTEM.md#processes-and-standard-streams).
+[SYSTEM](../internals/system.md#processes-and-standard-streams).
 
 ### `gizlang:json`
 
@@ -890,7 +890,7 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
 - When you close the root or consume a root scalar, the reader checks the trailing text. If
   you stop early, the remaining text is not checked.
 - `giz codec` writes the encoder and decoder of a record type on this reader
-  ([TOOLS](TOOLS.md)).
+  ([TOOLS](../internals/tools.md)).
 
 `writeString(out, text)`, `writeNumber(out, n)` and `writeInteger(out, n)` append one value
 to bytes. Thus you can serialize a typed record field by field.
@@ -1048,7 +1048,7 @@ Random tensors come from keys, not from a hidden state:
 
 GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
-the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](COMPUTE.md#tile-programs) has the design.
+the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
 ```typescript
 import * as Tile from "gizml:tile";
@@ -1314,7 +1314,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   reads Huffman strings and the dynamic table (4,096 bytes); replies use no Huffman coding and no
   dynamic table. A connection has at most `H2_STREAMS` (100) open streams. There is no server push.
   `tests/sdk/http/h2/run.giz` checks the RFC 7541 C.4 requests, a body, flow control and PING.
-- `gizlang:http3` serves HTTP/3 (RFC 9114) over QUIC with the same handler and reply plans as HTTP/2; see SYSTEM.md "HTTP/3".
+- `gizlang:http3` serves HTTP/3 (RFC 9114) over QUIC with the same handler and reply plans as HTTP/2; see [HTTP/3](../internals/system.md#http-3).
   It needs OpenSSL 3.5 or later (`giz openssl` builds one); `Http3.supported()` says whether it is there.
 - `webSocket(request, protocol, session)` answers a WebSocket opening (RFC 6455) on HTTP/1.1 with
   101 and runs `session(socket)`; any other request gets 426. `openWebSocket(sys, stream, host,
@@ -1376,7 +1376,7 @@ Routing:
 Middleware is a generic function of the request and the next handler, nested from the
 outermost. `gzip(request, next)` is one example. Thus routes and layers stay ordinary typed calls.
 
-The full web ownership and acceptance contract is in [WEB-ARCHITECTURE](WEB-ARCHITECTURE.md).
+The design of the web stack is in [the web internals](../internals/web.md).
 
 ### `gizlang:postgres`
 
@@ -1575,7 +1575,7 @@ different meaning silently.
 - Type-level computation: conditional, mapped or template types.
 - `using`.
 
-[TYPESCRIPT](TYPESCRIPT.md) owns the differences from TypeScript and the TypeScript forms that lower onto this core.
+[TYPESCRIPT](typescript.md) owns the differences from TypeScript and the TypeScript forms that lower onto this core.
 
 ## Diagnostics
 
@@ -1621,6 +1621,7 @@ The codes are the stable error vocabulary of the language. `compiler/layout.giz`
 | `E_LIMIT`, `E_ENTRY`, `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Compiler limits, entry point, canonical graph input. |
 | `E_CONFLICT` | An edit request whose base is not the source that it was applied to. |
 | `E_DOC` | A doc comment tag that is unknown, repeated, or names no parameter. |
+| `E_INTERNAL` | A compiler fault with no code of its own. Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. |
 
 ### Run-time faults

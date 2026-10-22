@@ -37,7 +37,7 @@ Your `.ts` files and npm packages compile with the same compiler: [TypeScript an
 | `next build && next start` | `giz build` and one process for each CPU |
 
 The same comments app on both: {{bench.web-app.startup.gizlang}} against {{bench.web-app.startup.nextjs}} to the first page, {{bench.web-app.rps.gizlang}}
-against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../benchmarks.md#bench-web-app)).
+against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../benchmarks.md#web-a-whole-app-against-next-js-and-rust-react)).
 
 ## From PostgreSQL
 
