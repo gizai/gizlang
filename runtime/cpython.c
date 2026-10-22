@@ -50,7 +50,7 @@ static const char *in_text(In *i, size_t *n) { *n = in_u32(i); const char *p = (
 /* ---- the ops of both directions (vm/pycapi.giz capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
-       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD };
+       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT };
 /* The binary operators of OP_BINARY, in vm/pycapi.giz's OP_ADD.. order, then divmod. */
 static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
     PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
@@ -546,12 +546,15 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         if (!g) return Py_NewRef(a[0]);
         return g(a[0], a[1] == Py_None ? NULL : a[1], a[2]);
     }
-    case OP_NEW: {   /* a gizlang subclass of a CPython type: made and initialized as type() would */
+    case OP_NEW: {   /* a gizlang subclass of a CPython type: made by tp_new; its __init__ reaches OP_INIT, as in type() */
         PyTypeObject *t = (PyTypeObject *)a[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!PyType_Check(a[0]) || !t->tp_new) { PyErr_SetString(PyExc_TypeError, "cannot create instances"); return NULL; }
-        PyObject *o = t->tp_new(t, a[1], k);
-        if (o && t->tp_init && PyObject_TypeCheck(o, t) && t->tp_init(o, a[1], k) < 0) Py_CLEAR(o);
-        return o;
+        return t->tp_new(t, a[1], k);
+    }
+    case OP_INIT: {   /* the tp_init of the CPython type at ints[0], on a gizlang subclass's instance */
+        PyTypeObject *t = (PyTypeObject *)(intptr_t)ints[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
+        if (!t->tp_init) return Py_None;
+        return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
     }
     case OP_CALLMETHOD: {
         PyObject *f = PyObject_GetAttr(a[0], a[1]); if (!f) return NULL;
