@@ -98,6 +98,10 @@ new page, and the kernel morphs it in. Without JavaScript the same page is a pla
   the row of an `each` over a table (`checked={t.done}`, needs `key`). Such a control is named by the page; it has no `name`.
   A state is sent on change; a field is written to its row on change, through the same Gate as an action.
 - State travels in the hidden form `#_g` (`_s.name`), so a server keeps no session.
+- `<input type="file" value={files} multiple>` over a string state sends the chosen files at once; files dropped on its
+  form (or on an element with `data-drop="_g"`) or pasted into it go there too. The app keeps each file in its folder
+  (`/files/…`) and adds it to the state as JSON; `Pages.files(files)` reads the list (name, type, size, url). Set the state
+  to `""` to clear it.
 - `let q = "" @url;` is state that the address holds: `/?q=x` shows the page with `q` set, and a change of `q` is a step of the browser history.
   A state at its initial value is not in the address. `let tab = "a" @local;` is state the browser keeps for the next visit (`localStorage`, by
   address): the first render has the initial value, then the kernel restores the stored one. `let theme = "light" @cookie;` is state in the cookie `g.theme`
