@@ -140,6 +140,31 @@ that common authenticator apps make.
 
 The routes and the second page are the app's. `Auth.signIn` checks the password only.
 
+## OpenID Connect issuer
+
+`web/auth/oidc.giz` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
+an ID token (ES256), an access token and a refresh token that rotates on each use. The config
+is the JSON file that `GIZSTACK_OIDC` names; `OidcConfig` is its shape. The app reads it once with
+`Oidc.load(sys, path)`, which also reads the key file the config names (the greatest `kid` signs,
+and every key is published).
+
+- `Oidc.discovery(issuer)` and `Oidc.jwks(issuer)` are the documents the app serves at
+  `/.well-known/openid-configuration` and `/.well-known/jwks.json`.
+- `Oidc.authorize(sys, db, issuer, ask, now)` makes a one-use code for the person the app has
+  signed in. It returns the redirect address with the code. An unknown client or redirect
+  address is refused, and nothing is sent to that address.
+- `oidcToken(sys, db, issuer, req, now)` answers the token request: the `authorization_code` or the
+  `refresh_token` grant. A public client (`secretDigest` "") sends no secret; every client uses PKCE.
+- `oidcUserinfo(db, token, now)` reads the claims of an access token from `oidcToken`.
+
+## Carried sessions
+
+A refresh session of the earlier system moves as the SHA-256 (hex) of its refresh cookie, not
+the cookie. `importCarried(db, refreshToken, person, now, expires)` keeps one. At a request that
+carries the `refreshToken` cookie, `adoptRefresh(sys, db, refreshToken, now)` gives a new session
+of the person, once: the row is used up in the same step. The caller sets the session cookie and
+clears `refreshToken`. A person signed out after the import gets nothing.
+
 ## Sub-modules are imported by file, for now
 
 `Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey` and `Auth.Totp` are exported from
@@ -169,8 +194,6 @@ of the app's pages.
 
 - The passkey browser script and a sign-in button for it.
 - The second page of two-factor sign-in, and a `SignIn` step for it.
-- The OpenID Connect issuer (discovery, authorize, token, JWKS): the protocol is in `web/auth/oidc.giz`, not written yet.
-- Sessions carried over from an earlier token format (its refresh rows and token shape).
 - Removing a person from a team when their group leaves the directory.
 - `Auth.wrap`, which would connect the routes of these rules to an app in one call. Until
   then an app writes its own routes, as `tests/web/auth/run.giz` does.
