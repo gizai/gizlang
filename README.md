@@ -97,9 +97,9 @@ import * as Model from "gizdb:model";
 export type Todo = {
     @Model.Key
     id: string;
-    @Model.MaxLength(80) @Model.Min(1)
+    @Model.Min(1) @Model.Max(80)
     text: string;
-    done: bool;
+    done: boolean;
 };
 ```
 
