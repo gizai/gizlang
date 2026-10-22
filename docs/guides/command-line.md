@@ -305,7 +305,7 @@ test runner failed or returned an incomplete verdict (1/1)
 - `giz test` with no argument runs every `*.test.giz` file under the current folder, outside
   hidden folders and `node_modules`.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
-  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](../../tests/README.md)).
+  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
 
 ## Format source files
 

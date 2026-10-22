@@ -911,7 +911,7 @@ compare the IR of the two compilers.
 ## Tests
 
 Each golden case has an `.expected` file. A golden case is a `.giz` file, a package folder or a
-`.gizgraph` file anywhere under `tests/` ([tests/README](../../tests/README.md)). The `.expected`
+`.gizgraph` file anywhere under `tests/` ([tests/README](https://github.com/gizai/gizlang/blob/main/tests/README.md)). The `.expected`
 file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 
 `bin/giz test` compiles, links, runs and compares each case. It also runs every example,
