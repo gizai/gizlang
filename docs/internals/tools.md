@@ -164,20 +164,25 @@ Tests:
 
 ### TypeScript declarations
 
-The repository adapter `tools/bind/main.giz` supports a `.d.ts` HEADER. It uses the checker
-of TypeScript: Node with the `typescript` package, found from the folder of the file or from
-`NODE_PATH`. LIBRARY is the foreign module that the lines declare from (`node:path`,
-`npm:slugify`, [SYSTEM](system.md#foreign-modules)).
+The repository adapter `tools/bind/main.giz` supports a `.d.ts` HEADER. It runs the checker
+of TypeScript on the VM in its own process (`tools/bind/typescript.js`, through `gizvm`). The
+`typescript` package is found from the folder of the file or from `NODE_PATH`. LIBRARY is the
+JavaScript module (`node:path`, `npm:slugify`).
 
-- Of the overloads of a function, the adapter declares the first one whose parameters and
-  result are `string`, `number` (`f64`), `boolean` or `void`. A `Promise` result is awaited.
+The output is a Gizlang module: for each name, a function that takes `sys: System` first,
+loads LIBRARY in the JavaScript realm and calls the export
+([SYSTEM](system.md#javascript-and-python)). Each function `throws string`.
+
+- Of the overloads of a function, the adapter binds the first one whose parameters and
+  result it can map: `string`, `number` (`f64`), `boolean` (`bool`), `void`, `string[]`
+  (`Vec<string>`) and `number[]` (`Vec<f64>`). Any other type is a gizvm `Value`. A
+  `Promise` result is awaited.
 - Optional and rest parameters are left out, with a comment.
-- An object, union or `bigint` type makes the line a comment that gives the reason.
+- A `bigint` type makes the function a comment that gives the reason.
 - `tests/tools/bind/run.giz` binds `node:path` from `@types/node` and calls it.
 
 The native entry, which keeps its source private, returns `E_BIND_TYPESCRIPT_UNAVAILABLE` for
-`.d.ts`. It contains no TypeScript checker and no Node reader. Native TypeScript binding is
-not available.
+`.d.ts`. It contains no TypeScript checker. Native TypeScript binding is not available.
 
 ## JSON codecs
 

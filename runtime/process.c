@@ -127,6 +127,7 @@ int32_t gizlang_process_call(Gizlang_Process *process,Gizlang_Entry entry,int64_
     if(status&&process->exit_on_fault){fflush(stdout);printf("runtime R%03d\n",status);fflush(NULL);_Exit(1);}
     gizlang_scheduler_finish(&call.context);
     gizlang_live_release(gizlang_world_services_heap(process->world));
+    gizlang_heap_unpin_all(gizlang_world_services_heap(process->world));
     int32_t collected=collect_world(process->world,&call.context);if(!status)status=collected;
     gizlang_memory_settle((int64_t *)&call.context);
     if(!status)*leaked=limit-call.context.memory_remaining;
@@ -152,6 +153,7 @@ int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int
         }
         gizlang_scheduler_finish(&call.context);
         gizlang_live_release(gizlang_world_services_heap(process.world));
+        gizlang_heap_unpin_all(gizlang_world_services_heap(process.world));
         int32_t collected=collect_world(process.world,&call.context);if(!status)status=collected;
         gizlang_memory_settle((int64_t *)&call.context);
         /* Net: what it allocated and did not free nor share (its result). */

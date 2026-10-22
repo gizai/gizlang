@@ -121,7 +121,9 @@ fails with fault 11 on the thread that asks (the table below).
   table outside the program's values (a VM's cache of compiled code per JS object, a native's
   handle). The word is the Ref's own bits; `Memory.pinned<T>(word)` gives the Ref back, or
   undefined for another type. A pinned object is a collection root, as an open borrow is. Each
-  pin needs its own unpin; an unpin of a word with no pin faults.
+  pin needs its own unpin; an unpin of a word with no pin faults. A pin still held when the entry returns
+  ends there, as the program's module state does, so it is no leak (`runtime/heap.c`
+  `gizlang_heap_unpin_all`).
 - `Memory.Boxed<MASK>` is a NaN-boxed word (JS values; Python later): boxed when its top 13
   bits are set, with its tag in bits 48 to 50. The tags in MASK (JS: `0x78`, tags 3 to 6:
   string, symbol, bigint, object) hold a reference: a heap slot in the low 32 bits and the low 16 bits of its generation above. A

@@ -242,7 +242,7 @@ static inline void *dlsym(void *library, const char *name) { return (void *)GetP
 static inline int dlclose(void *library) { return library == (void *)GetModuleHandleA(NULL) || FreeLibrary((HMODULE)library) ? 0 : -1; }
 static inline char *dlerror(void) { static char text[64]; snprintf(text, sizeof text, "Windows error %lu", GetLastError()); return text; }
 
-/* spawn.h: the subset the runtime uses (foreign.c, functions.c): standard input and output from descriptors, PATH
+/* spawn.h: the subset the runtime uses (functions.c): standard input and output from descriptors, PATH
  * searched, the child given exactly its three standard handles. waitpid takes the pid of a child posix_spawnp made. */
 typedef struct { int standard[3]; } posix_spawn_file_actions_t;
 typedef int posix_spawnattr_t;

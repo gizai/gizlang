@@ -1,5 +1,5 @@
 ---
-description: "How a program reaches outside itself: the System value, files, processes, sockets, foreign modules and effects."
+description: "How a program reaches outside itself: the System value, files, processes, sockets, JavaScript and Python, and effects."
 ---
 # System interface
 
@@ -796,33 +796,38 @@ row, which is `{io, fail}` by default. A native function has all the authority o
 - Symbols that start with `gizlang_` are runtime services with the Gizlang calling
   convention. Only the SDK declares them.
 
-### Foreign modules
+### JavaScript and Python
 
-A `from` with a runtime prefix names a foreign module:
+A program calls JavaScript, TypeScript and Python in its own process through the library
+`gizvm` (`vm/main.giz`). The VM runs them ([VM](vm.md)). No other process starts.
 
-- `"node:path"` or `"npm:slugify"`. An npm package is installed where Node finds it from the
-  working directory. `giz get DIR npm:slugify@1.6.6` puts it in `DIR/node_modules`. These
-  calls run in one Node process. The program starts it at its first such call and keeps it
-  (`runtime/foreign.c`).
-- `"wasm:lib.wasm"` (a path from the working directory). This is a WebAssembly module with no
-  imports, so it can reach only its own memory (numbers and `bool` only). It also runs in the
-  Node process.
+```typescript
+import {System} from "gizlang:system";
+import * as Vm from "gizvm";
+import {Value} from "gizvm";
 
-Rules:
-
-- Parameters and the result are `i64`, `f64`, `bool` or `string` (or `void`). They are sent as JSON.
-- A result of another JSON type fails (R003).
-- An exception in the guest, or a guest that does not run, fails with R006. The error of the
-  guest goes to standard error.
-- A call does I/O and can fail. A declared row must thus contain `io` and `fail`
-  (`effects {io, fail}`), or the declaration has no row. A row without them is `E_EFFECT`.
-- An `i64` stays exact in both directions.
-- A foreign module gets no grant by default. The entry too can declare one only when its
-  module is listed under `"native"`.
-
-```gizlang error=E_MODULE
-declare function basename(path: string): string from "node:path";
+function base(sys: System, path: string): string throws string {
+    return Vm.javascript(sys).load("node:path").call("basename", [Value.text(path)]).toText();
+}
 ```
+
+- `Vm.javascript(sys)` and `Vm.python(sys)` open the realm of the language. A process has
+  one of each. The first open starts it. TypeScript runs in the JavaScript realm.
+- `Realm.load(SPEC)` gives a module, which loads once. JavaScript resolves SPEC as Node does
+  from the working folder (`node:path`, a package in `node_modules`, `./lib.ts`). Python
+  takes a module name (`json`) or a file (`./model.py`). `Realm.module(NAME, SOURCE)` makes a
+  module from source text, for example a text module of the program.
+- A module, a function, a class and every other object come back as a handle
+  (`Value.object`). `get`, `call`, `callNamed` (Python keyword arguments), `invoke` and
+  `construct` use a handle. `release` frees it.
+- Plain data is copied at each call: `none`, `boolean`, `integer`, `float`, `text`, `binary`
+  (`Uint8Array`, `bytes`), `list` (an array, a list or a tuple) and `map` (a plain object, or
+  a dict with text keys). A value in a cycle, or nested deeper than 64, stays a handle.
+- A returned promise or coroutine is awaited. An exception in the realm is thrown as a
+  `string`: its message and stack.
+- Tasks enter a realm one at a time. Each task's stack is scanned by the VM's collector.
+- A `declare function` from a runtime module (`from "node:path"`) is `E_MODULE`.
+- `tests/vm/embed/main.giz` covers these rules.
 
 ### Import limits
 

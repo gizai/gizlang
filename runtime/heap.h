@@ -116,6 +116,7 @@ Gizlang_Ref gizlang_heap_upgrade(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapTy
 /* The full Ref of a boxed word's 48-bit payload (GIZLANG_VALUE_BOXED), or 0. */
 uint64_t gizlang_heap_expand(Gizlang_Heap *,uint64_t payload);
 int32_t gizlang_heap_pin(Gizlang_Heap *,Gizlang_Ref,int32_t pinning);
+void gizlang_heap_unpin_all(Gizlang_Heap *);
 /* Collections so far: a weak table drops its dead entries when it changes. */
 uint64_t gizlang_heap_collections(Gizlang_Heap *);
 /* A frame of compiler values (each by its layout, Refs nested at any depth)

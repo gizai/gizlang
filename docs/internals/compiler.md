@@ -32,7 +32,7 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Resolve modules, imports and exports. | `modules` |
 | Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries` |
 | Lower markup (TSX) to `gizlang:html` calls on a hidden buffer, when the checker gets to it. | `markup` |
-| Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and foreign calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
+| Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
 | Remove the internal functions that nothing reaches. This step does not apply to live generations, whose units are keyed. | `prune` |
 | Or print source, inspect, or plan. | `projection`, `inspection` |
 | Entry, tool protocol, error names. | `main` |
