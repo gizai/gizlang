@@ -243,7 +243,7 @@ splines = [
 
 chaos = Chaosgame(splines, 0.25)
 total = 0
-for k in range(2):
+for k in range(20):
     im = chaos.create_image_chaos(256, 256, 5000, None, 1234)
     total += sum(sum(col) for col in im)
 print(total)

@@ -452,5 +452,5 @@ def versus_cpu():
 
 
 
-for k in range(2):
+for k in range(40):
     print(versus_cpu())

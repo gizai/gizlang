@@ -371,5 +371,5 @@ def bench_raytrace(loops, width, height):
     return canvas
 
 
-canvas = bench_raytrace(1, 100, 100)
+canvas = bench_raytrace(1, 400, 400)
 print(sum(canvas.bytes))

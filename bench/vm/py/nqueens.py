@@ -53,6 +53,6 @@ def bench_n_queens(queen_count):
     list(n_queens(queen_count))
 
 
-for i in range(3):
+for i in range(60):
     n = len(list(n_queens(8)))
 print(n)

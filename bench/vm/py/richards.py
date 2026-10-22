@@ -417,6 +417,6 @@ class Richards(object):
 r = Richards()
 ok = None
 i = 0
-for i in range(10):
+for i in range(400):
     ok = r.run(1)
 print(ok, taskWorkArea.qpktCount, taskWorkArea.holdCount)
