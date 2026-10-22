@@ -25,8 +25,10 @@ pages, and it passes the words and the actions to the components.
 | `orgs`, `members`, `invites` | A team, who is in it with which role, and invitations (stored as digests) |
 | `account_tokens` | A mailbox proof: a verification, a sign-in link or a password reset, each one use, with its own expiry |
 | `api_tokens` | An API token (`t.` prefix, bearer), by digest, with its name, last characters, expiry and revoke |
-| `passkeys` | A passkey: its credential id, its ES256 public key and its signature counter |
-| `identities` | A provider's subject (provider and subject) linked to a person |
+| `passkeys` | A passkey: its credential id, its COSE algorithm, its COSE public key and its signature counter |
+| `identities` | A provider's subject (provider and subject) linked to a person, with whether the link is active and the directory's profile |
+| `two_factor` | A person's authenticator secret (base32), the digest of their backup code, whether two-factor sign-in is on and the last step used |
+| `group_roles` | A directory group of a connection, mapped to a team and a role |
 
 ## Accounts and passwords
 
@@ -84,6 +86,8 @@ owner.
 - `Auth.addPasskey(...)` checks an attestation (`none` or self-attested `packed`) and stores
   the key. `Auth.signInWithPasskey(...)` checks the assertion and refuses a signature counter
   that does not grow.
+- Three algorithms are accepted: EdDSA on Ed25519 (-8), ES256 on P-256 (-7) and RS256 (-257).
+  A key of another type is refused at registration.
 - The browser side (the call to `navigator.credentials`) is the app's script. The `SignIn`
   component has no passkey button yet.
 
@@ -108,6 +112,42 @@ OpenID nonce.
 
 The provider's endpoints and client are the app's configuration. `OAuth.Provider` holds them.
 
+An enterprise SSO connection is a provider of its own, named `Auth.ssoProvider(connection)`
+(`sso:` and the connection id). The directory's sync calls `Auth.linkSso(db, connection,
+subject, person, email, active, profile, now)` for each user. A link that is not active
+refuses sign-in, so a user the directory removed cannot sign in with it. The profile is kept as
+JSON text.
+
+Directory groups give team roles. `Teams.mapGroup(db, connection, group, team, role)` maps a
+group to a role an invitation can give (never owner). `Teams.syncGroups(db, person, connection,
+groups, now)` puts the person in the mapped teams. A group only raises a role, never lowers one,
+and never changes an owner, so a group removed from the directory keeps its roles.
+
+## Two-factor sign-in
+
+`web/auth/totp.giz` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
+that common authenticator apps make.
+
+- `start(sys, db, person, now)` makes a new secret, in base32, for the app to show. It is off
+  until `confirm(db, person, code, now)` checks a code of it. A person who has it on must turn
+  it off first.
+- A code is accepted once per step: a code of a step that was used already is refused.
+- `newBackupCode(sys, db, person)` returns a backup code once; only its digest is kept, and it
+  signs in once. `disable(db, person)` turns the sign-in off.
+- `challenge(key, person, now)` makes the second step's challenge, good for five minutes;
+  `complete(db, key, challenge, code, now)` checks the code or the backup code and returns the
+  person.
+
+The routes and the second page are the app's. `Auth.signIn` checks the password only.
+
+## Sub-modules are imported by file, for now
+
+`Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey` and `Auth.Totp` are exported from
+`web/auth/main.giz`, but a checked program cannot reach them through `Auth` yet: the compiler
+does not resolve a namespace that is re-exported with `export * as`. Until that is fixed, import
+the file, as `tests/web/auth/run.giz` does (`web/auth/team.giz`, `web/auth/gate.giz`,
+`web/auth/oauth.giz`, `web/auth/passkey.giz`, `web/auth/totp.giz`). The functions are the same.
+
 ## Components
 
 Each component renders with its words from the caller, and needs no script. A form posts to
@@ -128,6 +168,10 @@ of the app's pages.
 ## Not yet
 
 - The passkey browser script and a sign-in button for it.
+- The second page of two-factor sign-in, and a `SignIn` step for it.
+- The OpenID Connect issuer (discovery, authorize, token, JWKS): the protocol is in `web/auth/oidc.giz`, not written yet.
+- Sessions carried over from an earlier token format (its refresh rows and token shape).
+- Removing a person from a team when their group leaves the directory.
 - `Auth.wrap`, which would connect the routes of these rules to an app in one call. Until
   then an app writes its own routes, as `tests/web/auth/run.giz` does.
 - Moving an existing GizStack account store to this module. That is GizStack's migration.
