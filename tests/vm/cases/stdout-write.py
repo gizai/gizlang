@@ -7,3 +7,5 @@ w = sys.stdout.write
 w("saved\n")
 sys.stdout.flush()
 sys.stderr.write("")
+print(sys.stdout.__enter__() is sys.stdout, sys.stdout.fileno(), sys.stderr.fileno(), sys.stdout.writable(),
+      sys.stdout.readable(), sys.stdout.encoding, isinstance(sys.stdout.isatty(), bool))

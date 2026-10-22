@@ -12,6 +12,7 @@ a JIT that both languages share. You need no Node.js and no Python install.
 ```sh
 giz run main.ts          # also .js, .mjs, .cjs and .py
 giz main.py ARG...       # the short form
+giz python -c CODE       # Python's own command line: -c, -m MODULE, a script, -, and its options
 ```
 
 The first run builds the VM and caches it, as it caches any program. VM flags, such as `--no-jit`, go before the
@@ -52,6 +53,9 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 
 ## Python
 
+- `giz python` takes CPython's command line (`-c CODE`, `-m MODULE`, a script or `-`). It takes CPython's options,
+  such as `-I`, `-u` and `-X`, but most of them have no effect. `sys.executable` is a launcher in the cache that runs
+  `giz python`, so `subprocess.run([sys.executable, ...])` runs Python again.
 - `sys.path` is the script's folder, then `PYTHONPATH`, then the `site-packages` of `$VIRTUAL_ENV` or of the nearest
   `.venv` above the script, then the standard library of CPython 3.15, which the toolchain ships (a source checkout
   fetches it once into the cache). Python needs no system Python, git or compiler.

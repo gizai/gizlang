@@ -50,7 +50,7 @@ static const char *in_text(In *i, size_t *n) { *n = in_u32(i); const char *p = (
 /* ---- the ops of both directions (vm/pycapi.giz capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
-       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT };
+       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD };
 /* The binary operators of OP_BINARY, in vm/pycapi.giz's OP_ADD.. order, then divmod. */
 static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
     PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
@@ -58,7 +58,7 @@ static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, P
 /* What a class supports beyond attributes, repr, str, hash and comparison: vm/pycapi.giz capiFlags sends them for a gizlang
  * class, flags_of() for a CPython type. */
 enum { F_CALL = 1, F_ITER = 2, F_NEXT = 4, F_LEN = 8, F_GETITEM = 16, F_SETITEM = 32, F_CONTAINS = 64, F_GET = 128,
-       F_BOOL = 256, F_NUMBER = 512, F_INDEX = 1024, F_INT = 2048, F_FLOAT = 4096, F_UNHASHABLE = 8192 };
+       F_BOOL = 256, F_NUMBER = 512, F_INDEX = 1024, F_INT = 2048, F_FLOAT = 4096, F_UNHASHABLE = 8192, F_FSPATH = 16384 };
 
 /* ---- coroutines: each entry runs on its own stack, so a request can switch back to the gizlang side */
 enum { STACK_BYTES = 8 << 20 };
@@ -169,6 +169,13 @@ static PyObject *m_getattro(PyObject *s, PyObject *n) { return ask2(OP_GETATTR, 
 static int m_setattro(PyObject *s, PyObject *n, PyObject *v) { PyObject *r = ask3(OP_SETATTR, s, n, v ? v : ABSENT); if (!r) return -1; Py_DECREF(r); return 0; }
 static PyObject *m_call(PyObject *s, PyObject *a, PyObject *k) { return ask3(OP_CALL, s, a, k ? k : Py_None); }
 static PyObject *m_repr(PyObject *s) { return ask1(OP_REPR, s); }
+/* os.fspath looks __fspath__ up on the type, which getattro does not reach: a method that asks gizlang's. */
+static PyObject *m_fspath(PyObject *s, PyObject *unused) {
+    PyObject *n = PyUnicode_InternFromString("__fspath__"); if (!n) return NULL;
+    PyObject *f = m_getattro(s, n); Py_DECREF(n); if (!f) return NULL;
+    PyObject *r = PyObject_CallNoArgs(f); Py_DECREF(f); return r;
+}
+static PyMethodDef fspath_methods[] = { { "__fspath__", m_fspath, METH_NOARGS, NULL }, { NULL, NULL, 0, NULL } };
 static PyObject *m_str(PyObject *s) { return ask1(OP_STR, s); }
 static Py_hash_t m_hash(PyObject *s) { Py_ssize_t h = ask_size(OP_HASH, s); if (h == -1 && !PyErr_Occurred()) h = -2; return h; }
 static PyObject *m_compare(PyObject *a, PyObject *b, int op) { int64_t i = op; PyObject *v[2] = { a, b }; return request(OP_COMPARE, 2, v, &i, 1); }
@@ -237,6 +244,15 @@ static int add_slot(PyObject *t, const char *name, size_t n) {
     Py_XDECREF(dict); Py_DECREF(d); PyType_Modified((PyTypeObject *)t);
     return r;
 }
+/* NAME of a gizlang class over a CPython base: a GizSlot set as an attribute of its type T, so a special method also
+ * becomes T's slot (a __repr__ the class defines is T's tp_repr). */
+static int add_method(PyObject *t, const char *name, size_t n) {
+    GizSlot *d = PyObject_New(GizSlot, GizSlotType); if (!d) return -1;
+    d->name = PyUnicode_DecodeUTF8(name, (Py_ssize_t)n, NULL);
+    int r = d->name ? PyObject_SetAttr(t, d->name, (PyObject *)d) : -1;
+    Py_DECREF(d);
+    return r;
+}
 /* An instance of a forwarding mirror type gives its handle back, then is freed as its builtin base frees it. */
 static void m_dealloc(PyObject *o) {
     PyTypeObject *t = Py_TYPE(o);
@@ -271,6 +287,7 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
         SLOT(Py_tp_hash, flags & F_UNHASHABLE ? (void *)PyObject_HashNotImplemented : (void *)m_hash);
         SLOT(Py_tp_richcompare, m_compare); SLOT(Py_tp_new, m_new); SLOT(Py_tp_dealloc, m_dealloc);
         if (flags & F_CALL) SLOT(Py_tp_call, m_call);
+        if (flags & F_FSPATH) SLOT(Py_tp_methods, fspath_methods);
         if (flags & F_ITER) SLOT(Py_tp_iter, m_iter);
         if (flags & F_NEXT) SLOT(Py_tp_iternext, m_next);
         if (flags & F_LEN) { SLOT(Py_mp_length, m_len); SLOT(Py_sq_length, m_len); }
@@ -300,9 +317,9 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
 }
 /* The type of a gizlang object whose class has no forwarding mirror (object itself, a function, a module): one per
  * FLAGS. */
-static PyObject *proxy_types[1 << 14];
+static PyObject *proxy_types[1 << 15];
 static PyObject *proxy_type(uint32_t flags) {
-    flags &= (1 << 14) - 1;
+    flags &= (1 << 15) - 1;
     if (!proxy_types[flags]) {
         PyObject *bases = PyTuple_Pack(1, (PyObject *)&PyBaseObject_Type);
         proxy_types[flags] = mirror_type("gizlang.object", flags, bases); Py_DECREF(bases);
@@ -441,7 +458,17 @@ static void put(Out *o, PyObject *v) {
     if (PyType_Check(v)) { put_type(o, (PyTypeObject *)v, 0); return; }
     if (PyExceptionInstance_Check(v)) {
         out_u8(o, 'O'); out_i64(o, ADDR(v)); put(o, (PyObject *)t);
-        PyObject *args = PyException_GetArgs(v); put(o, args ? args : Py_None); Py_XDECREF(args);
+        PyObject *args = PyException_GetArgs(v);
+        if (args && PyTuple_GET_SIZE(args) == 2 && PyObject_TypeCheck(v, (PyTypeObject *)PyExc_OSError)) {
+            /* An OSError's filenames are not in its args: sent as the arguments that set them (errno, strerror,
+             * filename, winerror, filename2), which setOsErrorFields reads. */
+            PyOSErrorObject *e = (PyOSErrorObject *)v;
+            PyObject *full = !e->filename ? NULL : !e->filename2
+                ? PyTuple_Pack(3, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1), e->filename)
+                : PyTuple_Pack(5, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1), e->filename, Py_None, e->filename2);
+            if (full) { Py_DECREF(args); args = full; }
+        }
+        put(o, args ? args : Py_None); Py_XDECREF(args);
         return;
     }
     out_u8(o, 'o'); out_i64(o, ADDR(v));
@@ -487,7 +514,7 @@ static PyObject *take(In *i) {
     case 'm': { uint32_t index = in_u32(i); PyObject *v = take(i); take_mark(v, index); return v; }
     case 'k': { PyObject *v = (PyObject *)(intptr_t)table_get(&proxies, in_i64(i)); return Py_NewRef(v ? v : Py_None); }
     case 'p': return Py_NewRef((PyObject *)(intptr_t)(in_i64(i) & ~(int64_t)1));
-    case 'c': {   /* a gizlang class: its handle, name, flags, bases, then its own __slots__ names */
+    case 'c': {   /* a gizlang class: its handle, name, flags, bases, its own __slots__ names, then the names it defines */
         int64_t h = in_i64(i); s = in_text(i, &n); char *name = strndup(s, n); uint32_t flags = in_u32(i);
         PyObject *bases = take_seq(i, 0);
         PyObject *t = PyErr_Occurred() ? NULL : mirror_type(name, flags, bases);
@@ -495,6 +522,8 @@ static PyObject *take(In *i) {
         int forwarding = t && extra_of(t)->forwarding;
         if (forwarding && add_slot(t, "__dict__", 8) < 0) Py_CLEAR(t);
         for (uint32_t k = 0, ns = in_u32(i); k < ns; k++) { s = in_text(i, &n); if (t && forwarding && add_slot(t, s, n) < 0) Py_CLEAR(t); }
+        /* Over a CPython base (no forwarding getattro), C finds the gizlang methods on the type. */
+        for (uint32_t k = 0, ns = in_u32(i); k < ns; k++) { s = in_text(i, &n); if (t && !forwarding && add_method(t, s, n) < 0) Py_CLEAR(t); }
         if (!t) return Py_None;
         bind_handle(h, t);   /* the table holds the type */
         return Py_NewRef(t);
@@ -549,12 +578,25 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     case OP_NEW: {   /* a gizlang subclass of a CPython type: made by tp_new; its __init__ reaches OP_INIT, as in type() */
         PyTypeObject *t = (PyTypeObject *)a[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!PyType_Check(a[0]) || !t->tp_new) { PyErr_SetString(PyExc_TypeError, "cannot create instances"); return NULL; }
+        /* object.__new__ refuses arguments unless the class overrides __init__, which the gizlang subclass does
+         * (CPython checks the subclass; T is its C base). */
+        if (t->tp_new == PyBaseObject_Type.tp_new) {
+            PyObject *none = PyTuple_New(0); PyObject *o = none ? t->tp_new(t, none, NULL) : NULL; Py_XDECREF(none); return o;
+        }
         return t->tp_new(t, a[1], k);
     }
     case OP_INIT: {   /* the tp_init of the CPython type at ints[0], on a gizlang subclass's instance */
         PyTypeObject *t = (PyTypeObject *)(intptr_t)ints[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!t->tp_init) return Py_None;
         return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
+    }
+    case OP_CALLTYPEMETHOD: {   /* the method NAME of the type at ints[0], called with the object first */
+        PyObject *f = PyObject_GetAttr((PyObject *)(intptr_t)ints[0], a[1]); if (!f) return NULL;
+        Py_ssize_t m = PyTuple_GET_SIZE(a[2]); PyObject *args = PyTuple_New(m + 1);
+        if (!args) { Py_DECREF(f); return NULL; }
+        PyTuple_SET_ITEM(args, 0, Py_NewRef(a[0]));
+        for (Py_ssize_t j = 0; j < m; j++) PyTuple_SET_ITEM(args, j + 1, Py_NewRef(PyTuple_GET_ITEM(a[2], j)));
+        PyObject *r = PyObject_Call(f, args, a[3] == Py_None ? NULL : a[3]); Py_DECREF(f); Py_DECREF(args); return r;
     }
     case OP_CALLMETHOD: {
         PyObject *f = PyObject_GetAttr(a[0], a[1]); if (!f) return NULL;
