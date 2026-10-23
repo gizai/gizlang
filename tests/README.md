@@ -56,3 +56,6 @@ case or suite with `needs CAP: not on this host`. A test never passes without a 
 - A test function takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`): a slower one fails
   as `over` and stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
   a tool or system end to end, not for many checks in one program.
+- The limit leaves out the time a test waits on a kernel compile (`gizlang:functions`, `runtime/functions.c`). A new
+  kernel source compiles once per host, which is the compiler's time and not the test's. In a test runner these compiles
+  run at normal priority. `giz test` prints the time it left out for each test (`kernel compiles, outside the limit`).
