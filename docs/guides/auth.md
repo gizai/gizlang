@@ -119,7 +119,7 @@ owner.
 
 ## Sign-in with a provider
 
-`Auth.OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
+gizweb's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
 OpenID nonce.
 
 - `OAuth.start(sys, secret, provider, callback, next)` returns the URL to send the browser to
@@ -127,10 +127,13 @@ OpenID nonce.
   lasts ten minutes.
 - On the callback, `OAuth.flowOf(secret, cookie, provider, state)` checks the cookie and the
   state. The cookie is single use: clear it whatever the answer.
+- `OAuth.started(secret, cookie)` reads a flow this browser started, its signature checked,
+  before the provider answers: a page reads where the sign-in goes after.
 - `OAuth.exchange(sys, provider, callback, code, flow)` exchanges the code on the server and
   returns the `Identity` the provider vouches for. A provider with an ID token (OpenID
   Connect) gives its subject and verified email in that token. GitHub gives them from its
-  profile and its primary verified email.
+  profile and its primary verified email. The identity also holds the provider's access token
+  and the time it ends, for an app that calls the provider's API as the person.
 - `Auth.signInWithIdentity(sys, db, identity, now)` finds the person. A linked subject is its
   person. Otherwise a verified account of the address is linked; an unverified one is taken
   over, as the mailbox owner, with its password and sessions ended; a new address makes an
@@ -193,11 +196,11 @@ clears `refreshToken`. A person signed out after the import gets nothing.
 
 ## Sub-modules are imported by file, for now
 
-`Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey` and `Auth.Totp` are exported from
+`OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey` and `Auth.Totp` are exported from
 `web/auth/main.giz`, but a checked program cannot reach them through `Auth` yet: the compiler
 does not resolve a namespace that is re-exported with `export * as`. Until that is fixed, import
 the file, as `tests/web/auth/run.giz` does (`web/auth/team.giz`, `web/auth/gate.giz`,
-`web/auth/oauth.giz`, `web/auth/passkey.giz`, `web/auth/totp.giz`). The functions are the same.
+`web/auth/passkey.giz`, `web/auth/totp.giz`). The functions are the same.
 
 ## Components
 
