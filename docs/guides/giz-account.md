@@ -4,10 +4,10 @@ aliases: /docs/guide/account
 ---
 # Use your Giz account from the command line
 
-The `giz` command also works with your Giz account: AI models, media jobs, Drive, workspace tables,
-Computers, Apps, plugins and Agents. These commands need no toolchain. The npm package runs them at once
-after `npm install -g @gizai/cli`. giz.ai CLI 2.0 had the same commands, options, output and errors, so a
-script written for 2.0 keeps working.
+The `giz` command of the npm package `@gizai/cli` (giz.ai's command line, on every system with Node.js 20.12 or
+later) also works with your Giz account: AI models, media jobs, Drive, workspace tables, Computers, Apps, plugins and
+Agents. These commands need no toolchain. The toolchain's own `~/.giz/bin/giz` (from `curl … | sh`) does not have
+them.
 
 - `--json` writes the result, or the error, as JSON. Use it in scripts and agents.
 - `--org ORGANIZATION` (or `GIZ_ORGANIZATION`) picks the organization to work in.
@@ -24,8 +24,7 @@ giz auth status     # who is signed in
 giz auth logout
 ```
 
-- The sign-in is kept in `~/.config/giz/credentials.json` (`GIZ_CONFIG` names another file). giz.ai CLI 2.0
-  reads the same file, so both share one sign-in.
+- The sign-in is kept in `~/.config/giz/credentials.json` (`GIZ_CONFIG` names another file).
 - The same sign-in also signs `giz deploy`, `giz api` and `giz publish` in to GizStack.
 - In CI, set `GIZ_TOKEN` instead of signing in.
 
