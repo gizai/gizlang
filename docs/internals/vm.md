@@ -110,7 +110,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   prototype epoch (prototypes and Python classes only; a JavaScript own property needs none). An int that enters a
   loop (an OSR register, a word the loop keeps in a register, an invariant read) is guarded to [0, B], with B at least
   twice what it holds as the compile runs (at least 2^20, below 2^31). A property access or method call that saw 2 to
-  4 maps (polymorphic) dispatches on the map to the code of each.
+  4 maps (polymorphic) dispatches on the map to the code of each. Once a guard there failed (the site is generic), a
+  read sends a map it has not seen to the generic helper and a write or method load takes the generic path, so a
+  site that meets new maps does not exit again and again.
 - **Optimizer (`opt.giz`).** In order: phis of one value go; straight-line blocks merge; value numbering; new objects
   that do not escape become the SSA values of their slots; per loop, inner first, invariant guards and pure
   instructions move before the header and each word the loop reads and writes stays in a register; value numbering
