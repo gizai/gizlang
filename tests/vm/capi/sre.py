@@ -1,4 +1,4 @@
-# re on the VM's own _sre (pysre over gizlang:regex's sreRun): what CPython 3.15 prints for each line.
+# re on the VM's own _sre (gizlang:regex's Python mode): what CPython 3.15 prints for each line.
 import re
 
 p = re.compile(r"^/items/(?P<id>[0-9]+)(?:/(?P<rest>.*))?$")
