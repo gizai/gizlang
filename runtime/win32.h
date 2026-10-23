@@ -152,6 +152,7 @@ int fchmod(int fd, int mode);
 int fchmodat(int directory, const char *name, int mode, int flags);
 int fsync(int fd);
 ssize_t pwrite(int fd, const void *data, size_t size, int64_t offset);
+ssize_t pread(int fd, void *data, size_t size, int64_t offset);
 #define LOCK_EX 2
 #define LOCK_NB 4
 #define LOCK_UN 8
