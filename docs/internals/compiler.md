@@ -546,6 +546,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   - `run` and `build` link the program at `-O2`. `--fast` links it with the prebuilt SDK archive and the shared objects of its library units.
   - A release links each toolchain program statically, with ThinLTO and its cache.
   - `giz live` links live units at `-O0` into a shared object for each generation.
+- **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizWeb app after
+  it builds the prebuilt SDK and the units of hw, ai, fs, db and web, unless the build store holds them: 102 s on 16
+  cores, half of it the `-O1` compile of db's 232 MB of IR (2026-10-23). The CLI says each one that it builds or
+  waits for, and a live host shows that line in its heartbeat.
 - **The runtime library is an archive of stored objects.** `bin/giz runtime-archive CLANG ARCHIVER OUTPUT FLAGS` makes it
   for any target; the host build uses the same function. An unchanged runtime compiles nothing (0.15 s), and an
   edit to one file compiles that file (0.3 s). One serial build of all files took 645 s in a release (2026-10-13).
