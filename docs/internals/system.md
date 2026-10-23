@@ -749,7 +749,8 @@ threads. 0 leaves a limit off.
   outside. If it cannot move in, it exits with 71.
 - When it uses more than its memory, the whole cgroup is killed.
 - When the child ends, what it left running is killed and the cgroup is removed.
-- A live host enters with its builder, so the compiles of an app also count.
+- A live host's limits are its program's: only the forked host enters them. Its builder and compilers stay outside, so
+  a compile that needs more memory or cores than the program has still builds (`tests/tools/isolate`).
 - Where the cgroup of the spawner is not delegated, the spawn fails (`tests/tools/isolate`).
 
 ## Native functions
