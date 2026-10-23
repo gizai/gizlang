@@ -52,6 +52,8 @@ static int64_t static_entry(const char *hash) {
 
 typedef struct Loaded { struct Loaded *next; char hash[FUNCTION_HASH_BYTES]; int64_t entry; } Loaded;
 static Loaded *loaded;
+/* The ready calls that found no unit loaded: each caller ran on its interpreter instead (gizlang:functions missed). */
+static int64_t ready_missed;
 static pthread_mutex_t loaded_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int hex_hash(const char *hash, size_t length) {
@@ -320,12 +322,13 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
     }
     for (Pending *found = pending; found; found = found->next) {
-        if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { pthread_mutex_unlock(&loaded_lock); return 0; }
+        if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { ready_missed++; pthread_mutex_unlock(&loaded_lock); return 0; }
     }
     collect_source(word, (const char *)(uintptr_t)source, (size_t)source_length, "giz");
     int64_t entry = static_entry(word);
     if (!entry) entry = cached_entry(word);
     if (entry) { remember(word, entry); pthread_mutex_unlock(&loaded_lock); return entry; }
+    ready_missed++;
     Pending *mark = malloc(sizeof *mark);
     Job *job = malloc(sizeof *job);
     char *copy = malloc(source_length > 0 ? (size_t)source_length : 1);
@@ -344,6 +347,13 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     }
     pthread_mutex_unlock(&loaded_lock);
     return 0;
+}
+/* gizlang:functions missed (WHICH 0) and linked (1): the ready calls that found no unit loaded, and the units the
+ * program links. */
+int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t which) {
+    (void)status; (void)ctx;
+    if (which == 0) { pthread_mutex_lock(&loaded_lock); const int64_t missed = ready_missed; pthread_mutex_unlock(&loaded_lock); return missed; }
+    return &gizlang_function_unit_count ? gizlang_function_unit_count : 0;
 }
 /* gizlang:functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
  * (status, context, the address of io) is this declaration's own after ENTRY, so the call forwards them unchanged. */
