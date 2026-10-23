@@ -398,7 +398,8 @@ Refer to the [web guide](web.md) for pages and actions.
 | Module | Contents |
 | --- | --- |
 | `gizdb:model` | Shapes (`shape<T>()`), annotations, input decoding, rows, actions (`action`, `handlers`, `dispatch`), display, DDL, JSON |
-| `gizdb:store` | The store of an app: a GizDB folder, or PostgreSQL or SQLite when DATABASE_URL selects it |
+| `gizdb:store` | The store of an app, as a client: a GizDB folder that a process serves, or PostgreSQL or SQLite when DATABASE_URL selects it |
+| `gizdb:embedded` | `open`: a store whose GizDB folder this process serves when no other does (the engine is linked only here) |
 | `gizdb:relay` | Live updates for an external SQL store |
 | `gizdb:access` | Connections, the embedded database (`local`), transactions |
 | `gizdb:typed` | Slots, codecs, row patches and data contracts |
