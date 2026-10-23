@@ -599,13 +599,19 @@ its view with every node it knows (and the seeds) in one short TCP connection. A
 `sys.spawn(program, args, options)` finds `program` in `PATH` and gives `Result<Child, IoError>`.
 Arguments are passed literally, without a shell.
 
-On Linux a child ends with the process that started it. The kernel sends it `SIGTERM` when that
-process ends, also when it is killed (`SIGKILL`, out of memory), and when the OS thread that started it ends: the
-thread of a `Task.thread` whose work faulted, whose World and its children end with it. The program's own executable
-starts first as `gizlang:exec-child:PID PROGRAM ARGS…`, takes the parent-death signal and execs
-`program` with the same process id (runtime/process.c `exec_child`). A process that the child
-starts in turn (a shell's `cmd &`, `setsid`) is not its child and keeps running. A Gizlang library
-in another program starts children as they are.
+A child ends with the process that started it, also when that process is killed (`SIGKILL`, out of memory). The
+program's own executable starts first as `gizlang:exec-child:PID PROGRAM ARGS…` and execs `program` with the same
+process id (runtime/process.c `exec_child`).
+
+- On Linux the child takes the parent-death signal first: the kernel sends it `SIGTERM` when the process ends, and
+  when the OS thread that started it ends (the thread of a `Task.thread` whose work faulted, whose World and its
+  children end with it).
+- On macOS the child first forks a guard that launchd adopts. The guard waits with kqueue, and sends the program
+  `SIGTERM` when the process that started it ends first.
+- On Windows libuv puts the child in a job object that ends it when the process ends.
+
+A process that the child starts in turn (a shell's `cmd &`, `setsid`) is not its child and keeps running. A Gizlang
+library in another program starts children as they are.
 
 `spawnOptions()` starts with inherited streams, the current working directory and the
 current environment. A `SpawnOptions` has:

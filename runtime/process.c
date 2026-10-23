@@ -14,6 +14,7 @@
 #if defined(__APPLE__)
 #include <sys/resource.h>
 #include <sys/sysctl.h>
+#include <sys/event.h>
 #endif
 #include <errno.h>
 #include <pthread.h>
@@ -435,11 +436,13 @@ static void gizlang_profile_if_asked(void){
 #else
 static void gizlang_profile_if_asked(void){}
 #endif
-/* A child that gizlang_io_spawn starts on Linux runs this executable first, as `gizlang:exec-child:PARENT PROGRAM
- * ARGS...`: it takes the parent-death signal and becomes PROGRAM, and exec keeps the signal. So a child ends with the
- * process that started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running
- * for hours (2026-10-23). It runs before every other constructor (priority 101; glibc gives a constructor argc and argv):
- * one of them set the file pool size in the environment the program got, another opened the program's replay log. */
+/* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
+ * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
+ * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours
+ * (2026-10-23). On Linux it takes the parent-death signal, which exec keeps. It runs before every other constructor
+ * (priority 101; glibc and dyld give a constructor argc and argv): one of them set the file pool size in the
+ * environment the program got, another opened the program's replay log. Windows needs none of this: libuv puts each
+ * child in its job object, which ends the child when this process ends. */
 extern int gizlang_spawn_dies_with_parent;
 #if defined(__linux__) && defined(__GLIBC__)
 __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
@@ -447,6 +450,43 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
     if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;
     pid_t parent=(pid_t)strtol(argv[0]+sizeof mark-1,NULL,10);
     if(prctl(PR_SET_PDEATHSIG,SIGTERM)||getppid()!=parent)_exit(1);
+    execvp(argv[1],argv+2);
+    fprintf(stderr,"gizlang: %s: %s\n",argv[1],strerror(errno));_exit(127);
+}
+#elif defined(__APPLE__)
+/* macOS has no parent-death signal. The child forks a guard, which leaves at once so that launchd adopts it (a program
+ * that waits for all its children must not wait for it), and then becomes PROGRAM with the same pid. The guard waits
+ * with kqueue for the exit of the parent or of the program; when the parent ends first, the program gets SIGTERM. */
+static void guard_child(pid_t parent,pid_t program) {
+    long most=sysconf(_SC_OPEN_MAX);if(most<0||most>65536)most=65536;
+    for(int fd=0;fd<most;fd++)close(fd);  /* the program's pipes end when the program ends */
+    int queue=kqueue();if(queue<0)_exit(0);
+    struct kevent watch;
+    EV_SET(&watch,program,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
+    if(kevent(queue,&watch,1,NULL,0,NULL)<0)_exit(0);  /* the program has ended */
+    EV_SET(&watch,parent,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
+    int orphaned=kevent(queue,&watch,1,NULL,0,NULL)<0;  /* ESRCH: the parent has ended */
+    struct kevent fired;
+    while(!orphaned){
+        if(kevent(queue,NULL,0,&fired,1,NULL)<0){if(errno==EINTR)continue;_exit(0);}
+        if((pid_t)fired.ident==program)_exit(0);
+        orphaned=1;
+    }
+    /* No kill once the program's own exit is queued: its pid may be reused. */
+    struct timespec now={0,0};
+    if(kevent(queue,NULL,0,&fired,1,&now)>0&&(pid_t)fired.ident==program)_exit(0);
+    kill(program,SIGTERM);_exit(0);
+}
+__attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
+    static const char mark[]="gizlang:exec-child:";
+    if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;
+    pid_t parent=(pid_t)strtol(argv[0]+sizeof mark-1,NULL,10);
+    if(getppid()!=parent)_exit(1);
+    pid_t program=getpid();pid_t helper=fork();
+    if(helper<0)_exit(2);
+    if(helper==0){pid_t guard=fork();if(guard==0)guard_child(parent,program);_exit(guard<0?2:0);}
+    int state;while(waitpid(helper,&state,0)<0&&errno==EINTR){}
+    if(!WIFEXITED(state)||WEXITSTATUS(state)!=0)_exit(2);
     execvp(argv[1],argv+2);
     fprintf(stderr,"gizlang: %s: %s\n",argv[1],strerror(errno));_exit(127);
 }

@@ -1041,7 +1041,7 @@ static void process_exited(uv_process_t *handle,int64_t code,int signal) {
 /* Set by a Gizlang main (process.c exec_child): its children start through it and die with it. A library in another
  * program (a C host) starts them as they are. */
 int gizlang_spawn_dies_with_parent=0;
-#if defined(__linux__) && defined(__GLIBC__)
+#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
 /* Whether execvp would find PROGRAM: a path (from CWD when relative), or a file in the PATH of ENV (this process's when
  * ENV is NULL). A missing program stays a spawn error, though the exec happens in the child (exec_child). */
 static int executable(const char *program,const char *cwd,char **env) {
@@ -1062,6 +1062,19 @@ static int executable(const char *program,const char *cwd,char **env) {
         search=end+1;
     }
 }
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+/* This executable's path in SELF, which a child runs first (process.c exec_child); 0 when there is none to run. */
+static int self_executable(char self[PATH_MAX]) {
+#if defined(__APPLE__)
+    uint32_t size=PATH_MAX;
+    if(_NSGetExecutablePath(self,&size)!=0)return 0;
+#else
+    strcpy(self,"/proc/self/exe");
+#endif
+    return access(self,X_OK)==0;
+}
 #endif
 int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,char **args,
                          const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
@@ -1070,7 +1083,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     gizlang_inputs_spawn(program,cwd,env);
     *out=NULL;*pid=0;
     int error=owner(runtime);if(error)return error;
-#if defined(__linux__) && defined(__GLIBC__)
+#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
     if(gizlang_spawn_dies_with_parent&&!executable(program,cwd,env))return UV_ENOENT;
 #endif
     uint64_t needed=1;for(int i=0;i<3;i++)if(modes[i]==1)needed++;
@@ -1104,14 +1117,14 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
     process->handle.data=process;
     char **wrapped=NULL;
-#if defined(__linux__) && defined(__GLIBC__)
-    char mark[48];
-    if(gizlang_spawn_dies_with_parent&&args&&args[0]&&access("/proc/self/exe",X_OK)==0){
+#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+    char mark[48];char self[PATH_MAX];
+    if(gizlang_spawn_dies_with_parent&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
         wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(process);return UV_ENOMEM;}
         snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",(long)getpid());
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
-        options.file="/proc/self/exe";options.args=wrapped;
+        options.file=self;options.args=wrapped;
     }
 #endif
     error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);
