@@ -781,7 +781,8 @@ types and meaning:
 - A module whose rewritten program fails the check keeps its old text; the others change.
 - `{"modernize": "census"}` (`giz fmt --tree`) rewrites nothing. The checker applies the `Result` → `throws` rule to
   the exported functions only (`W_MODERN` 5). The reply lists each function as `KEPT OFFSET NAME PATH`, with KEPT 1
-  when the program reads its Result in another way. The CLI joins the replies of all programs under its roots.
+  when the program reads its Result in another way. The CLI joins the replies of all programs under its roots. A
+  program that does not check (a test of a refusal, a fragment) is listed and skipped.
   `{"modernize": "throws NAME..."}` then rewrites only those exported functions of the file.
 
 #### Transaction rules
