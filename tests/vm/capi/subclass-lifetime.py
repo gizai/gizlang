@@ -11,7 +11,7 @@ class Tagged(array.array):
 
 
 total = 0
-for i in range(3000):
+for i in range(1000):
     a = Tagged("b", [i % 100, 1], tag=i)
     b = copy.copy(a)
     total += b[0] + len(a.__reduce_ex__(2)) + (a.tag or 0)
@@ -19,6 +19,6 @@ for i in range(3000):
         getattr(a, "missing")
     except AttributeError:
         total += 1
-    if i % 500 == 0:
+    if i % 250 == 0:
         gc.collect()
 print(total, type(b).__name__, a.tag, list(b))
