@@ -540,7 +540,7 @@ export function ratio(a: i64, b: i64): Result<i64, string> {
 | --- | --- |
 | `i64`, `u64` | Checked integers. Overflow, division by zero and out-of-range shifts fail. `wrapping_add`, `wrapping_sub` and `wrapping_mul` are modular. |
 | `f64` (`number`) | Strict IEEE double. There is no fast-math. |
-| `i8` to `i32`, `u8` to `u32`, `f32` | Storage widths for record fields, union fields and Vec elements. A `Ref` can hold records of them. `Ref<u8>` alone is an error. A read widens to `i64`, `u64` or `f64`. A write that does not fit fails (R003, as for a byte of `bytes`). An `f32` write rounds. Locals, parameters and results are 64-bit. The exception is a native function, which uses its C types ([SYSTEM](../internals/system.md#native-functions)). |
+| `i8` to `i32`, `u8` to `u32`, `f32` | Storage widths for record fields, union fields and Vec elements. A `Ref` can hold records of them. `Ref<u8>` alone is an error. A read widens to `i64`, `u64` or `f64`. A write that does not fit fails (R003, as for a byte of `bytes`). An `f32` write rounds. Locals, parameters and results are 64-bit. The exception is a native function, which uses its C types ([C and C++](../guides/c-cpp.md#types)). |
 | `bool` (`boolean`) | True or false. |
 | `string` | Valid UTF-8. `len` and indexes count **bytes**. An indexed byte is a `u64`. Literal escapes are `\n \r \t \b \f \" \' \\ \/`, `\uHHHH` (a surrogate pair gives one scalar) and `\xHH` (U+00HH, as in TypeScript). `\'` is only in a `'...'` literal. Any other escape is `E_LITERAL`. |
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
