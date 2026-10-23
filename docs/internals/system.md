@@ -760,101 +760,23 @@ threads. 0 leaves a limit off.
 
 ## Native functions
 
-`declare function name(params): T effects {...} from "library";` binds a C function. It is
-linked with `-llibrary`. The `from` clause is optional for the C library.
+[The C and C++ guide](../guides/c-cpp.md) gives the rules for programs: C and C++ files, declarations, types,
+callbacks and authority. This section says how they work.
 
-```gizlang
-declare function cbrt(x: f64): f64 effects {} from "m";
-declare function compress2(dest: mut bytes, destLen: mut u64, source: bytes, sourceLen: u64, level: i32): i32 effects {} from "z";
-type Tm = { sec: i32; min: i32; hour: i32; mday: i32; mon: i32; year: i32; wday: i32; yday: i32; isdst: i32; gmtoff: i64; zone: u64; };
-declare function gmtime_r(time: mut i64, out: mut Tm): u64 effects {};
-declare function qsort(base: mut bytes, count: u64, size: u64, compare: (a: u64, b: u64) => i32): void effects {};
-```
-
-The declared types are the C types:
-
-| Gizlang | C |
-| --- | --- |
-| `i8` to `i64`, `u8` to `u64`, `f32`, `f64`, `bool` | The integer, float or `bool` of that width. A value that does not fit the parameter fails (R003). |
-| `string` | A `const char *` to a copy that ends with NUL. A string that contains NUL fails (R003). As the result, the returned text is copied. NULL is `""`. Invalid UTF-8 fails. |
-| `bytes` | A pointer to the first byte, or NULL when empty. Pass the length as a separate argument. |
-| A record of the scalars above | A pointer to a C struct with those fields in order. |
-| `mut` scalar | A pointer to it: an out-parameter of C. It is read back into the local after the call. |
-| `mut bytes`, `mut` record | C writes into the buffer or struct of the local. |
-| `u64` | Any other pointer, for example a handle that C returns (`sqlite3 *`). |
-| `(a: T, ...) => R` | A C function pointer. The argument names a top-level function whose types are the value types of the signature (`i64` for `i32`). A maximum of 8 scalar parameters. `R` is a scalar or `void`. |
-
-`giz bind HEADER LIBRARY NAME...` writes these declarations from a C header
-([TOOLS](tools.md#c-and-typescript-bindings)).
-
-### C and C++ files
-
-A program imports a C or C++ file as it imports a module. `.c` and `.h` files are C. `.cc`, `.cpp`, `.cxx`, `.hh`,
-`.hpp` and `.hxx` files are C++.
-
-```typescript
-import {GEO_MAX, Point, mid} from "./geo.c";
-import {crc32} from "./zlib.h";
-import * as Demo from "./counter.cpp";
-
-const c = new Demo.Counter(5);
-c.add(2);
-print(`${c.value()} ${mid({ x: 0, y: 0 }, { x: 2, y: 2 }).x} ${crc32(0u, b"hi", 2u)}`);
-c.close();
-```
-
-`zlib.h` here is a header of two lines in the program's folder:
-
-```c
-#pragma comment(lib, "zlib")
-#include "zlib.h"
-```
-
-- clang reads the file (tools/cli/cfiles.giz). The functions, structs, enums and simple macros of the file, and of
-  each file that it includes with `#include "..."`, are the exports of the module. A file that it includes with
-  `#include <...>` is only read.
-- `#pragma comment(lib, "NAME")` links the library NAME: the flags of pkg-config when pkg-config knows NAME, else
-  `-lNAME`. A C++ file also links the C++ library.
-- The CLI compiles the file once into an object in the cache and links it into the program. A change of the file, or
-  of a file that it includes in quotes, makes the module and the object again.
-- The types are those of [native functions](#native-functions), and also these:
-  - A struct (or a C++ class) of scalar and pointer fields is a record with the same layout, by value or by pointer.
-  - `int64_t`, `size_t` and the other names of `<stdint.h>` and `<stddef.h>` are their scalars. `void *` is a `u64`,
-    a pointer to bytes (`char *`, `uint8_t *`) is `bytes`, and a pointer to another scalar is a `mut` argument.
-  - The names of an enum, and a macro of an integer, a float or a string, are constants.
-  - `std::string` and `std::string_view` are `string`.
-  - A C++ class with other members is a record `{ handle: u64 }`, the address of the object. `new Name(...)` runs its
-    first constructor, its public methods are methods of the record, a static method is the function `Name_method`,
-    and `close()` deletes the object.
-- A function that a native declaration cannot call as it is goes through a shim, a C function of the object that
-  clang compiles: a struct by value, a `static inline` function, every C++ function. A C++ function that is not
-  `noexcept` throws the message of a C++ exception as a `string`.
-- These are not exported, and a comment in the module says why: variadic functions, templates, operators, unions,
-  structs with fields that are not scalars (pass a pointer, a `u64`), and `long double`.
-- The CLI grants a C or C++ file's module the object it built, so its functions run. An `imports` limit decides which
-  modules may import it.
-
-### Calls and callbacks
-
-- A `mut` argument is a `let` local.
-- A callback runs on the calling task. After a fault inside a callback, later calls return 0
-  to C without running. The fault fails the caller of the native call when C returns.
-- A callback result that does not fit its C type is R003.
-- Pointers that a callback receives are `u64`. To read through one, declare a C function such
-  as `memcpy`.
-
-### Authority
-
-The checker cannot see native code. Thus the effects of a native function are its declared
-row, which is `{io, fail}` by default. A native function has all the authority of the process.
-
-- Only the application can declare a native function: its entry module, or a package module
-  whose manifest entry grants the library (`"native": ["m"]`, or `"c"` for functions without
-  `from`). Any other declaration is `E_MODULE`.
-- The manifest of a dependency can grant only what its parent granted to it (the same
-  `"native"` on its entry in `dependencies`). If not, the package is `E_PACKAGE`.
-- Symbols that start with `gizlang_` are runtime services with the Gizlang calling
-  convention. Only the SDK declares them.
+- A declared C function (`declare function ... from "LIBRARY"`) is linked with `-lLIBRARY`. The compiler calls it with
+  the C ABI (compiler/runtimecall.giz `nativeCall`). Each argument becomes its C type in a stack frame of its own.
+  Out-parameters and structs are read back into their locals after the call, and string copies are released.
+- A callback is a C-ABI trampoline (`emitCallbacks`). It finds the calling task's status and context in
+  `@gizlang_native_frame`, which the native call sets. Once anything has failed, it returns 0 without running. The
+  native call propagates the failure when C returns.
+- The checker gives a C call that can fault (a narrowed, string or callback parameter, or a string result) the effect
+  `fail` in its caller (checker.giz `rowCallMask`), so callers check the status after it.
+- A C or C++ file is read by clang (tools/cli/cfiles.giz, the one owner of how C and C++ meet Gizlang). Its
+  angle-bracket includes are read from a precompiled header, and clang dumps only what the file's own text declares.
+  The CLI writes the Gizlang module of the declarations and a shim object, and caches both by the file's bytes, the
+  flags and the files it includes in quotes.
+- A shim is a C function of that object that takes pointers and scalars only. It calls what a declaration cannot call
+  as it is: a struct by value, a `static inline` function, every C++ function. A C++ shim also catches the exception.
 
 ### JavaScript and Python
 

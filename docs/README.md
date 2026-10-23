@@ -41,6 +41,7 @@ read. A test checks every example on these pages.
 | [Agents](guides/agent.md) | Build an agent: a model in a loop with typed tools, approvals, limits and reasoning effort |
 | [Storage](guides/storage.md) | Manage buckets, objects, keys and volumes |
 | [JavaScript and Python](guides/javascript-python.md) | Run JavaScript, TypeScript and Python programs on the VM |
+| [C and C++](guides/c-cpp.md) | Import C and C++ files, link C libraries and declare C functions |
 | [Your Giz account](guides/giz-account.md) | Use models, Drive, tables, Computers, Apps and Agents from the `giz` command |
 | [Migrate](guides/migrate.md) | Map Node.js, Next.js, PostgreSQL, Redis and S3 to their Gizlang equivalents |
 

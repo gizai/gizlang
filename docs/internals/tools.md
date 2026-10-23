@@ -127,7 +127,7 @@ the meaning of a file. `--check` lists the files that are not formatted and exit
 
 `giz bind HEADER LIBRARY NAME...` prints a `declare` line for each named C function of
 HEADER. It reads the JSON AST of clang through the shared owner `tools/bind/bindings.giz`. It
-resolves typedefs. It maps types as the table in [SYSTEM](system.md#native-functions) shows:
+resolves typedefs. It maps types as the table in [C and C++](../guides/c-cpp.md#types) shows:
 
 | C | Gizlang |
 | --- | --- |
