@@ -4,6 +4,8 @@
 
 - `.giz` files show the Giz mark, and the extension has the Giz icon.
 - Go to Definition (Ctrl+click) reaches a constant of another module and a function of the standard library.
+- The Test Explorer lists the tests that the compiler finds, also the ones that are not exported. A file's tests are
+  read when it is expanded, run or saved.
 
 ## 0.3.0
 
