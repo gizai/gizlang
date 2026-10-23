@@ -1735,6 +1735,17 @@ bytes, Vecs of a maximum of four numbers, and records of those.
 gizlang: replay: function testReplayInner(): void { inner([1, 2, 3], 5); }
 ```
 
+After the stack of the first memory-limit fault (R011) in a process, a census says where the memory went: the limit
+and the process's resident bytes, then the lines of `Memory.census(8)` for the faulting World. It allocates nothing.
+
+```text
+gizlang: census: limit 268435456 resident 270532608
+objects 1204 bytes 81664
+object 1000 72000 Blob.id.data
+blocks 4096 bytes 1048576 pages 2097152 empty 0 released 0
+large 1000 bytes 266240000 kept 0
+```
+
 | Fault | Cause |
 | --- | --- |
 | R001 | Index out of bounds. |

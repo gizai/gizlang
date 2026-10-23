@@ -293,6 +293,18 @@ static const char *fault_name(int32_t status) {
     default:return "fault";
     }
 }
+static int census_to_stderr(void *user,const char *bytes,size_t n){(void)user;return fwrite(bytes,1,n,stderr)==n;}
+/* After a memory-limit fault's stack, where the memory went (Memory.census): what the process holds, the World's
+ * objects by type and the blocks by size, from static storage. Only the first such report prints one: each thread past
+ * the limit reports its fault, and a server's log would repeat it. A server's R011 named only the statement that asked
+ * last, not what held the memory (a COPY of 2M rows, 2026-10-23). */
+static void print_census(const Gizlang_Context *context){
+    static _Atomic int printed;
+    if(atomic_exchange(&printed,1))return;
+    fprintf(stderr,"gizlang: census: limit %lld resident %lld\n",(long long)gizlang_memory_limit(),(long long)gizlang_memory_resident());
+    gizlang_memory_census_fault((Gizlang_Context *)context,8,census_to_stderr,NULL);
+    fflush(stderr);
+}
 /* On stderr, as Node prints a stack: what failed (an uncaught throw by its text), then the faulting call path from the
  * innermost frame, each `at NAME (FILE:LINE)` by declaration name, the names diagnostics and edits use. The innermost
  * frame also shows its arguments. FILE is after the name's zero byte (compiler/llvm.giz frameName), or the program's
@@ -322,6 +334,7 @@ void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     }
     if(context->traced>shown)fprintf(stderr,"    ... %lld more\n",(long long)(context->traced-shown));
     print_replay(context);
+    if(status==GIZLANG_FAULT_MEMORY)print_census(context);
 }
 /* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
 int gizlang_main_status(int64_t bits,int32_t kind) { return kind==0?0:(int)(bits&255); }
