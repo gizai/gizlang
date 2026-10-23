@@ -528,7 +528,8 @@ version 2
 ```
 
 - The loop of `main` keeps the code that it started with. Thus, put the work that you want to
-  change in named functions.
+  change in named functions or lambdas: a lambda that the loop calls, such as an `Http.serve`
+  handler, runs its new code at its next call.
 - When the new code does not check (or, with `--tests`, a test fails), the program continues
   with the old code:
 
