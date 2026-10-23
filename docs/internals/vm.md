@@ -76,6 +76,8 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   only when a prototype or a class gains, loses or changes a key, or gets a new prototype: an object that is no
   prototype moves to another map instead (Express sets the prototype of each request). A prototype set on such an
   object reuses the map it made before for the same map and prototype.
+  A value that is no slot is cached by its map too (`IC_VIRTUAL`): an array's or a string's length, and a function's
+  `name` and `length` (its FuncInfo's, while its map has no own slot of the key, as `this.constructor.name` reads it).
   An element access `o[k]` whose key is one atom or symbol that is no index (Node's `this[kHeaders]`) has a keyed
   cache: a raw record of that key and a property cache, which compiled code guards on the key and embeds like
   `o.k`. A second key makes the site generic. Each collection marks the maps, holders and keys of the feedback
