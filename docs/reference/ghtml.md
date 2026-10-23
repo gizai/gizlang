@@ -229,6 +229,9 @@ pages/
     index.ghtml        /blog
     [slug].ghtml       /blog/{slug}  (params.get("slug"))
   Card.ghtml           a component: no page
+  api/
+    [id].giz           /api/{id}, every method (an endpoint: `export function handle(props)`)
+    Shared.giz         a module the endpoints import: no route
 ```
 
 ```
