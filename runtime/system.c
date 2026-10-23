@@ -1909,13 +1909,15 @@ done:
  * environment_with, so its PID, signals, handed listeners and exit status are the program's own. The new image
  * starts as a spawned child does: default signal handlers, no blocked signal, blocking standard descriptors. Only a
  * failure returns (a negative error); descriptors the runtime opened are close-on-exec. */
+#ifdef _WIN32
+static void exec_exited(uv_process_t *process,int64_t code,int signal){
+    *(int64_t *)process->data=signal?128+signal:code;uv_close((uv_handle_t *)process,NULL);
+}
+#endif
 int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t system,
     int64_t pa,int64_t pl,int64_t aa,int64_t al,int64_t ea,int64_t el) {
     (void)context;
     if(!find(status,system,1u<<SYSTEM))return 0;
-#ifdef _WIN32
-    (void)pa;(void)pl;(void)aa;(void)al;(void)ea;(void)el;return UV_ENOSYS; /* Windows replaces no process image: a new one has its own PID */
-#else
     char *program=malloc((size_t)pl+1),*argdata=malloc((size_t)al+1),*envdata=malloc((size_t)el+1);
     char **args=NULL,**adds=NULL,**env=NULL;int64_t result=UV_ENOMEM;
     if(!program||!argdata||!envdata)goto done;
@@ -1927,15 +1929,32 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     args[0]=program;
     env=environment_with(adds,1,0,&result);if(!env)goto done;
     fflush(NULL);
+#ifdef _WIN32
+    /* Windows replaces no process image: PROGRAM runs as a child on this console, and this process exits with its
+     * status. libuv quotes the arguments as the C runtime parses them; _spawnvp would split one with a space. */
+    {
+        uv_loop_t loop;uv_process_t process;int64_t code=1;
+        uv_stdio_container_t stdio[3];
+        for(int fd=0;fd<3;fd++){stdio[fd].flags=UV_INHERIT_FD;stdio[fd].data.fd=fd;}
+        uv_process_options_t options={0};
+        options.file=program;options.args=args;options.env=env;options.stdio_count=3;options.stdio=stdio;
+        options.exit_cb=exec_exited;
+        if((result=uv_loop_init(&loop))<0)goto done;
+        process.data=&code;
+        if((result=uv_spawn(&loop,&process,&options))<0){uv_loop_close(&loop);goto done;}
+        uv_run(&loop,UV_RUN_DEFAULT);
+        exit((int)code);
+    }
+#else
     for(int fd=0;fd<3;fd++){int flags=fcntl(fd,F_GETFL);if(flags>=0&&(flags&O_NONBLOCK))fcntl(fd,F_SETFL,flags&~O_NONBLOCK);}
     sigset_t none;sigemptyset(&none);
     for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,SIG_DFL);}
     pthread_sigmask(SIG_SETMASK,&none,NULL);
     gizlang_inputs_spawn(program,NULL,env);environ=env;execvp(program,args);
     result=-errno;
+#endif
 done:
     free(program);free(argdata);free(envdata);free(args);free(adds);free(env);return result;
-#endif
 }
 int64_t gizlang_system_child_pipe(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t index) {
     (void)context;Stream *stream=find(status,handle,1u<<CHILD);
