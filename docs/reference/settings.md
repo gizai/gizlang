@@ -16,8 +16,6 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over `gizlang.version` of `package.json`. | [Start](../start.md#keep-the-toolchain-current) |
 | `GIZ_ACCESS_TOKEN` | The access token of the gizstack.com preview, for the installer, `giz upgrade` and package reads. The default is the file `~/.config/gizstack/access-token`. It is sent to gizstack.com only. | |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which `giz update` runs. | |
-| `GIZ_SELF`, `GIZ_SKILLS`, `GIZ_STANDALONE` | Set by the npm launcher: its own command, the folder of its agent skill, and that no toolchain is installed yet. | |
-| `GIZ_NO_UPDATE_CHECK` | Any value turns off the npm launcher's daily check for a newer `@gizai/cli` (it is off in CI and without a terminal already). The check keeps its time and answer in `~/.giz/update-check.json`. | |
 
 ## Build, cache and packages
 
