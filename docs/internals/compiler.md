@@ -775,6 +775,10 @@ types and meaning:
   `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`,
   `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`. The other passes make none of them.
 - A module whose rewritten program fails the check keeps its old text; the others change.
+- `{"modernize": "census"}` (`giz fmt --tree`) rewrites nothing. The checker applies the `Result` → `throws` rule to
+  the exported functions only (`W_MODERN` 5). The reply lists each function as `KEPT OFFSET NAME PATH`, with KEPT 1
+  when the program reads its Result in another way. The CLI joins the replies of all programs under its roots.
+  `{"modernize": "throws NAME..."}` then rewrites only those exported functions of the file.
 
 #### Transaction rules
 
