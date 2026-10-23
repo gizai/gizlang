@@ -43,6 +43,8 @@ client script and no build step.
 // choice of models. The models run on this computer, or come from your giz.ai account (`giz auth login`) or any
 // OpenAI-compatible API (AI_URL, AI_API_KEY). The page (pages/index.ghtml) writes a message as a row; Chat.serve runs
 // the agent and writes its answer as rows while it comes, and every open page shows them live.
+// The orb beside + talks: the agent hears the person and answers aloud, a sentence at a time, through the API's
+// speech models (LISTEN_MODEL, SPEAK_MODEL and SPEAK_VOICE).
 // Run: giz run main.giz, then open http://127.0.0.1:8080. With TLS_DOMAINS=chat.example.com set, it gets its
 // certificate and serves HTTPS with HTTP/2 and HTTP/3.
 import {System} from "gizlang:system";
@@ -74,7 +76,9 @@ function main(sys: System): i64 {
     const film = Agent.tool<Clip, Made>("film", (c: Clip): Made => ({ file: app.file(ai.video(c.prompt), "mp4") }));
     const agent = Agent.agent(ai.model(), "You are a helpful assistant. Draw or film when asked to.", [draw, film]);
     Chat.serve(app, ai, agent, ["Draw a fox in the snow, then film it running", "Plan three days in Kyoto in spring"]);
-    return app.listen(8080);
+    // The talk button: the element records the person and plays the spoken answer (Chat.voiceScript).
+    const talking = app.enhance("giz-voice", Chat.voiceScript(), b"")!;
+    return talking.listen(8080);
 }
 ```
 
