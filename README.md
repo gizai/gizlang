@@ -63,9 +63,8 @@ function main(sys: System): i64 {
         "draw", (p: Picture): Made => ({ file: app.file(ai.image(p.prompt), "png") })
     );
     const film = Agent.tool<Clip, Made>("film", (c: Clip): Made => ({ file: app.file(ai.video(c.prompt), "mp4") }));
-    Chat.serve(
-        app, ai, Agent.agent(ai.model(), "You are a helpful assistant. Draw or film when asked to.", [draw, film])
-    );
+    const agent = Agent.agent(ai.model(), "You are a helpful assistant. Draw or film when asked to.", [draw, film]);
+    Chat.serve(app, ai, agent, ["Draw a fox in the snow, then film it running", "Plan three days in Kyoto in spring"]);
     return app.listen(8080);
 }
 ```
