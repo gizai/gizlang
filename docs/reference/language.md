@@ -543,7 +543,7 @@ export function ratio(a: i64, b: i64): Result<i64, string> {
 | `string` | Valid UTF-8. `len` and indexes count **bytes**. An indexed byte is a `u64`. Literal escapes are `\n \r \t \b \f \" \' \\ \/`, `\uHHHH` (a surrogate pair gives one scalar) and `\xHH` (U+00HH, as in TypeScript). `\'` is only in a `'...'` literal. Any other escape is `E_LITERAL`. |
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
 | `Vec<T>` (`T[]`) | An immutable vector value. `push` returns the longer vector. `map` allocates one time. `v.map<T>(callback)` selects the element storage explicitly: callback values widen as usual, then each write checks the integer range or rounds to `f32`. Without a type argument, the value type of the callback sets the elements. |
-| `View<T>`, `MutableView<T>` | Numeric borrows, for parameters only. They never escape. Mutable views cannot be aliases. |
+| `View<T>`, `MutableView<T>` | Numeric borrows, for parameters only. They never escape. Mutable views cannot be aliases. A local `Vec<T>` lends its cells to one for a call; a `MutableView` takes a `let` local only. |
 | `Ref<T>` | Managed identity on the precise heap (`gizlang:memory`). The heap collects when allocation has doubled since the last collection. `collect()` collects immediately. |
 
 ### Value semantics and memory
