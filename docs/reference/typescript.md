@@ -272,7 +272,7 @@ method, with no annotation, and compiles to a direct call.
 - `new X(...)` calls the function `newX(...)`. `new ns.X(...)` calls the exported `newX` of the module that `ns` names.
   A `const` made by `new` changes in place as one made by a literal does.
 - A method with no other parameter also reads as a property: `m.size`.
-- Strings: `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `replaceAll`, `trim`,
+- Strings: `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `replaceAll`, `trim`, `concat`,
   `padStart`, `toUpperCase`, `charAt`, `substring`, `localeCompare`, ... Numbers: `x.toFixed(digits)`.
 - TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.PI`, `Math.E` and the other `Math`
   functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers), `Number.isInteger`,
