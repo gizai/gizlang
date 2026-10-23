@@ -176,9 +176,9 @@ static inline int setenv(const char *name, const char *value, int overwrite) {
     if (!overwrite && getenv(name)) return 0;
     return _putenv_s(name, value) == 0 ? 0 : -1;
 }
-/* No symbolic links through /proc: the build-input record (replay.c GIZLANG_INPUTS) is lost there, which turns it
- * off, as on any read it cannot attribute. */
-static inline ssize_t readlink(const char *path, char *out, size_t size) { (void)path; (void)out; (void)size; errno = ENOSYS; return -1; }
+/* No /proc: readlink of a /proc path fails, so the build-input record (replay.c GIZLANG_INPUTS) is off, as on any read
+ * it cannot attribute. */
+ssize_t readlink(const char *path, char *out, size_t size);
 /* The final path of an existing file (links resolved, as realpath), with / separators, in RESOLVED (4096 bytes)
  * or, when it is null, in a new block the caller frees (win32.c). */
 char *realpath(const char *path, char *resolved);

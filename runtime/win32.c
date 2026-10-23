@@ -340,6 +340,15 @@ ssize_t pread(int fd, void *data, size_t size, int64_t offset) {
  * half to even. */
 double roundeven(double x) { return nearbyint(x); }
 float roundevenf(float x) { return nearbyintf(x); }
+/* POSIX calls the SDK declares (sdk/core/system.giz, crypto.giz) that the Windows C library lacks. A Windows file has
+ * no POSIX owner, so a change of owner is accepted and does nothing. */
+int fdatasync(int fd) { return fsync(fd); }
+int symlink(const char *target, const char *path) { return symlinkat(target, AT_FDCWD, path); }
+ssize_t readlink(const char *path, char *out, size_t size) { return readlinkat(AT_FDCWD, path, out, size); }
+int chown(const char *path, int uid, int gid) { (void)path; (void)uid; (void)gid; return 0; }
+int lchown(const char *path, int uid, int gid) { (void)path; (void)uid; (void)gid; return 0; }
+int fchown(int fd, int uid, int gid) { (void)fd; (void)uid; (void)gid; return 0; }
+void bcopy(const void *from, void *to, size_t size) { memmove(to, from, size); }
 /* The lock is one byte far past any data, so it excludes other lockers without blocking reads and writes (a Windows
  * lock is mandatory on its range). It belongs to the handle, as flock's to the open file. */
 int flock(int fd, int operation) {
