@@ -65,6 +65,10 @@ function main(sys: System): void {
   true for the process `main`.
 - A fault ends only its own task. The parent sees it as `Result.err`.
 - Spawn has the effects `{io, fail}`. The effects of the closure belong to the task that spawns it.
+- Tasks take turns: one runs until it suspends ([RUNTIME: Tasks](runtime.md#tasks)). Choose by the work:
+  waiting on I/O or on other tasks is a `spawn`; computing on many cores with no I/O is `Task.parallel`; long or
+  blocking work with its own I/O (a native library call, a long computation beside a server) is `Task.thread`, its own
+  thread and World. A long loop on a task's thread calls `pause()` now and then, or every other task waits.
 
 ### Channels
 

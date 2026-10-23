@@ -553,7 +553,8 @@ export function ratio(a: i64, b: i64): Result<i64, string> {
 - Strings, bytes and vectors are values. A change to one binding never changes another binding.
 - They are reference-counted and copied only when shared. Thus `v = push(v, x)` and
   `s = s + t` on a `let` local append in place, in amortized constant time.
-- Memory is released when its last owner goes away. There is no garbage collector.
+- Memory is released when its last owner goes away. Values need no collector. A `Ref<T>` (a class instance, a captured
+  `let`) lives on its World's heap, and a tracing collector frees cycles of Refs ([MEMORY](../internals/memory.md)).
 
 ### Built-in functions
 
