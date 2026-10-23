@@ -1259,6 +1259,22 @@ int32_t gizlang_channel_send(Gizlang_Context *context, int64_t id, const char *k
     if (replaced) { drop(context, replaced); free(replaced); }   /* the channel may be reused by now */
     return 0;
 }
+/* gizlang:task lasting: channel ID is released when its thread's root task ends, not the task that made it. A stored
+ * statement runs in a task of its own; a cold segment's cells it made there faulted (R014) once it ended. */
+int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t id) {
+    (void)status;
+    Gizlang_Scheduler *scheduler = of(context);
+    Channel *channel = channel_of(id, NULL, 0);
+    if (!channel) return 0;
+    if (!scheduler) { unlock_channel(channel); return 0; }
+    Gizlang_TaskDefer *defer = &channel->defer; Gizlang_Task *root = &scheduler->root;
+    gizlang_task_undefer(defer);
+    defer->task = root; defer->previous = NULL; defer->next = root->deferred;
+    if (defer->next) defer->next->previous = defer;
+    root->deferred = defer;
+    unlock_channel(channel);
+    return 1;
+}
 int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *ready) {
     *ready = 0;
     Channel *channel = channel_of(id, NULL, 0);

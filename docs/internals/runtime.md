@@ -112,6 +112,8 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   checked when the result is taken.
 - When a task ends, it cancels and waits for its unfinished children. The process root does
   this before the leak check.
+- A channel or `Task.cell` is released when the task that made it ends. A `Task.lasting` cell is released when its
+  thread's root task ends, or by `Cell.close`: a cold segment's cells, made by a statement's own task, outlive it.
 
 ### Pure parallel frames
 
