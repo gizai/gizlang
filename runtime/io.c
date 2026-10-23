@@ -1036,6 +1036,31 @@ static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     process->result=(Gizlang_IOResult){signal,0,code,process->world};
     uv_close((uv_handle_t *)handle,process_closed);
 }
+/* Set by a Gizlang main (process.c exec_child): its children start through it and die with it. A library in another
+ * program (a C host) starts them as they are. */
+int gizlang_spawn_dies_with_parent=0;
+#if defined(__linux__) && defined(__GLIBC__)
+/* Whether execvp would find PROGRAM: a path (from CWD when relative), or a file in the PATH of ENV (this process's when
+ * ENV is NULL). A missing program stays a spawn error, though the exec happens in the child (exec_child). */
+static int executable(const char *program,const char *cwd,char **env) {
+    char path[PATH_MAX];
+    if(strchr(program,'/')){
+        if(program[0]=='/'||!cwd)return access(program,X_OK)==0;
+        return snprintf(path,sizeof path,"%s/%s",cwd,program)<(int)sizeof path&&access(path,X_OK)==0;
+    }
+    const char *search=NULL;
+    if(env){for(char **entry=env;*entry;entry++)if(strncmp(*entry,"PATH=",5)==0){search=*entry+5;break;}}
+    else search=getenv("PATH");
+    if(!search)search="/usr/local/bin:/usr/bin:/bin";
+    while(1){
+        const char *end=strchr(search,':');size_t length=end?(size_t)(end-search):strlen(search);
+        if(snprintf(path,sizeof path,"%.*s/%s",(int)(length?length:1),length?search:".",program)<(int)sizeof path
+            &&access(path,X_OK)==0)return 1;
+        if(!end)return 0;
+        search=end+1;
+    }
+}
+#endif
 int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,char **args,
                          const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
                          const Gizlang_ProcessGrant *handed,int handed_count,
@@ -1043,6 +1068,9 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     gizlang_inputs_spawn(program,cwd,env);
     *out=NULL;*pid=0;
     int error=owner(runtime);if(error)return error;
+#if defined(__linux__) && defined(__GLIBC__)
+    if(gizlang_spawn_dies_with_parent&&!executable(program,cwd,env))return UV_ENOENT;
+#endif
     uint64_t needed=1;for(int i=0;i<3;i++)if(modes[i]==1)needed++;
     if(needed>runtime->max_pending-runtime->handles)return GIZLANG_IO_LIMIT;
     /* All handed resources share descriptor slots 3, 4, ... (SpawnOptions.handed). */
@@ -1073,7 +1101,18 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
     process->handle.data=process;
-    error=uv_spawn(&runtime->loop,&process->handle,&options);
+    char **wrapped=NULL;
+#if defined(__linux__) && defined(__GLIBC__)
+    char mark[48];
+    if(gizlang_spawn_dies_with_parent&&args&&args[0]&&access("/proc/self/exe",X_OK)==0){
+        size_t count=0;while(args[count])count++;
+        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(process);return UV_ENOMEM;}
+        snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",(long)getpid());
+        wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
+        options.file="/proc/self/exe";options.args=wrapped;
+    }
+#endif
+    error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);
     /* uv_spawn initializes its handle even when exec fails. */
     runtime->handles++;runtime->pending++;
     if(error){*out=process;process->result=(Gizlang_IOResult){error,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);return error;}
