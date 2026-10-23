@@ -4,7 +4,8 @@
  * `$GIZLANG_CLI function HASH` with the source on its standard input, which compiles the unit
  * and prints its path. The unit's SDK and runtime calls bind to this program, which exports them, and a unit of
  * another toolchain fails to load (its guard symbol is not here), so a stale unit is compiled again once. Without
- * GIZLANG_CLI, or when the unit cannot compile, the entry is 0. Each hash loads once per process. A release links the
+ * GIZLANG_CLI or a `giz` of this toolchain beside the program (find_sibling), or when the unit cannot compile, the entry
+ * is 0. Each hash loads once per process. A release links the
  * units of the sources its warm-up recorded (tools/cli/common.giz staticUnits): their entries, by hash, are in
  * gizlang_function_units, which is looked up first and is absent (weak, null) from any other program. */
 #ifndef _GNU_SOURCE
@@ -24,6 +25,9 @@
 #else
 #include <dirent.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <sched.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -176,17 +180,15 @@ static int compile_unit(char *path, const char *hash, const char *source, size_t
     }
     return made;
 }
-static int compile_unit_timed(char *path, const char *hash, const char *source, size_t length, int idle) {
-    const char *cli = getenv("GIZLANG_CLI");
-    if (!cli || !*cli) return 0;
+/* `CLI function WORD` with SOURCE on its standard input: true when it exited with 0, its first output line in OUT. */
+static int run_cli(const char *cli, const char *word, const char *source, size_t length, int idle, char *out, size_t capacity) {
     int input[2], output[2];
     if (pipe(input) != 0) return 0;
     if (pipe(output) != 0) { close(input[0]); close(input[1]); return 0; }
     posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, input[0], 0); posix_spawn_file_actions_adddup2(&actions, output[1], 1);
     posix_spawn_file_actions_addclose(&actions, input[1]); posix_spawn_file_actions_addclose(&actions, output[0]);
-    char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
-    char *argv[] = { (char *)cli, "function", word, NULL };
+    char *argv[] = { (char *)cli, "function", (char *)word, NULL };
     pid_t child;
     gizlang_inputs_spawn(cli, NULL, NULL);
     posix_spawnattr_t *chosen = NULL;
@@ -217,19 +219,59 @@ static int compile_unit_timed(char *path, const char *hash, const char *source, 
     }
     close(input[1]);
     size_t got = 0;
-    while (spawned && got + 1 < FUNCTION_PATH_CAPACITY) {
-        ssize_t n = read(output[0], path + got, FUNCTION_PATH_CAPACITY - 1 - got);
+    while (spawned && got + 1 < capacity) {
+        ssize_t n = read(output[0], out + got, capacity - 1 - got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         got += (size_t)n;
     }
     close(output[0]);
-    path[got] = 0;
-    char *end = strchr(path, '\n'); if (end) *end = 0;
+    out[got] = 0;
+    char *end = strchr(out, '\n'); if (end) *end = 0;
     int status = 0;
     if (!spawned) return 0;
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 0;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && UNIT_ABSOLUTE(path);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+/* The `giz` beside this program, when the units it compiles are this program's: `giz function --toolchain` names their
+ * toolchain, and this program defines gizlang_toolchain_KEY (tools/cli/build.giz kernelLoading). A release's bin/gizdb
+ * run without the launcher (which sets GIZLANG_CLI) ran every new kernel shape on its interpreter. The path of this
+ * program comes from /proc/self/exe (Linux) or _NSGetExecutablePath (macOS): a Windows program loads no unit. */
+static char sibling[FUNCTION_PATH_CAPACITY];
+static pthread_once_t sibling_once = PTHREAD_ONCE_INIT;
+static void find_sibling(void) {
+#if defined(__linux__) || defined(__APPLE__)
+    char path[FUNCTION_PATH_CAPACITY];
+#ifdef __linux__
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n <= 0) return;
+    path[n] = 0;
+#else
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0) return;
+#endif
+    char *slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) + 5 > sizeof path) return;
+    memcpy(slash + 1, "giz", 4);
+    if (access(path, X_OK) != 0) return;
+    char key[128], symbol[160];
+    if (!run_cli(path, "--toolchain", "", 0, 0, key, sizeof key) || !key[0]) return;
+    snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
+    if (dlsym(RTLD_DEFAULT, symbol)) memcpy(sibling, path, sizeof path);
+#endif
+}
+/* The compiler of units: GIZLANG_CLI, else the `giz` beside this program (find_sibling); NULL when there is none. */
+static const char *unit_cli(void) {
+    const char *cli = getenv("GIZLANG_CLI");
+    if (cli && *cli) return cli;
+    pthread_once(&sibling_once, find_sibling);
+    return sibling[0] ? sibling : NULL;
+}
+static int compile_unit_timed(char *path, const char *hash, const char *source, size_t length, int idle) {
+    const char *cli = unit_cli();
+    if (!cli) return 0;
+    char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
+    return run_cli(cli, word, source, length, idle, path, FUNCTION_PATH_CAPACITY) && UNIT_ABSOLUTE(path);
 }
 /* Collect mode (`giz build --warmup`, tools/cli/common.giz collectFunctions): a kernel source the program does
  * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
