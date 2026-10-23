@@ -326,7 +326,8 @@ imports a dependency (`package:module`).
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
   `libraryMatches`). The compiler and the CLI keep the same table of names and folders. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file.
+  is one file. A library reaches another library only by its name (`gizfs:disk` in `db/`, `gizdb:data` in `web/`),
+  never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.
 - A release ships the libraries as interfaces and objects, not as source
