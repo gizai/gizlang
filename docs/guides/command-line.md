@@ -38,6 +38,10 @@ Commands:
   A program that does not exist (`giz run mian.giz`) is named as you typed it, with the file of its folder it is a typo
   of, and exits with status 1.
 - `giz --version` (or `giz version`) prints the identity of the toolchain. `giz capabilities` gives it as JSON ([agents](#identify-the-toolchain)).
+- `giz doctor` checks this machine: the system and its glibc, the toolchain, `giz` on PATH, free disk space, each GPU
+  with its memory and driver, the models downloaded and the release host. Each line says `ok`, `warn` or `fail`, and
+  under a problem the one step that fixes it. It exits with status 1 when a check fails. Paste its output into a bug
+  report.
 - `source <(giz completion bash)` loads the bash completion.
 - `giz doc NAME` prints the docs of a module, a declaration or a command, for example `giz doc Json.get`.
 
