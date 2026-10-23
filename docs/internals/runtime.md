@@ -204,7 +204,7 @@ Verification:
 
 | Limit | Value | Fault |
 | --- | --- | --- |
-| Owned values and heap objects of a World | `GIZLANG_MEMORY_LIMIT` bytes. The default is 80% of the machine's memory, or of its cgroup's `memory.max` when that is lower (4 GiB where neither is known). Tests run with 256 MiB. | `R011` |
+| Owned values and heap objects of a World, and the resident memory of the process | `GIZLANG_MEMORY_LIMIT` bytes each ([MEMORY](memory.md)). The default is 80% of the machine's memory, or of its cgroup's `memory.max` when that is lower (4 GiB where neither is known). Tests run with 256 MiB. | `R011` |
 | Call depth | 10,000 | `R009` |
 | Wall-clock time | No limit. | |
 
