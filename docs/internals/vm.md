@@ -143,7 +143,10 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   extra one is dropped. JavaScript parameter defaults run in the function's prologue, so a function with them is still
   simple. A Python call of a known function that leaves out parameters with defaults passes the defaults as
   constants (setting `__defaults__` moves the epoch). A Python class called with no arguments that is a list subclass
-  of list's own `__new__` and `__init__` is its new instance. A call of a known native goes from the generic call straight to `callNative`. A callee seen only at run time
+  of list's own `__new__` and `__init__` is its new instance. A call of a plain class (metaclass `type`, object's
+  `__new__`) makes the instance inline and inlines an `__init__` that returns nothing, with its frame past the
+  caller's registers. An exit there keeps the class in the call's register, and the frame's return to a call of a
+  class gives its self word, the instance. A call of a known native goes from the generic call straight to `callNative`. A callee seen only at run time
   is checked inline (a compiled simple function of that many parameters) and entered the same way; any other callee
   takes the generic call.
 - **Exits.** A failed guard writes the live values of each frame (boxed), makes the objects and iterators the
