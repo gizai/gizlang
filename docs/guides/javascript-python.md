@@ -144,17 +144,19 @@ as failed, so a loaded host lowers the number a little.
 
 ## Speed
 
-Each program runs as a whole process, best of 5. Ratio is the reference time divided by the VM time: above 1, the VM
+Each program runs as a whole process, best of 3. Ratio is the reference time divided by the VM time: above 1, the VM
 is faster.
 
 | Program | Reference | Ratio |
 | --- | --- | --- |
-| fib.js, loop.js, obj.js, prop.js, method.js | Bun 1.3.11 | 1.08 to 1.86 |
+| loop.js, obj.js, prop.js, method.js | Bun 1.3.11 | 1.23 to 1.81 |
+| fib.js | Bun 1.3.11 | 0.80 |
 | fib.py, loop.py, nbody.py, attr.py, method.py | PyPy 7.3.20 | 1.10 to 1.90 |
-| An empty program (start and exit) | Bun, PyPy | 2.06 (JS), 6.08 (Python) |
-| callbacks.js, classes.js, closures.js, collections.js, json.js, strings.js | Bun 1.3.11 | 0.32 to 0.57 |
-| chaos.py, deltablue.py, go.py, nqueens.py, raytrace.py, richards.py | PyPy 7.3.20 | 0.32 to 1.25 |
+| An empty program (start and exit) | Bun, PyPy | 1.33 (JS), 5.40 (Python) |
+| callbacks.js, classes.js, closures.js, collections.js, json.js, strings.js | Bun 1.3.11 | 0.60 to 0.85 |
+| chaos.py, deltablue.py, go.py, nqueens.py, raytrace.py, richards.py | PyPy 7.3.20 | 0.40 to 1.30 |
 
-The first rows are small loops. The last two rows are real programs: there the VM is slower today, except go.py.
+The first rows are small loops; fib.js is a recursive call. The last two rows are real programs: there the VM is
+slower today, except go.py and deltablue.py.
 
 Each program and its number are in [the VM internals](../internals/vm.md#5-performance).

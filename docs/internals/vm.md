@@ -169,43 +169,37 @@ start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `h
 
 ## 5. Performance
 
-`bench/vm` holds the step-2 programs. The gate host runs each program as a whole process, best of 5, the VM and the
-reference alternately (`bench host any`; Bun 1.3.11, PyPy 7.3.20). Ratio = reference time / VM time (above 1: the VM
-is faster).
+`bench/vm` holds the programs; `bin/giz bench/vm/run.giz` runs every one of them and checks that the VM prints what the
+reference prints. The table is a release build on a build host's bench CPUs (`bench host`, 2026-10-24), each program
+as a whole process, best of 3 (the empty programs best of 5), the VM and the reference alternately (Bun 1.3.11, PyPy
+7.3.20). Ratio = reference time / VM time (above 1: the VM is faster).
 
 | Program | VM ms | Reference ms | Ratio |
 | --- | --- | --- | --- |
-| fib.js (fib 35) | 59.6 | Bun 64.3 | 1.08 |
-| loop.js | 206.9 | Bun 356.2 | 1.72 |
-| obj.js | 48.5 | Bun 90.4 | 1.86 |
-| prop.js | 327.5 | Bun 409.9 | 1.25 |
-| method.js | 200.6 | Bun 361.6 | 1.80 |
-| fib.py (fib 35) | 59.8 | PyPy 98.7 | 1.65 |
-| loop.py | 206.9 | PyPy 350.1 | 1.69 |
-| nbody.py | 216.6 | PyPy 238.5 | 1.10 |
-| attr.py | 98.3 | PyPy 130.7 | 1.33 |
-| method.py | 64.6 | PyPy 122.9 | 1.90 |
-| empty.js | 3.5 | Bun 7.2 | 2.06 |
-| empty.py | 4.0 | PyPy 24.3 | 6.08 |
-
-Most real programs are slower than the references today. `bin/giz bench/vm/run.giz` runs every program of `bench/vm/js` and
-`bench/vm/py` and checks that the VM prints what the reference prints. The table below is a release build on a build
-host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alternately.
-
-| Program | VM ms | Reference ms | Ratio |
-| --- | --- | --- | --- |
-| callbacks.js | 109.0 | Bun 55.0 | 0.50 |
-| classes.js | 118.0 | Bun 42.0 | 0.36 |
-| closures.js | 126.0 | Bun 57.0 | 0.45 |
-| collections.js | 282.0 | Bun 160.0 | 0.57 |
-| json.js | 307.0 | Bun 98.0 | 0.32 |
-| strings.js | 214.0 | Bun 95.0 | 0.44 |
-| chaos.py | 401.0 | PyPy 328.0 | 0.82 |
-| deltablue.py | 656.0 | PyPy 582.0 | 0.89 |
-| go.py | 2087.0 | PyPy 2619.0 | 1.25 |
-| nqueens.py | 2634.0 | PyPy 1032.0 | 0.39 |
-| raytrace.py | 1036.0 | PyPy 327.0 | 0.32 |
-| richards.py | 1261.0 | PyPy 501.0 | 0.40 |
+| fib.js (fib 35) | 82.0 | Bun 66.0 | 0.80 |
+| loop.js | 209.0 | Bun 363.0 | 1.74 |
+| obj.js | 52.0 | Bun 94.0 | 1.81 |
+| prop.js | 337.0 | Bun 416.0 | 1.23 |
+| method.js | 219.0 | Bun 375.0 | 1.71 |
+| fib.py (fib 35) | 64.0 | PyPy 100.0 | 1.56 |
+| loop.py | 264.0 | PyPy 362.0 | 1.37 |
+| nbody.py | 229.0 | PyPy 251.0 | 1.10 |
+| attr.py | 94.0 | PyPy 134.0 | 1.43 |
+| method.py | 68.0 | PyPy 129.0 | 1.90 |
+| empty.js | 6.0 | Bun 8.0 | 1.33 |
+| empty.py | 5.0 | PyPy 27.0 | 5.40 |
+| callbacks.js | 91.0 | Bun 62.0 | 0.68 |
+| classes.js | 54.0 | Bun 46.0 | 0.85 |
+| closures.js | 97.0 | Bun 63.0 | 0.65 |
+| collections.js | 249.0 | Bun 177.0 | 0.71 |
+| json.js | 182.0 | Bun 111.0 | 0.61 |
+| strings.js | 178.0 | Bun 106.0 | 0.60 |
+| chaos.py | 403.0 | PyPy 360.0 | 0.89 |
+| deltablue.py | 637.0 | PyPy 638.0 | 1.00 |
+| go.py | 2271.0 | PyPy 2942.0 | 1.30 |
+| nqueens.py | 2872.0 | PyPy 1146.0 | 0.40 |
+| raytrace.py | 623.0 | PyPy 364.0 | 0.58 |
+| richards.py | 866.0 | PyPy 560.0 | 0.65 |
 
 The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
 still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
