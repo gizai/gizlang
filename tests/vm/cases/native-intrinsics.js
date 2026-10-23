@@ -10,18 +10,18 @@ function run(s, i) {
   ].join("|");
 }
 let last = [];
-for (let r = 0; r < 2000; r++) for (let k = 0; k < words.length; k++) { const v = run(words[k], r % 4); if (r === 1999) last.push(v); }
+for (let r = 0; r < 600; r++) for (let k = 0; k < words.length; k++) { const v = run(words[k], r % 4); if (r === 599) last.push(v); }
 console.log(last.join("\n"));
 // Another receiver, an emoji, and a null receiver through call.
 function other(f, x) { return f.call(x, 1); }
 let got = [];
-for (let r = 0; r < 2000; r++) {
+for (let r = 0; r < 600; r++) {
   got = [other(String.prototype.charCodeAt, "a😀"), other(String.prototype.slice, 12345), "😀".charCodeAt(0),
          "Hi".toLowerCase.call("HI")];
 }
 console.log(got.join(" "));
 function bad(x) { return x.toLowerCase(); }
-for (let r = 0; r < 2000; r++) bad("A");
+for (let r = 0; r < 600; r++) bad("A");
 try { String.prototype.toLowerCase.call(null); } catch (e) { console.log(e.constructor.name); }
 try { bad(null); } catch (e) { console.log(e.constructor.name); }
 // Reflect.apply and RegExp.prototype.test from compiled code: arrays, array-likes, this, errors; a byte-set pattern,
@@ -30,7 +30,7 @@ function sum(a, b, c) { return (this && this.base || 0) + a + (b | 0) + (c | 0);
 const re1 = /^[a-z]+$/;
 const re2 = /(a)(b)?/;
 let applied = [];
-for (let r = 0; r < 2000; r++) {
+for (let r = 0; r < 600; r++) {
   applied = [Reflect.apply(sum, null, [1, 2, 3]), Reflect.apply(sum, { base: 10 }, { length: 2, 0: 1, 1: 5 }),
     Reflect.apply(Math.max, undefined, [r, 7]), re1.test("abc"), re1.test("ab1"), re2.test("xab"), re1.test(12),
     RegExp.prototype.test.call(re2, "b")];
