@@ -1030,7 +1030,11 @@ before it serves again), false on a development host, which keeps the generation
 
 A function is replaced only by a function with the same name and the same parameter and
 result types, names included. Thus a call that already runs in old code continues to call old
-code, and never receives a value of a changed type.
+code, and never receives a value of a changed type. A lambda is replaced the same way: its key is
+its function's name, its place among that function's lambdas of the same types, and its layout,
+captures included. A closure that an older generation made and still holds (a server's handler,
+a callback) runs its lambda's newest code at its next call (`runtime/live.c` gizlang_live_closure).
+A lambda whose captures or types changed is a new one: the closures made before keep the old code.
 
 ### WebSocket compression
 
