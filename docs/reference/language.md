@@ -77,9 +77,10 @@ export function main(): i64 { return ANSWER + 2; }
 
 ### Private fields
 
-A field with the name `_name` belongs to the module that declares its type. Other modules
-cannot read the field, make a value with it, or bind it in a match. Thus a module can give
-out values (capabilities, handles, validated data) that only its own functions can make.
+A field with the name `_name` belongs to the folder of the module that declares its type. The
+modules of that folder can read the field, make a value with it and bind it in a match. Modules
+of other folders and other packages cannot. Thus a module, or a folder of modules, can give out
+values (capabilities, handles, validated data) that only its own functions can make.
 
 ### Interfaces
 
