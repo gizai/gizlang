@@ -243,8 +243,8 @@ Hello, Zed.
 
 ## Check a program
 
-`giz check FILE` checks the types and effects of FILE. FILE is a `.giz` file, a
-`.gizgraph` file or a `package.json`. Then the command runs the tests of FILE and of each
+`giz check FILE...` checks the types and effects of each FILE. A FILE is a `.giz` file, a
+`.gizgraph` file or a `package.json`. `--json` takes one FILE. Then the command runs the tests of FILE and of each
 `X.test.giz` file beside its sources. It runs only the tests whose meaning changed since they
 passed.
 
