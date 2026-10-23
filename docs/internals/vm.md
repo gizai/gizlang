@@ -177,18 +177,18 @@ host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alterna
 
 | Program | VM ms | Reference ms | Ratio |
 | --- | --- | --- | --- |
-| callbacks.js | 123.0 | Bun 56.0 | 0.46 |
-| classes.js | 117.0 | Bun 42.0 | 0.36 |
-| closures.js | 169.0 | Bun 55.0 | 0.33 |
-| collections.js | 288.0 | Bun 159.0 | 0.55 |
-| json.js | 301.0 | Bun 97.0 | 0.32 |
-| strings.js | 215.0 | Bun 94.0 | 0.44 |
-| chaos.py | 409.0 | PyPy 323.0 | 0.79 |
-| deltablue.py | 670.0 | PyPy 576.0 | 0.86 |
-| go.py | 2019.0 | PyPy 2588.0 | 1.28 |
-| nqueens.py | 2545.0 | PyPy 1023.0 | 0.40 |
-| raytrace.py | 1212.0 | PyPy 325.0 | 0.27 |
-| richards.py | 1328.0 | PyPy 505.0 | 0.38 |
+| callbacks.js | 109.0 | Bun 55.0 | 0.50 |
+| classes.js | 118.0 | Bun 42.0 | 0.36 |
+| closures.js | 126.0 | Bun 57.0 | 0.45 |
+| collections.js | 282.0 | Bun 160.0 | 0.57 |
+| json.js | 307.0 | Bun 98.0 | 0.32 |
+| strings.js | 214.0 | Bun 95.0 | 0.44 |
+| chaos.py | 401.0 | PyPy 328.0 | 0.82 |
+| deltablue.py | 656.0 | PyPy 582.0 | 0.89 |
+| go.py | 2087.0 | PyPy 2619.0 | 1.25 |
+| nqueens.py | 2634.0 | PyPy 1032.0 | 0.39 |
+| raytrace.py | 1036.0 | PyPy 327.0 | 0.32 |
+| richards.py | 1261.0 | PyPy 501.0 | 0.40 |
 
 The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
 still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
@@ -196,7 +196,9 @@ attribute reads of many classes.
 
 A Python arithmetic site that saw ints and floats compiles three paths: the int op for two ints, the double op for
 two numbers, and the generic helper for anything else, so neither kind exits. The callbacks a native runs count as back
-edges of the interpreted loop that called it: a loop of 400 turns that maps 5000 rows compiles, and its map inlines.
+edges of the interpreted loop that called it: a loop of 400 turns that maps 5000 rows compiles, and its map inlines. Compiled
+code allocates objects, Python instances and closures from the current hole itself, and calls the allocator only when
+the hole is full.
 
 A named property read whose map the feedback saw is two loads: the map compare and the slot.
 
