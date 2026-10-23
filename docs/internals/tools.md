@@ -284,6 +284,9 @@ Behavior:
 - Document versions are signed LSP integers. Stale changes are ignored.
 - Only local `.giz` file URIs are admitted, with percent decoding and rejection of canonical-path collisions.
 - Checks stay synchronous. These operations are read-only, so they need no edit transaction.
+- Before it handles a message, the server reads every message that has already come. A change that a newer change of
+  the same document replaces, with no request between them, is not checked. A request that a later `$/cancelRequest`
+  names gets the error RequestCancelled (-32800).
 
 ### VS Code
 
