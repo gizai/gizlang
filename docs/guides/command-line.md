@@ -14,7 +14,8 @@ editor setup and the machine-readable output for AI agents.
 
 ## Before you start
 
-Run `giz help`. It prints the list of commands and exits with status 0. `giz` with no arguments does the same.
+Run `giz help`. It prints what Gizlang is, the ten commands you use first, examples and the docs address, and exits
+with status 0. `giz` with no arguments does the same, and `giz help --all` lists every command by group.
 
 ```sh
 giz help
@@ -22,15 +23,20 @@ giz help check
 ```
 
 ```text
-usage: giz COMMAND [ARGUMENT...]
+Gizlang 0.1.0: natively compiled TypeScript, with the whole stack built in.
 
-  giz run [--record LOG] [--replay LOG] FILE [ARGUMENT...]  Build FILE (cached) and run it with the arguments.
-  giz check [--json] FILE               Check FILE (`.giz`, `.gizgraph` or `package.json`).
+Usage: giz COMMAND [ARGUMENT...]
+
+Commands:
+  init [DIR]       Create a project (--template chat or todo for an app)
+  run FILE         Build and run a program (.giz, .ts, .js or .py)
   …
 ```
 
 - `giz help COMMAND` and `giz COMMAND --help` print the flags, examples and exit codes of one command.
-- An unknown command prints `unknown command NAME` on stderr and exits with status 2.
+- An unknown command prints `unknown command NAME` on stderr, with the command it is a typo of, and exits with status 2.
+  A program that does not exist (`giz run mian.giz`) is named as you typed it, with the file of its folder it is a typo
+  of, and exits with status 1.
 - `giz --version` (or `giz version`) prints the identity of the toolchain. `giz capabilities` gives it as JSON ([agents](#identify-the-toolchain)).
 - `source <(giz completion bash)` loads the bash completion.
 - `giz doc NAME` prints the docs of a module, a declaration or a command, for example `giz doc Json.get`.

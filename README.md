@@ -19,6 +19,15 @@ You already know the syntax. Gizlang compiles it through LLVM to one native exec
 backend is a library of the same toolchain, not another server to run. There is no `node_modules` folder, no Docker
 and no separate database.
 
+```sh
+npm install -g @gizai/cli
+giz init my-chat --template chat && cd my-chat
+giz run main.giz            # then open http://127.0.0.1:8080
+```
+
+The first `giz` command downloads the toolchain (about 190 MB). It runs on Linux x86-64; on Windows use WSL 2, and
+anywhere use the [Playground](https://gizstack.com/play). [Start](https://gizstack.com/docs/start) takes five minutes.
+
 ## A local AI app in two files
 
 <p align="center"><img src="docs/images/chat.png" alt="The chat app: asked to draw a red fox in the snow and film it running, the agent drew the picture and filmed the clip on the local GPU" width="820"></p>
