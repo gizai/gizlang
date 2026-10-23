@@ -1206,7 +1206,8 @@ static void release_channel(Gizlang_Context *context, Gizlang_TaskDefer *defer) 
         channel->drop(context, channel->items + slot * channel->size);
         if (channel->holds) gizlang_heap_release_hold(&channel->holds[slot]);
     }
-    free(channel->items); channel->items = NULL; channel->count = channel->reserved = 0;
+    /* A reused slot starts a new cell: its version counts that cell's stores only (Cell.version, Cell.wait). */
+    free(channel->items); channel->items = NULL; channel->count = channel->reserved = 0; channel->version = 0;
     free(channel->holds); channel->holds = NULL;
     channel->closed_ends &= ~(1ull << (channel->generation & 63)); channel->live = 0; channel->generation++; channel->waiters = NULL;
     if (channel->crossing) {
