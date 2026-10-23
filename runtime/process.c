@@ -422,7 +422,24 @@ static void gizlang_profile_if_asked(void){
 #else
 static void gizlang_profile_if_asked(void){}
 #endif
+/* A child that gizlang_io_spawn starts on Linux runs this executable first, as `gizlang:exec-child:PARENT PROGRAM
+ * ARGS...`: it takes the parent-death signal and becomes PROGRAM, and exec keeps the signal. So a child ends with the
+ * process that started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running
+ * for hours (2026-10-23). It runs before every other constructor (priority 101; glibc gives a constructor argc and argv):
+ * one of them set the file pool size in the environment the program got, another opened the program's replay log. */
+extern int gizlang_spawn_dies_with_parent;
+#if defined(__linux__) && defined(__GLIBC__)
+__attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
+    static const char mark[]="gizlang:exec-child:";
+    if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;
+    pid_t parent=(pid_t)strtol(argv[0]+sizeof mark-1,NULL,10);
+    if(prctl(PR_SET_PDEATHSIG,SIGTERM)||getppid()!=parent)_exit(1);
+    execvp(argv[1],argv+2);
+    fprintf(stderr,"gizlang: %s: %s\n",argv[1],strerror(errno));_exit(127);
+}
+#endif
 int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
+    gizlang_spawn_dies_with_parent=1;
     gizlang_limits_enter_if_asked();  /* before any of its code: nothing starts outside */
     /* GIZLANG_ISOLATE_CODE: the folder under its working directory the spawner wrote its loadable units to (the agent's
      * code mode: a JavaScript unit compiled outside), executable and read-only inside; none by default. */
@@ -519,6 +536,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
  * own World; a worker's lines reach stdout whole, in test order per worker.
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
+    gizlang_spawn_dies_with_parent=1;
     take_source_name();
     gizlang_function_compile_foreground=1;  /* a test waits on its kernels: no idle priority */
     const char *selection=argc>1?argv[1]:NULL;size_t selected=selection?strlen(selection):0;
