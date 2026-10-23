@@ -31,7 +31,7 @@ Your `.ts` files and npm packages compile with the same compiler: [TypeScript an
 | Pages and the App Router | Routes are data: `router` and typed targets |
 | React components | Typed component functions in TSX syntax |
 | Server actions | Actions: typed functions that forms, the API and agents call |
-| Hydration | None. Server HTML is the state; a 1.2 KB kernel adds interaction. |
+| Hydration | None. Server HTML is the state; a kernel of about 10 KB (compressed) adds interaction. |
 | An ORM (Prisma, Drizzle) | One record type for the table, the queries and the forms ([Model your data](model.md)) |
 | A realtime service | Live views that follow the database |
 | `next build && next start` | `giz build` and one process for each CPU |
