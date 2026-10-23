@@ -1644,6 +1644,9 @@ The output also gives the reason when it is known (expected and actual types, ar
 counts, a case that a match does not cover), the source line with a caret, and a hint for a
 probable name or a TypeScript habit.
 
+A module of a package is checked in its package. A module of the SDK (`sdk/format/html.giz`) is checked in the SDK,
+as the SDK build checks it.
+
 With `--json`, the command prints the JSON of the compiler. Each error has a code, the byte
 span and a `stable_id`. The `stable_id` is the graph entity, or in source the name of the
 enclosing declaration.
