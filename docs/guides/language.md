@@ -227,13 +227,13 @@ A test is a function with a name that starts with `test`. It has no parameters a
    ```
 
    ```text
-   0 cached, 2 run, 0 failed
+   ✓ cart.giz  2 passed
    ```
 
 3. Run the tests again:
 
    ```text
-   2 cached, 0 run, 0 failed
+   ✓ cart.giz  2 cached
    ```
 
    The runner records each pass. It runs a test again only when the code that the test uses changes.
@@ -241,12 +241,12 @@ A test is a function with a name that starts with `test`. It has no parameters a
 To see a failure, change `17` to `18` and run the tests:
 
 ```text
-fail testCartTotal R004
+✗ cart.giz  1 failed, 1 passed
+  ✗ testCartTotal  R004
     gizlang: R004 assertion failed
         at equal (gizlang:test) (actual = 17, expected = 18)
         at testCartTotal (cart.giz:43)
     gizlang: replay: function testReplayEqual(): void { equal(17.0, 18.0); }
-0 cached, 2 run, 1 failed
 ```
 
 - The failure shows the actual and expected values, and the line of the test.
@@ -784,7 +784,7 @@ giz test geometry.test.giz
 ```
 
 ```text
-0 cached, 1 run, 0 failed
+✓ geometry.test.giz  1 passed
 ```
 
 - Import a file of your project by a relative path: `"./geometry.giz"`.

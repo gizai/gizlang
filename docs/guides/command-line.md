@@ -279,24 +279,51 @@ For JSON diagnostics without tests, use `giz check --json FILE`
 
 ## Test a program
 
-A test is a function `testName(): void` with no parameters. It passes when it returns without
-a fault. The asserts are in `gizlang:test` (`equal`, `differ`, `check`, `includes`,
-`equalLines`, `equalItems`).
+A test is a function `testName(): void` with no parameters, or a vitest test. It passes when it returns without a
+fault. The asserts are in `gizlang:test` (`equal`, `differ`, `check`, `refute`, `includes`, `equalLines`,
+`equalItems`).
+
+A vitest or Bun test file runs as it is. `vitest` and `bun:test` are `gizlang:test`:
+
+```gizlang title="math.test.giz"
+import {describe, expect, test} from "vitest";
+
+function add(a: number, b: number): number { return a + b; }
+
+test("adds two numbers", () => {
+    expect(add(1, 2)).toBe(3);
+    expect(add(1, 2)).not.toBe(4);
+});
+
+describe("lists", () => {
+    it("holds its items", () => {
+        expect([1, 2, 3]).toHaveLength(3);
+        expect([1, 2, 3]).toContain(2);
+    });
+});
+```
+
+- `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` group. `.skip` leaves
+  one out. A group holds tests and groups only.
+- `expect(actual)` takes `toBe`, `toEqual`, `toStrictEqual`, `toHaveLength`, `toContain`, `toMatch` (a part of a
+  string), `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
+  `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeUndefined`, `toBeNull` and `toBeDefined`, each also after `.not`. Each is
+  the assertion of `gizlang:test` that says the same, so a failure shows the values.
 
 Run the tests of one file:
 
 ```sh
-giz test greet.test.giz
+giz test math.test.giz
 ```
 
 ```text
-0 cached, 1 run, 0 failed
+✓ math.test.giz  2 passed
 ```
 
 Run them again. A test that passed at the same meaning does not run again:
 
 ```text
-1 cached, 0 run, 0 failed
+✓ math.test.giz  2 cached
 ```
 
 The meaning of a test does not include names, comments or layout. Thus a rename or a comment
@@ -305,19 +332,28 @@ causes no test to run again.
 A failed assert shows the values, the line of the test, and a replay test:
 
 ```text
-fail testAdd R004
+✗ math.test.giz  1 failed, 1 passed
+  ✗ adds two numbers  R004
     gizlang: R004 assertion failed
-        at equal (gizlang:test) (actual = 4, expected = 5)
-        at testAdd (fail.test.giz:4)
-    gizlang: replay: function testReplayEqual(): void { equal(4, 5); }
-0 cached, 1 run, 1 failed
+        at equal (gizlang:test) (actual = 3, expected = 4)
+        at adds two numbers (math.test.giz:6)
+    gizlang: replay: function testReplayEqual(): void { equal(3.0, 4.0); }
 ```
 
 - `giz test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `giz test greet.giz` does not run
   `greet.test.giz`. Use `giz check greet.giz` to run both.
 - `giz test package.json` runs the tests of the package sources.
 - `giz test` with no argument runs every `*.test.giz` file under the current folder, outside
-  hidden folders and `node_modules`.
+  hidden folders and `node_modules`. With more than one file, the totals follow:
+
+  ```text
+   Test Files  1 failed | 2 passed (3)
+        Tests  1 failed | 5 passed | 2 cached (8)
+  ```
+
+- `giz test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
+  test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
+- In a terminal, the marks are in color and each file shows its time.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
   and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
 

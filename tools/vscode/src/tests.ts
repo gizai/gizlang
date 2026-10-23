@@ -2,13 +2,15 @@ import { spawn } from "child_process";
 import * as path from "path";
 import * as vscode from "vscode";
 
-// The Test Explorer: each `export function test...` of a `*.test.giz` file is a test. A run runs `giz test FILE` once for
-// each file; its output names each failed test (`fail NAME CODE`, then its indented trace) and ends with a summary
-// (`N cached, N run, N failed`), so every other test of the file passed.
+// The Test Explorer: each `export function test...` and each vitest `test("name", ...)` (or `it`) of a `*.test.giz`
+// file is a test. A run runs `giz test FILE` once for each file; its output is the file's line (`✓ FILE  N passed` or
+// `✗ FILE  N failed, ...`), then each failed test (`  ✗ NAME  CODE`, then its indented trace), so every other test of the
+// file passed.
 
 const TEST = /^export\s+(?:async\s+)?function\s+(test\w*)\s*\(/;
-const FAILED = /^fail (\S+)(?: (\S+))?$/;
-const SUMMARY = /^\d+ cached, \d+ run, \d+ failed$/;
+const VITEST = /^\s*(?:test|it)(?:\.only)?\(\s*(["'])(.*?)\1\s*,/;
+const FAILED = /^  ✗ (.+?)  (.*)$/;
+const SUMMARY = /^[✓✗] \S.*  /;
 const SITE = /\(([^():]+\.test\.giz):(\d+)\)/;
 
 export function registerTests(context: vscode.ExtensionContext, giz: () => string): void {
@@ -28,8 +30,10 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
     const children: vscode.TestItem[] = [];
     text.split("\n").forEach((line, index) => {
       const found = TEST.exec(line);
-      if (!found || !item.uri) return;
-      const test = controller.createTestItem(`${item.uri.toString()}#${found[1]}`, found[1], item.uri);
+      const named = VITEST.exec(line);
+      const label = found ? found[1] : named ? named[2] : undefined;
+      if (label === undefined || !item.uri) return;
+      const test = controller.createTestItem(`${item.uri.toString()}#${label}`, label, item.uri);
       test.range = new vscode.Range(index, 0, index, line.length);
       children.push(test);
     });

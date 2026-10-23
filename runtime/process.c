@@ -477,15 +477,16 @@ static void over(int signal_number) {
 }
 #endif
 /* One test in its own World, its output (prints and a fault's trace) caught
- * in CAUGHT and kept only for a failure. Its line, `ok|fail NAME FINGERPRINT
- * MILLISECONDS [reason]`, then the caught output as `| ` lines, go to OUT. */
+ * in CAUGHT and kept only for a failure. Its line, `ok|fail FINGERPRINT
+ * MILLISECONDS [reason]`, a tab and its NAME last (a vitest test's name has
+ * spaces), then the caught output as `| ` lines, go to OUT. */
 static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
 #ifndef _WIN32
-    over_length=snprintf(over_line,sizeof over_line,"fail %s %lld %d over %d s: split it\n",test->name,
-        (long long)test->fingerprint,TEST_MOST_SECONDS*1000,TEST_MOST_SECONDS);
+    over_length=snprintf(over_line,sizeof over_line,"fail %lld %d over %d s: split it\t%s\n",
+        (long long)test->fingerprint,TEST_MOST_SECONDS*1000,TEST_MOST_SECONDS,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
     over_out=fileno(out);test_began_ns=test_now_ns();test_compiled_ns=gizlang_function_compile_ns();
     signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
@@ -500,13 +501,13 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);dup2(saved_out,1);dup2(saved_err,2);close(saved_out);close(saved_err);
     long long ms=(long long)(end.tv_sec-start.tv_sec)*1000+(end.tv_nsec-start.tv_nsec)/1000000;
     const char *name=test->name;long long fingerprint=(long long)test->fingerprint;
-    /* `compile NAME MILLISECONDS`: the time the test waited on kernel compiles, which its limit left out. */
+    /* `compile MILLISECONDS`, a tab and NAME: the time the test waited on kernel compiles, which its limit left out. */
     const long long compiled=(long long)((gizlang_function_compile_ns()-compiled_before)/1000000);
-    if(compiled>0)fprintf(out,"compile %s %lld\n",name,compiled);
-    if(!status&&result&&!leaked){fprintf(out,"ok %s %lld %lld\n",name,fingerprint,ms);return 0;}
-    if(status)fprintf(out,"fail %s %lld %lld R%03d\n",name,fingerprint,ms,status);
-    else if(!result)fprintf(out,"fail %s %lld %lld false\n",name,fingerprint,ms);
-    else fprintf(out,"fail %s %lld %lld leaked %lld\n",name,fingerprint,ms,(long long)leaked);
+    if(compiled>0)fprintf(out,"compile %lld\t%s\n",compiled,name);
+    if(!status&&result&&!leaked){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
+    if(status)fprintf(out,"fail %lld %lld R%03d\t%s\n",fingerprint,ms,status,name);
+    else if(!result)fprintf(out,"fail %lld %lld false\t%s\n",fingerprint,ms,name);
+    else fprintf(out,"fail %lld %lld leaked %lld\t%s\n",fingerprint,ms,(long long)leaked,name);
     lseek(caught,0,SEEK_SET);FILE *text=fdopen(dup(caught),"r");char line[4096];int start_of_line=1;
     while(text&&fgets(line,sizeof line,text)){fprintf(out,"%s%s",start_of_line?"| ":"",line);start_of_line=strchr(line,'\n')!=NULL;}
     if(!start_of_line)fputc('\n',out);
