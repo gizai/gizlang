@@ -118,6 +118,7 @@ export type Todo = {
 
 ```html file="examples/todo/pages/index.ghtml"
 <script>
+import {Field, Check, Chip, controlId, describedBy} from "gizweb";
 import {Todo} from "../model.giz";
 
 let filter = "all" @url;
@@ -126,26 +127,33 @@ const todos = table<Todo>("id desc");
 
 <title>Todos ({todos.count(t => !t.done)} open)</title>
 <h1>Todos ({todos.count(t => !t.done)} open)</h1>
-<form create={todos}>
-  <input name="text" placeholder="What next?"/>
-  <button>Add</button>
+<form create={todos} class="ui-form">
+  <Field name="text" label="New todo" hint="">
+    <input id={controlId("text")} name="text" placeholder="What next?" aria-describedby={describedBy("text", false)}/>
+  </Field>
+  <button class="ui-button pri">Add</button>
 </form>
-<select value={filter}>
-  <option value="all">All</option>
-  <option value="open">Open</option>
-  <option value="done">Done</option>
-</select>
-<ul>
+<Field name="filter" label="Show" hint="">
+  <select id={controlId("filter")} value={filter} aria-describedby={describedBy("filter", false)}>
+    <option value="all">All</option>
+    <option value="open">Open</option>
+    <option value="done">Done</option>
+  </select>
+</Field>
+<ul class="todos">
   <li each={t of todos.where(t => filter === "all" || t.done === (filter === "done"))} key={t.id} class:done={t.done}>
-    <input type="checkbox" checked={t.done}/> {t.text}
-    <button onclick={todos.remove(t)}>Remove</button>
+    <Check label={t.text}><input type="checkbox" checked={t.done}/></Check>
+    <Chip if={t.done} label="Done" tone="ok"/>
+    <button class="ui-button ghost" onclick={todos.remove(t)}>Remove</button>
   </li>
 </ul>
-<button onclick={todos.removeWhere(t => t.done)}>Clear done</button>
-<p if={todos.length === 0}>Nothing to do.</p>
+<button class="ui-button" onclick={todos.removeWhere(t => t.done)}>Clear done</button>
+<p if={todos.length === 0} class="ui-muted">Nothing to do.</p>
 
 <style>
-  .done { text-decoration: line-through; }
+  .todos { list-style: none; padding: 0; }
+  .todos li { display: flex; align-items: center; gap: 8px; }
+  .done .ui-check span { text-decoration: line-through; }
 </style>
 ```
 
