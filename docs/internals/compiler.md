@@ -633,7 +633,8 @@ Agents and tools change a program by declaration, not by text offsets (`compiler
 `giz outline FILE` (or a `package.json`) prints each declaration on a line: its file and line, its
 signature and inferred effects, and its doc summary under it. `giz outline --json FILE` lists every
 declaration (`name`, `kind`, byte span, inferred `effects`, `doc`, `annotations`, fields, cases, parameters,
-result) and the source `hash`, for scripts.
+result), the source `hash` and `checked`, for scripts. A program that does not check still has an outline, for the
+editor; its `checked` is false, and `giz codec` refuses it.
 
 The pending 2026-10-12 source batch adds checked `files`, `symbols` and `bindings` metadata to
 the same outline:
