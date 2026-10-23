@@ -38,6 +38,7 @@ read. A test checks every example on these pages.
 | [Machine learning in SQL](guides/sql-ml.md) | Train, deploy and use models with SQL in GizDB |
 | [Compute](guides/compute.md) | Compute with tensors on the CPU and GPU, write kernels, take gradients |
 | [AI models](guides/ai.md) | Chat, make images and serve the OpenAI API by model name |
+| [Agents](guides/agent.md) | Build an agent: a model in a loop with typed tools, approvals, limits and reasoning effort |
 | [Storage](guides/storage.md) | Manage buckets, objects, keys and volumes |
 | [JavaScript and Python](guides/javascript-python.md) | Run JavaScript, TypeScript and Python programs on the VM |
 | [Your Giz account](guides/giz-account.md) | Use models, Drive, tables, Computers, Apps and Agents from the `giz` command |
