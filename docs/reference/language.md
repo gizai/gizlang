@@ -1165,6 +1165,21 @@ it runs:
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
   from huggingface.co (with `$HF_TOKEN`).
 
+### `gizlang:openai`
+
+- `modelApi(sys)` is the client of a model behind an OpenAI-compatible API: `$AI_URL` (OpenRouter when it is unset),
+  `$AI_API_KEY` and `$AI_MODEL`.
+- `stream(api, model, effort, messages, tools, answer, options)` starts a streamed completion; `pieces` reads its
+  server-sent events as `Chunk`s (text, reasoning, tool call fragments, usage). `complete` gives the whole answer.
+- `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
+  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm`, `gizai:agent`
+  and the OpenAI server of `gizai:serve` use these types.
+
+### `gizlang:signin`
+
+- The giz.ai sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
+  `gizApi(sys, base, pool)` the model API of the signed-in account, and `signedIn(sys)` whether there is one.
+
 ### `gizai:onnx`
 
 - `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml` model: linear models,
