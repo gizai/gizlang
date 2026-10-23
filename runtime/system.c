@@ -225,25 +225,16 @@ int64_t gizlang_native_work(int32_t *status,Gizlang_Context *context,Gizlang_Nat
  * it is armed again for the rest; past it, the pending wait is cancelled and
  * ends with UV_ETIMEDOUT. A busy connection so costs a clock read per wait
  * and a timer about once per timeout, not a timer per wait. */
-static int64_t monotonic_ms(void) {
-    struct timespec now;
-#ifdef CLOCK_MONOTONIC_COARSE
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-#else
-    clock_gettime(CLOCK_MONOTONIC, &now);
-#endif
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
 static void expired(void *user, Gizlang_IOResult result);
 static void arm(Stream *stream, int64_t delay) {
-    stream->due = monotonic_ms() + (delay > 0 ? delay : 0);
+    stream->due = gizlang_clock_ms() + (delay > 0 ? delay : 0);
     if (gizlang_services_timer(stream->timer_world, (uint64_t)(delay > 0 ? delay : 0), expired, stream, &stream->timer)) stream->timer = NULL;
 }
 static void expired(void *user, Gizlang_IOResult result) {
     Stream *stream = user; stream->timer = NULL;
     if (stream->closer) { gizlang_task_wake(stream->closer); return; }
     if (result.status || (!stream->waiting && !stream->reader) || stream->timeout <= 0) return;
-    int64_t left = stream->deadline - monotonic_ms();
+    int64_t left = stream->deadline - gizlang_clock_ms();
     if (left > 0) { arm(stream, left); return; }
     stream->timed_out = 1;
     if (stream->waiting) gizlang_io_cancel(stream->waiting); else gizlang_task_wake(stream->reader);
@@ -256,7 +247,7 @@ static void timed(Gizlang_Context *context, Stream *stream) {
         while (stream->timer) gizlang_task_settle(context);
         stream->closer = NULL;
     }
-    if (!stream->timer) { stream->timer_world = context->world_services; arm(stream, stream->deadline - monotonic_ms()); }
+    if (!stream->timer) { stream->timer_world = context->world_services; arm(stream, stream->deadline - gizlang_clock_ms()); }
 }
 static int32_t await_stream(Gizlang_Context *context, Stream *stream, Wait *wait, Gizlang_IOOp *operation) {
     if(stream->kind==FILE_STREAM||stream->kind==DIRECTORY){
@@ -267,7 +258,7 @@ static int32_t await_stream(Gizlang_Context *context, Stream *stream, Wait *wait
         return fault;
     }
     if (stream->timeout <= 0 || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM)) return await(context, wait, operation);
-    stream->deadline = monotonic_ms() + stream->timeout; stream->waiting = operation; stream->timed_out = 0;
+    stream->deadline = gizlang_clock_ms() + stream->timeout; stream->waiting = operation; stream->timed_out = 0;
     timed(context, stream);
     int32_t fault = await(context, wait, operation);
     stream->waiting = NULL;
@@ -761,7 +752,7 @@ static void ahead_take(void *user, int64_t count) {
         if (stream->ahead) { memcpy(stream->ahead, ahead_scratch, (size_t)count); stream->ahead_end = (size_t)count; stream->ahead_start = 0; }
         else stream->ended = UV_ENOMEM;
     } else if (count > 0) stream->ahead_end += (size_t)count; else stream->ended = count < 0 ? count : 1;
-    stream->active = monotonic_ms();
+    stream->active = gizlang_clock_ms();
     if (stream->reader) gizlang_task_wake(stream->reader);
     ready_push(stream);
 }
@@ -784,7 +775,7 @@ static int64_t ahead_wait(int32_t *status, Gizlang_Context *context, Stream *str
     while (stream->ahead_start == stream->ahead_end && !stream->ended) {
         if (stream->ahead_paused && ahead_resume(stream)) break;
         if (stream->timeout > 0) {
-            stream->deadline = monotonic_ms() + stream->timeout;
+            stream->deadline = gizlang_clock_ms() + stream->timeout;
             timed(context, stream);
         }
         stream->reader = gizlang_task_current(context);
@@ -1208,7 +1199,7 @@ static void ready_accepted(void *user, Gizlang_IOResult result) {
     int32_t status = 0; Stream *stream = create(NULL, &status, TCP_STREAM);
     if (!stream) gizlang_services_tcp_close(ready->world, tcp, dropped, NULL);
     else {
-        stream->tcp = tcp; stream->set = ready; stream->armed = 1; stream->active = monotonic_ms(); ready->members++;
+        stream->tcp = tcp; stream->set = ready; stream->armed = 1; stream->active = gizlang_clock_ms(); ready->members++;
         if (ahead_on(stream, ready->world)) stream->ended = UV_EIO;
         ready_push(stream);
     }
@@ -1225,7 +1216,7 @@ static void ready_tick(void *user, Gizlang_IOResult result) {
     Ready *ready = user; ready->timer = NULL;
     if (ready->closer) { gizlang_task_wake(ready->closer); return; }
     if (result.status) return;
-    int64_t limit = monotonic_ms() - ready->idle;
+    int64_t limit = gizlang_clock_ms() - ready->idle;
     for (uint32_t i = 0; i < stream_count; i++) {
         Stream *stream = streams[i];
         if (stream->set == ready && stream->kind != CHANNEL && stream->armed && !stream->queued && !stream->ended && stream->active < limit) { stream->ended = UV_ETIMEDOUT; ready_push(stream); }
@@ -1287,7 +1278,7 @@ int64_t gizlang_system_ready_watch(int32_t *status, Gizlang_Context *context, in
     if (error) return error;
     gizlang_task_undefer(&stream->defer);
     if (!stream->set) { stream->set = ready; ready->members++; }
-    stream->armed = 1; stream->active = monotonic_ms();
+    stream->armed = 1; stream->active = gizlang_clock_ms();
     ready_push(stream);
     return 0;
 }

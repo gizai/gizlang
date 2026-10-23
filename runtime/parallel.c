@@ -120,7 +120,6 @@ static void reclaim_waiting(void) {
 /* Run indexes until none is left or one faulted, on a stack whose limit is
  * FLOOR: the caller's own (a spawned task runs on a stack of its own, below
  * its thread's), or a pool thread's; the slice left goes back. */
-static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 /* ... or until UNTIL (monotonic ns; 0: none) has passed after an index, or, for
  * a pool thread, until a section is posted after JOINED (the generation it
  * joined at; NULL: the caller), counting the indexes it ran in RAN. */
@@ -139,7 +138,7 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
         int32_t status = work->run(&context, work->shared, index, work->cells + index * work->size);
         if (status) { int expected = 0; atomic_compare_exchange_strong(&work->status, &expected, status); break; }
         (*ran)++;
-        if (until && now_ns() >= until) break;
+        if (until && gizlang_clock_ns() >= until) break;
     }
     /* The slice it did not use, what it freed and what it shared go back. */
     gizlang_memory_settle((int64_t *)&context);
@@ -182,10 +181,10 @@ static void pool_loop(uint64_t seen) {
         if (!work) {
             if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen) {
                 pthread_mutex_unlock(&lock);
-                int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? now_ns() + SPIN_NS : 0;
+                int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? gizlang_clock_ns() + SPIN_NS : 0;
                 for (int turn = 1; until && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen; turn++) {
                     RELAX();
-                    if ((turn & 255) == 0 && now_ns() >= until) break;
+                    if ((turn & 255) == 0 && gizlang_clock_ns() >= until) break;
                 }
                 gizlang_memory_idle(0);
                 pthread_mutex_lock(&lock);
@@ -341,9 +340,9 @@ int64_t gizlang_task_stack_left(int32_t *status, Gizlang_Context *ctx) {
 }
 /* The caller's own indexes after work_on: what it ran and how long that took. */
 static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ran) {
-    int64_t start = now_ns(), before = *ran;
+    int64_t start = gizlang_clock_ns(), before = *ran;
     work_on(work, floor, until, NULL, ran);
-    return *ran > before ? now_ns() - start : 0;
+    return *ran > before ? gizlang_clock_ns() - start : 0;
 }
 int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
@@ -359,7 +358,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     if (alone || (each >= 0 && each * count < SERIAL_NS)) {
         /* Small by its last measure: on the caller, until twice that budget;
          * a section that turns out larger shares what is left. */
-        spent = caller_work(&work, ctx->stack_floor, alone ? 0 : now_ns() + 2 * SERIAL_NS, &ran);
+        spent = caller_work(&work, ctx->stack_floor, alone ? 0 : gizlang_clock_ns() + 2 * SERIAL_NS, &ran);
         alone = alone || atomic_load(&work.next) >= count || atomic_load(&work.status);
     }
     int place = -1;
@@ -381,7 +380,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
             if (!start_pool_thread(pool_main, (void *)(uintptr_t)generation)) break;
             pool++;
         }
-        int64_t start = now_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
+        int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
         atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
         work.wanted = threads - 1; posted[place] = &work; __atomic_store_n(&generation, generation + 1, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&wake);
@@ -391,7 +390,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
         /* No pool thread joins after this; wait for those that did. */
         work.wanted = 0; posted[place] = NULL;
         while (work.active > 0) pthread_cond_wait(&finished, &lock);
-        atomic_store_explicit(&section_end, now_ns(), memory_order_relaxed);
+        atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
         pthread_mutex_unlock(&lock);
     }
     if (ran > 0) {
