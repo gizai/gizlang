@@ -13,20 +13,20 @@ Every example on this page was compiled and run with the Gizlang toolchain. The 
 
 # Tutorial: your first Gizlang program
 
-In this tutorial, you write a small shopping cart program. It calculates a total and refuses a payment that is over a budget. Then you add tests.
+In this tutorial, you write a small shopping cart program. It calculates a total and refuses a payment that is over a
+budget. Then you add tests. You write TypeScript: Gizlang compiles it to a native program.
 
 ## Before you start
 
-You need the `giz` command. To get it, refer to the [installation guide](../start.md). To try a program without an installation, use the [Playground](https://gizstack.com/play).
+You need the `giz` command. To get it, refer to the [installation guide](../start.md). To try a program without an
+installation, use the [Playground](https://gizstack.com/play).
 
 ## Step 1: Hello, world
 
 Make a file with the name `hello.giz`:
 
 ```gizlang
-function main(): void {
-    print("Hello, Gizlang.");
-}
+console.log("Hello, Gizlang.");
 ```
 
 Run it:
@@ -39,25 +39,22 @@ giz hello.giz
 Hello, Gizlang.
 ```
 
-- `main` is the entry point.
-- `: void` tells that the function gives no result.
-- `print` writes a line to the console.
+- The statements at the top level of a file run in order, as in a TypeScript script.
+- `console.log` writes a line to the console.
 
 ## Step 2: A function and a type
 
 Make a file with the name `cart.giz`:
 
 ```gizlang
-type Item = { name: string; price: i64; qty: i64; };
+type Item = { name: string; price: number; qty: number };
 
-function lineTotal(item: Item): i64 {
+function lineTotal(item: Item): number {
     return item.price * item.qty;
 }
 
-function main(): void {
-    const pen: Item = { name: "pen", price: 3, qty: 2 };
-    print(pen.name + ": " + string(lineTotal(pen)));
-}
+const pen: Item = { name: "pen", price: 3, qty: 2 };
+console.log(`${pen.name}: ${lineTotal(pen)}`);
 ```
 
 ```sh
@@ -68,23 +65,23 @@ giz cart.giz
 pen: 6
 ```
 
-- `type Item = { ... }` declares a record. A record is a value with fixed fields.
-- `i64` is a 64-bit integer.
-- Each parameter and each result has a type.
-- `string(x)` converts a number to text. Gizlang does not convert types automatically. `"a" + 1` is a compile error.
+- `type Item = { ... }` declares an object type with fixed fields.
+- Each parameter and each result has a type. `number` is a number, as in TypeScript.
+- A template literal (`${x}`) converts a value to text. Gizlang does not convert types in other places:
+  `"a" + 1` is a compile error.
 
 ## Step 3: A list of items
 
-Replace `main` and add `cartTotal`:
+Add `cartTotal` and change the last two lines:
 
 ```gizlang
-type Item = { name: string; price: i64; qty: i64; };
+type Item = { name: string; price: number; qty: number };
 
-function lineTotal(item: Item): i64 {
+function lineTotal(item: Item): number {
     return item.price * item.qty;
 }
 
-function cartTotal(items: Vec<Item>): i64 {
+function cartTotal(items: Item[]): number {
     let sum = 0;
     for (const item of items) {
         sum += lineTotal(item);
@@ -92,35 +89,32 @@ function cartTotal(items: Vec<Item>): i64 {
     return sum;
 }
 
-function main(): void {
-    let items: Vec<Item> = [{ name: "pen", price: 3, qty: 2 }];
-    items.push({ name: "pad", price: 5, qty: 1 });
-    print(string(items.length) + " items, total " + string(cartTotal(items)));
-}
+const items: Item[] = [{ name: "pen", price: 3, qty: 2 }];
+items.push({ name: "pad", price: 5, qty: 1 });
+console.log(`${items.length} items, total ${cartTotal(items)}`);
 ```
 
 ```text
 2 items, total 11
 ```
 
-- `Vec<Item>` is a list of `Item` values. You can also write `Item[]`.
-- `let` declares a variable that you can change. `const` declares a value that you cannot change.
-- `items.push(x)` adds `x` to a `let` list in place.
+- `Item[]` is an array of `Item` values.
+- `let` declares a variable that you can change. `const` declares a name that you cannot assign again.
+- `items.push(x)` adds `x` to the array.
 
 ## Step 4: Errors
 
-A function that can fail says so in its signature: `throws` and the type of the error. Add a `checkout` function and a `report` function:
+A function fails with `throw`. The caller catches the error with `try` and `catch`. Add a `checkout` function and a
+`report` function:
 
 ```gizlang
-import {Result} from "gizlang:core";
+type Item = { name: string; price: number; qty: number };
 
-type Item = { name: string; price: i64; qty: i64; };
-
-function lineTotal(item: Item): i64 {
+function lineTotal(item: Item): number {
     return item.price * item.qty;
 }
 
-function cartTotal(items: Vec<Item>): i64 {
+function cartTotal(items: Item[]): number {
     let sum = 0;
     for (const item of items) {
         sum += lineTotal(item);
@@ -128,31 +122,29 @@ function cartTotal(items: Vec<Item>): i64 {
     return sum;
 }
 
-function checkout(items: Vec<Item>, budget: i64): i64 throws string {
+function checkout(items: Item[], budget: number): number {
     const total = cartTotal(items);
     if (total > budget) {
-        throw "over budget by " + string(total - budget);
+        throw new Error(`over budget by ${total - budget}`);
     }
     return budget - total;
 }
 
-function report(items: Vec<Item>, budget: i64): void {
+function report(items: Item[], budget: number): void {
     try {
         const left = checkout(items, budget);
-        print("paid, " + string(left) + " left");
-    } catch (message) {
-        print("refused: " + message);
+        console.log(`paid, ${left} left`);
+    } catch (e) {
+        console.log(`refused: ${e.message}`);
     }
 }
 
-function main(): void {
-    const items: Vec<Item> = [
-        { name: "pen", price: 3, qty: 2 },
-        { name: "pad", price: 5, qty: 1 },
-    ];
-    report(items, 20);
-    report(items, 10);
-}
+const items: Item[] = [
+    { name: "pen", price: 3, qty: 2 },
+    { name: "pad", price: 5, qty: 1 },
+];
+report(items, 20);
+report(items, 10);
 ```
 
 ```text output
@@ -160,27 +152,27 @@ paid, 9 left
 refused: over budget by 1
 ```
 
-- `: i64 throws string` means the function gives an `i64` or fails with a `string`. `throw` fails it.
-- A call gives the `i64`. When the call fails, the `try` block goes to its `catch`. A function that does not catch the failure must be a `throws` function itself, so the failure goes on to its caller.
-- Under the signature, the function returns a `Result<i64, string>`. A place that expects a `Result` takes it as it is, and `match` reads its cases. A `match` must write one arm for each case.
+- `throw new Error(text)` stops the function. The error goes to the nearest `catch`.
+- `e.message` is the text of the error.
+- The compiler knows which functions can throw. A function that throws and does not catch passes the error to its
+  caller.
 
 ## Step 5: Tests
 
 A test is a function with a name that starts with `test`. It has no parameters and the result `void`.
 
-1. Add the import of `gizlang:test` as line 2 of `cart.giz`, and two test functions at the end. The file is now:
+1. Add the import of `gizlang:test` as line 1 of `cart.giz`, and two test functions at the end. The file is now:
 
    ```gizlang
-   import {Result} from "gizlang:core";
    import * as Test from "gizlang:test";
 
-   type Item = { name: string; price: i64; qty: i64; };
+   type Item = { name: string; price: number; qty: number };
 
-   function lineTotal(item: Item): i64 {
+   function lineTotal(item: Item): number {
        return item.price * item.qty;
    }
 
-   function cartTotal(items: Vec<Item>): i64 {
+   function cartTotal(items: Item[]): number {
        let sum = 0;
        for (const item of items) {
            sum += lineTotal(item);
@@ -188,42 +180,43 @@ A test is a function with a name that starts with `test`. It has no parameters a
        return sum;
    }
 
-   function checkout(items: Vec<Item>, budget: i64): i64 throws string {
+   function checkout(items: Item[], budget: number): number {
        const total = cartTotal(items);
        if (total > budget) {
-           throw "over budget by " + string(total - budget);
+           throw new Error(`over budget by ${total - budget}`);
        }
        return budget - total;
    }
 
-   function report(items: Vec<Item>, budget: i64): void {
+   function report(items: Item[], budget: number): void {
        try {
            const left = checkout(items, budget);
-           print("paid, " + string(left) + " left");
-       } catch (message) {
-           print("refused: " + message);
+           console.log(`paid, ${left} left`);
+       } catch (e) {
+           console.log(`refused: ${e.message}`);
        }
    }
 
-   function main(): void {
-       const items: Vec<Item> = [
-           { name: "pen", price: 3, qty: 2 },
-           { name: "pad", price: 5, qty: 1 },
-       ];
-       report(items, 20);
-       report(items, 10);
-   }
+   const items: Item[] = [
+       { name: "pen", price: 3, qty: 2 },
+       { name: "pad", price: 5, qty: 1 },
+   ];
+   report(items, 20);
+   report(items, 10);
 
    function testCartTotal(): void {
-       const items: Vec<Item> = [{ name: "pen", price: 3, qty: 4 }, { name: "pad", price: 5, qty: 1 }];
+       const items: Item[] = [{ name: "pen", price: 3, qty: 4 }, { name: "pad", price: 5, qty: 1 }];
        Test.equal(cartTotal(items), 17);
    }
 
    function testCheckoutRefusesOverBudget(): void {
-       const items: Vec<Item> = [{ name: "pen", price: 3, qty: 2 }];
-       const refused: Result<i64, string> = Result.err("over budget by 2");
-       const answer: Result<i64, string> = checkout(items, 4);
-       Test.equal(answer, refused);
+       const items: Item[] = [{ name: "pen", price: 3, qty: 2 }];
+       try {
+           checkout(items, 4);
+           Test.check(false);
+       } catch (e) {
+           Test.equal(e.message, "over budget by 2");
+       }
    }
    ```
 
@@ -251,9 +244,9 @@ To see a failure, change `17` to `18` and run the tests:
 fail testCartTotal R004
     gizlang: R004 assertion failed
         at equal (gizlang:test) (actual = 17, expected = 18)
-        at testCartTotal (cart.giz:44)
-    gizlang: replay: function testReplayEqual(): void { equal(17, 18); }
-1 cached, 1 run, 1 failed
+        at testCartTotal (cart.giz:43)
+    gizlang: replay: function testReplayEqual(): void { equal(17.0, 18.0); }
+0 cached, 2 run, 1 failed
 ```
 
 - The failure shows the actual and expected values, and the line of the test.
@@ -266,9 +259,11 @@ Change `18` back to `17`.
 
 - `giz cart.giz` builds and runs the program.
 - `giz test cart.giz` runs the tests of the file.
-- `giz check cart.giz` checks the file for errors without a run of `main`. When the check passes, it also runs the tests that changed.
+- `giz check cart.giz` checks the file for errors and does not run it. When the check passes, it also runs the tests
+  that changed.
 
-You wrote a program with a record type, a list, a loop, error handling and tests. The tour that follows shows more of the language.
+You wrote a program with an object type, an array, a loop, error handling and tests. The tour that follows shows more
+of the language: fixed-size integers (`i64`, `u64`), `Vec`, and errors as values (`Result`) when you need them.
 
 ---
 
