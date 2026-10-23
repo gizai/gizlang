@@ -128,7 +128,7 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   `throw`, `instanceof` and the `arguments` array. A call of a frequent native (`builtins.giz` `nativeIntrinsic`: `toLowerCase`,
   `charCodeAt`, `indexOf`, `slice`, `Array.isArray` and others) seen at the site is the helper `H_NATIVE`: its plain
   case runs with no frame, else the native call. `===` against undefined, null, a boolean or an object, and of
-  `typeof` against a literal, compares the words. A `new` that is not inlined takes the generic call with its mark (`jitCall` constructs). No helper flushes the frame, so a function that holds them can still be inlined.
+  `typeof` against a literal, compares the words. A `new` that is not inlined takes the generic call with its mark (`jitCall` constructs). No helper flushes the frame, so a function that holds them can still be inlined. After each native call, compiled code reads the Gizlang status word: a run-time fault in the VM's own code (an index out of bounds) returns at once, so the fault is reported with its stack.
 - **Calls.** A call of a known function, or of one FuncInfo, enters its compiled code. A JavaScript call of a simple
   function with another count of arguments is entered or inlined the same way: a missing argument is undefined, an
   extra one is dropped. JavaScript parameter defaults run in the function's prologue, so a function with them is still
