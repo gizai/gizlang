@@ -142,9 +142,8 @@ void gizlang_heap_release_hold(Gizlang_HeapHold *);
 int32_t gizlang_heap_collect(Gizlang_Heap *,Gizlang_Context *,uint64_t *reclaimed);
 uint64_t gizlang_heap_live_objects(const Gizlang_Heap *);
 uint64_t gizlang_heap_live_bytes(const Gizlang_Heap *);
-/* Each live object's type and block bytes, in slot order (Memory.census), into at most LIMIT entries; the count. */
-typedef struct { const Gizlang_HeapType *type; uint64_t bytes; } Gizlang_HeapCensus;
-uint64_t gizlang_heap_census(const Gizlang_Heap *,Gizlang_HeapCensus *,uint64_t limit);
+/* EACH with each live object's type and block bytes, in slot order (Memory.census); it allocates nothing. */
+void gizlang_heap_visit(const Gizlang_Heap *,void (*each)(void *user,const Gizlang_HeapType *type,uint64_t bytes),void *user);
 #ifdef __cplusplus
 }
 #endif

@@ -72,6 +72,9 @@ Gizlang_WorldServices *gizlang_services_context(Gizlang_Context *);
 /* The heap of the World CONTEXT is the active call of, or NULL: what refs.c
  * reaches. services.c defines it natively and wasm.c on Wasm. */
 Gizlang_Heap *gizlang_services_heap(Gizlang_Context *);
+/* The census (Memory.census) of the context's World, TOP rows a part, through SINK, from static storage: what a
+ * memory-limit fault report prints after its stack, when the heap ran out (refs.c). One caller at a time. */
+void gizlang_memory_census_fault(Gizlang_Context *,int64_t top,int (*sink)(void *user,const char *bytes,size_t n),void *user);
 /* Memory operations bind through that exact context, not a per-language heap.
  * Every operation checks the object's exact schema (Gizlang_HeapType).
  * Ref load returns an independent immutable value snapshot: nested backing is
