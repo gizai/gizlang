@@ -383,7 +383,9 @@ static int32_t sync_filesystem(void *state) {
 #if defined(__linux__)
     return syncfs((int)(intptr_t)state)<0?-errno:0;
 #elif defined(_WIN32)
-    return _commit((int)(intptr_t)state)<0?-errno:0; /* FlushFileBuffers: no call flushes a whole volume without administrator rights */
+    /* No call flushes a whole volume without administrator rights; the CRT _commit failed on a directory (EBADF), and
+     * win32.c fsync counts a directory's journaled entries as durable. */
+    return fsync((int)(intptr_t)state)<0?-errno:0;
 #else
     sync();return 0;
 #endif
