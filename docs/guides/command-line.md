@@ -309,7 +309,7 @@ fail testAdd R004
 0 cached, 1 run, 1 failed
 ```
 
-- `giz test FILE` runs only the tests in FILE. `giz test greet.giz` does not run
+- `giz test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `giz test greet.giz` does not run
   `greet.test.giz`. Use `giz check greet.giz` to run both.
 - `giz test package.json` runs the tests of the package sources.
 - `giz test` with no argument runs every `*.test.giz` file under the current folder, outside
