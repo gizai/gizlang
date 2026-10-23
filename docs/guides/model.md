@@ -185,8 +185,9 @@ the highest level that does the job, and go down for one query, not for the whol
 | 5. Driver | One embedded SQLite file and no layer at all | `Sqlite.open(path)` and `db.query(sql, params)` |
 
 Level 1 keeps its records in the GizDB database that the app's own process serves: a folder, `data/db` for a
-`Pages.app`, with no server to start. Typed records need that in-process database today. A gizdb server, a PostgreSQL
-server or a SQLite file cannot hold them, so with DATABASE_URL set to one of these, `Pages.app` stops with a message
+`Pages.app`, with no server to start. With DATABASE_URL set to a gizdb or PostgreSQL server, the same records live
+there: the app reads and writes them by SQL, its pages follow their changes through a Relay, and it serves on one
+thread. A SQLite file cannot hold an app (it has no schema for the app's people), so `Pages.app` stops with a message
 that says so. Levels 2 to 5 reach the other engines.
 
 At level 1, the records of a Shape are read with a filter whose values are bound.
