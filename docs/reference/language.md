@@ -970,7 +970,10 @@ coefficient row of `parity`.
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
   AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `gizai:tensor`
+### `gizai:tensor/*`
+
+`gizai:tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
+`mma` (matrix-core products) and `reduce` (GPU reductions) are the other modules of the folder.
 
 A `Tensor` holds an n-dimensional array. The data is row-major `f32` `data` on the host, or a
 GPU buffer with empty `data`.
@@ -1071,7 +1074,7 @@ the module chooses threads, layouts, workgroup memory, barriers, bounds masks an
 the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
 ```gizlang
-import * as T from "gizai:tensor";
+import * as T from "gizai:tensor/core";
 import * as Tile from "gizai:tile/ir";
 import {run} from "gizai:tile/launch";
 
