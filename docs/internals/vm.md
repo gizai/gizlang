@@ -177,22 +177,26 @@ host's bench CPUs (`bench host any`, 2026-10-23), best of 3, the engines alterna
 
 | Program | VM ms | Reference ms | Ratio |
 | --- | --- | --- | --- |
-| callbacks.js | 263.6 | Bun 60.9 | 0.23 |
-| classes.js | 121.6 | Bun 45.2 | 0.37 |
-| closures.js | 206.7 | Bun 59.6 | 0.29 |
-| collections.js | 272.1 | Bun 169.4 | 0.62 |
-| json.js | 352.0 | Bun 102.3 | 0.29 |
-| strings.js | 227.6 | Bun 103.4 | 0.45 |
-| chaos.py | 423.6 | PyPy 336.7 | 0.79 |
-| deltablue.py | 677.3 | PyPy 598.6 | 0.88 |
-| go.py | 2095.6 | PyPy 2687.7 | 1.28 |
-| nqueens.py | 2578.1 | PyPy 1100.0 | 0.43 |
-| raytrace.py | 2488.5 | PyPy 330.8 | 0.13 |
-| richards.py | 1312.1 | PyPy 499.5 | 0.38 |
+| callbacks.js | 123.0 | Bun 56.0 | 0.46 |
+| classes.js | 117.0 | Bun 42.0 | 0.36 |
+| closures.js | 169.0 | Bun 55.0 | 0.33 |
+| collections.js | 288.0 | Bun 159.0 | 0.55 |
+| json.js | 301.0 | Bun 97.0 | 0.32 |
+| strings.js | 215.0 | Bun 94.0 | 0.44 |
+| chaos.py | 409.0 | PyPy 323.0 | 0.79 |
+| deltablue.py | 670.0 | PyPy 576.0 | 0.86 |
+| go.py | 2019.0 | PyPy 2588.0 | 1.28 |
+| nqueens.py | 2545.0 | PyPy 1023.0 | 0.40 |
+| raytrace.py | 1212.0 | PyPy 325.0 | 0.27 |
+| richards.py | 1328.0 | PyPy 505.0 | 0.38 |
 
 The micro programs run one hot loop the JIT compiles whole. The real programs spend their time where compiled code
 still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whose callee varies, object allocation and
 attribute reads of many classes.
+
+A Python arithmetic site that saw ints and floats compiles three paths: the int op for two ints, the double op for
+two numbers, and the generic helper for anything else, so neither kind exits. The callbacks a native runs count as back
+edges of the interpreted loop that called it: a loop of 400 turns that maps 5000 rows compiles, and its map inlines.
 
 A named property read whose map the feedback saw is two loads: the map compare and the slot.
 
