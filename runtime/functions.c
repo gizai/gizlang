@@ -64,10 +64,15 @@ static int hex_hash(const char *hash, size_t length) {
     for (size_t i = 0; i < length; i++) if (!((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f'))) return 0;
     return 1;
 }
-/* The units' folder of the CLI's store (tools/cli/common.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang,
- * else ~/.cache/gizlang. */
+/* The units' folder of the CLI's store (tools/cli/common.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang
+ * (LOCALAPPDATA/gizlang on Windows), else ~/.cache/gizlang. */
 static int units_folder(char *path) {
-    const char *cache = getenv("GIZLANG_CACHE"); const char *xdg = getenv("XDG_CACHE_HOME"); const char *home = getenv("HOME");
+    const char *cache = getenv("GIZLANG_CACHE"); const char *home = getenv("HOME");
+#ifdef _WIN32
+    const char *xdg = getenv("LOCALAPPDATA");  /* System.cacheFolder: LOCALAPPDATA/gizlang on Windows */
+#else
+    const char *xdg = getenv("XDG_CACHE_HOME");
+#endif
     int n;
     if (cache && *cache) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/functions", cache);
     else if (xdg && *xdg) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/gizlang/functions", xdg);
@@ -222,7 +227,7 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
     }
     close(output[0]);
     out[got] = 0;
-    char *end = strchr(out, '\n'); if (end) *end = 0;
+    char *end = strchr(out, '\n'); if (end) { *end = 0; if (end > out && end[-1] == '\r') end[-1] = 0; }
     int status = 0;
     if (!spawned) return 0;
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 0;
@@ -231,29 +236,40 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
 /* The `giz` beside this program, when the units it compiles are this program's: `giz function --toolchain` names their
  * toolchain, and this program defines gizlang_toolchain_KEY (tools/cli/build.giz kernelLoading). A release's bin/gizdb
  * run without the launcher (which sets GIZLANG_CLI) ran every new kernel shape on its interpreter. The path of this
- * program comes from /proc/self/exe (Linux) or _NSGetExecutablePath (macOS): a Windows program loads no unit. */
+ * program comes from /proc/self/exe (Linux), _NSGetExecutablePath (macOS) or GetModuleFileName (Windows: giz.exe). */
 static char sibling[FUNCTION_PATH_CAPACITY];
 static pthread_once_t sibling_once = PTHREAD_ONCE_INIT;
 static void find_sibling(void) {
-#if defined(__linux__) || defined(__APPLE__)
     char path[FUNCTION_PATH_CAPACITY];
+#ifdef _WIN32
+    wchar_t wide[FUNCTION_PATH_CAPACITY];
+    const DWORD length = GetModuleFileNameW(NULL, wide, FUNCTION_PATH_CAPACITY);
+    if (length == 0 || length >= FUNCTION_PATH_CAPACITY) return;
+    if (!WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof path - 8, NULL, NULL)) return;
+    char *slash = strrchr(path, '\\');
+    if (!slash) return;
+    memcpy(slash + 1, "giz.exe", 8);
+    if (access(path, 0) != 0) return;
+#else
 #ifdef __linux__
     const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
     if (n <= 0) return;
     path[n] = 0;
-#else
+#elif defined(__APPLE__)
     uint32_t size = sizeof path;
     if (_NSGetExecutablePath(path, &size) != 0) return;
+#else
+    return;
 #endif
     char *slash = strrchr(path, '/');
     if (!slash || (size_t)(slash - path) + 5 > sizeof path) return;
     memcpy(slash + 1, "giz", 4);
     if (access(path, X_OK) != 0) return;
+#endif
     char key[128], symbol[160];
     if (!run_cli(path, "--toolchain", "", 0, 0, key, sizeof key) || !key[0]) return;
     snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
     if (dlsym(RTLD_DEFAULT, symbol)) memcpy(sibling, path, sizeof path);
-#endif
 }
 /* The compiler of units: GIZLANG_CLI, else the `giz` beside this program (find_sibling); NULL when there is none. */
 static const char *unit_cli(void) {

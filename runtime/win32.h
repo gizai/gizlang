@@ -40,6 +40,13 @@
 static inline DWORD gizlang_win32_protection(int prot) {
     return (prot & PROT_WRITE) ? PAGE_READWRITE : (prot & PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
 }
+/* The runtime's mmap, madvise and dl* are these inline shims under their POSIX names; the functions of those names
+ * (win32.c) take the Linux flag values a Gizlang declaration passes (vm/heap.giz). */
+#define mmap gizlang_win32_mmap
+#define madvise gizlang_win32_madvise
+#define dlopen gizlang_win32_dlopen
+#define dlsym gizlang_win32_dlsym
+#define dlerror gizlang_win32_dlerror
 /* Anonymous memory only: the runtime maps no files. */
 static inline void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t offset) {
     (void)address; (void)flags; (void)offset;
@@ -162,7 +169,8 @@ int utimensat(int directory, const char *name, const struct timespec times[2], i
 int link(const char *from, const char *to);
 int statfs(const char *path, uint8_t *out);
 char *mkdtemp(char *pattern);
-struct dirent { char d_name[MAX_PATH * 3 + 1]; };
+/* glibc's layout up to d_name (d_type at 18, d_name at 19), which the SDK reads by offset (system.giz readDir). */
+struct dirent { uint64_t d_ino; int64_t d_off; unsigned short d_reclen; unsigned char d_type; char d_name[MAX_PATH * 3 + 1]; };
 typedef struct gizlang_win32_dir DIR;
 DIR *fdopendir(int fd);
 DIR *opendir(const char *path);
@@ -231,17 +239,24 @@ static inline int kill(int pid, int signal) {
 }
 
 /* dlfcn.h: a null path is the program itself, whose exports GetProcAddress searches (not every loaded module, as
- * POSIX's global namespace). */
+ * POSIX's global namespace). A DLL that lists imports from the program (gizlang_unit_import_*, tools/cli/functions.giz
+ * windowsImports) gets them bound at load from the program's exports, as an ELF unit binds to its host. */
 #define RTLD_LAZY 1
 #define RTLD_NOW 2
 #define RTLD_LOCAL 0
 #define RTLD_GLOBAL 0x100
-static inline void *dlopen(const char *path, int flags) {
-    (void)flags; return path ? (void *)LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH) : (void *)GetModuleHandleA(NULL);
+#define RTLD_DEFAULT NULL
+void *gizlang_win32_dlopen(const char *path, int flags);
+/* poll.h: WSAPoll on sockets; no descriptors and a timeout is a sleep (live.c, the VM's timers). */
+int poll(struct pollfd *fds, unsigned long count, int timeout);
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+static inline void *gizlang_win32_dlsym(void *library, const char *name) {
+    return (void *)GetProcAddress(library ? (HMODULE)library : GetModuleHandleA(NULL), name);
 }
-static inline void *dlsym(void *library, const char *name) { return (void *)GetProcAddress((HMODULE)library, name); }
 static inline int dlclose(void *library) { return library == (void *)GetModuleHandleA(NULL) || FreeLibrary((HMODULE)library) ? 0 : -1; }
-static inline char *dlerror(void) { static char text[64]; snprintf(text, sizeof text, "Windows error %lu", GetLastError()); return text; }
+char *gizlang_win32_dlerror(void);
 
 /* spawn.h: the subset the runtime uses (functions.c): standard input and output from descriptors, PATH
  * searched, the child given exactly its three standard handles. waitpid takes the pid of a child posix_spawnp made. */

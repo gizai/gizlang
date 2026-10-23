@@ -689,12 +689,14 @@ int32_t gizlang_fs_stage(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t
  * (compiler/checker.giz runtimeSymbol). */
 int32_t giz_posix_errno(void) { return errno; }
 void giz_posix_clear_errno(void) { errno = 0; }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
 static void posix_put32(uint8_t *out, int at, uint32_t value) { memcpy(out + at, &value, 4); }
 static void posix_put64(uint8_t *out, int at, uint64_t value) { memcpy(out + at, &value, 8); }
 static void posix_time(uint8_t *out, int at, struct timespec t) {
     posix_put64(out, at, (uint64_t)t.tv_sec); posix_put32(out, at + 8, (uint32_t)t.tv_nsec);
 }
+#endif
+#if defined(__APPLE__)
 /* ST in statx's layout: every basic field and the birth time (STATX_BASIC_STATS | STATX_BTIME). */
 static void posix_statx(const struct stat *st, uint8_t *out) {
     memset(out, 0, 256);
@@ -708,11 +710,23 @@ static void posix_statx(const struct stat *st, uint8_t *out) {
     posix_put32(out, 136, major(st->st_dev)); posix_put32(out, 140, minor(st->st_dev));
 }
 #endif
+#if defined(_WIN32)
+/* Windows' fields in statx's layout (win32.h struct stat): the write time stands for the access, change and birth
+ * times it does not keep, and the volume serial for the device. */
+static void posix_statx(const struct stat *st, uint8_t *out) {
+    memset(out, 0, 256);
+    posix_put32(out, 0, 0x7ffu); posix_put32(out, 4, 4096); posix_put32(out, 16, st->st_nlink);
+    uint16_t mode = (uint16_t)st->st_mode; memcpy(out + 28, &mode, 2);
+    posix_put64(out, 32, st->st_ino); posix_put64(out, 40, (uint64_t)st->st_size); posix_put64(out, 48, ((uint64_t)st->st_size + 511) / 512);
+    for (int at = 64; at <= 112; at += 16) posix_time(out, at, st->st_mtim);
+    posix_put32(out, 140, (uint32_t)st->st_dev);
+}
+#endif
 /* stat(2) of PATH, or lstat(2) when FOLLOW is 0, into OUT (256 bytes). */
 int32_t giz_posix_stat(const char *path, int32_t follow, uint8_t *out) {
 #if defined(__linux__)
     return statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(_WIN32)
     struct stat st;
     if (fstatat(AT_FDCWD, path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0) return -1;
     posix_statx(&st, out); return 0;
@@ -724,7 +738,7 @@ int32_t giz_posix_stat(const char *path, int32_t follow, uint8_t *out) {
 int32_t giz_posix_stat_fd(int32_t fd, uint8_t *out) {
 #if defined(__linux__)
     return statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(_WIN32)
     struct stat st;
     if (fstat(fd, &st) < 0) return -1;
     posix_statx(&st, out); return 0;
@@ -732,25 +746,28 @@ int32_t giz_posix_stat_fd(int32_t fd, uint8_t *out) {
     (void)fd; (void)out; errno = ENOSYS; return -1;
 #endif
 }
-/* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's differ. */
-#if defined(__APPLE__)
+/* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's and Windows' differ. Windows
+ * (win32.h) has no terminal, close-on-exec (no descriptor is inherited) or synchronous-write flags. */
+#if defined(__APPLE__) || defined(_WIN32)
 static int posix_native_flags(int32_t flags) {
     int out = flags & 3;
     if (flags & 0x40) out |= O_CREAT;
     if (flags & 0x80) out |= O_EXCL;
-    if (flags & 0x100) out |= O_NOCTTY;
     if (flags & 0x200) out |= O_TRUNC;
     if (flags & 0x400) out |= O_APPEND;
     if (flags & 0x800) out |= O_NONBLOCK;
     if (flags & 0x10000) out |= O_DIRECTORY;
     if (flags & 0x20000) out |= O_NOFOLLOW;
+#ifndef _WIN32
+    if (flags & 0x100) out |= O_NOCTTY;
     if (flags & 0x80000) out |= O_CLOEXEC;
     if ((flags & 0x101000) == 0x101000) out |= O_SYNC; else if (flags & 0x1000) out |= O_DSYNC;
+#endif
     return out;
 }
 #endif
 int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     return open(path, posix_native_flags(flags), mode);
 #else
     return open(path, flags, mode);
