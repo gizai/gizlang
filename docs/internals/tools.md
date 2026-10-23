@@ -109,7 +109,9 @@ Before the layout, `fmt` rewrites old spellings to the modern ones that the chec
 same (`Option.some(x)` to `x`, `x.unwrap()` to `x!`, `join(v, s)` to `v.join(s)`, string `+`
 chains to template strings, and unused imports removed;
 [COMPILER](compiler.md#modernize)). `--check` does not rewrite. It changes only the files it is given; the
-files of one program share each round's one check. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`,
+files of one program share each round's one check. A file whose bytes a check with the same compiler found modern is
+not checked again (a mark under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda
+head. A check takes no build slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`,
 `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`,
 `s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. A land needs no `fmt`: `wt.giz land` lays out the changed files
 that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
