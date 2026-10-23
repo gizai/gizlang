@@ -123,7 +123,10 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   overflow check, and a remainder or quotient of a dividend that is not negative by a constant needs no sign
   correction (below 2^32: two multiplies, Lemire's method).
 - **Code (`gen.giz`).** Linear-scan registers, x86-64. An unguarded result is computed in its own register; a guarded
-  one is written there after its last exit. Rare paths (a JavaScript double that holds an int) are out of line.
+  one is written there after its last exit. Rare paths (a JavaScript double that holds an int) are out of line. A
+  value across calls takes rbx or rbp. When it has more uses than twice the calls it crosses (a call on a branch that
+  only leads to exits does not count), it can take any other register instead: each call saves that register before
+  it and restores it after. Otherwise it lives in a spill slot.
 - **Generators.** A generator keeps its frame in a VALUES object and runs it on the VM stack at each resume. Its
   code compiles like a loop's: each place it resumes is an entry, and a yield is an exit that returns to the resume.
   A generator expression that `list`, `tuple`, `set`, `sum` or another built-in consumer takes at once (and no
