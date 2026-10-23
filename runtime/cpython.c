@@ -253,13 +253,15 @@ static int add_method(PyObject *t, const char *name, size_t n) {
     Py_DECREF(d);
     return r;
 }
-/* An instance of a forwarding mirror type gives its handle back, then is freed as its builtin base frees it. */
+/* An instance of a mirror type gives its handle back, then is freed as its base frees it. */
 static void m_dealloc(PyObject *o) {
     PyTypeObject *t = Py_TYPE(o);
     int64_t h = handle_of(o);
     if (h) { table_put(&proxies, h, 0); table_put(&handles, ADDR(o), 0); release_handle(h); }
-    extra_of((PyObject *)t)->solid->tp_dealloc(o);
-    Py_DECREF(t);
+    PyTypeObject *solid = extra_of((PyObject *)t)->solid;
+    solid->tp_dealloc(o);
+    /* A heap base's dealloc lets go of the instance's type itself (CPython's subtype_dealloc does the same). */
+    if (!(solid->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_DECREF(t);
 }
 /* The mirror type NAME of a gizlang class with BASES. It forwards to gizlang when its instances are laid out by a
  * builtin type (object, int, Exception, ...); a subclass of a CPython type (an extension's) keeps that type's slots. */
@@ -306,6 +308,9 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
             SLOT(Py_nb_and, m_and); SLOT(Py_nb_or, m_or); SLOT(Py_nb_xor, m_xor); SLOT(Py_nb_divmod, m_divmod);
         }
     }
+    /* Over a CPython base, an instance freed gives its handle back too: a stale one would name the next object made
+     * at that address. */
+    else SLOT(Py_tp_dealloc, m_dealloc);
 #undef SLOT
     slots[k].slot = 0; slots[k].pfunc = NULL;
     PyType_Spec spec = { strdup(name), 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
@@ -335,6 +340,8 @@ static PyObject *stand_in(int64_t h, uint32_t flags, PyObject *t, int solid, PyO
         PyTypeObject *b = is_mirror(t) ? extra_of(t)->solid : (PyTypeObject *)t;
         o = b->tp_new((PyTypeObject *)t, payload, NULL);
         if (o && b->tp_init(o, payload, NULL) < 0) Py_CLEAR(o);
+        /* An exception of a builtin type has no dealloc that would give its handle back: it stands alone. */
+        if (o && !is_mirror(t)) { release_handle(h); return o; }
     } else if (solid == 1 && is_mirror(t) && extra_of(t)->forwarding) {
         PyTypeObject *b = Py_TYPE(payload); PyObject *args = PyTuple_Pack(1, payload);
         o = b->tp_new((PyTypeObject *)t, args, NULL);
