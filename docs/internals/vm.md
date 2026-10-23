@@ -25,7 +25,7 @@ Flags go before the file:
 | `--exit-stress` | `--jit-eager`, and a guard exits at a random countdown |
 | `--gc-stress` | A collection at each slow allocation (each eighth one full); a dead object is poisoned, and each minor collection checks that no marked object holds an unmarked one |
 | `--rope-stress` | Each concatenation of two characters or more makes a rope, so a reader that skips `flat()` shows |
-| `--jit-trace` | Reports each compile and exit; the code memory goes to `gizvm-code.bin` |
+| `--jit-trace` | Reports each compile, with its code's address and size (the lines of a profiler's symbol map, such as perf's `/tmp/perf-PID.map`), and each exit; the code memory goes to `gizvm-code.bin` |
 | `--jit-mir` | Prints each graph before and after the optimizer |
 | `--vm-stats` | Counts compiled code's slow operations by opcode, native calls by id, the generic paths and the keys that take them; writes them to standard error at the end |
 | `--dump` | Prints the bytecode and stops |
