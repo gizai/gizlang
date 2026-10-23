@@ -8,6 +8,7 @@
 #include <winioctl.h>
 #include <winternl.h>
 #include <shellapi.h>
+#include <math.h>
 #include <stdarg.h>
 
 enum { WIDE_PATH = 32768 };  /* UTF-16 units of the longest \\?\ path */
@@ -335,6 +336,10 @@ ssize_t pread(int fd, void *data, size_t size, int64_t offset) {
     }
     return (ssize_t)read;
 }
+/* LLVM lowers round-half-even to these C23 calls, which the Windows C library lacks. The default rounding mode rounds
+ * half to even. */
+double roundeven(double x) { return nearbyint(x); }
+float roundevenf(float x) { return nearbyintf(x); }
 /* The lock is one byte far past any data, so it excludes other lockers without blocking reads and writes (a Windows
  * lock is mandatory on its range). It belongs to the handle, as flock's to the open file. */
 int flock(int fd, int operation) {
