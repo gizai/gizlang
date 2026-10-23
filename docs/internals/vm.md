@@ -211,7 +211,9 @@ still calls the runtime: callbacks of natives (`reduceRight`, `map`), calls whos
 attribute reads of many classes.
 
 A Python arithmetic site that saw ints and floats compiles three paths: the int op for two ints, the double op for
-two numbers, and the generic helper for anything else, so neither kind exits. The callbacks a native runs count as back
+two numbers, and the generic helper for anything else, so neither kind exits. A site whose left operand had one or
+two classes calls their operator method (`__sub__`), inlined when it fits, past the frame's registers. An exit in it
+keeps the operands, so its NotImplemented still tries the reflected method. The callbacks a native runs count as back
 edges of the interpreted loop that called it: a loop of 400 turns that maps 5000 rows compiles, and its map inlines. Compiled
 code allocates objects, Python instances and closures from the current hole itself, and calls the allocator only when
 the hole is full.
