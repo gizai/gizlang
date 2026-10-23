@@ -165,7 +165,8 @@ holds are invisible to it, so the VM roots them by hand. The VM's memory counts 
 - **Bulk loads.** Leaf objects (a Ref to bytes, a string or a column vector of scalars) are never walked, and old objects
   are not marked again (generations, above). A batch can run in `Memory.region`. In a database COPY, marking is about 3%
   of the CPU; the rest is Ref loads and stores that copy whole values.
-- **Weak references and finalizers** do not exist. Cycles of Refs are collected. Cycles of counted buffers cannot form: a
+- **Weak references and finalizers.** There are no finalizers. `Memory.weak(r)` gives a reference that does not keep
+  its value alive; `Memory.upgrade` gives the Ref while the value lives. Cycles of Refs are collected. Cycles of counted buffers cannot form: a
   buffer cannot point to itself without a Ref.
 - **Sanitizers.** `giz test` has no ASan, UBSan or TSan build. Stress collection is the default of `giz test`, and a
   bad edge fails with `-40207`.
