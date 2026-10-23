@@ -1636,24 +1636,43 @@ enclosing declaration.
   test costs nothing.
 - `--json` checks only. It does not run tests.
 
-The codes are the stable error vocabulary of the language. `compiler/layout.giz` defines them.
+The codes are the stable error vocabulary of the language. `compiler/layout.giz` defines them. An editor links each code
+to this table.
 
-| Code | Meaning |
-| --- | --- |
-| `E_PARSE`, `E_LEX` | Syntax, or invalid UTF-8 or token. |
-| `E_TYPE`, `E_CAST`, `E_FIELD`, `E_INFERENCE`, `E_GENERIC` | Type mismatch, conversion, field, inference, generic arity or bounds. |
-| `E_NAME`, `E_UNBOUND`, `E_DUPLICATE`, `E_SHADOW` | Name resolution. |
-| `E_BORROW`, `E_ESCAPE`, `E_IMMUTABLE` | Views, captures, assignment. |
-| `E_EFFECT`, `E_CONTRACT_EFFECT` | An effect goes past its declared row, or a contract has effects. |
-| `E_RETURN`, `E_MATCH` | Control flow, exhaustiveness. |
-| `E_PROTOCOL`, `E_METHOD` | Interface implementations, receiver functions. |
-| `E_MODULE`, `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | Imports, manifests, pins. |
-| `E_LITERAL`, `E_CONSTANT` | Literal ranges, constant initializers. |
-| `E_LIMIT`, `E_ENTRY`, `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Compiler limits, entry point, canonical graph input. |
-| `E_CONFLICT` | An edit request whose base is not the source that it was applied to. |
-| `E_DOC` | A doc comment tag that is unknown, repeated, or names no parameter. |
-| `E_INTERNAL` | A compiler fault with no code of its own. Report it with the source that causes it. |
-| `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. |
+| Code | Meaning | How to fix it |
+| --- | --- | --- |
+| `E_PARSE` | This token cannot appear here. | Look at the caret and the line before it: a missing `)`, `}` or `;`, or a TypeScript form that Gizlang does not have ([TYPESCRIPT](typescript.md)). |
+| `E_LEX` | Invalid UTF-8 or token. | Save the file as UTF-8 and remove the character at the caret. |
+| `E_TYPE` | Type mismatch. | The message gives the expected and the actual type. Convert the value (`string(n)`, `i64(x)`) or change the declared type. |
+| `E_CAST` | An invalid conversion. | Convert numbers with `i64(x)`, `u64(x)` or `f64(x)`; there is no `as` cast between unrelated types. |
+| `E_FIELD` | The record has no such field. | Check the spelling, or add the field to the type. |
+| `E_INFERENCE` | The type cannot be inferred here. | Annotate it: `let xs: Vec<string> = [];`. |
+| `E_GENERIC` | The generic arguments do not fit. | Pass as many type arguments as the declaration has, of types that meet its bounds. |
+| `E_NAME` | The name is reserved or cannot be used here. | Choose another name. |
+| `E_UNBOUND` | Unknown name. | Declare or import it; the hint names a near spelling when there is one. |
+| `E_DUPLICATE` | Declared twice. | Rename or remove one of the declarations. |
+| `E_SHADOW` | A local reuses a name already in scope. | Rename the inner local. |
+| `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
+| `E_ESCAPE` | A closure captures a view or a mutable local it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
+| `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. |
+| `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
+| `E_CONTRACT_EFFECT` | A `requires` or `ensures` has effects. | A contract may only compute and fail: move the call into the body. |
+| `E_RETURN` | A path does not return, or returns the wrong kind of value. | Return on every path, with the declared type. |
+| `E_MATCH` | A match does not have exactly one arm for each case. | Add the missing case, or remove the repeated one. |
+| `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
+| `E_METHOD` | No such receiver function, or it is declared wrongly. | Check the name and the receiver type: `export function Type.name(self: Type, ...)`. |
+| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang:http`). |
+| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or pin problem. | Fix `package.json`, then run `giz pin` to write the pins again. |
+| `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
+| `E_CONSTANT` | A module constant or annotation argument is not one literal. | Write the value as a number, bool, string or bytes literal, or compute it in a function. |
+| `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
+| `E_ENTRY` | An invalid entry point. | Declare `function main(sys: System): i64` (or `void`) in the file you run. |
+| `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Invalid canonical graph input, or a memory operation the target does not support. | These come from tools that write the graph. Report them with the input. |
+| `E_CONFLICT` | An edit request whose base is not the source it was applied to. | Read the file again and send the edit on its current text. |
+| `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
+| `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
+| `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
+
 
 ### Run-time faults
 
