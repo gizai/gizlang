@@ -992,6 +992,7 @@ typedef struct Channel {
     pthread_mutex_t lock;     /* crossing */
     struct Channel *free;     /* the next released slot of its table (new_channel) */
     uint64_t closed_ends;     /* bit g % 64: generation g was released at close (release_closed), not at its task's end */
+    uint64_t version;         /* values sent so far: a cell's stores (Task.Cell.version, gizlang_cell_wait) */
     Gizlang_IOOp *watch;      /* a Ready set's notice (gizlang_channel_watch), signalled at the next change */
 } Channel;
 /* Per thread, as each thread runs its own World (Task.thread). */
@@ -1101,9 +1102,9 @@ static int32_t wait_local(Gizlang_Context *context, Channel *channel, Waiter *se
     release_closed(context, channel);
     return status;
 }
-/* Park until the channel changes; 0, or the fault (11, 12 or 13). A
- * crossing channel is unlocked while parked and locked again after. */
-static int32_t wait_channel(Gizlang_Context *context, Channel *channel) {
+/* Park until the channel changes, or STOP (when given) is set by another wake of the task (gizlang_cell_wait's timer); 0,
+ * or the fault (11, 12 or 13). A crossing channel is unlocked while parked and locked again after. */
+static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, const int *stop) {
     Waiter self = {gizlang_task_current(context), channel->waiters, NULL, 1, 0, 0, 0};
     if (!channel->crossing) return wait_local(context, channel, &self, 0);
     Gizlang_Scheduler *scheduler = of(context);
@@ -1111,10 +1112,10 @@ static int32_t wait_channel(Gizlang_Context *context, Channel *channel) {
     channel->waiters = &self;
     pthread_mutex_unlock(&channel->lock);
     int32_t status = 0;
-    while (!self.fired && !status) status = park_task(scheduler, 1);
+    while (!self.fired && !status && !(stop && *stop)) status = park_task(scheduler, 1);
     if (!self.fired) {
-        /* Cancelled: leave the list and signal the operation closed ourselves
-         * unless a waker already did; it still points at this frame. */
+        /* Cancelled or stopped: leave the list and signal the operation closed
+         * ourselves unless a waker already did; it still points at this frame. */
         pthread_mutex_lock(&channel->lock);
         if (self.listed) {
             for (Waiter **link = &channel->waiters; *link; link = &(*link)->next) if (*link == &self) { *link = self.next; break; }
@@ -1126,6 +1127,7 @@ static int32_t wait_channel(Gizlang_Context *context, Channel *channel) {
     pthread_mutex_lock(&channel->lock);
     return status;
 }
+static int32_t wait_channel(Gizlang_Context *context, Channel *channel) { return wait_channel_until(context, channel, NULL); }
 static void release_channel(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
     Channel *channel = (Channel *)defer;
     if (channel->crossing) pthread_mutex_lock(&channel->lock);
@@ -1254,7 +1256,7 @@ int32_t gizlang_channel_send(Gizlang_Context *context, int64_t id, const char *k
     uint64_t slot = (channel->head + channel->count) % channel->capacity;
     memcpy(channel->items + slot * channel->size, value, (size_t)channel->size);
     if (channel->holds) gizlang_heap_hold(of(context)->heap, &channel->holds[slot], channel->managed, channel->items + slot * channel->size);
-    channel->count++; *sent = 1; wake_channel(channel);
+    channel->count++; channel->version++; *sent = 1; wake_channel(channel);
     unlock_channel(channel);
     if (replaced) { drop(context, replaced); free(replaced); }   /* the channel may be reused by now */
     return 0;
@@ -1274,6 +1276,35 @@ int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t 
     root->deferred = defer;
     unlock_channel(channel);
     return 1;
+}
+/* Task.Cell.version: the stores of cell ID so far (its initial value is the first). */
+int64_t gizlang_cell_version(int32_t *status, Gizlang_Context *context, int64_t id) {
+    (void)context; Channel *channel = channel_of(id, NULL, 0);
+    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
+}
+/* Task.Cell.wait: park until cell ID's version is not SEEN, it is closed, or MILLISECONDS pass; its version then. A
+ * store wakes the task from any thread (wake_channel), so a waiter takes no CPU and no poll interval delays it. */
+int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id, int64_t seen, int64_t milliseconds) {
+    Gizlang_Scheduler *scheduler = of(context);
+    Channel *channel = channel_of(id, NULL, 0);
+    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    uint32_t generation = channel->generation;
+    if (!scheduler || !channel->crossing || milliseconds <= 0 || !channel->open || (int64_t)channel->version != seen) {
+        int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
+    }
+    Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *timer = NULL;
+    if (gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
+        unlock_channel(channel); *status = GIZLANG_FAULT_TASK; return 0;
+    }
+    int32_t fault = 0;
+    while (!fault && !sleep.fired && channel->open && channel->generation == generation && (int64_t)channel->version == seen)
+        fault = wait_channel_until(context, channel, &sleep.fired);
+    int64_t version = (int64_t)channel->version; unlock_channel(channel);
+    /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
+    if (!sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+    if (fault) { *status = fault; return 0; }
+    return version;
 }
 int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *ready) {
     *ready = 0;
