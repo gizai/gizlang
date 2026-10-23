@@ -57,6 +57,7 @@ form: a refusal is answered with status 422 and the reason in `<output role="ale
 | Component | Capital first: `Card.ghtml` | `export type Props` from its `prop` lines, and `export function Card(_p: Props, children): Html` |
 | Library | Only `<template fn>` at the top level, any name | One function for each template; `export` makes it public |
 | Route | Lower case, `[` or `_` first: `index.ghtml`, `[slug].ghtml`, `_layout.ghtml` | `export function page(_p, children): Html` and `export const style`; see §7 |
+| Endpoint | A `.giz` file, lower case or `[` first: `api/notes.giz`, `api/[id].giz` | `export function handle(props: Pages.Props): Http.Response`: every method of its address; a write is one transaction |
 
 A file has at most one `<script>`, before the markup. Its statements are:
 
@@ -136,8 +137,6 @@ table is empty and a write is refused.
 `Pages.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
 secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
-`app.route(method, pattern, run)` adds a handler of the app's own (an API, a webhook), served before the pages with the thread's
-`Pages.Served` (its System, database and files).
 
 `tbl.grid()` is the table as HTML: a `<giz-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
 and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same
