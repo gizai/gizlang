@@ -51,6 +51,11 @@ first host in the slots file that has it, one where no person works when one has
 (`test_split`). When no host has them, it fails at once and names them. On a host that lacks one, the runner fails that
 case or suite with `needs CAP: not on this host`. A test never passes without a run.
 
+## Run time
+
+A suite runs at most 3600 s (`SUITE_MOST_SECONDS` in `tools/cli/test.giz`); past that the runner stops it and it fails with its name.
+A suite folder whose `budget` file holds a positive number of seconds gets that cap instead. `ci-execution` sets it to the timeout of its whole run.
+
 ## Rules
 
 - A change of behavior comes with its test in this folder.
