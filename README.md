@@ -43,8 +43,8 @@ client script and no build step.
 // choice of models. The models run on this computer, or come from your giz.ai account (`giz auth login`) or any
 // OpenAI-compatible API (AI_URL, AI_API_KEY). The page (pages/index.ghtml) writes a message as a row; Chat.serve runs
 // the agent and writes its answer as rows while it comes, and every open page shows them live.
-// The orb beside + talks: the agent hears the person and answers aloud, a sentence at a time, through the API's
-// speech models (LISTEN_MODEL, SPEAK_MODEL and SPEAK_VOICE).
+// The orb beside + talks: the agent hears the person (the speech-to-text model LISTEN_MODEL, on this computer by
+// default) and answers aloud, a sentence at a time, through the API's speech model (SPEAK_MODEL and SPEAK_VOICE).
 // Run: giz run main.giz, then open http://127.0.0.1:8080. With TLS_DOMAINS=chat.example.com set, it gets its
 // certificate and serves HTTPS with HTTP/2 and HTTP/3.
 import {System} from "gizlang:system";
