@@ -30,6 +30,30 @@ pages, and it passes the words and the actions to the components.
 | `two_factor` | A person's authenticator secret (base32), the digest of their backup code, whether two-factor sign-in is on and the last step used |
 | `group_roles` | A directory group of a connection, mapped to a team and a role |
 
+## Sign-in in one call
+
+`Auth.routes(site)` gives an app its sign-in pages. Push them into the app's routes:
+
+```ts
+const site: Auth.Site<Ctx> = {
+    prefix: "/auth", home: "/", origin: "https://notes.example", title: "Notes", password: false, secret,
+    store: (c) => c.db, sys: (c) => c.sys, shell: (c) => c.shell,
+    mail: (c, to, link) => send(c, to, "Your sign-in link", link),
+};
+routes.push(...Auth.routes(site));
+```
+
+- `GET /auth/sign-in` shows the `SignIn` panel. Without passwords it has one button, which mails a link.
+- `POST /auth/link` mails a one-use link to the address. A new address gets an account. The page says the same for any
+  address, so it does not tell who has an account.
+- `GET /auth/link?token=…` signs the person in, sets the session cookie and goes to `home`.
+- With `password: true`, `POST /auth/sign-in` checks the password, and the panel offers the link as a second button.
+- `POST /auth/sign-out` ends this session and clears the cookie.
+- `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
+
+The link starts with `origin`, never with the request's `Host`, which a client chooses. Call `Auth.install(db)` once
+before serving.
+
 ## Accounts and passwords
 
 - `Auth.signUp(sys, db, email, name, password, now)` makes an account. An empty password
@@ -195,6 +219,6 @@ of the app's pages.
 - The passkey browser script and a sign-in button for it.
 - The second page of two-factor sign-in, and a `SignIn` step for it.
 - Removing a person from a team when their group leaves the directory.
-- `Auth.wrap`, which would connect the routes of these rules to an app in one call. Until
-  then an app writes its own routes, as `tests/web/auth/run.giz` does.
+- Routes for passkeys, providers, teams and two-factor sign-in. `Auth.routes` covers the mailed link and the
+  password; an app writes the others with the functions below.
 - Moving an existing GizStack account store to this module. That is GizStack's migration.
