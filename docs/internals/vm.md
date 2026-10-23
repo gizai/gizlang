@@ -91,7 +91,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   `LOADSUPER`, which makes no super object while the global `super` is the builtin: its cache holds the instance's
   maps, the class named and the function found after it.
 - **When.** A function compiles after enough calls; a loop compiles at its header after enough turns (OSR) and is
-  entered from the running interpreter frame.
+  entered from the running interpreter frame. An OSR graph holds the outermost loop around its header: an edge out
+  of it exits, and the interpreter runs on, so the code after the loop (a script's next loop) compiles later with its
+  own feedback. That exit marks no site.
 - **Graph (MIR, `mir.giz`).** SSA over basic blocks, built from the bytecode and the inline-cache feedback. Types:
   Value, Int, F64, Bool, Obj, Word. Each instruction that can exit has a frame state: the interpreter frames (inlined
   ones too) and the SSA value of each live register. Calls to a known function are inlined up to depth 3; `new` of a
@@ -127,7 +129,7 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   takes its inline cache: the next map and a store), getters, setters, computed keys, `typeof`, `~`, template strings,
   `throw`, `instanceof` and the `arguments` array. A call of a frequent native (`builtins.giz` `nativeIntrinsic`: `toLowerCase`,
   `charCodeAt`, `indexOf`, `slice`, `Array.isArray` and others) seen at the site is the helper `H_NATIVE`: its plain
-  case runs with no frame, else the native call. `===` against undefined, null, a boolean or an object, and of
+  case runs with no frame, else the native call. An addition at a site that saw only strings is two kind guards and the concatenation. `===` against undefined, null, a boolean or an object, and of
   `typeof` against a literal, compares the words. A `new` that is not inlined takes the generic call with its mark (`jitCall` constructs). No helper flushes the frame, so a function that holds them can still be inlined. After each native call, compiled code reads the Gizlang status word: a run-time fault in the VM's own code (an index out of bounds) returns at once, so the fault is reported with its stack.
 - **Calls.** A call of a known function, or of one FuncInfo, enters its compiled code. A JavaScript call of a simple
   function with another count of arguments is entered or inlined the same way: a missing argument is undefined, an
