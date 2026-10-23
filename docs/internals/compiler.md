@@ -643,7 +643,7 @@ The pending 2026-10-12 source batch adds checked `files`, `symbols` and `binding
 the same outline:
 
 - `declarations`, hashes and transport byte spans keep their edit meaning.
-- Each symbol has a file-relative `location` and `name_location`.
+- Each symbol has a file-relative `location` and `name_location`; a function with a body has `body`, the place of its `{`.
 - Each binding names a symbol index and its file-relative use span.
 - Bindings follow nodes that the checker resolved and generic templates. They never follow
   matches of spelling.
