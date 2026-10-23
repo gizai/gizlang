@@ -1005,7 +1005,7 @@ GPU buffer with empty `data`.
 - `gizai:netops` has the network operations on these tensors, in the same placement and order rules:
   `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyLoss` and `crossEntropyGrad`,
   keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
-  and INT8-row forms that gizai:diffusion uses.
+  and INT8-row forms that gizai:parts/dit uses.
 
 GPU placement:
 
