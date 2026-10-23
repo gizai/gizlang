@@ -81,6 +81,8 @@ A field with the name `_name` belongs to the folder of the module that declares 
 modules of that folder can read the field, make a value with it and bind it in a match. Modules
 of other folders and other packages cannot. Thus a module, or a folder of modules, can give out
 values (capabilities, handles, validated data) that only its own functions can make.
+A spread (`{ ...x }`) copies every field of `x`, private fields too, from any folder: the copy is
+a value that the code already holds. A private field written beside it (`{ ...x, _f: v }`) is refused.
 
 ### Interfaces
 
