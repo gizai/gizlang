@@ -777,7 +777,10 @@ The toolchain release carries the Gizlang extension. Install it, and again after
 giz vscode
 ```
 
-This runs `code --install-extension` on the release's `share/gizlang/vscode/gizlang.vsix`.
+This runs `code --install-extension` on the release's `share/gizlang/vscode/gizlang.vsix`. It finds VS Code on `PATH`
+(`code`, `code-insiders`, `codium`) or in its standard install folder (`/Applications` on macOS, where a first install
+leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code it says how to install it on your system.
+With only `@gizai/cli` installed, `giz vscode` first installs the toolchain.
 
 It starts `giz lsp` and adds the Test Explorer, debugging (see [Debugging](#debugging)), the `giz` task type and the
 Run, Debug, Check and Test File commands. Set `gizlang.path` to your `giz` when it is not on `PATH`.
@@ -899,7 +902,7 @@ giz capabilities
 {"schema":"gizlang.capabilities.v1","toolchain":{"id":"c1b4eff5e7c7e66d","runtime":"164448871966e74d","mode":"source","releaseTarget":null,"revision":null,"moduleAbi":null},"operations":[{"command":"FILE.giz","usage":"giz FILE.giz ARG...       run FILE (also as #!/usr/bin/env giz)","available":true,"requiresPrivateSource":false},…],"safety":{…}}
 ```
 
-- `operations` lists each command with `available` and `requiresPrivateSource`.
+- `operations` lists each command with its `group` (as `help` shows it), `available` and `requiresPrivateSource`.
 - `safety` states the guarantees, for example: "check --json performs source diagnostics
   without tests or program execution".
 - The output grants no authority. Keep the same toolchain for all of an operation.
