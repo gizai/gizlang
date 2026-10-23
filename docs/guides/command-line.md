@@ -399,9 +399,10 @@ function twice(x: i64): i64 {
 `giz fmt` rewrites a `Result<T, E>` function as `T throws E` only when the function is not exported, because the
 callers of an exported function can be in other programs. `giz fmt --tree ROOT...` checks every program under the
 ROOTs (each package, and each `.giz` file outside a package) and rewrites each exported function that no program
-reads in another way. `--count` before the ROOTs lists these functions and their count, and changes nothing.
-`-- AREA...` after the ROOTs limits the rewrite to the files under the AREAs. If a program does not check, the
-command lists it and changes nothing.
+reads in another way: a call that keeps its `Result` ([LANGUAGE](../reference/language.md#errors)), or a local
+that holds the `Result` and goes on as an argument where a `Result` is due. `--count` before the ROOTs lists these
+functions and their count, and changes nothing. `-- AREA...` after the ROOTs limits the rewrite to the files under
+the AREAs. If a program does not check, the command lists it and changes nothing.
 
 ```sh
 giz fmt --tree --count . ../app
