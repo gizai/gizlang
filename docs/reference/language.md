@@ -1002,7 +1002,7 @@ GPU buffer with empty `data`.
   multiply-adds, it runs in row blocks on every core.
 - `matmulT(a, transposeA, b, transposeB)` reads either side transposed in place, with no copy.
 - Rows and layout: `take` and `addRows`, `slice`, `concat` and `permute`, `batchMatmul`.
-- `gizai:netops` has the network operations on these tensors, in the same placement and order rules:
+- `gizai:netops/*` has the network operations on these tensors, in the same placement and order rules:
   `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyLoss` and `crossEntropyGrad`,
   keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
   and INT8-row forms that gizai:parts/dit uses.
@@ -1064,7 +1064,7 @@ Random tensors come from keys, not from a hidden state:
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
 
-### `gizai:tile`
+### `gizai:tile/*`
 
 GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
@@ -1072,11 +1072,12 @@ the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#
 
 ```gizlang
 import * as T from "gizai:tensor";
-import * as Tile from "gizai:tile";
+import * as Tile from "gizai:tile/ir";
+import {run} from "gizai:tile/launch";
 
 /** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
 export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
-    return Tile.run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], (p: Tile.Program): void => {
+    return run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], (p: Tile.Program): void => {
         const i = p.id(0); const j = p.id(1);
         const A = p.read(a, [128, 32]); const B = p.read(b, [32, 128]);
         const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
@@ -1173,7 +1174,7 @@ it runs:
 - `stream(api, model, effort, messages, tools, answer, options)` starts a streamed completion; `pieces` reads its
   server-sent events as `Chunk`s (text, reasoning, tool call fragments, usage). `complete` gives the whole answer.
 - `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
-  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm`, `gizai:agent`
+  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm/*`, `gizai:agent`
   and the OpenAI server of `gizai:serve` use these types.
 
 ### `gizlang:signin`
@@ -1181,9 +1182,9 @@ it runs:
 - The giz.ai sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
   `gizApi(sys, base, pool)` the model API of the signed-in account, and `signedIn(sys)` whether there is one.
 
-### `gizai:onnx`
+### `gizai:onnx/*`
 
-- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml` model: linear models,
+- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml/*` model: linear models,
   summed or averaged tree ensembles, PCA and k-means. Other estimators are an error.
 - `decode(data)` is the model of an ONNX file with one ai.onnx.ml LinearRegressor, LinearClassifier,
   TreeEnsembleRegressor or TreeEnsembleClassifier. Its tree tests give the branch that ONNX Runtime gives after it
