@@ -29,6 +29,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZLANG_REGISTRY` | The package registry: a folder, or an HTTP or HTTPS URL. The default is `https://gizstack.com/packages`. | [Command line](../guides/command-line.md#registries) |
 | `GIZLANG_REGISTRY_TOKEN`, `GIZLANG_REGISTRY_ORG`, `GIZLANG_REGISTRY_VISIBILITY` | The bearer token, the organization and the visibility (`public` or `private`) of a remote publication. | [Command line](../guides/command-line.md#publish-a-package) |
 | `GIZLANG_TAILWIND` | The Tailwind compiler to run, instead of the pinned one that the cache fetches. | [Markup](ghtml.md) |
+| `GIZLANG_TESTDATA_PUBLIC` | The public store of the test data that `tests/data.lock` names. The default is the gizlang-testdata repository on GitHub. | [Command line](../guides/command-line.md) |
 | `GIZLANG_NODE_LIB` | The folder of Node's `lib/` for the VM, instead of the copy in the cache. | [VM](../internals/vm.md) |
 | `GIZLANG_CLANG` | The `clang` that compiles LLVM IR. The default is the one of the toolchain. | [Tools](../internals/tools.md) |
 | `GIZLANG_HOST_LLVM` | For a macOS release built on Linux: the folder of the host LLVM tools. | [Tools](../internals/tools.md) |
