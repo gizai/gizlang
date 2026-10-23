@@ -37,7 +37,7 @@ pages, and it passes the words and the actions to the components.
 ```ts
 const site: Auth.Site<Ctx> = {
     prefix: "/auth", home: "/", origin: "https://notes.example", title: "Notes", password: false, secret,
-    store: (c) => c.db, sys: (c) => c.sys, shell: (c) => c.shell,
+    db: (c) => c.db, sys: (c) => c.sys, shell: (c) => c.shell,
     mail: (c, to, link) => send(c, to, "Your sign-in link", link),
 };
 routes.push(...Auth.routes(site));
