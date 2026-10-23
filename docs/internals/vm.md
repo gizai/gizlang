@@ -100,8 +100,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
   drops, and the next compile embeds the access. The site is marked, so it exits once.
 - **Graph (MIR, `mir.giz`).** SSA over basic blocks, built from the bytecode and the inline-cache feedback. Types:
   Value, Int, F64, Bool, Obj, Word. Each instruction that can exit has a frame state: the interpreter frames (inlined
-  ones too) and the SSA value of each live register. Calls to a known function are inlined up to depth 3; `new` of a
-  known class inlines the constructor with the new object as `this`. A closure the code makes is a known function,
+  ones too) and the SSA value of each live register. Calls to a known function are inlined up to depth 6 within the
+  compile budget, and a function already on the chain (recursion) up to depth 3, as each level doubles its code; `new`
+  of a known class inlines the constructor with the new object as `this`. A closure the code makes is a known function,
   so a callback passed to an inlined function is inlined too. A call of `forEach`, `map`, `filter`, `some`, `every`,
   `find`, `findIndex`, `reduce` or `reduceRight` on an array inlines that method's JavaScript form (`jseval.giz`
   arrayInline, made and run once at the first such native call) in place of the native. A loop header has a phi only
