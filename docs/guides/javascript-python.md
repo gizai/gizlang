@@ -135,8 +135,12 @@ run` and `conformance cpython run`, each with `--engine` set to the VM).
 | --- | ---: | ---: | ---: |
 | test262, all | 53,616 | 29,975 | 55.9% |
 | test262 without `Temporal` and `ShadowRealm` | 46,908 | 29,974 | 63.9% |
-| CPython 3.15 `Lib/test`, all test cases | 16,923 | 6,912 | 40.8% |
-| CPython 3.15 `Lib/test`, cases that ran (not skipped) | 14,956 | 6,912 | 46.2% |
+| CPython 3.15 `Lib/test`, all test cases | 19,048 | 11,988 | 62.9% |
+| CPython 3.15 `Lib/test`, cases that ran (not skipped) | 17,244 | 11,988 | 69.5% |
+
+The CPython row is gizlang e688a82, a release build copied before the run, 6 jobs. A test's subprocesses run that
+build (`sys.executable` is a launcher of `--engine`). A module that runs out of its time counts its unreported tests
+as failed, so a loaded host lowers the number a little.
 
 ## Speed
 
