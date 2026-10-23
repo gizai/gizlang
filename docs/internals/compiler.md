@@ -381,6 +381,7 @@ connections there, one after the other, with the same requests, until the proces
 | `move PACKAGE.JSON` | The program is now this package. INCREMENTAL is 1 when its manifest is the one checked; else nothing is kept until the next open or edit. |
 | `edit RELATIVE-PATH` | The file under the package folder changed on disk. |
 | `emit OUTPUT` | Write the kept program's live IR to OUTPUT, the bytes that `--emit-live-package` writes. |
+| `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. After an edit, the program is checked whole first: the declarations an edit did not change keep the text of the open. |
 | `quit` | End. |
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
@@ -401,9 +402,10 @@ scratch, which every pass over the heap skips (`settle`). A unit key counts a no
 token that a lowering spelled is told by its bytes, not by its number (`units.giz` `place`). String constants are written
 in the order of their names. So the resident `emit` writes the same bytes as `--emit-live-package`.
 
-An emit changes the workspace. So a child process of the server runs it, on a copy-on-write copy of the workspace, and
-replies; the server keeps the checked program for the next edit. The emit request is `W_DELTA_AT` = -3
-(`RESIDENT_EMIT`).
+An emit or an outline changes the workspace. So a child process of the server runs it, on a copy-on-write copy of the
+workspace, and replies; the server keeps the checked program for the next edit. The emit request is `W_DELTA_AT` = -3
+(`RESIDENT_EMIT`), the outline -4 (`RESIDENT_OUTLINE`). An editor (`giz lsp`) asks its project's resident compiler for
+the outline, so hover, definitions and semantic tokens do not check the program again in a new process.
 
 The units a live generation does not emit are the ones that its `// gizlang-cached:` line lists. The lists are no source:
 `emit OUTPUT UNITS` names their file, and `--emit-live` reads it from `GIZLANG_LIVE_UNITS`. The driver puts them after
