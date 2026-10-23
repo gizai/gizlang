@@ -48,7 +48,7 @@ client script and no build step.
 import {System} from "gizlang:system";
 import * as Pages from "gizweb:pages";
 import * as Chat from "gizweb:chat";
-import * as Ai from "gizai:ai";
+import * as Studio from "gizai:studio";
 import * as Agent from "gizai:agent";
 import {site} from "./pages/.routes";
 
@@ -67,7 +67,7 @@ type Made = { file: string; };
 
 function main(sys: System): i64 {
     const app = Pages.app(sys, site, Chat.shapes());
-    const ai = Ai.studio(sys);
+    const ai = Studio.studio(sys);
     const draw = Agent.tool<Picture, Made>(
         "draw", (p: Picture): Made => ({ file: app.file(ai.image(p.prompt), "png") })
     );
