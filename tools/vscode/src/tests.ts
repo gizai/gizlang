@@ -2,13 +2,11 @@ import { spawn } from "child_process";
 import * as path from "path";
 import * as vscode from "vscode";
 
-// The Test Explorer: each `export function test...` and each vitest `test("name", ...)` (or `it`) of a `*.test.giz`
-// file is a test. A run runs `giz test FILE` once for each file; its output is the file's line (`✓ FILE  N passed` or
-// `✗ FILE  N failed, ...`), then each failed test (`  ✗ NAME  CODE`, then its indented trace), so every other test of the
-// file passed.
+// The Test Explorer: the tests of a `*.test.giz` file are its symbols whose detail is "test", the kind that the
+// compiler's outline gives through the language server. No second test rule lives here. A run runs `giz test FILE`
+// once for each file; its output is the file's line (`✓ FILE  N passed` or `✗ FILE  N failed, ...`), then each failed
+// test (`  ✗ NAME  CODE`, then its indented trace), so every other test of the file passed.
 
-const TEST = /^export\s+(?:async\s+)?function\s+(test\w*)\s*\(/;
-const VITEST = /^\s*(?:test|it)(?:\.only)?\(\s*(["'])(.*?)\1\s*,/;
 const FAILED = /^  ✗ (.+?)  (.*)$/;
 const SUMMARY = /^[✓✗] \S.*  /;
 const SITE = /\(([^():]+\.test\.giz):(\d+)\)/;
@@ -26,24 +24,21 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
     return item;
   }
 
-  function parse(item: vscode.TestItem, text: string): void {
-    const children: vscode.TestItem[] = [];
-    text.split("\n").forEach((line, index) => {
-      const found = TEST.exec(line);
-      const named = VITEST.exec(line);
-      const label = found ? found[1] : named ? named[2] : undefined;
-      if (label === undefined || !item.uri) return;
-      const test = controller.createTestItem(`${item.uri.toString()}#${label}`, label, item.uri);
-      test.range = new vscode.Range(index, 0, index, line.length);
-      children.push(test);
-    });
-    item.children.replace(children);
-  }
-
+  // A file's tests are read when it is expanded or run, not when the workspace opens: each read checks the file.
   async function load(uri: vscode.Uri): Promise<void> {
-    const open = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString());
-    const text = open ? open.getText() : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
-    parse(fileItem(uri), text);
+    const item = fileItem(uri);
+    const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[] | undefined>(
+      "vscode.executeDocumentSymbolProvider",
+      uri,
+    );
+    const children: vscode.TestItem[] = [];
+    for (const symbol of symbols ?? []) {
+      if (symbol.detail !== "test") continue;
+      const test = controller.createTestItem(`${uri.toString()}#${symbol.name}`, symbol.name, uri);
+      test.range = symbol.selectionRange;
+      children.push(test);
+    }
+    item.children.replace(children);
   }
 
   controller.resolveHandler = async (item) => {
@@ -51,17 +46,16 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
       if (item.uri) await load(item.uri);
       return;
     }
-    for (const uri of await vscode.workspace.findFiles("**/*.test.giz", "**/node_modules/**")) await load(uri);
+    for (const uri of await vscode.workspace.findFiles("**/*.test.giz", "**/node_modules/**")) fileItem(uri);
   };
 
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.test.giz");
   context.subscriptions.push(
     watcher,
-    watcher.onDidCreate((uri) => load(uri)),
-    watcher.onDidChange((uri) => load(uri)),
+    watcher.onDidCreate((uri) => fileItem(uri)),
     watcher.onDidDelete((uri) => controller.items.delete(uri.toString())),
-    vscode.workspace.onDidChangeTextDocument((change) => {
-      if (change.document.uri.fsPath.endsWith(".test.giz")) parse(fileItem(change.document.uri), change.document.getText());
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.uri.fsPath.endsWith(".test.giz")) load(doc.uri);
     }),
   );
 
