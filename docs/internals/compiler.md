@@ -316,7 +316,7 @@ imports a dependency (`package:module`).
 | Import | File |
 | --- | --- |
 | `gizdb`, `gizweb`, `gizfs` | `db/main.giz`, `web/main.giz`, `fs/main.giz`: the public facade. |
-| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai:tensor` is `ai/tensor.giz`. |
+| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai:tensor/core` is `ai/tensor/core.giz`. |
 
 - `gizlang:NAME` is only the standard library (the SDK). A dependency cannot take a library's name.
 

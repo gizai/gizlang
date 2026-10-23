@@ -160,7 +160,7 @@ section (only the last gap counts). If not, it sleeps immediately.
 - `body(start)` gives the `chunk` items from `start`. The last chunk is the remainder. A
   different length is fault R001.
 - Each thread copies its chunk into place, so no serial copy joins the parts.
-- `gizai:tensor` fuses and multiplies through it: `relu(a*b+c)` over 4M floats went from
+- `gizai:tensor/*` fuses and multiplies through it: `relu(a*b+c)` over 4M floats went from
   3.1 ms to 0.45 ms.
 - Its items own nothing: numbers, bools and records of them.
 
