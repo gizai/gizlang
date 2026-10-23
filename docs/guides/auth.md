@@ -63,7 +63,9 @@ before serving.
 - `Auth.linkFor(sys, db, email, purpose, now)` makes a one-use proof for `verify`, `login`
   or `reset`, and returns the raw value to send by mail. The database keeps its digest.
 - `Auth.verifyMailbox`, `Auth.signInWithLink` and `Auth.resetPassword` use a proof. A reset
-  also ends every session of the person.
+  also ends every session of the person, and it gives the person, to sign in.
+- `Auth.linkOpen(db, raw, purpose, now)` says whether a link is live without using it, for a
+  page that shows the form the link opens.
 - `Auth.insertPerson(db, person)` adds an account with the id it already has (an importer's
   principal id and its hash). The address is kept in lower case, and a taken one is refused.
 
