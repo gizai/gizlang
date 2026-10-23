@@ -75,6 +75,8 @@ before serving.
   Set it as the cookie named `Auth.COOKIE` (`__Host-s`).
 - `Auth.current(db, secret, request, now)` reads the cookie or a bearer token. It answers
   the person, or nothing for a session that is revoked, expired or signed out.
+  `Auth.personOf(db, secret, token, now)` answers the same for a token the app already has.
+  `Auth.personById(db, id)` reads a person by id. A new person's id is a random UUID.
 - `Auth.signOut(db, token, now)` ends this device. `Auth.signOutEverywhere(db, person, now)`
   ends all of them.
 - `Auth.devicesOf(db, person, now)` lists the open sessions, newest first. A row names its
