@@ -322,6 +322,19 @@ ssize_t pwrite(int fd, const void *data, size_t size, int64_t offset) {
     if (!WriteFile(file, data, size > 0x7fffffff ? 0x7fffffff : (DWORD)size, &written, &at)) return failed(GetLastError());
     return (ssize_t)written;
 }
+ssize_t pread(int fd, void *data, size_t size, int64_t offset) {
+    HANDLE file = handle_of(fd);
+    if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED at; memset(&at, 0, sizeof at);
+    at.Offset = (DWORD)offset; at.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+    DWORD read = 0;
+    if (!ReadFile(file, data, size > 0x7fffffff ? 0x7fffffff : (DWORD)size, &read, &at)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF) return 0;  /* POSIX pread past the end reads nothing */
+        return failed(error);
+    }
+    return (ssize_t)read;
+}
 /* The lock is one byte far past any data, so it excludes other lockers without blocking reads and writes (a Windows
  * lock is mandatory on its range). It belongs to the handle, as flock's to the open file. */
 int flock(int fd, int operation) {
