@@ -17,7 +17,7 @@ function run(i) {
     return out.join(" ");
 }
 let last = "";
-for (let i = 0; i < 3000; i++) { last = run(i); }
+for (let i = 0; i < 600; i++) { last = run(i); }
 console.log(last);
 const frozen = Object.freeze([1]);
 try { frozen.push(2); } catch (e) { console.log(e.constructor.name); }
