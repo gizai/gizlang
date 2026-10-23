@@ -104,6 +104,16 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 ### Tasks
 
 - The scheduler is in context word 3. It runs on the owner thread.
+- Tasks are cooperative: nothing preempts a task, and the compiler adds no yield points. A task runs until it suspends.
+  Between two suspension points it is the only code of its World that runs, so its World state needs no locks, and a
+  replay (`replay.c`) delivers wakes at the same points.
+- A task suspends at `Task.pause`, `Task.sleep`, `Task.join`, a channel send to a full channel or receive from an empty
+  one, `Cell.wait`, a stream read, write, connect or accept, a child process wait, and a file read or write that misses
+  the cache. GizDB follows (`Data.changed`) wait on a cell or a channel, so they suspend too.
+- A task holds its World's thread through computation, a call of a native function (SQLite, `Native.call`) and a
+  cached file read. Work that takes long goes to `Task.thread` (its own thread and World) or `Task.parallel`.
+- When a task held the thread for 100 ms or more while other tasks or I/O waited, the scheduler names it on stderr at
+  its next suspension (`task.c` held). A loop that never suspends is not named; its World stops.
 - Each task keeps its own root chain. While the task is suspended, the chain is parked in the
   heap, so collection traces every task.
 - Each task keeps its own stack floor: the end of its stack plus the reserve

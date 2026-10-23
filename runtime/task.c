@@ -10,6 +10,7 @@
 #include "value_layout.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -260,6 +261,7 @@ struct Gizlang_Scheduler {
      * ends: a long-running parent (a server loop) holds only live children. */
     Gizlang_Task **table; int64_t capacity, next_id;
     int64_t yields;  /* yields so far: where a recorded batch was delivered (replay.h) */
+    int64_t slice_at;  /* when the running task got the thread, in coarse ms (held) */
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
     /* Stacks of finished tasks kept for the next spawns (guard page
@@ -288,13 +290,23 @@ static size_t stack_bytes(void) {
     return value >= TASK_STACK_MIN_BYTES ? (size_t)value : (size_t)TASK_STACK_DEFAULT_BYTES;
 }
 
+/* A monotonic clock in ms that costs a few ns (the coarse clock ticks every few ms): read at each task switch. */
+static int64_t coarse_ms(void) {
+    struct timespec now;
+#ifdef CLOCK_MONOTONIC_COARSE
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &now);
+#endif
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 Gizlang_Scheduler *gizlang_scheduler_create(Gizlang_Services *services, Gizlang_WorldServices *world) {
     Gizlang_Scheduler *scheduler = calloc(1, sizeof(*scheduler));
     if (!scheduler) return NULL;
     scheduler->services = services; scheduler->world = world;
     scheduler->heap = gizlang_world_services_heap(world);
     scheduler->root.scheduler = scheduler; scheduler->root.state = TASK_RUNNING; scheduler->root.started = 1;
-    scheduler->current = &scheduler->root; scheduler->next_id = 1;
+    scheduler->current = &scheduler->root; scheduler->next_id = 1; scheduler->slice_at = coarse_ms();
     return scheduler;
 }
 
@@ -375,19 +387,31 @@ static void switch_to(Gizlang_Scheduler *scheduler, Gizlang_Task *next) {
 /* The current task has stopped running (parked, yielded or done): run others
  * and the I/O loop until it is resumed. A parked task that nothing can wake
  * any more is resumed as deadlocked. */
+/* Tasks are cooperative: nothing preempts one, so a task that runs this long without a suspension point while other
+ * work waits has delayed all of it (docs/internals/runtime.md, Tasks). The runtime names it on stderr. */
+#define HELD_REPORT_MS 100
+static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
+    if (now - scheduler->slice_at < HELD_REPORT_MS) return;
+    int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
+    if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
+    fprintf(stderr, "gizlang: task %lld held its thread for %lld ms while other tasks waited: a loop must suspend "
+        "(Task.pause, Task.sleep, a receive)\n", (long long)self->id, (long long)(now - scheduler->slice_at));
+}
 static void schedule(Gizlang_Scheduler *scheduler) {
-    Gizlang_Task *self = scheduler->current;
+    Gizlang_Task *self = scheduler->current; int64_t now = coarse_ms();
+    held(scheduler, self, now);
     for (;;) {
         Gizlang_Task *next = dequeue(scheduler);
-        if (next == self) { self->state = TASK_RUNNING; return; }
-        if (next) { switch_to(scheduler, next); return; }
+        if (next == self) { self->state = TASK_RUNNING; scheduler->slice_at = now; return; }
+        if (next) { scheduler->slice_at = now; switch_to(scheduler, next); return; }
         if (gizlang_replay_mode == GIZLANG_REPLAY_REPLAY) { if (gizlang_replay_deliver(scheduler, 0, 0, 1)) continue; }
         else if (gizlang_services_io_pending(scheduler->services, 0)) {
-            gizlang_replay_batch_begin(); gizlang_services_run(scheduler->services, 1); gizlang_replay_batch_end(0, 0); continue;
+            gizlang_replay_batch_begin(); gizlang_services_run(scheduler->services, 1); gizlang_replay_batch_end(0, 0);
+            now = coarse_ms(); continue;
         }
         /* Nothing is ready and no I/O is pending: every parked task waits on
          * another parked task. Wake one of them (this one when it waits). */
-        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; return; }
+        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; scheduler->slice_at = now; return; }
         Gizlang_Task *stuck = NULL;
         for (int64_t i = 0; i < scheduler->capacity && !stuck; i++)
             if (scheduler->table[i] && scheduler->table[i]->state == TASK_PARKED) stuck = scheduler->table[i];
