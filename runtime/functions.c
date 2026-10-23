@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include "win32.h"
 #define UNIT_SUFFIX "dll"
@@ -141,10 +142,39 @@ static int64_t cached_entry(const char *hash) {
     }
     return entry;
 }
+/* The wall time of the compiles that ended (ns), and the start of the compile that runs now (0: none), for
+ * gizlang_function_compile_ns. A test's time limit leaves this time out (runtime/process.c run_test). */
+static int64_t compiled_ns, compiling_since_ns;
+/* Set by a test runner: its background compiles run at normal priority, since its tests wait on them. */
+int gizlang_function_compile_foreground;
+static int64_t monotonic_ns(void) {
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+/* The wall time spent compiling units in this process so far, the running compile's included. Async-signal-safe. */
+int64_t gizlang_function_compile_ns(void) {
+    const int64_t since = __atomic_load_n(&compiling_since_ns, __ATOMIC_SEQ_CST);
+    const int64_t done = __atomic_load_n(&compiled_ns, __ATOMIC_SEQ_CST);
+    return since ? done + monotonic_ns() - since : done;
+}
+static int compile_unit_timed(char *path, const char *hash, const char *source, size_t length, int idle);
 /* `$GIZLANG_CLI function HASH` with SOURCE on its standard input: the unit's path on its first output line, else "".
  * IDLE (a compile in the background, gizlang_function_ready) runs it, and the compilers it starts, at the idle
- * priority: they use only CPU time the program leaves, so a database's queries do not wait for their own kernels. */
+ * priority: they use only CPU time the program leaves, so a database's queries do not wait for their own kernels. A
+ * test runner compiles at normal priority (gizlang_function_compile_foreground). One compile runs at a time per caller
+ * thread; the time counts once even when two overlap, which is rare (a load beside the background queue). */
 static int compile_unit(char *path, const char *hash, const char *source, size_t length, int idle) {
+    const int64_t began = monotonic_ns();
+    int64_t none = 0;
+    const int first = __atomic_compare_exchange_n(&compiling_since_ns, &none, began, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    const int made = compile_unit_timed(path, hash, source, length, idle && !gizlang_function_compile_foreground);
+    if (first) {
+        __atomic_fetch_add(&compiled_ns, monotonic_ns() - began, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&compiling_since_ns, 0, __ATOMIC_SEQ_CST);
+    }
+    return made;
+}
+static int compile_unit_timed(char *path, const char *hash, const char *source, size_t length, int idle) {
     const char *cli = getenv("GIZLANG_CLI");
     if (!cli || !*cli) return 0;
     int input[2], output[2];

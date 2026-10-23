@@ -463,8 +463,15 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
 #define TEST_MOST_SECONDS 10
 #ifndef _WIN32
 static char over_line[512];static int over_length,over_out=-1;
+/* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
+ * kernel compiles (gizlang_function_compile_ns), so it measures the test, not the compiler. */
+static int64_t test_began_ns,test_compiled_ns;
+static int64_t test_now_ns(void){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);return (int64_t)now.tv_sec*1000000000+now.tv_nsec;}
 static void over(int signal_number) {
     (void)signal_number;
+    const int64_t spent=test_now_ns()-test_began_ns-(gizlang_function_compile_ns()-test_compiled_ns);
+    const int64_t left=(int64_t)TEST_MOST_SECONDS*1000000000-spent;
+    if(left>0){alarm((unsigned)(left/1000000000+1));return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
 }
@@ -480,8 +487,10 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     over_length=snprintf(over_line,sizeof over_line,"fail %s %lld %d over %d s: split it\n",test->name,
         (long long)test->fingerprint,TEST_MOST_SECONDS*1000,TEST_MOST_SECONDS);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
-    over_out=fileno(out);signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
+    over_out=fileno(out);test_began_ns=test_now_ns();test_compiled_ns=gizlang_function_compile_ns();
+    signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
 #endif
+    const int64_t compiled_before=gizlang_function_compile_ns();
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
     int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked,0);
 #ifndef _WIN32
@@ -491,6 +500,9 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);dup2(saved_out,1);dup2(saved_err,2);close(saved_out);close(saved_err);
     long long ms=(long long)(end.tv_sec-start.tv_sec)*1000+(end.tv_nsec-start.tv_nsec)/1000000;
     const char *name=test->name;long long fingerprint=(long long)test->fingerprint;
+    /* `compile NAME MILLISECONDS`: the time the test waited on kernel compiles, which its limit left out. */
+    const long long compiled=(long long)((gizlang_function_compile_ns()-compiled_before)/1000000);
+    if(compiled>0)fprintf(out,"compile %s %lld\n",name,compiled);
     if(!status&&result&&!leaked){fprintf(out,"ok %s %lld %lld\n",name,fingerprint,ms);return 0;}
     if(status)fprintf(out,"fail %s %lld %lld R%03d\n",name,fingerprint,ms,status);
     else if(!result)fprintf(out,"fail %s %lld %lld false\n",name,fingerprint,ms);
@@ -507,6 +519,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
     take_source_name();
+    gizlang_function_compile_foreground=1;  /* a test waits on its kernels: no idle priority */
     const char *selection=argc>1?argv[1]:NULL;size_t selected=selection?strlen(selection):0;
     int32_t chosen[count>0?count:1];int32_t picked=0;
     for(int32_t i=0;i<count;i++)if(!selection||((size_t)i<selected&&selection[i]=='1'))chosen[picked++]=i;

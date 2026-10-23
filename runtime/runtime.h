@@ -89,6 +89,10 @@ void *gizlang_live_pin(void);
 void gizlang_live_publish(void *publication);
 /* Publish PUBLICATION only while EXPECTED is published; whether it was. */
 int gizlang_live_replace(void *expected, void *publication);
+/* runtime/functions.c: the wall time this process spent compiling kernel units (ns), and whether its background
+ * compiles run at normal priority (a test runner sets it). */
+int64_t gizlang_function_compile_ns(void);
+extern int gizlang_function_compile_foreground;
 /* Set by a deployed live host (runtime/live.c): a named state change that
  * would lose a field is refused (runtime/state.c), and this withdraws the
  * generation that asked for it. NULL elsewhere. */
