@@ -56,3 +56,32 @@ for i in range(10000):
     a[i % 6] = i & 255
     total += a[(i + 3) % 6]
 print(total)
+for code, vals in (("b", [-128, 127]), ("h", [-32768, 32767]), ("H", [65535]), ("i", [-2**31, 2**31 - 1]),
+                   ("I", [2**32 - 1]), ("l", [-2**40]), ("q", [2**62]), ("Q", [2**63]), ("f", [0.5, 3]),
+                   ("d", [-1e300, 2])):
+    x = array.array(code, [0] * len(vals))
+    for j, v in enumerate(vals):
+        x[j] = v
+    print(code, [x[j] for j in range(len(vals))], x.tolist() == [x[-len(vals) + j] for j in range(len(vals))])
+
+
+class Sub(array.array):
+    pass
+
+
+s = Sub('i', [1, 2, 3])
+s[0] = -9
+s.append(4)
+s[3] += 1
+print(s[0], s[3], len(s), s)
+w = array.array('i', [1, 2, 3])
+it = iter(w)
+print(next(it), type(it).__name__)
+w.append(4)
+print(list(it), list(it), sum(w))
+w.append(5)
+print(list(it))
+it = iter(w)
+next(it)
+f, args, index = it.__reduce__()
+print(f is iter, args[0] is w, index, list(iter(array.array('w', 'hi'))), list(array.array('Q', [2**63])))
