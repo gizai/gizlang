@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- `.giz` files show the Giz mark, and the extension has the Giz icon.
+- Go to Definition (Ctrl+click) reaches a constant of another module and a function of the standard library.
+
 ## 0.3.0
 
 - Debugging: F5 or Debug File builds the file with `giz build --debug` and runs it under gdb (`-i=dap`) or lldb-dap,
