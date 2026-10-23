@@ -1469,13 +1469,29 @@ typedef struct { int64_t first; int64_t second; } Gizlang_StreamPair;
 void gizlang_system_stream_pair(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_StreamPair *out) {
     out->first = 0; out->second = 0;
     if (!find(status, system, 1u << SYSTEM)) return;
-#ifdef _WIN32
-    out->first = UV_ENOSYS; return; /* a unix-domain pair (unix_open takes a CRT descriptor) is POSIX only */
-#else
     int fds[2];
+#ifdef _WIN32
+    /* One duplex named pipe: the first end overlapped, as libuv reads it; the second synchronous, so a child given it as
+     * standard input or output (SpawnOptions, Node's stdio pipes) reads and writes it as an ordinary file. */
+    static volatile LONG pairs;
+    wchar_t name[96];
+    swprintf(name, 96, L"\\\\.\\pipe\\gizlang-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&pairs));
+    HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, NULL);
+    if (server == INVALID_HANDLE_VALUE) { out->first = uv_translate_sys_error(GetLastError()); return; }
+    HANDLE client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (client == INVALID_HANDLE_VALUE) { out->first = uv_translate_sys_error(GetLastError()); CloseHandle(server); return; }
+    fds[0] = _open_osfhandle((intptr_t)server, 0); fds[1] = _open_osfhandle((intptr_t)client, 0);
+    if (fds[0] < 0 || fds[1] < 0) {
+        if (fds[0] < 0) CloseHandle(server); else _close(fds[0]);
+        if (fds[1] < 0) CloseHandle(client); else _close(fds[1]);
+        out->first = UV_EMFILE; return;
+    }
+#else
     // libuv sets close-on-exec on each OS (macOS has no SOCK_CLOEXEC).
     int made_pair = uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
     if (made_pair) { out->first = made_pair; return; }
+#endif
     Stream *made[2] = {NULL, NULL};
     for (int i = 0; i < 2; i++) {
         Stream *stream = create(context, status, TCP_STREAM);
@@ -1491,7 +1507,6 @@ void gizlang_system_stream_pair(int32_t *status, Gizlang_Context *context, int64
         made[i] = stream;
     }
     out->first = handle_of(made[0]); out->second = handle_of(made[1]);
-#endif
 }
 /* A connected TCP or unix-domain stream's socket as a descriptor of its own (a duplicate), for another thread of this
  * process to take (gizlang_system_adopt), and the stream closed. A stream in a Ready set, with a layer (TLS) or with

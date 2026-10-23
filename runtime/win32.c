@@ -9,7 +9,9 @@
 #include <winternl.h>
 #include <shellapi.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <time.h>
 
 enum { WIDE_PATH = 32768 };  /* UTF-16 units of the longest \\?\ path */
 
@@ -445,6 +447,10 @@ struct dirent *readdir(DIR *folder) {
     if (folder->done) return NULL;
     int n = WideCharToMultiByte(CP_UTF8, 0, folder->data.cFileName, -1, folder->entry.d_name, (int)sizeof folder->entry.d_name, NULL, NULL);
     if (n <= 0) folder->entry.d_name[0] = 0;
+    /* Linux's DT_LNK, DT_DIR and DT_REG. */
+    const DWORD attributes = folder->data.dwFileAttributes;
+    folder->entry.d_type = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && folder->data.dwReserved0 == IO_REPARSE_TAG_SYMLINK ? 10
+                         : (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;
     if (!FindNextFileW(folder->find, &folder->data)) {
         DWORD error = GetLastError();
         folder->done = 1;
@@ -591,4 +597,144 @@ pid_t waitpid(pid_t pid, int *status, int options) {
     if (status) *status = (int)code;
     return pid;
 }
+/* The Linux calls the VM declares (vm/heap.giz, loop.giz, jsdate.giz, pycapi.giz), with the Linux flag values it
+ * passes. Windows has no overcommit: committing the VM's 96 GiB of reserved ranges at once fails, so MAP_NORESERVE
+ * memory is reserved, and a page group is committed at its first touch (lazy_fault). */
+#undef mmap
+#undef madvise
+#undef dlopen
+#undef dlsym
+#undef dlerror
+enum { LINUX_PROT_WRITE = 2, LINUX_PROT_EXEC = 4, LINUX_MAP_FIXED = 0x10, LINUX_MAP_ANONYMOUS = 0x20,
+       LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_FIXED_NOREPLACE = 0x100000, LINUX_MADV_DONTNEED = 4, LAZY_RANGES = 64,
+       LAZY_COMMIT = 1 << 16 };
+static struct { uintptr_t low, high; } lazy[LAZY_RANGES];
+static volatile LONG lazy_count;
+static SRWLOCK lazy_lock = SRWLOCK_INIT;
+static LONG CALLBACK lazy_fault(EXCEPTION_POINTERS *info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t at = (uintptr_t)info->ExceptionRecord->ExceptionInformation[1];
+    LONG count = lazy_count;
+    for (LONG i = 0; i < count; i++) {
+        if (at < lazy[i].low || at >= lazy[i].high) continue;
+        uintptr_t from = at & ~(uintptr_t)(LAZY_COMMIT - 1), to = from + LAZY_COMMIT;
+        if (from < lazy[i].low) from = lazy[i].low;
+        if (to > lazy[i].high) to = lazy[i].high;
+        return VirtualAlloc((void *)from, to - from, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                               : EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t offset) {
+    (void)offset;
+    if (!(flags & LINUX_MAP_ANONYMOUS) || fd != -1) { errno = ENODEV; return (void *)-1; }  /* memfd_create has none */
+    int fixed = (flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) != 0;
+    DWORD protection = (prot & LINUX_PROT_EXEC) ? PAGE_EXECUTE_READWRITE : (prot & LINUX_PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+    int deferred = (flags & LINUX_MAP_NORESERVE) && protection == PAGE_READWRITE;
+    void *at = VirtualAlloc(address, length, deferred ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT, deferred ? PAGE_NOACCESS : protection);
+    if (!at && address && !fixed) at = VirtualAlloc(NULL, length, deferred ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT, deferred ? PAGE_NOACCESS : protection);
+    if (!at) { errno = (fixed && address) ? EEXIST : ENOMEM; return (void *)-1; }
+    if (deferred) {
+        AcquireSRWLockExclusive(&lazy_lock);
+        LONG count = lazy_count;
+        if (count == LAZY_RANGES) { ReleaseSRWLockExclusive(&lazy_lock); VirtualFree(at, 0, MEM_RELEASE); errno = ENOMEM; return (void *)-1; }
+        if (count == 0) AddVectoredExceptionHandler(1, lazy_fault);
+        lazy[count].low = (uintptr_t)at; lazy[count].high = (uintptr_t)at + length;
+        InterlockedExchange(&lazy_count, count + 1);
+        ReleaseSRWLockExclusive(&lazy_lock);
+    }
+    return at;
+}
+/* MADV_DONTNEED: the pages go back to the system and read as zero after. In a deferred range they are decommitted
+ * (the next touch commits zero pages); elsewhere they are decommitted and committed again. */
+int madvise(void *address, size_t length, int advice) {
+    if (advice != LINUX_MADV_DONTNEED) return 0;
+    uintptr_t at = (uintptr_t)address;
+    for (LONG i = 0; i < lazy_count; i++) {
+        if (at >= lazy[i].low && at < lazy[i].high) return VirtualFree(address, length, MEM_DECOMMIT) ? 0 : (errno = EINVAL, -1);
+    }
+    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, PAGE_READWRITE)) { errno = EINVAL; return -1; }
+    return 0;
+}
+/* No memory file: the VM runs without its JIT on Windows (vm/cli.giz), and so makes no code memory. */
+int memfd_create(const char *name, unsigned flags) { (void)name; (void)flags; errno = ENOSYS; return -1; }
+int *__errno_location(void) { return _errno(); }
+/* A Linux ucontext_t's general registers as the VM's conservative scan reads them (vm/heap.giz: 23 words from offset
+ * 40, rsp at 160): Win64's callee-saved registers, the caller's rsp, and zero in the rest. A leaf with no stack use. */
+__asm__(".globl getcontext\n"
+        "getcontext:\n"
+        "\tmovq %rbx, 40(%rcx)\n\tmovq %rbp, 48(%rcx)\n\tmovq %rdi, 56(%rcx)\n\tmovq %rsi, 64(%rcx)\n"
+        "\tmovq %r12, 72(%rcx)\n\tmovq %r13, 80(%rcx)\n\tmovq %r14, 88(%rcx)\n\tmovq %r15, 96(%rcx)\n"
+        "\tmovq $0, 104(%rcx)\n\tmovq $0, 112(%rcx)\n\tmovq $0, 120(%rcx)\n\tmovq $0, 128(%rcx)\n"
+        "\tmovq $0, 136(%rcx)\n\tmovq $0, 144(%rcx)\n\tmovq $0, 152(%rcx)\n"
+        "\tleaq 8(%rsp), %rax\n\tmovq %rax, 160(%rcx)\n"
+        "\tmovq $0, 168(%rcx)\n\tmovq $0, 176(%rcx)\n\tmovq $0, 184(%rcx)\n\tmovq $0, 192(%rcx)\n"
+        "\tmovq $0, 200(%rcx)\n\tmovq $0, 208(%rcx)\n\tmovq $0, 216(%rcx)\n"
+        "\txorl %eax, %eax\n\tret\n");
+/* The calling thread's stack range, which winpthreads' pthread_attr_getstack then reads. */
+int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
+    (void)thread;
+    ULONG_PTR low, high; GetCurrentThreadStackLimits(&low, &high);
+    if (pthread_attr_init(attr) != 0) return EINVAL;
+    return pthread_attr_setstack(attr, (void *)low, (size_t)(high - low));
+}
+unsigned long getauxval(unsigned long type) { (void)type; return 0; }
+int getrlimit(int resource, void *limit) { (void)resource; (void)limit; errno = ENOSYS; return -1; }
+/* A glibc struct tm: nine ints, tm_gmtoff (long) at 40 and tm_zone (char *) at 48 (vm/jsdate.giz localAt). */
+void *localtime_r(const time_t *time, void *out) {
+    struct tm *made = localtime(time);  /* UCRT keeps the result per thread */
+    if (!made) return NULL;
+    struct tm local = *made;
+    memcpy(out, &local, 9 * sizeof(int));
+    int64_t offset = (int64_t)_mkgmtime(&local) - (int64_t)*time;
+    memcpy((char *)out + 40, &offset, 8);
+    const char *zone = _tzname[local.tm_isdst > 0];
+    memcpy((char *)out + 48, &zone, 8);
+    return out;
+}
+/* open with Linux flags (vm/heap.giz), as the SDK passes them (fs.c giz_posix_open); the runtime's own calls reach
+ * gizlang_win32_openat through win32.h. */
+#undef open
+int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode);
+int open(const char *path, int flags, ...) {
+    va_list rest; va_start(rest, flags); int mode = va_arg(rest, int); va_end(rest);
+    return giz_posix_open(path, flags, mode);
+}
+int poll(struct pollfd *fds, unsigned long count, int timeout) {
+    if (count == 0) { Sleep(timeout < 0 ? INFINITE : (DWORD)timeout); return 0; }
+    return WSAPoll(fds, count, timeout);
+}
+static __thread char dl_error[512];
+char *gizlang_win32_dlerror(void) { return dl_error; }
+/* PATH loaded, and its imports from the program bound: each name in gizlang_unit_import_names to its slot, the
+ * pointer that the DLL's dllimport references load. A missing name fails the load as an undefined symbol does on ELF;
+ * a unit of another toolchain names a gizlang_toolchain_KEY this program does not export. */
+void *gizlang_win32_dlopen(const char *path, int flags) {
+    (void)flags;
+    if (!path) return (void *)GetModuleHandleA(NULL);
+    /* UTF-8 with either separator; LOAD_WITH_ALTERED_SEARCH_PATH takes backslashes only. */
+    wchar_t wide[WIDE_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, WIDE_PATH)) { snprintf(dl_error, sizeof dl_error, "%s: bad path", path); return NULL; }
+    for (wchar_t *at = wide; *at; at++) if (*at == L'/') *at = L'\\';
+    HMODULE library = LoadLibraryExW(wide, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!library) { snprintf(dl_error, sizeof dl_error, "%s: Windows error %lu", path, GetLastError()); return NULL; }
+    const int64_t *count = (const int64_t *)(void *)GetProcAddress(library, "gizlang_unit_import_count");
+    const char *const *names = (const char *const *)(void *)GetProcAddress(library, "gizlang_unit_import_names");
+    void **const *slots = (void **const *)(void *)GetProcAddress(library, "gizlang_unit_import_slots");
+    if (!count || !names || !slots) return library;
+    HMODULE program = GetModuleHandleA(NULL);
+    for (int64_t at = 0; at < *count; at++) {
+        void *found = (void *)GetProcAddress(program, names[at]);
+        if (!found) {
+            snprintf(dl_error, sizeof dl_error, "%s: undefined symbol: %s", path, names[at]);
+            FreeLibrary(library); return NULL;
+        }
+        *slots[at] = found;
+    }
+    return library;
+}
+void *dlopen(const char *path, int flags) { return gizlang_win32_dlopen(path, flags); }
+void *dlsym(void *library, const char *name) { return gizlang_win32_dlsym(library, name); }
+char *dlerror(void) { return gizlang_win32_dlerror(); }
 #endif

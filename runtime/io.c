@@ -732,7 +732,8 @@ int32_t gizlang_unix_descriptor(Gizlang_TCP *tcp,uint64_t world,int *fd) {
     /* A unix socket, or an imported socket or pipe (gizlang_io_standard: a uv pipe without the flag), has a descriptor. */
     if((!tcp->unix_socket&&((uv_handle_t *)&tcp->pipe)->type!=UV_NAMED_PIPE)||!tcp->connected)return GIZLANG_IO_ARGUMENT;
 #ifdef _WIN32
-    return UV_ENOSYS; /* no unix-domain descriptors to hand a child on Windows */
+    /* The CRT descriptor the pipe was opened from (a stream pair's end, gizlang_system_stream_pair), which libuv keeps. */
+    *fd=((uv_handle_t *)&tcp->pipe)->u.fd;return *fd>=0?0:UV_EBADF;
 #else
     uv_os_fd_t descriptor;error=uv_fileno((uv_handle_t *)&tcp->pipe,&descriptor);if(error)return error;
     *fd=descriptor;return 0;
@@ -1076,6 +1077,15 @@ static int self_executable(char self[PATH_MAX]) {
     return access(self,X_OK)==0;
 }
 #endif
+#ifdef _WIN32
+/* Node runs a shell command as `cmd.exe /d /s /c "COMMAND"` with windowsVerbatimArguments: those quotes are cmd's,
+ * and libuv's quoting of each argument would quote them again, so cmd ran nothing. */
+static int shell_command(const char *program,char **args){
+    const char *name=program;for(const char *at=program;*at;at++)if(*at=='/'||*at=='\\')name=at+1;
+    if(_stricmp(name,"cmd.exe")&&_stricmp(name,"cmd"))return 0;
+    return args&&args[0]&&args[1]&&!strcmp(args[1],"/d")&&args[2]&&!strcmp(args[2],"/s")&&args[3]&&!strcmp(args[3],"/c")&&args[4]&&args[4][0]=='"';
+}
+#endif
 int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,char **args,
                          const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
                          const Gizlang_ProcessGrant *handed,int handed_count,
@@ -1114,6 +1124,9 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     process->runtime=runtime;process->world=world;process->callback=callback;process->user=user;
     uv_process_options_t options={0};
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
+#ifdef _WIN32
+    if(shell_command(program,args))options.flags|=UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
+#endif
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
     process->handle.data=process;
     char **wrapped=NULL;
