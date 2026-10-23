@@ -751,6 +751,8 @@ types and meaning:
 | `v.sorted(f)` | `v.toSorted(f)` | the call reaches the prelude function by its former name (modern.giz `renamed`) |
 | `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` or a `Result` (`x` alone: an `Option`) |
 | `x.isSome()` | `x !== undefined` | `x` is an `Option` |
+| `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own), as where `x !== undefined` holds |
+| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each return is `Result.ok(...)` or `Result.err(...)`, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), `f` is no function value, and no call in its body faults where it would propagate |
 | `return x;` after `while (true) {...}` or a return | nothing | the function has a written type |
 | `x.kind === "some"`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
 | `(i: Item): bool => i.ok` | `i => i.ok` | the call or the expected type gives the parameter types (pass `{"modernize": "lambdas"}`) |
