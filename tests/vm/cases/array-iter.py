@@ -1,0 +1,22 @@
+# An array.array's iterator: each step reads the array here; it is live, and ends for good at the end.
+import array
+
+a = array.array('B', [1, 2, 3, 250])
+print(sum(a), list(a), [x for x in a])
+it = iter(a)
+print(next(it), type(it).__name__)
+print(list(it))
+print(list(it))
+d = array.array('d', [0.5, 1.5])
+print(sum(d), max(d))
+it = iter(a)
+next(it)
+a.append(7)
+print(list(it))
+r = iter(a).__reduce__()
+print(r[0] is iter, list(r[1][0]), r[2])
+it = iter(a)
+it.__setstate__(2)
+print(list(it))
+big = array.array('i', range(100000))
+print(sum(big))
