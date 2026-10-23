@@ -1283,18 +1283,19 @@ int64_t gizlang_cell_version(int32_t *status, Gizlang_Context *context, int64_t 
     if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
     int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
 }
-/* Task.Cell.wait: park until cell ID's version is not SEEN, it is closed, or MILLISECONDS pass; its version then. A
- * store wakes the task from any thread (wake_channel), so a waiter takes no CPU and no poll interval delays it. */
+/* Task.Cell.wait: park until cell ID's version is not SEEN, it is closed, or MILLISECONDS pass (no limit when negative);
+ * its version then. A store wakes the task from any thread (wake_channel), so a waiter takes no CPU and no poll interval
+ * delays it. */
 int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id, int64_t seen, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
     Channel *channel = channel_of(id, NULL, 0);
     if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
     uint32_t generation = channel->generation;
-    if (!scheduler || !channel->crossing || milliseconds <= 0 || !channel->open || (int64_t)channel->version != seen) {
+    if (!scheduler || !channel->crossing || milliseconds == 0 || !channel->open || (int64_t)channel->version != seen) {
         int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
     }
     Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *timer = NULL;
-    if (gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
+    if (milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
         unlock_channel(channel); *status = GIZLANG_FAULT_TASK; return 0;
     }
     int32_t fault = 0;
@@ -1302,7 +1303,7 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
         fault = wait_channel_until(context, channel, &sleep.fired);
     int64_t version = (int64_t)channel->version; unlock_channel(channel);
     /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
-    if (!sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+    if (timer && !sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
     if (fault) { *status = fault; return 0; }
     return version;
 }
