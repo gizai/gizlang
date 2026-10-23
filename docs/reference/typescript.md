@@ -307,8 +307,10 @@ declarations stay the module's, which its functions read. A file with `function 
 `main` returns is the exit status of the process; nothing prints it. Declare a method as
 `function Order.total(self: Order): i64` and call it as `o.total()`. The compiler infers effects.
 
-**Tests** are `export function testName(): void` in a `*.test.giz` file. They assert with
-`import * as Test from "gizlang:test"` (`Test.equal(a, b)`, `Test.check(c)`). `giz test FILE` runs them.
+**Tests** are vitest's: `import {test, expect} from "vitest"` (or `"bun:test"`) is gizlang:test, `test("name", () =>
+{ ... })` (or `it`, in `describe` groups) at the top of a `*.test.giz` file declares a test, and `expect(a).toBe(b)` and
+the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)). A function
+`testName(): void` is a test too. `giz test FILE` runs them.
 
 **Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
 value's fallback lazily. `Task.zip(first, second)` starts two independent tasks and joins both,
