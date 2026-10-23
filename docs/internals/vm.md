@@ -93,7 +93,9 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
 - **When.** A function compiles after enough calls; a loop compiles at its header after enough turns (OSR) and is
   entered from the running interpreter frame. An OSR graph holds the outermost loop around its header: an edge out
   of it exits, and the interpreter runs on, so the code after the loop (a script's next loop) compiles later with its
-  own feedback. That exit marks no site.
+  own feedback. That exit marks no site. A property access whose cache is still empty (a loop nested in the same
+  graph that has not run yet) exits instead of calling the generic helper: the interpreter fills its cache, the code
+  drops, and the next compile embeds the access. The site is marked, so it exits once.
 - **Graph (MIR, `mir.giz`).** SSA over basic blocks, built from the bytecode and the inline-cache feedback. Types:
   Value, Int, F64, Bool, Obj, Word. Each instruction that can exit has a frame state: the interpreter frames (inlined
   ones too) and the SSA value of each live register. Calls to a known function are inlined up to depth 3; `new` of a
