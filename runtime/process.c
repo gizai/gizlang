@@ -496,10 +496,9 @@ static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (gizlang_function_compile_ns), so it measures the test, not the compiler. */
 static int64_t test_began_ns,test_compiled_ns;
-static int64_t test_now_ns(void){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);return (int64_t)now.tv_sec*1000000000+now.tv_nsec;}
 static void over(int signal_number) {
     (void)signal_number;
-    const int64_t spent=test_now_ns()-test_began_ns-(gizlang_function_compile_ns()-test_compiled_ns);
+    const int64_t spent=gizlang_clock_ns()-test_began_ns-(gizlang_function_compile_ns()-test_compiled_ns);
     const int64_t left=(int64_t)TEST_MOST_SECONDS*1000000000-spent;
     if(left>0){alarm((unsigned)(left/1000000000+1));return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
@@ -518,7 +517,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     over_length=snprintf(over_line,sizeof over_line,"fail %lld %d over %d s: split it\t%s\n",
         (long long)test->fingerprint,TEST_MOST_SECONDS*1000,TEST_MOST_SECONDS,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
-    over_out=fileno(out);test_began_ns=test_now_ns();test_compiled_ns=gizlang_function_compile_ns();
+    over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_compiled_ns=gizlang_function_compile_ns();
     signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
 #endif
     const int64_t compiled_before=gizlang_function_compile_ns();

@@ -109,6 +109,10 @@ uint64_t gizlang_memory_pressed(void);
 /* Marks the calling thread as one that must not fail while others still use the limit (a server's engine loop): it may take the
  * reserve. */
 void gizlang_memory_essential(int on);
+/* The runtime's monotonic clocks (memory.c). Milliseconds from the coarse clock, a few ns to read and ticking every few ms:
+ * for timeouts, idle pages and task slices. Nanoseconds from the precise one: for measured costs. */
+int64_t gizlang_clock_ms(void);
+int64_t gizlang_clock_ns(void);
 /* A buffer of BYTES owned once (its count 1 and capacity, then the data), charged to the budget of CONTEXT (word 4):
  * what generated code's gizlang_rc_alloc (compiler/ownership.giz) and runtime.h's gizlang_buffer_allocate take. The
  * data address, or 0 when the budget or the system refuses. */

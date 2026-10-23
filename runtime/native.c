@@ -17,7 +17,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
-#include <time.h>
 
 enum { NATIVE_ARGUMENTS = 20 };
 
@@ -118,12 +117,6 @@ int64_t gizlang_native_flush(int32_t *status, Gizlang_Context *ctx, int64_t addr
     (void)at; (void)end;
 #endif
     return 0;
-}
-/* Nanoseconds of a monotonic clock: what measured costs are timed with. */
-int64_t gizlang_native_now(int32_t *status, Gizlang_Context *ctx) {
-    (void)status; (void)ctx;
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
 /* A CPU kernel run on every core: void kernel(const uint64_t *arguments,

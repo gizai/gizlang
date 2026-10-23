@@ -293,23 +293,13 @@ static size_t stack_bytes(void) {
     return value >= TASK_STACK_MIN_BYTES ? (size_t)value : (size_t)TASK_STACK_DEFAULT_BYTES;
 }
 
-/* A monotonic clock in ms that costs a few ns (the coarse clock ticks every few ms): read at each task switch. */
-static int64_t coarse_ms(void) {
-    struct timespec now;
-#ifdef CLOCK_MONOTONIC_COARSE
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-#else
-    clock_gettime(CLOCK_MONOTONIC, &now);
-#endif
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
 Gizlang_Scheduler *gizlang_scheduler_create(Gizlang_Services *services, Gizlang_WorldServices *world) {
     Gizlang_Scheduler *scheduler = calloc(1, sizeof(*scheduler));
     if (!scheduler) return NULL;
     scheduler->services = services; scheduler->world = world;
     scheduler->heap = gizlang_world_services_heap(world);
     scheduler->root.scheduler = scheduler; scheduler->root.state = TASK_RUNNING; scheduler->root.started = 1;
-    scheduler->current = &scheduler->root; scheduler->next_id = 1; atomic_store_explicit(&scheduler->slice_at, coarse_ms(), memory_order_relaxed);
+    scheduler->current = &scheduler->root; scheduler->next_id = 1; atomic_store_explicit(&scheduler->slice_at, gizlang_clock_ms(), memory_order_relaxed);
     return scheduler;
 }
 
@@ -420,7 +410,7 @@ static void *watch_loop(void *unused) {
     (void)unused;
     for (;;) {
         struct timespec step = {0, 250 * 1000000}; nanosleep(&step, NULL);
-        int64_t now = coarse_ms();
+        int64_t now = gizlang_clock_ms();
         pthread_mutex_lock(&watch_lock);
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
@@ -450,7 +440,7 @@ static void unwatch(Gizlang_Scheduler *scheduler) {
     pthread_mutex_unlock(&watch_lock);
 }
 static void schedule(Gizlang_Scheduler *scheduler) {
-    Gizlang_Task *self = scheduler->current; int64_t now = coarse_ms();
+    Gizlang_Task *self = scheduler->current; int64_t now = gizlang_clock_ms();
     held(scheduler, self, now);
     for (;;) {
         Gizlang_Task *next = dequeue(scheduler);
@@ -461,7 +451,7 @@ static void schedule(Gizlang_Scheduler *scheduler) {
             /* No task runs while the World waits: the watchdog must not count the wait as held. */
             atomic_store_explicit(&scheduler->slice_at, INT64_MAX, memory_order_relaxed);
             gizlang_replay_batch_begin(); gizlang_services_run(scheduler->services, 1); gizlang_replay_batch_end(0, 0);
-            now = coarse_ms(); continue;
+            now = gizlang_clock_ms(); continue;
         }
         /* Nothing is ready and no I/O is pending: every parked task waits on
          * another parked task. Wake one of them (this one when it waits). */
@@ -840,12 +830,10 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
 }
 /* Nanoseconds on the monotonic clock, not replayed: JavaScript's performance.now and process.hrtime (sdk/core/task.giz nanos). */
 int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *context) {
-    (void)status; (void)context; struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+    (void)status; (void)context; return gizlang_clock_ns();
 }
 int32_t gizlang_task_now(Gizlang_Context *context, int64_t *milliseconds) {
-    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-    *milliseconds = gizlang_replay_clock(context, (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000); return 0;
+    *milliseconds = gizlang_replay_clock(context, gizlang_clock_ns() / 1000000); return 0;
 }
 
 int32_t gizlang_scheduler_finish(Gizlang_Context *context) {
