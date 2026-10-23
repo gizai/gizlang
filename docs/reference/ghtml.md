@@ -133,6 +133,12 @@ cannot be told (the notice was lost, or a read failed) is fetched again.
 GizDB is the default store; `Pages.hosted(sys, db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
+`Pages.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
+secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
+asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
+`app.route(method, pattern, run)` adds a handler of the app's own (an API, a webhook), served before the pages with the thread's
+`Pages.Served` (its System, database and files).
+
 `tbl.grid()` is the table as HTML: a `<giz-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
 and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same
 table whose cells of the fields that are not the key are bound controls, as `value={t.field}` in an `each`: a change updates that
