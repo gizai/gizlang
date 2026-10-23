@@ -10,6 +10,9 @@ features that are not on this page are compile errors. They never get a differen
 This page is about `.giz` files: every form compiles to static native code. A `.ts`, `.mts` or `.cts` file keeps its
 TypeScript meaning on the JavaScript compatibility engine, with the types erased ([COMPILER: JavaScript entry](../internals/compiler.md#javascript-entry)).
 
+**Statements** may leave out `;` before a line break, a `}` or the end of the file, as TypeScript inserts it. The
+statements at the top level of a file run in order as its `main`; such a file has no `function main`.
+
 **Types.** `i64` and `f64` (`number` is `f64`), `u64`, `bool`, `string`, `bytes`, `Vec<T>`
 (`T[]`). A `string` is UTF-8. Its `.length` and its indexes count bytes. The one implicit conversion is an integer
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
@@ -91,14 +94,23 @@ expected, and where nothing is expected its items have different types (`new Map
 
 **`async` and `await`**: an async function runs to its end when it is called. So `Promise<T>` is `T`, and `await e` is
 `e`: `Promise.all(xs)` and `Promise.resolve(x)` are their argument. Concurrent work uses `Task` (`Task.zip`, `Task.thread`).
+`new Promise(resolve => ...)` (and `new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until
+it resolves: `await new Promise(r => setTimeout(r, 100))` waits 100 ms. A call of `reject` throws its reason.
+`return f();` in a `void` function is `f(); return;`.
+
+**Timers**: `setTimeout(f, ms)` and `setInterval(f, ms)` give an id for `clearTimeout` and `clearInterval`. A timer runs
+after the code before it, in the order the timers are due: while a `new Promise` waits, and when a `void` main ends.
 
 **Module-level `let`** is state of the module, such as `let count = 0;` or `let names: string[] = [];`.
-- Its functions read and assign it. Its initializer runs at its first use.
-- It changes only by assignment (`names = [...names, n]`). Only the functions of its own module reach it.
+- Its functions read and assign it. Its initializer runs at its first use; in a file with top-level statements, it runs
+  where it is written, as the statements run in order.
+- An assignment, a changing method (`names.push(n)`) or an element assignment changes it. Only the functions of its own
+  module reach it.
 - Under `giz live` it keeps its value across code changes.
 
 A **module `const`** of one literal is that literal at each use. Any other value (`const NAMES = ["a", "b"];`, an
-object, a call) is computed once, at its first use, and no assignment changes it; other modules read it too.
+object, a call) is computed once, at its first use (where it is written, in a file with top-level statements). No
+assignment changes it, but a changing method or an element assignment does, as in TypeScript. Other modules read it too.
 
 **`as`, `readonly`**: `e as T` is checked, as `e satisfies T` is (there is no unchecked cast). `as const` changes
 nothing, and `readonly` on a field or a type changes nothing: a value is never changed through another name anyway.
@@ -212,11 +224,23 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 **Console**: `console.log(a, b)` (also `info`, `debug`, `trace`) prints its arguments joined by spaces, and
 `console.error` and `console.warn` print them on standard error. An `async` function may return `Promise<void>`.
 
+**Process globals** are gizlang:node's, with no import and no System parameter:
+- `fetch(url)` and `fetch(url, { method, body })` give a response with `status`, `ok`, `headers`, `text()` and `json()`;
+  a URL that is not http or https, or a failed request, throws an `Error`.
+- `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
+  `process.platform` and `process.exit(code)`.
+- `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
+  `writeFile` from `"node:fs/promises"`, read and write text files. A failure throws an `Error` that names the path.
+- `Math.random()` gives a number in [0, 1).
+
+They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets
+none of them (`E_MODULE`): it takes a `System` parameter (gizlang:system) instead.
+
 **Built-in methods** need no import, as in TypeScript. A lambda takes its parameter types from the
 method, with no annotation, and compiles to a direct call.
 - Arrays: `v.filter(f)`, `v.map(f)`, `v.find(f)` (an `Option`), `v.findIndex(f)` (-1 when none),
   `v.some(f)`, `v.every(f)`, `v.count(f)`, `v.reduce((acc, x) => ..., init)`, `v.includes(x)`,
-  `v.indexOf(x)`, `v.at(i)` (an `Option`; -1 is the last), `v.concat(w)`, `v.slice(a, b)`, `v.push(x)`,
+  `v.indexOf(x)`, `v.at(i)` (an `Option`; -1 is the last), `v.concat(w)`, `v.slice(a, b)` and `v.slice(a)`, `v.push(x)`,
   `v.pop()` and `v.shift()` (an `Option`, in place), `v.join(sep)` (numbers and bools too), `v.sumBy(f)`,
   `v.findLast(f)`, `v.findLastIndex(f)`, `v.lastIndexOf(x)`, `v.flat()`, `v.flatMap(f)`, `v.toReversed()`,
   `v.with(i, x)`, `v.toSpliced(i, n, ...items)`, `v.keys()`, `v.entries()`; in place on a `let`: `v.reverse()`,
@@ -237,7 +261,10 @@ method, with no annotation, and compiles to a direct call.
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
   the type expected (`const u: User = JSON.parse(s);`): a missing field is an error unless its type takes `undefined`,
   an unknown field is skipped, and a wrong value throws a gizlang:json `JsonError`. Where no type is expected it reads a
-  `Json` value. A class instance is not written or read yet.
+  `Json` value, which reads as in TypeScript: `o.x`, `o["x"]` and `o[i]` (null when missing), and it prints as JSON. A
+  class instance is not written or read yet.
+- A type with a `property(name)` method reads any member it does not have through that method, as an index signature
+  does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
 - An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type.
 - `Record<K, V>` is `Map<K, V>`, and `{}` where one is expected is an empty one. Over a record type, `Partial<T>` makes
   each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">` keep those fields or the

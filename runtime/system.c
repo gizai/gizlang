@@ -360,6 +360,8 @@ int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
     if (!stream) { if (!*status) *status = GIZLANG_FAULT_TASK; return 0; }
     return handle_of(stream);
 }
+/* The same root for TypeScript's globals (gizlang:node ambient): its own name, as the entry declares the root's. */
+int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) { return gizlang_system_root(status, context); }
 /* A directory, relative to the working directory or absolute, with read,
  * write, create and truncate rights: System holds the process's authority,
  * and what it hands out is confined below the directory (docs/internals/system.md). */
