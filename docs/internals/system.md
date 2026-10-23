@@ -774,6 +774,53 @@ The declared types are the C types:
 `giz bind HEADER LIBRARY NAME...` writes these declarations from a C header
 ([TOOLS](tools.md#c-and-typescript-bindings)).
 
+### C and C++ files
+
+A program imports a C or C++ file as it imports a module. `.c` and `.h` files are C. `.cc`, `.cpp`, `.cxx`, `.hh`,
+`.hpp` and `.hxx` files are C++.
+
+```typescript
+import {GEO_MAX, Point, mid} from "./geo.c";
+import {crc32} from "./zlib.h";
+import * as Demo from "./counter.cpp";
+
+const c = new Demo.Counter(5);
+c.add(2);
+print(`${c.value()} ${mid({ x: 0, y: 0 }, { x: 2, y: 2 }).x} ${crc32(0u, b"hi", 2u)}`);
+c.close();
+```
+
+`zlib.h` here is a header of two lines in the program's folder:
+
+```c
+#pragma comment(lib, "zlib")
+#include "zlib.h"
+```
+
+- clang reads the file (tools/cli/cfiles.giz). The functions, structs, enums and simple macros of the file, and of
+  each file that it includes with `#include "..."`, are the exports of the module. A file that it includes with
+  `#include <...>` is only read.
+- `#pragma comment(lib, "NAME")` links the library NAME: the flags of pkg-config when pkg-config knows NAME, else
+  `-lNAME`. A C++ file also links the C++ library.
+- The CLI compiles the file once into an object in the cache and links it into the program. A change of the file, or
+  of a file that it includes in quotes, makes the module and the object again.
+- The types are those of [native functions](#native-functions), and also these:
+  - A struct (or a C++ class) of scalar and pointer fields is a record with the same layout, by value or by pointer.
+  - `int64_t`, `size_t` and the other names of `<stdint.h>` and `<stddef.h>` are their scalars. `void *` is a `u64`,
+    a pointer to bytes (`char *`, `uint8_t *`) is `bytes`, and a pointer to another scalar is a `mut` argument.
+  - The names of an enum, and a macro of an integer, a float or a string, are constants.
+  - `std::string` and `std::string_view` are `string`.
+  - A C++ class with other members is a record `{ handle: u64 }`, the address of the object. `new Name(...)` runs its
+    first constructor, its public methods are methods of the record, a static method is the function `Name_method`,
+    and `close()` deletes the object.
+- A function that a native declaration cannot call as it is goes through a shim, a C function of the object that
+  clang compiles: a struct by value, a `static inline` function, every C++ function. A C++ function that is not
+  `noexcept` throws the message of a C++ exception as a `string`.
+- These are not exported, and a comment in the module says why: variadic functions, templates, operators, unions,
+  structs with fields that are not scalars (pass a pointer, a `u64`), and `long double`.
+- The CLI grants a C or C++ file's module the object it built, so its functions run. An `imports` limit decides which
+  modules may import it.
+
 ### Calls and callbacks
 
 - A `mut` argument is a `let` local.
