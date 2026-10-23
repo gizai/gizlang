@@ -349,6 +349,7 @@ int chown(const char *path, int uid, int gid) { (void)path; (void)uid; (void)gid
 int lchown(const char *path, int uid, int gid) { (void)path; (void)uid; (void)gid; return 0; }
 int fchown(int fd, int uid, int gid) { (void)fd; (void)uid; (void)gid; return 0; }
 void bcopy(const void *from, void *to, size_t size) { memmove(to, from, size); }
+int getpagesize(void) { SYSTEM_INFO info; GetSystemInfo(&info); return (int)info.dwPageSize; }
 /* The lock is one byte far past any data, so it excludes other lockers without blocking reads and writes (a Windows
  * lock is mandatory on its range). It belongs to the handle, as flock's to the open file. */
 int flock(int fd, int operation) {
