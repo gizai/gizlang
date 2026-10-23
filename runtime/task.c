@@ -261,7 +261,10 @@ struct Gizlang_Scheduler {
      * ends: a long-running parent (a server loop) holds only live children. */
     Gizlang_Task **table; int64_t capacity, next_id;
     int64_t yields;  /* yields so far: where a recorded batch was delivered (replay.h) */
-    int64_t slice_at;  /* when the running task got the thread, in coarse ms (held) */
+    /* When the running task got the thread, in coarse ms (held), and its id; the watchdog thread reads both. */
+    _Atomic int64_t slice_at, running;
+    _Atomic int64_t alive;  /* spawned tasks not done: with none, the root delays no other task */
+    Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
     /* Stacks of finished tasks kept for the next spawns (guard page
@@ -306,7 +309,7 @@ Gizlang_Scheduler *gizlang_scheduler_create(Gizlang_Services *services, Gizlang_
     scheduler->services = services; scheduler->world = world;
     scheduler->heap = gizlang_world_services_heap(world);
     scheduler->root.scheduler = scheduler; scheduler->root.state = TASK_RUNNING; scheduler->root.started = 1;
-    scheduler->current = &scheduler->root; scheduler->next_id = 1; scheduler->slice_at = coarse_ms();
+    scheduler->current = &scheduler->root; scheduler->next_id = 1; atomic_store_explicit(&scheduler->slice_at, coarse_ms(), memory_order_relaxed);
     return scheduler;
 }
 
@@ -391,27 +394,74 @@ static void switch_to(Gizlang_Scheduler *scheduler, Gizlang_Task *next) {
  * work waits has delayed all of it (docs/internals/runtime.md, Tasks). The runtime names it on stderr. */
 #define HELD_REPORT_MS 100
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
-    if (now - scheduler->slice_at < HELD_REPORT_MS) return;
+    int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
+    if (at > now || now - at < HELD_REPORT_MS) return;
     int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
     if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
     fprintf(stderr, "gizlang: task %lld held its thread for %lld ms while other tasks waited: a loop must suspend "
-        "(Task.pause, Task.sleep, a receive)\n", (long long)self->id, (long long)(now - scheduler->slice_at));
+        "(Task.pause, Task.sleep, a receive)\n", (long long)self->id, (long long)(now - at));
+}
+static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {
+    atomic_store_explicit(&scheduler->slice_at, now, memory_order_relaxed);
+    atomic_store_explicit(&scheduler->running, task->id, memory_order_relaxed);
+}
+/* The watchdog: a thread that names a task which still holds its thread after WATCH_HELD_MS while other tasks of its
+ * World exist. held names only a task that reaches a switch, and a loop that never suspends reaches none. A World is
+ * watched from its first spawn: one task alone delays no other. */
+#define WATCH_HELD_MS 1000
+static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t watch_once = PTHREAD_ONCE_INIT;
+static Gizlang_Scheduler *watch_list;
+static void *watch_loop(void *unused) {
+    (void)unused;
+    for (;;) {
+        struct timespec step = {0, 250 * 1000000}; nanosleep(&step, NULL);
+        int64_t now = coarse_ms();
+        pthread_mutex_lock(&watch_lock);
+        for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
+            int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
+            if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
+            if (!atomic_load_explicit(&each->alive, memory_order_relaxed)) continue;
+            each->watch_warned = at;
+            fprintf(stderr, "gizlang: task %lld has held its thread for %lld ms and still runs: the other tasks of its "
+                "World wait (a loop must suspend: Task.pause)\n",
+                (long long)atomic_load_explicit(&each->running, memory_order_relaxed), (long long)(now - at));
+        }
+        pthread_mutex_unlock(&watch_lock);
+    }
+    return NULL;
+}
+static void watch_start(void) { pthread_t thread; if (!pthread_create(&thread, NULL, watch_loop, NULL)) pthread_detach(thread); }
+static void watch(Gizlang_Scheduler *scheduler) {
+    if (scheduler->watching) return;
+    scheduler->watching = 1; pthread_once(&watch_once, watch_start);
+    pthread_mutex_lock(&watch_lock); scheduler->watch_next = watch_list; watch_list = scheduler; pthread_mutex_unlock(&watch_lock);
+}
+static void unwatch(Gizlang_Scheduler *scheduler) {
+    if (!scheduler->watching) return;
+    pthread_mutex_lock(&watch_lock);
+    for (Gizlang_Scheduler **at = &watch_list; *at; at = &(*at)->watch_next) {
+        if (*at == scheduler) { *at = scheduler->watch_next; break; }
+    }
+    pthread_mutex_unlock(&watch_lock);
 }
 static void schedule(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *self = scheduler->current; int64_t now = coarse_ms();
     held(scheduler, self, now);
     for (;;) {
         Gizlang_Task *next = dequeue(scheduler);
-        if (next == self) { self->state = TASK_RUNNING; scheduler->slice_at = now; return; }
-        if (next) { scheduler->slice_at = now; switch_to(scheduler, next); return; }
+        if (next == self) { self->state = TASK_RUNNING; begin_slice(scheduler, self, now); return; }
+        if (next) { begin_slice(scheduler, next, now); switch_to(scheduler, next); return; }
         if (gizlang_replay_mode == GIZLANG_REPLAY_REPLAY) { if (gizlang_replay_deliver(scheduler, 0, 0, 1)) continue; }
         else if (gizlang_services_io_pending(scheduler->services, 0)) {
+            /* No task runs while the World waits: the watchdog must not count the wait as held. */
+            atomic_store_explicit(&scheduler->slice_at, INT64_MAX, memory_order_relaxed);
             gizlang_replay_batch_begin(); gizlang_services_run(scheduler->services, 1); gizlang_replay_batch_end(0, 0);
             now = coarse_ms(); continue;
         }
         /* Nothing is ready and no I/O is pending: every parked task waits on
          * another parked task. Wake one of them (this one when it waits). */
-        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; scheduler->slice_at = now; return; }
+        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; begin_slice(scheduler, self, now); return; }
         Gizlang_Task *stuck = NULL;
         for (int64_t i = 0; i < scheduler->capacity && !stuck; i++)
             if (scheduler->table[i] && scheduler->table[i]->state == TASK_PARKED) stuck = scheduler->table[i];
@@ -600,6 +650,7 @@ void gizlang_task_entry(void) {
     /* Its frames are gone: its table and pin are free to be reclaimed. */
     live_set(NULL); gizlang_live_unpin(self->live_base); self->live_base = NULL;
     self->state = TASK_DONE; wake_waiters(self);
+    atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
     schedule(scheduler);
     abort(); /* a done task is never resumed */
@@ -674,6 +725,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     task->parent = parent; task->sibling = parent->children; parent->children = task;
     if (task->sibling) task->sibling->previous_sibling = task;
     enqueue(task);
+    atomic_fetch_add_explicit(&scheduler->alive, 1, memory_order_relaxed); watch(scheduler);
     *box = task->box; *id = task->id;
     return 0;
 }
@@ -819,6 +871,7 @@ static void unmap_spares(Gizlang_Scheduler *scheduler) {
 }
 void gizlang_scheduler_destroy(Gizlang_Scheduler *scheduler) {
     if (!scheduler) return;
+    unwatch(scheduler);
     unmap_spares(scheduler);
     free(scheduler->spare);
     free(scheduler->table); free(scheduler->generations); free(scheduler->free_slots); free(scheduler);
