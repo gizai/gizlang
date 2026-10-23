@@ -24,6 +24,7 @@ Flags go before the file:
 | `--jit-eager` | Each function compiles at its first call, each loop at its first turn |
 | `--exit-stress` | `--jit-eager`, and a guard exits at a random countdown |
 | `--gc-stress` | A collection at each slow allocation (each eighth one full); a dead object is poisoned, and each minor collection checks that no marked object holds an unmarked one |
+| `--rope-stress` | Each concatenation of two characters or more makes a rope, so a reader that skips `flat()` shows |
 | `--jit-trace` | Reports each compile and exit; the code memory goes to `gizvm-code.bin` |
 | `--jit-mir` | Prints each graph before and after the optimizer |
 | `--vm-stats` | Counts compiled code's slow operations by opcode, native calls by id, the generic paths and the keys that take them; writes them to standard error at the end |
@@ -34,7 +35,7 @@ Flags go before the file:
 
 | Layer | Files | What it does |
 | --- | --- | --- |
-| Values and objects | `core.giz`, `object.giz`, `bigint.giz` | One 64-bit word per value: an address, a small special, an int of 48 bits (top 16 bits 0xFFFE), or a double's bits plus 2^49. An object has a header, a map (hidden class), out-of-line slots, elements and 4, 8 or 16 inline slots. A Python instance is an object whose map's prototype is its class. The maps of a chain that adds one key after another share one keys array and one lookup table |
+| Values and objects | `core.giz`, `object.giz`, `bigint.giz` | One 64-bit word per value: an address, a small special, an int of 48 bits (top 16 bits 0xFFFE), or a double's bits plus 2^49. An object has a header, a map (hidden class), out-of-line slots, elements and 4, 8 or 16 inline slots. A Python instance is an object whose map's prototype is its class. The maps of a chain that adds one key after another share one keys array and one lookup table. A string is UTF-8 with its length in characters; a concatenation of 256 bytes or more is a rope (its two parts), which its first byte reader flattens once, so `s += t` costs `t` |
 | Memory | `heap.giz` | Mark-region (Immix) collector with two generations that do not move. A small object's mark is a bit in a bitmap beside the start bits, and the marking marks its lines, so the sweep reads no dead object. Marks stay set, so the marked objects are the old ones: a minor collection (each 8 MiB allocated) marks from the roots and the dirty cards of old objects; a full one clears the marks when the old bytes doubled. A value store marks the 512-byte card of its address (`core.giz` written): the heap is reserved at 2^44 and the card of address A is at A >> 9. The native stack and the registers `getcontext` saved are scanned conservatively, so a collection needs no machine code. The code memory (a memory file mapped writable and executable at two addresses) is made at the first code the VM writes, so `--no-jit` maps no executable page |
 | Front ends | `jsparse.giz`, `pyparse.giz`, `ast.giz`, `compile.giz` | Both languages to one tree, then to one register bytecode (`bytecode.giz`) |
 | Interpreter | `interp.giz`, `runtime.giz`, `builtins.giz`, `pybuiltins.giz`, `realm.giz` | The dispatch loop with inline caches; the full meaning of each operation once, per language |
@@ -146,7 +147,7 @@ Not built yet: workers (`worker_threads`), `vm` contexts, function source text i
 ## 4. Tests
 
 `tests/vm/run.giz` runs each program in `tests/vm/cases` in four modes (`--no-jit`, `--jit-eager`, `--exit-stress`,
-`--exit-stress --gc-stress`) and compares the output with `NAME.expected`, what Node 24 or CPython 3.12 prints
+`--exit-stress --gc-stress --rope-stress`) and compares the output with `NAME.expected`, what Node 24 or CPython 3.12 prints
 (`PYTHONHASHSEED=0`). A program named `fail.*` ends with an uncaught error. `tests/vm/node` holds the programs that
 start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `http`); they run in three modes.
 
