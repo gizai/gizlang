@@ -183,6 +183,7 @@ static Stream *create(Gizlang_Context *context, int32_t *status, Kind kind) {
     uint32_t generation = stream->generation, index = stream->index;
     memset(stream, 0, sizeof(*stream));
     stream->generation = generation; stream->index = index; stream->kind = kind;
+    if (kind == LISTENER) gizlang_task_listening(1);
     /* Without a context (a connection a Ready set accepts) the set holds it. */
     stream->defer.run = closed_at_end; if (context) gizlang_task_defer(context, &stream->defer);
     return stream;
@@ -338,6 +339,7 @@ static void close_stream(Gizlang_Context *context, Stream *stream) {
     gizlang_buffer_release(stream->inbox); stream->inbox = NULL;
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
     free(stream->temporary_path);stream->temporary_path=NULL;
+    if (stream->kind == LISTENER) gizlang_task_listening(-1);
     stream->kind = FREE; stream->generation++; stream->resource = 0;
     stream->next_free = free_streams; free_streams = stream;
 }

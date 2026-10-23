@@ -391,11 +391,15 @@ static void switch_to(Gizlang_Scheduler *scheduler, Gizlang_Task *next) {
  * and the I/O loop until it is resumed. A parked task that nothing can wake
  * any more is resumed as deadlocked. */
 /* Tasks are cooperative: nothing preempts one, so a task that runs this long without a suspension point while other
- * work waits has delayed all of it (docs/internals/runtime.md, Tasks). The runtime names it on stderr. */
+ * work waits has delayed all of it (docs/internals/runtime.md, Tasks). The runtime names it on stderr, in a process
+ * that listens: its clients wait then. A tool (the CLI computing beside a child's pipe) delays no one, and a line there
+ * was noise in every run. */
 #define HELD_REPORT_MS 100
+static _Atomic int64_t listening;
+void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
-    if (at > now || now - at < HELD_REPORT_MS) return;
+    if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
     int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
     if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
     fprintf(stderr, "gizlang: task %lld held its thread for %lld ms while other tasks waited: a loop must suspend "
@@ -421,7 +425,7 @@ static void *watch_loop(void *unused) {
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
-            if (!atomic_load_explicit(&each->alive, memory_order_relaxed)) continue;
+            if (!atomic_load_explicit(&each->alive, memory_order_relaxed) || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
             fprintf(stderr, "gizlang: task %lld has held its thread for %lld ms and still runs: the other tasks of its "
                 "World wait (a loop must suspend: Task.pause)\n",

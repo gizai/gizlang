@@ -112,10 +112,11 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   the cache. GizDB follows (`Data.changed`) wait on a cell or a channel, so they suspend too.
 - A task holds its World's thread through computation, a call of a native function (SQLite, `Native.call`) and a
   cached file read. Work that takes long goes to `Task.thread` (its own thread and World) or `Task.parallel`.
-- When a task held the thread for 100 ms or more while other tasks or I/O waited, the scheduler names it on stderr at
-  its next suspension (`task.c` held). A loop that never suspends reaches no suspension: once its World has spawned a
-  task, a watchdog thread names a task that still runs after 1 s while other tasks of its World exist (`task.c`
-  watch). Its World still waits for it.
+- In a process that listens (its clients wait), when a task held the thread for 100 ms or more while other tasks or
+  I/O waited, the scheduler names it on stderr at its next suspension (`task.c` held). A loop that never suspends
+  reaches no suspension: once its World has spawned a task, a watchdog thread names a task that still runs after 1 s
+  while other tasks of its World exist (`task.c` watch). Its World still waits for it. A tool that listens to no one
+  (the CLI computing beside a child's pipe) delays no client, so it gets no line.
 - Each task keeps its own root chain. While the task is suspended, the chain is parked in the
   heap, so collection traces every task.
 - Each task keeps its own stack floor: the end of its stack plus the reserve

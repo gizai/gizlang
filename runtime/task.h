@@ -70,6 +70,9 @@ int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *);
  * party wakes it. Returns 12 if the task was cancelled while waiting; the
  * adapter must then settle its operation before returning the fault. */
 Gizlang_Task *gizlang_task_current(Gizlang_Context *);
+/* A listener opened (+1) or closed (-1) in the process: only a process that listens has clients that a task holding
+ * its thread delays, so only then does the scheduler name one (task.c held, watch). */
+void gizlang_task_listening(int delta);
 int32_t gizlang_task_park(Gizlang_Context *);
 /* Park without observing cancellation: for settling an operation that was
  * already cancelled. */
