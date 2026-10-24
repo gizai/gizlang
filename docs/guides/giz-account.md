@@ -6,8 +6,8 @@ aliases: /docs/guide/account
 
 The `giz` command of the npm package `@gizai/cli` (the command line of giz.ai and GizStack, on every system with
 Node.js 20.12 or later; its source is `tools/cli/npm`) also works with your Giz account: AI models, media jobs, Drive,
-workspace tables, Computers, Apps, plugins and Agents. These commands need no toolchain. The toolchain's own
-`~/.giz/bin/giz` (from `curl … | sh`) does not have them.
+workspace tables, Computers, Apps, plugins and Agents. These commands need no toolchain, and the toolchain's own
+`~/.giz/bin/giz` does not have them.
 
 - `--json` writes the result, or the error, as JSON. Use it in scripts and agents.
 - `--org ORGANIZATION` (or `GIZ_ORGANIZATION`) picks the organization to work in.
