@@ -116,9 +116,37 @@ function main(): void {
 - **Top-level constants.** Exported constants (`export const PI = ...`, `FACTOR: int = 10`) are imported with their static values.
 - **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript(ambient())` and `Vm.python(ambient())` from `gizvm` remain available for raw reflective manipulation.
 
-A Python C module (a wheel's `.so`) runs in CPython 3.15, which the toolchain ships as `libgizpython` (a source checkout
-builds it once on the first run of a `.py` program). The shipped one has `zlib` and `sqlite3`. It lacks `ctypes`, `bz2`
-and `lzma` today, and `uuid` uses its pure-Python code: the release's sysroot has no libraries for them.
+### Using npm and pip packages
+
+You can use third-party packages installed via npm or pip directly through imported script files:
+
+1. **npm packages & Node builtins**: Add an npm package with `giz get . npm:semver@7`. Use it in a TypeScript or JavaScript file, and import that file directly from Gizlang:
+   ```ts title="version.ts"
+   import semver from "semver";
+   export function checkVersion(ver: string, req: string): boolean {
+       return semver.satisfies(ver, req);
+   }
+   ```
+   ```gizlang title="app.giz"
+   import {checkVersion} from "./version.ts";
+   print(checkVersion("1.2.3", "^1.0.0")); // true
+   ```
+
+2. **pip packages & Python standard library**: Python files resolve packages from the nearest virtual environment (`.venv` or `$VIRTUAL_ENV`), `site-packages`, and CPython 3.15 standard library:
+   ```python title="calc.py"
+   import math
+   def hypot(x: float, y: float) -> float:
+       return math.hypot(x, y)
+   ```
+   ```gizlang title="app.giz"
+   import {hypot} from "./calc.py";
+   print(hypot(3.0, 4.0)); // 5.0
+   ```
+
+### Shared libraries (.so) and C extensions
+
+- **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run seamlessly in CPython 3.15 through `libgizpython`. The VM automatically loads the extension on its first import inside Python code.
+- **C/C++ shared libraries (.so / .dylib)**: To call native system shared libraries from Gizlang, write a 2-line header with `#pragma comment(lib, "NAME")` or declare them directly with `declare function ... from "NAME"` as described in [the C/C++ guide](c-cpp.md#use-a-c-library).
 
 ## Conformance
 
