@@ -48,8 +48,9 @@ at a time, each one test at a time: tests that share one GPU's memory take diffe
 `bin/giz test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
 all of them. When no one build host serves every set of needs well, the run is one part per host: each set goes to the
 first host in the slots file that has it, one where no person works when one has it, and the parts run at once
-(`test_split`). When no host has them, it fails at once and names them. On a host that lacks one, the runner fails that
-case or suite with `needs CAP: not on this host`. A test never passes without a run.
+(`test_split`). A run already placed on a host (a CI execution) sends each set that its host lacks to a host that
+has it the same way. When no host has them, it fails at once and names them. On a host that lacks one, the runner
+fails that case or suite with `needs CAP: not on this host`. A test never passes without a run.
 
 ## Run time
 
