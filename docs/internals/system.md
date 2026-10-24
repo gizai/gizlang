@@ -225,10 +225,9 @@ reach anything that it was not given.
 
 ```gizlang
 import {System, IoError} from "gizlang:system";
-import {Result} from "gizlang:core";
-function count(sys: System): Result<i64, IoError> {
+function count(sys: System): i64 throws IoError {
     const text = try (try sys.files()).readFile("notes.txt");
-    return Result.ok(text.length);
+    return text.length;
 }
 ```
 
@@ -859,9 +858,16 @@ Gizlang code serves its requests. It is a storage module, as `fs/fuse.giz` is, n
 on a different host, use NBD: it is the network wire only.
 
 ```gizlang
-import {System, READ, WRITE} from "gizlang:system";
+import {System, Stream, READ, WRITE} from "gizlang:system";
 import {Result} from "gizlang:core";
 import * as Ublk from "gizfs:ublk";
+
+/** Reads or writes one request on FILE: the byte count, or the errno. */
+function serve(file: Stream, request: Ublk.Request, data: mut bytes): i64 throws i64 {
+    if (request.op === Ublk.READ) { data = file.readAt(request.offset, request.length)!; return data.length; }
+    if (request.op === Ublk.WRITE) { return file.writeAt(request.offset, slice(data, 0, request.length))!; }
+    return 0;
+}
 
 /** Serves the file disk of FOLDER as a block device, then removes the device. */
 export function serveDisk(sys: System, folder: string): void {
@@ -869,11 +875,7 @@ export function serveDisk(sys: System, folder: string): void {
     const options = {...defaults, queues: 2, depth: 32};
     const device = Ublk.create(sys, options, (own: System, queue: i64): Ublk.Handler => {
         const file = own.directory(folder)!.open("disk", READ | WRITE)!;
-        return (request: Ublk.Request, data: mut bytes): Result<i64, i64> => {
-            if (request.op === Ublk.READ) { data = file.readAt(request.offset, request.length)!; return Result.ok(data.length); }
-            if (request.op === Ublk.WRITE) { return Result.ok(file.writeAt(request.offset, slice(data, 0, request.length))!); }
-            return Result.ok(0);
-        };
+        return (request: Ublk.Request, data: mut bytes): Result<i64, i64> => { return serve(file, request, data); };
     })!;
     // ... use device.path ...
     device.stop(sys)!;

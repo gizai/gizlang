@@ -656,28 +656,27 @@ steps: 111
 - `match` reads a union. Refer to [Records and unions](#records-and-unions).
 - The `? :` operator and `switch` are not available. Use `if` and `match`.
 
-## Errors: Result, Option and try
+## Errors: throws, try and Option
 
 ```gizlang
-import {Result, Option} from "gizlang:core";
+import {Option} from "gizlang:core";
 import {parseI64, IntegerParse} from "gizlang:text";
 
-function parseAge(text: string): Result<i64, string> {
+function parseAge(text: string): i64 throws string {
     match (parseI64(text)) {
         IntegerParse.ok(n) => {
             if (n < 0) {
-                return Result.err("negative: " + text);
+                throw "negative: " + text;
             }
-            return Result.ok(n);
+            return n;
         }
-        IntegerParse.invalid(at) => { return Result.err("not a number: " + text); }
-        IntegerParse.overflow(at) => { return Result.err("too large: " + text); }
+        IntegerParse.invalid(at) => { throw "not a number: " + text; }
+        IntegerParse.overflow(at) => { throw "too large: " + text; }
     }
 }
 
-function ageNextYear(text: string): Result<i64, string> {
-    const age = try parseAge(text);
-    return Result.ok(age + 1);
+function ageNextYear(text: string): i64 throws string {
+    return parseAge(text) + 1;
 }
 
 function firstLong(words: Vec<string>): Option<string> {
@@ -691,9 +690,10 @@ function firstLong(words: Vec<string>): Option<string> {
 
 function main(): void {
     for (const input of ["41", "-2", "abc"]) {
-        match (ageNextYear(input)) {
-            Result.ok(n) => { print("next year: " + string(n)); }
-            Result.err(e) => { print("error: " + e); }
+        try {
+            print("next year: " + string(ageNextYear(input)));
+        } catch (e) {
+            print("error: " + e);
         }
     }
     print(string(ageNextYear("x").valueOr(0)));
@@ -713,9 +713,12 @@ none
 house
 ```
 
-- `Result<T, E>` has the cases `ok(value)` and `err(error)`. `Option<T>` has the cases `some(value)` and `none()`. Import them from `gizlang:core`.
-- `try e` gives the value of `ok` or `some`. For any other case, `try` returns that case from the function. The result type of the function must have the same case.
-- `result.valueOr(fallback)` and `option ?? fallback` give a default.
+- A function that can fail says `throws E` after its result type. `throw e;` fails with `e`, and `return v;` gives the value.
+- A call of a function that throws passes its failure on. Its caller throws too, or catches the failure in `try { ... } catch (e) { ... }`.
+- `Option<T>` has the cases `some(value)` and `none()`. Import it from `gizlang:core`.
+- Where code reads a call that throws as a value, it is a `Result<T, E>`, with the cases `ok(value)` and `err(error)`: `f().valueOr(fallback)` gives a default.
+- `try e` gives the value of `ok` or `some`. For any other case, `try` returns that case from the function, or goes to the `catch` of the `try` block around it.
+- `option ?? fallback` gives a default.
 - `x!` gives the value. When there is no value, it faults.
 - A match arm binds the whole payload of its case. `IntegerParse.invalid` has a payload (the byte position), so the arm is `IntegerParse.invalid(at)`.
 - `throw` and `try`-`catch` work with `throws`: `function f(): T throws E` returns a `Result` that its callers take as `T` (see [Step 4: Errors](#step-4-errors)). `finally` runs when the statement ends.
@@ -854,7 +857,7 @@ Gizlang has no `async` or `await`. A task is a closure that runs concurrently. `
 
 ```gizlang
 import * as Task from "gizlang:task";
-import {Result, Option} from "gizlang:core";
+import {Option} from "gizlang:core";
 
 function fib(n: i64): i64 {
     if (n < 2) {
@@ -866,13 +869,11 @@ function fib(n: i64): i64 {
 function main(): void {
     const slow = Task.spawn(() => { Task.sleep(20); return fib(20); });
     const fast = Task.spawn(() => { return fib(10); });
-    match (Task.join(fast)) {
-        Result.ok(n) => { print("fast: " + string(n)); }
-        Result.err(f) => { print("fast failed: " + string(f.code)); }
-    }
-    match (Task.join(slow)) {
-        Result.ok(n) => { print("slow: " + string(n)); }
-        Result.err(f) => { print("slow failed: " + string(f.code)); }
+    try {
+        print("fast: " + string(try Task.join(fast)));
+        print("slow: " + string(try Task.join(slow)));
+    } catch (f) {
+        print("task failed: " + string(f.code));
     }
 
     const lines = Task.channel<string>(4);
@@ -905,16 +906,16 @@ got three
 squares: 9
 ```
 
-- `Task.spawn(f)` starts a task. `Task.join(t)` waits for it and gives a `Result`.
+- `Task.spawn(f)` starts a task. `Task.join(t)` waits for it and gives its value; `try` sends a fault of the task to
+  the `catch`.
 - `Task.channel<T>(capacity)` makes a bounded queue. `send` waits while the queue is full. `receive` gives `Option.none()` when the queue is closed and empty.
 - `Task.parallel(n, body)` runs `body(i)` on the CPU threads and gives the results in index order. The body can only compute. It cannot do I/O or print.
 - A task cannot live longer than the task that started it.
 
-A fault in a task stops only that task. The parent gets it as `Result.err`:
+A fault in a task stops only that task. The parent catches it:
 
 ```gizlang
 import * as Task from "gizlang:task";
-import {Result} from "gizlang:core";
 
 function divide(a: i64, b: i64): i64 {
     return a / b;
@@ -922,9 +923,10 @@ function divide(a: i64, b: i64): i64 {
 
 function main(): void {
     const bad = Task.spawn(() => { return divide(1, 0); });
-    match (Task.join(bad)) {
-        Result.ok(n) => { print("value: " + string(n)); }
-        Result.err(f) => { print("task fault: " + string(f.code)); }
+    try {
+        print("value: " + string(try Task.join(bad)));
+    } catch (f) {
+        print("task fault: " + string(f.code));
     }
     print("main continues");
 }
@@ -943,32 +945,26 @@ A program gets access to the outside world through one value: `main(sys: System)
 
 ```gizlang
 import {System, IoError} from "gizlang:system";
-import {Result} from "gizlang:core";
 
-function saveAndCount(sys: System, name: string): Result<i64, IoError> {
+function saveAndCount(sys: System, name: string): i64 throws IoError {
     const dir = try sys.files();
     try dir.writeFile(name, utf8("line one\nline two\n"));
     const data = try dir.readFile(name);
     const text = string(data);
     try dir.remove(name);
-    return Result.ok(text.split("\n").length - 1);
+    return text.split("\n").length - 1;
 }
 
 function main(sys: System): void {
     const args = sys.arguments();
     print("arguments: " + string(args.length));
-    match (saveAndCount(sys, "notes.txt")) {
-        Result.ok(lines) => { print("lines: " + string(lines)); }
-        Result.err(e) => { print("io error: " + e.message()); }
-    }
-    match (sys.files()) {
-        Result.ok(dir) => {
-            match (dir.readFile("missing.txt")) {
-                Result.ok(data) => { print("read " + string(data.length)); }
-                Result.err(e) => { print("io error: " + e.message()); }
-            }
-        }
-        Result.err(e) => { print("io error: " + e.message()); }
+    try {
+        print("lines: " + string(saveAndCount(sys, "notes.txt")));
+        const dir = try sys.files();
+        const data = try dir.readFile("missing.txt");
+        print("read " + string(data.length));
+    } catch (e) {
+        print("io error: " + e.message());
     }
 }
 ```
@@ -985,41 +981,42 @@ io error: no such file or directory
 
 - `sys.files()` gives the working directory as a `Dir`. A `Dir` opens only paths below it: no `..`, no absolute paths.
 - `readFile` gives `bytes`. `string(data)` converts valid UTF-8 to a `string`. `utf8(text)` converts a `string` to `bytes`.
-- Each operation gives a `Result<T, IoError>`. `e.message()` gives the text of the error.
+- Each operation fails with an `IoError`. `e.message()` gives the text of the error.
 - `sys.arguments()` gives the command-line arguments after the file name.
 
 A TCP server and a client in one program:
 
 ```gizlang
 import {System, IoError} from "gizlang:system";
-import {Result} from "gizlang:core";
 import * as Task from "gizlang:task";
 
-function serveOne(sys: System): Result<string, IoError> {
+function ping(sys: System, port: i64): void {
+    try {
+        const stream = try sys.connect("127.0.0.1", port);
+        stream.write(utf8("ping"));
+        stream.close();
+    } catch (e) {
+        print("connect failed: " + e.message());
+    }
+}
+
+function serveOne(sys: System): string throws IoError {
     const listener = try sys.listen("127.0.0.1", 0);
     const port = listener.port();
-    const client = Task.spawn(() => {
-        match (sys.connect("127.0.0.1", port)) {
-            Result.ok(stream) => {
-                stream.write(utf8("ping"));
-                stream.close();
-            }
-            Result.err(e) => { print("connect failed: " + e.message()); }
-        }
-        return 0;
-    });
+    const client = Task.spawn(() => { ping(sys, port); return 0; });
     const conn = try listener.accept();
     const data = try conn.readAll();
     conn.close();
     listener.close();
     Task.join(client);
-    return Result.ok(string(data));
+    return string(data);
 }
 
 function main(sys: System): void {
-    match (serveOne(sys)) {
-        Result.ok(text) => { print("server got: " + text); }
-        Result.err(e) => { print("io error: " + e.message()); }
+    try {
+        print("server got: " + serveOne(sys));
+    } catch (e) {
+        print("io error: " + e.message());
     }
 }
 ```
