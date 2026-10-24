@@ -8,8 +8,9 @@
  * - a PID namespace (below), so no process outside is in reach;
  * - its working directory as the whole filesystem (pivot_root), so no other
  *   file, device or /proc is visible; libraries are already loaded;
- * - a network namespace with no interface up: only descriptors it inherited
- *   (its pipes) reach anything;
+ * - a network namespace whose one interface is its own loopback: only
+ *   descriptors it inherited (its pipes, a handed listener) and unix sockets
+ *   in its folder reach anything outside;
  * - no capabilities, no_new_privs, and a seccomp filter refusing the calls
  *   that change namespaces, mounts or credentials, load kernel code, trace
  *   other processes, or reach kernel interfaces with a history of escapes
@@ -40,6 +41,8 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <linux/audit.h>
@@ -97,11 +100,14 @@ static int filter(void) {
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     }
     /* Only pathname unix sockets can add a capability after confinement.
-     * Handed TCP listeners and their accepted sockets need no socket call. */
+     * Handed TCP listeners and their accepted sockets need no socket call. IPv4
+     * sockets reach only the loopback of its own network namespace
+     * (loopback_up), where an in-process GizDB's loops talk. */
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0);
-    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 4);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 5);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 2, 0);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     /* New machine code: mprotect to executable, and executable memory not
@@ -196,6 +202,19 @@ static int descriptors(int input, int output) {
     closedir(folder);
     return 0;
 }
+/* Its loopback comes up, alone in its network namespace, which routes no address outside: without it an in-process
+ * GizDB, whose loops talk over 127.0.0.1, does not start in a hosted app. */
+static int loopback_up(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct ifreq request;
+    memset(&request, 0, sizeof(request));
+    strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
+    int r = ioctl(fd, SIOCGIFFLAGS, &request);
+    if (r == 0) { request.ifr_flags |= IFF_UP; r = ioctl(fd, SIOCSIFFLAGS, &request); }
+    close(fd);
+    return r;
+}
 static int confine(const char *code, int input, int output) {
     uid_t uid = getuid(); gid_t gid = getgid();
     char map[64];
@@ -206,6 +225,7 @@ static int confine(const char *code, int input, int output) {
     if (write_file("/proc/self/uid_map", map)) return -1;
     snprintf(map, sizeof(map), "%u %u 1\n", (unsigned)gid, (unsigned)gid);
     if (write_file("/proc/self/gid_map", map)) return -1;
+    if (loopback_up()) return -1;
     /* The working directory becomes "/": a bind mount of itself, pivoted to,
      * and the old root detached (pivot_root(2): new and put_old the same). */
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return -1;
