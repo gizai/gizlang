@@ -709,8 +709,9 @@ required. Before any of its code runs, the program:
 
 The implementation is `runtime/isolate.c`.
 
-- The network of the program has no interface up. Thus only its pipes and the listeners that
-  it was given can reach anything.
+- The network of the program has only its own loopback up, which routes no address outside. Its
+  threads can talk over 127.0.0.1 (an in-process GizDB does), but only its pipes, the listeners
+  that it was given and unix sockets in its folder reach anything outside.
 - No process outside is visible or can receive a signal. This is important because every app
   runs as the same user.
 - The process that its parent started waits outside. It relays SIGTERM, SIGINT, SIGHUP,
