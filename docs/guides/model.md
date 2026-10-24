@@ -99,9 +99,11 @@ function main(): void {
 
     // A form: every problem comes back in one rejection.
     const bad = Model.noFields().with("id", "1").with("state", "lost").with("cents", "-5");
-    match (Model.read(shape, bad)) {
-        Result.ok(values) => { print("accepted"); }
-        Result.err(rejection) => { for (const problem of rejection.problems) { print(problem.message); } }
+    try {
+        void try Model.read(shape, bad);
+        print("accepted");
+    } catch (rejection) {
+        for (const problem of rejection.problems) { print(problem.message); }
     }
 
     // A record becomes a stored row and comes back; the JSON is made from the row.
@@ -139,14 +141,13 @@ registry is a function in your code, and the web layer, the agent tools and the 
 
 ```gizlang
 import * as Model from "gizdb:model";
-import {Result} from "gizlang:core";
 
 export type Session = { actor: string; };
 type Rename = { id: i64; name: string; };
 type Renamed = { id: i64; name: string; };
 
-function rename(s: Session, input: Rename): Result<Renamed, Model.Rejection> {
-    return Result.ok({ id: input.id, name: input.name });
+function rename(s: Session, input: Rename): Renamed throws Model.Rejection {
+    return { id: input.id, name: input.name };
 }
 export function actions(): Vec<Model.Action<Session>> {
     return [Model.action<Session, Rename, Renamed>("rename", "Rename a record.", rename)];
@@ -244,6 +245,12 @@ import {Value, Type, DbError, parse} from "gizdb";
 
 type Task = { id: i64; title: string; revision: i64; };
 
+/** The parameters of the query, and the record of a result row. */
+function params(done: bool): Vec<Value> throws DbError { return [Value.boolean(done)]; }
+function task(row: Vec<Value>): Task throws DbError {
+    return Task(try Typed.integerCodec().decode(row[0]), try Typed.textCodec().decode(row[1]), try Typed.integerCodec().decode(row[2]));
+}
+
 function main(sys: System): void {
     const dir = sys.temporaryDir()!;
     const db = Access.local(sys, dir, "guide", 67108864)!;
@@ -263,19 +270,19 @@ function main(sys: System): void {
     tree = Query.orderBy(tree, id, false, false);
     const outputs = [Typed.Slot("id", Type.int(), false), Typed.Slot("title", Type.text(), false), Typed.Slot("revision", Type.int(), false)];
     const open = Query.Prepared(tree, [Typed.Slot("done", Type.boolean(), false)], outputs,
-        (input: bool): Result<Vec<Value>, DbError> => { return Result.ok([Value.boolean(input)]); },
-        (row: Vec<Value>): Result<Task, DbError> => {
-            return Result.ok(Task(try Typed.integerCodec().decode(row[0]), try Typed.textCodec().decode(row[1]), try Typed.integerCodec().decode(row[2])));
-        }, "");
+        (input: bool): Result<Vec<Value>, DbError> => { return params(input); },
+        (row: Vec<Value>): Result<Task, DbError> => { return task(row); }, "");
     const source = Access.native(c, "guide");
     for (const task of open.fetch(source, false)!) { print(string(task.id) + " " + task.title + " r" + string(task.revision)); }
 
     // An update that expects the revision it read: exactly one row, or a conflict.
     const finish = Query.require(parse("UPDATE tasks SET done = true, revision = revision + 1 WHERE id = $1 AND revision = $2")![0], 1)!;
     c.write([finish], [Value.int(1), Value.int(0)])!;
-    match (c.write([finish], [Value.int(1), Value.int(0)])) {
-        Result.ok(reply) => { print("stale write accepted"); }
-        Result.err(error) => { print("stale write: " + error.message); }
+    try {
+        void try c.write([finish], [Value.int(1), Value.int(0)]);
+        print("stale write accepted");
+    } catch (error) {
+        print("stale write: " + error.message);
     }
 
     // A transaction has one owner. Its writes are visible to others only after commit.

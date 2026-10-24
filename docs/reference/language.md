@@ -71,7 +71,7 @@ export function main(): i64 { return ANSWER + 2; }
 - `u.kind === "name"` (or `!==`) tests one case. The compiler checks the name against the union.
 - Make a value with `Shape.circle(1.0)`, or with an object literal that has an expected type.
 - A generic union gets its type arguments from the expected type or from the matched value:
-  `return Result.ok(5);`, `Result.err(e) => ...`.
+  `return Option.some(5);`, `Option.none() => ...`.
 - The cases share storage, as Rust enums do. A union takes the size of its tag and its largest case.
 - A pattern binding of a place that no arm writes borrows its field.
 
@@ -487,7 +487,7 @@ function describe(n: i64): string {
   or the handler, on `return`, `break` and `continue` that leave the statement, and before a failure goes on to the
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
   (a function that does not throw, with no `try` block around), it is a fault (R004).
-- `return v;` in a function that throws returns `Result.ok(v)`. `: void throws E` returns no value.
+- `return v;` in a function that throws returns `v` as the `ok` case of its `Result`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
   (`gizlang: R004 thrown odd 7`).
@@ -516,15 +516,15 @@ A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gi
 name in the declared result type. That case must have the same payload types.
 
 ```gizlang
-import {Result} from "gizlang:core";
+import {Option} from "gizlang:core";
 
-function divide(a: i64, b: i64): Result<i64, string> {
-    if (b === 0) { return Result.err("division by zero"); }
-    return Result.ok(a / b);
+function first(v: Vec<i64>): Option<i64> {
+    if (v.length === 0) { return Option.none(); }
+    return Option.some(v[0]);
 }
-export function ratio(a: i64, b: i64): Result<i64, string> {
-    const q = try divide(a, b);           // returns Result.err(...) when divide fails
-    return Result.ok(q * 100);
+export function firstTimes100(v: Vec<i64>): Option<i64> {
+    const q = try first(v);               // returns Option.none() when v is empty
+    return Option.some(q * 100);
 }
 ```
 

@@ -169,19 +169,19 @@ See [LANGUAGE: Errors](language.md#errors).
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
-Errors that are values are `Result<T, E>` and `Option<T>` from `gizlang:core` (`Result.ok(v)`,
-`Result.err(e)`, `Option.some(v)`, `Option.none()`). `try e` unwraps `ok` or `some`. It
-returns any other case from the function. The result type of the function must have that case.
+A value that may be absent is an `Option<T>` from `gizlang:core` (`Option.some(v)`, `Option.none()`). A call that
+throws, read as a value, is a `Result<T, E>` (`ok` or `err`). `try e` unwraps `ok` or `some`. It returns any other
+case from the function. The result type of the function must have that case.
 ```gizlang
-import {Result} from "gizlang:core";
+import {Option} from "gizlang:core";
 
 type Line = { sku: string; qty: i64; };
 
-function find(id: string): Result<Line, string> {
-    if (id === "") { return Result.err("no id"); }
-    return Result.ok({ sku: id, qty: 1 });
+function find(id: string): Option<Line> {
+    if (id === "") { return Option.none(); }
+    return Option.some({ sku: id, qty: 1 });
 }
-export function total(id: string): Result<i64, string> { const o = try find(id); return Result.ok(o.qty); }
+export function total(id: string): Option<i64> { const o = try find(id); return Option.some(o.qty); }
 ```
 Use `opt ?? fallback`, `res.valueOr(fallback)` and `x!`. `x!` faults when
 the value is absent.
