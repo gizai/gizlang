@@ -82,6 +82,9 @@ Write a header of two lines in the program's folder. `#pragma comment(lib, "NAME
 of pkg-config when pkg-config knows NAME, else with `-lNAME`. `#include "..."` in quotes makes the functions of the
 library's header the exports of the module.
 
+`-lNAME` links shared objects (`libNAME.so` on Linux, `libNAME.dylib` on macOS) or static archives (`libNAME.a`). If the
+library is in a non-standard directory, provide its pkg-config `.pc` file or set `LIBRARY_PATH`.
+
 ```c
 #pragma comment(lib, "zlib")
 #include "zlib.h"
