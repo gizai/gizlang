@@ -99,3 +99,4 @@ These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
 | `GIZLANG_FARM_SPOOL`, `GIZLANG_FARM_SLOTS`, `GIZLANG_FARM_RUN`, `GIZLANG_FARM_SHIPS`, `GIZLANG_FARM_MIN_SECONDS` | Tests that run on other hosts: the spool, its lanes, a run on a farm host, the data paths that it gets, and the shortest suite that goes there. |
 | `GIZLANG_BROWSER` | The Chromium that browser tests drive. The default is the newest headless shell in `~/.cache/ms-playwright`. |
 | `GIZLANG_BENCH_SUITES`, `GIZLANG_BENCH_RESULTS`, `GIZLANG_BENCH_RECORD`, `GIZLANG_BENCH_BUILD`, `GIZLANG_CLI` | Benchmarks: the suites folder, the results folder, a folder to record raw runs, the build being measured, and the `giz` command to run. |
+| `GIZLANG_BENCH_MACHINE` | Benchmarks: the machine a row names, for runs recorded on another machine. Without it, a row names this machine. |
