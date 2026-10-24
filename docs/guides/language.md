@@ -942,12 +942,12 @@ Fault 2 is division by zero.
 ## Files and the network
 
 A program gets access to the outside world through one value: `main(sys: System)`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
+A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
 
 ```gizlang
-import {System, IoError} from "gizlang:system";
+import {System, Dir, IoError} from "gizlang:system";
 
-function saveAndCount(sys: System, name: string): i64 throws IoError {
-    const dir = try sys.files();
+function saveAndCount(dir: Dir, name: string): i64 throws IoError {
     try dir.writeFile(name, utf8("line one\nline two\n"));
     const data = try dir.readFile(name);
     const text = string(data);
@@ -959,8 +959,8 @@ function main(sys: System): void {
     const args = sys.arguments();
     print("arguments: " + string(args.length));
     try {
-        print("lines: " + string(saveAndCount(sys, "notes.txt")));
         const dir = try sys.files();
+        print("lines: " + string(saveAndCount(dir, "notes.txt")));
         const data = try dir.readFile("missing.txt");
         print("read " + string(data.length));
     } catch (e) {
