@@ -66,61 +66,55 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 
 ## Call them from Gizlang
 
-A Gizlang program calls JavaScript, TypeScript and Python modules in its own process with `gizvm`. There is no
-separate Node or Python process and no serialization through a pipe: a call costs about 0.7 µs.
+A Gizlang program calls JavaScript, TypeScript and Python code in its own process. You write no glue code and no
+build setup: `giz` synthesizes the bridge module and calls the function in-process on the VM.
+
+Put the file beside the program and import it directly:
 
 ```ts title="shapes.ts"
-export interface Shape { kind: "square" | "circle"; size: number; }
-export function area(s: Shape): number { return s.kind === "square" ? s.size * s.size : Math.PI * s.size * s.size; }
+export function area(size: number): number { return size * size; }
+export function greet(name: string): string { return "hello, " + name; }
 ```
 
 ```python title="stats.py"
-def mean(values):
+def mean(values: list[float]) -> float:
     return sum(values) / len(values)
+
+def double_it(n: int) -> int:
+    return n * 2
+
+FACTOR: int = 10
+```
+
+```javascript title="math.js"
+export function add(a, b) { return a + b; }
+export const PI = 3.141592653589793;
 ```
 
 ```gizlang title="polyglot.giz"
-// Run it in the folder of shapes.ts and stats.py: giz polyglot.giz
-import {System} from "gizlang:system";
-import * as Vm from "gizvm";
+import {area, greet} from "./shapes.ts";
+import {mean, double_it, FACTOR} from "./stats.py";
+import {add, PI} from "./math.js";
 import {Value} from "gizvm";
 
-function main(sys: System): void {
-    try { run(sys); } catch (e) { print(`failed: ${e}`); }
-}
+function main(): void {
+    // Typed TypeScript and Python functions use native Gizlang types directly:
+    print(`area: ${area(4.0)}`);
+    print(greet("TypeScript"));
+    print(`mean: ${mean([10.0, 20.0, 30.0])}`);
+    print(`double: ${double_it(21)}, factor: ${FACTOR}`);
 
-function run(sys: System): void throws string {
-    const shapes = Vm.javascript(sys).load("./shapes.ts");
-    const square = Value.map(["kind", "size"], [Value.text("square"), Value.float(3.0)]);
-    print(`area ${shapes.call("area", [square]).toFloat()}`);
-
-    const stats = Vm.python(sys).load("./stats.py");
-    const scores = Value.list([Value.integer(3), Value.integer(5), Value.integer(10)]);
-    print(`mean ${stats.call("mean", [scores]).toFloat()}`);
+    // Untyped JavaScript functions accept and return dynamic Value handles:
+    const sum = add(Value.float(1.0), Value.float(2.0)).toFloat();
+    print(`sum: ${sum}, PI: ${PI}`);
 }
 ```
 
-
-```text output
-area 9
-mean 6
-```
-
-- **Realms.** `Vm.javascript(sys)` and `Vm.python(sys)` give the realm of each language. Every call of them gives the
-  same realm.
-- **Modules.** `realm.load(spec)` loads a module: a path (`./shapes.ts`), an npm package of the project (`semver`), a
-  Node module (`node:path`) or a Python module (`json`). `realm.module(name, source)` loads a module from text.
-- **Calls.** On a module or an object: `call(name, args)`, `callNamed(name, args, names, values)` for Python keyword
-  arguments, `get(name)`, `construct(args)` for `new`, and `invoke(args)` on a function value.
-- **Values.** `Value.text`, `Value.integer`, `Value.float`, `Value.boolean`, `Value.binary`, `Value.list`,
-  `Value.map` and `Value.none()` make arguments; they are copied in. `toText`, `toInt`, `toFloat`, `toBool`,
-  `toBytes`, `toList`, `toTexts`, `toFloats` and `field(key)` read a result. An object or a function stays in its realm
-  as a handle; `release()` frees it.
-- **Errors.** Every call `throws string`: a JavaScript exception or a Python traceback is the text. Use `try`.
-- **Async.** A `Promise` or a Python coroutine is awaited before the call returns.
-
-`giz bind FILE.d.ts` writes typed Gizlang functions for the declarations of an npm package, so a program calls
-`satisfies(sys, "1.2.3", "^1.0.0")` with checked types instead of naming the function as text.
+- **In-process & zero IPC.** Calls execute in-process within the VM heap at sub-microsecond speed without pipe serialization.
+- **Automatic type mapping.** TypeScript type annotations (`number`, `string`, `boolean`, `number[]`) and Python type hints (`float`, `int`, `str`, `bool`, `list[float]`) are mapped to Gizlang types (`f64`, `string`, `bool`, `Vec<f64>`, etc.).
+- **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `gizvm`.
+- **Top-level constants.** Exported constants (`export const PI = ...`, `FACTOR: int = 10`) are imported with their static values.
+- **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript(ambient())` and `Vm.python(ambient())` from `gizvm` remain available for raw reflective manipulation.
 
 A Python C module (a wheel's `.so`) runs in CPython 3.15, which the toolchain ships as `libgizpython` (a source checkout
 builds it once on the first run of a `.py` program). The shipped one has `zlib` and `sqlite3`. It lacks `ctypes`, `bz2`
