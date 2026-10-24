@@ -23,11 +23,11 @@ in [LANGUAGE](../reference/language.md).
 ## Tasks
 
 ```gizlang
-import {System} from "gizlang:system";
+import {System, Dir} from "gizlang:system";
 import * as Task from "gizlang:task";
 
 function fib(n: i64): i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
-function countLines(sys: System, path: string): i64 { return string(sys.readFile(path)!).split("\n").length; }
+function countLines(dir: Dir, path: string): i64 { return string(dir.readFile(path)!).split("\n").length; }
 
 function main(sys: System): void {
     const a = Task.spawn(() => { return fib(20); });
@@ -37,7 +37,7 @@ function main(sys: System): void {
     Task.spawn(() => { Task.send(lines, "hello"); Task.close(lines); return 0; });
     const first = Task.receive(lines);   // Option<string>
     const rows = Task.parallel(4, (band: i64): Vec<f64> => { return [f64(band)]; });
-    const counted = Task.thread((own: System): i64 => { return countLines(own, "big.log"); });
+    const counted = Task.thread((own: System): i64 => { return countLines(own.files()!, "big.log"); });
     const many = counted.join();   // Result<i64, Task.Fault>
     print(`${total.unwrap()} ${first ?? ""} ${rows.length} ${Task.join(b).unwrap()} ${many.unwrap()}`);
 }
@@ -205,7 +205,8 @@ event loop, tasks, handles and memory budget. `sys` is its own root `System`, as
 The authority of a program over the outside world comes as one value: `main(sys: System)`
 from `gizlang:system`. All other authority comes from it, and the program passes it on
 explicitly. These types have private fields. Thus library code cannot forge them, and cannot
-reach anything that it was not given.
+reach anything that it was not given. A helper takes the narrowest value it needs, such as a
+`Dir` for files, not the whole `System`.
 
 | Operation | Meaning |
 | --- | --- |
@@ -224,9 +225,9 @@ reach anything that it was not given.
 | `sys.exit(code)` | Ends the process. Refer to [Temporary directories and exit](#temporary-directories-and-exit). |
 
 ```gizlang
-import {System, IoError} from "gizlang:system";
-function count(sys: System): i64 throws IoError {
-    const text = try (try sys.files()).readFile("notes.txt");
+import {Dir, IoError} from "gizlang:system";
+function count(dir: Dir): i64 throws IoError {
+    const text = try dir.readFile("notes.txt");
     return text.length;
 }
 ```
