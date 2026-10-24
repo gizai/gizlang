@@ -445,6 +445,17 @@ Gizlang_TCP *gizlang_unix_create(Gizlang_IO *runtime,uint64_t world) {
     tcp->runtime=runtime;tcp->world=world;tcp->pipe.data=tcp;tcp->unix_socket=1;
     runtime->handles++;return tcp;
 }
+/* The OS name of the unix-domain socket PATH. Windows has no socket files: libuv's pipes there are named pipes, so PATH
+ * names one (\\.\pipe\gizlang and PATH with separators as '-'), which both ends compute alike. */
+static const char *pipe_path(const char *path,char *out,size_t size) {
+#ifdef _WIN32
+    int n=snprintf(out,size,"\\\\.\\pipe\\gizlang");
+    for(const char *c=path;*c&&(size_t)n+1<size;c++)out[n++]=(*c=='/'||*c=='\\'||*c==':')?'-':*c;
+    out[n]=0;return out;
+#else
+    (void)out;(void)size;return path;
+#endif
+}
 /* The options of every connected TCP stream: the one owner for both ends (connected, accept_complete), and listenShared
  * and adopted listeners accept through accept_complete. Each write is sent at once (as nginx does on keep-alive
  * connections): a program writes whole messages, and without it a two-write request waits 40 ms for a delayed ACK. */
@@ -477,7 +488,7 @@ int32_t gizlang_unix_connect(Gizlang_TCP *tcp,const char *path,uint64_t world,Gi
     if(!path||!*path||!tcp->unix_socket||tcp->connected||tcp->connecting)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(tcp->runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
     operation->kind=4;operation->tcp=tcp;operation->request.connect.data=operation;
-    uv_pipe_connect(&operation->request.connect,&tcp->pipe,path,connected);
+    char named[256];uv_pipe_connect(&operation->request.connect,&tcp->pipe,pipe_path(path,named,sizeof(named)),connected);
     tcp->connecting=1;tcp->runtime->pending++;*output=operation;return 0;
 }
 static void read_allocate(uv_handle_t *handle,size_t suggested,uv_buf_t *bytes) {
@@ -705,7 +716,7 @@ int32_t gizlang_tcp_listen(Gizlang_TCP *tcp,const char *address,uint16_t port,in
 int32_t gizlang_unix_listen(Gizlang_TCP *tcp,const char *path,uint64_t world) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!path||!*path||!tcp->unix_socket||tcp->connected||tcp->connecting||tcp->listening)return GIZLANG_IO_ARGUMENT;
-    error=uv_pipe_bind(&tcp->pipe,path);if(error)return error;
+    char named[256];error=uv_pipe_bind(&tcp->pipe,pipe_path(path,named,sizeof(named)));if(error)return error;
     gizlang_inputs_note('w',-1,path,strlen(path));
     int32_t none=0;return start_listening(tcp,SOMAXCONN,&none);
 }
