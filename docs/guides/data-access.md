@@ -474,9 +474,10 @@ update only changed DOM elements and keep unrelated inputs and focus. See the wo
 `Watch.wait` and `Watch.close` wrapper; a lost subscription is followed again and the
 caller must re-read the selection. A watched select does not include `ORDER BY`.
 The internal web contract caps active watches per database and expires idle
-watch leases; the documented defaults are 64 watches and 60 seconds without a poll. Re-evaluate filtered membership after changes: an UPDATE moving a row
-out of a filtered result is a documented edge case, so do not assume every exit is
-reported as a keyed deletion.
+watch leases; the documented defaults are 64 watches and 60 seconds without a poll.
+A filtered native follow delivers keys when rows enter or leave its selection,
+as tested by `tests/web/data/records/run.giz`. Re-read changed keys to establish
+current membership and visibility; a lost watch requires a complete refresh.
 
 The GizDB SQL function `changes(...)` is a **separate** WAL-based committed change feed:
 read [GizDB live SQL](data.md#live-queries) for offsets and `GZ001` resync semantics.
@@ -489,10 +490,36 @@ native engine. Construct one with `Relay.relay(sys, store, keep)`, as
 change notices **in the same transaction** as the DAL data mutation. This works for
 writes performed through the DAL and for code which publishes the corresponding notice.
 An independent SQL client writing directly to PostgreSQL or SQLite does **not**
-automatically populate that feed. For third-party writers, integrate native CDC
-(for example PostgreSQL logical decoding or MySQL binlog) with the Relay, or use an
-explicit notification path. This integration is not already provided by `Source.postgres`
-or `Source.odbc`; both advertise `changeLog=false`.
+automatically populate that feed. For ordered changes from an external CDC consumer,
+use `Relay.ingest(source, position, notices)` **after the source's
+commit**. The `source` name must identify a single ordered change stream (include
+its partition when applicable); `position` is a positive monotonically increasing
+i64 offset. `notices` is a non-empty `Vec<Relay.Notice>`; one source commit may
+change many rows, so publish all of its notices at the same offset. The Relay
+stores only the highest accepted offset per source in `feed_external` and appends
+all notices **atomically in the Relay store**. A replay,
+duplicate or older position returns `false`; a new event returns `true`.
+
+```gizlang
+import * as Relay from "gizdb:relay";
+
+// Inside a CDC consumer with a Relay named feed, after an external commit:
+const accepted = feed.ingest("orders/public/partition-0", 101,
+    [Relay.Notice("orders", "42", false)])!;
+```
+
+A consumer must translate its provider's native LSN or binlog coordinate to an
+ordered positive offset. Use one offset per committed batch, not one per row. A table-wide event with `key=""` invalidates the whole
+selection, not a fake empty-key row. `Data.changed` waits across Relay instances;
+when using nonblocking `waitMs=0`, a different process may see the feed head up to
+25 ms later. Use a bounded wait or poll again. The offset/notice atomicity does
+**not** make the external source commit atomic with the Relay's commit. Configure
+CDC retention and replay from the consumer's committed source offset, and recover
+with a full resnapshot when a source log or Relay cursor has expired.
+
+This is the **CDC receiving boundary**, not a built-in PostgreSQL logical decoder,
+MySQL binlog reader or ODBC change-capture driver. Those provider-specific consumers
+must still be supplied; `Source.postgres` and `Source.odbc` declare `changeLog=false`.
 
 Relay cursors can be trimmed when retention is exceeded; on loss, resnapshot and
 resubscribe. Do not treat a notification as a current authorized row image: query the
@@ -522,7 +549,8 @@ The [model migration guide](model.md#change-the-model) explains `Schema.changes`
 Do not assume every external provider accepts the same migration DDL. The
 `gizdb migrate` CLI has its own supported adapters; [server migration](gizdb-server.md#migrate-and-check-data)
 is not a guarantee of a generic reverse ETL connector for every `Source`.
-For backups, recovery, roles, TLS and quotas of a GizDB server, use the
+For ML training and inference entirely in code, with no database, see
+[Machine learning](ml.md). For backups, recovery, roles, TLS and quotas of a GizDB server, use the
 [server operations guide](gizdb-server.md). Provider-specific backups of external
 PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 
@@ -553,7 +581,7 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 | `gizdb:query` | Prepared queries, SQL AST, keyset pages, relations, revision guards |
 | `gizdb:source` | Native, PostgreSQL, ODBC, file, JSON and HTTP adapters and capabilities |
 | `gizdb:ingest/sqlitesource` | SQLite-to-Source adapter |
-| `gizdb:relay` | Transactional notice feed for non-native SQL stores |
+| `gizdb:relay` | Transactional notice feed and ordered external CDC intake (`Relay.ingest`) |
 | `gizlang:postgres` | PostgreSQL wire client, prepared statements, pooling, TLS |
 | `gizlang:sqlite` | Embedded SQLite database, queries and transactions |
 | `gizlang:odbc` | Generic ODBC connection through the system driver manager |
