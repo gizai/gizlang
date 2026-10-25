@@ -15,6 +15,29 @@ function run(a) {
 let out = "";
 for (let k = 0; k < 300; k++) { out = run([1, 2, 3, 4, 5, 6]); }
 console.log(out);
+const receiver = { 0: 1, 1: 2, 2: 3, length: 3 };
+const visits = [];
+Array.prototype.forEach.call(receiver, (v, i, original) => {
+    visits.push(v + ":" + (original === receiver));
+    if (i === 0) { receiver[1] = 9; delete receiver[2]; }
+});
+const reducedReceiver = { 0: 2, 1: 3, length: 2 };
+const reduced = Array.prototype.reduce.call(reducedReceiver, (acc, v, i, original) => acc + v + (original === reducedReceiver ? 10 : 0), 0);
+const large = Array.prototype.some.call({ length: 4294967296, 0: 7 }, x => x === 7);
+console.log(visits.join(","), reduced, large);
+try { Array.prototype.map.call({ length: 4294967296 }, x => x); }
+catch (e) { console.log(e.name); }
+const wide = { length: Number.MAX_SAFE_INTEGER };
+wide[Number.MAX_SAFE_INTEGER - 1] = 11;
+wide[Number.MAX_SAFE_INTEGER - 3] = 13;
+const wideKeys = [];
+try {
+    Array.prototype.reduceRight.call(wide, (acc, v, i) => {
+        wideKeys.push(v + ":" + i);
+        if (v === 13) throw "done";
+        return acc;
+    }, 0);
+} catch (e) { console.log(wideKeys.join(","), e); }
 function snapshotReduce(a) {
     return a.reduce((sum, x, i) => { if (i === 0) a.push(10); return sum + x; }, 0);
 }
