@@ -94,6 +94,7 @@ JavaScript strictness has one owner in the shared tree. It preserves raw directi
 used by both declaration resolution and bytecode flags. The resolver rejects strict binding and assignment names,
 duplicate lexical bindings and invalid parameter lists before execution. Legacy octal literals and escapes remain
 available in sloppy scripts and are rejected in strict code.
+Strict global identifier stores check binding existence before writing, in the interpreter and JIT alike.
 
 ## 3. JIT
 
