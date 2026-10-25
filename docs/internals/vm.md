@@ -79,6 +79,16 @@ initial length while argument conversions and callbacks can change its elements.
 stores and deletions; copying methods read only the retained elements, in their specified order. Array iterators
 read the current length on each step and stay exhausted after their first completed step.
 
+Arrays keep logical length independently from their allocated element prefix. Far indices and indices with
+descriptors use ordinary property slots; promoting an index removes its dense value. Dense JavaScript JIT loads
+guard this storage contract, while Python lists keep their dense representation. Length writability, extensibility,
+sealing and element freezing are independent states. Shrinking length stops at a non-configurable element.
+
+JavaScript primitive wrappers are host objects with one immutable internal value. String wrappers expose UTF-16
+characters and length as fixed data properties; their other properties use ordinary slots. Built-in value methods
+check that internal value rather than the current prototype. Array, String, Number and Boolean constructors use
+the prototype selected by `new.target`.
+
 ## 3. JIT
 
 - **Property caches.** Each access site has an inline cache: one map, its location and holder, and a record of up to

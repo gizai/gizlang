@@ -53,6 +53,7 @@ delete np.a;
 console.log(Object.keys(np), Object.isExtensible(np), Object.isFrozen(np));
 const fa = Object.freeze([1, 2, 3]);
 try { fa[0] = 9; } catch (e) { console.log(e instanceof TypeError); }
+// Writable array length prevents freezing; the specification and Bun agree, while Node 24.14 reports true.
 console.log(fa[0], Object.isFrozen(fa), Object.isFrozen([]), Object.isFrozen(Object.preventExtensions([])));
 const inherited = Object.create(Object.freeze({ ro: 1 }));
 try { inherited.ro = 2; } catch (e) { console.log(e.message); }
