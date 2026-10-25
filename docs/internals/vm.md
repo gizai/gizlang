@@ -89,6 +89,11 @@ characters and length as fixed data properties; their other properties use ordin
 check that internal value rather than the current prototype. Array, String, Number and Boolean constructors use
 the prototype selected by `new.target`.
 
+JavaScript strictness has one owner in the shared tree. It preserves raw directive spelling before lowering and is
+used by both declaration resolution and bytecode flags. The resolver rejects strict binding and assignment names,
+duplicate lexical bindings and invalid parameter lists before execution. Legacy octal literals and escapes remain
+available in sloppy scripts and are rejected in strict code.
+
 ## 3. JIT
 
 - **Property caches.** Each access site has an inline cache: one map, its location and holder, and a record of up to
