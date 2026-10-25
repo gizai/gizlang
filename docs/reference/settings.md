@@ -91,6 +91,7 @@ These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
 | `GIZLANG_BUILD_LEVEL`, `GIZLANG_RUNTIME_STATIC` | The optimization level of a run, and `1` to link the runtime statically. |
 | `GIZLANG_LIVE_TESTS`, `GIZLANG_LIVE_UNITS` | `1` to run the tests of each live generation in `--fast` mode, and the units that a live host already has. |
 | `GIZLANG_LLM_PROBE` | Any value prints probe step rows, generation timing and token statistics during LLM engine execution. |
+| `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated allowed origins for OmniVoice `text_stream_url` (e.g. `https://llm.example.org,http://127.0.0.1:8080`). The streaming endpoint rejects unlisted origins by default. |
 | `GIZLANG_COLLECT`, `GIZLANG_INPUTS` | The folder that a warm-up run writes kernel sources to, and the file that notes the inputs a test observed. |
 | `GIZLANG_SOURCE` | The source file that `giz run` and `giz test` built the program from, so that a fault trace names its lines. The program takes it away at start, so the programs it starts do not inherit it. |
 | `GIZLANG_CI` | The folder of the CI runner. The default is `~/.cache/gizlang-ci`. |

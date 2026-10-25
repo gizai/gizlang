@@ -1,3 +1,9 @@
+def hidden():
+    # The nested mean must not shadow the exported module-level mean.
+    def mean(values: str) -> str:
+        return "not a module function"
+    return mean("x")
+
 def mean(values: list[float]) -> float:
     return sum(values) / len(values)
 
