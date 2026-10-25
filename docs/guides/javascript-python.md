@@ -91,7 +91,7 @@ export function add(a, b) { return a + b; }
 export const PI = 3.141592653589793;
 ```
 
-```gizlang title="polyglot.giz"
+```gizlang run title="polyglot.giz"
 import {area, greet} from "./shapes.ts";
 import {mean, double_it, FACTOR} from "./stats.py";
 import {add, PI} from "./math.js";
@@ -110,7 +110,15 @@ function main(): void {
 }
 ```
 
-- **In-process & zero IPC.** Calls execute in-process within the VM heap at sub-microsecond speed without pipe serialization.
+```text output
+area: 16
+hello, TypeScript
+mean: 20
+double: 42, factor: 10
+sum: 3, PI: 3.141592653589793
+```
+
+- **In-process calls.** Calls execute within the VM heap without pipe serialization. The first call loads the module.
 - **Automatic type mapping.** TypeScript type annotations (`number`, `string`, `boolean`, `number[]`) and Python type hints (`float`, `int`, `str`, `bool`, `list[float]`) are mapped to Gizlang types (`f64`, `string`, `bool`, `Vec<f64>`, etc.).
 - **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `gizvm`.
 - **Top-level constants.** Exported constants (`export const PI = ...`, `FACTOR: int = 10`) are imported with their static values.
@@ -127,7 +135,7 @@ You can use third-party packages installed via npm or pip directly through impor
        return semver.satisfies(ver, req);
    }
    ```
-   ```gizlang title="app.giz"
+   ```gizlang title="npm-app.giz"
    import {checkVersion} from "./version.ts";
    console.log(checkVersion("1.2.3", "^1.0.0")); // true
    ```
@@ -138,9 +146,13 @@ You can use third-party packages installed via npm or pip directly through impor
    def hypot(x: float, y: float) -> float:
        return math.hypot(x, y)
    ```
-   ```gizlang title="app.giz"
+   ```gizlang run title="python-app.giz"
    import {hypot} from "./calc.py";
    console.log(hypot(3.0, 4.0)); // 5.0
+   ```
+
+   ```text output
+   5
    ```
 
 ### Shared libraries (.so) and C extensions
