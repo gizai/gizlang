@@ -32,20 +32,22 @@ Your `.ts` files and npm packages compile with the same compiler: [TypeScript an
 | React components | Typed component functions in TSX syntax |
 | Server actions | Actions: typed functions that forms, the API and agents call |
 | Hydration | None. Server HTML is the state; a kernel of about 10 KB (compressed) adds interaction. |
-| An ORM (Prisma, Drizzle) | One record type for the table, the queries and the forms ([Model your data](model.md)) |
+| An ORM (Prisma, Drizzle) | One record type for columns and validation ([Model your data](model.md)), with queries in [Data access](data-access.md) |
 | A realtime service | Live views that follow the database |
 | `next build && next start` | `giz build` and one process for each CPU |
 
 The same comments app on both: {{bench.web-app.startup.gizlang}} against {{bench.web-app.startup.nextjs}} to the first page, {{bench.web-app.rps.gizlang}}
-against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../benchmarks.md#web-a-whole-app-against-next-js-and-rust-react)).
+against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../benchmarks.md)).
 
 ## From PostgreSQL
 
 :::status{of="gizdb-server"}
 :::
 
-GizDB speaks the PostgreSQL protocol. `psql`, `pg_dump`, pgbench and the drivers (node-postgres,
-psycopg, JDBC, `gizlang:postgres`) connect unchanged.
+GizDB speaks the PostgreSQL wire protocol. `psql`, pgbench and client drivers
+(node-postgres, psycopg, JDBC, `gizlang:postgres`) connect, but not every PostgreSQL
+function, catalog or ORM migration is compatible. In particular, **`pg_dump` is not a
+supported backup tool for GizDB**; use the [GizDB server backup](gizdb-server.md#back-up-and-restore-to-a-point-in-time).
 
 ```sh
 pg_dump --no-owner "$OLD_DATABASE_URL" > dump.sql
@@ -53,7 +55,10 @@ gizdb serve --dir data --port 5432 &
 psql -h 127.0.0.1 -U postgres -f dump.sql
 ```
 
-To copy a running database with checks, use `gizdb migrate copy`, then `verify` and `compare`.
+The `pg_dump` command above exports from the **old PostgreSQL source**, not from GizDB.
+Import only SQL supported by GizDB and validate types, constraints and applications.
+For the supported external engine and verification stages of `gizdb migrate`, consult
+[gizdb migrate](gizdb-server.md#migrate-and-check-data); not all drivers are CLI adapters.
 
 ## From Redis
 
@@ -94,6 +99,6 @@ A change goes live in about 2 s and open pages keep their state ([Deploy](https:
 | PostgREST, `supabase-js` `.from()` and `.rpc()` | The Data API of a team Database: change the URL and the key ([guide](https://gizstack.com/docs/platform/data-api)) |
 | Row-level security | The same: `GRANT` and `CREATE POLICY` in the Database, or the access Policy in GizWeb |
 | Auth (`signUp`, `signInWithPassword`, `getUser`, `signOut`) | The sign-in service of a team Database (same guide); other flows are not offered |
-| Realtime | One WebSocket (`/db/TEAM/NAME/live`), `changes(...)` live queries and GizWeb live views; not the Phoenix protocol |
+| Realtime | GizDB `changes(...)` and GizWeb live views; external PostgreSQL/SQLite writes need a [DAL Relay or CDC bridge](data-access.md#live-from-external-postgresql-or-sqlite). Not the Phoenix protocol |
 | Storage | GizStack Storage, with the S3 API |
 | Edge functions | GizWeb apps compiled to WebAssembly |
