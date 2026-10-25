@@ -29,3 +29,22 @@ The notes below record VM investigation pitfalls; they add no second workflow.
 - A documentation example that only checks may still fail at execution. Use a
   `run` fence with expected output for a runnable example, and distinct titles
   for files on the same page. [The docs suite](tests/docs/run.giz) owns validation.
+- Subclass constructor inheritance must preserve constructor metadata. Calling
+  `setPrototype(vm, f, parent)` updates prototype lookup while retaining `length`
+  and `name` in inline slots. Replacing `f`'s map with `rootMapFor(vm, parent, ...)`
+  wipes property slots and makes subclass names erroneously report their base class.
+- Generators and async generators are dynamic ECMAScript Objects. In strict mode,
+  setting properties (`iter.stream = stream` in Node readable streams) throws if
+  `hasSlots` rejects `K_ITER` or if receiver identity checks rely on shallow
+  map comparison (`mapOf(gen) === st(vm, R_ASYNC_GEN_MAP)`). Trace transitions to
+  the root map via `M_PARENT`.
+- Sparse arrays have unallocated backing stores (`O_ELEMENTS == 0` or `cap < length`).
+  Array spreading, `Array.from`, and `listFromArrayLike` must never dereference
+  `ld(v, O_ELEMENTS) + 8` without bounds checking against capacity.
+- Empirical benchmark reporting must be absolute and transparent:
+  1. Never cherry-pick or omit losing benchmark rows when comparing against Bun or PyPy.
+  2. Measure wall-clock time and peak memory (`/usr/bin/time -v`) using release builds
+     (`/tmp/gizvm-release`) on identical hardware under uniform CPU pinning.
+  3. Never claim interpreter instruction specialization as a compiled speedup without
+     verifying MIR emission and work counter deltas.
+
