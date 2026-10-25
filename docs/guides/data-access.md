@@ -494,8 +494,10 @@ automatically populate that feed. For ordered changes from an external CDC consu
 use `Relay.ingest(source, position, notices)` **after the source's
 commit**. The `source` name must identify a single ordered change stream (include
 its partition when applicable); `position` is a positive monotonically increasing
-i64 offset. `notices` is a non-empty `Vec<Relay.Notice>`; one source commit may
-change many rows, so publish all of its notices at the same offset. The Relay
+i64 offset. `notices` is a `Vec<Relay.Notice>`; one source commit may
+change many rows, so publish all of its notices at the same offset. An empty
+vector advances the CDC checkpoint for an irrelevant source commit without
+emitting a false row-change event. The Relay
 stores only the highest accepted offset per source in `feed_external` and appends
 all notices **atomically in the Relay store**. A replay,
 duplicate or older position returns `false`; a new event returns `true`.
@@ -534,6 +536,29 @@ compute. `Source.admit` rejects requests a provider cannot execute; `Source.desc
 returns a capability/schema version contract. `Source.pinSchema` checks a discovered
 schema against the expected typed slots.
 
+### Bounded typed reads across independent databases
+
+`Query.Prepared.fetchAcross(sources, params, maxRows)` runs **one already typed query**
+on each compatible Source and concatenates its decoded result rows in the supplied
+source order. `Source.federated(sources, false, false)` checks source identities and
+SQL semantics before the first query is issued. Every result must fit the explicit
+combined `maxRows` budget (1 to 1,000,000); exceeding the budget is an error, not
+silent truncation. The underlying `fetchBounded` path closes the cursor even when
+an oversized result or a decoding error aborts the read.
+
+```gizlang
+// Inside a function with a prepared query and two already connected Sources:
+const rows = query.fetchAcross([primarySource, archiveSource], parameters, 10000)!;
+```
+
+This is read-only fan-out with common output contracts, **not** distributed JOIN,
+global ORDER BY, a federated aggregate, globally consistent snapshots, atomic
+writes or a distributed commit coordinator. Filtering and ordering apply only
+within each source; results from different sources are simply concatenated.
+Use explicit provenance and a caller-owned merge algorithm where cross-source
+identity, deduplication or ordering matters. The source adapters still enforce
+their own authentication and row policies; DAL scope is not automatically copied.
+
 A PostgreSQL or ODBC `Source` currently advertises `snapshot=false` and
 `changeLog=false` in the generic text adapter even if the underlying server supports
 snapshots or native CDC. `Source.federated` checks each source's identity, collation,
@@ -541,6 +566,22 @@ timezone, dialect and NULL semantics. More than one source with `atomic=true` is
 rejected without a distributed coordinator; `live=true` requires change logs from
 every source. This contract does not by itself implement a global distributed SQL
 planner, cross-database ACID or automatic cross-engine CDC.
+
+### Exact feature boundary
+
+| Workload | Current mechanism | Boundary |
+| --- | --- | --- |
+| Typed read on one database | `Prepared.fetch` / `fetchBounded` | Provider's own transaction and policies |
+| Typed read across matching sources | `Prepared.fetchAcross` | Bounded sequential fan-out, **no** shared snapshot, distributed SQL JOIN or global sorting |
+| Multi-table writes within one database | `Source.transaction` / `Data.within` | One transactional owner |
+| Atomic writes across independent databases | Not supplied | `Source.federated(..., true, ...)` rejects multiple sources; a verified distributed coordinator is required |
+| Live from DAL-controlled writes | `Data.follow` / `Relay` | Changes must be published transactionally |
+| Live from externally committed changes | `Relay.ingest` | Needs an upstream source-specific CDC reader and retained offsets; `Source.postgres` / ODBC do not automatically supply one |
+| ML without SQL | `gizai:ml/*` | Native CPU estimator algorithms; GPU/NPU tensor programming is a separate [Compute](compute.md) capability |
+
+Do not rely on a best-effort dual-write or a sequential SQL fan-out as if either
+provided cross-database ACID. For global transactions, select a single database
+as transactional owner or build and validate a distributed coordinator separately.
 
 ## Migrations and operational boundaries
 
@@ -578,7 +619,7 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 | `gizdb:embedded` | Serve a local GizDB folder if unserved; otherwise connect as client |
 | `gizdb:access` | Native GizDB actor connection, transaction and watch |
 | `gizdb:typed` | Parameter and result slots, codecs, typed contracts |
-| `gizdb:query` | Prepared queries, SQL AST, keyset pages, relations, revision guards |
+| `gizdb:query` | Prepared queries, bounded multi-source fan-out, SQL AST, keyset pages, relations, revision guards |
 | `gizdb:source` | Native, PostgreSQL, ODBC, file, JSON and HTTP adapters and capabilities |
 | `gizdb:ingest/sqlitesource` | SQLite-to-Source adapter |
 | `gizdb:relay` | Transactional notice feed and ordered external CDC intake (`Relay.ingest`) |

@@ -36,8 +36,7 @@ read. A test checks every example on these pages.
 | [GizDB](guides/data.md) | Run the native database and its SQL, indexes, search, streams and server protocols |
 | [Run the GizDB server](guides/gizdb-server.md) | Install, secure, monitor, back up, restore and upgrade a GizDB server |
 | [Vector search](guides/vector.md) | Index embeddings and find the nearest rows with SQL |
-| [Machine learning](guides/ml.md) | Train, predict, serialize and evaluate models in Gizlang without a database |
-| [Machine learning in SQL](guides/sql-ml.md) | Train, deploy and use models with SQL in GizDB |
+| [Machine learning](guides/ml.md) | Train, evaluate and deploy ML with either Gizlang code or GizDB SQL |
 | [Compute](guides/compute.md) | Compute with tensors on the CPU and GPU, write kernels, take gradients |
 | [AI models](guides/ai.md) | Chat, make images and serve the OpenAI API by model name |
 | [Agents](guides/agent.md) | Build an agent: a model in a loop with typed tools, approvals, limits and reasoning effort |
