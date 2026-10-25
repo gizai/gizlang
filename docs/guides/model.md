@@ -1,13 +1,13 @@
 ---
-description: Model data in Gizlang with one record type for the table, typed queries, forms and views.
+description: Declare record models, validation, relations, schema migrations and access policies in Gizlang.
 aliases: /docs/guide/model
 ---
 # Model your data
 
-This guide shows the one way to model data in Gizlang. One record type gives the table, the
-typed queries, the forms, the grids and the charts. The Data Access Layer (DAL) keeps the
-rules: typed values, expected revisions, transactions with one owner, online migrations and
-the access Policy.
+This guide owns the record definition: one Gizlang type gives the table, its field rules,
+form inputs, JSON values and access policy. Use [Data access](data-access.md) to open
+external databases, run typed queries, handle transactions and subscribe to changes.
+For GizDB engine SQL and its server, use [GizDB](data.md).
 
 :::status{of="dal"}
 :::
@@ -17,8 +17,7 @@ the access Policy.
 You need:
 
 - The Gizlang toolchain. Refer to the [installation guide](../start.md).
-- Nothing else. The Data Access Layer is part of the `gizdb` module, and the model
-  annotations are part of `gizdb:model`.
+- Model annotations are in `gizdb:model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model
 
@@ -172,158 +171,8 @@ function main(): void {
 
 The [web guide](web.md) builds a whole app on these two functions.
 
-## Choose how to reach the data
-
-The [web guide](web.md) tutorial uses level 1. Each level below it gives more control and needs more code. Use
-the highest level that does the job, and go down for one query, not for the whole app.
-
-| Level | Use it for | You write |
-| --- | --- | --- |
-| 1. Model (`Data`) | An app that owns its data and wants the table, forms, checks, JSON and tools from one type | A record type, then `Data.find`, `Data.one`, `Data.insert`, `Data.write` and `Data.follow` |
-| 2. Typed query (DAL) | Joins, aggregates, keyset pages, expected revisions, transactions | `Query.Prepared`, `Query.page`, `Query.require` ([open a database](#open-a-database-and-query-it-with-types)); or a Shape's own query, `Model.selectRows` |
-| 3. Connector (`Source`) | The same typed query on another engine | `Access.native` (GizDB), `sqlite` (`gizdb:sqlitesource`), `Source.postgres`, `Source.odbc` |
-| 4. SQL text | A script, an admin write, a statement that no builder covers | `Query.statements(text)`, `Query.sql(text, …)`, `Data.statements(text, params)` |
-| 5. Driver | One embedded SQLite file and no layer at all | `Sqlite.open(path)` and `db.query(sql, params)` |
-
-Level 1 keeps its records in the GizDB database that the app's own process serves: a folder, `data/db` for a
-`Pages.app`, with no server to start. With DATABASE_URL set to a gizdb or PostgreSQL server, the same records live
-there: the app reads and writes them by SQL, its pages follow their changes through a Relay, and it serves on one
-thread. A SQLite file cannot hold an app (it has no schema for the app's people), so `Pages.app` stops with a message
-that says so. Levels 2 to 5 reach the other engines.
-
-At level 1, the records of a Shape are read with a filter whose values are bound.
-
-```gizlang
-import * as Model from "gizdb:model";
-import * as Data from "gizdb:data";
-
-/** A saved note. */
-@Model.Table("notes")
-export type Note = { @Model.Key id: string; title: string; body: string; };
-
-/** The notes with the title TITLE. */
-export function titled(db: Data.Db, title: string): Vec<Note> {
-    const shape = Model.shape<Note>();
-    return Data.find(db, shape, "title = $1", [title], Model.rowReader<Note>(shape))!;
-}
-```
-
-At level 5 you map each column yourself. SQLite gives every column as optional text, and you bind the
-values (`$1`), never put them into the SQL text:
-
-```gizlang
-import {Option} from "gizlang:core";
-import * as Sqlite from "gizlang:sqlite";
-
-function main(): void {
-    const db = Sqlite.open("notes.db")!;
-    db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)")!;
-    const rows = db.query("SELECT id, title FROM notes WHERE title = $1", [Option.some("Milk")])!.rows;
-    print(`${rows.length} notes`);
-}
-```
-
-
-## Open a database and query it with types
-
-`Access.local` opens an embedded database in a folder: the data actor runs in your process. One
-engine opens a folder at a time: a second opener, in this or another process, fails until the
-first closes. The threads of one process (`Task.thread`) share the engine: each thread calls
-`Access.connect(local.endpoint, local.identity, local.secret)` for its own Connection. Other
-processes reach the data through a gizdb server, with `Source.postgres`.
-
-This program makes a table, queries it with a typed query, updates a row with an expected
-revision and rolls a transaction back.
-
-```gizlang
-import {System} from "gizlang:system";
-import {Result} from "gizlang:core";
-import * as Access from "gizdb:access";
-import * as Typed from "gizdb:typed";
-import * as Query from "gizdb:query";
-import {Value, Type, DbError, parse} from "gizdb";
-
-type Task = { id: i64; title: string; revision: i64; };
-
-/** The parameters of the query, and the record of a result row. */
-function params(done: bool): Vec<Value> throws DbError { return [Value.boolean(done)]; }
-function task(row: Vec<Value>): Task throws DbError {
-    return Task(try Typed.integerCodec().decode(row[0]), try Typed.textCodec().decode(row[1]), try Typed.integerCodec().decode(row[2]));
-}
-
-function main(sys: System): void {
-    const dir = sys.temporaryDir()!;
-    const db = Access.local(sys, dir, "guide", 67108864)!;
-    const c = db.connection;
-    c.write(parse("CREATE TABLE tasks(id BIGINT PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL, revision BIGINT NOT NULL)")!, [])!;
-    const rows = [[Value.int(1), Value.text("Write the guide"), Value.boolean(false), Value.int(0)],
-                  [Value.int(2), Value.text("Test the guide"), Value.boolean(false), Value.int(0)]];
-    c.write([Query.insert("tasks", ["id", "title", "done", "revision"], rows)!], [])!;
-
-    // A typed query: columns with codecs, one parameter, decoded records.
-    const id = Query.field("tasks", "id", Typed.integerCodec());
-    const title = Query.field("tasks", "title", Typed.textCodec());
-    const revision = Query.field("tasks", "revision", Typed.integerCodec());
-    const done = Query.field("tasks", "done", Typed.booleanCodec());
-    let tree = Query.where(Query.table("tasks"), Query.equalTo(done, Query.parameter(0, Typed.booleanCodec())));
-    tree = Query.projection(tree, "id", id); tree = Query.projection(tree, "title", title); tree = Query.projection(tree, "revision", revision);
-    tree = Query.orderBy(tree, id, false, false);
-    const outputs = [Typed.Slot("id", Type.int(), false), Typed.Slot("title", Type.text(), false), Typed.Slot("revision", Type.int(), false)];
-    const open = Query.Prepared(tree, [Typed.Slot("done", Type.boolean(), false)], outputs,
-        (input: bool): Result<Vec<Value>, DbError> => { return params(input); },
-        (row: Vec<Value>): Result<Task, DbError> => { return task(row); }, "");
-    const source = Access.native(c, "guide");
-    for (const task of open.fetch(source, false)!) { print(string(task.id) + " " + task.title + " r" + string(task.revision)); }
-
-    // An update that expects the revision it read: exactly one row, or a conflict.
-    const finish = Query.require(parse("UPDATE tasks SET done = true, revision = revision + 1 WHERE id = $1 AND revision = $2")![0], 1)!;
-    c.write([finish], [Value.int(1), Value.int(0)])!;
-    try {
-        void try c.write([finish], [Value.int(1), Value.int(0)]);
-        print("stale write accepted");
-    } catch (error) {
-        print("stale write: " + error.message);
-    }
-
-    // A transaction has one owner. Its writes are visible to others only after commit.
-    const tx = c.begin()!;
-    tx.write([finish], [Value.int(2), Value.int(0)])!;
-    tx.rollback()!;
-    print("open after rollback: " + string(open.fetch(source, false)!.length));
-
-    db.close()!;
-    dir.close();
-}
-```
-
-```text output
-1 Write the guide r0
-2 Test the guide r0
-stale write: required 1 affected rows, got 0
-open after rollback: 1
-```
-
-Rules:
-
-- Write with an expected revision. Read the revision, then write with `Query.require(statement, 1)`.
-  A concurrent write makes the count 0, and the whole write rolls back with a conflict. Read
-  again and retry.
-- Use `Connection.begin` for more than one write that must succeed together. `commit`,
-  `rollback`, `savepoint`, `rollbackTo` and `release` act on that one transaction. An idle
-  transaction expires after its lease.
-- Page with keys, not offsets: `Query.page(source, query, input, keyFields, after, size)`.
-- Load relations in one query for each relation: `Query.include(source, parents, relation)`.
-- Raw SQL with typed results is the escape hatch: `Query.sql(text, parameters, outputs, encode, decode)`.
-  `Query.statements(text)` parses a script of several statements (DDL, admin writes).
-- Write a Shape's records with the SQL text of `Model.insertRowsSql(shape, n)` (or `Store.insert(db, shape, record)` for one record; db/store.giz also has `migrate`, `records`, `record` and `one`) and read them with
-  `Model.select(shape, filter, parameters, encode, of)` (key order). The same statement and query
-  run on each Source: `Access.native(connection, id)` (GizDB), `sqlite(database, id)` (db/ingest/sqlitesource.giz, so a program
-  without SQLite does not link it),
-  `Source.postgres(connection, id)` and `Source.odbc(connection, id, semantics)` (SQLite and MySQL
-  drivers are tested). `Source.semantics(dialect)` gives the
-  collation, time zone and NULL typing of `postgres`, `sqlite` and `mysql`.
-- A watch needs a change log. GizDB gives one (`source.watch`). A SQLite or PostgreSQL client
-  source refuses the watch as a missing capability. A watched query has no `ORDER BY`.
+See [Data access](data-access.md#choose-the-right-data-layer) for CRUD, SQL, typed queries
+and driver selection. The same Model Shape works with the DAL and web actions.
 
 ## Change the model
 
@@ -396,22 +245,20 @@ recursive record, an optional record and a list of records are refused with the 
 
 ## Show the data
 
-The server renders the rows of a Shape into the page. `Data.follow` and `Web.live` keep them current: the page
-gets the patches of the rows that change while it is open. A filter is a GET form, so it works without JavaScript.
-
-Refer to the [web guide](web.md) for pages and actions.
+GizWeb renders the rows of a Shape into HTML. A filter is a GET form, so it works without
+JavaScript. Refer to [GizWeb live updates](web.md#live-updates) for DOM patches and
+[Data access live subscriptions](data-access.md#live-changes-from-database-to-browser)
+for how the DAL delivers committed changes.
 
 ## Reference
 
-| Module | Contents |
+| Module | Owns |
 | --- | --- |
-| `gizdb:model` | Shapes (`shape<T>()`), annotations, input decoding, rows, actions (`action`, `handlers`, `dispatch`), display, DDL, JSON |
-| `gizdb:store` | The store of an app, as a client: a GizDB folder that a process serves, or PostgreSQL or SQLite when DATABASE_URL selects it |
-| `gizdb:embedded` | `open`: a store whose GizDB folder this process serves when no other does (the engine is linked only here) |
-| `gizdb:relay` | Live updates for an external SQL store |
-| `gizdb:access` | Connections, the embedded database (`local`), transactions |
-| `gizdb:typed` | Slots, codecs, row patches and data contracts |
-| `gizdb:query` | Typed queries, keyset pages, includes, aggregates, expected rows, table follow |
-| `gizdb:source` | Sources: the native database, ODBC, documents, files, HTTP JSON |
-| `gizdb:migrate` | Online migrations in batches, and copies from other databases |
-| `gizdb:policy` | The access policy: grants, ancestry and decisions |
+| `gizdb:model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
+| `gizdb:policy` | Grants, ancestry, roles and record-level access decisions |
+| `gizdb:gate` | Enforces row and field policy on scoped model operations |
+| `gizdb:schema` | Checked schema changes before migrations |
+| `gizdb:migrate` | Bounded and resumable migration steps for a Model |
+
+See [Data access](data-access.md#reference) for connections, drivers, transactions,
+typed queries, external sources and change delivery.

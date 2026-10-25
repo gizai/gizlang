@@ -31,8 +31,9 @@ read. A test checks every example on these pages.
 | [Packages](guides/packages.md) | Use the manifest, pins, dependencies and npm packages, and publish a package |
 | [Web apps](guides/web.md) | Build a server-rendered web app with GizWeb |
 | [Accounts and sign-in](guides/auth.md) | People, sessions, teams, API tokens, passkeys and provider sign-in in a GizWeb app |
-| [Model your data](guides/model.md) | Give one record type its table, typed queries, forms and views |
-| [GizDB](guides/data.md) | Use SQL, typed data, transactions, search, streams and database integrations |
+| [Model your data](guides/model.md) | Declare records, schema rules, validation, migrations and access policies |
+| [Data access](guides/data-access.md) | Use the DAL, ORM records, typed queries, transactions, external DBs and live subscriptions |
+| [GizDB](guides/data.md) | Run the native database and its SQL, indexes, search, streams and server protocols |
 | [Run the GizDB server](guides/gizdb-server.md) | Install, secure, monitor, back up, restore and upgrade a GizDB server |
 | [Vector search](guides/vector.md) | Index embeddings and find the nearest rows with SQL |
 | [Machine learning in SQL](guides/sql-ml.md) | Train, deploy and use models with SQL in GizDB |
