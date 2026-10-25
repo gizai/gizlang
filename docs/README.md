@@ -12,7 +12,6 @@ read. A test checks every example on these pages.
 | --- | --- | --- |
 | Start | See what Gizlang can do, install it and run a first program | [Tour](tour.md), [Start](start.md) |
 | Guides | Do a task, from an empty folder to a result | [Guides](#guides) |
-| Operations | Run a server on your own machines | [Operations](#operations) |
 | Reference | Find an exact fact: a declaration, a command, a rule | [Reference](reference/README.md) |
 | Internals | Change Gizlang itself | [Internals](#internals) |
 
@@ -33,24 +32,19 @@ read. A test checks every example on these pages.
 | [Web apps](guides/web.md) | Build a server-rendered web app with GizWeb |
 | [Accounts and sign-in](guides/auth.md) | People, sessions, teams, API tokens, passkeys and provider sign-in in a GizWeb app |
 | [Model your data](guides/model.md) | Give one record type its table, typed queries, forms and views |
-| [GizDB](guides/data.md) | Use the database in a program or as a server |
+| [GizDB](guides/data.md) | Use SQL, typed data, transactions, search, streams and database integrations |
+| [Run the GizDB server](guides/gizdb-server.md) | Install, secure, monitor, back up, restore and upgrade a GizDB server |
 | [Vector search](guides/vector.md) | Index embeddings and find the nearest rows with SQL |
 | [Machine learning in SQL](guides/sql-ml.md) | Train, deploy and use models with SQL in GizDB |
 | [Compute](guides/compute.md) | Compute with tensors on the CPU and GPU, write kernels, take gradients |
 | [AI models](guides/ai.md) | Chat, make images and serve the OpenAI API by model name |
 | [Agents](guides/agent.md) | Build an agent: a model in a loop with typed tools, approvals, limits and reasoning effort |
 | [Storage](guides/storage.md) | Manage buckets, objects, keys and volumes |
+| [Run a storage range](guides/storage-range.md) | Operate storage nodes on your own disks and machines |
 | [JavaScript and Python](guides/javascript-python.md) | Run JavaScript, TypeScript and Python programs on the VM |
 | [C and C++](guides/c-cpp.md) | Import C and C++ files, link C libraries and declare C functions |
 | [Your Giz account](guides/giz-account.md) | Use models, Drive, tables, Computers, Apps and Agents from the `giz` command |
 | [Migrate](guides/migrate.md) | Map Node.js, Next.js, PostgreSQL, Redis and S3 to their Gizlang equivalents |
-
-## Operations
-
-| Page | What you do |
-| --- | --- |
-| [The GizDB server](operations/gizdb-server.md) | Install, configure, back up and monitor the server on one Linux machine |
-| [A storage range](operations/storage-range.md) | Run storage on your own disks and machines |
 
 ## Reference
 
