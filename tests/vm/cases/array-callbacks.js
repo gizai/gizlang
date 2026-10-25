@@ -15,6 +15,33 @@ function run(a) {
 let out = "";
 for (let k = 0; k < 300; k++) { out = run([1, 2, 3, 4, 5, 6]); }
 console.log(out);
+function snapshotReduce(a) {
+    return a.reduce((sum, x, i) => { if (i === 0) a.push(10); return sum + x; }, 0);
+}
+function snapshotFind(a) {
+    let count = 0;
+    a.find((x, i) => { count++; if (i === 0) a.length = 0; return false; });
+    return count;
+}
+function inheritedAfterShrink() {
+    const proto = Object.create(Array.prototype);
+    proto[2] = 9;
+    const a = [1, 2, 3];
+    Object.setPrototypeOf(a, proto);
+    let seen = "";
+    a.forEach((x, i) => { seen += i + ":" + x + ";"; if (i === 0) a.length = 1; });
+    return seen;
+}
+function inheritedArray() {
+    const proto = [, , 7];
+    const a = [1, , ,];
+    Object.setPrototypeOf(a, proto);
+    return a[2] + ":" + (2 in a) + ":" + a.map(x => x).join();
+}
+for (let k = 0; k < 500; k++) {
+    out = snapshotReduce([1, 2]) + " " + snapshotFind([1, 2, 3]) + " " + inheritedAfterShrink() + " " + inheritedArray();
+}
+console.log(out);
 for (let k = 0; k < 300; k++) { out = run([1, , 3, , 5]); }
 console.log(out, [1, , 3].map(x => x).length, 1 in [1, , 3].map(x => x));
 function grow(a) { let n = 0; a.forEach(x => { if (a.length < 8) a.push(x); n++; }); return n + ":" + a.length; }
