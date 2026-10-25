@@ -4,4 +4,5 @@ def mean(values: list[float]) -> float:
 def double_it(n: int) -> int:
     return n * 2
 
-FACTOR = 10
+FACTOR: int = 10
+

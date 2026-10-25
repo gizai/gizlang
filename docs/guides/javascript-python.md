@@ -129,7 +129,7 @@ You can use third-party packages installed via npm or pip directly through impor
    ```
    ```gizlang title="app.giz"
    import {checkVersion} from "./version.ts";
-   print(checkVersion("1.2.3", "^1.0.0")); // true
+   console.log(checkVersion("1.2.3", "^1.0.0")); // true
    ```
 
 2. **pip packages & Python standard library**: Python files resolve packages from the nearest virtual environment (`.venv` or `$VIRTUAL_ENV`), `site-packages`, and CPython 3.15 standard library:
@@ -140,7 +140,7 @@ You can use third-party packages installed via npm or pip directly through impor
    ```
    ```gizlang title="app.giz"
    import {hypot} from "./calc.py";
-   print(hypot(3.0, 4.0)); // 5.0
+   console.log(hypot(3.0, 4.0)); // 5.0
    ```
 
 ### Shared libraries (.so) and C extensions
