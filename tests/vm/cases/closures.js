@@ -31,3 +31,11 @@ const curry = f => a => b => f(a, b);
 console.log(curry(Math.pow)(2)(8), [1, 2, 3].map(String), ["1", "2", "3"].map(Number));
 console.log((function () { return typeof this; })(), (() => typeof this)());
 console.log("done");
+function capture(n) { return () => ++n; }
+function invokeZero(fn) { return fn(); }
+let capturedTotal = 0;
+for (let i = 0; i < 2000; i++) {
+    const fn = capture(i);
+    capturedTotal += invokeZero(fn) + invokeZero(fn);
+}
+console.log(capturedTotal, invokeZero(Boolean), invokeZero(() => 9), invokeZero((x => x).bind(null, 7)));
