@@ -84,3 +84,13 @@ warmed.push(3);
 delete Array.prototype[8];
 Array.prototype.length = 0;
 console.log(intercepted, indexLength, warmed.length, Object.hasOwn(warmed, '8'));
+
+// Apply captures length once, but each indexed read observes changes made by earlier getters.
+const moved = [0, 1, 2];
+Object.defineProperty(moved, '0', { get() {
+    moved[8] = 99;
+    moved[1] = 7;
+    delete moved[2];
+    return 4;
+}, configurable: true });
+console.log((function (...items) { return items.join(','); }).apply(null, moved));
