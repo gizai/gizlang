@@ -102,3 +102,44 @@ console.log(Object.getOwnPropertyDescriptor(Math, "PI").writable, Object.getOwnP
 console.log(Object.getOwnPropertyDescriptor([1, 2], "length").enumerable, Object.getOwnPropertyDescriptor("ab", 0).value);
 console.log(Object.groupBy([1, 2, 3, 4], (x) => (x % 2 ? "odd" : "even")));
 console.log({}.__proto__ === Object.prototype, Object.getOwnPropertyNames(function (a, b) {}).sort());
+
+// Native metadata stays deleted and can become ordinary data or accessor properties.
+const native = Date.prototype.getYear;
+const nativeLength = Object.getOwnPropertyDescriptor(native, "length");
+console.log(nativeLength.value, nativeLength.writable, nativeLength.enumerable, nativeLength.configurable);
+console.log(delete native.length, delete native.name, Object.hasOwn(native, "length"), Object.hasOwn(native, "name"));
+console.log(native.length, JSON.stringify(native.name), JSON.stringify(Object.getOwnPropertyNames(native)));
+Object.defineProperty(native, "name", { get() { return this === native ? "changed" : "wrong"; }, configurable: true });
+Object.defineProperty(native, "length", { value: 9, writable: true, enumerable: true, configurable: true });
+console.log(native.name, native.length, Object.keys(native).join(","));
+console.log(typeof Function.prototype, Function.prototype());
+const callables = [function regular(a, b = 1) {}, (a, b = 1) => a, async function asyncOne(a, b = 1) {}, function* genOne(a, b = 1) {}, (function target(a, b) {}).bind(null, 1)];
+console.log(callables.map(f => f.length).join(","));
+console.log(callables.map(f => {
+    delete f.length;
+    delete f.name;
+    return Object.hasOwn(f, "length") + ":" + Object.hasOwn(f, "name");
+}).join(","));
+Object.defineProperty(callables[4], "name", { get() { return "bound accessor"; }, configurable: false });
+console.log(callables[4].name, Object.getOwnPropertyDescriptor(callables[4], "name").configurable);
+const callableParent = Object.create(Function.prototype);
+function BoundTarget(a) { this.value = a; }
+Object.setPrototypeOf(BoundTarget, callableParent);
+Object.defineProperty(BoundTarget, "length", { value: Infinity });
+const firstBound = Function.prototype.bind.call(BoundTarget, null, 5);
+const secondBound = Function.prototype.bind.call(firstBound, null);
+const nestedInstance = new secondBound();
+console.log(Object.getPrototypeOf(firstBound) === callableParent, firstBound.length, nestedInstance.value, nestedInstance instanceof BoundTarget, nestedInstance instanceof secondBound);
+console.log(eval("let unicodeSpace\u00a0=\u30001; unicodeSpace"), eval("let \\u{10400}=7; \\u{10400}"));
+try { eval("let \\u0069f=1"); } catch (e) { console.log(e.name); }
+console.log(eval("function unicodeReturn(){return\u2028 9;} unicodeReturn()"));
+console.log(Object.getOwnPropertyNames([1]).join(","), Object.keys(Object.getOwnPropertyDescriptors([1])).join(","));
+console.log(Object.hasOwn(Object.getOwnPropertyDescriptors(function reflected() {}), "prototype"));
+Object.defineProperty(BoundTarget, Symbol.hasInstance, { value: value => value === 11 });
+console.log(11 instanceof firstBound, 11 instanceof secondBound);
+Object.defineProperty(secondBound, Symbol.hasInstance, { value: () => true });
+console.log({} instanceof secondBound, Function.prototype[Symbol.hasInstance].call({}, 3));
+function InvalidPrototype() {}
+InvalidPrototype.prototype = 1;
+try { console.log({} instanceof InvalidPrototype); } catch (e) { console.log(e.name); }
+try { console.log({} instanceof { [Symbol.hasInstance]: 1 }); } catch (e) { console.log(e.name); }
