@@ -180,3 +180,42 @@ class Shift:
     def __add__(self, n): return f'add {n}'
     def __sub__(self, n): return f'sub {n}'
 print(Shift() - 1, Shift() + 1, Shift() - 0)
+
+# Attribute overrides dispatch once; object methods still honor data descriptors.
+class ManagedValue:
+    def __get__(self, instance, owner):
+        if instance is None: return self
+        return instance.__dict__['storage']
+    def __set__(self, instance, value): instance.__dict__['storage'] = value + 1
+    def __delete__(self, instance): del instance.__dict__['storage']
+
+class AttributeHooks:
+    value = ManagedValue()
+    def __init__(self): object.__setattr__(self, 'events', [])
+    def __setattr__(self, name, value):
+        self.events.append('set:' + name)
+        object.__setattr__(self, name, value)
+    def __delattr__(self, name):
+        self.events.append('del:' + name)
+        object.__delattr__(self, name)
+
+hooks = AttributeHooks()
+hooks.__dict__['value'] = 'shadow'
+hooks.value = 4
+print(hooks.value, hooks.__dict__['value'])
+del hooks.value
+setattr(hooks, 'value', 8)
+delattr(hooks, 'value')
+print(hooks.events, 'storage' in vars(hooks))
+object.__setattr__(hooks, 'value', 10)
+print(hooks.value, len(hooks.events))
+object.__delattr__(hooks, 'value')
+print('storage' in vars(hooks), len(hooks.events))
+
+class SuperDelete:
+    def __delattr__(self, name): super().__delattr__(name)
+
+managed = SuperDelete()
+managed.value = 1
+del managed.value
+print(hasattr(managed, 'value'))

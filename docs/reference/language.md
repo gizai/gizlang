@@ -733,6 +733,7 @@ Pure POSIX string operations: `join(parts: Vec<string>)`, `normalize`, `dirname`
 Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 
 - `codePoints(text): Vec<i64>` and `fromCodePoints(points): string`.
+- `codePointAt(text, byteOffset): CodePoint` reads one scalar and returns its `value` and the `next` byte offset. The offset must be a UTF-8 character boundary.
 - `appendCodePoint(out, scalar): void`. This is the shared UTF-8 encoder. Scalars exclude surrogates.
 - Full case mapping with `toUpper` and `toLower` (`Straße` → `STRASSE`, final sigma), and `fold`.
 - `normalize(text, "NFC" | "NFD" | "NFKC" | "NFKD")`.

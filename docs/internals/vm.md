@@ -67,6 +67,13 @@ own server code. `tests/vm/node/http-face.js` checks the bytes against Node's.
 
 Not built yet: workers (`worker_threads`), `vm` contexts, function source text in `toString`.
 
+JavaScript callables keep `name` and `length` in ordinary property slots. Their initial descriptors are read-only,
+non-enumerable and configurable. Closures made by the interpreter and the JIT use the same layout. Bound callables
+use the common object header and keep their target, receiver and arguments before those slots.
+
+Python attribute writes and deletion dispatch the type's overrides first. `object.__setattr__` and
+`object.__delattr__` use the shared descriptor and storage operations without dispatching the override again.
+
 ## 3. JIT
 
 - **Property caches.** Each access site has an inline cache: one map, its location and holder, and a record of up to

@@ -87,3 +87,20 @@ console.log(out);
 function thrower(a) { try { a.forEach(x => { if (x === 2) throw new Error("at " + x); }); } catch (e) { return e.message; } }
 for (let k = 0; k < 300; k++) { out = thrower([1, 2, 3]); }
 console.log(out);
+// Search methods share indexed reads and never copy an array-like before coercing fromIndex.
+const searchPrototype = Object.create(Array.prototype);
+searchPrototype[1] = 8;
+const searchValues = [2, , 2];
+Object.setPrototypeOf(searchValues, searchPrototype);
+console.log(searchValues.indexOf(8), searchValues.lastIndexOf(8), searchValues.includes(8), searchValues.lastIndexOf(2, 1), searchValues.lastIndexOf(2, -1.5));
+const searchTrace = [];
+const searchLike = { length: 3, 0: 'a', 2: 'c' };
+Object.defineProperty(searchLike, '1', { get() { searchTrace.push('get'); return 'b'; } });
+const searchFrom = { valueOf() { searchTrace.push('from'); delete searchLike[2]; return 1; } };
+console.log(Array.prototype.indexOf.call(searchLike, 'c', searchFrom), searchTrace.join(','));
+const wideSearch = { length: Number.MAX_SAFE_INTEGER };
+wideSearch[Number.MAX_SAFE_INTEGER - 1] = 42;
+console.log(Array.prototype.lastIndexOf.call(wideSearch, 42), Array.prototype.indexOf.call(wideSearch, 42, Number.MAX_SAFE_INTEGER - 1), Array.prototype.includes.call(wideSearch, 42, Number.MAX_SAFE_INTEGER - 1));
+const neverCoerce = { valueOf() { throw new Error('unexpected coercion'); } };
+console.log([].indexOf(1, neverCoerce), [].lastIndexOf(1, neverCoerce), [].includes(1, neverCoerce));
+try { [1].indexOf(1, Symbol()); } catch (e) { console.log(e.name); }
