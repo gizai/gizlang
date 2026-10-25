@@ -74,6 +74,11 @@ use the common object header and keep their target, receiver and arguments befor
 Python attribute writes and deletion dispatch the type's overrides first. `object.__setattr__` and
 `object.__delattr__` use the shared descriptor and storage operations without dispatching the override again.
 
+Array prototype methods read and write the original receiver through the indexed object protocol. They keep the
+initial length while argument conversions and callbacks can change its elements. Mutations use throwing property
+stores and deletions; copying methods read only the retained elements, in their specified order. Array iterators
+read the current length on each step and stay exhausted after their first completed step.
+
 ## 3. JIT
 
 - **Property caches.** Each access site has an inline cache: one map, its location and holder, and a record of up to
@@ -83,8 +88,7 @@ Python attribute writes and deletion dispatch the type's overrides first. `objec
   only when a prototype or a class gains, loses or changes a key, or gets a new prototype: an object that is no
   prototype moves to another map instead (Express sets the prototype of each request). A prototype set on such an
   object reuses the map it made before for the same map and prototype.
-  A value that is no slot is cached by its map too (`IC_VIRTUAL`): an array's or a string's length, and a function's
-  `name` and `length` (its FuncInfo's, while its map has no own slot of the key, as `this.constructor.name` reads it).
+  A value that is no slot is cached by its map too (`IC_VIRTUAL`): an array's or a string's length.
   An element access `o[k]` whose key is one atom or symbol that is no index (Node's `this[kHeaders]`) has a keyed
   cache: a raw record of that key and a property cache, which compiled code guards on the key and embeds like
   `o.k`. A second key makes the site generic. Each collection marks the maps, holders and keys of the feedback
