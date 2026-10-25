@@ -1,3 +1,5 @@
+import json
+
 def hidden():
     # The nested mean must not shadow the exported module-level mean.
     def mean(values: str) -> str:
@@ -9,6 +11,9 @@ def mean(values: list[float]) -> float:
 
 def double_it(n: int) -> int:
     return n * 2
+
+def json_length(payload: str) -> int:
+    return len(json.loads(payload))
 
 FACTOR: int = 10
 
