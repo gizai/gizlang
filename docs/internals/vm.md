@@ -83,6 +83,7 @@ Arrays keep logical length independently from their allocated element prefix. Fa
 descriptors use ordinary property slots; promoting an index removes its dense value. Dense JavaScript JIT loads
 guard this storage contract, while Python lists keep their dense representation. Length writability, extensibility,
 sealing and element freezing are independent states. Shrinking length stops at a non-configurable element.
+Array-like argument copying captures length once and reads the current element storage after each getter.
 
 JavaScript primitive wrappers are host objects with one immutable internal value. String wrappers expose UTF-16
 characters and length as fixed data properties; their other properties use ordinary slots. Built-in value methods
