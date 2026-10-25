@@ -57,12 +57,12 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 
 | Variable | Effect | More |
 | --- | --- | --- |
-| `GIZDB_PASSWORD` | The password that the GizDB server asks for. The same as `--password`. | [GizDB server](../operations/gizdb-server.md) |
+| `GIZDB_PASSWORD` | The password that the GizDB server asks for. The same as `--password`. | [GizDB server](../guides/gizdb-server.md) |
 | `GIZDB_MODELS`, `GIZDB_MODELS_ALLOW`, `GIZDB_MODELS_LIMIT` | The models folder of SQL ML functions, the model names that may be fetched, and the bytes that they may hold. | [SQL ML](../guides/sql-ml.md) |
 | `GIZ_STORAGE_NODES`, `GIZ_STORAGE_CREDENTIAL`, `GIZ_STORAGE_SITE` | For a GizFS client: the nodes of the range, the issued credential, and the site to read from first. | [Storage](../guides/storage.md) |
-| `GIZ_STORAGE_KEY`, `GIZ_STORAGE_HISTORY`, `GIZ_STORAGE_RESTORE_KEY`, `GIZ_STORAGE_VOTERS` | For a GizFS node: the master key, the name of the range, the key of a backup to restore, and the IDs of the nodes that vote (comma separated). | [Storage range](../operations/storage-range.md) |
-| `GIZ_STORAGE_TLS_CHAIN`, `GIZ_STORAGE_TLS_KEY` | The certificate chain and the key of a GizFS node. | [Storage range](../operations/storage-range.md) |
-| `GIZ_STORAGE_SCRUB_INTERVAL_MS`, `GIZ_STORAGE_SCRUB_BYTES_PER_SECOND` | How often a node reads its stored data again to find damage, and how fast. The defaults are 30 s and 8 MiB/s. | [Storage range](../operations/storage-range.md) |
+| `GIZ_STORAGE_KEY`, `GIZ_STORAGE_HISTORY`, `GIZ_STORAGE_RESTORE_KEY`, `GIZ_STORAGE_VOTERS` | For a GizFS node: the master key, the name of the range, the key of a backup to restore, and the IDs of the nodes that vote (comma separated). | [Storage range](../guides/storage-range.md) |
+| `GIZ_STORAGE_TLS_CHAIN`, `GIZ_STORAGE_TLS_KEY` | The certificate chain and the key of a GizFS node. | [Storage range](../guides/storage-range.md) |
+| `GIZ_STORAGE_SCRUB_INTERVAL_MS`, `GIZ_STORAGE_SCRUB_BYTES_PER_SECOND` | How often a node reads its stored data again to find damage, and how fast. The defaults are 30 s and 8 MiB/s. | [Storage range](../guides/storage-range.md) |
 | `GIZ_STORAGE_CACHE_BYTES`, `GIZ_STORAGE_NETWORK_MEMORY_BYTES` | The read cache of a node (default: part of the free space, at most 64 GiB) and the memory of its transfers in flight. | [Storage internals](../internals/storage.md) |
 | `GIZ_STORAGE_EC_AFTER_MS`, `GIZ_STORAGE_GC_EXCLUSIVE` | The age at which copies become erasure-coded stripes (negative: never), and `1` to run garbage collection only with exclusive access. | [Storage internals](../internals/storage.md) |
 | `GIZ_S3_ENDPOINT`, `GIZ_S3_REGION`, `GIZ_S3_ACCESS`, `GIZ_S3_SECRET` | For `giz storage s3`: the gateway, its region, and the access key and secret. | [Storage](../guides/storage.md) |
