@@ -355,10 +355,14 @@ For a typed Source instead of a `Store.Database`, use this inside a function wit
 ```gizlang
 import * as Pg from "gizlang:postgres";
 import * as Source from "gizdb:source";
+import {System} from "gizlang:system";
 
-const connection = Pg.connect(sys, Pg.optionsOf(sys.environment("DATABASE_URL")!)!)!;
-const source = Source.postgres(connection, "customers");
-// Run a Query.Prepared on source. Close connection when the work is done.
+function customers(sys: System): void {
+    const connection = Pg.connect(sys, Pg.optionsOf(sys.environment("DATABASE_URL")!));
+    const source = Source.postgres(connection, "customers");
+    // Run a Query.Prepared on source. Close connection when the work is done.
+    connection.close();
+}
 ```
 
 See [Open a database and query it with types](#open-a-database-and-query-it-with-types)
@@ -505,9 +509,11 @@ duplicate or older position returns `false`; a new event returns `true`.
 ```gizlang
 import * as Relay from "gizdb:relay";
 
-// Inside a CDC consumer with a Relay named feed, after an external commit:
-const accepted = feed.ingest("orders/public/partition-0", 101,
-    [Relay.Notice("orders", "42", false)])!;
+// Call after the external transaction commits.
+function publish(feed: Relay.Relay): bool {
+    return feed.ingest("orders/public/partition-0", 101,
+        [Relay.Notice("orders", "42", false)]);
+}
 ```
 
 A consumer must translate its provider's native LSN or binlog coordinate to an
@@ -547,8 +553,12 @@ silent truncation. The underlying `fetchBounded` path closes the cursor even whe
 an oversized result or a decoding error aborts the read.
 
 ```gizlang
-// Inside a function with a prepared query and two already connected Sources:
-const rows = query.fetchAcross([primarySource, archiveSource], parameters, 10000)!;
+import * as Query from "gizdb:query";
+import {Source} from "gizdb:source";
+
+function across<P, R>(query: Query.Prepared<P, R>, primary: Source, archive: Source, parameters: P): Vec<R> {
+    return query.fetchAcross([primary, archive], parameters, 10000);
+}
 ```
 
 This is read-only fan-out with common output contracts, **not** distributed JOIN,
