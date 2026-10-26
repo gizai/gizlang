@@ -28,7 +28,7 @@ Gizlang 0.1.0: natively compiled TypeScript, with the whole stack built in.
 Usage: giz COMMAND [ARGUMENT...]
 
 Commands:
-  init [DIR]       Create a project (--template chat or todo for an app)
+  init [DIR]       Create a project (--template desk or todo for an app)
   run FILE         Build and run a program (.giz, .ts, .js or .py)
   …
 ```
@@ -49,7 +49,7 @@ Commands:
 
 `giz init NAME` makes a folder with `main.giz`, `main.test.giz` and a `package.json` that names the entry file and the
 toolchain version. It pins no hash of your own files, so you edit them and add new ones freely.
-`giz init NAME --template chat` copies an example app instead: `chat` (a local AI chat app of agents) or `visits` (a
+`giz init NAME --template desk` copies the canonical GizDesk application instead; `visits` (a
 web server over SQL).
 You can also make the files yourself, as this section shows.
 

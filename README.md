@@ -21,80 +21,26 @@ and no separate database.
 
 ```sh
 npm install -g @gizai/cli
-giz init my-chat --template chat && cd my-chat
+giz init my-desk --template desk && cd my-desk
 giz run main.giz            # then open http://127.0.0.1:8080
 ```
 
 The first Gizlang command downloads the toolchain (about 190 MB). It runs on Linux x86-64; on Windows use WSL 2, and
 anywhere use the [Playground](https://gizstack.com/play). [Start](https://gizstack.com/docs/start) takes five minutes.
 
-## A local AI app in two files
+## GizDesk — first-class AI agent workspace
 
-<p align="center"><img src="docs/images/chat.png" alt="The chat app: asked to draw a red fox in the snow and film it running, the agent drew the picture and filmed the clip on the local GPU" width="820"></p>
-
-An agent chat in the spirit of ChatGPT that also draws pictures and films video clips: conversations, plans,
-sub-agents, tools that wait for your approval, file attachments, MCP plugins, stop, and a choice of models. The language, image and
-video models run on your computer, and every open tab shows the answer live. The program is this file, and the page
-is [`pages/index.ghtml`](examples/chat/pages/index.ghtml), one file of HTML with state. There is no API route, no
-client script and no build step.
-
-```ts file="examples/chat/main.giz"
-// A local AI chat app of agents: conversations, plans, sub-agents, tools that wait for approval, attachments and a
-// choice of models. The models run on this computer, or come from your giz.ai account (`giz auth login`) or any
-// OpenAI-compatible API (AI_URL, AI_API_KEY). The page (pages/index.ghtml) writes a message as a row; Chat.serve runs
-// the agent and writes its answer as rows while it comes, and every open page shows them live.
-// The orb beside + talks: the agent hears the person (the speech-to-text model LISTEN_MODEL, on this computer by
-// default) and answers aloud, a sentence at a time, through the API's speech model (SPEAK_MODEL and SPEAK_VOICE).
-// Run: giz run main.giz, then open http://127.0.0.1:8080. With TLS_DOMAINS=chat.example.com set, it gets its
-// certificate and serves HTTPS with HTTP/2 and HTTP/3.
-import {System} from "gizlang:system";
-import * as Pages from "gizweb:pages";
-import * as Chat from "gizweb:chat";
-import * as Studio from "gizai:studio";
-import * as Agent from "gizai:agent";
-import {site} from "./pages/.routes";
-
-/** Draws a picture. */
-type Picture = {
-    /** What the picture shows, in detail: the subject, the place, the light and the style. */
-    prompt: string;
-};
-/** Films a video clip of about four seconds. */
-type Clip = {
-    /** What happens in the clip, in detail. */
-    prompt: string;
-};
-/** The address of the file the tool made. */
-type Made = { file: string; };
-
-function main(sys: System): i64 {
-    const app = Pages.app(sys, site, Chat.shapes());
-    const ai = Studio.studio(sys);
-    const draw = Agent.tool<Picture, Made>(
-        "draw", (p: Picture): Made => ({ file: app.file(ai.image(p.prompt), "png") })
-    );
-    const film = Agent.tool<Clip, Made>("film", (c: Clip): Made => ({ file: app.file(ai.video(c.prompt), "mp4") }));
-    const agent = Agent.agent(ai.model(), "You are a helpful assistant. Draw or film when asked to.", [draw, film]);
-    Chat.serve(app, ai, agent, ["Draw a fox in the snow, then film it running", "Plan three days in Kyoto in spring"]);
-    // The talk button: the element records the person and plays the spoken answer (Chat.voiceScript).
-    const talking = app.enhance("giz-voice", Chat.voiceScript(), b"")!;
-    return talking.listen(8080);
-}
-```
+**GizDesk** is the full AI-native workplace built on Gizlang and GizWeb. It runs as a top-level application in [desk/](desk/README.md), not as a duplicated example: the original agent runtime and GizDB models are reusable modules in `ai/` and `web/`. The interface is modeled on GizStack: **conversation on the left, content and agent output on the right**. Agents, model comparison, voice and character video, tool approvals, MCP tools, skills, schedules, memories, projects, knowledge and artifacts all share the same live data and execution path.
 
 ```sh
-npm install -g @gizai/cli
-giz init my-chat --template chat && cd my-chat
-giz run main.giz                 # then open http://127.0.0.1:8080
-giz build main.giz -o chat       # or one native binary: server, database and model runtime in it
+giz desk                   # launch the first-class workspace
+# From a Gizlang source checkout, for hot reload:
+cd desk && ../bin/giz live main.giz
+# To start an independently editable GizDesk project:
+giz init my-desk --template desk && cd my-desk && giz run main.giz
 ```
 
-The first answer downloads Qwen 3.5 4B from Hugging Face (about 9 GB) into `~/.cache/gizlang`. Chat runs on the CPU,
-and much faster on a GPU (NVIDIA, or AMD through ROCm). Pictures and video need a GPU and download their models on
-first use: Z-Image Turbo, then LTX-2.5, whose license you accept on Hugging Face before you set `HF_TOKEN`. On a Radeon
-8060S the first picture takes a few minutes while the models load, then a picture takes about 40 s and a 4 s clip
-about 4 minutes. Pick another model in the page, or set `AI_URL` for
-any OpenAI-compatible API.
+The default development server is `http://127.0.0.1:8080` (set `GIZDESK_PORT` to change it). Keep it bound to localhost unless owner authentication and HTTPS are configured. [Architecture, deployment, environment variables, data security and tests](desk/README.md) live with the app; [its single real interface](desk/pages/index.ghtml) and [composition root](desk/main.giz) are the canonical sources. There is one canonical application and one shared agent runtime, without duplicate copies.
 
 ## A live app over typed data
 
