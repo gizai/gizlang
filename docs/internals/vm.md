@@ -71,6 +71,9 @@ JavaScript callables keep `name` and `length` in ordinary property slots. Their 
 non-enumerable and configurable. Closures made by the interpreter and the JIT use the same layout. Bound callables
 use the common object header and keep their target, receiver and arguments before those slots.
 
+CommonJS `require` and namespace creation read `module.exports` through JavaScript property access. An export getter
+receives the module as `this`; its exceptions reach the caller. A CommonJS namespace keeps the export value it first read.
+
 Python attribute writes and deletion dispatch the type's overrides first. `object.__setattr__` and
 `object.__delattr__` use the shared descriptor and storage operations without dispatching the override again.
 

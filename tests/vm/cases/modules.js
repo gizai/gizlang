@@ -12,10 +12,24 @@ for (const bad of ['./missing', 'no-such-package']) {
 // A module's top-level names are its own, not the global object's.
 var moduleVar = 1;
 console.log(typeof globalThis.moduleVar);
+// CommonJS exports use ordinary property reads, including cached modules and getter errors.
+const getterFirst = require('./modules/getter.cjs');
+const getterSecond = require('./modules/getter.cjs');
+console.log(getterFirst.read < getterSecond.read, getterFirst !== getterSecond, getterFirst.receiver, getterSecond.receiver);
+for (let i = 0; i < 2; i++) {
+    try { require('./modules/throwing-getter.cjs'); }
+    catch (e) { console.log(e.name, e.message); }
+}
 // Dynamic import of an ES module: its names are live, and a CommonJS module is its default.
 import('./modules/esm.mjs').then((ns) => {
     console.log(Object.keys(ns).filter((k) => k !== 'module.exports').sort().join());
     console.log(ns.answer, ns.default(), ns.first, ns.renamed, ns.shown, ns.extra, ns.meta, ns.fromJson, ns.bnsName);
     console.log(ns.counter, ns.bump(), ns.bump(), ns.counter, new ns.Shape().area(), ns.name, ns.ns.aSeen);
     return import('./modules/plain.cjs');
-}).then((ns) => console.log(typeof ns.default, ns.extra, ns.default(5)));
+}).then((ns) => {
+    console.log(typeof ns.default, ns.extra, ns.default(5));
+    return import('./modules/getter.cjs');
+}).then((ns) => {
+    console.log(ns.default.receiver, typeof ns.default.read);
+    return import('./modules/throwing-getter.cjs');
+}).catch((e) => console.log(e.name, e.message));
