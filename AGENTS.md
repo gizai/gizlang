@@ -52,7 +52,9 @@ bin/giz tools/perf/profile.giz -- CMD  # CPU profile of every process of CMD (do
 
 - Edit, `check` while you edit, then run the tests of the changed paths once. CI runs the rest.
 - A slow command is profiled before it is tuned: measure with `tools/perf/profile.giz`, fix the largest owner, compare
-  with `--baseline`.
+  with `--baseline`. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
+- After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
+  (minutes): start it detached and poll its log; `GIZLANG_LOCAL=1` builds here instead of on a remote slot.
 - `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. `bin/giz` re-embeds the SDK module names
   (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.

@@ -223,6 +223,11 @@ you read any other module.**
   parts that are used in registers. Thus the code of a case access does not grow with the leaves. A
   record of more than six words goes to a call as a pointer (`emit.giz` `byReference`), and a returned
   aggregate goes through a pointer to the result.
+- A wide aggregate (more than 256 bytes, `ir.giz` `wide`) is built and read where it lies: a constructor
+  zeroes its temporary once and writes each field there, a `try` writes its failure into the result and
+  reads its operand's parts from the operand's temporary, and a slot passed by reference drops in place.
+  SelectionDAG splits each whole-aggregate load and store into one per scalar, so a 22 KB model record
+  stored after each field and on each `try` made 10 MB of code and three minutes of clang for one function.
 - Checker diagnostics keep the first generic instance that fails. Thus a later invalid
   specialization points to its own caller, also when an earlier valid specialization shares
   the same template tokens.
