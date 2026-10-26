@@ -20,7 +20,7 @@ your change needs.
 
 ## Writing
 
-- Code, comments and documents are English, in short, plain sentences.
+- All code, comments, commit messages, and documentation are strictly English in short, plain sentences. Never write or commit Korean text in documents, code comments, or error messages (except explicit unicode/locale test fixtures).
 - Documents under `docs/` state what is true today. A behavior change comes with its test in `tests/`
   ([tests/README](tests/README.md)).
 - At easily misread code, one comment line says the intent and what breaks if it changes.
