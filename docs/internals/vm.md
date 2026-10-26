@@ -73,6 +73,7 @@ use the common object header and keep their target, receiver and arguments befor
 
 CommonJS `require` and namespace creation read `module.exports` through JavaScript property access. An export getter
 receives the module as `this`; its exceptions reach the caller. A CommonJS namespace keeps the export value it first read.
+Dynamic `import` converts its specifier to a string and rejects its promise when that conversion throws.
 
 Python attribute writes and deletion dispatch the type's overrides first. `object.__setattr__` and
 `object.__delattr__` use the shared descriptor and storage operations without dispatching the override again.
