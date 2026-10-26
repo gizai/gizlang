@@ -241,12 +241,14 @@ static int callback_run(int slot, void *arg) {
     Callback *c = &callbacks[slot];
     int answer = (int)c->result;
     if (c->target) answer = ((int (*)(W, W))(uintptr_t)c->target)(c->first, (W)(uintptr_t)arg) == 0 ? (int)c->result : 0;
-    if (c->size > 0 && c->records) {
-        int64_t size = arg ? c->size : 0;
+    if (c->size != 0 && c->records) {
+        /* -8 records the integer-class callback argument itself, including zero. */
+        int64_t size = c->size == -8 ? 8 : arg && c->size > 0 ? c->size : 0;
         Record *r = malloc(sizeof(Record) + (size_t)size);
         if (!r) return 0;
         r->tag = c->tag; r->size = size;
-        if (size) memcpy(r->data, arg, (size_t)size);
+        if (c->size == -8) { W word = (W)(uintptr_t)arg; memcpy(r->data, &word, 8); }
+        else if (size) memcpy(r->data, arg, (size_t)size);
         r->next = atomic_load(&c->records->head);
         while (!atomic_compare_exchange_weak(&c->records->head, &r->next, r)) {}
     }
