@@ -10,4 +10,4 @@ import * as Kernel from "gizhw:kernel";
 
 - `gizhw:NAME` is `hw/NAME.giz`. The library ships in the toolchain install.
 - It imports only `gizlang:`.
-- Docs: [compute guide](../docs/guides/compute.md), [compute](../docs/internals/compute.md) and [system](../docs/internals/system.md) design. Library rules: [PACKAGES](../PACKAGES).
+- Docs: [hardware guide](../docs/guides/hardware.md), [compute guide](../docs/guides/compute.md), [compute](../docs/internals/compute.md) and [system](../docs/internals/system.md) design. Library rules: [packages](../structure/packages).

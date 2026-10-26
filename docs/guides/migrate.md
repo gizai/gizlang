@@ -22,7 +22,9 @@ working where GizStack speaks their protocol: PostgreSQL, Redis, S3 and Kafka.
 | `fetch` | `gizlang:http` and `gizlang:tls` |
 | A bundler and a runtime | `giz build main.giz -o app`: one native executable |
 
-Your `.ts` files and npm packages compile with the same compiler: [TypeScript and npm](javascript-python.md).
+To keep JavaScript or TypeScript source, run it on the [compatibility VM](javascript-python.md).
+Porting an application to native `.giz` is a separate path; the table above maps the concepts used in that port.
+Check the VM's documented compatibility before moving an existing application.
 
 ## From Next.js
 
