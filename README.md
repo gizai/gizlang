@@ -2,9 +2,7 @@
 
 # Gizlang
 
-**Natively compiled TypeScript, with the whole stack built in: a modern web framework and server, OLTP and OLAP SQL
-(PostgreSQL- and Oracle-compatible), vector search, key-value, distributed POSIX and S3 storage, GPU tensors,
-and local LLM, image and video generation.**
+**A native language with TypeScript syntax, a full-stack web framework, a database and AI in one toolchain.**
 
 [Docs](https://gizstack.com/docs) · [Playground](https://gizstack.com/play) ·
 [Tour](https://gizstack.com/docs/tour) · [Benchmarks](https://gizstack.com/docs/benchmarks) ·
@@ -15,22 +13,58 @@ and local LLM, image and video generation.**
 
 </div>
 
-You already know the syntax. Gizlang compiles it through LLVM to one native executable, and each part of a modern
-backend is a library of the same toolchain, not another server to run. There is no `node_modules` folder, no Docker
-and no separate database.
+Build a live web app, query transactional and analytical data, or run an AI agent with tools. Gizlang compiles
+`.giz` programs through LLVM to native code. GizWeb, GizDB and the AI libraries run in your program: you can start
+with one process and an embedded database, then connect external services when you need them.
+
+- **Less glue.** A typed record drives a table, validated forms and live views. You do not have to write a separate
+  JSON API and client state store for the built-in data flow.
+- **Change a running app.** `giz live` swaps code while keeping named state. Open pages update in place.
+- **AI is part of the stack.** Local models, typed tools, agent delegation, GPU tensors, classical ML, image and
+  video generation are libraries you can compose with the same data and web tools.
+
+## Try a live app
+
+Open the [Playground](https://gizstack.com/play) without installing anything, or run the todo app locally:
 
 ```sh
 npm install -g @gizai/cli
-giz init my-desk --template desk && cd my-desk
-giz run main.giz            # then open http://127.0.0.1:8080
+giz init my-app --template todo
+cd my-app
+giz live main.giz           # open http://127.0.0.1:8080, then edit a source file
 ```
 
-The first Gizlang command downloads the toolchain (about 190 MB). It runs on Linux x86-64; on Windows use WSL 2, and
-anywhere use the [Playground](https://gizstack.com/play). [Start](https://gizstack.com/docs/start) takes five minutes.
+Open a second tab and change a todo: both tabs update from the same stored record. The template includes the model,
+page and server source, so you can see how the complete app works.
 
-## GizDesk — first-class AI agent workspace
+You need Node.js 20.12+ to install the CLI. The native toolchain runs on Linux x86-64 (glibc 2.35+), including WSL 2;
+macOS support is planned. The first Gizlang command downloads about 190 MB. [Installation details](https://gizstack.com/docs/start).
 
-**GizDesk** is the full AI-native workplace built on Gizlang and GizWeb. It runs as a top-level application in [desk/](desk/README.md), not as a duplicated example: the original agent runtime and GizDB models are reusable modules in `ai/` and `web/`. The interface is modeled on GizStack: **conversation on the left, content and agent output on the right**. Agents, model comparison, voice and character video, tool approvals, MCP tools, skills, schedules, memories, projects, knowledge and artifacts all share the same live data and execution path.
+## How the pieces fit
+
+| Piece | What you use it for |
+| --- | --- |
+| **Gizlang** | A native language, compiler, runtime and `giz` tools. It uses TypeScript-style syntax; it is not a drop-in TypeScript compiler. A separate VM runs JavaScript, TypeScript and Python, with compatibility still developing. |
+| **GizWeb** | Server-rendered pages, typed data and actions, forms, components and live updates. |
+| **GizDB** | Transactions, analytics, full-text and vector search, key-value data and change feeds in one engine; embedded or served through PostgreSQL and Redis protocols. |
+| **AI and compute** | Models, agents, tools, GPU tensors, classical ML and local media generation. |
+| **[GizDesk](desk/README.md)** | The open-source AI agent platform and workspace: conversations, tools, skills, memory, approvals and results. |
+| **[GizStack](https://gizstack.com)** | The separately operated cloud service for building, hosting and managing apps and AI work. Cloud hosting is in preview; the service source is private. |
+
+Gizlang and GizDesk are MIT-licensed. You can run them locally without a GizStack account. The
+[published measurements](https://gizstack.com/docs/benchmarks) show the performance of individual workloads,
+including where this young stack still trails other tools.
+
+## GizDesk — an open-source AI agent platform
+
+Give an agent tools, instructions and reference material, then work with it in a persistent workspace:
+**conversation on the left, results on the right**. GizDesk supports agent delegation, tool approvals, MCP
+connections, skills, memory, schedules, model comparison and editable documents or code. Voice and character video
+use configured speech and media models. The same stack also provides data analysis and ML libraries for tools you
+build into your agents.
+
+Run a local model or connect an OpenAI-compatible API. Model downloads and hardware requirements depend on the
+model you choose. External tools and media workers require their own configuration.
 
 ```sh
 giz desk                   # launch the first-class workspace
@@ -40,7 +74,8 @@ cd desk && ../bin/giz live main.giz
 giz init my-desk --template desk && cd my-desk && giz run main.giz
 ```
 
-The default development server is `http://127.0.0.1:8080` (set `GIZDESK_PORT` to change it). Keep it bound to localhost unless owner authentication and HTTPS are configured. [Architecture, deployment, environment variables, data security and tests](desk/README.md) live with the app; [its single real interface](desk/pages/index.ghtml) and [composition root](desk/main.giz) are the canonical sources. There is one canonical application and one shared agent runtime, without duplicate copies.
+Open `http://127.0.0.1:8080`. See the [GizDesk guide](desk/README.md) for model setup, features, current limits and
+authentication before exposing it beyond localhost.
 
 ## A live app over typed data
 
@@ -143,9 +178,11 @@ TLS_DOMAINS=todo.example.com giz run main.giz        # HTTPS with HTTP/2 and HTT
 | Text-to-video request, MiniMax H3, same GPU | **31.5 s** | WanGP: 85 s |
 | Start a JavaScript program that loads 3 npm packages | **2.1 ms** | Bun 6.9 ms, Node 17.7 ms |
 
-Each row is a published result with its date, machine and method, and the command that measures it again:
-[benchmarks](https://gizstack.com/docs/benchmarks). We ran them on our own hardware. The same page shows where
-Gizlang is still behind, such as some analytics queries against DuckDB and gzip against nginx.
+These are our published measurements of specific workloads on our own hardware, not official leaderboard results
+or a claim that every application is faster. The [benchmark tables](https://gizstack.com/docs/benchmarks) give dates,
+machines, methods and reproduction commands where available. Some results were imported from earlier measurement
+notes and have not been recorded again by their suites; some suites require the private GizStack sources.
+The same page shows slower workloads as well.
 
 ## Why Gizlang
 
