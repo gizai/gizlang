@@ -11,6 +11,51 @@ file of the folder by its relative path (`import {area} from "./shapes.giz";`), 
 :::status{of="packages"}
 :::
 
+## Complete a local package workflow
+
+Create `app/vendor/geo`. The library is inside the consumer's dependency tree. Write these files; the `.giz`
+snippets are files of this package layout, not independent programs:
+
+`app/vendor/geo/shapes.giz`:
+
+```ts
+export function area(side: i64): i64 { return side * side; }
+```
+
+`app/vendor/geo/package.json`:
+
+```json
+{"name":"geo","version":"1.0.0","gizlang":{"modules":{"shapes":{"path":"shapes.giz"}}}}
+```
+
+`app/main.giz`:
+
+```ts
+import {area} from "geo:shapes";
+function main(): void { print(string(area(3))); }
+```
+
+`app/package.json`:
+
+```json
+{"name":"app","version":"1.0.0","gizlang":{"entry":{"path":"main.giz"},"modules":{},"dependencies":{"geo":{"path":"vendor/geo"}}}}
+```
+
+From the folder containing `app`, pin the tree, validate it offline and run the consumer:
+
+```sh
+giz pin app
+giz get --frozen app
+giz app/package.json
+```
+
+The program prints `9`. Change `area(3)` to `area(4)`, run `giz pin app` again and verify `16`.
+Pins deliberately detect edited bytes; refresh them when you intend to accept a source change.
+The [manifest contract](command-line.md#the-project-manifest) describes all fields. Publish the library only
+after checking its public API and tests, using the publication steps below.
+
+Local source use needs no account. Registry publication requires credentials for the registry you choose.
+
 ## The manifest
 
 ```json
@@ -27,10 +72,11 @@ file of the folder by its relative path (`import {area} from "./shapes.giz";`), 
 | Field | Meaning |
 | --- | --- |
 | `gizlang.version` | The toolchain version that builds the package |
-| `gizlang.entry` | The main source, with an optional pin |
+| `gizlang.entry` | The executable main source, with an optional pin; omit it for a module-only library |
 | `gizlang.modules` | Optional: the sources that other packages import by name (`"shapes"`), each with an optional pin |
 
 `giz pin DIR` writes the pins, and refreshes them after you edit a pinned source.
+A package must declare an entry or at least one public module.
 
 ## Use a package
 

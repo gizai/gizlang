@@ -24,8 +24,24 @@ bin/giz test NAME                  # the cases and suites under tests/NAME
 
 Run the tests of what you changed before you push. Test data that is not in git (`tests/data.lock`) comes by hash
 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on the first test run. A behavior change
-comes with its test in `tests/` ([tests/README](tests/README.md)), and a document under `docs/` states only what a
-test checks today.
+comes with its test in `tests/` ([tests/README](tests/README.md)). Describe current behavior and distinguish
+type-checking, executed examples, hardware checks and deployment evidence.
+
+## Documentation
+
+- `docs/start.md` owns installation; `docs/tour.md` gives short examples of the stack.
+- A guide under `docs/guides/` owns a user task. Add its direct link to `README.md`, `docs/README.md` and the
+  GizStack documentation menu when that site publishes the guide. Existing checks enforce guide discovery.
+- Generated reference pages own API declarations and command options. `docs/internals/` owns implementation
+  details. A library README explains its source layout and links to user guides.
+- Extend the existing guide before creating another one. Compute, training and generative model usage belong to
+  `docs/guides/compute.md`; agent control belongs to `docs/guides/agent.md`.
+- Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact source example, and a
+  `text output` fence for checked output. Label partial integration fragments. Shell, SQL, model and device
+  workflows require their owning scenario tests; formatting a code block does not execute it.
+
+Run `bin/giz test docs` for code-host links, guide discovery, source examples and documentation checks. Site
+changes also run the GizStack `tests/stack/site` suite, which checks routes, aliases, menu discovery and rendering.
 
 ## The rules of the code
 
