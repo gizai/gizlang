@@ -47,9 +47,12 @@ bin/giz test FILE.test.giz         # the tests of one file
 bin/giz test NAME                  # the cases and suites under tests/NAME
 bin/giz FILE.giz ARG...            # run a script
 bin/giz fmt FILE.giz               # lay out FILE; --check lists and changes nothing
+bin/giz tools/perf/profile.giz -- CMD  # CPU profile of every process of CMD (docs/internals/performance.md)
 ```
 
 - Edit, `check` while you edit, then run the tests of the changed paths once. CI runs the rest.
+- A slow command is profiled before it is tuned: measure with `tools/perf/profile.giz`, fix the largest owner, compare
+  with `--baseline`.
 - `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. `bin/giz` re-embeds the SDK module names
   (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
