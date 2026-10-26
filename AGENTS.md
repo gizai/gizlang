@@ -48,6 +48,7 @@ bin/giz test NAME                  # the cases and suites under tests/NAME
 bin/giz FILE.giz ARG...            # run a script
 bin/giz fmt FILE.giz               # lay out FILE; --check lists and changes nothing
 bin/giz tools/perf/profile.giz -- CMD  # CPU profile of every process of CMD (docs/internals/performance.md)
+bin/giz structure                  # package imports, concepts and test data against structure/ (0 violations)
 ```
 
 - Edit, `check` while you edit, then run the tests of the changed paths once. CI runs the rest.
@@ -59,6 +60,9 @@ bin/giz tools/perf/profile.giz -- CMD  # CPU profile of every process of CMD (do
   (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
 - A new `.giz` file, and one that was laid out, stays laid out (`bin/giz fmt`).
+- `bin/giz structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
+  test folder in `mirrors`, a data file the repository authors or records in `sources` (`structure/packages`); test
+  data goes to the store (`tests/data.lock`). A helper both `tests/` and `bench/` use lives in `tools/`.
 
 ## Commits and pull requests
 
