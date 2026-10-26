@@ -392,50 +392,7 @@ static int run_workers(void) {
 #endif
 void gizlang_isolate_if_asked(const char *code, int input, int output);
 void gizlang_limits_enter_if_asked(void);
-#if defined(__linux__)
-#include <execinfo.h>
-#include <stdint.h>
-#include <sys/time.h>
-#include <sys/syscall.h>
-/* GIZLANG_PROFILE=FILE: a sampling profile without perf (perf_event_paranoid 4 refuses perf to a user). SIGPROF comes
- * GIZLANG_PROFILE_HZ times a second of the process's CPU time (997 by default) to the thread that spent it, and the
- * handler appends that thread's stack to FILE with one write(2): u64 words of the address count, the thread id, the
- * CLOCK_MONOTONIC and CLOCK_PROCESS_CPUTIME_ID nanoseconds, then the return addresses. The process timer signals at most
- * once a tick however many threads run, so the samples are shares, not CPU time: 12 busy threads gave a tenth of their
- * CPU time in samples. The two clocks give how many threads were busy between two samples, and the time and thread
- * what ran then (tools/perf/profile.giz --timeline): a serial stretch has no other measure. FILE starts with
- * "gizlang-profile 2 HZ", the process's /proc/self/maps and "samples", so tools/perf/profile.giz names each
- * address by the file it was loaded from. A "%p" in FILE is the process id, so the workers of a cluster (each the same
- * program, started with the same environment) write files of their own instead of truncating one another's. */
-static int profile_fd=-1;
-static void profile_sample(int sig,siginfo_t *info,void *context){
-    (void)sig;(void)info;(void)context;int saved=errno;void *frames[96];int n=backtrace(frames,96);
-    /* frames[0] is this handler; the rest are the interrupted stack, from the signal frame up. */
-    if(n>1){uint64_t record[100];struct timespec now,cpu;clock_gettime(CLOCK_MONOTONIC,&now);clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&cpu);
-        record[0]=(uint64_t)(n-1);record[1]=(uint64_t)syscall(SYS_gettid);record[2]=(uint64_t)now.tv_sec*1000000000u+(uint64_t)now.tv_nsec;
-        record[3]=(uint64_t)cpu.tv_sec*1000000000u+(uint64_t)cpu.tv_nsec;
-        for(int i=1;i<n;i++)record[i+3]=(uint64_t)(uintptr_t)frames[i];if(write(profile_fd,record,(size_t)(n+3)*8)<0){}}
-    errno=saved;
-}
-static void gizlang_profile_if_asked(void){
-    const char *given=getenv("GIZLANG_PROFILE");if(!given||!*given)return;
-    char path[4096];size_t at=0;
-    for(const char *c=given;*c&&at+24<sizeof path;c++){
-        if(c[0]=='%'&&c[1]=='p'){at+=(size_t)snprintf(path+at,sizeof path-at,"%ld",(long)getpid());c++;}else{path[at++]=*c;}
-    }
-    path[at]=0;
-    profile_fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_APPEND|O_CLOEXEC,0644);if(profile_fd<0)return;
-    long hz=997;const char *rate=getenv("GIZLANG_PROFILE_HZ");if(rate&&atol(rate)>0)hz=atol(rate);
-    char head[64];int headed=snprintf(head,sizeof head,"gizlang-profile 2 %ld\n",hz);if(write(profile_fd,head,(size_t)headed)<0){}
-    int maps=open("/proc/self/maps",O_RDONLY);if(maps>=0){char buf[65536];ssize_t got;while((got=read(maps,buf,sizeof buf))>0){if(write(profile_fd,buf,(size_t)got)<0){}}close(maps);}
-    const char tail[]="samples\n";if(write(profile_fd,tail,sizeof tail-1)<0){}
-    void *warm[4];backtrace(warm,4);  /* loads the unwinder now, never inside the handler */
-    struct sigaction action;memset(&action,0,sizeof action);action.sa_sigaction=profile_sample;action.sa_flags=SA_SIGINFO|SA_RESTART;sigemptyset(&action.sa_mask);sigaction(SIGPROF,&action,NULL);
-    struct itimerval timer;timer.it_interval.tv_sec=0;timer.it_interval.tv_usec=(suseconds_t)(1000000/hz);if(timer.it_interval.tv_usec<1)timer.it_interval.tv_usec=1;timer.it_value=timer.it_interval;setitimer(ITIMER_PROF,&timer,NULL);
-}
-#else
-static void gizlang_profile_if_asked(void){}
-#endif
+void gizlang_profile_if_asked(void);
 /* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
  * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours

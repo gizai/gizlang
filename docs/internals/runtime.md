@@ -39,7 +39,8 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `state.c` | Named live state (`gizlang:live`): objects held by World and name, migrated by exact schema keys. Process and thread teardown release only the bindings of that World. |
 | `process.c` | Runs an entry. The process `main`, the test runners and the live host share the World, grants, memory limit and leak check. |
 | `live.c` | The `giz live` host. A builder builds generations when sources change. A forked host loads a complete immutable function table and publishes it through the execution owner. |
-| `compiler_driver.c`, `compiler_transport.c` | The file transport of the compiler executable, linked with `memory.c` and `format.c` (string conversion and search). |
+| `profile.c` | `GIZLANG_PROFILE`: the sampling profiler of every Gizlang executable, programs and the compiler alike. SIGPROF at `GIZLANG_PROFILE_HZ` of the process CPU time appends the thread's stack to the file; `tools/perf/profile.giz` reads it. Refer to [Performance](performance.md#profile-by-owner). |
+| `compiler_driver.c`, `compiler_transport.c` | The file transport of the compiler executable, linked with `memory.c`, `format.c` (string conversion and search) and `profile.c`. |
 | `wasm.c`, `wasm/`, `wasm.mjs` | The Wasm platform layer (wasm64, no C library). `wasm/` declares the C functions that it defines. `format.c`, `refs.c`, `state.c`, `heap.c`, `resources.c` and `value_layout.c` are built for it. Refer to [Wasm](#wasm). |
 
 ### Base64 in C

@@ -47,7 +47,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZLANG_CPU` | `x86-64`, `v3` or `v4`: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | [Language](language.md) |
 | `GIZLANG_DEVICE` | `cpu`, `cuda`, `hip` or `metal`: the device of tensors and kernels. | [Compute](../internals/compute.md) |
 | `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles (PTX, or LLVM IR on AMD). | [Language](language.md) |
-| `GIZLANG_PROFILE`, `GIZLANG_PROFILE_HZ` | A file (`%p` is the process ID) that receives stack samples of the run, and the samples per second (default 997). | [Runtime](../internals/runtime.md) |
+| `GIZLANG_PROFILE`, `GIZLANG_PROFILE_HZ` | A file (`%p` is the process ID) that receives stack samples of each program and compiler process, and the samples per second of CPU time (default 997). `tools/perf/profile.giz` sets both for a command and reads the files. | [Performance](../internals/performance.md#profile-by-owner) |
 | `GIZLANG_RECORD`, `GIZLANG_REPLAY` | Set by `--record LOG` and `--replay LOG`: the log of the inputs of the run. | [Command line](../guides/command-line.md#record-and-replay) |
 | `GIZLANG_GC_STRESS` | Any value but `0` collects at each allocation of a Ref, to find a missing root. | [Memory](../internals/memory.md) |
 | `GIZLANG_ISOLATE`, `GIZLANG_ISOLATE_CODE`, `GIZLANG_HANDED`, `GIZLANG_CGROUP` | Set by a program that starts a confined child: confine it, the folder whose files it may run, the descriptors that it gets, and the cgroup that it enters. | [System](../internals/system.md) |
