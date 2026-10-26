@@ -4,9 +4,10 @@ aliases: /docs/guide
 ---
 # Gizlang documentation
 
-New here: install and run a first program with [Start](start.md) (five minutes), then see each part in the
+New here: install and run a first program with [Start](start.md), then see each part in the
 [Tour](tour.md). If you know TypeScript, [the differences from TypeScript](reference/typescript.md) is the one page to
-read. A test checks every example on these pages.
+read. The guides below cover the language, data, web, storage, compute, AI and interoperability before the
+applications built from them.
 
 | Kind | You want to | Pages |
 | --- | --- | --- |
@@ -24,28 +25,19 @@ read. A test checks every example on these pages.
 
 ## Guides
 
-| Guide | What you do |
+| Your task | Guides |
 | --- | --- |
-| [The language](guides/language.md) | Learn Gizlang if you know TypeScript, JavaScript or Go |
-| [The command line](guides/command-line.md) | Make a project, then run, check, test and build it |
-| [Packages](guides/packages.md) | Use the manifest, pins, dependencies and npm packages, and publish a package |
-| [Web apps](guides/web.md) | Build a server-rendered web app with GizWeb |
-| [Accounts and sign-in](guides/auth.md) | People, sessions, teams, API tokens, passkeys and provider sign-in in a GizWeb app |
-| [Model your data](guides/model.md) | Declare records, schema rules, validation, migrations and access policies |
-| [Data access](guides/data-access.md) | Use the DAL, ORM records, typed queries, transactions, external DBs and live subscriptions |
-| [GizDB](guides/data.md) | Run the native database and its SQL, indexes, search, streams and server protocols |
-| [Run the GizDB server](guides/gizdb-server.md) | Install, secure, monitor, back up, restore and upgrade a GizDB server |
-| [Vector search](guides/vector.md) | Index embeddings and find the nearest rows with SQL |
-| [Machine learning](guides/ml.md) | Train, evaluate and deploy ML with either Gizlang code or GizDB SQL |
-| [Compute](guides/compute.md) | Compute with tensors on the CPU and GPU, write kernels, take gradients |
-| [AI models](guides/ai.md) | Chat, make images and serve the OpenAI API by model name |
-| [Agents](guides/agent.md) | Build an agent: a model in a loop with typed tools, approvals, limits and reasoning effort |
-| [Storage](guides/storage.md) | Manage buckets, objects, keys and volumes |
-| [Run a storage range](guides/storage-range.md) | Operate storage nodes on your own disks and machines |
-| [JavaScript and Python](guides/javascript-python.md) | Run JavaScript, TypeScript and Python programs on the VM |
-| [C and C++](guides/c-cpp.md) | Import C and C++ files, link C libraries and declare C functions |
-| [Your Giz account](guides/giz-account.md) | Use models, Drive, tables, Computers, Apps and Agents from the `giz` command |
-| [Migrate](guides/migrate.md) | Map Node.js, Next.js, PostgreSQL, Redis and S3 to their Gizlang equivalents |
+| Write and develop native programs | [Language](guides/language.md), [command line and editors](guides/command-line.md), [packages](guides/packages.md) |
+| Build a web application | [GizWeb](guides/web.md), [accounts and sign-in](guides/auth.md) |
+| Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
+| Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md) |
+| Store files, objects and volumes | [GizFS](guides/storage.md), [operate a storage range](guides/storage-range.md) |
+| Compute and run generative models | [Compute and generative AI](guides/compute.md), [hardware and devices](guides/hardware.md) |
+| Train classical ML models | [Machine learning in code and SQL](guides/ml.md) |
+| Build or use an agent | [Agent SDK](guides/agent.md), [GizDesk application](guides/desk.md) |
+| Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
+| Move an existing system | [Migration](guides/migrate.md) |
+| Access account services | [Giz account CLI](guides/giz-account.md) |
 
 ## Reference
 
@@ -76,3 +68,16 @@ the settings, the error codes, the command line, and each module of the standard
 | --- | --- |
 | [Benchmarks](benchmarks.md) | The measured results, each with its date, machine and method |
 | [Changelog](changelog.md) | The changes that users see, newest first |
+
+## How these documents stay accurate
+
+Guides own complete user tasks. The generated reference owns API declarations and command options; internals own
+implementation and invariants. Installation requirements live in [Start](start.md), model discovery in the
+[executable catalog](guides/compute.md#discover-and-add-models), and measurements in the [benchmark results](benchmarks.md).
+Other pages link to these owners instead of maintaining another list.
+
+The documentation suite checks Gizlang code blocks, compares explicit outputs, checks file-backed examples against
+their sources and validates links. Command-line, SQL, external-service and hardware scenarios need their owning
+tests; a passing type check does not prove those workflows. An integration fragment is labelled as such and is not
+a complete program. Contribution rules are in
+[CONTRIBUTING](https://github.com/gizai/gizlang/blob/main/CONTRIBUTING.md).

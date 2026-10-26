@@ -16,6 +16,85 @@ pages, and it passes the words and the actions to the components.
 - The working example is `tests/web/auth/run.giz`. It runs every rule below against a
   GizDB folder.
 
+## Run a complete sign-in app
+
+After [installing the toolchain](../start.md), copy the
+[sign-in example](https://github.com/gizai/gizlang/tree/main/examples/web/sign-in) into an empty project folder.
+It contains the complete `main.giz`, including database setup, account provisioning, sign-in routes, a protected
+page and sign-out. Set a password and a stable session secret in that folder:
+
+```sh
+export APP_PASSWORD='choose-a-local-password'
+export APP_SESSION_SECRET='choose-a-stable-secret-of-at-least-32-characters'
+giz run main.giz
+```
+
+1. Open `http://127.0.0.1:8080/`. The guest is redirected to `/auth/sign-in`.
+2. Sign in as `owner@example.com` with `APP_PASSWORD`. The private page appears.
+3. Press **Sign out**. Opening `/` again requires sign-in.
+4. Restart the app with the same settings: the account remains in `data/auth`.
+
+This is a local example. It uses password sign-in and explicitly refuses mail delivery; the email-link path does
+not pretend to send mail. Configure HTTPS, your public origin and a real mail sender before public deployment.
+Changing the environment password does not overwrite the stored account's password.
+
+The complete example:
+
+```gizlang file="examples/web/sign-in/main.giz"
+// A local password sign-in example. Configure a real mail sender before enabling links.
+import {System} from "gizlang:system";
+import * as Http from "gizlang:http";
+import * as Web from "gizweb";
+import * as Auth from "gizweb:auth/main";
+import * as Data from "gizdb:data";
+import * as Embedded from "gizdb:embedded";
+import {parseI64} from "gizlang:text";
+
+type Context = {sys: System; db: Data.Db;};
+
+function main(sys: System): i64 {
+    const secret = sys.environment("APP_SESSION_SECRET") ?? "";
+    const password = sys.environment("APP_PASSWORD") ?? "";
+    if (secret.length < 32 || password.length < 12) {
+        sys.printError("Set APP_SESSION_SECRET (32+ characters) and APP_PASSWORD (12+ characters).");
+        return 2;
+    }
+    const port = parseI64(sys.environment("APP_PORT") ?? "8080").valueOr(8080);
+    const origin = `http://127.0.0.1:${port}`;
+    const shell = Web.shell("en", [], Web.uiStyle());
+    const serving = {...Web.serving(), threads: 1};
+    return Web.listen(sys, port, shell, serving, (own: System) => {
+        const store = Embedded.open(own, "data/auth").mapErr(e => { own.printError(e.message); return e; })!;
+        const db = Data.connect(store, undefined, "app").mapErr(e => { own.printError(e.message); return e; })!;
+        Auth.install(db);
+        // Provision once; an existing account with a different password is refused.
+        match (Auth.signIn(own, db, "owner@example.com", password)) {
+            Result.ok(person) => {}
+            Result.err(reason) => { Auth.signUp(own, db, "owner@example.com", "Owner", password, own.time()); }
+        }
+        const context: Context = {sys: own, db: db};
+        const site: Auth.Site<Context> = {
+            prefix: "/auth", home: "/", origin: origin, title: "Private notes",
+            password: true, secret: utf8(secret),
+            db: (c) => c.db, sys: (c) => c.sys, shell: (c) => shell,
+            mail: (c, to, link) => false
+        };
+        let routes = Auth.routes(site);
+        routes.push(Web.route("GET", "/", (c: Context, request: Http.Request, params: Http.Params): Http.Response => {
+            const person = Auth.person(site, c, request, c.sys.time());
+            if (person === undefined) {
+                return Http.Response(303, [Http.Header("location", "/auth/sign-in")], b"");
+            }
+            return Web.page(request, shell, "Private notes", utf8(
+                "<h1>You are signed in</h1><form method=\"post\" action=\"/auth/sign-out\"><button>Sign out</button></form>"
+            ), "no-store");
+        }));
+        const router = Http.router(routes);
+        return (request: Http.Request): Http.Response => Web.serve(router, context, request);
+    });
+}
+```
+
 ## The tables
 
 | Table | Holds |
@@ -32,7 +111,8 @@ pages, and it passes the words and the actions to the components.
 
 ## Sign-in in one call
 
-`Auth.routes(site)` gives an app its sign-in pages. Push them into the app's routes:
+`Auth.routes(site)` gives an app its sign-in pages. The following is an integration fragment; `Ctx`, `send`,
+`secret` and `routes` belong to the host app. Use the complete example above for a runnable program:
 
 ```ts
 const site: Auth.Site<Ctx> = {
