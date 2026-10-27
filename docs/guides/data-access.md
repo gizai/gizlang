@@ -1,6 +1,5 @@
 ---
 description: Access GizDB and external databases through the DAL, model API, typed queries, connectors and live subscriptions.
-aliases: /docs/guide/data-access
 ---
 # Access application data
 

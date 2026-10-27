@@ -18,7 +18,7 @@ pages, and it passes the words and the actions to the components.
 
 ## Run a complete sign-in app
 
-After [installing the toolchain](../start.md), copy the
+After [installing the toolchain](../quickstart.md), copy the
 [sign-in example](https://github.com/gizai/gizlang/tree/main/examples/web/sign-in) into an empty project folder.
 It contains the complete `main.giz`, including database setup, account provisioning, sign-in routes, a protected
 page and sign-out. Set a password and a stable session secret in that folder:

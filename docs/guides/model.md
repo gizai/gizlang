@@ -1,6 +1,5 @@
 ---
 description: Declare record models, validation, relations, schema migrations and access policies in Gizlang.
-aliases: /docs/guide/model
 ---
 # Model your data
 
@@ -16,7 +15,7 @@ For GizDB engine SQL and its server, use [GizDB](data.md).
 
 You need:
 
-- The Gizlang toolchain. Refer to the [installation guide](../start.md).
+- The Gizlang toolchain. Refer to the [installation guide](../quickstart.md).
 - Model annotations are in `gizdb:model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model

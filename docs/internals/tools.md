@@ -59,7 +59,7 @@ its doc comment. `giz doc` adds:
 - The signature, from the declared source span, without the body, `export` or the native binding.
   A record with a hidden field (`_name`) shows only its name. A `_` name is not in the reference.
 - `refs`: each `[Name]` in a doc text, and each `@see` name, resolved to a declaration id
-  (`gizlang:json#Json.get`). A link `[text](url)`, a code span, a fenced block and an index
+  (`gizlang:json#Json.get`). A Markdown link, a code span, a fenced block and an index
   (`v[i]`) are not references.
 - The checks of `--check`:
 
