@@ -314,9 +314,9 @@ The driver runs the entry two times for a package:
 
 ### Library modules
 
-The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`) and GizWeb
-(`web/`). Each is a package with its own name: a program imports it by that name, not by a relative path, as it
-imports a dependency (`package:module`).
+The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizDesk
+(`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
+it by that name, not by a relative path, as it imports a dependency (`package:module`).
 
 | Import | File |
 | --- | --- |
@@ -329,7 +329,7 @@ imports a dependency (`package:module`).
   gives each one the module name `_gizlang_lib_` + the folder path, with `/` as `__`
   (`libraryModule`; `librarySpecifier` is the way back).
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
-  `libraryMatches`). The compiler and the CLI keep the same table of names and folders. A name with no file fails with the path that is missing.
+  `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
   is one file. A library reaches another library only by its name (`gizfs:disk` in `db/`, `gizdb:data` in `web/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
