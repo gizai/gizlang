@@ -4,7 +4,7 @@ description: A complete reading path through Gizlang language, application, syst
 # Learn Gizlang
 
 > **Purpose:** Choose a learning path, then run source-backed examples and complete labs.
-> **Repository:** `gizlang:main`, `gizstack:main`
+> **Repository:** `gizlang:main`
 > **Language:** English
 
 This page is the learning layer over the canonical documentation. It starts with a platform tour, then gives role-based paths and complete labs. It does not duplicate language, SQL, web, database or runtime references. The ownership rules are in [`DOCUMENTATION.md`](DOCUMENTATION.md).
@@ -75,19 +75,19 @@ The tour examples are deliberately small. Use these complete examples when you n
 
 | Example | What to inspect | Follow-up |
 | --- | --- | --- |
-| [`examples/cli/wordcount.giz`](../examples/cli/wordcount.giz) | Files, maps, errors and exit codes | [Command line guide](guides/command-line.md) |
-| [`examples/cli/orders.giz`](../examples/cli/orders.giz) | A model-backed command-line workflow | [Model guide](guides/model.md) |
-| [`examples/web/notes`](../examples/web/notes/) | Routes, forms, database access and tests | [GizWeb guide](guides/web.md) |
-| [`examples/web/admin`](../examples/web/admin/) | Generated pages and data policies | [Data access guide](guides/data-access.md) |
-| [`examples/todo`](../examples/todo/) | A small live application | [Todo lab](labs/todo-app.md) |
-| [`examples/ml`](../examples/ml/) | Datasets, experiments and standalone inference | [Machine learning guide](guides/ml.md) |
-| [`examples/tour`](../examples/tour/) | One program per platform subsystem | [Platform tour](#platform-tour) |
+| [`examples/cli/wordcount.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/wordcount.giz) | Files, maps, errors and exit codes | [Command line guide](guides/command-line.md) |
+| [`examples/cli/orders.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/orders.giz) | A model-backed command-line workflow | [Model guide](guides/model.md) |
+| [`examples/web/notes`](https://github.com/gizai/gizlang/tree/main/examples/web/notes/) | Routes, forms, database access and tests | [GizWeb guide](guides/web.md) |
+| [`examples/web/admin`](https://github.com/gizai/gizlang/tree/main/examples/web/admin/) | Generated pages and data policies | [Data access guide](guides/data-access.md) |
+| [`examples/todo`](https://github.com/gizai/gizlang/tree/main/examples/todo/) | A small live application | [Todo lab](labs/todo-app.md) |
+| [`examples/ml`](https://github.com/gizai/gizlang/tree/main/examples/ml/) | Datasets, experiments and standalone inference | [Machine learning guide](guides/ml.md) |
+| [`examples/tour`](https://github.com/gizai/gizlang/tree/main/examples/tour/) | One program per platform subsystem | [Platform tour](#platform-tour) |
 
 Every example is source code in the repository. A documentation snippet is complete only when the docs test can check or run it; hardware, model downloads and external-service examples identify their separate prerequisites.
 
-## 📸 Empirical Visual Screenshot Catalog
+## Screenshots
 
-This page includes 23 live screenshots captured directly from running daemons and headless Chrome CDP sessions. Every
+Every image below is taken from a running program, never mocked up. Every
 `gizdesk-*.png` is captured from a running Desk; the base catalog uses `giz run tools/browser/guidebook.giz BASE docs/images/guidebook`, and sample-state captures use `agent-browser` after loading synthetic data
 ([GizDesk lab](labs/gizdesk.md#retaking-the-screenshots)):
 

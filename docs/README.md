@@ -48,4 +48,4 @@ Use the page that matches your immediate goal. The navigation follows the same s
 
 Every subject has one canonical owner. Guides own working procedures, references own exact public contracts, internals own implementation and invariants, and operations owns measured evidence. Examples are source-backed and complete labs are kept under [`labs/`](labs/).
 
-The machine-readable inventory is [`doc-map.json`](doc-map.json). Run `bin/giz test docs` after changing a page; it checks links, source-backed examples, declared outputs and reference coverage.
+Run `bin/giz test docs` after changing a page; it checks links, source-backed examples, declared outputs and reference coverage.
