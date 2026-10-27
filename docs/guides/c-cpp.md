@@ -51,7 +51,7 @@ size_t count(const uint8_t *data, size_t length, uint8_t byte, int64_t *first) {
 }
 ```
 
-```gizlang run title="stats.giz"
+```typescript gizlang run title="stats.giz"
 import {STATS_VERSION, Range, span, count} from "./stats.c";
 
 function report(data: bytes): void {
@@ -125,7 +125,7 @@ private:
 }
 ```
 
-```gizlang run title="counter.giz"
+```typescript gizlang run title="counter.giz"
 import * as Demo from "./counter.cpp";
 
 const c = new Demo.Counter(5);
@@ -156,7 +156,7 @@ caught divide by zero
 To call one function of a library, declare it. `from "LIBRARY"` links `-lLIBRARY`; without it, the function comes from
 the C library.
 
-```gizlang run title="hypot.giz"
+```typescript gizlang run title="hypot.giz"
 declare function hypot(x: f64, y: f64): f64 effects {} from "m";
 
 console.log(hypot(3.0, 4.0));

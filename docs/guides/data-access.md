@@ -36,7 +36,7 @@ that says so. Levels 2 to 5 reach the other engines.
 
 At level 1, the records of a Shape are read with a filter whose values are bound.
 
-```gizlang
+```typescript gizlang
 import * as Model from "gizdb:model";
 import * as Data from "gizdb:data";
 
@@ -54,7 +54,7 @@ export function titled(db: Data.Db, title: string): Vec<Note> {
 At level 5 you map each column yourself. SQLite gives every column as optional text, and you bind the
 values (`$1`), never put them into the SQL text:
 
-```gizlang
+```typescript gizlang
 import {Option} from "gizlang:core";
 import * as Sqlite from "gizlang:sqlite";
 
@@ -78,7 +78,7 @@ processes reach the data through a gizdb server, with `Source.postgres`.
 This program makes a table, queries it with a typed query, updates a row with an expected
 revision and rolls a transaction back.
 
-```gizlang
+```typescript gizlang
 import {System} from "gizlang:system";
 import {Result} from "gizlang:core";
 import * as Access from "gizdb:access";
@@ -176,7 +176,7 @@ folder and serves it from the calling process when no server owns it. `gizdb:sto
 client: it **cannot** start an unserved folder. It also accepts `.db` (SQLite), `:memory:`
 and `postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, sharing one SQL-oriented API.
 
-```gizlang title="app-data.giz"
+```typescript gizlang title="app-data.giz"
 import {System} from "gizlang:system";
 import {Option} from "gizlang:core";
 import * as Embedded from "gizdb:embedded";
@@ -226,7 +226,7 @@ application that only checks and converts values does not link the database:
 
 Make `typed.giz`:
 
-```gizlang title="typed.giz"
+```typescript gizlang title="typed.giz"
 import {System} from "gizlang:system";
 import {Result} from "gizlang:core";
 import {Value, Type} from "gizdb:value";
@@ -327,7 +327,7 @@ URL percent-escaping; do not assume it supports every libpq URI extension.
 export DATABASE_URL='postgres://app:secret@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/my-ca.pem'
 ```
 
-```gizlang title="external-postgres.giz"
+```typescript gizlang title="external-postgres.giz"
 import {System} from "gizlang:system";
 import {Option} from "gizlang:core";
 import * as Store from "gizdb:store";
@@ -352,7 +352,7 @@ Test network trust and authentication against the actual target before deploymen
 For a typed Source instead of a `Store.Database`, use this inside a function with a
 `System sys` parameter:
 
-```gizlang
+```typescript gizlang
 import * as Pg from "gizlang:postgres";
 import * as Source from "gizdb:source";
 import {System} from "gizlang:system";
@@ -389,7 +389,7 @@ Store usage is a different case and can use SQLite.
 `gizlang:odbc` uses the system ODBC driver manager (`libodbc.so.2` on Linux) plus an
 installed database-specific driver. A MySQL/MariaDB example:
 
-```gizlang
+```typescript gizlang
 import {System} from "gizlang:system";
 import * as Odbc from "gizlang:odbc";
 import * as Source from "gizdb:source";
@@ -506,7 +506,7 @@ stores only the highest accepted offset per source in `feed_external` and append
 all notices **atomically in the Relay store**. A replay,
 duplicate or older position returns `false`; a new event returns `true`.
 
-```gizlang
+```typescript gizlang
 import * as Relay from "gizdb:relay";
 
 // Call after the external transaction commits.
@@ -552,7 +552,7 @@ combined `maxRows` budget (1 to 1,000,000); exceeding the budget is an error, no
 silent truncation. The underlying `fetchBounded` path closes the cursor even when
 an oversized result or a decoding error aborts the read.
 
-```gizlang
+```typescript gizlang
 import * as Query from "gizdb:query";
 import {Source} from "gizdb:source";
 
@@ -641,3 +641,92 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 For complete application code see [GizWeb](web.md), and for concrete integration
 checks see `tests/db/data-access/engines/run.giz`, `tests/db/relay/run.giz` and
 `tests/web/data/records/run.giz`.
+
+---
+
+## Data-access levels and portability example
+
+This section records the verified examples and measurements for this topic. The source and test paths in this document remain authoritative.
+
+## 1. Architectural Overview of the 5 DAL Levels
+
+Gizlang's Data Access Layer provides five progressive levels of control. Developers write at the highest level that fulfills their requirements and drop down to lower levels for specific queries without rewriting the application architecture:
+
+```
+┌────────────────────────────────────────────────────────┐
+│ Level 1: Model (Data)                                  │
+│ High-level CRUD, auto-derived table, live web bindings │
+└───────────────────────────┬────────────────────────────┘
+                            │
+┌───────────────────────────▼────────────────────────────┐
+│ Level 2: Typed Queries (DAL)                           │
+│ Keyset pagination, prepared joins, transaction control │
+└───────────────────────────┬────────────────────────────┘
+                            │
+┌───────────────────────────▼────────────────────────────┐
+│ Level 3: Connector (Source)                            │
+│ Unified query interface across GizDB, PG, SQLite, ODBC │
+└───────────────────────────┬────────────────────────────┘
+                            │
+┌───────────────────────────▼────────────────────────────┐
+│ Level 4: Parametric SQL Statements                     │
+│ Raw SQL execution with strict parameter binding ($1)   │
+└───────────────────────────┬────────────────────────────┘
+                            │
+┌───────────────────────────▼────────────────────────────┐
+│ Level 5: Direct Drivers                                │
+│ Low-level embedded SQLite C-API file handles           │
+└────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Level 1: Model Operations (`gizdb:data`)
+
+Used for primary application data operations where the record type defines the table structure:
+
+```typescript gizlang
+import * as Model from "gizdb:model";
+import * as Data from "gizdb:data";
+
+@Model.Table("notes")
+export type Note = {
+    @Model.Key id: string;
+    title: string;
+    body: string;
+};
+
+export function findNotesByTitle(db: Data.Db, title: string): Vec<Note> {
+    const shape = Model.shape<Note>();
+    return Data.find(db, shape, "title = $1", [title], Model.rowReader<Note>(shape))!;
+}
+```
+
+---
+
+## 3. Level 2: Typed Queries & Keyset Pagination
+
+When queries require joins across multiple tables, aggregation, or high-throughput keyset pagination:
+
+`Query.page(source, query, input, keyFields, after, size)` runs a Prepared query one page at a time. It orders by
+`keyFields` and continues after the key values `after`, so it never scans skipped rows the way `OFFSET` does. The
+`Page` it returns holds at most `size` rows and the key of its last row as `next` (none on the last page). The keys may
+be columns the result does not show. See typed queries for a complete program.
+
+---
+
+## 4. Level 3: Multi-Engine Connectors (`Source`)
+
+The same typed queries execute interchangeably across different storage backends:
+- `Access.native`: Embedded or networked GizDB engine.
+- `Source.postgres`: Remote PostgreSQL wire protocol database.
+- `Source.sqlite`: Local SQLite file database.
+- `Source.odbc`: Legacy enterprise databases via ODBC bridge.
+
+---
+
+## 5. Levels 4 & 5: Raw SQL & Embedded Drivers
+
+For specialized analytical queries, administrative DDL, or embedded single-file tooling:
+- **Level 4 (SQL Text)**: Safe parametric queries using `$1`, `$2` parameter substitution (`Data.statements(sql, params)`).
+- **Level 5 (Direct Driver)**: Zero-abstraction C-level SQLite handle bindings (`Sqlite.open(path)`).

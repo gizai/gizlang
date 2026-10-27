@@ -91,7 +91,7 @@ export function add(a, b) { return a + b; }
 export const PI = 3.141592653589793;
 ```
 
-```gizlang run title="polyglot.giz"
+```typescript gizlang run title="polyglot.giz"
 import {area, greet} from "./shapes.ts";
 import {mean, double_it, FACTOR} from "./stats.py";
 import {add, PI} from "./math.js";

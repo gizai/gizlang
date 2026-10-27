@@ -185,7 +185,7 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 `$GIZLANG_CACHE/tailwind/v4.3.3/`, checked, and run from there (`GIZLANG_TAILWIND` names an executable of your own). The sheet is kept by the content of
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
-```gizlang
+```typescript gizlang
 import {System} from "gizlang:system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb:pages";

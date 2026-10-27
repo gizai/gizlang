@@ -25,7 +25,7 @@ installation, use the [Playground](https://gizstack.com/play).
 
 Make a file with the name `hello.giz`:
 
-```gizlang
+```typescript gizlang
 console.log("Hello, Gizlang.");
 ```
 
@@ -46,7 +46,7 @@ Hello, Gizlang.
 
 Make a file with the name `cart.giz`:
 
-```gizlang
+```typescript gizlang
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -74,7 +74,7 @@ pen: 6
 
 Add `cartTotal` and change the last two lines:
 
-```gizlang
+```typescript gizlang
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -107,7 +107,7 @@ console.log(`${items.length} items, total ${cartTotal(items)}`);
 A function fails with `throw`. The caller catches the error with `try` and `catch`. Add a `checkout` function and a
 `report` function:
 
-```gizlang
+```typescript gizlang
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -271,7 +271,7 @@ of the language: fixed-size integers (`i64`, `u64`), `Vec`, and errors as values
 
 ## Values and types
 
-```gizlang
+```typescript gizlang
 function main(): void {
     const count: i64 = 7;
     const ratio: f64 = 0.5;
@@ -311,7 +311,7 @@ Gizlang has 7 bytes
 - There are no implicit conversions. Use `i64(x)`, `u64(x)`, `f64(x)` and `string(x)`.
 - Integer overflow, division by zero and a bad index are faults. A fault stops the program. It is not a value.
 
-```gizlang
+```typescript gizlang
 function double(x: i64): i64 {
     return x * 2;
 }
@@ -332,7 +332,7 @@ The fault report names the function, its arguments and the call path. The progra
 
 ## Variables
 
-```gizlang
+```typescript gizlang
 const LIMIT = 3;
 
 function main(): void {
@@ -355,7 +355,7 @@ function main(): void {
 - A module-level `const` must be a literal. Module-level `let` is not available.
 - You cannot assign to a `const`:
 
-```gizlang error=E_IMMUTABLE
+```typescript gizlang error=E_IMMUTABLE
 function main(): void {
     const total = 1;
     total = 2;
@@ -375,7 +375,7 @@ const_error.giz:3:5: error E_IMMUTABLE in main: cannot assign to, or pass as mut
 
 - An inner scope cannot declare a name again:
 
-```gizlang error=E_SHADOW
+```typescript gizlang error=E_SHADOW
 function main(): void {
     const total = 1;
     if (total > 0) {
@@ -393,7 +393,7 @@ shadow.giz:4:15: error E_SHADOW in main: a local cannot reuse a name already in 
 
 ## Functions and closures
 
-```gizlang
+```typescript gizlang
 function add(a: i64, b: i64): i64 {
     return a + b;
 }
@@ -435,7 +435,7 @@ function main(): void {
 - A function type `(x: T) => R` is a value type. A parameter, a result, a field or a `Vec` element can have it.
 - A closure copies the values that it captures. It cannot capture a `let` local:
 
-```gizlang
+```typescript gizlang
 function main(): void {
     let count = 0;
     const next = (): i64 => { return count + 1; };
@@ -451,7 +451,7 @@ capture.giz:3:38: error E_ESCAPE in main: a closure cannot capture a mutable loc
 
 ## Records and unions
 
-```gizlang
+```typescript gizlang
 type Point = { x: i64; y: i64; };
 
 type Shape =
@@ -512,7 +512,7 @@ true
 
 ## Interfaces and generics
 
-```gizlang
+```typescript gizlang
 import * as Text from "gizlang:text";
 
 interface Named {
@@ -564,7 +564,7 @@ boxed
 
 ## Collections
 
-```gizlang
+```typescript gizlang
 function main(): void {
     const nums: Vec<i64> = [5, 3, 8, 1];
     const big = nums.filter(n => n > 2);
@@ -607,7 +607,7 @@ the,cat,saw,dog
 
 ## Control flow
 
-```gizlang
+```typescript gizlang
 function label(n: i64): string {
     if (n % 15 === 0) {
         return "FizzBuzz";
@@ -646,7 +646,7 @@ function main(): void {
 ```
 
 ```text
-1 2 Fizz 4 Buzz Fizz 7 Fizz Buzz 11 Fizz 13 14 FizzBuzz 
+1 2 Fizz 4 Buzz Fizz 7 Fizz Buzz 11 Fizz 13 14 FizzBuzz
 steps: 111
 ```
 
@@ -658,7 +658,7 @@ steps: 111
 
 ## Errors: throws, try and Option
 
-```gizlang
+```typescript gizlang
 import {Option} from "gizlang:core";
 import {parseI64, IntegerParse} from "gizlang:text";
 
@@ -729,7 +729,7 @@ A file is a module. Use `export` to make a declaration visible to other modules.
 
 `geometry.giz`:
 
-```gizlang title="geometry.giz"
+```typescript gizlang title="geometry.giz"
 /** A point on a grid. */
 export type Point = { x: i64; y: i64; };
 
@@ -748,7 +748,7 @@ function abs(n: i64): i64 {
 
 `main.giz`:
 
-```gizlang title="main.giz"
+```typescript gizlang title="main.giz"
 import {Point, distance} from "./geometry.giz";
 import * as Text from "gizlang:text";
 
@@ -770,7 +770,7 @@ giz main.giz
 
 `geometry.test.giz`:
 
-```gizlang title="geometry.test.giz"
+```typescript gizlang title="geometry.test.giz"
 import {Point, distance} from "./geometry.giz";
 import * as Test from "gizlang:test";
 
@@ -801,7 +801,7 @@ giz test geometry.test.giz
 
 A package is a folder with a `package.json`. The manifest names the entry and the modules, and pins the sha256 of each source. Use the same `geometry.giz` and this `main.giz`:
 
-```gizlang error=E_MODULE
+```typescript gizlang error=E_MODULE
 import {Point, distance} from "geometry";
 
 function main(): void {
@@ -855,7 +855,7 @@ Run `giz pin .` again after each intended change. For dependencies and registrie
 
 Gizlang has no `async` or `await`. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
 
-```gizlang
+```typescript gizlang
 import * as Task from "gizlang:task";
 import {Option} from "gizlang:core";
 
@@ -914,7 +914,7 @@ squares: 9
 
 A fault in a task stops only that task. The parent catches it:
 
-```gizlang
+```typescript gizlang
 import * as Task from "gizlang:task";
 
 function divide(a: i64, b: i64): i64 {
@@ -944,7 +944,7 @@ Fault 2 is division by zero.
 A program gets access to the outside world through one value: `main(sys: System)`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
 A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
 
-```gizlang
+```typescript gizlang
 import {System, Dir, IoError} from "gizlang:system";
 
 function saveAndCount(dir: Dir, name: string): i64 throws IoError {
@@ -986,7 +986,7 @@ io error: no such file or directory
 
 A TCP server and a client in one program:
 
-```gizlang
+```typescript gizlang
 import {System, IoError} from "gizlang:system";
 import * as Task from "gizlang:task";
 
@@ -1034,7 +1034,7 @@ server got: ping
 
 Markup is TSX in ordinary `.giz` files. It compiles to an `Html` value from `gizlang:html`. Text in holes is escaped.
 
-```gizlang
+```typescript gizlang
 import {Html, each, when} from "gizlang:html";
 
 type Todo = { id: i64; title: string; done: bool; };
@@ -1074,7 +1074,7 @@ To serve pages, routes and static files, use Gizlang Web (`gizlang:http`). Refer
 
 Gizlang uses the spelling of TypeScript. A TypeScript feature that Gizlang does not have is a compile error. It never gets a different meaning.
 
-```gizlang
+```typescript gizlang
 type Order = { id: string; qty: i64; };
 
 function bump(o: mut Order): void {

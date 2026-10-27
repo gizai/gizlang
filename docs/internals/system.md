@@ -22,7 +22,7 @@ in [LANGUAGE](../reference/language.md).
 
 ## Tasks
 
-```gizlang
+```typescript gizlang
 import {System, Dir} from "gizlang:system";
 import * as Task from "gizlang:task";
 
@@ -224,7 +224,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | `sys.printError(line)` | Writes `line` and a newline on standard error, for diagnostics. |
 | `sys.exit(code)` | Ends the process. Refer to [Temporary directories and exit](#temporary-directories-and-exit). |
 
-```gizlang
+```typescript gizlang
 import {Dir, IoError} from "gizlang:system";
 function count(dir: Dir): i64 throws IoError {
     const text = try dir.readFile("notes.txt");
@@ -436,7 +436,7 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 `gizlang:tls` secures a TCP `Stream` in place. Only a program that imports the module links OpenSSL.
 
-```gizlang
+```typescript gizlang
 import {System, Stream, IoError} from "gizlang:system";
 import * as Tls from "gizlang:tls";
 
@@ -541,7 +541,7 @@ does this for `Web.listen`. Turn it on only for a port that nothing but a balanc
 threads of their own (`Task.thread`), each with its own `System`, `Ready` set and memory. Each call listens on the same port with
 `listenShared`, and the kernel spreads the connections among them. This is the way for a server of any protocol, not only HTTP:
 
-```gizlang
+```typescript gizlang
 import {System, IoError, serveThreads} from "gizlang:system";
 import * as Task from "gizlang:task";
 import * as Http from "gizlang:http";
@@ -633,7 +633,7 @@ full physical access rights of the OS descriptor, as a stream grant does. Native
 can use either direction, whatever the standard name of the descriptor is. Thus a narrowed
 capability cannot export broader access.
 
-```gizlang
+```typescript gizlang
 import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang:system";
 
 export function runBoth(sys: System): i64 throws IoError {
@@ -668,7 +668,7 @@ both output pipes concurrently, closes them, and returns `Result<Output, IoError
 
 A program reads process signals as a stream in a task. It does not install handlers:
 
-```gizlang
+```typescript gizlang
 import {System, TERM, INT, HUP} from "gizlang:system";
 
 function main(sys: System): void {
@@ -861,7 +861,7 @@ A ring belongs to one thread: its submitter and its reaper.
 Gizlang code serves its requests. It is a storage module, as `fs/fuse.giz` is, not an SDK module. Use it to attach a volume on the local host. For a volume
 on a different host, use NBD: it is the network wire only.
 
-```gizlang
+```typescript gizlang
 import {System, Stream, READ, WRITE} from "gizlang:system";
 import {Result} from "gizlang:core";
 import * as Ublk from "gizfs:ublk";
@@ -946,7 +946,7 @@ Access:
 `name`. The first time, it creates the object from `initial`. Under `giz live`, every
 generation sees the same named state.
 
-```gizlang
+```typescript gizlang
 import * as Live from "gizlang:live";
 import * as Memory from "gizlang:memory";
 type Counter = { count: i64; label: string; };   // label added while running
@@ -1052,3 +1052,67 @@ bound); an `Upgrade` request (a WebSocket) becomes a byte tunnel after the upstr
 first byte is a 502); a smaller body is read whole before it is sent on. The metrics are `gateway_requests_total`
 (route, status class), `gateway_request_seconds`, `gateway_unrouted_total` and `gateway_limited_total`. `tests/sdk/gateway` covers the file checks, routing, the limit, the
 relay, the tunnel, the log, the metrics, the certificate choice and the reload.
+
+---
+
+## Parallel tasks and channels
+
+This section records the verified examples and measurements for this topic. The source and test paths in this document remain authoritative.
+
+## 1. Concurrency Architecture
+
+Gizlang decouples compute-bound parallelism from asynchronous I/O:
+
+1. **`Task.parallel(count, body)`**: Executes CPU-bound tasks across a pool of hardware worker threads sized to match available physical CPU cores (`Task.cores()`).
+2. **Safe State Capture via Value Freezing**: When a closure is passed to `Task.parallel`, any outer variables captured by the lambda are temporarily **frozen** into read-only state for the duration of the parallel execution. This guarantees that multiple worker threads can read shared data concurrently with zero risk of data races, mutex deadlocks, or lock contention. Once `Task.parallel` completes and rejoins, the captured data is thawed and owned exclusively again.
+3. **Ordered Result Collection**: Results returned by worker tasks are reassembled in index order, matching the input partition indices.
+
+---
+
+## 2. Verified Parallel Execution Demonstration
+
+```typescript gizlang
+// parallel.giz: Multi-core work-stealing parallel computation
+import * as Task from "gizlang:task";
+
+function main(): void {
+    const cores = Task.cores();
+    print(`At least one CPU core: ${cores >= 1}`);
+
+    // Parallel map-reduce over 100 partitions
+    const counts = 100;
+    const partialSums = Task.parallel(counts, (index: i64): i64 => {
+        let sum = 0;
+        for (const i of range(0, 1000)) {
+            sum += index * 1000 + i;
+        }
+        return sum;
+    });
+
+    let total = 0;
+    for (const s of partialSums) {
+        total += s;
+    }
+    print(`Total sum computed in parallel: ${total}`);
+}
+```
+
+### Verified Execution Output:
+```sh
+giz run parallel.giz
+```
+```text output
+At least one CPU core: true
+Total sum computed in parallel: 4999950000
+```
+
+---
+
+## 3. Channels and Thread Communication
+
+For long-running background tasks and producer-consumer pipelines, the standard library provides bounded thread channels (`gizlang:channel`):
+
+- **`Channel.bounded<T>(capacity)`**: Creates a thread-safe, lock-free ring buffer channel.
+- **`chan.send(val)`**: Blocks when the buffer is full.
+- **`chan.trySend(val)`**: Non-blocking submission returning a boolean success flag.
+- **`chan.recv()`**: Blocks until a value arrives or the channel is closed.
