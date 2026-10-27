@@ -31,6 +31,7 @@
 #include <string.h>
 #include <errno.h>
 #include <stdint.h>
+#include "memory.h"
 
 #if defined(__linux__)
 #include <sched.h>
@@ -297,15 +298,8 @@ static char limits_base[4096];
  * without processes of its own. */
 static int limits_prepare(void) {
     if (limits_base[0]) return 0;
-    char line[4096]; FILE *file = fopen("/proc/self/cgroup", "r");
-    if (!file) return -1;
-    int found = 0;
-    while (fgets(line, sizeof(line), file)) if (!strncmp(line, "0::", 3)) { found = 1; break; }
-    fclose(file);
-    if (!found) { errno = ENOTSUP; return -1; }
-    line[strcspn(line, "\n")] = 0;
     char base[4096], leaf[4200];
-    snprintf(base, sizeof(base), "/sys/fs/cgroup%s", strcmp(line + 3, "/") ? line + 3 : "");
+    if (gizlang_cgroup_folder(base, sizeof(base))) { errno = ENOTSUP; return -1; }
     snprintf(leaf, sizeof(leaf), "%s/cgroup.subtree_control", base);
     /* Every process in it moves (the service's others too); one started
      * meanwhile is moved on the next round. */

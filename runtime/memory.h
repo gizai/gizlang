@@ -5,6 +5,7 @@
 #ifndef GIZLANG_MEMORY_H
 #define GIZLANG_MEMORY_H
 #include <stdint.h>
+#include <stddef.h>
 /* A runtime thread-local. Initial-exec on ELF: the runtime is linked into a program or loaded with it (DT_NEEDED),
  * never by dlopen, so its thread-locals are in the static TLS block. The default model in the runtime shared
  * object called __tls_get_addr at each access: each owner check, allocation and root frame, about 4% of an Express
@@ -39,6 +40,12 @@ int64_t gizlang_stack_floor(void);
  * each World's budget, the bound on bytes shared between threads, and the
  * bound on all the process's blocks together (gizlang_memory_resident). */
 int64_t gizlang_memory_limit(void);
+#if defined(__linux__)
+/* The process's cgroup v2 folder ("/sys/fs/cgroup" and the path in /proc/self/cgroup) into PATH: 0, or -1 without
+ * cgroup v2, for a path that is not plain, or one longer than ROOM. The memory room, the CPU quota (parallel.c) and the
+ * spawn limits (isolate.c) read it here. */
+int gizlang_cgroup_folder(char *path, size_t room);
+#endif
 /* The allocator's blocks for Memory.census, over all threads (read without locks, so a count may be off by the blocks
  * a thread takes meanwhile): per size class the blocks in use and their bytes, the bytes of pages that hold some, of
  * empty pages kept, and of empty pages given back; blocks past the largest class, and those kept for reuse. */
