@@ -948,8 +948,13 @@ text in the Prometheus exposition format 0.0.4.
 Excel workbooks, written. `sheet(name, head)` starts a sheet whose head row is bold, frozen and filtered (a name loses `[]:*?/\` and
 keeps 31 characters). `sheet.row(cells)` adds a row of `Cell`s: `blank`, `number` (its decimal text), `text`, `boolean`, `date`
 (`YYYY-MM-DD`) or `time` (`YYYY-MM-DD HH:MM:SS`). A date or time becomes Excel's serial day (`serial(v)`) with a date format; one that
-does not parse, and a number that does not, is written as text. `workbook(sheets)` gives the `.xlsx` bytes. `column(at)` is the letters
-of a column (0 is `A`).
+does not parse, and a number that does not, is written as text. `sheet.protect()` makes a sheet read-only in a spreadsheet; filtering and
+sorting stay free, and no password is set. `workbook(sheets)` gives the `.xlsx` bytes. `column(at)` is the letters of a column (0 is
+`A`).
+
+`rows(data, most)` reads the first sheet of a workbook back: at most `most` rows of cell texts, a missing cell `""`. Shared and inline
+strings read as their text, a number as its decimal text, a cell with a date format as `YYYY-MM-DD` (with ` HH:MM:SS` when it has a
+time of day), a boolean as `true` or `false`, and a formula as the value the spreadsheet saved with it.
 
 ### `gizlang:csv`
 
@@ -968,7 +973,7 @@ An RFC 4180 `reader(data: bytes)`:
 - `error(): Option<CsvError>` keeps the first syntax error and its byte offset. Later reads stop.
 
 `writer()` appends bytes. `field(data)` adds a field and quotes it only when necessary.
-`end()` writes CRLF. `data()` returns the bytes.
+`end()` writes CRLF. `data()` returns the bytes. `take()` returns the bytes written since the last take and drops them from the writer, so a long file goes out in pieces.
 
 Before you read or write, `format(delimiter: u64, quote: u64): bool` selects different bytes
 that are not CR or LF. The defaults are comma and double quote. An invalid or late
@@ -1329,6 +1334,11 @@ Zip archives:
   FlateDecode, ASCIIHexDecode and ASCII85Decode streams, form XObjects, ToUnicode CMaps (one- and two-byte codes) and
   WinAnsi with Differences.
 - An encrypted file is an error. A scanned page (a picture of text) has no text.
+- `report(title, head, right)` writes a table as a PDF: landscape A4 pages of 8 pt Helvetica rows, striped, under a bold
+  head row that each page repeats, with the title on the first page and a page number on each. `right` aligns the
+  numeric columns right. The first 200 rows set the column widths. `row(cells)` adds a row, `take()` hands out the
+  pages written so far, and `finish()` gives the rest of the file. Text outside Windows-1252 shows as `?`, since the
+  standard fonts hold no other glyphs.
 - A 210 KB design paper reads in about 20 ms (-O0). Its words are 99% of those of pdftotext (poppler).
 
 ### `gizlang:http`
