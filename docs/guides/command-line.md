@@ -1227,7 +1227,6 @@ giz test tests/language/types
 
 ### Verified Execution Output:
 ```text output
-gizlang: running on host1 (slot 1)
 0 cached, 171 passed, 0 failed
 ```
 
