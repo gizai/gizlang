@@ -199,8 +199,9 @@ tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
 | --- | --- |
-| Make the two tables (their SQL texts; `Data.provision` runs them) | `Policy.schema()` |
-| Put a record under a parent, in the transaction that inserts it | `Policy.place(node, parent)` |
+| The Shapes of the two tables (`Data.provision` makes them) | `Policy.shapes()` |
+| Put records under a parent, in the transaction that inserts them | `Policy.place(nodes, parent)` |
+| Select the records of a subtree (`Model.Find.within(name, descendants(ref), "descendant")`) | `Policy.descendants(ref)` |
 | Move a record with its subtree (a cycle is refused) | `Policy.move(node, parent)` |
 | Give or remove a role | `Policy.grant(principal, target, role, expires, now, by)`, `Policy.revoke(principal, target)` |
 | Decide for an actor | `Policy.decide(source, actor, target, risk, now)` |
@@ -229,7 +230,7 @@ shape, values)` gives the reference of a row, to grant on it.
 ```
 const mine = Data.as(db, "acme", Security.Principal.person("kim"), now)!;
 Data.provision(mine, [Model.shape<Project>()]);     // tables, Policy tables, kim owns the table
-const rows = Data.rows(mine, shape, "name LIKE $1", [Value.text("A%")], "ORDER BY name LIMIT 25")!;
+const rows = Data.rows(mine, Model.findRows(shape).startsWith("name", "A").order("name").limit(25))!;
 Data.create(mine, shape, values); Data.update(mine, shape, values); Data.remove(mine, shape, key);
 ```
 
