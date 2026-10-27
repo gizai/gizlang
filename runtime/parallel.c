@@ -278,31 +278,9 @@ static int64_t cgroup_quota(const char *path) {
     return (int64_t)(amount / period + (amount % period != 0));
 }
 static int64_t cgroup_cpus(void) {
-    const char *base = "/sys/fs/cgroup";
-    char path[4096] = "/sys/fs/cgroup", line[4096];
-    size_t root = strlen(base);
-    FILE *file = fopen("/proc/self/cgroup", "r");
-    if (file) {
-        while (fgets(line, sizeof(line), file)) {
-            if (strncmp(line, "0::/", 4)) continue;
-            char *leaf = line + 3;
-            size_t length = strcspn(leaf, "\n");
-            if (leaf[length] != '\n' || root + length >= sizeof(path)) break;
-            leaf[length] = 0;
-            int valid = 1;
-            for (char *part = leaf + 1; *part;) {
-                char *slash = strchr(part, '/');
-                size_t size = slash ? (size_t)(slash - part) : strlen(part);
-                if (!size || (size == 1 && part[0] == '.') ||
-                    (size == 2 && part[0] == '.' && part[1] == '.')) { valid = 0; break; }
-                if (!slash) break;
-                part = slash + 1;
-            }
-            if (valid && strcmp(leaf, "/")) memcpy(path + root, leaf, length + 1);
-            break;
-        }
-        fclose(file);
-    }
+    const size_t root = strlen("/sys/fs/cgroup");
+    char path[4096];
+    if (gizlang_cgroup_folder(path, sizeof path)) strcpy(path, "/sys/fs/cgroup");
     /* A delegated leaf's quota and every visible ancestor constrain it; reading
      * only the mount root overstates Task.cores() and all runtime worker pools. */
     int64_t lowest = 0;
