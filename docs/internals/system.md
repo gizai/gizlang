@@ -405,6 +405,8 @@ A `Stream` is a file or a connection.
   closed handle is fault 14.
 - `stream.detach()` gives a TCP stream to no task, thus it stays open after its task ends. `stream.adopt()`
   gives it to the calling task. The client `Pool` of `gizlang:http` keeps its idle connections in this way.
+- `stream.last()` gives a file or TCP stream to the root task of its thread: it stays open after its task ends
+  and closes when the thread ends. The page cache of `fs/disk.giz` keeps the files that its read tasks open in this way.
 - I/O suspends only the calling task. When the task is cancelled, its pending operation is cancelled.
 - A handle has one pending operation at a time. A second operation from a different task fails
   immediately (busy). Thus one task accepts connections and gives them to other tasks.
