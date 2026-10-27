@@ -43,8 +43,8 @@ The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or l
 | --- | --- |
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
-| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) |
-| Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) |
+| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Packages](docs/guides/packages.md) |
+| Build a web application | [GizWeb guide](docs/guides/web.md) · [Accounts and sign-in](docs/guides/auth.md) · [GHTML reference](docs/reference/ghtml.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) |
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |
@@ -57,7 +57,7 @@ The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or l
 | Run a complete example | [Labs](docs/labs/) |
 
 For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For compiler,
-runtime, database, storage or web implementation details, use [Internals](docs/README.md#internals). Measured results
+runtime, database, storage or web implementation details, use [Internals](docs/README.md#developer-guide). Measured results
 belong to [Operations](docs/operations/benchmarks.md); they are never product guarantees.
 
 ## What is included
