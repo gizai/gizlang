@@ -87,8 +87,8 @@ Every example is source code in the repository. A documentation snippet is compl
 
 ## 📸 Empirical Visual Screenshot Catalog
 
-This page includes 19 live screenshots captured directly from running daemons and headless Chrome CDP sessions. Every
-`gizdesk-*.png` is retaken from a running Desk with `giz run tools/browser/guidebook.giz BASE docs/images/guidebook`
+This page includes 20 live screenshots captured directly from running daemons and headless Chrome CDP sessions. Every
+`gizdesk-*.png` is captured from a running Desk; the base catalog uses `giz run tools/browser/guidebook.giz BASE docs/images/guidebook`, and sample-state captures use `agent-browser` after loading synthetic data
 ([GizDesk lab](labs/gizdesk.md#retaking-the-screenshots)):
 
 | Image File | Description | Owning Chapter |
@@ -107,8 +107,9 @@ This page includes 19 live screenshots captured directly from running daemons an
 | [`gizdesk-drive-s3.png`](images/guidebook/gizdesk-drive-s3.png) | Drive S3 access: the endpoint, bucket and access keys for any S3 client | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-services.png`](images/guidebook/gizdesk-services.png) | Connections Services: the mailer and the office engine you run | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-drive-office.png`](images/guidebook/gizdesk-drive-office.png) | A document preview offering Edit in Office through the connected engine | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-data-studio.png`](images/guidebook/gizdesk-data-studio.png) | Data Studio: connections, SQL editor and saved views | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-ml.png`](images/guidebook/gizdesk-ml.png) | Data & ML: dataset snapshots through approved deployment | [GizDesk lab](labs/gizdesk.md) |
+| [`gizdesk-data-studio.png`](images/guidebook/gizdesk-data-studio.png) | Data Studio with sample sales data, schema, query results and export | [GizDesk lab](labs/gizdesk.md) |
+| [`gizdesk-data-studio-chart.png`](images/guidebook/gizdesk-data-studio-chart.png) | Data Studio sample sales chart | [GizDesk lab](labs/gizdesk.md) |
+| [`gizdesk-ml.png`](images/guidebook/gizdesk-ml.png) | Data & ML completed regression comparison and deployment approval | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-workspace.png`](images/guidebook/gizdesk-workspace.png) | GizDesk conversation and workspace overview | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-knowledge-panel.png`](images/guidebook/gizdesk-knowledge-panel.png) | GizDesk agent knowledge, skills and MCP connections | [GizDesk lab](labs/gizdesk.md) |
 | [`gizai-agent-plugins-tools.png`](images/guidebook/gizai-agent-plugins-tools.png) | GizDesk agent editor and MCP plugin configuration | [GizDesk lab](labs/gizdesk.md) |
