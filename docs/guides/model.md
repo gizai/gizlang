@@ -93,7 +93,7 @@ function main(): void {
     print(`${shape.name} is table ${shape.table!} with ${shape.fields.length} fields`);
 
     // The table, for each SQL engine.
-    for (const statement of Model.ddl(shape, dialectOf("sqlite"))) { print(statement); }
+    for (const statement of Model.ddl(shape, dialectOf("sqlite"))!) { print(statement); }
 
     // A form: every problem comes back in one rejection.
     const bad = Model.noFields().with("id", "1").with("state", "lost").with("cents", "-5");
@@ -119,7 +119,7 @@ function main(): void {
 
 ```text output
 Order is table orders with 4 fields
-CREATE TABLE IF NOT EXISTS orders (id INTEGER NOT NULL, state TEXT NOT NULL, cents INTEGER NOT NULL, note TEXT, PRIMARY KEY (id)) WITHOUT ROWID
+CREATE TABLE IF NOT EXISTS "orders" ("id" INTEGER NOT NULL, "state" TEXT NOT NULL, "cents" INTEGER NOT NULL, "note" TEXT, PRIMARY KEY ("id")) WITHOUT ROWID
 State: Choose an allowed value.
 cents: 0 is the minimum.
 {"id":7,"state":"paid","cents":1250,"note":"gift"}
