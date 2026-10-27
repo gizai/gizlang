@@ -64,8 +64,10 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
 - A new source file starts with the SPDX header of its folder: `Apache-2.0`, and `AGPL-3.0-only` under `desk/` and
   `tests/desk/`. Other files take theirs from `REUSE.toml`; `reuse lint` stays compliant.
 - GizDesk has one owner per concept: its mailer and office engine in `desk/services.giz` (mail only through
-  `gizlang:mail`), the Drive's bytes, shares and S3 in the mount of `desk/drive/local.giz`, beside the pages. Copy bytes
-  with `Stream.copyTo`, never a read-write loop; GizStack imports Desk's Drive and Computer, never a copy of them.
+  `gizlang:mail`), the Drive's bytes, shares and S3 in the mount of `desk/drive.giz` (the Desk's adapter of
+  `gizdesk:drive`, which never imports the Desk), beside the pages; share-link admission only in `desk/drive/share.giz`
+  `admission`; SigV4 only in `gizlang:crypto`. Copy bytes with `Stream.copyTo`, never a read-write loop; GizStack
+  imports Desk's Drive and Computer, never a copy of them.
 - A visible change to a GizDesk screen retakes its guidebook screenshot (`tools/browser/guidebook.giz`); images are
   never mocked up.
 - `bin/giz structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box

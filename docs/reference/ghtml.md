@@ -144,7 +144,7 @@ asks as the person of the session and the Gate judges each read and write, and a
 gives a reply plan for a request it takes (none: the pages answer it) and whose `upload(request)` takes, from its head alone, a
 request whose body it reads as it comes (`Pages.Upload` on the exchange). `owner` is true without sign-in, else for the owner's
 session. A mount streams both ways, so its bytes have no size limit and are never held whole: GizDesk serves its Drive, its S3
-gateway and its office engine's WOPI calls this way (`gizdesk:drive/local`).
+gateway and its office engine's WOPI calls this way (`desk/drive.giz`).
 
 `tbl.grid()` is the table as HTML: a `<giz-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
 and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same
