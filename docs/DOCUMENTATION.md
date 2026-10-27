@@ -1,4 +1,5 @@
 ---
+nav: hidden
 description: Documentation ownership, canonical pages and update rules.
 ---
 # Documentation contract

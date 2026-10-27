@@ -1,6 +1,6 @@
 ---
 description: The changes that affect people who use GizStack, newest first.
-aliases: /changelog
+aliases: /changelog /docs/changelog
 ---
 # Changelog
 
