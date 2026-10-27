@@ -9,3 +9,11 @@ console.log(["b", "a", "C"].sort(new Intl.Collator("en").compare).join(), [...ne
 console.log(new Intl.Locale("en-Latn-US").language, Intl.getCanonicalLocales("EN-us")[0], new Intl.DisplayNames("en", { type: "region" }).of("US"));
 try { Intl.PluralRules(); } catch (e) { console.log(e.constructor.name); }
 console.log(Intl.DateTimeFormat.prototype.constructor === Intl.DateTimeFormat, new Intl.NumberFormat().resolvedOptions().locale);
+const day = new Date(Date.UTC(2024, 0, 15, 13, 5));
+for (const tag of ["ko-KR", "de-DE"]) {
+  const money = tag === "ko-KR" ? "KRW" : "EUR";
+  console.log(new Intl.NumberFormat(tag).format(1234567.891), new Intl.NumberFormat(tag, { style: "currency", currency: money }).format(42500), new Intl.NumberFormat(tag, { style: "percent" }).format(0.256));
+  console.log(new Intl.NumberFormat(tag, { notation: "compact" }).format(12345), new Intl.NumberFormat(tag, { notation: "compact" }).format(1234567));
+  console.log(new Intl.DateTimeFormat(tag, { timeZone: "UTC" }).format(day), "|", new Intl.DateTimeFormat(tag, { dateStyle: "full", timeStyle: "short", timeZone: "UTC" }).format(day));
+  console.log(new Intl.RelativeTimeFormat(tag).format(-3, "day"), "|", new Intl.ListFormat(tag).format(["a", "b", "c"]), "|", new Intl.NumberFormat(tag).resolvedOptions().locale);
+}
