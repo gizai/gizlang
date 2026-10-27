@@ -87,7 +87,7 @@ The repository's [documentation contract](docs/DOCUMENTATION.md) defines one own
 
 ## Status and security
 
-Gizlang is pre-1.0 (`0.y.z`); language and runtime contracts can change before 1.0. The [changelog](docs/changelog.md)
+Gizlang is pre-1.0 (`0.y.z`); language and runtime contracts can change before 1.0. The [changelog](docs/operations/changelog.md)
 records user-visible changes. The compiler and runtime have not had an independent security review. Do not run
 untrusted code in the same process as sensitive data.
 

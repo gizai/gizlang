@@ -14,7 +14,8 @@ TypeScript meaning on the JavaScript compatibility engine, with the types erased
 statements at the top level of a file run in order as its `main`; such a file has no `function main`.
 
 **Types.** `i64` and `f64` (`number` is `f64`), `u64`, `bool`, `string`, `bytes`, `Vec<T>`
-(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count bytes. The one implicit conversion is an integer
+(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count UTF-16 code units, as in TypeScript; `len(s)` and the
+`byte*` members count bytes. The one implicit conversion is an integer
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
 truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
