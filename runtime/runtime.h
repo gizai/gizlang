@@ -102,6 +102,8 @@ extern int gizlang_function_compile_foreground;
 extern void (*gizlang_live_refuse)(void);
 /* Set by a live host: the number of its newest published generation (runtime/state.c gizlang_live_number). NULL elsewhere. */
 extern int64_t (*gizlang_live_numbering)(void);
+/* Wakes every task in Live.changed (runtime/task.c): a live host calls it at each publication and rejected build. */
+void gizlang_live_notify(void);
 /* Set by a live host: the file that holds the diagnostics of its newest failed build (runtime/state.c gizlang_live_build_error). */
 extern const char *gizlang_live_failure;
 
