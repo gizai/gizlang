@@ -17,7 +17,7 @@ in [LANGUAGE](../reference/language.md).
 6. [Many connections](#many-connections)
 7. [Processes and standard streams](#processes-and-standard-streams)
 8. [Native functions](#native-functions)
-9. [Block devices](#block-devices)
+9. [Rings](#rings)
 10. [Live state](#live-state)
 
 ## Tasks
