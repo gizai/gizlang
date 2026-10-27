@@ -663,7 +663,7 @@ packages of `PACKAGES`, and a module imports only its own layer and those below 
 | `sdk/core/` | Language values, text, collections, system, tasks, time, JSON, crypto, compression, regex, locale |
 | `sdk/format/` | CSV, HTML, PDF, images, protobuf, journal, erasure codes |
 | `sdk/net/` | HTTP 1-3, TLS, gRPC, mesh, gateway, ACME, metrics, the model hub client, workers |
-| `sdk/data/` | PostgreSQL, SQLite and ODBC clients, ublk |
+| `sdk/data/` | PostgreSQL, SQLite and ODBC clients |
 
 A package outside the SDK names the layers it imports in its `depends`.
 

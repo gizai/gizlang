@@ -842,7 +842,7 @@ never sees them out of step. This is for a host that confines each app that it r
 ## Rings
 
 `System.ring(entries)` makes an io_uring of 128-byte submissions for passthrough commands
-(`IORING_OP_URING_CMD`): the ublk control and queue commands, NVMe passthrough. It is Linux only;
+(`IORING_OP_URING_CMD`), such as NVMe passthrough. It is Linux only;
 elsewhere it fails with errno 38 (`ENOSYS`). An isolated process cannot make one: its seccomp
 filter refuses io_uring.
 
@@ -856,91 +856,6 @@ filter refuses io_uring.
 | `sys.pageSize()`, `sys.processId()` | The page size in bytes, and the id of this process. |
 
 A ring belongs to one thread: its submitter and its reaper.
-
-## Block devices
-
-`fs/ublk.giz` makes a local block device, `/dev/ublkbN`, through the Linux ublk driver. Your
-Gizlang code serves its requests. It is a storage module, as `fs/fuse.giz` is, not an SDK module. Use it to attach a volume on the local host. For a volume
-on a different host, use NBD: it is the network wire only.
-
-```typescript gizlang
-import {System, Stream, READ, WRITE} from "gizlang:system";
-import {Result} from "gizlang:core";
-import * as Ublk from "gizfs:ublk";
-
-/** Reads or writes one request on FILE: the byte count, or the errno. */
-function serve(file: Stream, request: Ublk.Request, data: mut bytes): i64 throws i64 {
-    if (request.op === Ublk.READ) { data = file.readAt(request.offset, request.length)!; return data.length; }
-    if (request.op === Ublk.WRITE) { return file.writeAt(request.offset, slice(data, 0, request.length))!; }
-    return 0;
-}
-
-/** Serves the file disk of FOLDER as a block device, then removes the device. */
-export function serveDisk(sys: System, folder: string): void {
-    const defaults = Ublk.options(16384);   // 8 MiB in 512-byte sectors
-    const options = {...defaults, queues: 2, depth: 32};
-    const device = Ublk.create(sys, options, (own: System, queue: i64): Ublk.Handler => {
-        const file = own.directory(folder)!.open("disk", READ | WRITE)!;
-        return (request: Ublk.Request, data: mut bytes): Result<i64, i64> => { return serve(file, request, data); };
-    })!;
-    // ... use device.path ...
-    device.stop(sys)!;
-    device.delete(sys)!;
-}
-```
-
-| Item | Meaning |
-| --- | --- |
-| `Options` | `sectors` (512-byte sectors, as the kernel counts), `logicalBlockSize` (512 to the page size), `queues` (1 to 4096), `depth` (requests in flight on each queue, 1 to 4096), `maxIo` (the largest request in bytes, a multiple of the page size, at most 32 MiB), `flags`. `options(sectors)` gives 4096-byte blocks, one queue, depth 64, 512 KiB and `VOLATILE_CACHE`. |
-| `flags` | `VOLATILE_CACHE`: the kernel sends `FLUSH`, and `FUA` writes. `DISCARDS`: the kernel sends `DISCARD` and `WRITE_ZEROES`. `READ_ONLY`. |
-| `create(sys, options, serve)` | Adds, configures and starts the device. It returns when the kernel has made `/dev/ublkbN`. Gives `Result<BlockDevice, string>`. |
-| `Request` | `op` (`READ`, `WRITE`, `FLUSH`, `DISCARD`, `WRITE_ZEROES`), `flags` (`FUA`), `offset` and `length` in bytes, `queue`, `tag`. |
-| `Handler` | `(request, data: mut bytes) => Result<i64, i64>`. It gives the bytes done (0 for `FLUSH` and `DISCARD`), or a positive errno. The kernel sees `-errno`. A fault in the handler gives `-EIO` for that request only. |
-| `device.id`, `device.path` | The device number `N` and `/dev/ublkbN`. |
-| `device.stop(sys)` | Stops the device. `/dev/ublkbN` goes away and the queue threads end. Gives the number of requests served. |
-| `device.delete(sys)` | Deletes a stopped device. |
-| `remove(sys, id)` | Deletes device `id`: a stopped one, or one whose server process ended. |
-
-Queues:
-
-- Each queue runs on its own thread (`Task.thread`). `serve(own, queue)` runs on that thread
-  first and makes the handler of the queue. What it opens, and the `Ref` values that it makes,
-  belong to that thread. Thus `serve` must not capture `Ref` values of the caller. Use a
-  crossing channel or a cell to reach the caller.
-- A queue serves one request at a time, in the order that the kernel completes them.
-- `data` is the buffer of the queue. It has `maxIo` bytes, and the queue uses it again for
-  each request. For `WRITE`, its first `length` bytes are the data. For `READ`, write the
-  data into it, or put a new value of at least the bytes done in `data`.
-- The memory of a queue is fixed: `depth * maxIo` bytes of native buffers, one `data` buffer
-  and the descriptor map. A request allocates nothing in the queue loop.
-- The task that calls `create` owns the device. Stop the device before that task ends. If
-  you do not, the task waits for the queue threads, and they wait for the kernel.
-- A fault that escapes a queue ends the process with exit code 70 (fail-stop). The kernel fails
-  the requests in flight of a device only when its char device closes, that is, when the server
-  process ends. Thus do not read or write a device from the process that serves it: when a
-  request hangs, the reader waits in the kernel and the process can never end. Serve the device
-  in its own process, and kill that process when it stops making progress.
-- An unknown `op`, or a request longer than `maxIo`, gets `-EOPNOTSUPP` and does not reach
-  the handler.
-
-Access:
-
-- Every device is unprivileged (`UBLK_F_UNPRIVILEGED_DEV`). The process needs no capability.
-  It needs read-write access to `/dev/ublk-control`, and to `/dev/ublkcN` and `/dev/ublkbN`
-  of the devices that it makes. A udev rule gives this access. Without it, `create` fails
-  with errno 13.
-- The kernel module `ublk_drv` must be loaded. Linux 6.5 or later is necessary.
-- `gizlang:system` gives the io_uring that carries the commands ([Rings](#rings)) and the read-only map
-  of the descriptors of a queue (`System.mapShared`). Everything else is in
-  `fs/ublk.giz`: the control commands (`ADD_DEV`, `SET_PARAMS`, `START_DEV`, `STOP_DEV`,
-  `DEL_DEV`), `FETCH_REQ` and `COMMIT_AND_FETCH_REQ`, and the request decoding.
-- Without Linux, every call fails with errno 38 (`ENOSYS`).
-- An isolated process cannot make a device: its seccomp filter refuses io_uring ([Isolation](#isolation)).
-- `tests/fs/block` needs the `ublk` capability. It serves a device from a file on two
-  queues in a child process, writes and reads it with `O_DIRECT` from the test process, flushes,
-  reads a block whose handler faults (EIO, and the device keeps serving),
-  stops and deletes it. Then a handler hangs: a watchdog kills the server after 5 s with no
-  progress, the reader gets EIO and `remove` deletes the device.
 
 ## Live state
 
