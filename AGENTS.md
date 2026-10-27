@@ -13,6 +13,10 @@ your change needs.
   Keep an inherited mechanism only when a measurement shows it is the best.
 - **One owner, one copy.** Each decision and fact has one place. Extend the module that owns a subject; never add a
   parallel module, a second way or a local copy of a general helper (search first).
+- **One path.** One job has one path: one store, one protocol, one wait, one auth check. A change that adds a path
+  removes the old one in the same change. A change that leaves two paths does not land.
+- **No dead or needless code.** Delete what nothing uses, and code, docs or tests that repeat another place. Never add
+  generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
   input, a profile. Never relax a check to make a failure pass.
 - **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang. When Gizlang lacks something or is slow, fix the
