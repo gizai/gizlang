@@ -340,6 +340,7 @@ void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
     print_replay(context);
     if(status==GIZLANG_FAULT_MEMORY)print_census(context);
 }
+void gizlang_profile_if_asked(void);void gizlang_profile_forked(void);
 /* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
 int gizlang_main_status(int64_t bits,int32_t kind) { return kind==0?0:(int)(bits&255); }
 /* A process main exits with its result, or prints `runtime RNNN` and exits 1. Bytes
@@ -395,7 +396,6 @@ static int run_workers(void) {
 #endif
 void gizlang_isolate_if_asked(const char *code, int input, int output);
 void gizlang_limits_enter_if_asked(void);
-void gizlang_profile_if_asked(void);
 /* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
  * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours
@@ -549,6 +549,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
     gizlang_spawn_dies_with_parent=1;
+    gizlang_profile_if_asked();  /* each forked worker starts its own (gizlang_profile_forked) */
     take_source_name();
     gizlang_function_compile_foreground=1;  /* a test waits on its kernels: no idle priority */
     const char *selection=argc>1?argv[1]:NULL;size_t selected=selection?strlen(selection):0;
@@ -570,6 +571,7 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
         pids[w]=fork();
         if(pids[w]<0){perror("fork");return 2;}
         if(pids[w]==0){
+            gizlang_profile_forked();
             for(int64_t other=0;other<=w;other++)if(other!=w)close(pipes[other][0]);
             close(pipes[w][0]);FILE *out=fdopen(pipes[w][1],"w");FILE *scratch=tmpfile();
             if(!out||!scratch)_exit(2);
