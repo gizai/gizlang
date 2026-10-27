@@ -376,7 +376,10 @@ namespace import through the namespace: `Text.IntegerParse.ok(n)`.
   `Vec` element, a parameter or a result of that type holds any closure or named function
   with that signature: `const fs: Vec<(x: i64) => i64> = [double, (x) => x + 1]`.
   `s.area()` calls a field.
-- An untyped lambda gets its parameter types from the function type.
+- An untyped lambda gets its parameter types from the function type, and its result type when it declares none. So a
+  named function or a lambda that it returns becomes the expected inner function type.
+- A function type that returns a function type can be grouped, as in TypeScript: `(a: A) => ((b: B) => R) effects
+  {fail}`. A row after the group is the row of the outer function type. Without the group it is the row of the inner one.
 - A call through a function value can have any effect, unless the type declares a row:
   `(x: i64) => i64 effects {fail}`. Then calls through it have only those effects, and a
   function that becomes such a value must stay in that row (`E_EFFECT`).
