@@ -41,6 +41,7 @@ The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or l
 
 | You want to | Start here |
 | --- | --- |
+| Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) |
 | Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) |
