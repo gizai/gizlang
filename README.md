@@ -43,14 +43,17 @@ The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or l
 | You want to | Start here |
 | --- | --- |
 | Learn the platform in order | [Guidebook](docs/guidebook.md) |
-| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) |
-| Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) |
+| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Packages](docs/guides/packages.md) |
+| Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) · [Accounts and sign-in](docs/guides/auth.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
-| Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Server operations](docs/guides/gizdb-server.md) |
+| Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) |
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |
 | Run models or train ML | [Compute and generative AI](docs/guides/compute.md) · [Machine learning](docs/guides/ml.md) |
+| Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Build an agent | [Agent SDK](docs/guides/agent.md) · [GizDesk](docs/guides/desk.md) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
+| Move an existing application | [Migrate](docs/guides/migrate.md) |
+| Use your Giz account from the command line | [Giz account](docs/guides/giz-account.md) |
 | Run a complete example | [Labs](docs/labs/) |
 
 For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For compiler,
