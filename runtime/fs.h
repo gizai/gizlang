@@ -60,7 +60,10 @@ int32_t gizlang_fs_set_attribute(Gizlang_Resources *,Gizlang_FSCap,uint64_t worl
  * caller closes *fd. */
 int32_t gizlang_fs_watch(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,const char *path,uint32_t length,int *fd);
 int32_t gizlang_fs_watch_add(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,const char *path,uint32_t length,int into,int *wd);
-int32_t gizlang_fs_clone_file(Gizlang_Resources *,Gizlang_FSCap,Gizlang_FSCap,uint64_t,const char *,uint32_t,const char *,uint32_t,uint32_t);
+/* Runs WORK(STATE) to completion for a caller that must not block its thread (gizlang_native_work); its result. */
+typedef int32_t (*Gizlang_FSOffload)(void *offload_state,Gizlang_NativeWork work,void *state);
+int32_t gizlang_fs_clone_file(Gizlang_Resources *,Gizlang_FSCap,Gizlang_FSCap,uint64_t,const char *,uint32_t,const char *,uint32_t,uint32_t,
+                              Gizlang_FSOffload,void *);
 /* An open file's size in bytes and last modification in milliseconds since 1970 UTC. */
 int32_t gizlang_fs_info(Gizlang_Resources *,Gizlang_File,uint64_t world,uint64_t *size,int64_t *modified);
 /* Retained independent directory cursor (READ); batches of at most limit

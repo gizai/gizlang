@@ -2071,11 +2071,60 @@ int64_t gizlang_system_watch_add(int32_t *status,Gizlang_Context *context,int64_
     int wd=-1;error=gizlang_services_fs_watch_add(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,fd,&wd);
     return error?error:wd;
 }
+/* The rest of file FROM appended to file TO by the kernel (copy_file_range: a reflink or an in-kernel copy, no bytes
+ * through the process), on the I/O pool so that the task, not its thread, waits. Each stream's position moves by the
+ * bytes copied. UV_ENOSYS when the two cannot (another kind of stream, another file system, another OS): the caller
+ * copies through buffers. */
+typedef struct { int input, output; int64_t *from, *to; int64_t total; } FileCopy;
+static int32_t file_copy(void *state) {
+#if defined(__linux__)
+    FileCopy *copy = state;
+    for (;;) {
+        loff_t in = copy->from ? *copy->from : 0, out = copy->to ? *copy->to : 0;
+        ssize_t n = copy_file_range(copy->input, copy->from ? &in : NULL, copy->output, copy->to ? &out : NULL, (size_t)1 << 30, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int unsupported = errno == EXDEV || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP || errno == EBADF;
+            return copy->total == 0 && unsupported ? UV_ENOSYS : -errno;
+        }
+        if (n == 0) return 0;
+        if (copy->from) *copy->from = in;
+        if (copy->to) *copy->to = out;
+        copy->total += n;
+    }
+#else
+    (void)state; return UV_ENOSYS;
+#endif
+}
+int64_t gizlang_system_copy_file(int32_t *status, Gizlang_Context *context, int64_t from, int64_t to) {
+    Stream *source = find(status, from, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    Stream *target = source ? find(status, to, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM) : NULL;
+    if (!source || !target) return 0;
+    if (source->kind != FILE_STREAM || target->kind != FILE_STREAM || source->layer || target->layer) return UV_ENOSYS;
+    if (source->waiting || source->closer || target->waiting || target->closer) return UV_EBUSY;
+    FileCopy copy = {-1, -1, source->offset >= 0 ? &source->offset : NULL, target->offset >= 0 ? &target->offset : NULL, 0};
+    int error = gizlang_services_file_descriptor(context->world_services, source->resource, GIZLANG_FS_READ, &copy.input);
+    if (!error) error = gizlang_services_file_descriptor(context->world_services, target->resource, GIZLANG_FS_WRITE, &copy.output);
+    if (error) return error;
+    int64_t result = gizlang_native_work(status, context, file_copy, &copy);
+    if (*status) return 0;
+    if (result == GIZLANG_SERVICES_UNBOUND) result = file_copy(&copy);
+    return result < 0 ? result : copy.total;
+}
+/* gizlang_native_work as a Gizlang_FSOffload: a cancelled task still waits for the work, and the clone is undone. */
+typedef struct { int32_t *status; Gizlang_Context *context; } Offload;
+static int32_t offloaded(void *state, Gizlang_NativeWork work, void *work_state) {
+    Offload *offload = state;
+    int64_t result = gizlang_native_work(offload->status, offload->context, work, work_state);
+    if (*offload->status) return -ECANCELED;
+    return result == GIZLANG_SERVICES_UNBOUND ? work(work_state) : (int32_t)result;
+}
 int64_t gizlang_system_clone_file(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t target,int64_t from,int64_t length,int64_t to,int64_t size,bool immutable){
     Stream *source=find(status,handle,1u<<DIRECTORY),*destination=find(status,target,1u<<DIRECTORY);
     if(!source||!destination){*status=0;return UV_EBADF;}
     if(length<=0||length>GIZLANG_FS_PATH_BYTES||size<=0||size>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
-    return gizlang_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable);
+    Offload offload = {status, context};
+    return gizlang_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable,offloaded,&offload);
 }
 void gizlang_system_info(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length,bool file,SystemFileInfo *out){
     memset(out,0,sizeof(*out));
