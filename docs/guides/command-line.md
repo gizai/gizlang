@@ -1,6 +1,5 @@
 ---
 description: "The daily work with the giz command: make a project, run it, check it, test it and build it."
-aliases: /docs/guide/cli
 ---
 # Use the Gizlang command line
 
@@ -10,7 +9,7 @@ editor setup and the machine-readable output for AI agents.
 
 - This guide is task-oriented. The command reference gives each option.
 - Each example shows real output from the current toolchain. Long output is trimmed (`…`).
-- To install the toolchain, refer to the [installation guide](../start.md).
+- To install the toolchain, refer to the [installation guide](../quickstart.md).
 
 ## Before you start
 
@@ -115,7 +114,7 @@ took 0.66 s and the second run took 0.08 s.
 
 Use a `package.json` manifest when you want pinned sources, dependencies or publication. The
 [next section](#the-project-manifest) shows the manifest. The Playground also exports a
-project of this type ([start](../start.md)).
+project of this type ([start](../quickstart.md)).
 
 ## The project manifest
 
@@ -137,7 +136,7 @@ compiler uses ([packages](packages.md)).
 | Key | Meaning |
 | --- | --- |
 | `name`, `version` | The package identity. `giz publish` uses them. |
-| `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../start.md#keep-the-toolchain-current)). `giz init` from a release writes it. |
+| `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../quickstart.md#keep-the-toolchain-current)). `giz init` from a release writes it. |
 | `gizlang.entry` | The executable entry source. A library may declare public modules without an entry. Its `sha256` pin is optional (see below). |
 | `gizlang.modules` | Optional: the sources that other packages import by name, each with an optional pin. A relative import (`"./shapes.giz"`) needs no entry. |
 | `gizlang.requires` | The lowest registry versions that the package needs, for example `{"geo": "1.0.0"}`. `giz get` writes it. |
@@ -489,6 +488,8 @@ when they pass. The generation itself holds those tests: the command links no se
 program, and it runs them in a new process that loads the generation
 (`gizlang-live --run-tests`). A deployed host (`live --accept`, `deploy --live`)
 always tests a change.
+
+The live host keeps one builder worker resident. A warm edit reuses its package closure and resident compiler; a worker failure retries the generation with a fresh CLI and keeps the previous generation serving. Publication is atomic at the complete-generation boundary, so a signature, type, global, initialization or route change cannot mix layouts from different generations.
 
 `tick.giz`:
 

@@ -109,7 +109,6 @@ This page includes 21 live screenshots captured directly from running daemons an
 | [`gizdesk-drive-office.png`](images/guidebook/gizdesk-drive-office.png) | A document preview offering Edit in Office through the connected engine | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-data-studio.png`](images/guidebook/gizdesk-data-studio.png) | Data Studio with sample sales data, schema, query results and export | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-data-studio-chart.png`](images/guidebook/gizdesk-data-studio-chart.png) | Data Studio sample sales chart | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-data-metrics.png`](images/guidebook/gizdesk-data-metrics.png) | Data Studio evidence surface with source and exact SQL | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-ml.png`](images/guidebook/gizdesk-ml.png) | Data & ML completed regression comparison and deployment approval | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-workspace.png`](images/guidebook/gizdesk-workspace.png) | GizDesk conversation and workspace overview | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-knowledge-panel.png`](images/guidebook/gizdesk-knowledge-panel.png) | GizDesk agent knowledge, skills and MCP connections | [GizDesk lab](labs/gizdesk.md) |
