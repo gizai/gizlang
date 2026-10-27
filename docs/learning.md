@@ -95,8 +95,6 @@ This page includes 19 live screenshots captured directly from running daemons an
 | :--- | :--- | :--- |
 | [`todo-app-initial.png`](images/guidebook/todo-app-initial.png) | Fresh Todo app with empty list and auto-provisioned DDL | [Todo lab](labs/todo-app.md) |
 | [`todo-app-active.png`](images/guidebook/todo-app-active.png) | Collaborative Todo app with multiple tasks, drafts, and completed badges | [Todo lab](labs/todo-app.md) |
-| [`gizdesk-workspace.png`](images/guidebook/gizdesk-workspace.png) | GizDesk live integrated AI workspace (agent conversation + artifacts pane) | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-knowledge-panel.png`](images/guidebook/gizdesk-knowledge-panel.png) | GizDesk knowledge sources, reference documents, and persistent memory | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-connections.png`](images/guidebook/gizdesk-connections.png) | GizDesk model accounts, quota state, and rotation order | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-computers.png`](images/guidebook/gizdesk-computers.png) | GizDesk computers the agent works on, each command approval-gated | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-drive.png`](images/guidebook/gizdesk-drive.png) | The Desk's own Drive with a Markdown file open, its tags and comments | [GizDesk lab](labs/gizdesk.md) |
