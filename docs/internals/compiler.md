@@ -410,8 +410,13 @@ in the order of their names. A body's nodes are told by the bytes of the token t
 at: a lowering's spelled token by its origin (`return v` in a function that throws is `return Result.ok(v)`). A
 closure's capture record goes with its closure, and the new body's closures take the old ones' place among the roots.
 The delta's end token names the scans before it, so a declaration at a token a lowering made is its own last token, as
-in a fresh check (`names.giz` `scanEnd`). An edit of a file that holds markup is checked whole: its unit keys differed.
-So the resident `emit` writes the same bytes as `--emit-live-package`.
+in a fresh check (`names.giz` `scanEnd`), and a made token has no file line (`scanned`). Markup is a body like any
+other: the instances an old body made for its own types (`Html.when<F>` for each closure of markup) and their closures
+leave the roots (`dropInstances`), and the calls it wrote at a callee's token go with it (`dropCalls`). The roots the
+new body makes take the places of the ones it dropped, one for one, and its records take the places of the old
+records (`placeRoots`, `replaceRecords`), so names and order are the ones of a fresh check. The checker leaves no
+unused copies a key would count: a function type it already has and the type arguments of an instance it already has
+become scratch. So the resident `emit` writes the same bytes as `--emit-live-package`.
 
 An emit or an outline changes the workspace. So a child process of the server runs it, on a copy-on-write copy of the
 workspace, and replies; the server keeps the checked program for the next edit. The emit request is `W_DELTA_AT` = -3
