@@ -40,6 +40,8 @@ your change needs.
 
 ## Commands
 
+Before browser verification, run `agent-browser --help`.
+
 ```sh
 bin/giz bootstrap                  # build the compiler from its seed (after each change of compiler/)
 bin/giz check FILE.giz             # errors with source lines, then the tests the edit affects
