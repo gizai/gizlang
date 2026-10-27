@@ -11,7 +11,7 @@ separate: seeing a GPU or NPU does not prove that a model can execute on it.
 Start with `giz doctor`. It reports the toolchain, system requirements, available GPUs and setup problems.
 This program reads the platform and hardware-monitor sensors exposed by the operating system:
 
-```gizlang file="examples/tour/devices.giz"
+```typescript gizlang file="examples/tour/devices.giz"
 // gizhw: the machine's devices and sensors, read from the operating system.
 import {System} from "gizlang:system";
 import * as Device from "gizhw:device";

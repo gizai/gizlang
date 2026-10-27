@@ -40,7 +40,7 @@ Changing the environment password does not overwrite the stored account's passwo
 
 The complete example:
 
-```gizlang file="examples/web/sign-in/main.giz"
+```typescript gizlang file="examples/web/sign-in/main.giz"
 // A local password sign-in example. Configure a real mail sender before enabling links.
 import {System} from "gizlang:system";
 import * as Http from "gizlang:http";

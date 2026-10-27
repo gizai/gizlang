@@ -177,6 +177,8 @@ Verification:
 - The scheduler saves the table across suspension, and gives it to spawned tasks and threads.
 - Pure parallel workers inherit it without a World and without a change to their allocation budget.
 - Dispatch restores the previous token before a fault propagates.
+- `Live.generation()` reads the newest publication; `Live.currentGeneration()` reads the table pinned by the current call. HTML stamps the newest publication at the response handoff, so the browser always asks for the latest page while code that suspends can still remain pinned to its own table.
+- The live builder compares each source's identity, size and modification and change times, including missing sources and source directories. Deletion, atomic replacement, preserved modification times and new routes therefore invalidate the build. Each host owns its build diagnostics. On Linux it holds its CLI executable open, so a tool rebuild can unlink that path without disabling edits.
 - This contract does not include transactional migration of state or schema, or safe early
   reclamation. Libraries that loaded successfully stay loaded, for their data layouts,
   callbacks and literals.

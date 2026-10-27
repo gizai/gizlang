@@ -25,7 +25,7 @@ the fields of records, unions and Vecs. `===` on class instances (`Ref` values) 
 
 **Records and unions** are values. Assignment copies them. They are never shared: where TypeScript would show a change of a copy through another name (`const b = a; b.x = 1;`, or `m = a; m.x = 1;` with `a` read after), the compiler refuses it and names a class, which is shared. An operator on a
 record calls its method of that name: `a + b` is `a.add(b)` (`- * / ** < <= > >= -x`: sub mul div pow lt le gt ge neg).
-```gizlang
+```typescript gizlang
 type Line = { sku: string; qty: i64; };
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
 
@@ -64,7 +64,7 @@ rejects a call spread when holding it before the statement would change this ord
 - A generic class `class Box<T>` is generic in its record, constructor and methods: `new Box(3)` is a `Box<i64>`, and a
   method can have type parameters of its own.
 - There is no `extends` (no inheritance). `implements` names interfaces that the methods implement.
-```gizlang
+```typescript gizlang
 class Counter {
     constructor(private count: i64) {}
     add(n: i64): void { this.count += n; }
@@ -117,7 +117,7 @@ nothing, and `readonly` on a field or a type changes nothing: a value is never c
 
 **match** reads a union. Write one arm for each case and `{}` for no action. There is no
 default arm. `status.kind === "paid"` (or `!==`) tests one case, and the compiler checks the name.
-```gizlang
+```typescript gizlang
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
 
 export function paid(status: Status): i64 {
@@ -165,14 +165,14 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
 - A thrown Error or string that nothing catches is printed after the fault trace.
 
 See [LANGUAGE: Errors](language.md#errors).
-```gizlang
+```typescript gizlang
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
 A value that may be absent is an `Option<T>` from `gizlang:core` (`Option.some(v)`, `Option.none()`). A call that
 throws, read as a value, is a `Result<T, E>` (`ok` or `err`). `try e` unwraps `ok` or `some`. It returns any other
 case from the function. The result type of the function must have that case.
-```gizlang
+```typescript gizlang
 import {Option} from "gizlang:core";
 
 type Line = { sku: string; qty: i64; };
@@ -283,7 +283,7 @@ method, with no annotation, and compiles to a direct call.
   `parseF64`, an `Option`, and `fixed(x, digits)`) and `gizlang:math` (`floor`, `round`, `min`, `max`, `pow`, ...).
 
 **Markup** is TSX that compiles to `Html` (`gizlang:html`). It is escaped by default.
-```gizlang
+```typescript gizlang
 import {Html, each, when} from "gizlang:html";
 
 type Todo = { id: string; title: string; done: bool; };

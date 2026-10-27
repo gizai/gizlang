@@ -12,6 +12,7 @@ applications built from them.
 | Kind | You want to | Pages |
 | --- | --- | --- |
 | Start | See what Gizlang can do, install it and run a first program | [Tour](tour.md), [Start](start.md) |
+| Learn | Follow a linear path or a verified lab | [Guidebook](guidebook.md), [labs](labs/) |
 | Guides | Do a task, from an empty folder to a result | [Guides](#guides) |
 | Reference | Find an exact fact: a declaration, a command, a rule | [Reference](reference/README.md) |
 | Internals | Change Gizlang itself | [Internals](#internals) |
@@ -22,7 +23,7 @@ applications built from them.
 | --- | --- |
 | [Tour](tour.md) | Each part of Gizlang in one short program that runs |
 | [Start](start.md) | Install, then make, run, test and build a first program |
-| [Guidebook](guidebook/README.md) | The chapters in reading order, from the language to operations |
+| [Guidebook](guidebook.md) | One complete reading order, from the language to operations |
 
 ## Guides
 
@@ -70,11 +71,19 @@ the settings, the error codes, the command line, and each module of the standard
 | [Benchmarks](benchmarks.md) | The measured results, each with its date, machine and method |
 | [Changelog](changelog.md) | The changes that users see, newest first |
 
+The maintained Operations entry points are [benchmarks](operations/benchmarks.md) and [the changelog](operations/changelog.md).
+
+## Ownership and coverage
+
+The complete ownership model, canonical page map, guidebook rules and update procedure are in
+[`DOCUMENTATION.md`](DOCUMENTATION.md). Every subject has one canonical owner. The guidebook is a navigation and lab
+layer; it is not a second reference manual.
+
 ## How these documents stay accurate
 
 Guides own complete user tasks. The generated reference owns API declarations and command options; internals own
 implementation and invariants. Installation requirements live in [Start](start.md), model discovery in the
-[executable catalog](guides/compute.md#discover-and-add-models), and measurements in the [benchmark results](benchmarks.md).
+[executable catalog](guides/compute.md#discover-and-add-models), and measurements in the [benchmark results](operations/benchmarks.md).
 Other pages link to these owners instead of maintaining another list.
 
 The documentation suite checks Gizlang code blocks, compares explicit outputs, checks file-backed examples against

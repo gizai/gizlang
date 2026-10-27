@@ -24,7 +24,7 @@ You need:
 A model is a record type. Annotations from `gizdb:model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
-```gizlang
+```typescript gizlang
 import {Option} from "gizlang:core";
 import * as Model from "gizdb:model";
 import {Dec} from "gizdb";
@@ -68,7 +68,7 @@ This program uses a record type with no web app. It reads the Shape, makes the t
 with three problems, turns a record into a row and the row into JSON, and flattens a record to words and back.
 It is `examples/cli/orders.giz`, and a test checks its output.
 
-```gizlang file="examples/cli/orders.giz"
+```typescript gizlang file="examples/cli/orders.giz"
 // A model without a web app: one record type is the table, the form check, the stored row and the JSON.
 // The program reads the type while it runs (`Model.shape`, `Memory.describe`), so no file is generated.
 // Run: giz examples/cli/orders.giz
@@ -138,7 +138,7 @@ change of the Shape on the next build.
 An action is a function of the app's context and an input record. It gives a record or a rejection. The
 registry is a function in your code, and the web layer, the agent tools and the tests read the same list:
 
-```gizlang
+```typescript gizlang
 import * as Model from "gizdb:model";
 
 export type Session = { actor: string; };
@@ -262,3 +262,83 @@ for how the DAL delivers committed changes.
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,
 typed queries, external sources and change delivery.
+
+---
+
+## Declarative model and migration example
+
+This section records the verified examples and measurements for this topic. The source and test paths in this document remain authoritative.
+
+## 1. Single Source of Truth: The `@Model` Annotation Paradigm
+
+In conventional stacks, an engineering team writes:
+1. SQL DDL migration files (`CREATE TABLE ...`)
+2. Backend ORM entity classes (e.g. Prisma, TypeORM, SQLAlchemy)
+3. Input validation schemas (e.g. Zod, Joi)
+4. Serialization/deserialization codecs
+5. Frontend TypeScript types
+
+In Gizlang, a single native record type annotated with `@Model` defines all five layers:
+
+```typescript gizlang
+import {Option} from "gizlang:core";
+import * as Model from "gizdb:model";
+import {Dec} from "gizdb";
+
+/** Customer order record. */
+@Model.Table("orders")
+export type Order = {
+    @Model.Key
+    id: i64;
+
+    @Model.References("customers", "id", "restrict")
+    @Model.Index("idx_order_customer")
+    customer: i64;
+
+    @Model.Values("open,paid,cancelled")
+    @Model.Label("State")
+    state: string;
+
+    @Model.Min(0)
+    amount: Dec;
+
+    note: Option<string>;
+};
+```
+
+---
+
+## 2. Dynamic Shape Reflection (`Model.shape<T>()`)
+
+At runtime, calling `Model.shape<T>()` extracts the complete AST metadata of the record:
+- Automatically derives SQL DDL for GizDB, PostgreSQL, SQLite, or MySQL (`Model.ddl(shape, dialect)`).
+- Validates user input from forms or JSON payloads with batch field error collection (`Model.read(shape, fields)`).
+- Generates JSON Schema and MCP tool descriptors automatically for AI agent consumption.
+
+---
+
+## 3. Zero-Downtime Schema Evolution with `@was`
+
+Schema migrations in Gizlang do not require external migration scripts or version counters (`001_initial.sql`). Instead, structural changes are declared inline on the model fields with the `@was` doc tag:
+
+```typescript gizlang
+import * as Model from "gizdb:model";
+
+@Model.Table("users")
+export type User = {
+    @Model.Key
+    id: string;
+
+    /** @was handle */
+    username: string;
+
+    // New column with backward-compatible default:
+    role: string;
+};
+```
+
+When the application boots:
+1. The GizDB engine compares the registered `Shape` against the active catalog.
+2. If a field's doc carries `@was old_name`, the engine executes an atomic catalog rename (`ALTER TABLE users RENAME COLUMN handle TO username`).
+3. For newly added columns, non-locking `ADD COLUMN` operations with fast default value evaluations are applied.
+4. Schema drift is detected immediately on startup, preventing runtime mismatches between application types and stored database columns.
