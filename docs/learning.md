@@ -25,7 +25,7 @@ This page is the learning layer over the canonical documentation. It starts with
 | New to Gizlang | [Quickstart](quickstart.md) → [Platform tour](#platform-tour) → [Language guide](guides/language.md) | A typed native program |
 | A TypeScript developer | [Quickstart](quickstart.md) → [TypeScript differences](reference/typescript.md) → [Language guide](guides/language.md) | Familiar syntax with native builds |
 | Building an application | [Quickstart](quickstart.md) → [Models](guides/model.md) → [Data access](guides/data-access.md) → [GizWeb](guides/web.md) → [Todo lab](labs/todo-app.md) | A tested web application |
-| Building an AI system | [Quickstart](quickstart.md) → [Compute](guides/compute.md) → [Agent SDK](guides/agent.md) → [Agent lab](labs/agent-studio.md) | A model-backed agent |
+| Building an AI system | [Quickstart](quickstart.md) → [Compute](guides/compute.md) → [Agent SDK](guides/agent.md) → [GizDesk lab](labs/gizdesk.md) | A model-backed agent |
 | Operating the platform | [GizDB server](guides/gizdb-server.md) → [Storage range](guides/storage-range.md) → [Benchmarks](operations/benchmarks.md) | An evidence-backed deployment |
 | Contributing to the runtime | [Language reference](reference/language.md) → [Compiler internals](internals/compiler.md) → [Runtime internals](internals/runtime.md) → [Performance](internals/performance.md) | A source-level change with proof |
 
@@ -87,7 +87,7 @@ Every example is source code in the repository. A documentation snippet is compl
 
 ## 📸 Empirical Visual Screenshot Catalog
 
-This page includes 22 live screenshots captured directly from running daemons and headless Chrome CDP sessions. Every
+This page includes 19 live screenshots captured directly from running daemons and headless Chrome CDP sessions. Every
 `gizdesk-*.png` is retaken from a running Desk with `giz run tools/browser/guidebook.giz BASE docs/images/guidebook`
 ([GizDesk lab](labs/gizdesk.md#retaking-the-screenshots)):
 
@@ -111,10 +111,9 @@ This page includes 22 live screenshots captured directly from running daemons an
 | [`gizdesk-drive-office.png`](images/guidebook/gizdesk-drive-office.png) | A document preview offering Edit in Office through the connected engine | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-data-studio.png`](images/guidebook/gizdesk-data-studio.png) | Data Studio: connections, SQL editor and saved views | [GizDesk lab](labs/gizdesk.md) |
 | [`gizdesk-ml.png`](images/guidebook/gizdesk-ml.png) | Data & ML: dataset snapshots through approved deployment | [GizDesk lab](labs/gizdesk.md) |
-| [`giz-ai-studio-overview.png`](images/guidebook/giz-ai-studio-overview.png) | Giz AI Studio main conversation interface with model selection and prompt starters | [Agent lab](labs/agent-studio.md) |
-| [`gizai-agent-tools-management.png`](images/guidebook/gizai-agent-tools-management.png) | Agent persona settings, model selector, tool assignments, and human approval gates | [Agent lab](labs/agent-studio.md) |
-| [`gizai-agent-knowledge-settings.png`](images/guidebook/gizai-agent-knowledge-settings.png) | Real-time hybrid vector search and document knowledge base settings | [Agent lab](labs/agent-studio.md) |
-| [`gizai-agent-plugins-tools.png`](images/guidebook/gizai-agent-plugins-tools.png) | Extensible plugins, MCP servers, and tool catalog configuration | [Agent lab](labs/agent-studio.md) |
+| [`gizdesk-workspace.png`](images/guidebook/gizdesk-workspace.png) | GizDesk conversation and workspace overview | [GizDesk lab](labs/gizdesk.md) |
+| [`gizdesk-knowledge-panel.png`](images/guidebook/gizdesk-knowledge-panel.png) | GizDesk agent knowledge, skills and MCP connections | [GizDesk lab](labs/gizdesk.md) |
+| [`gizai-agent-plugins-tools.png`](images/guidebook/gizai-agent-plugins-tools.png) | GizDesk agent editor and MCP plugin configuration | [GizDesk lab](labs/gizdesk.md) |
 
 
 ---

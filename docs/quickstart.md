@@ -131,7 +131,7 @@ After the first program, choose the shortest path to a useful result.
 | Build a web application | [GizWeb guide](guides/web.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Query or operate data | [GizDB guide](guides/data.md) | Store and query application data |
 | Run models | [Compute guide](guides/compute.md) | Run tensors and generative models |
-| Build an agent | [Agent guide](guides/agent.md) and [Agent lab](labs/agent-studio.md) | Connect models, tools and knowledge |
+| Build an agent | [Agent guide](guides/agent.md) and [GizDesk lab](labs/gizdesk.md) | Connect models, tools and knowledge |
 
 The [Learning page](learning.md) combines the platform tour with role-based paths and complete labs.
 
