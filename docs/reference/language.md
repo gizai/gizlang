@@ -943,6 +943,14 @@ text in the Prometheus exposition format 0.0.4.
 - `text(metrics)` is the exposition text. `handler(metrics)` is the `GET /metrics` response.
 - Two declarations of the same series share one value (`Task.atomicGlobal`).
 
+### `gizlang:xlsx`
+
+Excel workbooks, written. `sheet(name, head)` starts a sheet whose head row is bold, frozen and filtered (a name loses `[]:*?/\` and
+keeps 31 characters). `sheet.row(cells)` adds a row of `Cell`s: `blank`, `number` (its decimal text), `text`, `boolean`, `date`
+(`YYYY-MM-DD`) or `time` (`YYYY-MM-DD HH:MM:SS`). A date or time becomes Excel's serial day (`serial(v)`) with a date format; one that
+does not parse, and a number that does not, is written as text. `workbook(sheets)` gives the `.xlsx` bytes. `column(at)` is the letters
+of a column (0 is `A`).
+
 ### `gizlang:csv`
 
 An RFC 4180 `reader(data: bytes)`:
