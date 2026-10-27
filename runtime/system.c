@@ -159,13 +159,13 @@ static void close_stream(Gizlang_Context *context, Stream *stream);
 static char *ahead_resize(char *data, size_t size, size_t *room) {
     int64_t *block = data ? (int64_t *)(void *)data - 2 : NULL;
     uint64_t total = gizlang_block_size((uint64_t)size + 16);
-    int64_t *moved = block ? gizlang_block_resize(block, (uint64_t)block[1] + 16, total) : gizlang_block_take(&total);
+    int64_t *moved = block ? gizlang_block_resize(block, (uint64_t)gizlang_buffer_capacity(block) + 16, total) : gizlang_block_take(&total);
     if (!moved) return NULL;
     moved[0] = 1; moved[1] = (int64_t)total - 16; *room = (size_t)total - 16;
     return (char *)(moved + 2);
 }
 static void ahead_free(char *data) {
-    if (data) { int64_t *block = (int64_t *)(void *)data - 2; gizlang_block_free(block, (uint64_t)block[1] + 16); }
+    if (data) { int64_t *block = (int64_t *)(void *)data - 2; gizlang_block_free(block, (uint64_t)gizlang_buffer_capacity(block) + 16); }
 }
 static void closed_at_end(Gizlang_Context *context, Gizlang_TaskDefer *defer) { close_stream(context, (Stream *)defer); }
 static Stream *create(Gizlang_Context *context, int32_t *status, Kind kind) {

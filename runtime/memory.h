@@ -120,6 +120,11 @@ int64_t gizlang_clock_ns(void);
  * what generated code's gizlang_rc_alloc (compiler/ownership.giz) and runtime.h's gizlang_buffer_allocate take. The
  * data address, or 0 when the budget or the system refuses. */
 uint64_t gizlang_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed);
+/* Bit 62 of the capacity word marks a buffer whose bytes are all ASCII (compiler/ownership.giz gizlang_rc_ascii). Only
+ * generated code sets it, so a compiler built by an older seed never meets it. Every reader of the capacity masks it
+ * here: an unmasked read frees a wrong size and corrupts the heap. */
+#define GIZLANG_BUFFER_ASCII (INT64_C(1) << 62)
+static inline int64_t gizlang_buffer_capacity(const int64_t *block) { return block[1] & (GIZLANG_BUFFER_ASCII - 1); }
 /* The uniquely owned buffer at ADDRESS with room for BYTES, its contents kept (gizlang_rc_grow): the same address or
  * a new one, or 0 when the budget or the system refuses (the old buffer is then unchanged). */
 uint64_t gizlang_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes);
@@ -137,9 +142,9 @@ static inline uint64_t gizlang_buffer_grow_in(int64_t *context, uint64_t address
     if (bytes >= (UINT64_C(1) << 62)) return 0;
     int64_t *block = (int64_t *)(uintptr_t)address - 2;
     uint64_t total = gizlang_block_size(bytes + 16);
-    int64_t extra = (int64_t)total - 16 - block[1];
+    int64_t extra = (int64_t)total - 16 - gizlang_buffer_capacity(block);
     while (extra > context[4]) if (!gizlang_memory_more(context, extra)) return 0;
-    int64_t *moved = gizlang_block_resize(block, (uint64_t)block[1] + 16, total);
+    int64_t *moved = gizlang_block_resize(block, (uint64_t)gizlang_buffer_capacity(block) + 16, total);
     if (!moved) return 0;
     context[4] -= extra; moved[1] = (int64_t)total - 16;
     return (uint64_t)(uintptr_t)(moved + 2);

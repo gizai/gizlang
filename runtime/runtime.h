@@ -120,7 +120,7 @@ static inline void *gizlang_buffer_allocate(Gizlang_Context *ctx,uint64_t bytes)
 static inline void gizlang_buffer_free(Gizlang_Context *ctx,void *data) {
     if(!data)return;
     Gizlang_BufferHeader *block=(Gizlang_BufferHeader *)data-1;
-    int64_t total=block->capacity+(int64_t)sizeof(Gizlang_BufferHeader);
+    int64_t total=gizlang_buffer_capacity((const int64_t *)block)+(int64_t)sizeof(Gizlang_BufferHeader);
     ctx->memory_remaining+=total;gizlang_block_free(block,(uint64_t)total);
 }
 #endif
