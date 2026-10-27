@@ -50,7 +50,7 @@ Learning covers every platform area through its paths, tour sections and complet
 ## Updating a page
 
 1. Find the subject owner in the table above.
-2. Update the owner and its source-backed example or test.
+2. Update the owner and its source-backed example or test. A snippet is complete only when `bin/giz test docs` can check or run it; examples that need hardware, model downloads or an external service name that prerequisite on their page.
 3. Update supporting pages only with navigation and the smallest context needed.
 4. Update `learning.md` if the learning order, tour or lab changed.
 5. Run `bin/giz test docs` and the tests named by the changed source area.

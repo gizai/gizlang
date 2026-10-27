@@ -7,16 +7,7 @@ description: A complete reading path through Gizlang language, application, syst
 > **Repository:** `gizlang:main`
 > **Language:** English
 
-This page is the learning layer over the canonical documentation. It starts with a platform tour, then gives role-based paths and complete labs. It does not duplicate language, SQL, web, database or runtime references. The ownership rules are in [`DOCUMENTATION.md`](DOCUMENTATION.md).
-
-## Fast path
-
-1. [Quickstart](quickstart.md)
-2. [Platform tour](#platform-tour)
-3. [Language guide](guides/language.md)
-4. [Command line](guides/command-line.md)
-5. [Todo application lab](labs/todo-app.md)
-6. [Agent SDK](guides/agent.md) and [GizDesk lab](labs/gizdesk.md)
+This page is the learning layer over the canonical documentation: role-based paths, reading volumes, a catalog of complete examples and a platform tour of runnable snippets. It does not duplicate language, SQL, web, database or runtime references. The ownership rules are in [`DOCUMENTATION.md`](DOCUMENTATION.md).
 
 ## Choose a path
 
@@ -28,8 +19,6 @@ This page is the learning layer over the canonical documentation. It starts with
 | Building an AI system | [Quickstart](quickstart.md) → [Compute](guides/compute.md) → [Agent SDK](guides/agent.md) → [GizDesk lab](labs/gizdesk.md) | A model-backed agent |
 | Operating the platform | [GizDB server](guides/gizdb-server.md) → [Storage range](guides/storage-range.md) → [Benchmarks](operations/benchmarks.md) | An evidence-backed deployment |
 | Contributing to the runtime | [Language reference](reference/language.md) → [Compiler internals](internals/compiler.md) → [Runtime internals](internals/runtime.md) → [Performance](internals/performance.md) | A source-level change with proof |
-
-Each path names a result and points to the owner of each fact. Use the guides for procedures, references for exact rules, and internals for implementation decisions.
 
 ## Volumes
 
@@ -44,7 +33,7 @@ and the [runtime and system contracts](internals/runtime.md).
 Read [models](guides/model.md), [data access](guides/data-access.md), and [GizWeb](guides/web.md), then complete
 the [real-time Todo lab](labs/todo-app.md).
 
-### Volume 3: GizDB {#volume-3-gizdb}
+### Volume 3: GizDB
 
 Read [GizDB](guides/data.md), [data access](guides/data-access.md), [vector search](guides/vector.md),
 [server operations](guides/gizdb-server.md), [SQL](reference/sql.md), and [database internals](internals/database.md).
@@ -53,12 +42,12 @@ Read [GizDB](guides/data.md), [data access](guides/data-access.md), [vector sear
 
 Read [Agents](guides/agent.md) and [GizDesk](guides/desk.md), then complete the [GizDesk workspace lab](labs/gizdesk.md).
 
-### Volume 5: Machine learning and hardware {#volume-5-machine-learning-and-hardware}
+### Volume 5: Machine learning and hardware
 
 Read [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md),
 [compute internals](internals/compute.md), and [SQL ML](internals/sql-ml.md).
 
-### Volume 6: Systems and platform {#volume-6-systems-and-platform}
+### Volume 6: Systems and platform
 
 Read [compiler](internals/compiler.md), [runtime](internals/runtime.md), [memory](internals/memory.md),
 [system](internals/system.md), [VM](internals/vm.md), [tools](internals/tools.md), [storage](internals/storage.md),
@@ -75,53 +64,18 @@ The tour examples are deliberately small. Use these complete examples when you n
 
 | Example | What to inspect | Follow-up |
 | --- | --- | --- |
-| [`examples/cli/wordcount.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/wordcount.giz) | Files, maps, errors and exit codes | [Command line guide](guides/command-line.md) |
-| [`examples/cli/orders.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/orders.giz) | A model-backed command-line workflow | [Model guide](guides/model.md) |
+| [`examples/cli/wordcount.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/wordcount.giz) | Files, maps, errors (`throws`, `try`/`catch`) and exit codes | [Command line guide](guides/command-line.md) |
+| [`examples/cli/orders.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/orders.giz) | A model-backed command-line workflow: one record type is the table, the form check, the stored row and the JSON | [Model guide](guides/model.md) |
+| [`examples/web/http`](https://github.com/gizai/gizlang/tree/main/examples/web/http/) | A server-rendered app on `gizlang:http` alone: routes, markup components and a form | [GizWeb guide](guides/web.md) |
 | [`examples/web/notes`](https://github.com/gizai/gizlang/tree/main/examples/web/notes/) | Routes, forms, database access and tests | [GizWeb guide](guides/web.md) |
-| [`examples/web/admin`](https://github.com/gizai/gizlang/tree/main/examples/web/admin/) | Generated pages and data policies | [Data access guide](guides/data-access.md) |
+| [`examples/web/admin`](https://github.com/gizai/gizlang/tree/main/examples/web/admin/) | An admin app from one annotated model, with no page or action written: generated pages and data policies | [Data access guide](guides/data-access.md) |
 | [`examples/todo`](https://github.com/gizai/gizlang/tree/main/examples/todo/) | A small live application | [Todo lab](labs/todo-app.md) |
 | [`examples/ml`](https://github.com/gizai/gizlang/tree/main/examples/ml/) | Datasets, experiments and standalone inference | [Machine learning guide](guides/ml.md) |
 | [`examples/tour`](https://github.com/gizai/gizlang/tree/main/examples/tour/) | One program per platform subsystem | [Platform tour](#platform-tour) |
 
-Every example is source code in the repository. A documentation snippet is complete only when the docs test can check or run it; hardware, model downloads and external-service examples identify their separate prerequisites.
-
-## Screenshots
-
-Every image below is taken from a running program, never mocked up. Every
-`gizdesk-*.png` is captured from a running Desk; the base catalog uses `giz run tools/browser/guidebook.giz BASE docs/images/guidebook`, and sample-state captures use `agent-browser` after loading synthetic data
-([GizDesk lab](labs/gizdesk.md#retaking-the-screenshots)):
-
-| Image File | Description | Owning Chapter |
-| :--- | :--- | :--- |
-| [`todo-app-initial.png`](images/guidebook/todo-app-initial.png) | Fresh Todo app with empty list and auto-provisioned DDL | [Todo lab](labs/todo-app.md) |
-| [`todo-app-active.png`](images/guidebook/todo-app-active.png) | Collaborative Todo app with multiple tasks, drafts, and completed badges | [Todo lab](labs/todo-app.md) |
-| [`gizdesk-connections.png`](images/guidebook/gizdesk-connections.png) | GizDesk model accounts, quota state, and rotation order | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-computers.png`](images/guidebook/gizdesk-computers.png) | GizDesk computers the agent works on, each command approval-gated | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive.png`](images/guidebook/gizdesk-drive.png) | The Desk's own Drive with a Markdown file open, its tags and comments | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-grid.png`](images/guidebook/gizdesk-drive-grid.png) | Drive folders as tiles | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-search.png`](images/guidebook/gizdesk-drive-search.png) | Drive search across names and contents | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-share.png`](images/guidebook/gizdesk-drive-share.png) | Drive share dialog: invitations, a link's role, password and expiry | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-link.png`](images/guidebook/gizdesk-drive-link.png) | A share link's page, served by the Desk without an account | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-activity.png`](images/guidebook/gizdesk-drive-activity.png) | Drive activity: every change through the app, the API and agents | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-phone.png`](images/guidebook/gizdesk-drive-phone.png) | Drive on a phone | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-s3.png`](images/guidebook/gizdesk-drive-s3.png) | Drive S3 access: the endpoint, bucket and access keys for any S3 client | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-services.png`](images/guidebook/gizdesk-services.png) | Connections Services: the mailer and the office engine you run | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-drive-office.png`](images/guidebook/gizdesk-drive-office.png) | A document preview offering Edit in Office through the connected engine | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-data-studio.png`](images/guidebook/gizdesk-data-studio.png) | Data Studio with sample sales data, schema, query results and export | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-data-studio-chart.png`](images/guidebook/gizdesk-data-studio-chart.png) | Data Studio sample sales chart | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-metrics-catalog.png`](images/guidebook/gizdesk-metrics-catalog.png) | Governed metric catalog with reusable query definition | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-data-builder.png`](images/guidebook/gizdesk-data-builder.png) | Approval-gated no-code collection builder | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-ml.png`](images/guidebook/gizdesk-ml.png) | Data & ML completed regression comparison and deployment approval | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-workspace.png`](images/guidebook/gizdesk-workspace.png) | GizDesk conversation and workspace overview | [GizDesk lab](labs/gizdesk.md) |
-| [`gizdesk-knowledge-panel.png`](images/guidebook/gizdesk-knowledge-panel.png) | GizDesk agent knowledge, skills and MCP connections | [GizDesk lab](labs/gizdesk.md) |
-| [`gizai-agent-plugins-tools.png`](images/guidebook/gizai-agent-plugins-tools.png) | GizDesk agent editor and MCP plugin configuration | [GizDesk lab](labs/gizdesk.md) |
-
-
 ---
 
 ## Platform tour
-
-<a id="platform-tour"></a>
 
 Each section below is a small, runnable example. The source files live under `examples/tour` and the documentation test checks their output.
 
@@ -375,13 +329,3 @@ print(json.dumps(counts, sort_keys=True))
 ```
 
 Next: [JavaScript, TypeScript and Python](guides/javascript-python.md).
-
-## More programs
-
-| Program | Shows |
-| --- | --- |
-| `examples/cli/wordcount.giz` | A command-line tool: files, `throws` and `try`/`catch`, maps and the exit code |
-| `examples/cli/orders.giz` | One record type gives the DDL, the form checks, the rows and the JSON ([model your data](guides/model.md)) |
-| `examples/web/http` | A server-rendered app on `gizlang:http` alone: routes, markup components and a form |
-| `examples/web/notes` | The same app on GizWeb, with unit tests and a journey test ([build a web app](guides/web.md)) |
-| `examples/web/admin` | An admin app from one annotated record type, with no page or action written |
