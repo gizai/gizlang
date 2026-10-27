@@ -1194,13 +1194,12 @@ it runs:
 - One mailer is one URL: `smtp://USER:PASS@HOST[:587]?from=ADDR` (STARTTLS, required except to a local host),
   `smtps://USER:PASS@HOST[:465]?from=ADDR`, `ses://ACCESS:SECRET@REGION?from=ADDR[&configuration=SET]` (Amazon SES
   API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
-- `mailer(url)` checks and parses it; `fromEnvironment(sys, name)` reads it from a variable (`NOT_CONFIGURED` when it
-  is unset).
+- `mailer(url)` checks and parses it (`NOT_CONFIGURED` is what a program says when it has none). Its SES requests are
+  signed by `gizlang:crypto`'s `sigV4Key`/`sigV4Sign`, the one SigV4 that `gizfs:s3` also uses.
 - `send(sys, mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
   id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
   (Resend's idempotency key).
 - `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
-- `invitation(to, subject, says, action, url, note)` is the one invitation layout (text and HTML, one button).
 - An address that could carry another header (CR, LF, `,`, `<`) is refused before anything is sent.
 
 ### `gizai:onnx/*`
@@ -1399,6 +1398,7 @@ one typed handler, not a configuration file.
 | `under(path, prefix)` | Routes by whole path segments. |
 | `compressed(request, response)` | Compresses a response with gzip, as the nginx `gzip on` does. |
 | `setCookie(name, value, maxAge, secure): Result<string, string>` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
+| `setCookieAt(path, name, value, maxAge, secure): Result<string, string>` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
 | `decodeForm`, `query` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
 | `redirect`, `withHeader`, `pathOf`, `encode`, `decode`, `httpDate`, `mimeType`, `logLine` | Other server tasks. |
 

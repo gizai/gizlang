@@ -2075,25 +2075,24 @@ int64_t gizlang_system_watch_add(int32_t *status,Gizlang_Context *context,int64_
     return error?error:wd;
 }
 /* The rest of file FROM appended to file TO by the kernel (copy_file_range: a reflink or an in-kernel copy, no bytes
- * through the process), on the I/O pool so that the task, not its thread, waits. Each stream's position moves by the
- * bytes copied. UV_ENOSYS when the two cannot (another kind of stream, another file system, another OS): the caller
- * copies through buffers. */
-typedef struct { int input, output; int64_t *from, *to; int64_t total; } FileCopy;
+ * through the process), on the I/O pool so that the task, not its thread, waits. The pool works on copies of the two
+ * positions, which the task's thread moves by the bytes copied once the work ends; both streams count as positional
+ * work meanwhile, so a close waits for the descriptors to be free. UV_ENOSYS when the two cannot (another kind of
+ * stream, another file system, another OS): the caller copies through buffers. */
+typedef struct { int input, output; int seek_in, seek_out; int64_t in, out, total; } FileCopy;
 static int32_t file_copy(void *state) {
 #if defined(__linux__)
     FileCopy *copy = state;
     for (;;) {
-        loff_t in = copy->from ? *copy->from : 0, out = copy->to ? *copy->to : 0;
-        ssize_t n = copy_file_range(copy->input, copy->from ? &in : NULL, copy->output, copy->to ? &out : NULL, (size_t)1 << 30, 0);
+        loff_t in = copy->in, out = copy->out;
+        ssize_t n = copy_file_range(copy->input, copy->seek_in ? &in : NULL, copy->output, copy->seek_out ? &out : NULL, (size_t)1 << 30, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             int unsupported = errno == EXDEV || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP || errno == EBADF;
             return copy->total == 0 && unsupported ? UV_ENOSYS : -errno;
         }
         if (n == 0) return 0;
-        if (copy->from) *copy->from = in;
-        if (copy->to) *copy->to = out;
-        copy->total += n;
+        copy->in += n; copy->out += n; copy->total += n;
     }
 #else
     (void)state; return UV_ENOSYS;
@@ -2104,14 +2103,20 @@ int64_t gizlang_system_copy_file(int32_t *status, Gizlang_Context *context, int6
     Stream *target = source ? find(status, to, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM) : NULL;
     if (!source || !target) return 0;
     if (source->kind != FILE_STREAM || target->kind != FILE_STREAM || source->layer || target->layer) return UV_ENOSYS;
-    if (source->waiting || source->closer || target->waiting || target->closer) return UV_EBUSY;
-    FileCopy copy = {-1, -1, source->offset >= 0 ? &source->offset : NULL, target->offset >= 0 ? &target->offset : NULL, 0};
+    if (source->waiting || source->closer || source->closing || target->waiting || target->closer || target->closing) return UV_EBUSY;
+    FileCopy copy = {-1, -1, source->offset >= 0, target->offset >= 0, source->offset, target->offset, 0};
     int error = gizlang_services_file_descriptor(context->world_services, source->resource, GIZLANG_FS_READ, &copy.input);
     if (!error) error = gizlang_services_file_descriptor(context->world_services, target->resource, GIZLANG_FS_WRITE, &copy.output);
     if (error) return error;
+    source->positional += 1; target->positional += 1;
     int64_t result = gizlang_native_work(status, context, file_copy, &copy);
+    if (!*status && result == GIZLANG_SERVICES_UNBOUND) result = file_copy(&copy);
+    source->positional -= 1; target->positional -= 1;
+    if (copy.seek_in) source->offset = copy.in;
+    if (copy.seek_out) target->offset = copy.out;
+    if (source->closer) gizlang_task_wake(source->closer);
+    if (target->closer && target->closer != source->closer) gizlang_task_wake(target->closer);
     if (*status) return 0;
-    if (result == GIZLANG_SERVICES_UNBOUND) result = file_copy(&copy);
     return result < 0 ? result : copy.total;
 }
 /* gizlang_native_work as a Gizlang_FSOffload: a cancelled task still waits for the work, and the clone is undone. */
