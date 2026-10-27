@@ -8,7 +8,7 @@
 [Tour](https://gizstack.com/docs/tour) · [Benchmarks](https://gizstack.com/docs/benchmarks) ·
 [Discussions](https://github.com/gizai/gizlang/discussions)
 
-[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/start)
 
 </div>
@@ -142,7 +142,7 @@ some suites need the private GizStack sources to reproduce.
 
 ## Applications and cloud services
 
-Gizlang provides the libraries above. [GizDesk](desk/README.md) is the MIT-licensed agent platform built from them;
+Gizlang provides the libraries above. [GizDesk](desk/README.md) is the AGPL-3.0-licensed agent platform built from them;
 [GizStack](https://gizstack.com) is the separately operated cloud service. Cloud hosting is in preview and its service
 source is private. Neither a GizStack account nor GizDesk is required to use the language and libraries.
 
@@ -193,4 +193,4 @@ Gizlang saves you time, you can [sponsor its development](https://gizstack.com/s
 
 ## License
 
-MIT ([LICENSE](LICENSE)). The components that Gizlang ships keep their own licenses ([NOTICE](NOTICE)).
+Apache-2.0 ([LICENSE](LICENSE)), except [GizDesk](desk/), which is AGPL-3.0-only ([desk/LICENSE](desk/LICENSE)). The components that Gizlang ships keep their own licenses ([NOTICE](NOTICE)).
