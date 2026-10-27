@@ -137,6 +137,14 @@ table is empty and a write is refused.
 `Pages.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
 secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
+`mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
+`gizlang:mail`, for example).
+
+`app.mount(m)` answers beside the pages: `m(own, context)` makes a serving thread's `Pages.Mount`, whose `answer(request, owner)`
+gives a reply plan for a request it takes (none: the pages answer it) and whose `upload(request)` takes, from its head alone, a
+request whose body it reads as it comes (`Pages.Upload` on the exchange). `owner` is true without sign-in, else for the owner's
+session. A mount streams both ways, so its bytes have no size limit and are never held whole: GizDesk serves its Drive, its S3
+gateway and its office engine's WOPI calls this way (`gizdesk:drive/local`).
 
 `tbl.grid()` is the table as HTML: a `<giz-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
 and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same

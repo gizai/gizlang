@@ -1189,6 +1189,20 @@ it runs:
 - The giz.ai sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
   `gizApi(sys, base, pool)` the model API of the signed-in account, and `signedIn(sys)` whether there is one.
 
+### `gizlang:mail`
+
+- One mailer is one URL: `smtp://USER:PASS@HOST[:587]?from=ADDR` (STARTTLS, required except to a local host),
+  `smtps://USER:PASS@HOST[:465]?from=ADDR`, `ses://ACCESS:SECRET@REGION?from=ADDR[&configuration=SET]` (Amazon SES
+  API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
+- `mailer(url)` checks and parses it; `fromEnvironment(sys, name)` reads it from a variable (`NOT_CONFIGURED` when it
+  is unset).
+- `send(sys, mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
+  id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
+  (Resend's idempotency key).
+- `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
+- `invitation(to, subject, says, action, url, note)` is the one invitation layout (text and HTML, one button).
+- An address that could carry another header (CR, LF, `,`, `<`) is refused before anything is sent.
+
 ### `gizai:onnx/*`
 
 - `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml/*` model: linear models,
