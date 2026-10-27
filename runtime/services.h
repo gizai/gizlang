@@ -150,7 +150,7 @@ int32_t gizlang_services_fs_attribute(Gizlang_WorldServices *,Gizlang_FSCap,cons
 int32_t gizlang_services_fs_set_attribute(Gizlang_WorldServices *,Gizlang_FSCap,const char *,uint32_t,const char *,uint32_t,const char *,uint32_t);
 int32_t gizlang_services_fs_watch(Gizlang_WorldServices *,Gizlang_FSCap,const char *,uint32_t,int *fd);
 int32_t gizlang_services_fs_watch_add(Gizlang_WorldServices *,Gizlang_FSCap,const char *,uint32_t,int into,int *wd);
-int32_t gizlang_services_fs_clone_file(Gizlang_WorldServices *,Gizlang_FSCap,Gizlang_FSCap,const char *,uint32_t,const char *,uint32_t,uint32_t);
+int32_t gizlang_services_fs_clone_file(Gizlang_WorldServices *,Gizlang_FSCap,Gizlang_FSCap,const char *,uint32_t,const char *,uint32_t,uint32_t,Gizlang_FSOffload,void *);
 int32_t gizlang_services_fs_info(Gizlang_WorldServices *,Gizlang_File,uint64_t *size,int64_t *modified);
 int32_t gizlang_services_fs_lock(Gizlang_WorldServices *,Gizlang_File,int32_t *taken);
 int32_t gizlang_services_fs_entries(Gizlang_WorldServices *,Gizlang_FSCap,const char *,uint32_t length,Gizlang_Resource *);

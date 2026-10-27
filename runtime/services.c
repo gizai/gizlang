@@ -218,9 +218,9 @@ int32_t gizlang_services_fs_watch(Gizlang_WorldServices *world,Gizlang_FSCap cap
 int32_t gizlang_services_fs_watch_add(Gizlang_WorldServices *world,Gizlang_FSCap cap,const char *path,uint32_t length,int into,int *wd){
     *wd=-1;int32_t error=world_owner(world);if(error)return error;return gizlang_fs_watch_add(world->services->resources,cap,world->epoch,path,length,into,wd);
 }
-int32_t gizlang_services_fs_clone_file(Gizlang_WorldServices *world,Gizlang_FSCap cap,Gizlang_FSCap target,const char *from,uint32_t length,const char *to,uint32_t size,uint32_t immutable){
+int32_t gizlang_services_fs_clone_file(Gizlang_WorldServices *world,Gizlang_FSCap cap,Gizlang_FSCap target,const char *from,uint32_t length,const char *to,uint32_t size,uint32_t immutable,Gizlang_FSOffload offload,void *offload_state){
     int32_t error=world_owner(world);if(error)return error;
-    return gizlang_fs_clone_file(world->services->resources,cap,target,world->epoch,from,length,to,size,immutable);
+    return gizlang_fs_clone_file(world->services->resources,cap,target,world->epoch,from,length,to,size,immutable,offload,offload_state);
 }
 int32_t gizlang_services_fs_info(Gizlang_WorldServices *world,Gizlang_File file,uint64_t *size,int64_t *modified){
     *size=0;*modified=0;int32_t error=world_owner(world);if(error)return error;

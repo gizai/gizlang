@@ -524,9 +524,32 @@ int32_t gizlang_fs_set_mode(Gizlang_Resources *resources,Gizlang_FSCap cap,uint6
     return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,mode_entry,&work);
 }
 typedef struct {char from[GIZLANG_FS_PATH_CAPACITY],to[GIZLANG_FS_PATH_CAPACITY];} RenameWork;
+/* The blocking half of a clone, on descriptors already opened under the grants: FICLONE (or, for an immutable file, a
+ * hard link), then the clone and its folder made durable. It touches no resource table, so it runs on the I/O pool. */
+typedef struct {int input,output,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable;struct stat original;bool created;int kind;} CloneWork;
+static int32_t clone_work(void *state){
+    CloneWork *w=state;int32_t error=0;
+#if defined(__linux__)
+    if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
+#else
+    error=-ENOTSUP;
+#endif
+    if(error&&w->linkable&&(error==-EOPNOTSUPP||error==-ENOTTY||error==-EXDEV||error==-EINVAL)){
+        close(w->output);w->output=-1;
+        if(unlinkat(w->target_parent,w->target_name,0)<0)error=-errno;
+        else{w->created=false;if(linkat(w->source_parent,w->source_name,w->target_parent,w->target_name,0)<0)error=-errno;
+            else{w->created=true;struct stat linked;if(fstatat(w->target_parent,w->target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+                else if(!S_ISREG(linked.st_mode)||linked.st_dev!=w->original.st_dev||linked.st_ino!=w->original.st_ino)error=-ESTALE;
+                else{error=0;w->kind=1;}}}
+    }
+    if(!error&&w->output>=0){if(fchmod(w->output,w->original.st_mode&0777)<0||fsync(w->output)<0)error=-errno;}
+    if(!error&&fsync(w->target_parent)<0)error=-errno;
+    return error;
+}
 /* No full copy. Only the caller can certify lifetime immutability for link fallback.
- * Exclusive creation and retained parent descriptors preserve capability confinement. */
-int32_t gizlang_fs_clone_file(Gizlang_Resources *resources,Gizlang_FSCap cap,Gizlang_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t immutable){
+ * Exclusive creation and retained parent descriptors preserve capability confinement. OFFLOAD runs the blocking half
+ * (clone_work) so that the calling task, not its thread, waits; NULL runs it here. */
+int32_t gizlang_fs_clone_file(Gizlang_Resources *resources,Gizlang_FSCap cap,Gizlang_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t immutable,Gizlang_FSOffload offload,void *offload_state){
     if(immutable>1)return -EINVAL;
     if(!valid_path(from,from_length)||!valid_path(to,to_length))return GIZLANG_FS_PATH;
     RenameWork work;memcpy(work.from,from,from_length);work.from[from_length]=0;memcpy(work.to,to,to_length);work.to[to_length]=0;
@@ -543,21 +566,9 @@ int32_t gizlang_fs_clone_file(Gizlang_Resources *resources,Gizlang_FSCap cap,Giz
     if(!error){input=openat(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=GIZLANG_FS_DENIED;}
     if(!error){output=openat(target_parent,target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output<0)error=-errno;else created=true;}
     if(!error){
-#if defined(__linux__)
-        if(ioctl(output,FICLONE,input)<0)error=-errno;
-#else
-        error=-ENOTSUP;
-#endif
-        if(error&&immutable&&(source_grant->permissions&GIZLANG_FS_WRITE)&&(error==-EOPNOTSUPP||error==-ENOTTY||error==-EXDEV||error==-EINVAL)){
-            close(output);output=-1;
-            if(unlinkat(target_parent,target_name,0)<0)error=-errno;
-            else{created=false;if(linkat(source_parent,source_name,target_parent,target_name,0)<0)error=-errno;
-                else{created=true;struct stat linked;if(fstatat(target_parent,target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
-                    else if(!S_ISREG(linked.st_mode)||linked.st_dev!=original.st_dev||linked.st_ino!=original.st_ino)error=-ESTALE;
-                    else{error=0;kind=1;}}}
-        }
-        if(!error&&output>=0){if(fchmod(output,original.st_mode&0777)<0||fsync(output)<0)error=-errno;}
-        if(!error&&fsync(target_parent)<0)error=-errno;
+        CloneWork work={input,output,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&GIZLANG_FS_WRITE),original,created,kind};
+        error=offload?offload(offload_state,clone_work,&work):clone_work(&work);
+        output=work.output;created=work.created;kind=work.kind;
     }
     if(output>=0&&close(output)<0&&!error)error=-errno;
     if(error&&created)unlinkat(target_parent,target_name,0);
