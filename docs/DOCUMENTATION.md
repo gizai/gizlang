@@ -4,7 +4,6 @@ description: Documentation ownership, canonical pages and update rules.
 # Documentation contract
 
 This directory has one owner for every fact. The public index is [`README.md`](README.md).
-The machine-readable inventory of every page is [`doc-map.json`](doc-map.json); update it whenever the tree changes.
 
 ## Page roles
 

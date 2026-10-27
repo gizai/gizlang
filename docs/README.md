@@ -68,8 +68,8 @@ the settings, the error codes, the command line, and each module of the standard
 
 | Page | What it gives |
 | --- | --- |
-| [Benchmarks](benchmarks.md) | The measured results, each with its date, machine and method |
-| [Changelog](changelog.md) | The changes that users see, newest first |
+| [Benchmarks](operations/benchmarks.md) | The measured results, each with its date, machine and method |
+| [Changelog](operations/changelog.md) | The changes that users see, newest first |
 
 The maintained Operations entry points are [benchmarks](operations/benchmarks.md) and [the changelog](operations/changelog.md).
 
