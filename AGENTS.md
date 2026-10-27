@@ -68,7 +68,9 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   `gizdesk:drive`, which never imports the Desk), beside the pages; share-link admission only in `desk/drive/share.giz`
   `admission`; SigV4 only in `gizlang:crypto`. Copy bytes with `Stream.copyTo`, never a read-write loop; an upload's
   body is never read whole on any hop (`desk/drive/home.giz` `inflow` and `relay`); GizStack imports Desk's Drive and
-  Computer, never a copy of them.
+  Computer, never a copy of them. The Drive reaches storage only through its POSIX tree (no object store of its own);
+  a tree may be a GizFS mount, so a change to `fs/fuse.giz` or `desk/drive/` passes `tests/desk/drive/*` with
+  `TMPDIR` on a mount too (an internal note).
 - A visible change to a GizDesk screen retakes its guidebook screenshot (`tools/browser/guidebook.giz`); images are
   never mocked up.
 - `bin/giz structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
