@@ -378,6 +378,11 @@ namespace import through the namespace: `Text.IntegerParse.ok(n)`.
   `s.area()` calls a field.
 - An untyped lambda gets its parameter types from the function type, and its result type when it declares none. So a
   named function or a lambda that it returns becomes the expected inner function type.
+- A function type can declare `throws`: `(q: Q) => R throws E`, or `=> void throws E`. A call through such a value
+  propagates its error, as a call of a function that declares `: R throws E` does. Its value is the same as one of
+  `(q: Q) => Result<R, E>`, so each goes where the other is expected. An arrow with no result type where a throwing
+  type is expected throws too: `return v` gives ok(v). A `throw` in an arrow returns the error only when the arrow
+  declares `throws`: `(q): R throws E => { ... }`.
 - A function type that returns a function type can be grouped, as in TypeScript: `(a: A) => ((b: B) => R) effects
   {fail}`. A row after the group is the row of the outer function type. Without the group it is the row of the inner one.
 - A call through a function value can have any effect, unless the type declares a row:
