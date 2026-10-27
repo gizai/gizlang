@@ -24,6 +24,7 @@ your change needs.
 - Documents under `docs/` state what is true today. A behavior change comes with its test in `tests/`
   ([tests/README](tests/README.md)).
 - At easily misread code, one comment line says the intent and what breaks if it changes.
+- A function that can fail declares `T throws E`, returns its value and `throw`s; it never returns `Result.ok`/`Result.err`.
 
 ## Where to read
 
