@@ -280,7 +280,9 @@ the environment and defaults again.
   Hard-link fallback also requires WRITE on the source directory grant. A read grant alone
   cannot give a destination authority to change the source inode.
 
-- `sys.copyFile(from, to)` streams bounded chunks and publishes through `replaceWith`. It
+- `stream.copyTo(to)` copies the rest of a stream. File to file, the kernel copies (or clones)
+  the bytes with `copy_file_range` on the I/O pool; elsewhere it falls back to bounded buffers.
+- `sys.copyFile(from, to)` copies with `copyTo` and publishes through `replaceWith`. It
   copies ordinary permission bits before publication.
 - `sys.copyTree(from, to)` copies regular files, directories and stored link text, without
   following links. It refuses to copy a directory into itself. It publishes the completed tree

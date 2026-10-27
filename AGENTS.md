@@ -61,6 +61,9 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
 - A new `.giz` file, and one that was laid out, stays laid out (`bin/giz fmt`).
+- GizDesk has one owner per concept: its mailer and office engine in `desk/services.giz` (mail only through
+  `gizlang:mail`), the Drive's bytes, shares and S3 in the mount of `desk/drive/local.giz`, beside the pages. Copy bytes
+  with `Stream.copyTo`, never a read-write loop; GizStack imports Desk's Drive and Computer, never a copy of them.
 - A visible change to a GizDesk screen retakes its guidebook screenshot (`tools/browser/guidebook.giz`); images are
   never mocked up.
 - `bin/giz structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
