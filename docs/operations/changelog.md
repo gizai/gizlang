@@ -1,10 +1,9 @@
 ---
 description: The changes that affect people who use GizStack, newest first.
-aliases: /changelog /docs/changelog
 ---
 # Changelog
 
-The changes that affect people who use GizStack, newest first. Toolchain releases and their files are on the [install](../start.md#platforms) page and in the [release catalog](https://gizstack.com/api/releases).
+The changes that affect people who use GizStack, newest first. Toolchain releases and their files are on the [install](../quickstart.md#platforms) page and in the [release catalog](https://gizstack.com/api/releases).
 
 Each entry is the `Changelog:` trailer of the commit that made the change, listed when the site is
 deployed. The entries up to 2026-10-20 were written here before the trailers.

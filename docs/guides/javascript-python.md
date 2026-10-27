@@ -1,6 +1,5 @@
 ---
 description: Run JavaScript, TypeScript and Python programs on the Gizlang VM, with npm packages, Node's modules and Python's standard library.
-aliases: /docs/guide/typescript /docs/guide/python
 ---
 # JavaScript, TypeScript and Python
 

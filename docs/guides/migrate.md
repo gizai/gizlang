@@ -1,6 +1,5 @@
 ---
 description: Move to GizStack from Node.js or Bun, Next.js, PostgreSQL, Redis, S3, Vercel or Supabase, with the equivalent of each thing you use today.
-aliases: /docs/guide/migrate
 ---
 # Move to GizStack
 

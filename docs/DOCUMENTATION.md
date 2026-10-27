@@ -18,8 +18,7 @@ This directory has one owner for every fact. The public index is [`README.md`](R
 
 The same rule is never copied between roles. A page may explain a concept briefly, then link to its owner.
 
-`README.md` is the public router. `start.md` and `tour.md` are the two short entry pages. `guidebook.md` is the single
-curated reading path. `labs/` contains only complete, runnable walkthroughs; it is not another API or architecture layer.
+`README.md` is the public router. `quickstart.md` is the first-success page and `learning.md` is the learning layer with the platform tour, paths and labs. `labs/` contains only complete, runnable walkthroughs; it is not another API or architecture layer.
 
 ## Canonical ownership
 
@@ -34,27 +33,26 @@ curated reading path. `labs/` contains only complete, runnable walkthroughs; it 
 | GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
 | Compute and models | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
-| Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `guidebook.md` labs |
+| Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | [`internals/performance.md`](internals/performance.md), `bench/*/README.md` |
 | Release changes | [`operations/changelog.md`](operations/changelog.md) | Source and tests for the release |
 
-## Guidebook policy
+## Learning policy
 
-[`guidebook.md`](guidebook.md) is a reading path, not a second specification. It contains one index and one complete reading-order page.
-Long labs live under [`labs/`](labs/), where they can be read and tested as complete documents. Guidebook
+[`learning.md`](learning.md) is a learning index and platform tour, not a second specification. It contains role-based paths, runnable examples and links to complete labs.
+Long labs live under [`labs/`](labs/), where they can be read and tested as complete documents. Learning
 must not contain one-file-per-chapter fragments or restate a complete language, SQL, web, database or runtime reference.
 When a lab and a canonical page disagree, the canonical page and its tests win.
 
-The guidebook covers every platform area through its seven volume sections. A subject is represented by a reading-order
-page or a complete lab; it is never left as an empty heading or a future promise.
+Learning covers every platform area through its paths, tour sections and complete labs. A subject is represented by a canonical owner or a runnable lab; it is never left as an empty heading or a future promise.
 
 ## Updating a page
 
 1. Find the subject owner in the table above.
 2. Update the owner and its source-backed example or test.
 3. Update supporting pages only with navigation and the smallest context needed.
-4. Update `guidebook.md` if the learning order or lab changed.
+4. Update `learning.md` if the learning order, tour or lab changed.
 5. Run `bin/giz test docs` and the tests named by the changed source area.
 
 The repository's source and tests are the authority for current behavior. A benchmark belongs in Operations only when its

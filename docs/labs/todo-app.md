@@ -149,6 +149,6 @@ When concurrent clients interact with the application—adding tasks, updating f
 
 ![Todo App Collaborative State](../images/guidebook/todo-app-active.png)
 
-1. **Adding an item in Tab A**: Type `"Review Gizlang Guidebook"` and submit. Tab B immediately renders the new row and updates the open count without any manual page refresh.
-2. **Checking off an item in Tab B**: Click the checkbox next to `"Review Gizlang Guidebook"`. Tab A instantly displays the strikethrough styling and `Done` badge.
+1. **Adding an item in Tab A**: Type `"Review Gizlang Learning page"` and submit. Tab B immediately renders the new row and updates the open count without any manual page refresh.
+2. **Checking off an item in Tab B**: Click the checkbox next to `"Review Gizlang Learning page"`. Tab A instantly displays the strikethrough styling and `Done` badge.
 3. **Zero Configuration**: The database, WebSocket server, static asset bundler, and reactive state synchronization run entirely inside the single native Gizlang binary.

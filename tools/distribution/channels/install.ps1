@@ -43,5 +43,5 @@
 	& (Join-Path $Bin '@COMMAND@.exe') --version
 	Write-Host ''
 	Write-Host 'Next:  @COMMAND@ init hello; cd hello; @COMMAND@ run main.giz'
-	Write-Host "Docs:  $Site/docs/start"
+	Write-Host "Docs:  $Site/docs/quickstart"
 }

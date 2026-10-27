@@ -1,6 +1,5 @@
 ---
 description: "Gizlang packages: the manifest, pins, dependencies, publication to the GizStack registry, offline validation and npm packages."
-aliases: /packages /docs/packages
 ---
 # Packages
 

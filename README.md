@@ -4,11 +4,10 @@
 
 **A native language with TypeScript syntax, typed data, live web apps, storage, compute and AI in one toolchain.**
 
-[Docs](docs/README.md) · [Guidebook](docs/guidebook.md) · [Playground](https://gizstack.com/play) ·
-[Tour](docs/tour.md) · [Discussions](https://github.com/gizai/gizlang/discussions)
+[Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/start)
+[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/quickstart)
 
 </div>
 
@@ -36,15 +35,15 @@ Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs re
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
 The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or later, including WSL 2. See
-[installation and platform requirements](docs/start.md) before installing.
+[installation and platform requirements](docs/quickstart.md) before installing.
 
 ## Choose a path
 
 | You want to | Start here |
 | --- | --- |
-| Learn the platform in order | [Guidebook](docs/guidebook.md) |
-| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Packages](docs/guides/packages.md) |
-| Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) · [Accounts and sign-in](docs/guides/auth.md) |
+| Learn the platform in order | [Learn](docs/learning.md) |
+| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) |
+| Build a web application | [GizWeb guide](docs/guides/web.md) · [GHTML reference](docs/reference/ghtml.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) |
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |

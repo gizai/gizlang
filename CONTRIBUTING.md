@@ -29,7 +29,7 @@ type-checking, executed examples, hardware checks and deployment evidence.
 
 ## Documentation
 
-- `docs/start.md` owns installation; `docs/tour.md` gives short examples of the stack.
+- `docs/quickstart.md` owns installation; `docs/learning.md` gives short examples of the stack.
 - A guide under `docs/guides/` owns a user task. Add its direct link to `README.md`, `docs/README.md` and the
   GizStack documentation menu when that site publishes the guide. Existing checks enforce guide discovery.
 - Generated reference pages own API declarations and command options. `docs/internals/` owns implementation

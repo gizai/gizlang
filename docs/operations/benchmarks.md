@@ -1,6 +1,5 @@
 ---
 description: Measured performance of Gizlang, GizWeb, GizDB and its AI inference against the tools developers use today, with the date, the machine and the method of each result.
-aliases: /benchmarks /docs/benchmarks
 ---
 # Benchmarks
 
@@ -13,7 +12,7 @@ Each number on this page is a measurement, read from the published results of a 
   release. We run each table again on every release.
 - **Machine.** Each table names its machine. A shared host gives a noisy number: read a
   difference of less than 15% as equal.
-- **Measure it yourself.** [Install the toolchain](../start.md). It carries the suites we use
+- **Measure it yourself.** [Install the toolchain](../quickstart.md). It carries the suites we use
   and these results, so you need no source. Each table ends with its command: `giz bench
   run SUITE` for a whole suite, `giz bench compare SUITE/ITEM` for one row beside our
   number, and `--size quick` for a small input. `giz bench list` shows the suites on your

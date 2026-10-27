@@ -1,6 +1,5 @@
 ---
 description: Sign in to your Giz account, then use its models, media jobs, Drive, tables, Computers, Apps, plugins and Agents, and its MCP server, from the giz command.
-aliases: /docs/guide/account
 ---
 # Use your Giz account from the command line
 
@@ -161,7 +160,7 @@ giz engine run claude "Add input validation to the signup form" --dir .
 ## Update
 
 `giz update` updates an npm installation with the package manager that installed it. A toolchain installed
-with the installer updates with `giz upgrade` ([install guide](../start.md#keep-the-toolchain-current)).
+with the installer updates with `giz upgrade` ([install guide](../quickstart.md#keep-the-toolchain-current)).
 
 ## Next steps
 

@@ -1,6 +1,5 @@
 ---
 description: "Learn Gizlang if you know TypeScript, JavaScript or Go: a first program, then a tour of the language."
-aliases: /docs/guide/language
 ---
 # Gizlang language guide
 
@@ -18,7 +17,7 @@ budget. Then you add tests. You write TypeScript: Gizlang compiles it to a nativ
 
 ## Before you start
 
-You need the `giz` command. To get it, refer to the [installation guide](../start.md). To try a program without an
+You need the `giz` command. To get it, refer to the [installation guide](../quickstart.md). To try a program without an
 installation, use the [Playground](https://gizstack.com/play).
 
 ## Step 1: Hello, world
