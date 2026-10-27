@@ -1,6 +1,6 @@
 ---
 description: Measured performance of Gizlang, GizWeb, GizDB and its AI inference against the tools developers use today, with the date, the machine and the method of each result.
-aliases: /benchmarks
+aliases: /benchmarks /docs/benchmarks
 ---
 # Benchmarks
 
