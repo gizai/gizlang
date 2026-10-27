@@ -193,4 +193,4 @@ Questions and bug reports: [support@giz.ai](mailto:support@giz.ai) or the Suppor
 
 ## License
 
-Proprietary. Copyright Giz Inc. All rights reserved. Use of the service is governed by the [Terms of Use](https://www.giz.ai/terms-of-use).
+Apache-2.0 ([LICENSE](LICENSE)). Copyright 2026 Giz Inc. Use of the giz.ai and GizStack services is governed by the [Terms of Use](https://www.giz.ai/terms-of-use).

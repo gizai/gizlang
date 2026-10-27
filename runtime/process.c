@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* One owner for running Gizlang entry points: the process main, the test
  * runner and the live host all open a World, call an entry in an activation
  * that holds the console and the memory limit, and check that every buffer

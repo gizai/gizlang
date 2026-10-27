@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
 import { GROUPS, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'

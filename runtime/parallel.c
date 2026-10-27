@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Task.parallel's threads (compiler/llvm.giz emitParallel): run(ctx, shared,
  * index, cell) for every index below count, handed out one at a time from a
  * shared counter to the caller's thread and a pool of threads that live as

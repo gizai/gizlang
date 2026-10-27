@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* CPython itself beside the VM: binary extension modules (a wheel's .so, such as pydantic-core) and CPython's C
  * standard modules (array, _decimal, unicodedata, ...) run in CPython's own object model, built from CPython's source
  * into libgizpython (tools/cli/common.giz pythonRuntime). The VM loads it on the first message (vm/pycapi.giz).

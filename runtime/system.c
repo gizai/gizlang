@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* The runtime services behind gizlang:system (sdk/core/system.giz): files, TCP,
  * UDP, DNS, arguments and environment for programs, as Gizlang-convention
  * functions (int32_t *status, Gizlang_Context *, flattened arguments; an owned

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* A byte layer over a TCP stream of gizlang:system (runtime/system.c), such
  * as TLS (runtime/tls.c). Once installed, the stream's reads and writes go
  * through the layer, an explicit close first lets it finish, and the stream's

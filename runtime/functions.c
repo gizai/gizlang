@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* kernel units (gizlang:functions load, tools/cli/common.giz functionUnit): the entry of the compiled unit of one
  * kernel source, found by its sha256. A unit is a shared object in GIZLANG_CACHE/functions/HASH-TOOLCHAIN.so
  * (HASH-TOOLCHAIN-v4.so when compiled for that x86-64 level); a cache hit is one dlopen. A miss runs

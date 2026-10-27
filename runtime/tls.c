@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* TLS over a TCP stream of gizlang:system, behind gizlang:tls (sdk/net/tls.giz).
  *
  * OpenSSL runs over memory BIOs: it never touches the socket. Its records go

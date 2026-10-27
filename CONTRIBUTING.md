@@ -58,6 +58,7 @@ Every commit carries a `Signed-off-by` line, which certifies the
 [Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or have the right to
 submit it under the license of the files it touches. `git commit -s` adds it. Contributions are under the Apache License 2.0
 of this repository ([LICENSE](LICENSE)), and contributions to `desk/` are under the GNU AGPL v3 ([desk/LICENSE](desk/LICENSE)).
+Each source file names its license in an SPDX header and `REUSE.toml` covers the rest ([REUSE](https://reuse.software)).
 
 ## Review
 

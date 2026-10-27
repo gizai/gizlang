@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Windows (x86_64-w64-windows-gnu, mingw-w64 with UCRT): the POSIX calls the runtime makes, on Win32.
  * A runtime file includes this under _WIN32 in place of the POSIX headers it names; no other platform sees it. Each
  * shim keeps the POSIX meaning the callers rely on (an munmap releases every allocation in its range, MADV_DONTNEED

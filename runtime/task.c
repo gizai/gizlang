@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Structured tasks (task.h): stackful coroutines switched by a few lines of
  * assembly, one ready queue, and the services I/O loop when nothing is ready. */
 #ifndef _GNU_SOURCE

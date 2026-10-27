@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Base64 for generated code. It is freestanding, so the native and the Wasm runtime both link it. Results are
  * owned buffers (runtime.h). */
 #include "runtime.h"

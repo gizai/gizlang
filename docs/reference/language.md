@@ -560,7 +560,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 | Built-in | Meaning |
 | --- | --- |
-| `len(x)`, `x.length` | The bytes of a string or of bytes, or the elements of a Vec or view. |
+| `len(x)`, `x.length` | The elements of bytes, a Vec or a view. For a string, `len(s)` is its bytes and `s.length` its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). |
 | `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x, from)`, `s.byteLastIndexOf(x)` | A string's UTF-8 bytes: their count, byte i (a `u64`), the text of bytes a to b (R001 for a split character), the byte offset of x. |
 | `slice(x, start, end)`, `x.slice(start, end)` | A copy of the bytes or elements `start..end`. R001 for a bad range or a split UTF-8 character. |
 | `push(v, x)` | `v` with `x` added at the end. For bytes, `x` is a `u64` byte (R003 above 255). |

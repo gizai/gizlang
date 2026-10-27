@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* The Wasm platform layer (ROADMAP item 10 and §8 step 1): what generated
  * code calls of the runtime, for wasm64 without a C library. wasm64 keeps the
  * native ABI (64-bit pointers, the context's word offsets), so the same IR

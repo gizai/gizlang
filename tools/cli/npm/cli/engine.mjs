@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'

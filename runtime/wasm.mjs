@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 // The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a
 // wasm64 Gizlang program and grants it one import, gizlang.write, which
 // reaches only the console it is given.

@@ -193,4 +193,5 @@ Gizlang saves you time, you can [sponsor its development](https://gizstack.com/s
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)), except [GizDesk](desk/), which is AGPL-3.0-only ([desk/LICENSE](desk/LICENSE)). The components that Gizlang ships keep their own licenses ([NOTICE](NOTICE)).
+Apache-2.0 ([LICENSE](LICENSE)), except [GizDesk](desk/), which is AGPL-3.0-only ([desk/LICENSE](desk/LICENSE)). Every file
+states its license in SPDX form ([REUSE](https://reuse.software) compliant: `REUSE.toml`, `LICENSES/`). The components that Gizlang ships keep their own licenses ([NOTICE](NOTICE)).
