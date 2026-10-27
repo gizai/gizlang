@@ -91,6 +91,7 @@ typedef struct Gizlang_TaskDefer {
 } Gizlang_TaskDefer;
 void gizlang_task_defer(Gizlang_Context *, Gizlang_TaskDefer *);
 void gizlang_task_undefer(Gizlang_TaskDefer *);
+int gizlang_task_defer_root(Gizlang_Context *, Gizlang_TaskDefer *);
 /* Channels (task.c): bounded FIFO queues of one value type, keyed by its
  * layout like task results. Send moves the value in (blocking while full; a
  * closed channel drops it and reports 0); wait blocks until a value is

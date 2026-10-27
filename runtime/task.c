@@ -617,6 +617,18 @@ void gizlang_task_undefer(Gizlang_TaskDefer *defer) {
     if (defer->next) defer->next->previous = defer->previous;
     defer->task = NULL; defer->previous = defer->next = NULL;
 }
+/* Gives DEFER to its thread's root task: what it holds outlives the task that made it and closes when the thread ends
+ * (Task.lasting, Stream.last). False outside a scheduler; DEFER is then unchanged. */
+int gizlang_task_defer_root(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
+    Gizlang_Scheduler *scheduler = of(context);
+    if (!scheduler) return 0;
+    Gizlang_Task *root = &scheduler->root;
+    gizlang_task_undefer(defer);
+    defer->task = root; defer->previous = NULL; defer->next = root->deferred;
+    if (defer->next) defer->next->previous = defer;
+    root->deferred = defer;
+    return 1;
+}
 static void run_deferred(Gizlang_Scheduler *scheduler, Gizlang_Task *self) {
     while (self->deferred) { Gizlang_TaskDefer *defer = self->deferred; gizlang_task_undefer(defer); defer->run(scheduler->context, defer); }
 }
@@ -1338,17 +1350,11 @@ int32_t gizlang_channel_send(Gizlang_Context *context, int64_t id, const char *k
  * statement runs in a task of its own; a cold segment's cells it made there faulted (R014) once it ended. */
 int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t id) {
     (void)status;
-    Gizlang_Scheduler *scheduler = of(context);
     Channel *channel = channel_of(id, NULL, 0);
     if (!channel) return 0;
-    if (!scheduler) { unlock_channel(channel); return 0; }
-    Gizlang_TaskDefer *defer = &channel->defer; Gizlang_Task *root = &scheduler->root;
-    gizlang_task_undefer(defer);
-    defer->task = root; defer->previous = NULL; defer->next = root->deferred;
-    if (defer->next) defer->next->previous = defer;
-    root->deferred = defer;
+    int lasting = gizlang_task_defer_root(context, &channel->defer);
     unlock_channel(channel);
-    return 1;
+    return lasting;
 }
 /* Task.Cell.version: the stores of cell ID so far (its initial value is the first). */
 int64_t gizlang_cell_version(int32_t *status, Gizlang_Context *context, int64_t id) {

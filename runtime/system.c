@@ -2019,13 +2019,15 @@ int64_t gizlang_system_own_pipe(int32_t *status,Gizlang_Context *context,int64_t
     gizlang_task_undefer(&stream->defer);gizlang_task_defer(context,&stream->defer);return 0;
 }
 
-/* A pooled connection between requests belongs to no task (detach), so it
- * outlives the task that dialed it; the next request adopts it, and its task
- * then closes it when it ends. A connection in a Ready set is the set's. */
-int64_t gizlang_system_own_stream(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t detach) {
-    Stream *stream=find(status,handle,1u<<TCP_STREAM);if(!stream)return 0;
+/* A pooled connection between requests belongs to no task (detach, MODE 1), so it
+ * outlives the task that dialed it; the next request adopts it (MODE 0), and its task
+ * then closes it when it ends. A file a page cache keeps (Stream.last, MODE 2) is its thread's root task's: it outlives
+ * the read task that opened it and still closes when the thread ends. A connection in a Ready set is the set's. */
+int64_t gizlang_system_own_stream(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t mode) {
+    Stream *stream=find(status,handle,mode==2?1u<<TCP_STREAM|1u<<FILE_STREAM:1u<<TCP_STREAM);if(!stream)return 0;
     if(stream->set)return UV_EBUSY;
-    gizlang_task_undefer(&stream->defer);if(!detach)gizlang_task_defer(context,&stream->defer);return 0;
+    if(mode==2)return gizlang_task_defer_root(context,&stream->defer)?0:UV_EINVAL;
+    gizlang_task_undefer(&stream->defer);if(!mode)gizlang_task_defer(context,&stream->defer);return 0;
 }
 
 /* Filesystem SDK ABI. Metadata travels in one record, including its error. */
