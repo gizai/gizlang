@@ -177,8 +177,11 @@ Verification:
 - The scheduler saves the table across suspension, and gives it to spawned tasks and threads.
 - Pure parallel workers inherit it without a World and without a change to their allocation budget.
 - Dispatch restores the previous token before a fault propagates.
-- `Live.generation()` reads the newest publication; `Live.currentGeneration()` reads the table pinned by the current call. HTML stamps the newest publication at the response handoff, so the browser always asks for the latest page while code that suspends can still remain pinned to its own table.
+- `Live.generation()` reads the newest publication. A page stamps it (`data-generation`), and a development page that is older than the one the host announces fetches itself again.
 - The live builder compares each source's identity, size and modification and change times, including missing sources and source directories. Deletion, atomic replacement, preserved modification times and new routes therefore invalidate the build. Each host owns its build diagnostics. On Linux it holds its CLI executable open, so a tool rebuild can unlink that path without disabling edits.
+- The builder waits in one `poll` with no timeout: inotify on the source folders, and a pidfd each for the host, its parent and the optimizer. Only Windows, and a system without inotify or pidfd, wakes on a timer.
+- One `live-worker` CLI builds every generation of a host: it keeps its environment, its found library units and its resident compiler's connection between edits. The host does not watch the toolchain libraries (`web/`, `db/`, ...): an edit of one takes a new host. A request is one line on its standard input, its answer one line on descriptor 3; what it prints goes to the build's log. The builder watches its pidfd too, because a compiler it started holds the socket open. A worker that ends during a build is started again once for the same edit, and the log says how it ended.
+- `Live.changed(seen, ms)` parks a task until the host's revision is not `seen`. Each publication and each rejected edit change it. A development page's channel answers its `giz:dev` topic with it (`web/app.giz` `development`), so an edit reaches the page at once, and an open page costs nothing between edits.
 - This contract does not include transactional migration of state or schema, or safe early
   reclamation. Libraries that loaded successfully stay loaded, for their data layouts,
   callbacks and literals.

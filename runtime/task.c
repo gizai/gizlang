@@ -1380,6 +1380,60 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
     if (fault) { *status = fault; return 0; }
     return version;
 }
+/* A live host's revision (runtime/live.c): one more for each publication and each rejected build. Tasks that wait for
+ * it (sdk/core/live.giz changed: a development page's channel) park on a loop signal each, as a crossing channel's
+ * waiters do, so a publication wakes them at once and an idle page takes no CPU. */
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t live_revision;
+static Waiter *live_waiters;
+void gizlang_live_notify(void) {
+    pthread_mutex_lock(&live_lock);
+    live_revision++;
+    while (live_waiters) {
+        Waiter *waiter = live_waiters; live_waiters = waiter->next;
+        waiter->next = NULL; waiter->listed = 0; gizlang_io_signal(waiter->signal);
+    }
+    pthread_mutex_unlock(&live_lock);
+}
+/* Live.changed: park until the revision is not SEEN or MILLISECONDS pass (no limit when negative); the revision then. */
+int64_t gizlang_live_wait(int32_t *status, Gizlang_Context *context, int64_t seen, int64_t milliseconds) {
+    Gizlang_Scheduler *scheduler = of(context);
+    pthread_mutex_lock(&live_lock);
+    if (!scheduler || milliseconds == 0 || (int64_t)live_revision != seen) {
+        int64_t revision = (int64_t)live_revision; pthread_mutex_unlock(&live_lock); return revision;
+    }
+    Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *timer = NULL;
+    if (milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
+        pthread_mutex_unlock(&live_lock); *status = GIZLANG_FAULT_TASK; return 0;
+    }
+    Waiter self = {gizlang_task_current(context), live_waiters, NULL, 1, 0, 0, 0};
+    if (gizlang_services_signal_open(scheduler->world, 0, signalled, &self, &self.signal)) {
+        pthread_mutex_unlock(&live_lock);
+        if (timer) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+        *status = GIZLANG_FAULT_MEMORY; return 0;
+    }
+    live_waiters = &self;
+    pthread_mutex_unlock(&live_lock);
+    int32_t fault = 0;
+    while (!self.fired && !sleep.fired && !fault) fault = park_task(scheduler, 1);
+    if (!self.fired) {
+        /* Timed out or cancelled: leave the list and close the signal ourselves unless a notify already did; its
+         * callback points at this frame. */
+        pthread_mutex_lock(&live_lock);
+        if (self.listed) {
+            for (Waiter **link = &live_waiters; *link; link = &(*link)->next) if (*link == &self) { *link = self.next; break; }
+            self.listed = 0; gizlang_io_signal(self.signal);
+        }
+        pthread_mutex_unlock(&live_lock);
+        while (!self.fired) park_task(scheduler, 0);
+    }
+    if (timer && !sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+    if (fault) { *status = fault; return 0; }
+    pthread_mutex_lock(&live_lock);
+    int64_t revision = (int64_t)live_revision;
+    pthread_mutex_unlock(&live_lock);
+    return revision;
+}
 int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *ready) {
     *ready = 0;
     Channel *channel = channel_of(id, NULL, 0);
