@@ -22,6 +22,7 @@ applications built from them.
 | --- | --- |
 | [Tour](tour.md) | Each part of Gizlang in one short program that runs |
 | [Start](start.md) | Install, then make, run, test and build a first program |
+| [Guidebook](guidebook/README.md) | The chapters in reading order, from the language to operations |
 
 ## Guides
 

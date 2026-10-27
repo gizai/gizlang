@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef GIZLANG_IO_V1_H
 #define GIZLANG_IO_V1_H
 #include <stdint.h>

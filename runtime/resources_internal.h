@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef GIZLANG_RESOURCES_INTERNAL_V1_H
 #define GIZLANG_RESOURCES_INTERNAL_V1_H
 #include "resources.h"

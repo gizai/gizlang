@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* A process isolated from the machine (ROADMAP Goal: a process per tenant).
  * A program started with GIZLANG_ISOLATE=1 in its environment (gizlang:system
  * SpawnOptions.isolated) confines itself before any of its code runs, while

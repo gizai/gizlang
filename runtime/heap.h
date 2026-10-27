@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef GIZLANG_HEAP_V1_H
 #define GIZLANG_HEAP_V1_H
 #include "value_layout.h"

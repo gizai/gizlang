@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Windows: the POSIX file, directory, descriptor and process calls win32.h declares, on Win32 handles.
  * Empty on every other platform. A descriptor is a CRT descriptor over a handle this file opened
  * (never inheritable); a directory descriptor is a handle opened with backup semantics, and an *at call resolves its

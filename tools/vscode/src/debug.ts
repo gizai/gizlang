@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 // Debugging: a `gizlang` launch builds the file with `giz build --debug` (DWARF for its .giz lines and variables), then
 // runs it under gdb's Debug Adapter Protocol mode (`gdb -i=dap`, gdb 14 or later) or under lldb-dap.
 import { ChildProcess, execFile, spawn } from "child_process";

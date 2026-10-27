@@ -829,6 +829,10 @@ does these steps:
 3. It compiles `compiler/` with stage1 (stage2).
 4. It requires that the IR of stage1 and stage2 is the same.
 
+The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
+and `bin/giz seed` writes it from the compiler sources of the commit that stores it, so a reviewer can rebuild it and
+compare.
+
 A change to code generation shows first in stage2. In that case, the bootstrap builds stage3
 with stage2, and requires that the IR of stage2 and stage3 is the same.
 

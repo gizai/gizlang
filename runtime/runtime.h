@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef GIZLANG_NATIVE_RUNTIME_V1_H
 #define GIZLANG_NATIVE_RUNTIME_V1_H
 #include "memory.h"

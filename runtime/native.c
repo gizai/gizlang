@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* gizlang:native (sdk/core/native.giz): what a Gizlang library needs to drive code
  * it did not compile itself, such as a GPU driver or a kernel it generated:
  * a dynamic library's symbols, calls through them, raw memory, a CPU kernel

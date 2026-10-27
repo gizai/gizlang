@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Record and replay of a process's inputs (replay.h). */
 #include "replay.h"
 #include "services.h"

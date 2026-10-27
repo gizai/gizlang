@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Giz Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # Install GizStack on Windows: irm https://gizstack.com/install.ps1 | iex
 # The same steps as https://gizstack.com/install: download the official
 # installer from its content address, check its SHA-256 against that address

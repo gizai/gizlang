@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Giz Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # Install Gizlang: curl -fsSL https://gizstack.com/install | sh
 # Install it for the GizDB server: curl -fsSL https://gizstack.com/install | sh -s -- --only gizdb
 # While gizstack.com is in private preview, the command on your signed-in page adds

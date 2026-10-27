@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* runtime/memory.c: blocks whose size the caller passes back. */
 #ifndef GIZLANG_MEMORY_H
 #define GIZLANG_MEMORY_H
