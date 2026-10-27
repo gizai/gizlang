@@ -3,23 +3,25 @@ description: Measured performance of Gizlang, GizWeb, GizDB and its AI inference
 ---
 # Benchmarks
 
-Each number on this page is a measurement, read from the published results of a benchmark suite
-(`bench/results`). Each table gives its date, its machine and its method.
+Each number on this page is a row of a published result file (`bench/results`). The `:::bench` block under each
+heading draws the rows of its suite. `giz bench show SUITE` prints the same rows.
 
 - **Who measured.** We did, on our own hardware. These are not official leaderboard submissions.
   A result that projects onto a public board says so.
-- **Which build.** The development build of the date in each table, unless the table names a
-  release. We run each table again on every release.
-- **Machine.** Each table names its machine. A shared host gives a noisy number: read a
-  difference of less than 15% as equal.
-- **Measure it yourself.** [Install the toolchain](../quickstart.md). It carries the suites we use
-  and these results, so you need no source. Each table ends with its command: `giz bench
-  run SUITE` for a whole suite, `giz bench compare SUITE/ITEM` for one row beside our
-  number, and `--size quick` for a small input. `giz bench list` shows the suites on your
-  machine. A row that a suite cannot measure by itself tells you why when you run it. A table
-  of a suite that needs the GizStack sources says so.
-- **Where a number comes from.** A table marked as taken from our notes was measured before
-  its suite existed. The suite has not recorded it again yet.
+- **Which build.** A row measured by a run names the gizlang commit it ran on. Some rows name none yet: most
+  migrated rows, and some measured ones. Each row still has its date and its machine.
+- **Machine.** Each row names its machine. A shared host gives a noisy number: read a difference of less than 15%
+  as equal.
+- **Where a number comes from.** A `run` row was measured by its suite. A `migrated` row was copied by hand from our
+  earlier page. It was measured before its suite existed, and the suite has not recorded it again yet.
+- **Measure it yourself.** [Install the toolchain](../quickstart.md) to run the suites that come with it;
+  `giz bench list` shows them. `giz bench run SUITE` measures a whole suite, `giz bench run SUITE/ITEM` one row, and
+  `giz bench compare SUITE/ITEM` one row beside its published value. `--size quick` gives a small input and
+  `--size full` the largest; the default is `std`. A suite that is not in your install runs from a checkout of
+  gizlang: `bin/giz bench run SUITE`. A row that a run cannot measure says why. Three kinds of row need more than a
+  run: the ClickBench and TPC-H SF10 rows come from `bench/db/engine/hot.giz` on loaded GizDB folders
+  (`bench/db/README.md`); the agent rows read the results of Terminal-Bench 2.1 runs on a Docker host
+  (`bench/agent/terminal/README.md`); the other suites name the tools, data or hardware they need.
 - **What we do not show.** Results on commercial databases whose licenses forbid publication.
 
 ## Toolchain
@@ -48,11 +50,10 @@ session token and data are the same.
 
 ## GizDB: analytics
 
-GizDB is the one of the three that is also a transactional PostgreSQL-protocol server, a Redis
-server and an embedded engine. On hot runs of TPC-H SF10 and ClickBench (10M rows) it takes less
-time than DuckDB 1.5.6 over all queries (the geometric mean of the time ratios); some single
-queries are still slower, and each table lists them. The TPC-H SF1 table is an older measurement
-over the PostgreSQL protocol.
+GizDB is also a transactional PostgreSQL-protocol server, a Redis server and an embedded engine. On hot runs, the
+geometric mean of GizDB's time over DuckDB's is 0.764 on TPC-H SF10 (DuckDB 1.5.6) and 0.56 on ClickBench (10M
+rows). Some single queries are still slower than DuckDB, and each table lists them. The TPC-H SF1 rows also run
+PostgreSQL 16.
 
 :::bench{suite="db/clickbench"}
 :::
@@ -106,8 +107,10 @@ over the PostgreSQL protocol.
 ## Agents
 
 The agent harness of Gizlang (`gizai:agent`) against Codex CLI, on the same model (gpt-6-luna), the same 89 tasks of
-Terminal-Bench 2.1 and the same containers and time limits. Each table gives the reasoning effort; the tokens and the cost
-are the API's. [Agents](../guides/agent.md) is the guide to the harness.
+Terminal-Bench 2.1 and the same containers and time limits. Each table gives the reasoning effort. The token counts
+are the ones the runs counted; the cost prices them at gpt-6-luna's list price. The rows are read from the results of
+those runs on a Docker host: `giz bench run agent/terminal` reads them and does not start them.
+[Agents](../guides/agent.md) is the guide to the harness.
 
 :::bench{suite="agent/terminal"}
 :::
@@ -115,4 +118,8 @@ are the API's. [Agents](../guides/agent.md) is the guide to the harness.
 ## Open gaps
 
 We list what is slower, too: a row where another subject has the better value stays in its table.
+In the [Redis protocol](#gizdb-redis-protocol) table, GizDB is behind Redis on SET with no persistence and with a
+sync every second, on pipelined SET and on GET with a sync every second, on the server CPU for each SET, and on
+memory. It is ahead on a SET synced before each answer, and on restart. In the [analytics](#gizdb-analytics) tables,
+some queries are slower than DuckDB.
 The [roadmap](https://gizstack.com/roadmap) has the work on each one.
