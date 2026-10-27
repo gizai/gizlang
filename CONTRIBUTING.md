@@ -56,7 +56,8 @@ changes also run the GizStack `tests/stack/site` suite, which checks routes, ali
 
 Every commit carries a `Signed-off-by` line, which certifies the
 [Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or have the right to
-submit it under the MIT license. `git commit -s` adds it. Contributions are under the MIT license of this repository.
+submit it under the license of the files it touches. `git commit -s` adds it. Contributions are under the Apache License 2.0
+of this repository ([LICENSE](LICENSE)), and contributions to `desk/` are under the GNU AGPL v3 ([desk/LICENSE](desk/LICENSE)).
 
 ## Review
 

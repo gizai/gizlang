@@ -26,6 +26,6 @@ class @CLASS@ < Formula
   end
 
   test do
-    assert_match "MIT", shell_output("#{libexec}/@COMMAND@-installer --help")
+    assert_match "Apache License 2.0", shell_output("#{libexec}/@COMMAND@-installer --help")
   end
 end
