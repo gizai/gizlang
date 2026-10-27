@@ -22,41 +22,13 @@ This page is the learning layer over the canonical documentation: role-based pat
 
 ## Volumes
 
-### Volume 1: Language and tooling
-
-Read [the language reference](reference/language.md), [the language guide](guides/language.md), [the command-line
-guide](guides/command-line.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md),
-and the [runtime and system contracts](internals/runtime.md).
-
-### Volume 2: Application engineering
-
-Read [models](guides/model.md), [data access](guides/data-access.md), and [GizWeb](guides/web.md), then complete
-the [real-time Todo lab](labs/todo-app.md).
-
-### Volume 3: GizDB
-
-Read [GizDB](guides/data.md), [data access](guides/data-access.md), [vector search](guides/vector.md),
-[server operations](guides/gizdb-server.md), [SQL](reference/sql.md), and [database internals](internals/database.md).
-
-### Volume 4: Agents and generative systems
-
-Read [Agents](guides/agent.md) and [GizDesk](guides/desk.md), then complete the [GizDesk workspace lab](labs/gizdesk.md).
-
-### Volume 5: Machine learning and hardware
-
-Read [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md),
-[compute internals](internals/compute.md), and [SQL ML](internals/sql-ml.md).
-
-### Volume 6: Systems and platform
-
-Read [compiler](internals/compiler.md), [runtime](internals/runtime.md), [memory](internals/memory.md),
-[system](internals/system.md), [VM](internals/vm.md), [tools](internals/tools.md), [storage](internals/storage.md),
-and [localization](internals/localization.md).
-
-### Volume 7: Operations and benchmark proof
-
-Use [the benchmark record](operations/benchmarks.md), [performance rules](internals/performance.md), and [the release
-history](operations/changelog.md).
+- Volume 1, language and tooling: [language reference](reference/language.md), [language guide](guides/language.md), [command-line guide](guides/command-line.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md).
+- Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [GizWeb](guides/web.md), [real-time Todo lab](labs/todo-app.md).
+- Volume 3, GizDB: [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md), [SQL](reference/sql.md), [database internals](internals/database.md).
+- Volume 4, agents and generative systems: [Agents](guides/agent.md), [GizDesk](guides/desk.md), [GizDesk workspace lab](labs/gizdesk.md).
+- Volume 5, machine learning and hardware: [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md), [compute internals](internals/compute.md), [SQL ML](internals/sql-ml.md).
+- Volume 6, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [storage](internals/storage.md), [localization](internals/localization.md).
+- Volume 7, operations and benchmark proof: [benchmark record](operations/benchmarks.md), [performance rules](internals/performance.md), [release history](operations/changelog.md).
 
 ## Example catalog
 
