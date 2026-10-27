@@ -22,9 +22,9 @@ the highest level that does the job, and go down for one query, not for the whol
 | Level | Use it for | You write |
 | --- | --- | --- |
 | 1. Model (`Data`) | An app that owns its data and wants the table, forms, checks, JSON and tools from one type | A record type, then `Data.find`, `Data.one`, `Data.insert`, `Data.write` and `Data.follow` |
-| 2. Typed query (DAL) | Joins, aggregates, keyset pages, expected revisions, transactions | `Query.Prepared`, `Query.page`, `Query.require` ([typed queries](#open-a-database-and-query-it-with-types)); or a Shape's own query, `Model.select` |
+| 2. Typed query (DAL) | Joins, aggregates, keyset pages, expected revisions, transactions | A Shape's read, `Model.find<T>()` with its conditions, order and limit; `Query.Prepared`, `Query.page`, `Query.require` and the `Query` trees ([typed queries](#open-a-database-and-query-it-with-types)) |
 | 3. Connector (`Source`) | The same typed query on another engine | `Access.native` (GizDB), `sqlite` (`gizdb:ingest/sqlitesource`), `Source.postgres`, `Source.odbc` |
-| 4. SQL text | A script, an admin write, a statement that no builder covers | `Query.statements(text)`, `Query.sql(text, …)`, `Data.statements(text, params)` |
+| 4. SQL text | A script, a SQL console, a tool's DDL: never app code, whose reads and writes the DAL prints | `Query.statements(text)`, `Query.sql(text, …)` |
 | 5. Driver | One embedded SQLite file and no layer at all | `Sqlite.open(path)` and `db.query(sql, params)` |
 
 Level 1 keeps its records in the GizDB database that the app's own process serves: a folder, `data/db` for a
@@ -33,11 +33,13 @@ there: the app reads and writes them by SQL, its pages follow their changes thro
 thread. A SQLite file cannot hold an app (it has no schema for the app's people), so `Pages.app` stops with a message
 that says so. Levels 2 to 5 reach the other engines.
 
-At level 1, the records of a Shape are read with a filter whose values are bound.
+At level 1, the records of a Shape are read with a typed condition. The DAL prints the SQL of each store and binds the
+values; the app writes no SQL text.
 
 ```typescript gizlang
 import * as Model from "gizdb:model";
 import * as Data from "gizdb:data";
+import {Value} from "gizdb:value";
 
 /** A saved note. */
 @Model.Table("notes")
@@ -45,8 +47,7 @@ export type Note = { @Model.Key id: string; title: string; body: string; };
 
 /** The notes with the title TITLE. */
 export function titled(db: Data.Db, title: string): Vec<Note> {
-    const shape = Model.shape<Note>();
-    return Data.find(db, shape, "title = $1", [title], Model.rowReader<Note>(shape))!;
+    return Data.find(db, Model.find<Note>().equal("title", Value.text(title)))!;
 }
 ```
 
@@ -155,11 +156,13 @@ Rules:
   transaction expires after its lease.
 - Page with keys, not offsets: `Query.page(source, query, input, keyFields, after, size)`.
 - Load relations in one query for each relation: `Query.include(source, parents, relation)`.
-- Raw SQL with typed results is the escape hatch: `Query.sql(text, parameters, outputs, encode, decode)`.
-  `Query.statements(text)` parses a script of several statements (DDL, admin writes).
-- Write a Shape's records with the SQL text of `Model.insertRowsSql(shape, n)` (or `Store.insert(db, shape, record)` for one record; db/store.giz also has `migrate`, `records`, `record` and `one`) and read them with
-  `Model.select(shape, filter, parameters, encode, of)` (key order). The same statement and query
-  run on each Source: `Access.native(connection, id)` (GizDB), `sqlite(database, id)` (db/ingest/sqlitesource.giz, so a program
+- A read that a Shape does not cover (a join, an aggregate) is a `Query` tree (`Query.select`, `Query.where`,
+  `Query.equalTo`, `Query.exists`, ...) run as `Query.rows(tree, outputs)`; `Query.render` prints it for each dialect.
+  `Query.sql(text, …)` and `Query.statements(text)` read SQL text for tools, scripts and DDL, not for app code.
+- Write a Shape's records with `Store.insert(db, shape, record)` and `Store.insertAll(db, records, existing)`, change
+  and delete them with `Store.update(db, find, sets)` and `Store.remove(db, find)`, and read them with
+  `Store.records`, `Store.record`, `Store.one` and `Store.count` of a `Model.find<T>()` (db/store.giz also has
+  `migrate`). `Model.prepared(find, [])` is the same read as a `Query.Prepared`, which runs on each Source: `Access.native(connection, id)` (GizDB), `sqlite(database, id)` (db/ingest/sqlitesource.giz, so a program
   without SQLite does not link it),
   `Source.postgres(connection, id)` and `Source.odbc(connection, id, semantics)` (SQLite and MySQL
   drivers are tested). `Source.semantics(dialect)` gives the
@@ -171,8 +174,9 @@ Rules:
 ## Open an application Store
 
 The low-level `gizdb` tutorial above embeds an engine directly. `gizdb:embedded` opens a
-folder and serves it from the calling process when no server owns it. `gizdb:store` is a
-client: it **cannot** start an unserved folder. It also accepts `.db` (SQLite), `:memory:`
+folder and serves it from the calling process when no server owns it. When another process serves it, the opener is
+that process's client. When that process ends, the opener's first use fails, the opener then serves the folder, and
+its next uses run there. `gizdb:store` is a client: it **cannot** start an unserved folder. It also accepts `.db` (SQLite), `:memory:`
 and `postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, sharing one SQL-oriented API.
 
 ```typescript gizlang title="app-data.giz"
@@ -218,8 +222,8 @@ application that only checks and converts values does not link the database:
 
 - `follow<T>(engine, conn, table)` (`gizdb:sql/session`, next to `connection`) makes or changes
   the table so that its columns agree with the record type `T`. It returns the statements that it ran.
-- `Query.sql<P, R>(text, parameters, outputs, encode, decode)` makes a typed query. `P` is the
-  parameter type, and `R` is the type of one result row.
+- `Model.prepared(find, [])` makes the typed query of a `Model.find<T>()`: its conditions, order and limit are a
+  tree with their values, and `T` is the type of one result row.
 - The codecs of `gizdb:typed` (`integerCodec`, `textCodec`, `booleanCodec`, `floatCodec`, `decimalCodec`,
   `optionalCodec` and others) convert between Gizlang values and database values.
 
@@ -227,26 +231,14 @@ Make `typed.giz`:
 
 ```typescript gizlang title="typed.giz"
 import {System} from "gizlang:system";
-import {Result} from "gizlang:core";
-import {Value, Type} from "gizdb:value";
-import {DbError} from "gizdb:error";
+import {Value} from "gizdb:value";
 import {open} from "gizdb:core/engine";
 import {connection, follow} from "gizdb:sql/session";
-import * as Typed from "gizdb:typed";
-import * as Query from "gizdb:query";
+import * as Model from "gizdb:model";
 
 /** The record type is the table definition. */
+@Model.Table("task")
 type Task = { id: i64; title: string; done: bool; };
-
-/** The parameters of the query, and the record of a result row. */
-function params(from: i64): Vec<Value> throws DbError { return [Value.int(from)]; }
-function task(row: Vec<Value>): Task throws DbError {
-    return {
-        id: Typed.integerCodec().decode(row[0])!,
-        title: Typed.textCodec().decode(row[1])!,
-        done: Typed.booleanCodec().decode(row[2])!,
-    };
-}
 
 export function main(sys: System): void {
     sys.files()!.makeDirectories("typed-data")!;
@@ -257,15 +249,12 @@ export function main(sys: System): void {
     for (const sql of follow<Task>(e, c, "task")!) { print(sql); }
     c.run(e, "INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false)", [], 0, 0u)!;
 
-    // A typed query: an i64 parameter in, Task records out.
-    const open = Query.sql<i64, Task>(
-        "SELECT id, title, done FROM task WHERE done = false AND id >= $1 ORDER BY id",
-        [Typed.Slot("from", Type.int(), false)],
-        [Typed.Slot("id", Type.int(), false), Typed.Slot("title", Type.text(), false), Typed.Slot("done", Type.boolean(), false)],
-        (from: i64): Result<Vec<Value>, DbError> => { return params(from); },
-        (row: Vec<Value>): Result<Task, DbError> => { return task(row); })!;
+    // A typed read: the open tasks from id 1, Task records out. The DAL prints the SQL.
+    const open = Model.prepared(
+        Model.find<Task>().equal("done", Value.boolean(false)).atLeast("id", Value.int(1)).order("id"), []
+    )!;
 
-    const params = open.values(1)!;
+    const params = open.values(true)!;
     const rows = c.query(e, open.tree, params)!;
     for (const row of rows.rows) {
         const task = open.decode(row)!;
@@ -287,9 +276,9 @@ CREATE TABLE "task" ("id" BIGINT, "title" TEXT, "done" BOOLEAN)
 3 Ship done=false
 ```
 
-- `Query.sql` accepts exactly one SELECT. It parses the text one time. `open.values(input)`
-  checks the parameters against their slots before the query runs.
-- `c.query(e, tree, params)` runs the parsed query and returns the rows.
+- The read's values are in its tree: `open.values(true)` gives no parameters. A field the type does not have, or
+  a value its column does not take, fails `Model.prepared`.
+- `c.query(e, tree, params)` runs the query tree and returns the rows.
 - To rename a field later, write `/** @was title */` above the new field name. `follow`
   then renames the column, and keeps its data.
 - The table that `follow` makes has no primary key. Thus a second run of this program inserts
@@ -426,7 +415,7 @@ Choose `Data.find`, `Data.one`, `Data.insert` and `Data.write` for record-orient
 `Data.install` creates required tables. For many related writes, use `Data.within`:
 its callback runs under one transaction, and a rejection rolls the transaction back.
 
-For custom SQL use `Query.sql<P, R>` with declared parameter and result slots;
+For a read the Model does not cover, build a `Query` tree and run it as `Query.rows(tree, outputs)`;
 `Query.Prepared.fetch(source, input)` runs the same typed query on compatible Sources.
 Use `Query.page` for keyset pagination, `Query.include` for relationship loading,
 and `Query.require(statement, 1)` with a revision predicate for optimistic concurrency.
@@ -455,7 +444,7 @@ Database roles and RLS are a separate defense when the provider supports them.
 A live view is not created by `DATABASE_URL` alone. A page must follow records and
 serve its subscription route; see [GizWeb live updates](web.md#live-updates).
 
-1. Register `Data.follow(sys, db, shape, filter, keys)` **before** reading the rows. The
+1. Register `Data.follow(sys, db, find)` (a `Model.find<T>()` of the rows) **before** reading the rows. The
    returned position covers changes committed between registration and the first render.
 2. Put `Web.live(out, topic, position)` attributes on the HTML element being followed.
 3. Register `Web.subscriptions` and answer with `Web.subscribed`. Recheck the caller's
