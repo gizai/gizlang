@@ -88,7 +88,7 @@ export function greeting(name: string): string {
 `greet.test.giz` (the tests of `greet.giz`):
 
 ```typescript gizlang title="greet.test.giz"
-import {expect, test} from "vitest";
+import {expect, test} from "gizlang:test";
 import {greeting} from "./greet.giz";
 
 test("greeting", () => {
@@ -278,8 +278,8 @@ For JSON diagnostics without tests, use `giz check --json FILE`
 
 ## Test a program
 
-A test is vitest's `test("name", () => { ... })`. It passes when it returns without a fault. A vitest or Bun test
-file runs as it is: `vitest` and `bun:test` are `gizlang:test`, which has `expect` and its matchers:
+A test is `test("name", () => { ... })` of `gizlang:test`. It passes when it returns without a fault. A vitest or Bun
+test file runs as it is: its imports of `vitest` and `bun:test` are `gizlang:test`, which has `expect` and its matchers:
 
 ```typescript gizlang title="math.test.giz"
 import {describe, expect, it, test} from "vitest";
