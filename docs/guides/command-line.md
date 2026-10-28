@@ -316,7 +316,9 @@ describe("lists", () => {
 - `.skip`, `.todo` (with no function too), `.only`, `.fails` (passes when it fails), `.skipIf(condition)`,
   `.runIf(condition)`, a time limit (`test(name, fn, ms)`, or `{ timeout: ms }` before the function), and options
   `{ skip: true }`, `{ todo: true }`, `{ fails: true }`, `{ only: true }`. `.concurrent`, `.sequential` and `.shuffle`
-  change nothing: the tests always run at once. A test takes at most 10 s unless it sets its own limit.
+  change nothing: the tests always run at once. A test takes at most 10 s unless it sets its own limit. It is over
+  the limit when both its time and its own CPU time pass it, so the tests that run beside it do not make it fail. A
+  test that waits is over at six times the limit.
 - `expect(actual)` takes `toBe`, `toEqual`, `toStrictEqual`, `toHaveLength`, `toContain`, `toContainEqual`,
   `toMatch`, `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
   `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeNaN`, `toBeUndefined`, `toBeNull`, `toBeDefined`, `toBeOneOf`,

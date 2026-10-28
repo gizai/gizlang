@@ -492,16 +492,25 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
  * later tests print no line, and the cli calls the verdict incomplete. */
 #define TEST_MOST_SECONDS 10
 #ifndef _WIN32
+/* The CPU time of this worker process (its threads), which the tests of other workers do not slow. */
+static int64_t process_cpu_ns(void) {
+    struct timespec t;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
 static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (gizlang_function_compile_ns), so it measures the test, not the compiler. */
-static int64_t test_began_ns,test_compiled_ns;
-/* Each second: a test's own limit is set as it runs, and may be shorter than the default. */
+static int64_t test_began_ns,test_compiled_ns,test_began_cpu_ns;
+/* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when both its
+ * time and its own CPU time pass the limit: by time alone, the tests of the other workers (a file's 30 tests on 16
+ * cores) made a 6 s test of tests/db/core pass 10 s. A test that waits (a hang, a child process) is over at 6 times
+ * the limit. */
 static void over(int signal_number) {
     (void)signal_number;
-    const int64_t spent=gizlang_clock_ns()-test_began_ns-(gizlang_function_compile_ns()-test_compiled_ns);
+    const int64_t compiled=gizlang_function_compile_ns()-test_compiled_ns;
+    const int64_t spent=gizlang_clock_ns()-test_began_ns-compiled;
+    const int64_t worked=process_cpu_ns()-test_began_cpu_ns-compiled;
     const int64_t limit=gizlang_test_limit_ms>0?gizlang_test_limit_ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000;
-    if(spent<limit){alarm(1);return;}
+    if((spent<limit||worked<limit)&&spent<6*limit){alarm(1);return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
 }
@@ -519,7 +528,8 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
-    over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_compiled_ns=gizlang_function_compile_ns();
+    over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_began_cpu_ns=process_cpu_ns();
+    test_compiled_ns=gizlang_function_compile_ns();
     signal(SIGALRM,over);alarm(1);
 #endif
     const int64_t compiled_before=gizlang_function_compile_ns();
