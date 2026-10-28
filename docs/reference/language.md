@@ -1428,7 +1428,7 @@ one typed handler, not a configuration file.
 | `setCookie(name, value, maxAge, secure): Result<string, string>` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
 | `setCookieAt(path, name, value, maxAge, secure): Result<string, string>` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
 | `decodeForm`, `query` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
-| `json(status, body)` | A JSON answer that no cache keeps (`no-store`). |
+| `json(status, body)`, `html(status, body)` | A JSON or HTML answer that no cache keeps (`no-store`). |
 | `bearer(request)` | The token of `Authorization: Bearer`, or `""`. |
 | `mediaType(request)` | The content's `type/subtype` in lower case, without parameters. |
 | `toHttps(request, port, host)` | The 308 from plain HTTP to the same address over HTTPS. |
