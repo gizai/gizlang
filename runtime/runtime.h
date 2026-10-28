@@ -89,10 +89,12 @@ extern GIZLANG_TLS void *gizlang_live_generation;
 enum { GIZLANG_THROWN_BYTES = 65536 };
 extern GIZLANG_TLS char *gizlang_thrown_text;
 extern GIZLANG_TLS int64_t gizlang_thrown_length;
-/* The running test's mark, time limit and failed soft expectations (format.c gizlang_test_mark, gizlang_test_soft_failed), which run_test reads. */
+/* The running test's mark, time limit and failed soft expectations (format.c gizlang_test_mark, gizlang_test_soft_failed), and the soft messages, which run_test reads. */
 extern GIZLANG_TLS int64_t gizlang_test_marked;
 extern GIZLANG_TLS int64_t gizlang_test_limit_ms;
 extern GIZLANG_TLS int64_t gizlang_test_soft;
+extern GIZLANG_TLS char *gizlang_test_soft_text;
+extern GIZLANG_TLS int64_t gizlang_test_soft_length;
 void *gizlang_live_snapshot(void);
 void *gizlang_live_pin(void);
 void gizlang_live_publish(void *publication);

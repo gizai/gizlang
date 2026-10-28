@@ -514,7 +514,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
-    gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;
+    gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
@@ -529,7 +529,10 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     alarm(0);
 #endif
     clock_gettime(CLOCK_MONOTONIC,&end);
-    fflush(stdout);fflush(stderr);dup2(saved_out,1);dup2(saved_err,2);close(saved_out);close(saved_err);
+    fflush(stdout);fflush(stderr);
+    /* The failed soft expectations follow what the test printed, in its output. */
+    if(gizlang_test_soft_length>0&&write(1,gizlang_test_soft_text,(size_t)gizlang_test_soft_length)){}
+    dup2(saved_out,1);dup2(saved_err,2);close(saved_out);close(saved_err);
     long long ms=(long long)(end.tv_sec-start.tv_sec)*1000+(end.tv_nsec-start.tv_nsec)/1000000;
     const char *name=test->name;long long fingerprint=(long long)test->fingerprint;
     /* `compile MILLISECONDS`, a tab and NAME: the time the test waited on kernel compiles, which its limit left out. */
