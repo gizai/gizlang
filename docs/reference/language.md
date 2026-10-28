@@ -1204,13 +1204,21 @@ it runs:
 
 ### `gizlang:openai`
 
-- `modelApi(sys)` is the client of a model behind an OpenAI-compatible API: `$AI_URL` (OpenRouter when it is unset),
-  `$AI_API_KEY` and `$AI_MODEL`.
-- `stream(api, model, effort, messages, tools, answer, options)` starts a streamed completion; `pieces` reads its
-  server-sent events as `Chunk`s (text, reasoning, tool call fragments, usage). `complete` gives the whole answer.
+- `modelApi(sys)` is the client of a model API: `$AI_URL` (OpenRouter when it is unset), `$AI_API_KEY`, `$AI_MODEL` and
+  `$AI_API`, its wire. A `Wire` is `chat` (chat completions), `responses` (OpenAI's Responses API), `anthropic`
+  (Anthropic's Messages API) or `gemini` (Gemini's streamGenerateContent). An API's address includes its version.
+- One request form, OpenAI's chat completions with OpenRouter's `reasoning` and `reasoning_details`, goes out on each
+  wire: `encode(wire, upstream, ask, asked)` is the request (its path, its wire's auth header, its body), and
+  `decoder(wire, model)` reads the wire's stream back as events of the chat form. A tool round sends the model's
+  reasoning back as `reasoning_details` (`reasoning.text` with Anthropic's signature, `reasoning.encrypted` for OpenAI's
+  encrypted reasoning and Gemini's thought signatures). A request that marks no part for Anthropic's prompt cache has
+  its last system block marked.
+- `stream(api, model, effort, messages, tools, answer, options)` starts a streamed completion as an `Answer`; `next`
+  reads its events as `Chunk`s (text, reasoning, tool call fragments, usage, the cost in nano-USD). `pieces` and
+  `complete` give the text. `send(pool, base, post, headers)` posts any `Post`; an answer other than 200 is its `Refusal`.
 - `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
-  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm/*`, `gizai:agent`
-  and the OpenAI server of `gizai:serve` use these types.
+  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm/*`, `gizai:agent`,
+  GizDesk's accounts and the OpenAI server of `gizai:serve` use these types, and GizStack's AI Gateway the wires.
 
 ### `gizlang:signin`
 
