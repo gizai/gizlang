@@ -87,7 +87,7 @@ the two cards side by side.
 
 <style>
   /* Only this screen's own layout: the two cards side by side when the page is wide enough. */
-  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); column-gap: calc(var(--spacing) * 4); }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: calc(var(--spacing) * 4); }
 </style>
 ```
 
@@ -142,7 +142,7 @@ inputs).
 | --- | --- | --- |
 | `ui-page` | `<main class="ui-page">` | A page of a surface: parts one under another, as wide as reads well. |
 | `ui-pagehead` | `<header>`: an `h1`, an optional `p`, then the actions | The actions go to the right; they wrap under the title when narrow. |
-| `ui-card` | `<section>`: an `h3`, then the content; `.in` pads it | A titled section. A table or a list in a card goes edge to edge. |
+| `ui-card` | `<section>`: an `h3`, then the content; `.in` pads it | A titled section. A table or a list in a card goes edge to edge. It has no outer margin: the page or the grid that holds it sets the gap. |
 | `ui-stats` | `<div>` of `<div><small>name</small><b>value</b><span>note</span></div>` | Figures in a row that wraps. |
 | `ui-tiles` | a list of `ui-tile` | Apps, agents, files. `--tile-min` sets the least width; `aria-selected` marks the chosen one. |
 | `ui-fold` | `<details class="ui-fold"><summary>` | A folded section; the mark turns when it opens. |
@@ -251,7 +251,7 @@ GizWeb's parts are in the cascade layer `components`, after `base`:
 | Tailwind utilities | `components` | One-off changes on one element. |
 | A rule outside a layer, a scoped `<style>` | all layers, whatever their specificity | The screen's own layout. |
 
-So a screen never raises a selector or writes `!important` to restyle a part. A plain `.cols .ui-card { margin: 0 }`
+So a screen never raises a selector or writes `!important` to restyle a part. A plain `.cols .ui-card { box-shadow: none }`
 in a page beats the part.
 
 ## A screen's own style
