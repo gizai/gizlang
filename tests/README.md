@@ -61,8 +61,9 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
 
 - A change of behavior comes with its test in this folder.
 - Never relax a check, a limit or a golden to make a failure pass.
-- A test takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`): a slower one fails
-  as `over` and stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
+- A test takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`) of both time and its own CPU time, so the
+  tests beside it do not make it fail; one that waits (a hang) has six times that. A slower one fails as `over` and
+  stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
   a tool or system end to end, not for many checks in one program.
 - The limit leaves out the time a test waits on a kernel compile (`gizlang:functions`, `runtime/functions.c`). A new
   kernel source compiles once per host, which is the compiler's time and not the test's. In a test runner these compiles
