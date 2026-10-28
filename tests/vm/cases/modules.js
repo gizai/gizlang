@@ -5,7 +5,7 @@ console.log(require('./modules/data.json'), require('./modules/plain.cjs')(4), r
 console.log(require('./modules/pkgs.cjs').report);
 console.log(require.resolve('./modules/a.cjs').endsWith('/modules/a.cjs'), require.main === module, typeof module.exports, this === module.exports);
 console.log(__filename.endsWith('/modules.js'), __dirname.endsWith('/cases'), module.id === __filename || module.id === '.');
-console.log(module.children.length > 0, Object.keys(require.cache).some((k) => k.endsWith('b.cjs')));
+console.log(module.children.length > 0, Object.keys(require.cache).some((k) => k.endsWith('b.cjs')), module.parent === null);
 for (const bad of ['./missing', 'no-such-package']) {
     try { require(bad); } catch (e) { console.log(e.code, e.message.split('\n')[0]); }
 }
