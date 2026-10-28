@@ -312,7 +312,7 @@ When no part fits, add one to GizWeb, not to your app.
 ## Review a screen
 
 - Each section, table, list, form and button is a part.
-- No raw color, size, radius or shadow; no inline `style=""`.
+- No raw color (the compiler checks it), size, radius or shadow; no inline `style=""`.
 - The screen's `<style>` holds only its layout, and each of its selectors reaches an element.
 - Each image, button and control has a name a screen reader says (the compiler checks it).
 - A pane's narrow layout is a container query.
