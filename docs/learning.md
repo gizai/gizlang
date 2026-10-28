@@ -166,7 +166,7 @@ function main(sys: System): i64 {
         sys,
         8080,
         Pages.shell(""),
-        Web.serving(),
+        Pages.serving(Pages.standalone),
         (own: System) => Pages.handler(site(), Pages.shell(""), Pages.standalone(own))
     );
 }
