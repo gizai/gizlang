@@ -953,10 +953,10 @@ and checks that `sdk_sources.giz` agrees with `sdk/package.json`.
 
 ### Result reuse
 
-- Only cases and test functions that the compiler certifies as pure can use a passing result
+- Only cases and tests that the compiler certifies as pure can use a passing result
   again. The reuse key includes the compiler, the runtime, the sources and the golden.
   Artifact reuse also includes the emitted IR and the link recipe.
-- Cases and test functions with effects run again.
+- Cases and tests with effects run again.
 - Every scenario suite (a folder of `tests/` with `run.giz`) runs on each selected run.
 - A repository read set does not prove that the environment, hardware, external services,
   cgroups or clocks are unchanged.

@@ -158,12 +158,12 @@ refused: over budget by 1
 
 ## Step 5: Tests
 
-A test is a function with a name that starts with `test`. It has no parameters and the result `void`.
+A test is vitest's `test("name", () => { ... })`, and `expect` checks a value, as in vitest.
 
-1. Add the import of `gizlang:test` as line 1 of `cart.giz`, and two test functions at the end. The file is now:
+1. Add the import of `vitest` as line 1 of `cart.giz`, and two tests at the end. The file is now:
 
    ```gizlang
-   import * as Test from "gizlang:test";
+   import {expect, test} from "vitest";
 
    type Item = { name: string; price: number; qty: number };
 
@@ -203,20 +203,15 @@ A test is a function with a name that starts with `test`. It has no parameters a
    report(items, 20);
    report(items, 10);
 
-   function testCartTotal(): void {
+   test("cart total", () => {
        const items: Item[] = [{ name: "pen", price: 3, qty: 4 }, { name: "pad", price: 5, qty: 1 }];
-       Test.equal(cartTotal(items), 17);
-   }
+       expect(cartTotal(items)).toBe(17);
+   });
 
-   function testCheckoutRefusesOverBudget(): void {
+   test("checkout refuses over budget", () => {
        const items: Item[] = [{ name: "pen", price: 3, qty: 2 }];
-       try {
-           checkout(items, 4);
-           Test.check(false);
-       } catch (e) {
-           Test.equal(e.message, "over budget by 2");
-       }
-   }
+       expect(() => checkout(items, 4)).toThrow("over budget by 2");
+   });
    ```
 
 2. Run the tests:
@@ -241,15 +236,18 @@ To see a failure, change `17` to `18` and run the tests:
 
 ```text
 ✗ cart.giz  1 failed, 1 passed
-  ✗ testCartTotal  R004
-    gizlang: R004 assertion failed
-        at equal (gizlang:test) (actual = 17, expected = 18)
-        at testCartTotal (cart.giz:43)
-    gizlang: replay: function testReplayEqual(): void { equal(17.0, 18.0); }
+  ✗ cart total  R004
+    gizlang: R004 thrown expected 17 to be 18 // Object.is equality
+
+    - Expected
+    + Received
+
+    - 18
+    + 17
+        at cart total (cart.giz:43)
 ```
 
-- The failure shows the actual and expected values, and the line of the test.
-- The `replay` line is a test that repeats the failed call.
+- The failure shows the expected and received values, as vitest does, and the line of the test.
 - The command exits with status 1.
 
 Change `18` back to `17`.
@@ -323,7 +321,7 @@ function main(): void {
 gizlang: R003 integer overflow or conversion
     at double (main.giz:2) (x = 9223372036854775807)
     at main (main.giz:5)
-gizlang: replay: function testReplayDouble(): void { double(9223372036854775807); }
+gizlang: replay: test("replay double", () => { double(9223372036854775807); });
 runtime R003
 ```
 
@@ -770,15 +768,15 @@ giz main.giz
 `geometry.test.giz`:
 
 ```typescript gizlang title="geometry.test.giz"
+import {expect, test} from "vitest";
 import {Point, distance} from "./geometry.giz";
-import * as Test from "gizlang:test";
 
-function testDistance(): void {
+test("distance", () => {
     const a: Point = { x: 1, y: 1 };
     const b: Point = { x: 4, y: 5 };
-    Test.equal(distance(a, b), 7);
-    Test.equal(distance(b, a), 7);
-}
+    expect(distance(a, b)).toBe(7);
+    expect(distance(b, a)).toBe(7);
+});
 ```
 
 ```sh

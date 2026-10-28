@@ -9,7 +9,7 @@ shape. Thus you do not need to add a new test to a list.
 | Kind | Shape | What it checks |
 |---|---|---|
 | Golden case | `X.giz`, a package folder `X/` or `X.gizgraph`, beside `X.expected` | What the language accepts, rejects and prints. The `.expected` file contains `ok`, `error CODE`, the output, or `runtime RNNN`. The canonical projection of a `.giz` case must also be a fixed point that prints the same output at -O2. |
-| Test file | `NAME.test.giz` | Test functions, `function testName(): void`, that assert with `gizlang:test`. A failed assertion shows its values and a replay. Only a test that the compiler certifies as pure can use a passing meaning hash again. Tests with effects run again. |
+| Test file | `NAME.test.giz` | vitest tests, `test("name", () => { ... })`, that check values with `expect`. A failed expectation shows why, with a diff. Only a test that the compiler certifies as pure can use a passing meaning hash again. Tests with effects run again. |
 | Scenario suite | A folder with `run.giz` | A tool or system from end to end. A failure ends it with `sys.exit(1)`, `Suite.fail` or a non-zero result of `main` (its exit status). It passes when it exits with 0. A pass is reused while every input it observed is unchanged: the runner as built, each library unit it loads, each file it read, listed or inspected and each variable it read (the runtime notes them, `GIZLANG_INPUTS`). A Gizlang program a suite starts notes its inputs too, and clang and lld count by their files; a run that started any other program (sh, git, node), connected past its own listeners, resolved a name, or wrote a file it had read, always runs again, and every suite runs at least once a UTC day. Suites share `tools/harness.giz`. The other files of a suite are its fixtures. |
 
 ## Folders
@@ -61,7 +61,7 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
 
 - A change of behavior comes with its test in this folder.
 - Never relax a check, a limit or a golden to make a failure pass.
-- A test function takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`): a slower one fails
+- A test takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`): a slower one fails
   as `over` and stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
   a tool or system end to end, not for many checks in one program.
 - The limit leaves out the time a test waits on a kernel compile (`gizlang:functions`, `runtime/functions.c`). A new
