@@ -839,7 +839,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   subnormal rounding and signed zeros. It does not make an intermediate `pow(2, exponent)`.
 - The binary64 layout constants (`F64_EPSILON`, `F64_FRACTION_BITS`, ...) and `addCompensated`, a compensated sum that
   refuses a term that is not finite.
-- `gizlang:stats` has the sample statistics and the streaming ones that the SQL aggregates merge: Welford and Chan
+- `gizlang:stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
 - `gizlang:random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
