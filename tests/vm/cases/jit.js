@@ -66,3 +66,13 @@ function rem(xs) { const out = []; for (let i = 0; i < xs.length; i++) { out.pus
 const ints = [];
 for (let i = 0; i < 3000; i++) { ints.push(i); }
 console.log(rem(ints.concat([49 / 7 * 9, -0, 2.5, 2 ** 50, NaN, 14 / 2, -(2 ** 47)])));
+// A key that objects of several maps lack reads undefined, until their prototype gains it.
+class Opt {}
+function opt(keys) { const o = new Opt(); for (const k of keys) { o[k] = 2; } return o; }
+const opts = [opt(["a"]), opt(["b"]), opt(["c", "d"]), opt(["dot", "e"])];
+function dots(n) { let s = 0; for (let i = 0; i < n; i++) { const d = opts[i % 4].dot; s += d === undefined ? 0 : d; } return s; }
+console.log(dots(3000));
+Opt.prototype.dot = 1;
+console.log(dots(3000));
+delete Opt.prototype.dot;
+console.log(dots(3000));
