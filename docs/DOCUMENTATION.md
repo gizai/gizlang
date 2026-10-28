@@ -29,6 +29,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | GHTML syntax | [`reference/ghtml.md`](reference/ghtml.md) | [`guides/web.md`](guides/web.md), [`internals/web.md`](internals/web.md) |
 | Web application workflow | [`guides/web.md`](guides/web.md) | [`internals/web.md`](internals/web.md) |
+| Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`web/components/README.md`](https://github.com/gizai/gizlang/blob/main/web/components/README.md), [`reference/ghtml.md`](reference/ghtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
 | GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
