@@ -267,6 +267,10 @@ and every key is published).
 - `oidcToken(sys, db, issuer, req, now)` answers the token request: the `authorization_code` or the
   `refresh_token` grant. A public client (`secretDigest` "") sends no secret; every client uses PKCE.
 - `oidcUserinfo(db, token, now)` reads the claims of an access token from `oidcToken`.
+- `Oidc.register(sys, db, body, now)` registers a public client from a dynamic client registration
+  request (RFC 7591), as an MCP client does: its name and redirect addresses (HTTPS, or HTTP to this
+  computer). It answers the registration; the client then uses PKCE and sends no secret. A registered
+  client needs no `openid` scope. The discovery document names `/oauth/register`.
 
 ## Carried sessions
 
