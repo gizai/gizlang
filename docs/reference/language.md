@@ -1222,8 +1222,9 @@ it runs:
 
 ### `gizlang:signin`
 
-- The giz.ai sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
-  `gizApi(sys, base, pool)` the model API of the signed-in account, and `signedIn(sys)` whether there is one.
+- The Giz sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
+  `gizstackApi(sys, pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
+  `signedIn(sys)` whether there is one.
 
 ### `gizlang:mail`
 
