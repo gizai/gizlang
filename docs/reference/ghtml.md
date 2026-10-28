@@ -70,8 +70,11 @@ A file has at most one `<script>`, before the markup. Its statements are:
 | `const d = expr;` | Derived when `expr` uses a name of the page (it is computed again in each render), else a module constant. |
 | `function f(…) { … }` | A function. One that assigns state or writes a table is an *action*: see §4. |
 
-Any other statement is an error that says it belongs in a function. A component and a layout keep no state, table or event:
-the page keeps them and passes props. `me`, `params`, `request` and `error` are names that a route file has.
+Any other statement is an error that says it belongs in a function. A component keeps no state, table or event: the page keeps
+them and passes props. A layout keeps its own, beside its page's in the one form `#_g` (an app shell: a conversation beside every
+page). Its state names differ from its pages' names. Its events run after the page has rendered, so a part of the page that
+reads a table the event wrote shows the change with the live update. `me`, `params`, `request`, `locale` and `error` are names that a
+route file has; an action function reads them too (the address a message was written at).
 
 ## 3. Markup
 
@@ -95,7 +98,8 @@ new page, and the kernel morphs it in. Without JavaScript the same page is a pla
   function name or statements separated by `;`. A button inside an `each` knows its row.
 - A function that assigns state or writes a table (or calls one) gets the names it uses as extra parameters and returns nothing.
   A table write returns a reason when the Gate or the model refuses; the function stops there and the page answers 422.
-  The writes of one action are one transaction: a refused write undoes the writes before it too.
+  The writes of one action are one transaction: a refused write undoes the writes before it too. A request that only sends
+  state (no action, no field of a row) only reads, outside a transaction.
 - `value` or `checked` on an `input`, `select` or `textarea` is two-way when it is a state name (`value={filter}`) or a field of
   the row of an `each` over a table (`checked={t.done}`, needs `key`). Such a control is named by the page; it has no `name`.
   A state is sent on change; a field is written to its row on change, through the same Gate as an action.
