@@ -42,7 +42,7 @@ Use the page that matches your immediate goal. The navigation follows the same s
 | System and tools | [System](internals/system.md), [tools](internals/tools.md), [memory](internals/memory.md) |
 | Web and database | [Web](internals/web.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
 | Storage and compute | [Storage](internals/storage.md), [compute](internals/compute.md) |
-| Measurement | [Performance rules](internals/performance.md), [benchmark record](operations/benchmarks.md) |
+| Measurement | [Performance rules](internals/performance.md), [benchmark record](operations/benchmarks.md), [data safety](operations/data-safety.md) |
 
 ## Documentation rules
 
