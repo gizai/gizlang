@@ -294,7 +294,7 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | `SignIn` | An email (and a password, when `password` is on), an optional link button, and the providers | `action`, `linkAction` |
 | `Account` | The name, the address and whether it is verified | a rename, a reset (when `resetAction` is set), a sign-out |
 | `Members` | The members of a team with their roles; for a manager, the change, the removal and an invitation | `changeAction`, `removeAction`, `inviteAction` |
-| `TeamSwitcher` | The current team and a menu of the teams, folded with `<details>` | none (links) |
+| `Menu` | The teams to switch to: `label` is the current team, `links` the teams and `current` the href of the team in the page | none (links) |
 | `Tokens` | The API tokens, and the fresh one once | `createAction`, `revokeAction` |
 | `Devices` | The open devices, with a revoke for each other device and a sign-out of all | `revokeAction`, `signOutAction` |
 
