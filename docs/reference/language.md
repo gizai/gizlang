@@ -575,6 +575,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 | `push(v, x)` | `v` with `x` added at the end. For bytes, `x` is a `u64` byte (R003 above 255). |
 | `filled(n, x)` | A new Vec of `n` copies of a scalar `x` (R001 for `n < 0`), set as one block fill. Where `bytes` are expected, it gives `n` copies of the byte `x`: `let out: bytes = filled(n, 0u)`, then write by index, as C writes a buffer. A zero `x` costs only the pages that the program uses. |
 | `with_capacity(n, x)` | An empty Vec of the type of the scalar `x` with room for `n` cells (R001 for `n < 0`): `n` pushes, or appends of `n` cells in all, never grow it. Where a narrower Vec is expected, it gives that Vec: `let codes: Vec<u32> = with_capacity(n, 0u)`. |
+| `v.length = k` | `v` cut to its first `k` cells, as TypeScript shortens an array (R001 unless `0 <= k <= v.length`: a Vec has no holes). A local or a field that no one else shares keeps its buffer and capacity, so a bound reserved with `with_capacity` is shortened without a copy; a shared one gets a copy of the cells it keeps. |
 | `a + b`, `a += b` on Vecs | A Vec of the cells of `a` then of `b`, for a Vec whose cells hold no buffer (numbers, bools, records of them). One memcpy of `b`; `a += b` on a local or a field appends in place when no one shares `a`. A list literal on the right takes the type of `a`. |
 | `mul_high(a, b)` | The high 64 bits of the 128-bit product of two `u64` values. With `wrapping_mul`, this gives the whole product. |
 | `f64_bits(x)`, `f64_from_bits(u)` | The IEEE bits of an `f64` as a `u64`, and back. |
