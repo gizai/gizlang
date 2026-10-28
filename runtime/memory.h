@@ -138,7 +138,8 @@ uint64_t gizlang_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes)
 /* Their bodies, which memory.c and wasm.c define them with, where the block allocator inlines: one call each. */
 static inline uint64_t gizlang_buffer_take_in(int64_t *context, uint64_t bytes, int32_t zeroed) {
     if (bytes >= (UINT64_C(1) << 62)) return 0;
-    uint64_t total = bytes + 16;
+    /* The block's own size is charged: a large one is rounded to its grid (gizlang_block_size). */
+    uint64_t total = gizlang_block_size(bytes + 16);
     while ((int64_t)total > context[4]) if (!gizlang_memory_more(context, (int64_t)total)) return 0;
     int64_t *block = zeroed ? gizlang_block_take_zeroed(&total) : gizlang_block_take(&total);
     if (!block) return 0;
