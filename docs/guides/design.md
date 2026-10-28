@@ -159,6 +159,7 @@ inputs).
 | `ui-badge` | `<span class="ui-badge" data-s="live">` | A state: a dot and a word. `data-s` is `live`, `building`, `failed`, `new`, `preview`, `rejected` or `replaced`. |
 | `ui-chip` | the `Chip` component, `tone` `ok`, `warn` or `bad` | A short tag with a tone. |
 | `ui-tag` | `<span class="ui-tag">` | A plain label beside a name. A state with a meaning is a badge. |
+| meter | `<progress max="100" value={n} aria-label="Used">` | How much of a whole is done or used. A page sets only its width. |
 | `ui-output` | head with `data-s="ok"` or `"failed"`, `h3` and `pre` panes | The output of a run. An empty `pre` shows its `data-empty` text. |
 | Region | the `Region` component, a `Load` value | Loading, empty, failed and ready, with the same markup everywhere ([data states](https://github.com/gizai/gizlang/blob/main/web/components/README.md#data-states)). |
 
@@ -312,7 +313,7 @@ When no part fits, add one to GizWeb, not to your app.
 ## Review a screen
 
 - Each section, table, list, form and button is a part.
-- No raw color (the compiler checks it), size, radius or shadow; no inline `style=""`.
+- No raw color, size, radius or shadow. A `style=""` holds only custom properties. The compiler checks colors and `style`.
 - The screen's `<style>` holds only its layout, and each of its selectors reaches an element.
 - Each image, button and control has a name a screen reader says (the compiler checks it).
 - A pane's narrow layout is a container query.

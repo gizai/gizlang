@@ -94,6 +94,8 @@ route file has; an action function reads them too (the address a message was wri
   submit button and a control inside a component (which may draw its label) need none.
 - A color in a `<style>` is a theme token: a rule that writes `#ccc` or `rgb(...)` itself (a custom property too) is an
   error with its line. A `color-mix()` of tokens is a tint, not a new color.
+- A `style` attribute only passes values to the `<style>`, as custom properties: ``style={`--fill: ${n}%`}`` for
+  `width: var(--fill)`. A declaration that is not `--name` is an error with its line.
 
 ## 4. Events, state and binding
 
