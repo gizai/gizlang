@@ -196,7 +196,9 @@ The compiler applies these alias rules:
 ### Modules and packages
 
 - Imports can be named, default or namespace imports, with aliases. Re-exports can be named,
-  star or `export * as`.
+  star or `export * as`. A module exports a name it imports by listing it: `import {f} from "./m.giz";
+  export {f};` (it uses f and exports it).
+
 - A namespace is a static binding. It is not a value.
 - A call `x.m()` finds a receiver function only in the modules that the file imports, directly or
   through them. `import {} from "./more.giz";` imports a module only for its receiver functions,
