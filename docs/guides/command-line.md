@@ -302,12 +302,27 @@ describe("lists", () => {
 });
 ```
 
-- `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` group. `.skip` leaves
-  one out. A group holds tests and groups only.
-- `expect(actual)` takes `toBe`, `toEqual`, `toStrictEqual`, `toHaveLength`, `toContain`, `toMatch` (a part of a
-  string), `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
-  `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeUndefined`, `toBeNull` and `toBeDefined`, each also after `.not`. Each is
-  the assertion of `gizlang:test` that says the same, so a failure shows the values.
+- `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` (or `suite`) group.
+  The name `giz test` shows is the groups' names and the test's, joined by ` > `, as vitest shows it.
+- A group holds tests, groups, hooks and statements its tests share (`let db = open();`). The hooks `beforeAll`,
+  `beforeEach`, `afterEach` and `afterAll` run at the top of a file or in a group. The before hooks run from the
+  outermost group; the after hooks run from the innermost, also after a `return`.
+- Each test runs in its own World, in parallel with the others. So a test never sees what another test changed, and
+  `beforeAll` and the shared statements run again for each test, as `beforeEach` does. A failed expectation ends the
+  World at once: the after hooks of that test do not run.
+- `.each(rows)` declares one test (or group) for each row. A row that is an array gives the arguments; other rows
+  give the first argument. `.for(rows)` gives each row as the first argument. A name formats its row as vitest does:
+  `%s`, `%d`, `%i`, `%f`, `%j`, `%o` take the next argument, `%#` is the row's index, `%%` a `%`, and `$name` a
+  field of an object row. The rows are written in place.
+- `.skip`, `.todo` (with no function too), `.only`, `.fails` (passes when it fails), `.skipIf(condition)`,
+  `.runIf(condition)`, a time limit (`test(name, fn, ms)`, or `{ timeout: ms }` before the function), and options
+  `{ skip: true }`, `{ todo: true }`, `{ fails: true }`, `{ only: true }`. `.concurrent`, `.sequential` and `.shuffle`
+  change nothing: the tests always run at once. A test takes at most 10 s unless it sets its own limit.
+- `expect(actual)` takes `toBe`, `toEqual`, `toStrictEqual`, `toHaveLength`, `toContain`, `toContainEqual`,
+  `toMatch`, `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
+  `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeNaN`, `toBeUndefined`, `toBeNull`, `toBeDefined`, `toBeOneOf`,
+  `toSatisfy`, `toThrow` and `toThrowError`, each also after `.not`. `fail(message)` fails the test. A failure says
+  why, as vitest does (`expected 3 to be 4`), with a diff of the two values (`gizlang:inspect` writes them).
 
 Run the tests of one file:
 

@@ -309,8 +309,8 @@ declarations stay the module's, which its functions read. A file with `function 
 `function Order.total(self: Order): i64` and call it as `o.total()`. The compiler infers effects.
 
 **Tests** are vitest's: `import {test, expect} from "vitest"` (or `"bun:test"`) is gizlang:test, `test("name", () =>
-{ ... })` (or `it`, in `describe` groups) at the top of a `*.test.giz` file declares a test, and `expect(a).toBe(b)` and
-the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)). A function
+{ ... })` (or `it`, in `describe` groups, with hooks, `.each` rows and modifiers) at the top of a `*.test.giz` file
+declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)). A function
 `testName(): void` is a test too. `giz test FILE` runs them.
 
 **Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
