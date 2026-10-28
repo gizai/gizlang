@@ -158,12 +158,12 @@ refused: over budget by 1
 
 ## Step 5: Tests
 
-A test is vitest's `test("name", () => { ... })`, and `expect` checks a value, as in vitest.
+A test is `test("name", () => { ... })` of `gizlang:test`, and `expect` checks a value, as in vitest.
 
-1. Add the import of `vitest` as line 1 of `cart.giz`, and two tests at the end. The file is now:
+1. Add the import of `gizlang:test` as line 1 of `cart.giz`, and two tests at the end. The file is now:
 
    ```gizlang
-   import {expect, test} from "vitest";
+   import {expect, test} from "gizlang:test";
 
    type Item = { name: string; price: number; qty: number };
 
@@ -768,7 +768,7 @@ giz main.giz
 `geometry.test.giz`:
 
 ```typescript gizlang title="geometry.test.giz"
-import {expect, test} from "vitest";
+import {expect, test} from "gizlang:test";
 import {Point, distance} from "./geometry.giz";
 
 test("distance", () => {
