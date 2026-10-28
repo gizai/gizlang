@@ -374,6 +374,10 @@ test:
 - `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
   matches, as vitest does: a name is its `describe` labels and its own label, joined by spaces. The others count as
   skipped.
+- `expect(value).toMatchSnapshot(hint?)` keeps the value in `__snapshots__/FILE.snap` beside the test file, in
+  vitest's format. A run compares the value with the kept one and fails on a difference. A new snapshot is written,
+  except in CI (when `CI` is set). `giz test -u` (`--update`) replaces the snapshots that differ and drops the ones that no
+  test takes. A test with a snapshot always runs: it is never cached.
 - In a terminal, the marks are in color and each file shows its time.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
   and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
