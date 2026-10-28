@@ -15,6 +15,9 @@ your change needs.
   parallel module, a second way or a local copy of a general helper (search first).
 - **One path.** One job has one path: one store, one protocol, one wait, one auth check. A change that adds a path
   removes the old one in the same change. A change that leaves two paths does not land.
+- **One design system.** A screen is a `.ghtml` template of GizWeb's parts (`web/components/`) and tokens (`web/theme/`).
+  A product's stylesheet holds only its own layout: no copy of a part, no raw color or size, no inline style. Add a
+  missing part to GizWeb.
 - **No dead or needless code.** Delete what nothing uses, and code, docs or tests that repeat another place. Never add
   generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
