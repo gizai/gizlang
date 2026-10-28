@@ -683,8 +683,8 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
 ### `gizlang:core`
 
 - `Result`, `Option`, `valueOr` and `unwrap`. `r.valueOr(y)` gives the value of the `Result` `r`, or `y`. `unwrap`
-  gives the value, or fault R004. `x ?? y` gives the value of
-  the `Option` `x`, or `y`, which runs only when `x` is none.
+  gives the value, or fault R004 that says the error as an uncaught throw does (a string, or an Error's message).
+  `x ?? y` gives the value of the `Option` `x`, or `y`, which runs only when `x` is none.
 - `assert(false)` ends a path, as `return` does.
 
 ### `gizlang:text`
