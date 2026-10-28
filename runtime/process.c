@@ -514,7 +514,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
-    gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;
+    gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;gizlang_test_snapshots_length=0;
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
@@ -538,6 +538,13 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     /* `compile MILLISECONDS`, a tab and NAME: the time the test waited on kernel compiles, which its limit left out. */
     const long long compiled=(long long)((gizlang_function_compile_ns()-compiled_before)/1000000);
     if(compiled>0)fprintf(out,"compile %lld\t%s\n",compiled,name);
+    /* `snapshot`, a tab, NAME, a tab, and a toMatchSnapshot's hint and value, escaped (format.c gizlang_test_snapshot). */
+    for(int64_t at=0;at<gizlang_test_snapshots_length;){
+        const char *line=gizlang_test_snapshots+at;
+        const char *end=memchr(line,'\n',(size_t)(gizlang_test_snapshots_length-at));
+        fprintf(out,"snapshot\t%s\t%.*s\n",name,(int)(end-line),line);
+        at=end-gizlang_test_snapshots+1;
+    }
     const int64_t marked=gizlang_test_marked;
     if(marked==1||marked==2){fprintf(out,"%s %lld 0\t%s\n",marked==1?"skip":"todo",fingerprint,name);return 0;}
     const int passed=!status&&result&&!leaked&&!gizlang_test_soft;

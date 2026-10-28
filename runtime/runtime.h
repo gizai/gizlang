@@ -95,6 +95,9 @@ extern GIZLANG_TLS int64_t gizlang_test_limit_ms;
 extern GIZLANG_TLS int64_t gizlang_test_soft;
 extern GIZLANG_TLS char *gizlang_test_soft_text;
 extern GIZLANG_TLS int64_t gizlang_test_soft_length;
+/* The running test's toMatchSnapshot values, one escaped line each (format.c gizlang_test_snapshot), which run_test reports. */
+extern GIZLANG_TLS char *gizlang_test_snapshots;
+extern GIZLANG_TLS int64_t gizlang_test_snapshots_length;
 void *gizlang_live_snapshot(void);
 void *gizlang_live_pin(void);
 void gizlang_live_publish(void *publication);
