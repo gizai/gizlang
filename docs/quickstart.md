@@ -17,8 +17,9 @@ giz init hello
 
 The npm package is the command line of giz.ai and GizStack (`giz`, with your account's commands; its source is
 `tools/cli/npm`) and holds no toolchain. The first Gizlang command, such as `giz init`, downloads the native toolchain
-for your system into `~/.giz` (about 190 MB to download, about 1.2 GB installed) and checks its SHA-256 and its
-release signature (Ed25519) before it uses it. Later commands start at once. Scripts and editors can run `~/.giz/bin/giz` itself (the VS Code extension
+for your system into `~/.giz` (about 45 MB to download, about 245 MB installed) and checks its SHA-256 and its
+release signature (Ed25519) before it uses it. The first build of native code downloads the compiler and libraries it
+needs once (about 125 MB, 670 MB unpacked), and the first Python program CPython (about 56 MB unpacked). Later commands start at once. Scripts and editors can run `~/.giz/bin/giz` itself (the VS Code extension
 does). No administrator account and no other build tools are necessary.
 
 If npm answers `EACCES` (Node from apt installs global packages as root), give npm a folder of your own once:
