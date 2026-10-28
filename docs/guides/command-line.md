@@ -371,6 +371,9 @@ test:
 
 - `giz test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
   test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
+- `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
+  matches, as vitest does: a name is its `describe` labels and its own label, joined by spaces. The others count as
+  skipped.
 - In a terminal, the marks are in color and each file shows its time.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
   and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
