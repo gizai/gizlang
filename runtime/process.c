@@ -514,7 +514,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
-    gizlang_test_marked=0;gizlang_test_limit_ms=0;
+    gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
@@ -537,7 +537,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     if(compiled>0)fprintf(out,"compile %lld\t%s\n",compiled,name);
     const int64_t marked=gizlang_test_marked;
     if(marked==1||marked==2){fprintf(out,"%s %lld 0\t%s\n",marked==1?"skip":"todo",fingerprint,name);return 0;}
-    const int passed=!status&&result&&!leaked;
+    const int passed=!status&&result&&!leaked&&!gizlang_test_soft;
     if(marked==3){
         if(!passed){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
         fprintf(out,"fail %lld %lld passed, but it is marked to fail\t%s\n",fingerprint,ms,name);return 1;
@@ -545,7 +545,8 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     if(passed){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
     if(status)fprintf(out,"fail %lld %lld R%03d\t%s\n",fingerprint,ms,status,name);
     else if(!result)fprintf(out,"fail %lld %lld false\t%s\n",fingerprint,ms,name);
-    else fprintf(out,"fail %lld %lld leaked %lld\t%s\n",fingerprint,ms,(long long)leaked,name);
+    else if(leaked)fprintf(out,"fail %lld %lld leaked %lld\t%s\n",fingerprint,ms,(long long)leaked,name);
+    else fprintf(out,"fail %lld %lld %lld soft expectations failed\t%s\n",fingerprint,ms,(long long)gizlang_test_soft,name);
     lseek(caught,0,SEEK_SET);FILE *text=fdopen(dup(caught),"r");char line[4096];int start_of_line=1;
     while(text&&fgets(line,sizeof line,text)){fprintf(out,"%s%s",start_of_line?"| ":"",line);start_of_line=strchr(line,'\n')!=NULL;}
     if(!start_of_line)fputc('\n',out);
