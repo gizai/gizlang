@@ -186,9 +186,10 @@ statuses and a JSON reason. A call must be `application/json`, so a form on anot
 
 ## 6. Style
 
-`<style>` is scoped: the elements of the file get a class `g-HASH`, and the module exports the scoped CSS as `style`. An element A scoped rule whose tag, class or id no word of the file names reaches no element: it is an error, so a renamed class or a
-child's element without `:global` shows at `giz check`.
+`<style>` is scoped: the elements of the file get a class `g-HASH`, and the module exports the scoped CSS as `style`. An element
 that a component writes does not get the class, so a rule reaches it with `:global(SELECTOR)`: `.bar > :global(.ui-menu)`.
+A scoped rule whose tag, class or id no word of the file names reaches no element. It is an error, so `giz check` shows a
+renamed class, or an element of a child written without `:global`.
 
 **Tailwind v4.** `web/tailwind.giz` runs the official standalone compiler (no Node) over the files of the site and writes the style sheet of only the
 classes they use. The version is pinned in the module with the SHA-256 of each platform's executable: it is fetched once into
