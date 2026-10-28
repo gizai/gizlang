@@ -20,3 +20,8 @@ console.log(Object.hasOwn(globalThis, 'createdStrictGlobal'));
 globalThis.explicitStrictGlobal = 4;
 console.log(explicitStrictGlobal);
 delete globalThis.explicitStrictGlobal;
+// The global object inherits Object.prototype: its methods are bare names in every tier (eslint-utils lists one).
+function inherited() { return typeof isPrototypeOf + ' ' + hasOwnProperty.call({a: 1}, 'a'); }
+let seen = '';
+for (let i = 0; i < 20; i++) seen = inherited();
+console.log(seen, isPrototypeOf === Object.prototype.isPrototypeOf);
