@@ -88,6 +88,10 @@ route file has; an action function reads them too (the address a message was wri
 - `<meta>` and `<link>` tags in a page or a layout go to the head of the document, once each (`name`, `property` or `http-equiv` is the key; the innermost page wins), and the kernel swaps them when it opens another page.
 - `<title>` in a page is the title of the document, once, with the page's values (`<title>Todos ({n} open)</title>`); without it the first `<h1>` is the title.
 - Not ghtml, each with a message that names the line: `{#if}` blocks, `bind:`, `use:`, `$props()`, `$state()`, `$effect`.
+- A screen reader must find a name for each element a person uses. It is an error, with the line, when an `<img>` has no `alt`
+  (`alt=""` for an image that only decorates), when a `<button>` has no text or `aria-label`, or when an `<input>`, `<select>`
+  or `<textarea>` is not in a `<label>`, has no `<label for>` and no `aria-label`. A hidden element, a hidden input, a
+  submit button and a control inside a component (which may draw its label) need none.
 
 ## 4. Events, state and binding
 
