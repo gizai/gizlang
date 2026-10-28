@@ -903,6 +903,8 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
   becomes U+FFFD.
 - The parser copies each unescaped string one time and decodes escaped runs in slices. It
   indexes wide objects with cached key hashes. Numbers stay `f64`, also integers above 2^53.
+- `j.with(key, value)` gives a copy of the object with the field set, in its place or last; `j.without(key)` gives a
+  copy without it.
 
 `reader(text)` keeps the input without a copy and gives a `JsonReader`:
 
