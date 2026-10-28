@@ -1604,6 +1604,27 @@ vitest does, with a diff of the two values and the line of the test:
         at adds (app.test.giz:12)
 ```
 
+`expect.soft(actual)` says a failure and lets the test go on; the test fails at its end. `expect.fail(message)` fails
+it at once.
+
+### Mocks and fake timers
+
+`vi`, imported from `vitest`, makes mocks and fakes the timers, as vitest does:
+
+- `vi.fn((a: i64, b: i64): i64 => a + b)` is a function of the arrow's type that runs it and records each call;
+  `vi.fn()` is a mock of no parameters that does nothing. A mock goes wherever its function type is expected. The
+  arrow names the parameters and their types, so a mock of parameters takes its arrow. It may take at most four.
+  An arrow that returns nothing has a block body (`vi.fn((x: string) => { log(x); })`): the parser picks the mock by
+  it, before any type is known.
+- `toHaveBeenCalled`, `toHaveBeenCalledTimes(n)`, `toHaveBeenCalledOnce`, `toHaveBeenCalledWith(...)`,
+  `toHaveBeenLastCalledWith(...)` and `toHaveBeenNthCalledWith(n, ...)` check a mock's calls. Arguments compare as
+  `inspect` shows them. `vi.clearAllMocks()` makes every mock forget its calls.
+- `vi.useFakeTimers()` gives setTimeout and setInterval a fake clock. Only `vi.advanceTimersByTime(ms)`,
+  `vi.runOnlyPendingTimers()` and `vi.runAllTimers()` move it, and they run each timer that comes due, in order.
+  `vi.getTimerCount()` counts the timers left, and `vi.useRealTimers()` ends the fake.
+- A method is a function of its type, not a property of an object, so `vi.spyOn` has nothing to replace. Pass a
+  mock where the code takes a function.
+
 ### Property tests
 
 `forAll(seed, runs, generate, smaller, holds, failing)` tests a property on generated inputs.
