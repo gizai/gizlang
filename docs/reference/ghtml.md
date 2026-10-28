@@ -136,7 +136,8 @@ the grants allow. `tbl.rows()` is every row (`each={t of todos}`), `tbl.length` 
 
 `tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into SQL with typed
 parameters; the page values enter as parameters, never as text. A condition has `row.field` compared with a value of the page
-(`===`, `!==`, `<`, `<=`, `>`, `>=`), `&&`, `||`, `!`, a boolean field, and `row.field.includes(v)`, `.startsWith(v)`, `.endsWith(v)`.
+(`===`, `!==`, `<`, `<=`, `>`, `>=`), `&&`, `||`, `!`, a boolean field, and `row.field.includes(v)`, `.startsWith(v)`, `.endsWith(v)`, and `row.field.matches(v)` for a `@Model.Search` field: a
+typeahead `match` (prefixes, typos, Hangul initials, the other keyboard layout), best first unless the `where` has an `order`.
 Anything else is a build error that names the line; a silent scan of rows in memory is a slow path nobody sees.
 
 A table is live: the page carries `data-sub`, the page's live channel (one WebSocket at `/_s`) follows the table, and a change by anyone reaches
