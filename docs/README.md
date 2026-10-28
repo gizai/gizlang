@@ -23,7 +23,7 @@ Use the page that matches your immediate goal. The navigation follows the same s
 | Your task | Guides |
 | --- | --- |
 | Write and develop native programs | [Language](guides/language.md), [command line and editors](guides/command-line.md), [packages](guides/packages.md) |
-| Build a web application | [GizWeb](guides/web.md), [accounts and sign-in](guides/auth.md) |
+| Build a web application | [GizWeb](guides/web.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md) |
 | Store files, objects or volumes | [GizFS](guides/storage.md), [operate a storage range](guides/storage-range.md) |

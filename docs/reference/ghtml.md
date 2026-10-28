@@ -206,7 +206,7 @@ function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")],
 
 /** Serves the site on port 8080, with the style sheet of the Tailwind classes that its files use. */
 export function serve(sys: System, brand: string): i64 {
-    const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("brand", brand)]), true)!;   // DTCG JSON -> @theme
+    const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), true)!;   // the default theme and the brand: @theme
     const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
     return Web.listen(sys, 8080, Pages.shell(css), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
 }
@@ -218,19 +218,8 @@ export function serve(sys: System, brand: string): i64 {
   `<style>` of a component beats a utility. `Pages.shell("")` is the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
-**Design tokens.** `web/tokens.giz` reads tokens in the DTCG format and writes CSS custom properties: `color.brand.500` is `--color-brand-500`, so under
-Tailwind it gives `bg-brand-500`; an alias `{color.brand.500}` is `var(--color-brand-500)`. With Tailwind the base theme is its `@theme`, else `:root`.
-A second file replaces tokens: `dark` applies by the colour scheme and by `data-theme="dark"`, any other name (a brand, a tenant) by
-`data-theme="NAME"`. A token that an overlay names and the base does not, a value of the wrong shape and JSON that does not parse are errors that name the
-file and the token.
-
-**The default theme.** `web/theme/base.json` and its `dark.json` overlay (`Web.uiTheme()`) are the tokens of the built-in components: colors
-(`bg`, `surface`, `hover`, `fg`, `muted`, `line`, `line-strong`, `accent`, `on-accent`, `link` and the four states), `font`, `text` (11 to 28 px),
-`radius`, `shadow`, `spacing` (4 px) and `control.h` (32 px). `ui.css` uses only these, so a site restyles every component with an overlay of a few
-tokens and never copies a rule. `Web.uiStyle()` is the theme as `:root` and the components; with Tailwind, the theme goes into `@theme` and
-`Pages.shell(css)` adds the components alone (`Web.uiComponents()`). The components are the cascade layer `components`, after `base`:
-a page's own rules outside a layer win over them whatever their specificity, so a page never raises a selector or writes
-`!important` to restyle a part, and a page's element defaults (`a`, `svg`, `button`) go in `@layer base`, under the components.
+**Design tokens and themes.** The parts, the tokens (`web/theme/`), brand and tenant themes, and the cascade layers are in
+[Design screens with GizWeb](../guides/design.md).
 
 ## 7. Pages: a folder of files is a site
 
