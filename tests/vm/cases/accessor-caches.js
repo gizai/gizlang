@@ -47,3 +47,9 @@ const texts = ["abc", "", "été", "a😀b", [1, 2, 3, 4], "x".repeat(40)];
 let lens = [];
 for (let r = 0; r < 3000; r++) { lens = texts.map(len); }
 console.log("lengths", lens.join());
+// A class's static getter after the class makes its members not enumerable (ws: `PerMessageDeflate.extensionName`).
+class Deflate { static get extensionName() { return "permessage-deflate"; } }
+function extensionOf() { return Deflate.extensionName; }
+let ext = "";
+for (let i = 0; i < 3000; i++) { ext = extensionOf(); }
+console.log("static getter", ext);
