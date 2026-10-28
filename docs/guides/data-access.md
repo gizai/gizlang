@@ -207,8 +207,7 @@ server or embedded process is running. For an external PostgreSQL-protocol serve
 and [server configuration](gizdb-server.md#enable-tls).
 
 Use [typed queries](#run-typed-queries-from-gizlang) with `gizdb:typed` codecs and
-`gizdb:model` for record contracts and schema migrations. `follow<T>` does not make a
-primary key automatically; define the key and constraints needed by the application.
+`gizdb:model` for record contracts and schema migrations.
 
 
 ## Run typed queries from Gizlang
@@ -220,10 +219,10 @@ primary key automatically; define the key and constraints needed by the applicat
 contracts (`Slot`, the codecs). It does not import the SQL engine, so a web model or an
 application that only checks and converts values does not link the database:
 
-- `follow<T>(engine, conn, table)` (`gizdb:sql/session`, next to `connection`) makes or changes
-  the table so that its columns agree with the record type `T`. It returns the statements that it ran.
-- `Model.prepared(find, [])` makes the typed query of a `Model.find<T>()`: its conditions, order and limit are a
-  tree with their values, and `T` is the type of one result row.
+- `Store.migrate(db, Model.shape<T>())` makes or changes the table so that its columns agree with the record type
+  `T`: it creates the table, renames the columns of `@was` names and adds the missing ones.
+- `Store.records(db, find)` runs the typed query of a `Model.find<T>()`: its conditions, order and limit are a tree
+  with their values, and `T` is the type of one result row.
 - The codecs of `gizdb:typed` (`integerCodec`, `textCodec`, `booleanCodec`, `floatCodec`, `decimalCodec`,
   `optionalCodec` and others) convert between Gizlang values and database values.
 
@@ -232,57 +231,43 @@ Make `typed.giz`:
 ```typescript gizlang title="typed.giz"
 import {System} from "gizlang:system";
 import {Value} from "gizdb:value";
-import {open} from "gizdb:core/engine";
-import {connection, follow} from "gizdb:sql/session";
+import * as Embedded from "gizdb:embedded";
+import * as Store from "gizdb:store";
 import * as Model from "gizdb:model";
 
 /** The record type is the table definition. */
 @Model.Table("task")
-type Task = { id: i64; title: string; done: bool; };
+type Task = { @Model.Key id: i64; title: string; done: bool; };
 
 export function main(sys: System): void {
-    sys.files()!.makeDirectories("typed-data")!;
-    let e = open(sys.directory("typed-data")!)!;
-    let c = connection("postgres");
+    const db = Embedded.open(sys, "typed-data")!;
+    // Store.migrate creates or changes the table so that it agrees with the record type.
+    Store.migrate(db, Model.shape<Task>())!;
+    db.exec("INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false) ON CONFLICT (id) DO NOTHING")!;
 
-    // follow<T> creates or changes the table so that it agrees with the record type.
-    for (const sql of follow<Task>(e, c, "task")!) { print(sql); }
-    c.run(e, "INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false)", [], 0, 0u)!;
-
-    // A typed read: the open tasks from id 1, Task records out. The DAL prints the SQL.
-    const open = Model.prepared(
-        Model.find<Task>().equal("done", Value.boolean(false)).atLeast("id", Value.int(1)).order("id"), []
-    )!;
-
-    const params = open.values(true)!;
-    const rows = c.query(e, open.tree, params)!;
-    for (const row of rows.rows) {
-        const task = open.decode(row)!;
+    // A typed read: the open tasks from id 1, Task records out.
+    const open = Model.find<Task>().equal("done", Value.boolean(false)).atLeast("id", Value.int(1)).order("id");
+    for (const task of Store.records(db, open)!) {
         print(string(task.id) + " " + task.title + " done=" + string(task.done));
     }
-    e.close()!;
+    db.close();
 }
 ```
 
-Run it one time in a new folder:
+Run it in a new folder:
 
 ```sh
 giz typed.giz
 ```
 
 ```text output
-CREATE TABLE "task" ("id" BIGINT, "title" TEXT, "done" BOOLEAN)
 2 Build done=false
 3 Ship done=false
 ```
 
-- The read's values are in its tree: `open.values(true)` gives no parameters. A field the type does not have, or
-  a value its column does not take, fails `Model.prepared`.
-- `c.query(e, tree, params)` runs the query tree and returns the rows.
-- To rename a field later, write `/** @was title */` above the new field name. `follow`
-  then renames the column, and keeps its data.
-- The table that `follow` makes has no primary key. Thus a second run of this program inserts
-  the rows again.
+- A field the type does not have, or a value its column does not take, fails the read.
+- To rename a field later, write `/** @was title */` above the new field name. `Store.migrate` then renames the
+  column, and keeps its data.
 
 ## Connect external databases
 
