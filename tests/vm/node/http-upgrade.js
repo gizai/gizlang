@@ -1,5 +1,6 @@
 // A client upgrade: the server writes the 101 head and the first frames of the new protocol in one write. The bytes
 // after the head are the 'upgrade' event's head, not a second HTTP head (a frame's NUL failed ws's tests).
+// ws refuses a bad handshake with socket.destroy(error) and only then listens: 'error' and 'close' still come.
 const http = require('http');
 const net = require('net');
 const server = net.createServer((socket) => {
@@ -17,8 +18,9 @@ server.listen(0, () => {
   });
   request.on('upgrade', (response, socket, head) => {
     console.log(response.statusCode, [...head]);
-    socket.destroy();
-    server.close();
+    socket.destroy(new Error('bad accept'));
+    socket.once('error', (error) => console.log('error', error.message));
+    socket.once('close', (hadError) => { console.log('close', hadError); server.close(); });
   });
   request.on('error', (error) => { console.log('error', error.message); server.close(); });
 });
