@@ -208,7 +208,7 @@ function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")],
 export function serve(sys: System, brand: string): i64 {
     const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("brand", brand)]), true)!;   // DTCG JSON -> @theme
     const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
-    return Web.listen(sys, 8080, Pages.shell(css), Web.serving(), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
+    return Web.listen(sys, 8080, Pages.shell(css), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
 }
 ```
 
@@ -260,7 +260,7 @@ import * as Pages from "gizweb:pages";
 import {site} from "./pages/.routes";
 
 function main(sys: System): i64 {
-    return Web.listen(sys, 8080, Pages.shell(""), Web.serving(), (own: System) => Pages.handler(site(), Pages.shell(""), Pages.standalone(own)));
+    return Web.listen(sys, 8080, Pages.shell(""), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(""), Pages.standalone(own)));
 }
 ```
 
