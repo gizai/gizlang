@@ -459,10 +459,34 @@ static const char *pipe_path(const char *path,char *out,size_t size) {
     (void)out;(void)size;return path;
 #endif
 }
+/* Whether ADDRESS is a loopback one: 127.0.0.0/8, ::1, or ::ffff:127.0.0.0/104. */
+static int loopback_address(const struct sockaddr *address) {
+    if(address->sa_family==AF_INET)return ((const unsigned char *)&((const struct sockaddr_in *)address)->sin_addr)[0]==127;
+    if(address->sa_family!=AF_INET6)return 0;
+    const unsigned char *b=(const unsigned char *)&((const struct sockaddr_in6 *)address)->sin6_addr;
+    static const unsigned char mapped[12]={0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+    if(!memcmp(b,mapped,12))return b[12]==127;
+    for(int i=0;i<15;i++)if(b[i])return 0;
+    return b[15]==1;
+}
+/* A loopback socket's receive buffer is fixed at 4 MiB (the kernel caps it at net.core.rmem_max): a first burst overran
+ * the kernel's first buffer (87380 bytes, which 64 KiB loopback segments fill at once), the kernel dropped a packet,
+ * and the connection waited 200 ms for its retransmit (RUNTIME-LOOPBACK-FIRST-BURST-STALL). A fixed buffer stops the
+ * kernel's tuning, which only a long-distance connection needs, so other addresses keep it. A listener's buffer is
+ * its connections' from their start; a connected stream gets it by its peer. */
+static void loopback_buffer(Gizlang_TCP *tcp,const struct sockaddr *address) {
+    int size=4<<20;
+    if(!tcp->unix_socket&&loopback_address(address))(void)uv_recv_buffer_size((uv_handle_t *)&tcp->handle,&size);
+}
 /* The options of every connected TCP stream: the one owner for both ends (connected, accept_complete), and listenShared
  * and adopted listeners accept through accept_complete. Each write is sent at once (as nginx does on keep-alive
  * connections): a program writes whole messages, and without it a two-write request waits 40 ms for a delayed ACK. */
-static void stream_options(Gizlang_TCP *tcp) { if(!tcp->unix_socket)uv_tcp_nodelay(&tcp->handle,1); }
+static void stream_options(Gizlang_TCP *tcp) {
+    if(tcp->unix_socket)return;
+    uv_tcp_nodelay(&tcp->handle,1);
+    struct sockaddr_storage peer;int length=sizeof(peer);
+    if(!uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&peer,&length))loopback_buffer(tcp,(struct sockaddr *)&peer);
+}
 static void connected(uv_connect_t *request,int status) {
     Gizlang_IOOp *operation=request->data;Gizlang_TCP *tcp=operation->tcp;
     tcp->connecting=0;tcp->connected=status==0;
@@ -668,6 +692,7 @@ static int32_t start_listening(Gizlang_TCP *tcp,int32_t backlog,int32_t *bound) 
         /* A handed listener (gizlang_tcp_adopt) may be a unix socket: no port. */
         if(name.ss_family==AF_UNIX)*bound=0;
         else{char text[64];error=address_name((struct sockaddr *)&name,text,bound);if(error)return error;}
+        if(name.ss_family!=AF_UNIX)loopback_buffer(tcp,(struct sockaddr *)&name);
     }
     tcp->listening=1;return 0;
 }
