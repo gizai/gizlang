@@ -210,6 +210,9 @@ Write a value as its token, and a tint as a mix of tokens:
 `Tokens.css(themes, tailwind)` writes the CSS of a list of themes. The first is the base. Each later theme
 names only the tokens it changes, and a token that the base does not have is an error that names the theme and
 the token.
+Text must read in every theme a page can show: the base after its brands, and each overlay over it. A text color on
+what it is read on (`fg`, `muted` and `link` on `bg` and `surface`, `on-accent` on `accent`, the tones on `surface`,
+the code colors) below 4.5:1 is an error that names the pair and the ratio. A color that is not hex is not checked.
 
 | Theme name | Applies |
 | --- | --- |
