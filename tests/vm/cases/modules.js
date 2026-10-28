@@ -13,6 +13,17 @@ for (const bad of ['./missing', 'no-such-package']) {
 try { require('./modules/addon.node'); } catch (e) { console.log(e.code); }
 const latin1 = require('./modules/latin1.cjs');
 console.log(latin1.length, latin1.charCodeAt(3));
+// A package replaces a built-in loader (ava's require-precompiled) and compiles through module._compile.
+const jsLoader = require.extensions['.js'];
+console.log(Object.keys(require.extensions).join(), typeof module._compile, Object.keys(module).includes('_compile'));
+require.extensions['.txt'] = (m, filename) => {
+    m._compile(`module.exports = ${JSON.stringify(require('fs').readFileSync(filename, 'utf8').trim())};`, filename);
+};
+require.extensions['.js'] = (m, filename) => { m.wrapped = true; jsLoader(m, filename); };
+const wrapped = require('./modules/wrapped.cjs');
+console.log(require('./modules/note.txt'), wrapped.value, require.cache[require.resolve('./modules/wrapped.cjs')].wrapped);
+require.extensions['.js'] = jsLoader;
+delete require.extensions['.txt'];
 // A module's top-level names are its own, not the global object's.
 var moduleVar = 1;
 console.log(typeof globalThis.moduleVar);
@@ -36,4 +47,5 @@ import('./modules/esm.mjs').then((ns) => {
 }).then((ns) => {
     console.log(ns.default.receiver, typeof ns.default.read);
     return import('./modules/throwing-getter.cjs');
-}).catch((e) => console.log(e.name, e.message));
+}).catch((e) => console.log(e.name, e.message))
+    .then(() => import('./modules/esm-require.mjs')).then((ns) => console.log(ns.default));
