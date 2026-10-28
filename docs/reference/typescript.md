@@ -310,8 +310,8 @@ declarations stay the module's, which its functions read. A file with `function 
 
 **Tests** are vitest's: `import {test, expect} from "vitest"` (or `"bun:test"`) is gizlang:test, `test("name", () =>
 { ... })` (or `it`, in `describe` groups, with hooks, `.each` rows and modifiers) at the top of a `*.test.giz` file
-declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)). A function
-`testName(): void` is a test too. `giz test FILE` runs them.
+declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)).
+`giz test FILE` runs them.
 
 **Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
 value's fallback lazily. `Task.zip(first, second)` starts two independent tasks and joins both,

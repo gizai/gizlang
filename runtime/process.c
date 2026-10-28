@@ -253,7 +253,7 @@ static int write_arguments(FILE *out,const Gizlang_Context *context,int replay) 
     }
     return exact;
 }
-/* `gizlang: replay: function testReplayF(): void { f(5); }`:
+/* `gizlang: replay: test("replay f", () => { f(5); });`:
  * the faulting call as a test that repeats it, when its arguments were kept
  * and the frame is a named function (a closure or receiver function is not). */
 static void print_replay(const Gizlang_Context *context) {
@@ -270,8 +270,7 @@ static void print_replay(const Gizlang_Context *context) {
     FILE *out=open_memstream(&call,&size);if(!out)return;
     int exact=write_arguments(out,context,1);fclose(out);
 #endif
-    if(exact)fprintf(stderr,"gizlang: replay: function testReplay%c%s(): void { %s(%s); }\n",
-                     name[0]>='a'&&name[0]<='z'?name[0]-32:name[0],name+1,name,call);
+    if(exact)fprintf(stderr,"gizlang: replay: test(\"replay %s\", () => { %s(%s); });\n",name,name,call);
     free(call);
 }
 /* The source file of a one-file program, which its frames do not name (compiler/llvm.giz frameFile): the CLI that ran it

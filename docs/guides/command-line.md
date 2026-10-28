@@ -88,12 +88,12 @@ export function greeting(name: string): string {
 `greet.test.giz` (the tests of `greet.giz`):
 
 ```typescript gizlang title="greet.test.giz"
-import {equal} from "gizlang:test";
+import {expect, test} from "vitest";
 import {greeting} from "./greet.giz";
 
-function testGreeting(): void {
-    equal(greeting("Ada"), "Hello, Ada.");
-}
+test("greeting", () => {
+    expect(greeting("Ada")).toBe("Hello, Ada.");
+});
 ```
 
 Run the program:
@@ -278,14 +278,11 @@ For JSON diagnostics without tests, use `giz check --json FILE`
 
 ## Test a program
 
-A test is a function `testName(): void` with no parameters, or a vitest test. It passes when it returns without a
-fault. The asserts are in `gizlang:test` (`equal`, `differ`, `check`, `refute`, `includes`, `equalLines`,
-`equalItems`).
-
-A vitest or Bun test file runs as it is. `vitest` and `bun:test` are `gizlang:test`:
+A test is vitest's `test("name", () => { ... })`. It passes when it returns without a fault. A vitest or Bun test
+file runs as it is: `vitest` and `bun:test` are `gizlang:test`, which has `expect` and its matchers:
 
 ```typescript gizlang title="math.test.giz"
-import {describe, expect, test} from "vitest";
+import {describe, expect, it, test} from "vitest";
 
 function add(a: number, b: number): number { return a + b; }
 
@@ -304,6 +301,8 @@ describe("lists", () => {
 
 - `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` (or `suite`) group.
   The name `giz test` shows is the groups' names and the test's, joined by ` > `, as vitest shows it.
+- A test that reads files, opens sockets or reads the clock takes the System of its World, as `main` does:
+  `test("saves", (sys: System) => { ... })`. A test with no parameter gets no authority but the console.
 - A group holds tests, groups, hooks and statements its tests share (`let db = open();`). The hooks `beforeAll`,
   `beforeEach`, `afterEach` and `afterAll` run at the top of a file or in a group. The before hooks run from the
   outermost group; the after hooks run from the innermost, also after a `return`.
@@ -343,15 +342,20 @@ Run them again. A test that passed at the same meaning does not run again:
 The meaning of a test does not include names, comments or layout. Thus a rename or a comment
 causes no test to run again.
 
-A failed assert shows the values, the line of the test, and a replay test:
+A failed expectation shows why, a diff of the two values, and the line of the test. With `toBe(4)` in the first
+test:
 
 ```text
 ✗ math.test.giz  1 failed, 1 passed
   ✗ adds two numbers  R004
-    gizlang: R004 assertion failed
-        at equal (gizlang:test) (actual = 3, expected = 4)
+    gizlang: R004 thrown expected 3 to be 4 // Object.is equality
+
+    - Expected
+    + Received
+
+    - 4
+    + 3
         at adds two numbers (math.test.giz:6)
-    gizlang: replay: function testReplayEqual(): void { equal(3.0, 4.0); }
 ```
 
 - `giz test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `giz test greet.giz` does not run

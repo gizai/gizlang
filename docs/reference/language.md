@@ -184,7 +184,7 @@ The compiler applies these alias rules:
 - A method on any record can have its own type parameters:
   `function Pool.with<F, E>(self: Pool, work: F, failure: (error: PgError) => E): ReturnType<F>`.
 - Type arguments come from the arguments. An object literal or an empty `[]` gets its type
-  from the other arguments, as in TypeScript: `m.set("k", { n: 1 })`, `Test.equal(names(), [])`.
+  from the other arguments, as in TypeScript: `m.set("k", { n: 1 })`, `expect(names()).toEqual([])`.
 - When the arguments fix none of a call's type arguments, they come from the type its value is expected to have:
   `const m: Map<string, f64> = newMap();`, `{ items: newMap() }` for a `Map` field, `return newMap();`.
 - A type argument can be a non-negative integer literal: `Boxed<0x78>`. The value and its value type
@@ -1581,21 +1581,25 @@ node and entry identities, for a directory inside `Ref` state.
 
 ## Tests
 
-A named function `testName(): void` with no parameters is a test. A test function that
-returns `bool` (the earlier form) is `E_TYPE`, and the message names the new form. A test
-passes when it returns without a fault and with every buffer freed.
+A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `gizlang:test`, at the top of a
+file or in a `describe` group ([command line](../guides/command-line.md#test-a-program)). A test passes when it returns
+without a fault and with every buffer freed. A test that needs files, the network or a clock takes the System of its
+World, as `main` does: `test("reads its file", (sys: System) => { ... })`.
 
-`gizlang:test` asserts: `equal`, `differ`, `check`, `includes`, `equalLines` (the first line
-that is different) and `equalItems` (the first index that is different). An assertion that is
-false faults inside itself. Thus the failure shows the values and the calling line, with a
-replay test:
+`expect(actual)` and its matchers check values. A failed expectation faults inside itself. The failure says why, as
+vitest does, with a diff of the two values and the line of the test:
 
 ```text
-fail testAdd R004
-    gizlang: R004 assertion failed
-        at equal (gizlang:test) (actual = 4, expected = 5)
-        at testAdd (app.giz:12)
-    gizlang: replay: function testReplayEqual(): void { equal(4, 5); }
+✗ app.test.giz  1 failed
+  ✗ adds  R004
+    gizlang: R004 thrown expected 4 to be 5 // Object.is equality
+
+    - Expected
+    + Received
+
+    - 5
+    + 4
+        at adds (app.test.giz:12)
 ```
 
 ### Property tests
@@ -1770,7 +1774,7 @@ gizlang: R001 index out of bounds
 
 A closure shows as `f closure`. A receiver function shows as `Type.name`. The stack has a maximum of 16 frames, then
 a count. A one-file program's frames name the file as `giz` was given it. An SDK frame names its module only, as in
-`at equal (gizlang:test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
+`at Expectation.toBe (gizlang:test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
 the program's data, apart from each function's code, so a live edit does not compile again the functions below
 the lines it moves.
 
@@ -1779,7 +1783,7 @@ that repeats it. Exact arguments are numbers, bools, strings of a maximum of 32 
 bytes, Vecs of a maximum of four numbers, and records of those.
 
 ```text
-gizlang: replay: function testReplayInner(): void { inner([1, 2, 3], 5); }
+gizlang: replay: test("replay inner", () => { inner([1, 2, 3], 5); });
 ```
 
 After the stack of the first memory-limit fault (R011) in a process, a census says where the memory went: the limit
