@@ -488,37 +488,40 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     if(leaked){fflush(stdout);fprintf(stderr,"gizlang: %lld bytes not freed\n",(long long)leaked);return 70;}
     return gizlang_main_status(result,kind);
 }
-/* A test takes at most this long (tests/db/run.giz ran 33 minutes with no verdict). A slower one fails as
- * `over`, and its worker stops: the worker's later tests print no line, and the cli calls the verdict incomplete. */
+/* A test takes at most this long unless it sets its own limit (gizlang:test, vitest's `test(name, fn, ms)`):
+ * tests/db/run.giz ran 33 minutes with no verdict. A slower one fails as `over`, and its worker stops: the worker's
+ * later tests print no line, and the cli calls the verdict incomplete. */
 #define TEST_MOST_SECONDS 10
 #ifndef _WIN32
 static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (gizlang_function_compile_ns), so it measures the test, not the compiler. */
 static int64_t test_began_ns,test_compiled_ns;
+/* Each second: a test's own limit is set as it runs, and may be shorter than the default. */
 static void over(int signal_number) {
     (void)signal_number;
     const int64_t spent=gizlang_clock_ns()-test_began_ns-(gizlang_function_compile_ns()-test_compiled_ns);
-    const int64_t left=(int64_t)TEST_MOST_SECONDS*1000000000-spent;
-    if(left>0){alarm((unsigned)(left/1000000000+1));return;}
+    const int64_t limit=gizlang_test_limit_ms>0?gizlang_test_limit_ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000;
+    if(spent<limit){alarm(1);return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
 }
 #endif
-/* One test in its own World, its output (prints and a fault's trace) caught
- * in CAUGHT and kept only for a failure. Its line, `ok|fail FINGERPRINT
- * MILLISECONDS [reason]`, a tab and its NAME last (a vitest test's name has
- * spaces), then the caught output as `| ` lines, go to OUT. */
+/* One test in its own World, its output (prints and a fault's trace) caught in CAUGHT and kept only for a failure. Its
+ * line, a tab and its NAME last (a vitest test's name has spaces), then the caught output as `| ` lines, go to OUT:
+ * `ok|fail FINGERPRINT MILLISECONDS [reason]`, or `skip|todo FINGERPRINT 0` for a test marked so (gizlang:test
+ * mark). A test marked to fail passes when it fails and fails when it passes. */
 static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
+    gizlang_test_marked=0;gizlang_test_limit_ms=0;
 #ifndef _WIN32
-    over_length=snprintf(over_line,sizeof over_line,"fail %lld %d over %d s: split it\t%s\n",
-        (long long)test->fingerprint,TEST_MOST_SECONDS*1000,TEST_MOST_SECONDS,test->name);
+    over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
+        (long long)test->fingerprint,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
     over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_compiled_ns=gizlang_function_compile_ns();
-    signal(SIGALRM,over);alarm(TEST_MOST_SECONDS);
+    signal(SIGALRM,over);alarm(1);
 #endif
     const int64_t compiled_before=gizlang_function_compile_ns();
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
@@ -533,7 +536,14 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     /* `compile MILLISECONDS`, a tab and NAME: the time the test waited on kernel compiles, which its limit left out. */
     const long long compiled=(long long)((gizlang_function_compile_ns()-compiled_before)/1000000);
     if(compiled>0)fprintf(out,"compile %lld\t%s\n",compiled,name);
-    if(!status&&result&&!leaked){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
+    const int64_t marked=gizlang_test_marked;
+    if(marked==1||marked==2){fprintf(out,"%s %lld 0\t%s\n",marked==1?"skip":"todo",fingerprint,name);return 0;}
+    const int passed=!status&&result&&!leaked;
+    if(marked==3){
+        if(!passed){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
+        fprintf(out,"fail %lld %lld passed, but it is marked to fail\t%s\n",fingerprint,ms,name);return 1;
+    }
+    if(passed){fprintf(out,"ok %lld %lld\t%s\n",fingerprint,ms,name);return 0;}
     if(status)fprintf(out,"fail %lld %lld R%03d\t%s\n",fingerprint,ms,status,name);
     else if(!result)fprintf(out,"fail %lld %lld false\t%s\n",fingerprint,ms,name);
     else fprintf(out,"fail %lld %lld leaked %lld\t%s\n",fingerprint,ms,(long long)leaked,name);

@@ -83,10 +83,15 @@ GIZLANG_ABI_ASSERT(sizeof(Gizlang_Context) == 72 * 8, "context ABI mismatch");
  * saves it per coroutine; threads and pure workers inherit it explicitly.
  * Its lifetime is retained by the Live host, independently of the native ABI. */
 extern GIZLANG_TLS void *gizlang_live_generation;
-/* An uncaught thrown string, said after a fault's trace (format.c gizlang_fault_thrown); length -1 when none. */
-enum { GIZLANG_THROWN_BYTES = 256 };
-extern GIZLANG_TLS char gizlang_thrown_text[GIZLANG_THROWN_BYTES];
+/* An uncaught thrown string, or a failed expectation's message (gizlang:test), said after a fault's trace (format.c
+ * gizlang_fault_thrown): a copy of its first GIZLANG_THROWN_BYTES, made on the first fault; length -1 when none. A diff
+ * of two values is many lines, so the bound is 64 KiB. */
+enum { GIZLANG_THROWN_BYTES = 65536 };
+extern GIZLANG_TLS char *gizlang_thrown_text;
 extern GIZLANG_TLS int64_t gizlang_thrown_length;
+/* The running test's mark and time limit (format.c gizlang_test_mark), which run_test reads. */
+extern GIZLANG_TLS int64_t gizlang_test_marked;
+extern GIZLANG_TLS int64_t gizlang_test_limit_ms;
 void *gizlang_live_snapshot(void);
 void *gizlang_live_pin(void);
 void gizlang_live_publish(void *publication);
