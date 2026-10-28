@@ -16,7 +16,7 @@ shape. Thus you do not need to add a new test to a list.
 
 | Folder | Holds |
 |---|---|
-| `language/` | The language: `core/` (the numbered cases of the specification), `values/`, `types/`, `functions/`, `control/`, `ownership/`, `syntax/`, `markup/`, `programs/`, `corpus/` (generated programs), `graphs/` (graph input), `packages/` (manifests and dependencies). |
+| `language/` | The language: `core/` (the numbered cases of the specification), `values/`, `types/`, `functions/`, `control/`, `ownership/`, `syntax/`, `markup/`, `programs/`, `node/` (idiomatic TypeScript programs that print what Node prints), `corpus/` (generated programs), `graphs/` (graph input), `packages/` (manifests and dependencies). |
 | `language/typescript/` | TypeScript forms lowered onto the core: templates, conditional and coalescing expressions, arrows, switch, braceless bodies, logical assignment, call spread, const contents, numeric literals and separators, union narrowing, `for (;;)` loops and `++`, destructuring, optional values (`x?: T`, `T \| undefined`, `?.`, `!`) and parameter defaults. |
 | `sdk/MODULE/` | Each `gizlang:MODULE`. |
 | `compiler/MODULE/` | Compiler module tests, including npm resolution and lockfile readers. |

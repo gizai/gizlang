@@ -776,6 +776,7 @@ types and meaning:
 | `x.isSome()` | `x !== undefined` | `x` is an `Option` |
 | `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own), as where `x !== undefined` holds |
 | `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each return is `Result.ok(...)` or `Result.err(...)`, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), `f` is no function value, and no call in its body faults where it would propagate |
+| `expect(!f().isOk()).toBe(true)`, `expect(f().isOk()).toBe(true)` | `expect(() => f()).toThrow()`, `expect(() => f()).not.toThrow()` | `f()` is one call chain; toThrow reads the arrow's Result, returned or thrown |
 | `return x;` after `while (true) {...}` or a return | nothing | the function has a written type |
 | `x.kind === "some"`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
 | `(i: Item): bool => i.ok` | `i => i.ok` | the call or the expected type gives the parameter types (pass `{"modernize": "lambdas"}`) |

@@ -90,7 +90,8 @@ as `kind` narrows a union: inside the `if`, and after an `if` that returns, once
 records) are an error: use a union with `kind`. `typeof x` is only compared with a name.
 
 A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of gizlang:core. `[a, b]` makes one where it is
-expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`). `t[0]` reads an item.
+expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
+fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
 `const [a, , c] = t;` binds items of a tuple or a Vec.
 
 **`async` and `await`**: an async function runs to its end when it is called. So `Promise<T>` is `T`, and `await e` is
@@ -151,6 +152,9 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
 - `x => e` and `(a, b) => e` take their parameter types from the expected function type.
 - `if (c) f();`, `else g();` and loops take one statement without braces. `a ||= b`, `a &&= b`.
 - An integer literal beside an `f64` is an `f64`: `x / 2`, `n === 0`.
+- A string beside a number or bool in `+` joins its text: `"n=" + 5`. An Option, a string or a number is a test as in
+  TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
+  `a - b || c` of numbers gives a when it is not 0, else c.
 
 **Errors** work as in TypeScript, with the type in the signature.
 - `function f(): T throws E` returns a `Result<T, E>`. `throw e;` fails it. An arrow takes the same `(x: X): T throws E => ...`;
@@ -217,7 +221,9 @@ bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the res
 Interfaces of methods are the interfaces of TypeScript, with `self: Self` written first. As a type,
 an interface holds any value that implements it. Arrow functions `(x: T): R => { ... }`
 capture `const` values by value. A `let` that an arrow function names is shared, as in TypeScript: a change on
-either side is seen by both, and each pass of a loop has its own. A block body with no `return` of a value is `void`. Function types `(x: T) => R` and `=> void` are value types:
+either side is seen by both, and each pass of a loop has its own; a changing method of it in an arrow
+(`v => seen.push(v)`, `() => cursor.next()`) changes the shared `let`. A block body with no `return` of a value is
+`void`, and so is an arrow of no result type where a `void` function is expected: its value is dropped. Function types `(x: T) => R` and `=> void` are value types:
 fields, `Vec` elements, parameters and results.
 
 A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) is a function declaration.
@@ -241,7 +247,8 @@ none of them (`E_MODULE`): it takes a `System` parameter (gizlang:system) instea
 method, with no annotation, and compiles to a direct call.
 - Arrays: `v.filter(f)`, `v.map(f)`, `v.find(f)` (an `Option`), `v.findIndex(f)` (-1 when none),
   `v.some(f)`, `v.every(f)`, `v.count(f)`, `v.reduce((acc, x) => ..., init)`, `v.includes(x)`,
-  `v.indexOf(x)`, `v.at(i)` (an `Option`; -1 is the last), `v.concat(w)`, `v.slice(a, b)` and `v.slice(a)`, `v.push(x)`,
+  `v.indexOf(x)`, `v.at(i)` (an `Option`; -1 is the last), `v.concat(w)`, `v.slice(a, b)` and `v.slice(a)`, `v.push(x)`
+  (in place; as a value, the new length), `v.forEach(f)`,
   `v.pop()` and `v.shift()` (an `Option`, in place), `v.join(sep)` (numbers and bools too), `v.sumBy(f)`,
   `v.findLast(f)`, `v.findLastIndex(f)`, `v.lastIndexOf(x)`, `v.flat()`, `v.flatMap(f)`, `v.toReversed()`,
   `v.with(i, x)`, `v.toSpliced(i, n, ...items)`, `v.keys()`, `v.entries()`; in place on a `let`: `v.reverse()`,
@@ -275,7 +282,8 @@ method, with no annotation, and compiles to a direct call.
 - A method with no other parameter also reads as a property: `m.size`.
 - Strings: `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `replaceAll`, `trim`, `concat`,
   `padStart`, `toUpperCase`, `charAt`, `substring`, `localeCompare`, ... Numbers: `x.toFixed(digits)`.
-- TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.PI`, `Math.E` and the other `Math`
+- TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.max(...values)` (gizlang:math `maxOf`),
+  `Math.PI`, `Math.E` and the other `Math`
   functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers), `Number.isInteger`,
   `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (its field names), and `parseInt(s, radix)` and
   `parseFloat(s)`, which give an `Option` (`parseInt(s) ?? 0`) where TypeScript gives `NaN`. `console.log` and `${x}`
