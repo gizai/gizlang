@@ -224,10 +224,12 @@ A second file replaces tokens: `dark` applies by the colour scheme and by `data-
 file and the token.
 
 **The default theme.** `web/theme/base.json` and its `dark.json` overlay (`Web.uiTheme()`) are the tokens of the built-in components: colors
-(`bg`, `surface`, `hover`, `fg`, `muted`, `line`, `line-strong`, `accent`, `on-accent`, `link` and the four states), `font`, `text` (12 to 28 px),
+(`bg`, `surface`, `hover`, `fg`, `muted`, `line`, `line-strong`, `accent`, `on-accent`, `link` and the four states), `font`, `text` (11 to 28 px),
 `radius`, `shadow`, `spacing` (4 px) and `control.h` (32 px). `ui.css` uses only these, so a site restyles every component with an overlay of a few
 tokens and never copies a rule. `Web.uiStyle()` is the theme as `:root` and the components; with Tailwind, the theme goes into `@theme` and
-`Pages.shell(css)` adds the components alone (`Web.uiComponents()`).
+`Pages.shell(css)` adds the components alone (`Web.uiComponents()`). The components are the cascade layer `components`, after `base`:
+a page's own rules outside a layer win over them whatever their specificity, so a page never raises a selector or writes
+`!important` to restyle a part, and a page's element defaults (`a`, `svg`, `button`) go in `@layer base`, under the components.
 
 ## 7. Pages: a folder of files is a site
 
