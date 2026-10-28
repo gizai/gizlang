@@ -34,6 +34,7 @@
 #else
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -664,6 +665,19 @@ int64_t gizlang_system_file_lock(int32_t *status, Gizlang_Context *context, int6
     int32_t taken = 0;
     int32_t error = gizlang_services_fs_lock(context->world_services, file->resource, &taken);
     return error ? error : taken;
+}
+/* File.lockWait: waits for the file's lock on a worker thread (flock without LOCK_NB), so the task parks and its
+ * thread runs others; 1 once this process holds it, or a negative code. */
+static int32_t lock_wait(void *state) { return flock(*(int *)state, LOCK_EX) == 0 ? 1 : -errno; }
+int64_t gizlang_system_file_lock_wait(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    Stream *file = find(status, handle, 1u << FILE_STREAM);
+    if (!file) return 0;
+    int fd = -1;
+    int32_t error = gizlang_services_file_descriptor(context->world_services, file->resource, 0, &fd);
+    if (error) return error;
+    int64_t result = gizlang_native_work(status, context, lock_wait, &fd);
+    if (!*status && result == GIZLANG_SERVICES_UNBOUND) result = lock_wait(&fd);
+    return *status ? 0 : result;
 }
 int64_t gizlang_system_timeout(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t milliseconds) {
     (void)context;

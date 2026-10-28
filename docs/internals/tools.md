@@ -486,6 +486,35 @@ compares the canonical `Release.metadata` identity with the constructed candidat
 - It does no host lookup of `-lssl`, `-lcrypto`, `-lsqlite3` or a separate `-luv`.
 - The final private installer output is published without replacement, through the atomic file owner.
 
+### Installed parts
+
+An install unpacks only the core of a release. `Native.partOf` names the part of each release file; the
+publisher and the installer of one revision share it, so the signed release names no part.
+
+| Part | Files | Fetched by |
+| --- | --- | --- |
+| core | the programs, shared objects and interfaces | the install |
+| `native` | the LLVM programs and their libraries, a target's archives and objects, its sysroot and clang's resources | the first command that runs clang or links (`nativeRoot`) |
+| `python` | CPython's library and libgizpython | the first Python program |
+| `ai` | `libexec/gizlang/ai` | the first `giz ai` command (`developerTool`) |
+
+- A release is published as its whole archive `DIGEST.tar.zst` and as one archive per part,
+  `DIGEST.core.tar.zst` and `DIGEST.PART.tar.zst` (`Release.partArchive`). DIGEST is the SHA-256 of the signed
+  envelope. Installers before parts download the whole archive.
+- The install writes `source.json` in the version folder: the signed envelope, its trusted keys and the HTTPS
+  origin and authority of the install.
+- `Install.ensurePart` authenticates that envelope again. It fetches the part's archive over HTTPS only and
+  accepts exactly the part's signed files (no other entry, no link, a bounded size). It publishes them as
+  `versions/ID@PART` without replacement. The executable bit comes from the signed list.
+- Every fetch holds the install lock (`Stream.lockWait`). A second fetch of a part waits and then uses the first
+  one's folder; a fetch removes the stages that a crashed fetch left.
+- A published part is used with no network. A failed fetch prints the part, its size and the cause, and the
+  command stops.
+- A candidate or a whole-archive install holds every part in its version folder. `partRoot` then returns that
+  folder.
+- `tools/cli/ar.giz` writes every archive that a release ships and that the CLI makes, with the index that ld64.lld
+  and the COFF linker need. So no release ships llvm-ar.
+
 
 ### Specifications
 
