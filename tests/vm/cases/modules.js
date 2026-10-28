@@ -9,6 +9,10 @@ console.log(module.children.length > 0, Object.keys(require.cache).some((k) => k
 for (const bad of ['./missing', 'no-such-package']) {
     try { require(bad); } catch (e) { console.log(e.code, e.message.split('\n')[0]); }
 }
+// A native addon that cannot load fails as a dlopen does: the package then takes its JavaScript path.
+try { require('./modules/addon.node'); } catch (e) { console.log(e.code); }
+const latin1 = require('./modules/latin1.cjs');
+console.log(latin1.length, latin1.charCodeAt(3));
 // A module's top-level names are its own, not the global object's.
 var moduleVar = 1;
 console.log(typeof globalThis.moduleVar);
