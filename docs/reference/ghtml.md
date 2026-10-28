@@ -92,6 +92,8 @@ route file has; an action function reads them too (the address a message was wri
   (`alt=""` for an image that only decorates), when a `<button>` has no text or `aria-label`, or when an `<input>`, `<select>`
   or `<textarea>` is not in a `<label>`, has no `<label for>` and no `aria-label`. A hidden element, a hidden input, a
   submit button and a control inside a component (which may draw its label) need none.
+- A color in a `<style>` is a theme token: a rule that writes `#ccc` or `rgb(...)` itself (a custom property too) is an
+  error with its line. A `color-mix()` of tokens is a tint, not a new color.
 
 ## 4. Events, state and binding
 
