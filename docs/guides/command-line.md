@@ -390,7 +390,8 @@ test:
 spaces between tokens. It writes a file only when the tokens stay the same. Thus it cannot
 change the meaning of a file. Before the layout, it rewrites old spellings, such as
 `join(v, s)` and `"n=" + string(n)`, to the modern `v.join(s)` and `` `n=${n}` ``, where the
-checker proves them the same, and removes unused imports.
+checker proves them the same, and removes unused imports. In a test, `expect(!f().isOk()).toBe(true)` becomes
+`expect(() => f()).toThrow()`, and `expect(f().isOk()).toBe(true)` becomes `expect(() => f()).not.toThrow()`.
 
 ```sh
 giz fmt --check messy.giz main.giz greet.giz

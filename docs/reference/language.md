@@ -571,7 +571,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 | --- | --- |
 | `len(x)`, `x.length` | The elements of bytes, a Vec or a view. For a string, `len(s)` is its bytes and `s.length` its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). |
 | `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x, from)`, `s.byteLastIndexOf(x)` | A string's UTF-8 bytes: their count, byte i (a `u64`), the text of bytes a to b (R001 for a split character), the byte offset of x. |
-| `slice(x, start, end)`, `x.slice(start, end)` | A copy of the bytes or elements `start..end`. R001 for a bad range or a split UTF-8 character. |
+| `slice(x, start, end)`, `x.slice(start, end)` | A copy of the bytes or elements `start..end`, as TypeScript reads the range: a negative index counts from the end, and each is clamped to the length (`[1, 2].slice(1, 9)` is `[2]`). R001 for a split UTF-8 character. |
 | `push(v, x)` | `v` with `x` added at the end. For bytes, `x` is a `u64` byte (R003 above 255). |
 | `filled(n, x)` | A new Vec of `n` copies of a scalar `x` (R001 for `n < 0`), set as one block fill. Where `bytes` are expected, it gives `n` copies of the byte `x`: `let out: bytes = filled(n, 0u)`, then write by index, as C writes a buffer. A zero `x` costs only the pages that the program uses. |
 | `with_capacity(n, x)` | An empty Vec of the type of the scalar `x` with room for `n` cells (R001 for `n < 0`): `n` pushes, or appends of `n` cells in all, never grow it. Where a narrower Vec is expected, it gives that Vec: `let codes: Vec<u32> = with_capacity(n, 0u)`. |
