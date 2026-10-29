@@ -50,7 +50,8 @@ export function main(): i64 { return ANSWER + 2; }
   (`const inc = (x: i64) => x + 1;`) is a function declaration instead.
 - Each use of the constant is that literal. A use of a string or bytes constant is a new value.
 - A constant without an annotation stays untyped, as the literal is. An annotation gives it a type.
-- Any other initializer is the error `E_CONSTANT`.
+- Any other initializer (`const NAMES = ["a", "b"];`, an object, a call) is computed once, at its first use. No
+  assignment changes it, but a changing method or an element assignment does, as in TypeScript.
 
 ### Records
 
@@ -137,8 +138,8 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
 
 A module-level `let x: T = e;` is state of its module (parser parseModuleLet). Without an annotation, `e` is a
 literal and gives the type. A read of `x` in a function of the module is gizlang:core's `moduleGet`, and `x = v` (so
-`x += 1` and `x++`) is `moduleSet`: the state is bound to the name `module:x`, and `e` runs at its first use. It
-changes only by assignment; a changing method call on it is refused, as on any value that is not a place. Another
+`x += 1` and `x++`) is `moduleSet`: the state is bound to the name `module:x`, and `e` runs at its first use. An
+assignment, a changing method call (`names.push(n)`) or an element assignment changes it. Another
 module reaches it only through a function of its module (`E_MODULE`). The state lives as long as the World; under
 `giz live` it keeps its value across generations.
 

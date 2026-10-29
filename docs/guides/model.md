@@ -189,8 +189,8 @@ A model change is a migration. Do these steps:
 5. Until the contract step, write the old and the new fields in your application. A batch
    does not replay rows that change behind it.
 
-To copy data from another database, use `gizdb migrate copy`, `verify` and `compare`. They
-read PostgreSQL, SQLite and ODBC sources.
+To copy data from StarRocks, use `gizdb migrate copy`, `verify` and `compare`. To move from PostgreSQL, read
+[Migration](migrate.md).
 
 ## Control access
 

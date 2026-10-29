@@ -45,13 +45,9 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 
 ### Base64 in C
 
-Base64 stays in C. Three Gizlang versions were measured against the C version (the limit is 1.3 times):
-
-| Date | Gizlang version | Result |
-| --- | --- | --- |
-| 2026-10-10 | Scalar | 33 ms (encode) and 38 ms (decode) for 30 MB, against 9 ms and 7 ms for C with AVX2. |
-| 2026-10-11 | SIMD types | 2.0 times (encode) and 1.8 times (decode) the time of C. `string()` validates its output, and a new buffer starts with zeros. |
-| 2026-10-11 | The C algorithm with `shuffle`, `mul_high` and `lookup16` | 1.15 times at 30 MB, but 2.2 times (encode) and 1.4 times (decode) at 64 KB. There, the copy and check of `string()` on output that is ASCII by construction took 13 of the 31 ms of the encoder. |
+Base64 stays in C: a Gizlang version must come within 1.3 times of the AVX2 C on 30 MB and on 64 KB
+(`bench/compiler/perf`). `string()` validates its output, so an encoder that gives ASCII by construction still pays
+for that check.
 
 ### Wasm
 

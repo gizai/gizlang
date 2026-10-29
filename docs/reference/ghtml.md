@@ -279,7 +279,7 @@ hold `.ghtml` files and import them from each other.
 ## 9. Languages
 
 A site in several languages is written in English, with a catalog `locales/TAG.json` beside its pages for each other language
-([MULTILINGUAL-ARCHITECTURE](../internals/localization.md)). The text a person reads (a run of text, holes and inline elements, and
+([localization](../internals/localization.md)). The text a person reads (a run of text, holes and inline elements, and
 attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message keyed by itself in MessageFormat 2:
 
 ```

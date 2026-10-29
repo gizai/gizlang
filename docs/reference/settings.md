@@ -4,7 +4,7 @@ description: Every environment variable that Gizlang, its libraries and its tool
 # Settings
 
 Gizlang has no configuration file of its own. A program, a library or the `giz` command reads the settings below from
-the environment. A project's own settings are in its `package.json` ([the manifest](../guides/command-line.md#the-project-manifest)).
+the environment. A project's own settings are in its `package.json` ([the manifest](../guides/packages.md#declare-the-manifest)).
 
 The docs suite (`tests/docs`) fails when the code reads a variable that this page does not list.
 
@@ -26,8 +26,8 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZLANG_SHARED_CACHE`, `GIZLANG_TRUSTED_KEYS` | A store of units, executables and test passes that other machines built, and the Ed25519 keys whose signatures you accept. | [Command line](../guides/command-line.md#environment-variables) |
 | `GIZLANG_SIGNING_KEY` | A file with a 32-byte Ed25519 seed. The machine signs what it builds with it. | [Command line](../guides/command-line.md#environment-variables) |
 | `GIZLANG_STORE`, `GIZLANG_STORE_GB` | A build store that machines share (`ssh://HOST/PATH` or a folder; `off` for none), and its size in GiB (default 150). | [Compiler](../internals/compiler.md) |
-| `GIZLANG_REGISTRY` | The package registry: a folder, or an HTTP or HTTPS URL. The default is `https://gizstack.com/packages`. | [Command line](../guides/command-line.md#registries) |
-| `GIZLANG_REGISTRY_TOKEN`, `GIZLANG_REGISTRY_ORG`, `GIZLANG_REGISTRY_VISIBILITY` | The bearer token, the organization and the visibility (`public` or `private`) of a remote publication. | [Command line](../guides/command-line.md#publish-a-package) |
+| `GIZLANG_REGISTRY` | The package registry: a folder, or an HTTP or HTTPS URL. The default is `https://gizstack.com/packages`. | [Packages](../guides/packages.md#choose-a-registry) |
+| `GIZLANG_REGISTRY_TOKEN`, `GIZLANG_REGISTRY_ORG`, `GIZLANG_REGISTRY_VISIBILITY` | The bearer token, the organization and the visibility (`public` or `private`) of a remote publication. | [Packages](../guides/packages.md#publish-a-package) |
 | `GIZLANG_TAILWIND` | The Tailwind compiler to run, instead of the pinned one that the cache fetches. | [Markup](ghtml.md) |
 | `GIZLANG_TESTDATA_PUBLIC` | The public store of the test data that `tests/data.lock` names. The default is the gizlang-testdata repository on GitHub. | [Command line](../guides/command-line.md) |
 | `GIZLANG_NODE_LIB` | The folder of Node's `lib/` for the VM, instead of the copy in the cache. | [VM](../internals/vm.md) |

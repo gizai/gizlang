@@ -34,7 +34,7 @@ giz live main.giz
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
-The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or later, including WSL 2. See
+The toolchain runs on Linux x86-64 with glibc 2.35 or later, including WSL 2. See
 [installation and platform requirements](docs/quickstart.md) before installing.
 
 ## Choose a path
@@ -57,7 +57,7 @@ The CLI currently runs the native toolchain on Linux x86-64 with glibc 2.35 or l
 | Run a complete example | [Labs](docs/labs/) |
 
 For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For compiler,
-runtime, database, storage or web implementation details, use [Internals](docs/README.md#developer-guide). Measured results
+runtime, database, storage or web implementation details, use [Internals](docs/README.md#internals). Measured results
 belong to [Operations](docs/operations/benchmarks.md); they are never product guarantees.
 
 ## What is included

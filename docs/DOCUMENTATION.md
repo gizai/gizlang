@@ -29,14 +29,17 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | GHTML syntax | [`reference/ghtml.md`](reference/ghtml.md) | [`guides/web.md`](guides/web.md), [`internals/web.md`](internals/web.md) |
 | Web application workflow | [`guides/web.md`](guides/web.md) | [`internals/web.md`](internals/web.md) |
+| Localization of pages | [`guides/web.md`](guides/web.md) (procedure), [`reference/ghtml.md`](reference/ghtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
 | Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`web/components/README.md`](https://github.com/gizai/gizlang/blob/main/web/components/README.md), [`reference/ghtml.md`](reference/ghtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
 | GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`internals/database.md`](internals/database.md) |
+| Search: full text, typeahead and hybrid | [`guides/data.md`](guides/data.md) (SQL), [`guides/web.md`](guides/web.md) (pages) | [`guides/vector.md`](guides/vector.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
 | Compute and models | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
 | Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | [`internals/performance.md`](internals/performance.md), `bench/*/README.md` |
+| Data safety guarantees | [`operations/data-safety.md`](operations/data-safety.md) | `tests/fs/formats`, `tests/db/replication`, `tests/db/faults` |
 | Release changes | [`operations/changelog.md`](operations/changelog.md) | Source and tests for the release |
 
 ## Learning policy
@@ -59,21 +62,3 @@ Learning covers every platform area through its paths, tour sections and complet
 The repository's source and tests are the authority for current behavior. A benchmark belongs in Operations only when its
 corpus, command, machine, date, numerator, denominator and failures are recorded.
 
-## Consolidation audit
-
-The former guidebook chapters were not discarded. Their verified material is consolidated into the owning pages:
-
-| Former material | Current owner |
-| --- | --- |
-| Compilation lifecycle | `internals/compiler.md` |
-| Types, values, unions and errors | `reference/language.md` |
-| Tasks and channels | `internals/system.md` |
-| CLI, VS Code, DAP and test runner | `guides/command-line.md` |
-| Models and schema migration | `guides/model.md` |
-| Five data-access levels | `guides/data-access.md` |
-| Reactive GizWeb and CDP proof | `guides/web.md` |
-| Benchmark methodology and results | `operations/benchmarks.md` |
-| Todo, agent and GizDesk walkthroughs | `labs/` |
-
-The old one-file-per-chapter paths are removed. The content was merged before removal; the owner table above is the
-review checklist for future changes.

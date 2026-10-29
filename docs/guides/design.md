@@ -268,7 +268,7 @@ Name it with `:global(…)`:
 .bar > :global(.ui-menu) { margin-inline-start: auto; }
 ```
 
-A rule that reaches nothing is a silent defect, so read each selector against the markup it is meant for.
+A scoped rule that reaches no element is an error, so `giz check` shows a renamed class ([GHTML](../reference/ghtml.md#6-style)).
 
 Keep in the screen's style only its own layout: a grid of its regions, an order, a gap. Leave colors, type,
 edges and states to the parts and tokens.

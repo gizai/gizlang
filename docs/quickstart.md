@@ -12,15 +12,16 @@ You need [Node.js](https://nodejs.org) 20.12 or later for npm. Gizlang itself do
 
 ```sh
 npm install -g @gizai/cli
-giz init hello
+giz version
 ```
 
-The npm package is the command line of giz.ai and GizStack (`giz`, with your account's commands; its source is
-`tools/cli/npm`) and holds no toolchain. The first Gizlang command, such as `giz init`, downloads the native toolchain
-for your system into `~/.giz` (about 45 MB to download, about 245 MB installed) and checks its SHA-256 and its
-release signature (Ed25519) before it uses it. The first build of native code downloads the compiler and libraries it
-needs once (about 125 MB, 670 MB unpacked), and the first Python program CPython (about 56 MB unpacked). Later commands start at once. Scripts and editors can run `~/.giz/bin/giz` itself (the VS Code extension
-does). No administrator account and no other build tools are necessary.
+The npm package is the `giz` command line of giz.ai and GizStack. It holds no toolchain.
+
+- The first Gizlang command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`. That
+  is about 45 MB to download and 245 MB installed. It checks the SHA-256 and the release signature (Ed25519) first.
+- The first build of native code downloads the compiler and libraries once (about 125 MB, 670 MB unpacked). The first
+  Python program downloads CPython (about 56 MB unpacked).
+- Later commands start at once. Scripts and editors can run `~/.giz/bin/giz` directly, as the VS Code extension does. No administrator account and no other build tools are necessary.
 
 If npm answers `EACCES` (Node from apt installs global packages as root), give npm a folder of your own once:
 `npm config set prefix ~/.local`, with `~/.local/bin` on your PATH, or install Node with [nvm](https://github.com/nvm-sh/nvm).
@@ -32,8 +33,9 @@ runner, the formatter, the language server, live code swap and the GizDB server.
 
 ### Platforms
 
-The toolchain runs on Linux x86-64 with glibc 2.35 or later (Ubuntu 22.04, Debian 12 and newer). macOS and Windows come
-later; until then, use Linux, WSL 2 on Windows, or the [Playground](https://gizstack.com/play). The
+The toolchain runs on Linux x86-64 with glibc 2.35 or later (Ubuntu 22.04, Debian 12 and newer). On macOS and
+Windows, use WSL 2, a Linux machine, or the [Playground](https://gizstack.com/play). A program that the toolchain
+builds runs on any x86-64 or ARM64 Linux with glibc 2.35 or later. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
@@ -129,17 +131,10 @@ After the first program, choose the shortest path to a useful result.
 | --- | --- | --- |
 | See the platform quickly | [Learning and examples](learning.md#platform-tour) | Run one example for each major subsystem |
 | Learn the language | [Language guide](guides/language.md) | Write typed native programs |
+| Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [GizWeb guide](guides/web.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Query or operate data | [GizDB guide](guides/data.md) | Store and query application data |
 | Run models | [Compute guide](guides/compute.md) | Run tensors and generative models |
 | Build an agent | [Agent guide](guides/agent.md) and [GizDesk lab](labs/gizdesk.md) | Connect models, tools and knowledge |
+| Deploy an app | [Deploy to GizStack](https://gizstack.com/docs/platform/deploy) | Put an app at its own address |
 
-The [Learning page](learning.md) combines the platform tour with role-based paths and complete labs.
-
-## Next
-
-- [Learn Gizlang](learning.md): platform tour, learning paths, examples and complete labs.
-- [The language](guides/language.md): the language for a TypeScript, JavaScript or Go developer.
-- [Differences from TypeScript](reference/typescript.md): what a TypeScript developer must know first.
-- [A web app](guides/web.md): routes, forms, a database and tests in one native process.
-- [Deploy to GizStack](https://gizstack.com/docs/platform/deploy): put an app at its own address.

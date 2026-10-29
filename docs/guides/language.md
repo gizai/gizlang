@@ -349,7 +349,7 @@ function main(): void {
 ```
 
 - `const` declares an immutable binding. `let` declares a mutable binding.
-- A module-level `const` must be a literal. Module-level `let` is not available.
+- At module level, `const` and `let` work as in TypeScript: a `let` is state of its module ([details](../reference/typescript.md)).
 - You cannot assign to a `const`:
 
 ```typescript gizlang error=E_IMMUTABLE
@@ -505,7 +505,7 @@ true
 - `{ ...c, y: 0 }` copies `c` and replaces one field. The spread source must be a name, a field or an element, not a call.
 - A union is a set of cases. The string field `kind` names the case. Make a case with `Shape.circle(1.0)` or with an object literal that has an expected type.
 - `===` compares records by their fields.
-- There are no classes and no inheritance.
+- A `class` is an object with methods, as in TypeScript. There is no inheritance ([classes](../reference/typescript.md)).
 
 ## Interfaces and generics
 
@@ -596,7 +596,7 @@ the,cat,saw,dog
 ```
 
 - `Vec<T>` is a value. `v.map(f)`, `v.slice(start, end)`, `v.length` and `v.push(x)` are built in.
-- `filter`, `find`, `findIndex`, `some`, `every`, `reduce`, `includes`, `indexOf`, `at`, `concat`, `sorted` and `count`
+- `filter`, `find`, `findIndex`, `some`, `every`, `reduce`, `includes`, `indexOf`, `at`, `concat`, `toSorted` and `count`
   come from `gizlang:collections`, which every program has: call them as methods with no import.
 - `findIndex` and `indexOf` give -1 when no element matches. `find` and `at` give an optional value.
 - `new Map<K, V>()` and `new Set<K>()` make a map and a set. They keep insertion order.
@@ -651,7 +651,7 @@ steps: 111
 - `for (const i of range(lo, hi))` counts from `lo` to `hi - 1`.
 - `for (const x of v)` reads each element of a `Vec`.
 - `match` reads a union. Refer to [Records and unions](#records-and-unions).
-- The `? :` operator and `switch` are not available. Use `if` and `match`.
+- `c ? a : b` and `switch` work as in TypeScript. Use `match` for a union: the compiler checks that it names every case.
 
 ## Errors: throws, try and Option
 
@@ -796,61 +796,13 @@ giz test geometry.test.giz
 
 ## Packages
 
-A package is a folder with a `package.json`. The manifest names the entry and the modules, and pins the sha256 of each source. Use the same `geometry.giz` and this `main.giz`:
-
-```typescript gizlang error=E_MODULE
-import {Point, distance} from "geometry";
-
-function main(): void {
-    const a: Point = { x: 0, y: 0 };
-    const b: Point = { x: 2, y: 5 };
-    print("distance: " + string(distance(a, b)));
-}
-```
-
-`package.json`:
-
-```json
-{
-  "name": "shapes",
-  "private": true,
-  "gizlang": {
-    "entry": { "path": "main.giz", "sha256": "" },
-    "modules": {
-      "geometry": { "path": "geometry.giz", "sha256": "" }
-    }
-  }
-}
-```
-
-Write the pins, then run the package:
-
-```sh
-giz pin .
-giz package.json
-```
-
-```text
-distance: 7
-```
-
-- `giz pin DIR` writes the sha256 of each source into `package.json`.
-- Inside a package, a module imports another module by its manifest name: `"geometry"`.
-- When a source changes after the pin, the package does not build. `giz get --frozen DIR` names the file:
-
-```sh
-giz get --frozen .
-```
-
-```text
-gizlang: geometry.giz is missing or does not match its sha256
-```
-
-Run `giz pin .` again after each intended change. For dependencies and registries, refer to the [package guide](packages.md).
+A package is a folder with a `package.json` that names its entry and its modules. Inside a package, a module imports
+another by its manifest name (`"geometry"`). To make a package, add dependencies, pin them and publish, read the
+[package guide](packages.md).
 
 ## Tasks and channels
 
-Gizlang has no `async` or `await`. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
+An `async` function runs to its end when it is called, so `await` changes nothing ([details](../reference/typescript.md)). For concurrent work, use tasks. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
 
 ```typescript gizlang
 import * as Task from "gizlang:task";
@@ -1069,7 +1021,8 @@ To serve pages, routes and static files, use Gizlang Web (`gizlang:http`). Refer
 
 ## What differs from TypeScript
 
-Gizlang uses the spelling of TypeScript. A TypeScript feature that Gizlang does not have is a compile error. It never gets a different meaning.
+Gizlang uses the spelling of TypeScript. A TypeScript feature that Gizlang does not have is a compile error. It never gets a
+different meaning. The largest difference: records, `Vec`, strings and bytes are values, not shared references.
 
 ```typescript gizlang
 type Order = { id: string; qty: i64; };
@@ -1100,22 +1053,7 @@ n=3 is big
 3 3.5
 ```
 
-| TypeScript | Gizlang |
-| --- | --- |
-| `number` | `i64` or `f64`. `number` is `f64`. Integer `/` truncates. |
-| Implicit conversion, `"n=" + n` | `"n=" + string(n)`, or a template string `` `n=${n}` ``. |
-| `null`, `undefined`, `?.`, `??`, optional fields | The same, on `Option<T>`: `x?: T` and `T \| undefined` are `Option<T>`. |
-| `throw`, `try`-`catch` | The same, with `throws E` on the function: `function f(): T throws E`. A call to it gives the `T` and a failure returns from the caller. `finally` runs when the statement ends. |
-| `class`, inheritance | Not available. Use records, methods (`function T.m(self: T)`) and interfaces. |
-| `+`, `<` and the other operators on objects | An operator on a record calls its method: `a + b` is `a.add(b)`. |
-| Objects shared by reference | Records, `Vec`, strings and bytes are values. Use a `mut` parameter to change a value of the caller. |
-| `async`, `await` | Not available. Use `gizlang:task`. |
-| `enum` | Not available. Use a union. |
-| Array, `Map`, `Set` and string methods | The same names, with no import (`v.filter(f)`, `new Map<K, V>()`). `v.sort` takes a `before` function: `(a, b) => a < b`. |
-| `any`, untyped values, `eval` | Compile errors. |
-| Module-level `let` | Not available. |
-| A name declared again in an inner scope | Compile error `E_SHADOW`. |
-| A closure that changes an outer `let` | Compile error `E_ESCAPE`. |
+Every difference is listed on one page: [Differences from TypeScript](../reference/typescript.md).
 
 ## Next steps
 
