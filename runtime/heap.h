@@ -112,6 +112,8 @@ uint64_t gizlang_heap_minor_collections(const Gizlang_Heap *);
 int32_t gizlang_heap_put(Gizlang_Heap *,Gizlang_Context *,const Gizlang_HeapType *,const void *value,Gizlang_Ref *output);
 int32_t gizlang_heap_swap(Gizlang_Heap *,Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,const void *value,void *old);
 int32_t gizlang_heap_take(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapType *,void *output,uint64_t size);
+int32_t gizlang_heap_lend(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapType *,void **payload);
+int32_t gizlang_heap_return(Gizlang_Heap *,Gizlang_Ref);
 /* Memory.upgrade: the Ref when its object is alive and of TYPE, else 0. A
  * generation is never reused for a slot, so a Weak (always the full 64-bit
  * Ref) never names a later object. */
