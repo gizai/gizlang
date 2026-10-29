@@ -65,11 +65,12 @@ its first read, and a response's head and body go out through one native write (
 head as Node's `_storeHeader` makes it). Anything else (other classes, async hooks, diagnostics channels) runs Node's
 own server code. `tests/vm/node/http-face.js` checks the bytes against Node's.
 
-Native addons (`.node` files) load through `process.dlopen` over Node-API (`node/napi.giz`): `runtime/napi.c`, built by
-`giz` into the cache as `libgiznapi` and passed as `GIZNAPI`, exports the `napi_*` functions. An addon runs on stacks of
-its own, as CPython's C does: each `napi_*` call that needs a value switches back to the VM, which serves it and resumes.
-A `napi_value` is an index in the table of the values of the calls in progress. The VM keeps no weak references, so a
-wrap's or an external's finalizer does not run; async work runs its execute on a task and its complete on the loop.
+Native addons (`.node` files) load through `process.dlopen` over Node-API (`node/napi.giz`): `runtime/napi.c`,
+built by `giz` into the cache as `libgiznapi` (a Linux release ships it in its core) and passed as `GIZNAPI`,
+exports the `napi_*` functions. An addon runs on stacks of its own, as CPython's C does: each `napi_*` call that
+needs a value switches back to the VM, which serves it and resumes. A `napi_value` is an index in the table of
+the values of the calls in progress. The VM keeps no weak references, so a wrap's or an external's finalizer does
+not run; async work runs its execute on a task and its complete on the loop.
 
 A `vm` context's sandbox holds its globals; its `this` and `globalThis` are a proxy that reads a name the sandbox lacks
 from the real global (one realm: the builtins are the real ones).
