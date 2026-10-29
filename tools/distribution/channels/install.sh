@@ -24,7 +24,8 @@
 #   --if-missing           do nothing when this version is installed already
 #                          (the package wrappers run it before each command)
 # Environment: @VARIABLES@_INSTALL (default ~/@HOME@; with --only gizdb,
-#   GIZDB_INSTALL, default ~/.gizdb), NO_MODIFY_PATH=1.
+#   GIZDB_INSTALL, default ~/.gizdb), NO_MODIFY_PATH=1, NO_NEXT=1 (no next command:
+#   the npm package runs the one it was given).
 #
 # Everything runs inside main(), called on the last line, so a download that
 # is cut off does nothing.
@@ -253,7 +254,8 @@ main() {
 	shown=$root
 	case "$root" in "${HOME:-/nonexistent}"/*) shown="~${root#"$HOME"}" ;; esac
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
-	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown). Next: $next"
+	if [ -n "${NO_NEXT:-}" ]; then next=""; else next=" Next: $next"; fi
+	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown).$next"
 	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
 		say "Added $shown/bin to PATH in:$(printf %s "$changed" | sed "s#$HOME/#~/#g"). Open a new terminal, or run: source $(printf %s "$rc" | sed "s#^$HOME/#~/#")"

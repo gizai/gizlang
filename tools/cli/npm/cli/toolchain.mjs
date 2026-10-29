@@ -45,7 +45,8 @@ async function install(root) {
   if (!response.ok) throw new Error(`cannot download the install script: HTTP ${response.status} from ${SITE}`)
   const script = await response.text()
   // The script's progress goes to stderr: stdout stays the command's own. PATH is this package's: the script changes none.
-  const env = { ...process.env, GIZ_INSTALL: root, NO_MODIFY_PATH: '1' }
+  // NO_NEXT: the command the person typed runs next, so the script names no other.
+  const env = { ...process.env, GIZ_INSTALL: root, NO_MODIFY_PATH: '1', NO_NEXT: '1' }
   if (!windows) {
     const ran = spawnSync('sh', ['-s', '--', '--no-modify-path'], { input: script, stdio: ['pipe', process.stderr, 'inherit'], env })
     if (ran.error) throw new Error(`cannot run the install script: ${ran.error.message}`)
