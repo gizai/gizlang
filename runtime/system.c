@@ -945,6 +945,20 @@ int64_t gizlang_system_descriptor(int32_t *status, Gizlang_Context *context, int
     if (!stream || !stream->tcp || gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return -1;
     return fd;
 }
+/* Makes the next close of TCP stream HANDLE abortive: SO_LINGER 0, so the close sends a reset (RST) in place of the end
+ * (FIN) and the peer's reads fail with ECONNRESET (Node's socket.resetAndDestroy). 0, or a code. */
+int64_t gizlang_system_reset_on_close(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    if (!stream) return 0;
+    int fd = -1;
+    if (!stream->tcp || gizlang_services_tcp_descriptor(context->world_services, stream->tcp, &fd)) return UV_ENOTSOCK;
+#ifdef _WIN32
+    return UV_ENOTSUP;
+#else
+    struct linger abortive = {1, 0};
+    return setsockopt(fd, SOL_SOCKET, SO_LINGER, &abortive, sizeof abortive) ? -errno : 0;
+#endif
+}
 /* 1 when the peer of socket descriptor FD has closed its side, 0 while it is open, has bytes waiting, or FD is no
  * socket: a recv of one byte with MSG_PEEK takes nothing (a TLS layer's records stay where they are), from any thread.
  * A server asks it between the parts of a long statement, whose client may have left (psql's timeout). */
