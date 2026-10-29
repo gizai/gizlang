@@ -1553,6 +1553,15 @@ with `hash` (interface `Key`).
   `counts.merge(word, 1, (a, b) => a + b)`.
 - `const s = new Set<string>(); s.add(k);`, with `has`, `delete`, `size` and `values`.
 
+#### Hash tries
+
+`HashTrie` maps 64-bit hashes to `i64` locations in a persistent trie of 32-way nodes; `new HashTrie()` makes an empty one.
+
+- `put(hash, loc)` gives the old location as an `Option`; `get(hash)`, `remove(hash)`, and `count`.
+- `entries()` and `ceiling(hash)` walk the hashes in ascending order.
+- `relocate(moved)` gives each entry the location `moved(loc)` in one walk and returns the hashes it gave -1, whose
+  entries stay for the caller to remove. `moved` must not change the trie.
+
 #### Page directories
 
 `PageDirectory<T>` stores indexed immutable versions behind a persistent 32-way radix directory:
