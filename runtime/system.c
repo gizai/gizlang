@@ -86,6 +86,7 @@ struct Stream {
     int64_t deadline;  /* when the current wait times out, on the monotonic clock */
     int64_t due;  /* when the armed timer fires, on the monotonic clock */
     Gizlang_IOOp *timer, *waiting;  /* the stream's armed timer; the wait it guards */
+    Gizlang_IOOp *read_op;  /* the socket read a task waits in, which cancelRead ends */
     Gizlang_WorldServices *timer_world;
     Gizlang_Task *closer;  /* a task closing the stream, waiting for its timer to end */
     int timed_out;
@@ -834,7 +835,11 @@ static int64_t receive_inbox(int32_t *status, Gizlang_Context *context, Stream *
         if (stream->kind == FILE_STREAM) error = gizlang_services_fs_read(context->world_services, stream->resource, buffer, 0, size, stream->offset, finished, &wait, &operation);
         else error = gizlang_services_tcp_read(context->world_services, stream->tcp, buffer, 0, size, finished, &wait, &operation);
         if (error == UV_EOF) error = 0, wait.done = 1, wait.result.transferred = 0;
-        else if (!error) *status = await_stream(context, stream, &wait, operation);
+        else if (!error) {
+            if (stream->kind != FILE_STREAM) stream->read_op = operation;
+            *status = await_stream(context, stream, &wait, operation);
+            stream->read_op = NULL;
+        }
     }
     if (!error && !*status) error = wait.result.status;
     int64_t count = 0;
@@ -896,6 +901,15 @@ void gizlang_system_read(int32_t *status, Gizlang_Context *context, int64_t hand
         if (!*status && count > 0) owned(context, status, stream->scratch, count, out);
     }
     if (!*status && count < 0) stream->error = count;
+}
+/* Ends the read another task waits in on socket or pipe HANDLE, if one waits: it fails with UV_ECANCELED, the stream
+ * stays open, and later bytes go to the next read (Node's TLS wrap of a socket whose reader waits). 0, or a code. */
+int64_t gizlang_system_read_cancel(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context;
+    Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    if (!stream) return 0;
+    if (stream->read_op) gizlang_io_cancel(stream->read_op);
+    return 0;
 }
 /* At most `limit` bytes that a socket, pipe or POLLED device has now, without waiting: empty when it has none. One
  * read(2) of its descriptor, which the event loop does not read while no read waits (read_allocate gives no buffer).
