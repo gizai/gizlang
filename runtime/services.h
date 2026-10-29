@@ -87,6 +87,8 @@ void gizlang_memory_census_fault(Gizlang_Context *,int64_t top,int (*sink)(void 
 int32_t gizlang_services_ref_create(Gizlang_Context *,const Gizlang_HeapType *,const void *,Gizlang_Ref *);
 int32_t gizlang_services_ref_load(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
 int32_t gizlang_services_ref_take(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
+int32_t gizlang_services_ref_lend(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void **payload);
+int32_t gizlang_services_ref_return(Gizlang_Context *,Gizlang_Ref);
 int32_t gizlang_services_ref_upgrade(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,Gizlang_Ref *out);
 int64_t gizlang_memory_collections(int32_t *status,Gizlang_Context *);
 int64_t gizlang_memory_expand(int32_t *status,Gizlang_Context *,int64_t payload);
