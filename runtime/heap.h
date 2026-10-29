@@ -42,7 +42,7 @@ typedef struct {
 GIZLANG_ABI_ASSERT(sizeof(Gizlang_HeapType)==64,"heap type ABI mismatch");
 typedef struct {
     const Gizlang_ValueLayout *layout;
-    const void *value;
+    const void *value;      /* NULL until the slot is first used (compiler/ownership.giz clearSlots): no value yet */
 } Gizlang_HeapValueRoot;
 typedef struct Gizlang_HeapRoots {
     Gizlang_Heap *heap;
