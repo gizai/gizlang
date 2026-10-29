@@ -255,7 +255,6 @@ method, with no annotation, and compiles to a direct call.
   `v.splice(i, n, ...items)` (gives the removed items), `v.unshift(...items)`, `v.fill(x)`.
 - `v.toSorted(compare)` and `v.sort(compare)` (in place, on a `let`) take a TypeScript comparator, negative when `a` goes
   first (`(a, b) => a - b`, `a.name.localeCompare(b.name)`), or a bool `before(a, b)`, true when `a` goes first.
-  `giz fmt` writes the former name `v.sorted(f)` as `v.toSorted(f)`.
 - `new Map<K, V>()` with `set`, `get` (an `Option`), `has`, `delete`, `size`, `keys`, `values` and
   `merge`; `new Set<K>()` with `add`, `has`, `delete`, `size` and `values`. `new Map([[k, v], ...])` and
   `new Set([a, b])` start with those items, and `[...s]` spreads a Set (or a Map's values) as it spreads a Vec.

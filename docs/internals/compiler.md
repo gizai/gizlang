@@ -769,11 +769,10 @@ types and meaning:
 | `let o = Option.none<T>()` | `let o: T \| undefined = undefined` | a local with no written type |
 | `join(v, ",")`, `Text.trim(s)` | `v.join(",")`, `s.trim()` | a prelude function that is a method of the first argument's type |
 | `newMap<K, V>()`, `ns.newX()` | `new Map<K, V>()`, `new ns.X()` | a constructor function of a type that the call site names |
-| `v.sorted(f)` | `v.toSorted(f)` | the call reaches the prelude function by its former name (modern.giz `renamed`) |
 | `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` or a `Result` (`x` alone: an `Option`) |
 | `x.isSome()` | `x !== undefined` | `x` is an `Option` |
 | `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own), as where `x !== undefined` holds |
-| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each return is `Result.ok(...)` or `Result.err(...)`, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), `f` is no function value, and no call in its body faults where it would propagate |
+| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each return is `Result.ok(...)` or `Result.err(...)`, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), and no call in its body faults where it would propagate. In a caller that does not throw, `f()!` and `f().unwrap()` become `f()` |
 | `expect(!f().isOk()).toBe(true)`, `expect(f().isOk()).toBe(true)` | `expect(() => f()).toThrow()`, `expect(() => f()).not.toThrow()` | `f()` is one call chain; toThrow reads the arrow's Result, returned or thrown |
 | `return x;` after `while (true) {...}` or a return | nothing | the function has a written type |
 | `x.kind === "some"`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
@@ -796,11 +795,13 @@ types and meaning:
 - `{"modernize": "bytes"}` (`giz fmt --bytes`) makes only the byte-name rewrites of a string's members: `s.length`,
   `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`,
   `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`. The other passes make none of them.
-- A module whose rewritten program fails the check keeps its old text; the others change.
+- A module whose rewritten program fails the check keeps its old text; the others change. `giz fmt` prints each own
+  function that keeps its `Result<T, E>` as ``NAME keeps its Result: WHY at `LINE` ``, with the line that reads it.
 - `{"modernize": "census"}` (`giz fmt --tree`) rewrites nothing. The checker applies the `Result` → `throws` rule to
   the exported functions only (`W_MODERN` 5). The reply lists each function as `KEPT OFFSET NAME PATH`, with KEPT 1
-  when the program reads its Result in another way. The CLI joins the replies of all programs under its roots. A
-  program that does not check (a test of a refusal, a fragment) is listed and skipped.
+  when the program reads its Result in another way. A kept row is followed by `= WHY OFFSET PATH`: why (`value`,
+  `argument`, `method`, `fault` or `local`) and the token that keeps it. The CLI joins the replies of all programs
+  under its roots. A program that does not check (a test of a refusal, a fragment) is listed and skipped.
   `{"modernize": "throws NAME..."}` then rewrites only those exported functions of the file.
 
 #### Transaction rules
