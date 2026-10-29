@@ -80,8 +80,8 @@ function main(): void {
 }
 ```
 **Enums** are numbers or strings. `enum Color { Red, Green = 5, Blue }` makes `Color.Blue` 6, and the type `Color` is an
-`i64`. `enum Dir { Up = "UP" }` makes a `string`. A **literal union** (`"a" | "b"`, `1 | 2`) is the type of its
-literals.
+`i64`. `Color[6]` is "Blue": the name of the last member of that value, or "" when no member has it.
+`enum Dir { Up = "UP" }` makes a `string`. A **literal union** (`"a" | "b"`, `1 | 2`) is the type of its literals.
 
 An **untagged union** `A | B` (`string | number`, `string[] | boolean`) holds a value of one of its members. A value
 of a member's type is one where the union is expected. `typeof x === "string"` (or `!==`) narrows `x` to that member,
