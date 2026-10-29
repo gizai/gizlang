@@ -24,7 +24,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 const { version: CLI_VERSION } = createRequire(import.meta.url)('../package.json')
 const DEFAULT_URL = 'https://www.giz.ai'
 const CLIENT_ID = 'giz-cli'
-const SCOPES = ['giz.read', 'giz.inference', 'giz.write', 'giz.execute', 'giz.destructive', 'offline_access']
+// openid and email: GizStack admits a Giz token only with a verified email claim (gizstack gizid verified).
+const SCOPES = ['giz.read', 'giz.inference', 'giz.write', 'giz.execute', 'giz.destructive', 'openid', 'email', 'offline_access']
 // Named at sign-in: giz.ai exchanges a refresh token only for a resource the sign-in named (signin.giz gizstackToken).
 const GIZSTACK_RESOURCE = 'https://gizstack.com'
 const BOOLEAN_OPTIONS = new Set(['help', 'json', 'no-open', 'version', 'device'])
