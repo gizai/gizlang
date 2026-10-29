@@ -991,6 +991,18 @@ int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t 
     return stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
                          : transmit(status, context, stream, data, length);
 }
+/* The bytes a plain TCP connection takes now, without waiting: fewer than LENGTH (0 too) while its socket buffer is
+ * full, as a libuv write tries first. Another stream writes all of them, waiting as gizlang_system_write does. */
+int64_t gizlang_system_try_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    if (!stream || length <= 0) return 0;
+    if (stream->kind != TCP_STREAM || stream->layer) return gizlang_system_write(status, context, handle, address, length);
+    if(stream->access&&!(stream->access&2))return UV_EBADF;
+    int64_t sent = gizlang_services_tcp_try_write(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length);
+    if (sent == UV_EAGAIN) return 0;
+    if (sent == UV_ENOSYS) return transmit(status, context, stream, (const void *)(uintptr_t)address, length);
+    return sent;
+}
 /* Positional file I/O (pread and pwrite): each call owns its buffer and offset,
  * and does not use or move the stream position, so several reads and writes
  * at offsets run at once beside sequential ones. `positional` counts them;
