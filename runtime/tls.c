@@ -233,8 +233,9 @@ static const Gizlang_StreamLayer layer = {
 
 /* Handshake on a context ready for one side; 0 or a negative code. A lazy
  * server installs the layer at once and its first read runs the handshake
- * (SSL_read does), so accepting never waits on a client. */
-static int64_t start(int32_t *status, Gizlang_Context *context, int64_t handle, SSL_CTX *settings, const char *host, int lazy) {
+ * (SSL_read does), so accepting never waits on a client. A client that does
+ * not CHECK puts HOST in SNI only (a name, not an address) and verifies no name. */
+static int64_t start(int32_t *status, Gizlang_Context *context, int64_t handle, SSL_CTX *settings, const char *host, int lazy, int check) {
     SSL *ssl = SSL_new(settings);
     SSL_CTX_free(settings);
     BIO *in = BIO_new(BIO_s_mem()), *out = BIO_new(BIO_s_mem());
@@ -244,8 +245,8 @@ static int64_t start(int32_t *status, Gizlang_Context *context, int64_t handle, 
         unsigned char numeric[16];
         int literal = inet_pton(AF_INET, host, numeric) == 1 || inet_pton(AF_INET6, host, numeric) == 1;
         /* Names go in SNI; an address literal may not (RFC 6066). */
-        int identified=literal?X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl),host):SSL_set1_host(ssl,host);
-        if ((!literal && !SSL_set_tlsext_host_name(ssl, host)) || identified!=1) { int64_t error = failure(ssl); release_ssl(ssl); return error; }
+        int identified=!check?1:literal?X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl),host):SSL_set1_host(ssl,host);
+        if ((!literal && *host && !SSL_set_tlsext_host_name(ssl, host)) || identified!=1) { int64_t error = failure(ssl); release_ssl(ssl); return error; }
         SSL_set_connect_state(ssl);
     } else SSL_set_accept_state(ssl);
     if (lazy) { int64_t installed = gizlang_stream_layer(status, handle, &layer, ssl); if (*status || installed) release_ssl(ssl); return *status ? 0 : installed; }
@@ -285,6 +286,30 @@ static int chain(SSL_CTX *settings, X509 *certificate, int index) {
     int used = SSL_CTX_use_certificate(settings, certificate);
     X509_free(certificate); return used;
 }
+/* The system's trusted roots in SETTINGS; whether they loaded. */
+static int system_roots(SSL_CTX *settings){
+    int loaded=0;
+#ifdef __APPLE__
+    // SecTrust owns system trust; no OpenSSL paths, env overrides, copied
+    // anchors, permissive callback or trust exception. Legacy renegotiation
+    // is disabled so retained peer evaluation belongs to one handshake.
+    SSL_CTX_set_options(settings,SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_cert_verify_callback(settings,darwin_verify,NULL);loaded=1;
+#elif defined(_WIN32)
+    // The system ROOT store (OpenSSL 3.2+ winstore): OpenSSL's default paths name the build machine's folders.
+    loaded=SSL_CTX_load_verify_store(settings,"org.openssl.winstore://")==1;
+#else
+    // The distribution's roots: OpenSSL's default paths name the folder it was built in (a managed or release
+    // OpenSSL found no root on the hosts and every https fetch failed, 10/19). SSL_CERT_FILE or SSL_CERT_DIR still wins.
+    if(getenv("SSL_CERT_FILE")||getenv("SSL_CERT_DIR")){loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
+    else{
+        static const char *const bundles[]={"/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/ssl/ca-bundle.pem","/etc/pki/tls/cacert.pem","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem","/etc/ssl/cert.pem"};
+        for(size_t i=0;!loaded&&i<sizeof(bundles)/sizeof(bundles[0]);i++){loaded=access(bundles[i],R_OK)==0&&SSL_CTX_load_verify_locations(settings,bundles[i],NULL)==1;}
+        if(!loaded){ERR_clear_error();loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
+    }
+#endif
+    return loaded;
+}
 /* One client context owner serves offline authority admission and handshakes.
  * Explicit authority never reads or falls back to a host root store. */
 static SSL_CTX *client_settings(int32_t *status,const void *authority,int64_t length,int64_t *error){
@@ -293,27 +318,7 @@ static SSL_CTX *client_settings(int32_t *status,const void *authority,int64_t le
     SSL_CTX_set_min_proto_version(settings,TLS1_2_VERSION);SSL_CTX_set_verify(settings,SSL_VERIFY_PEER,NULL);
     int loaded=0;
     if(length){loaded=certificates(authority,length,settings,trust,1)>0;}
-    else{
-#ifdef __APPLE__
-        // SecTrust owns system trust; no OpenSSL paths, env overrides, copied
-        // anchors, permissive callback or trust exception. Legacy renegotiation
-        // is disabled so retained peer evaluation belongs to one handshake.
-        SSL_CTX_set_options(settings,SSL_OP_NO_RENEGOTIATION);
-        SSL_CTX_set_cert_verify_callback(settings,darwin_verify,NULL);loaded=1;
-#elif defined(_WIN32)
-        // The system ROOT store (OpenSSL 3.2+ winstore): OpenSSL's default paths name the build machine's folders.
-        loaded=SSL_CTX_load_verify_store(settings,"org.openssl.winstore://")==1;
-#else
-        // The distribution's roots: OpenSSL's default paths name the folder it was built in (a managed or release
-        // OpenSSL found no root on the hosts and every https fetch failed, 10/19). SSL_CERT_FILE or SSL_CERT_DIR still wins.
-        if(getenv("SSL_CERT_FILE")||getenv("SSL_CERT_DIR")){loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
-        else{
-            static const char *const bundles[]={"/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/ssl/ca-bundle.pem","/etc/pki/tls/cacert.pem","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem","/etc/ssl/cert.pem"};
-            for(size_t i=0;!loaded&&i<sizeof(bundles)/sizeof(bundles[0]);i++){loaded=access(bundles[i],R_OK)==0&&SSL_CTX_load_verify_locations(settings,bundles[i],NULL)==1;}
-            if(!loaded){ERR_clear_error();loaded=SSL_CTX_set_default_verify_paths(settings)==1;}
-        }
-#endif
-    }
+    else loaded=system_roots(settings);
     if(!loaded){SSL_CTX_free(settings);ERR_clear_error();*error=GIZLANG_TLS_VERIFY-X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;return NULL;}return settings;
 }
 int64_t gizlang_tls_authority(int32_t *status,Gizlang_Context *context,int64_t address,int64_t length){
@@ -330,7 +335,88 @@ int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t ha
     memcpy(host, (const void *)(uintptr_t)host_address, (size_t)host_length); host[host_length] = 0;
     if (memchr(host, 0, (size_t)host_length)) return UV_EINVAL;
     int64_t error=0;SSL_CTX *settings=client_settings(status,(const void *)(uintptr_t)authority,authority_length,&error);if(!settings)return error;
-    return start(status, context, handle, settings, host, 0);
+    return start(status, context, handle, settings, host, 0, 1);
+}
+
+/* A client that checks the server's certificate but does not refuse it, as Node's TLS client: its caller decides
+ * (rejectUnauthorized) from gizlang_tls_session's verify result. NAME goes in SNI when it is a name, not an address;
+ * AUTHORITY replaces the system's roots when it is not empty. The host check is the caller's (checkServerIdentity). */
+int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
+                                     int64_t authority, int64_t authority_length) {
+    char name[256];
+    if (name_length < 0 || name_length >= (int64_t)sizeof(name) || authority_length < 0 || authority_length > MOST_AUTHORITY_BYTES) return UV_EINVAL;
+    memcpy(name, (const void *)(uintptr_t)name_address, (size_t)name_length); name[name_length] = 0;
+    if (memchr(name, 0, (size_t)name_length)) return UV_EINVAL;
+    SSL_CTX *settings = SSL_CTX_new(TLS_client_method());
+    if (!settings) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    SSL_CTX_set_min_proto_version(settings, TLS1_2_VERSION);
+    SSL_CTX_set_verify(settings, SSL_VERIFY_NONE, NULL);
+    // A store that fails to load leaves the result an error (unable to get the issuer), as Node reports it.
+    if (authority_length) (void)certificates((const void *)(uintptr_t)authority, authority_length, settings, trust, 0);
+    else (void)system_roots(settings);
+    ERR_clear_error();
+    return start(status, context, handle, settings, name, 0, 0);
+}
+/* What Node's TLSWrap reports of a secured stream, as lines of tab-separated fields: protocol, cipher, standardName,
+ * servername, verify (the X509 result) and verifyText, then the peer's certificate when it sent one: subject and issuer
+ * (one line per entry: subject.CN, issuer.O, ...), subjectaltname, valid_from, valid_to, serialNumber, fingerprint,
+ * fingerprint256 and raw (hex DER). Empty when the stream has no TLS. */
+void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t handle, Gizlang_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    SSL *ssl = gizlang_stream_layer_state(status, handle, &layer);
+    if (!ssl) return;
+    BIO *text = BIO_new(BIO_s_mem());
+    if (!text) { *status = GIZLANG_FAULT_MEMORY; return; }
+    const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+    const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    long verify = SSL_get_verify_result(ssl);
+    BIO_printf(text, "protocol\t%s\ncipher\t%s\nstandardName\t%s\nservername\t%s\nverify\t%ld\nverifyText\t%s\n", SSL_get_version(ssl),
+               cipher ? SSL_CIPHER_get_name(cipher) : "", cipher ? SSL_CIPHER_standard_name(cipher) : "", servername ? servername : "",
+               verify, X509_verify_cert_error_string(verify));
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (peer) {
+        const char *sides[] = {"subject", "issuer"};
+        X509_NAME *names[] = {X509_get_subject_name(peer), X509_get_issuer_name(peer)};
+        for (int side = 0; side < 2; side++) {
+            for (int i = 0; i < X509_NAME_entry_count(names[side]); i++) {
+                X509_NAME_ENTRY *entry = X509_NAME_get_entry(names[side], i);
+                unsigned char *value = NULL;
+                int length = ASN1_STRING_to_UTF8(&value, X509_NAME_ENTRY_get_data(entry));
+                if (length < 0) continue;
+                BIO_printf(text, "%s.%s\t%.*s\n", sides[side], OBJ_nid2sn(OBJ_obj2nid(X509_NAME_ENTRY_get_object(entry))), length, value);
+                OPENSSL_free(value);
+            }
+        }
+        int at = X509_get_ext_by_NID(peer, NID_subject_alt_name, -1);
+        if (at >= 0) { BIO_printf(text, "subjectaltname\t"); X509V3_EXT_print(text, X509_get_ext(peer, at), 0, 0); BIO_printf(text, "\n"); }
+        BIO_printf(text, "valid_from\t"); ASN1_TIME_print(text, X509_get0_notBefore(peer));
+        BIO_printf(text, "\nvalid_to\t"); ASN1_TIME_print(text, X509_get0_notAfter(peer));
+        BIGNUM *serial = ASN1_INTEGER_to_BN(X509_get0_serialNumber(peer), NULL);
+        char *hex = serial ? BN_bn2hex(serial) : NULL;
+        BIO_printf(text, "\nserialNumber\t%s\n", hex ? hex : "");
+        OPENSSL_free(hex); BN_free(serial);
+        const char *digests[] = {"fingerprint", "fingerprint256"};
+        const EVP_MD *kinds[] = {EVP_sha1(), EVP_sha256()};
+        for (int d = 0; d < 2; d++) {
+            unsigned char md[EVP_MAX_MD_SIZE]; unsigned int size = 0;
+            if (X509_digest(peer, kinds[d], md, &size) != 1) continue;
+            BIO_printf(text, "%s\t", digests[d]);
+            for (unsigned int i = 0; i < size; i++) BIO_printf(text, i ? ":%02X" : "%02X", md[i]);
+            BIO_printf(text, "\n");
+        }
+        unsigned char *der = NULL;
+        int length = i2d_X509(peer, &der);
+        if (length > 0) { BIO_printf(text, "raw\t"); for (int i = 0; i < length; i++) BIO_printf(text, "%02x", der[i]); BIO_printf(text, "\n"); }
+        OPENSSL_free(der);
+        X509_free(peer);
+    }
+    ERR_clear_error();
+    char *data = NULL;
+    long count = BIO_get_mem_data(text, &data);
+    unsigned char *copy = count > 0 ? gizlang_buffer_allocate(context, (uint64_t)count) : NULL;
+    if (count > 0 && !copy) *status = GIZLANG_FAULT_MEMORY;
+    else if (count > 0) { memcpy(copy, data, (size_t)count); *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, (int64_t)count}; }
+    BIO_free(text);
 }
 /* ALPN (RFC 7301): h2 when the client offers it, else http/1.1. gizlang:http
  * serves HTTP/2 on a connection that starts with its preface; a client that
@@ -880,5 +966,5 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
     if(settings)SSL_CTX_up_ref(settings);
     uv_mutex_unlock(&credentials_lock);
     if(!settings){*status=GIZLANG_FAULT_TASK;return 0;}
-    return start(status,context,handle,settings,NULL,lazy);
+    return start(status,context,handle,settings,NULL,lazy,1);
 }

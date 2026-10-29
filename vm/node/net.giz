@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node's network bindings (internalBinding tcp_wrap and stream_wrap) on SDK sockets, so Node's own lib/net.js runs
-// unchanged above them. A handle is a JavaScript object whose hidden slot names a connection in this module's table.
+// Node's network bindings (internalBinding tcp_wrap, pipe_wrap, stream_wrap and tls_wrap) on SDK sockets, so Node's
+// own lib/net.js runs unchanged above them. A handle is a JavaScript object whose hidden slot names a connection in this
+// module's table.
 // Blocking work (accept, read, connect) runs in a task that only sends plain events on the realm's I/O channel
 // (JS.ioPort); the loop then calls the handle's callback (onconnection, onread, oncomplete) on the JavaScript side.
-// Writes are synchronous: kLastWriteWasAsync stays 0.
+// Writes go out when the loop is about to wait; bytes the socket does not take wait in a writer task, and the write is
+// asynchronous then.
 import {System, Stream, Listener, IoError, Child, ExitStatus, Stdio, ProcessGrant, spawnOptions} from "gizlang:system";
 import * as Sys from "gizlang:system";
 import * as Text from "gizlang:text";
@@ -13,8 +15,11 @@ import * as Task from "gizlang:task";
 import * as Memory from "gizlang:memory";
 import * as JS from "../host.giz";
 import * as Web from "gizlang:http";
+import * as Tls from "gizlang:tls";
 import {clockSeconds} from "../heap.giz";
-import {str, getName, setName, int, arg, argInt, argText, textOf, bufferOf} from "./common.giz";
+import {
+    str, getName, setName, int, arg, argInt, argText, textOf, bufferOf, put, codedError, throwCoded
+} from "./common.giz";
 
 // libuv's error numbers as Node sees them.
 const UV_EOF = -4095;
@@ -37,6 +42,8 @@ const CLOSED = 7;
 // The writer task of a connection sent all it held (the number is 0) or failed (an error code): the writes that
 // waited for it complete.
 const WROTE = 8;
+// A connection's TLS handshake ended: the number is 0, or the error code.
+const HANDSHAKE = 9;
 // An EXITED event's number: the exit code, or this plus the signal that ended the child.
 const SIGNALLED = 1000000;
 // Frames on an IPC pipe: a kind byte, a 4-byte little-endian length, then the payload. There is no descriptor
@@ -59,11 +66,11 @@ const K_STATE_FIELDS = 5;
 /** One handle: a listener or a stream, where it binds, its JavaScript object, whether a reader task runs (and should
  * go on), the connections its accept task has taken that the loop has not handed out, and the bytes written this turn
  * that have not gone out (OUT); the bytes its writer task holds (QUEUED: the socket took no more at once), the
- * channel to that task, and whether the loop counts the task as a live source (WRITING). */
+ * channel to that task, whether the loop counts the task as a live source (WRITING), and its TLS state (TLS_*). */
 type Conn = { handle: JS.JsValue; listener: Option<Listener>; stream: Option<Stream>; host: string; port: i64;
     reading: Task.Atomic; reader: bool; refed: bool; counted: bool; accepted: Task.Channel<Stream>; open: bool;
     ipc: bool; framed: bool; shared: bool; carry: bytes; child: Option<Child>; out: bytes; written: i64; parser: i64;
-    queued: Task.Atomic; writes: Option<Task.Channel<bytes>>; writing: bool; };
+    queued: Task.Atomic; writes: Option<Task.Channel<bytes>>; writing: bool; tls: i64; };
 /** An HTTPParser: its feed, whether it is paused, the bytes of the read it parses (getCurrentBuffer), its object, the
  * connection it consumes (-1 for none) and its native request path's record (HTTP: Net.https, -1 before its first
  * request, -2 for a connection Node's code serves). A consumed connection's reads go to the parser natively, as Node's
@@ -84,6 +91,7 @@ type Net = { conns: Ref<Vec<Conn>>; parsers: Ref<Vec<Parser>>;
     slot: JS.JsValue;
     state: JS.JsValue;
     blank: Web.Feed;
+    tls: Ref<TlsState>;
 };
 /** The I/O target of the connections' events, the TCP prototype (an accepted connection is a TCP object), the
  * connections with bytes in OUT (DIRTY), and the free native http records (the first SPARES of SPARE: a Vec has no pop). */
@@ -145,7 +153,8 @@ function attach(heap: mut JS.Heap, net: Net, handle: JS.JsValue, stream: Option<
         parser: -1,
         queued: Task.atomic(0),
         writes: undefined,
-        writing: false };
+        writing: false,
+        tls: TLS_NONE };
     const at = Memory.update(net.conns, (v: mut Vec<Conn>) => { v.push(c); return v.length - 1; });
     try JS.defineData(heap, handle, slotOf(net), int(at));
     try setName(heap, handle, "writeQueueSize", int(0));
@@ -191,6 +200,12 @@ function onEvent(heap: mut JS.Heap, net: Net, word: i64, n: i64, data: bytes): J
         return JS.ok(JS.undefinedValue());
     }
     if (!c.open) { return JS.ok(JS.undefinedValue()); }
+    // Bytes a reader took before the TLS wrap are the peer's first records: they go back to the stream.
+    if (c.tls === TLS_WRAPPED && kind === READ && n > 0) {
+        giveBack(net, at, data);
+        return JS.ok(JS.undefinedValue());
+    }
+    if (kind === HANDSHAKE) { return handshaken(heap, net, at, n); }
     if (kind === WROTE) {
         // A drain the loop sees after newer bytes went to the task waits for the task's next drain.
         if (c.writing && (n < 0 || c.queued.load() === 0)) { try wrote(heap, net, at, n); }
@@ -229,6 +244,10 @@ function onEvent(heap: mut JS.Heap, net: Net, word: i64, n: i64, data: bytes): J
     } else if (kind === STOPPED) {
         let c2 = conn(net, at);
         if (c2.reader) { c2.reader = false; update(net, at, c2); hold(heap, net, at, false); }
+        if (c2.tls === TLS_WRAPPED) {
+            if (secureOf(net, at).started) { startTls(heap, net, at); }
+            return JS.ok(JS.undefinedValue());
+        }
         if (c2.reading.load() === 1) { const r = startReading(heap, net, at); }
     } else if (kind === EXITED) {
         hold(heap, net, at, false);
@@ -261,6 +280,14 @@ function onEvent(heap: mut JS.Heap, net: Net, word: i64, n: i64, data: bytes): J
 /** Starts the reader task of connection AT: reads until EOF, an error or readStop, each read one event. */
 function startReading(heap: mut JS.Heap, net: Net, at: i64): i64 {
     let c = conn(net, at);
+    // A TLS connection reads once its handshake is over (handshaken); a server's first readStart starts that handshake.
+    if (c.tls === TLS_WRAPPED || c.tls === TLS_SHAKING) {
+        let s = secureOf(net, at);
+        s.reading = true;
+        setSecure(net, s);
+        if (c.tls === TLS_WRAPPED && s.server) { startTls(heap, net, at); }
+        return 0;
+    }
     match (c.stream) {
         Option.some(stream) => {
             c.reading.store(1);
@@ -368,6 +395,8 @@ function append(heap: mut JS.Heap, net: Net, at: i64, data: bytes): void {
  * that reads nothing never blocks the loop. A failed send reaches the handle as a read error, as libuv reports a
  * write that failed after it returned. */
 function flush(heap: mut JS.Heap, net: Net, at: i64): void {
+    // A wrapped connection's bytes wait for its handshake, which sends them first (handshake).
+    if (conn(net, at).tls === TLS_WRAPPED) { return; }
     const out = Memory.update(net.conns, (v: mut Vec<Conn>) => { const o = v[at].out; v[at].out = b""; return o; });
     if (out.length === 0) { return; }
     const c = conn(net, at);
@@ -403,37 +432,41 @@ function queue(heap: mut JS.Heap, net: Net, at: i64, stream: Stream, rest: bytes
         const events = JS.ioPort(heap);
         const target = targetOf(net);
         const queued = c.queued;
-        Task.spawn(() => {
-            while (true) {
-                const data = Task.receive(writes);
-                if (data !== undefined) {
-                    if (data.length === 0) {
-                        let status = 0;
-                        match (stream.shutdown()) {
-                            Result.ok(done) => {}
-                            Result.err(e) => { status = e.code; }
-                        }
-                        JS.post(events, JS.IoEvent(target, SHUT + at * 256, status, b""));
-                    } else {
-                        match (stream.write(data)) {
-                            Result.ok(n) => {
-                                if (queued.fetchAdd(-data.length) === data.length) {
-                                    JS.post(events, JS.IoEvent(target, WROTE + at * 256, 0, b""));
-                                }
-                            }
-                            Result.err(e) => {
-                                queued.store(0);
-                                JS.post(events, JS.IoEvent(target, WROTE + at * 256, e.code, b""));
-                                JS.post(events, JS.IoEvent(target, READ + at * 256, e.code, b""));
-                            }
-                        }
-                    }
-                } else { return 0; }
-            }
-        });
+        Task.spawn(() => { return writeLoop(stream, writes, queued, events, target, at); });
     }
     update(net, at, c);
     void Task.send(writes, rest);
+}
+/** The writer task of connection AT: sends what comes on WRITES until the channel closes; an empty piece shuts the
+ * write side (SHUT). WROTE tells the loop when QUEUED reaches 0, or the error a send met. */
+function writeLoop(
+    stream: Stream, writes: Task.Channel<bytes>, queued: Task.Atomic, events: JS.IoPort, target: i64, at: i64
+): i64 {
+    while (true) {
+        const data = Task.receive(writes);
+        if (data === undefined) { return 0; }
+        if (data.length === 0) {
+            let status = 0;
+            match (stream.shutdown()) {
+                Result.ok(done) => {}
+                Result.err(e) => { status = e.code; }
+            }
+            JS.post(events, JS.IoEvent(target, SHUT + at * 256, status, b""));
+        } else {
+            match (stream.write(data)) {
+                Result.ok(n) => {
+                    if (queued.fetchAdd(-data.length) === data.length) {
+                        JS.post(events, JS.IoEvent(target, WROTE + at * 256, 0, b""));
+                    }
+                }
+                Result.err(e) => {
+                    queued.store(0);
+                    JS.post(events, JS.IoEvent(target, WROTE + at * 256, e.code, b""));
+                    JS.post(events, JS.IoEvent(target, READ + at * 256, e.code, b""));
+                }
+            }
+        }
+    }
 }
 /** Sends every connection's gathered bytes: the loop calls it before it waits (JS.onPoll). */
 function flushAll(heap: mut JS.Heap, net: Net): void {
@@ -982,7 +1015,8 @@ function realmNet(heap: mut JS.Heap): Net throws string {
         date: Memory.create(b""),
         slot: JS.symbolValue(heap, str(heap, "gizlang.net")),
         state: state,
-        blank: Web.feed() };
+        blank: Web.feed(),
+        tls: Memory.create<TlsState>({ contexts: [], secure: [] }) };
     JS.onPoll(heap, (h: mut JS.Heap): Result<bool, string> => { flushAll(h, net); return Result.ok(true); });
     const target = JS.ioTarget(heap, (h: mut JS.Heap, word: i64, n: i64, data: bytes): Result<JS.JsValue, string> => {
         return onEvent(h, net, word, n, data);
@@ -1367,6 +1401,8 @@ export type Bindings = {
     processWrap: JS.JsValue;
     httpParser: JS.JsValue;
     spawnSync: JS.JsValue;
+    tlsWrap: JS.JsValue;
+    secureContext: JS.JsValue;
 };
 export function bindings(heap: mut JS.Heap, sys: System): Bindings throws string {
     const net = try realmNet(heap);
@@ -1444,7 +1480,9 @@ export function bindings(heap: mut JS.Heap, sys: System): Bindings throws string
         return spawnSync(h, sys, arg(args, 0));
     });
     const parser = try httpParser(heap, net);
-    return Bindings(streamWrap, tcpWrap, pipeWrap, processWrap, parser, spawnSyncBinding);
+    const tls = try tlsWrap(heap, net, sys, streamProto);
+    const context = try secureContext(heap, net);
+    return Bindings(streamWrap, tcpWrap, pipeWrap, processWrap, parser, spawnSyncBinding, tls, context);
 }
 
 // llhttp's method names in its order: HTTPParser reports a request's method as an index into allMethods.
@@ -1850,4 +1888,433 @@ function httpParser(heap: mut JS.Heap, net: Net): JS.JsValue throws string {
     }
     try setName(heap, binding, "ConnectionsList", list);
     return binding;
+}
+
+// ---- tls_wrap and SecureContext: TLS on a stream handle, over gizlang:tls -------------------------------------------
+//
+// tls_wrap.wrap(handle, context, isServer) gives a TLSWrap that takes the handle's connection: its events go to the
+// TLSWrap, which is a stream handle of the same connection. The handshake runs in the connection's writer task once the
+// client calls start() or the server starts reading, and after the reader that was running stopped (its last bytes go
+// back to the stream: they are the peer's first records). Writes made meanwhile wait in the task. Then the stream reads
+// and writes through gizlang:tls, and HANDSHAKE calls onhandshakedone. The client checks the server's certificate but
+// never refuses it: Node's JavaScript decides from verifyError() and getPeerCertificate() (rejectUnauthorized).
+// Differences: no session reuse, ALPN, SNI callbacks, OCSP, client certificates, renegotiation or key logging, and a
+// stream that was reading before the wrap must get the peer's next bytes before the handshake starts (a server does).
+
+// A connection's TLS (Conn.tls): none; wrapped (the handshake waits for its start and for the reader that ran to
+// stop); in its handshake; secure.
+const TLS_NONE = 0;
+const TLS_WRAPPED = 1;
+const TLS_SHAKING = 2;
+const TLS_SECURE = 3;
+
+/** A SecureContext (internalBinding('crypto')): the PEM chain, key and authorities its methods were given, and the server
+ * credentials made from them at its first server wrap. */
+type Context = { chain: bytes; key: bytes; ca: bytes; credentials: Option<Tls.Credentials>; };
+/** The TLS of connection AT: its side, whether its handshake may start (start, or the server's readStart), whether the
+ * stream asked to read meanwhile, and the server's credentials or the client's authorities and SNI name. */
+type Secure = {
+    at: i64; server: bool; started: bool; reading: bool; credentials: Option<Tls.Credentials>; authority: bytes;
+    servername: string;
+};
+type TlsState = { contexts: Vec<Context>; secure: Vec<Secure>; };
+
+function secureOf(net: Net, at: i64): Secure {
+    return Memory.update(net.tls, (t: mut TlsState) => {
+        let found: Secure = {
+            at: -1,
+            server: false,
+            started: false,
+            reading: false,
+            credentials: undefined,
+            authority: b"",
+            servername: ""
+        };
+        for (const s of t.secure) { if (s.at === at) { found = s; } }
+        return found;
+    });
+}
+function setSecure(net: Net, s: Secure): void {
+    Memory.update(net.tls, (t: mut TlsState) => {
+        let i = t.secure.length - 1;
+        while (i >= 0 && t.secure[i].at !== s.at) { i -= 1; }
+        if (i >= 0) { t.secure[i] = s; } else { t.secure.push(s); }
+        return 0;
+    });
+}
+/** The handshake of connection AT may start: a client's start(), or a server's wrap. It starts now unless the
+ * reader that ran before the wrap is still blocked in its last read (STOPPED starts it then). */
+function startTls(heap: mut JS.Heap, net: Net, at: i64): void {
+    let s = secureOf(net, at);
+    s.started = true;
+    setSecure(net, s);
+    const c = conn(net, at);
+    if (c.tls === TLS_WRAPPED && !c.reader && c.stream !== undefined) { handshake(heap, net, at, s); }
+}
+/** Runs connection AT's handshake in a new writer task, which then sends what was written meanwhile (writeLoop). */
+function handshake(heap: mut JS.Heap, net: Net, at: i64, s: Secure): void {
+    let c = conn(net, at);
+    match (c.stream) {
+        Option.some(stream) => {
+            c.tls = TLS_SHAKING;
+            if (!c.writing) { c.writing = true; JS.ioRef(heap, 1); }
+            const writes = Task.channel<bytes>(1 << 16);
+            c.writes = writes;
+            update(net, at, c);
+            hold(heap, net, at, true);
+            const events = JS.ioPort(heap);
+            const target = targetOf(net);
+            const queued = c.queued;
+            Task.spawn(() => {
+                match (secured(stream, s)) {
+                    Result.ok(done) => {
+                        JS.post(events, JS.IoEvent(target, HANDSHAKE + at * 256, 0, b""));
+                        return writeLoop(stream, writes, queued, events, target, at);
+                    }
+                    Result.err(e) => { JS.post(events, JS.IoEvent(target, HANDSHAKE + at * 256, e.code, b"")); }
+                }
+                return 0;
+            });
+            // What was written before the handshake waits for it in the task.
+            flush(heap, net, at);
+        }
+        Option.none() => {}
+    }
+}
+function secured(stream: Stream, s: Secure): Stream throws IoError {
+    match (s.credentials) {
+        Option.some(credentials) => { return try Tls.server(stream, credentials); }
+        Option.none() => { return try Tls.clientUnchecked(stream, s.servername, s.authority); }
+    }
+}
+/** HANDSHAKE: connection AT is secure (CODE 0) or its handshake failed. The writes that waited complete when the task
+ * has sent them; reading starts if the stream asked for it. A TLS failure reaches onerror, as TLSWrap reports it; a
+ * connection that ended reaches onread. */
+function handshaken(heap: mut JS.Heap, net: Net, at: i64, code: i64): JS.JsValue throws string {
+    hold(heap, net, at, false);
+    let c = conn(net, at);
+    if (code < 0) {
+        if (c.writing) { try wrote(heap, net, at, code); }
+        if (code <= TLS_FIRST && code >= TLS_LAST) {
+            const message = IoError(code).message();
+            const name = message.toUpperCase().replaceAll(" ", "_").replaceAll("-", "_");
+            const err = try codedError(heap, "Error", `ERR_SSL_${name}`, message);
+            const onerror = try getName(heap, c.handle, "onerror");
+            if (JS.isCallable(heap, onerror)) { try JS.call(heap, onerror, c.handle, [err]); }
+            return JS.ok(JS.undefinedValue());
+        }
+        try state(heap, net, K_READ_BYTES_OR_ERROR, code);
+        const onread = try getName(heap, c.handle, "onread");
+        try JS.call(heap, onread, c.handle, [JS.undefinedValue()]);
+        return JS.ok(JS.undefinedValue());
+    }
+    c.tls = TLS_SECURE;
+    update(net, at, c);
+    if (c.writing && c.queued.load() === 0) { try wrote(heap, net, at, 0); }
+    const done = try getName(heap, c.handle, "onhandshakedone");
+    if (JS.isCallable(heap, done)) { try JS.call(heap, done, c.handle, []); }
+    const now = conn(net, at);
+    if (now.open && secureOf(net, at).reading) { const started = startReading(heap, net, at); }
+    return JS.ok(JS.undefinedValue());
+}
+// gizlang:tls's failure codes (runtime/tls.c): an OpenSSL reason or a rejected certificate.
+const TLS_FIRST = -46000;
+const TLS_LAST = -47999;
+
+/** What connection AT's TLS negotiated, if it is secure. */
+function sessionOf(net: Net, at: i64): Option<Tls.Session> {
+    const c = conn(net, at);
+    if (c.tls !== TLS_SECURE) { return undefined; }
+    match (c.stream) {
+        Option.some(stream) => { return Tls.session(stream); }
+        Option.none() => { return undefined; }
+    }
+}
+// OpenSSL's verify results by number, as Node names them (crypto_common.cc X509ErrorCode).
+const VERIFY_CODES = [
+    "", "", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_CRL", "UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+    "UNABLE_TO_DECRYPT_CRL_SIGNATURE", "UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY", "CERT_SIGNATURE_FAILURE",
+    "CRL_SIGNATURE_FAILURE", "CERT_NOT_YET_VALID", "CERT_HAS_EXPIRED", "CRL_NOT_YET_VALID", "CRL_HAS_EXPIRED",
+    "ERROR_IN_CERT_NOT_BEFORE_FIELD", "ERROR_IN_CERT_NOT_AFTER_FIELD", "ERROR_IN_CRL_LAST_UPDATE_FIELD",
+    "ERROR_IN_CRL_NEXT_UPDATE_FIELD", "OUT_OF_MEM", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_CHAIN_TOO_LONG", "CERT_REVOKED",
+    "INVALID_CA", "PATH_LENGTH_EXCEEDED", "INVALID_PURPOSE", "CERT_UNTRUSTED", "CERT_REJECTED"
+];
+/** Node's certificate object (X509ToObject) from a session's peer fields. */
+function certificateOf(heap: mut JS.Heap, peer: Vec<Tls.SessionField>): JS.JsValue throws string {
+    const out = JS.newPlain(heap);
+    const subject = JS.newPlain(heap);
+    const issuer = JS.newPlain(heap);
+    try put(heap, out, "subject", subject);
+    try put(heap, out, "issuer", issuer);
+    for (const f of peer) {
+        if (f.name.startsWith("subject.")) {
+            try put(heap, subject, f.name.byteSlice(8, f.name.byteLength), str(heap, f.value));
+        } else if (f.name.startsWith("issuer.")) {
+            try put(heap, issuer, f.name.byteSlice(7, f.name.byteLength), str(heap, f.value));
+        }
+        else if (f.name === "raw") {
+            let der = b"";
+            match (Text.hexDecode(f.value)) { Option.some(d) => { der = d; } Option.none() => {} }
+            const view = try JS.uint8ArrayOf(heap, der);
+            const buffer = try JS.globalLookup(heap, str(heap, "Buffer"));
+            const from = try getName(heap, buffer, "from");
+            const raw = try JS.call(heap, from, buffer, [view]);
+            try put(heap, out, "raw", raw);
+        }
+        else { try put(heap, out, f.name, str(heap, f.value)); }
+    }
+    try put(heap, out, "ca", JS.booleanValue(false));
+    return out;
+}
+
+function tlsWrap(heap: mut JS.Heap, net: Net, sys: System, streamProto: JS.JsValue): JS.JsValue throws string {
+    const binding = JS.newPlain(heap);
+    const tls = JS.nativeClass(heap, "TLSWrap", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.raise("TypeError: Illegal constructor");
+    });
+    const proto = try prototypeOf(heap, tls);
+    JS.setPrototype(heap, proto, streamProto);
+    try setName(heap, binding, "TLSWrap", tls);
+    try setName(heap, binding, "HAVE_SSL_TRACE", int(0));
+    // wrap(handle, context, isServer, hasActiveWriteFromPrevOwner).
+    const wrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): Result<JS.JsValue, string> => {
+        const at = indexOf(h, net, arg(args, 0));
+        const index = indexOf(h, net, arg(args, 1));
+        if (at < 0 || index < 0) { return JS.raise("TypeError: wrap() needs a stream handle and a SecureContext"); }
+        const server = JS.toBoolean(h, arg(args, 2));
+        let context = Memory.update(net.tls, (t: mut TlsState) => { return t.contexts[index]; });
+        let credentials: Option<Tls.Credentials> = undefined;
+        if (server) {
+            if (context.credentials === undefined) {
+                match (Tls.credentialsOf(sys, context.chain, context.key)) {
+                    Result.ok(made) => { context.credentials = made; }
+                    Result.err(e) => { return throwCoded(h, "Error", "ERR_SSL_NO_CERTIFICATE", e.message()); }
+                }
+                Memory.update(net.tls, (t: mut TlsState) => { t.contexts[index] = context; return 0; });
+            }
+            credentials = context.credentials;
+        }
+        const w = JS.newObject(h, proto);
+        try JS.defineData(h, w, slotOf(net), int(at));
+        try setName(h, w, "writeQueueSize", int(0));
+        let c = conn(net, at);
+        c.handle = w;
+        c.tls = TLS_WRAPPED;
+        // A running reader stops after its next read; those bytes go back to the stream (onEvent, READ). The TLSWrap
+        // reads where the handle read (Node's TLSSocket shares its reading flag), and a server's handshake starts at
+        // once, as TLSWrap's starts with the client's first bytes.
+        const wasReading = c.reader || c.reading.load() === 1;
+        c.reading.store(0);
+        update(net, at, c);
+        setSecure(
+            net,
+            {
+                at: at,
+                server: server,
+                started: server,
+                reading: wasReading,
+                credentials: credentials,
+                authority: context.ca,
+                servername: ""
+            }
+        );
+        if (server) { startTls(h, net, at); }
+        return JS.ok(w);
+    };
+    const wrapFn = JS.nativeMethod(heap, binding, "wrap", 4, wrap);
+    const which = (h: mut JS.Heap, receiver: JS.JsValue): i64 => { return indexOf(h, net, receiver); };
+    try method(heap, proto, "start", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0) { startTls(h, net, at); }
+        return JS.ok(JS.undefinedValue());
+    });
+    // receive(buffer): bytes the socket read before the wrap, given back to the stream ahead of what comes next.
+    try method(heap, proto, "receive", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        const data = try JS.bufferSourceBytes(h, arg(args, 0));
+        if (at >= 0) { giveBack(net, at, data); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "setServername", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        if (at >= 0) { let s = secureOf(net, at); s.servername = try argText(h, args, 0); setSecure(net, s); }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "getServername", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = which(h, receiver);
+        match (sessionOf(net, at)) {
+            Option.some(s) => { if (s.servername !== "") { return JS.ok(str(h, s.servername)); } }
+            Option.none() => {}
+        }
+        return JS.ok(JS.booleanValue(false));
+    });
+    // null when the peer's certificate is trusted, else Node's error of its verify result.
+    try method(heap, proto, "verifyError", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        match (sessionOf(net, which(h, receiver))) {
+            Option.some(s) => {
+                if (s.verify === 0) { return JS.ok(JS.nullValue()); }
+                const code = s.verify < VERIFY_CODES.length ? VERIFY_CODES[s.verify] : "UNSPECIFIED";
+                return JS.ok(try codedError(h, "Error", code, s.verifyText));
+            }
+            Option.none() => { return JS.ok(JS.nullValue()); }
+        }
+    });
+    try method(heap, proto, "getPeerCertificate", 1, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        match (sessionOf(net, which(h, receiver))) {
+            Option.some(s) => { if (s.peer.length > 0) { return JS.ok(try certificateOf(h, s.peer)); } }
+            Option.none() => {}
+        }
+        return JS.ok(JS.undefinedValue());
+    });
+    try method(heap, proto, "getCipher", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        match (sessionOf(net, which(h, receiver))) {
+            Option.some(s) => {
+                const out = JS.newPlain(h);
+                try put(h, out, "name", str(h, s.cipher));
+                try put(h, out, "standardName", str(h, s.standardName));
+                try put(h, out, "version", str(h, s.protocol));
+                return JS.ok(out);
+            }
+            Option.none() => { return JS.ok(JS.undefinedValue()); }
+        }
+    });
+    try method(heap, proto, "getProtocol", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        match (sessionOf(net, which(h, receiver))) {
+            Option.some(s) => { return JS.ok(str(h, s.protocol)); }
+            Option.none() => { return JS.ok(JS.nullValue()); }
+        }
+    });
+    // What this engine does not negotiate: no ALPN, session or ticket, no ephemeral key report, no own certificate.
+    for (const named of ["getALPNNegotiatedProtocol", "isSessionReused"]) {
+        try method(heap, proto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.booleanValue(false));
+        });
+    }
+    try method(heap, proto, "getEphemeralKeyInfo", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(JS.newPlain(h));
+    });
+    for (
+        const named of [
+            "getSession", "getTLSTicket", "getCertificate", "getFinished", "getPeerFinished", "getSharedSigalgs"
+        ]
+    ) {
+        try method(heap, proto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    for (
+        const named of [
+            "setVerifyMode",
+            "setSession",
+            "setMaxSendFragment",
+            "setALPNProtocols",
+            "setPskIdentityHint",
+            "enableTrace",
+            "enableSessionCallbacks", "enableCertCb", "enableALPNCb", "enablePskCallback", "enableKeylogCallback",
+            "destroySSL", "requestOCSP", "writesIssuedByPrevListenerDone", "newSessionDone", "certCbDone", "endParser"
+        ]
+    ) {
+        try method(heap, proto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    return binding;
+}
+/** internalBinding('crypto').SecureContext: keeps the PEM chain, key and authorities (addCACert) for wrap; the other
+ * settings are OpenSSL's defaults here. */
+function secureContext(heap: mut JS.Heap, net: Net): JS.JsValue throws string {
+    const ctor = JS.nativeClass(heap, "SecureContext", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        const at = Memory.update(net.tls, (t: mut TlsState) => {
+            t.contexts.push({ chain: b"", key: b"", ca: b"", credentials: undefined });
+            return t.contexts.length - 1;
+        });
+        try JS.defineData(h, receiver, slotOf(net), int(at));
+        return JS.ok(receiver);
+    });
+    const proto = try prototypeOf(heap, ctor);
+    // setCert(pem), setKey(pem, passphrase), addCACert(pem): each a string or a Buffer.
+    for (const named of ["setCert", "setKey", "addCACert"]) {
+        try method(heap, proto, named, 1, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            const at = indexOf(h, net, receiver);
+            const value = arg(args, 0);
+            const pem = JS.tag(value) === JS.STRING ? utf8(try JS.text(h, value)) : try JS.bufferSourceBytes(h, value);
+            if (at >= 0) {
+                Memory.update(net.tls, (t: mut TlsState) => {
+                    if (named === "setCert") { t.contexts[at].chain += pem; }
+                    else if (named === "setKey") { t.contexts[at].key = pem; }
+                    else { t.contexts[at].ca += pem + b"\n"; }
+                    return 0;
+                });
+            }
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    // The versions Node's tls asks for: TLS 1.2 to 1.3, which gizlang:tls speaks.
+    try method(heap, proto, "getMinProto", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(0x303));
+    });
+    try method(heap, proto, "getMaxProto", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.ok(int(0x304));
+    });
+    try method(heap, proto, "getTicketKeys", 0, (
+        h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+    ): Result<JS.JsValue, string> => {
+        return JS.uint8ArrayOf(h, filled(48, 0u));
+    });
+    for (
+        const named of [
+            "init", "setOptions", "setCiphers", "setCipherSuites", "setECDHCurve", "setDHParam", "setSigalgs",
+            "setMinProto", "setMaxProto", "setSessionIdContext", "setSessionTimeout", "setTicketKeys", "addRootCerts",
+            "setAllowPartialTrustChain", "addCRL", "enableTicketKeyCallback", "close"
+        ]
+    ) {
+        try method(heap, proto, named, 0, (
+            h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>
+        ): Result<JS.JsValue, string> => {
+            return JS.ok(JS.undefinedValue());
+        });
+    }
+    return ctor;
+}
+/** DATA, read before the handshake, goes back to connection AT's stream ahead of what comes next. */
+function giveBack(net: Net, at: i64, data: bytes): void {
+    match (conn(net, at).stream) {
+        Option.some(stream) => { match (stream.unread(data)) { Result.ok(n) => {} Result.err(e) => {} } }
+        Option.none() => {}
+    }
 }
