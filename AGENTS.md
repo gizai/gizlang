@@ -7,8 +7,9 @@ your change needs.
 
 - **Know why.** Understand why a change is needed, and let that reason decide what to change and how much to spend.
 - **Subtract first.** Remove or reuse before you add. The same value with less code and fewer features is better. No
-  speculative features, defensive layers, fallbacks or compatibility paths until 1.0. Exception: on-disk formats keep
-  reading their past versions (`tests/fs/formats`).
+  speculative features, defensive layers, fallbacks or compatibility paths until 1.0, on-disk and wire formats of our
+  own included: a format change replaces the old version, and deletes its reader, its migration and its samples. Data
+  that an older build wrote is not read. Compatibility with other systems' formats and protocols stays.
 - **First principles.** Design from what developers need and from the physical limits, not from what other tools do.
   Keep an inherited mechanism only when a measurement shows it is the best.
 - **One owner, one copy.** Each decision and fact has one place. Extend the module that owns a subject; never add a
