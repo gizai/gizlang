@@ -121,6 +121,7 @@ new page, and the kernel morphs it in. Without JavaScript the same page is a pla
   (`/files/…`) and adds it to the state as JSON; `Pages.files(files)` reads the list (name, type, size, url). Set the state
   to `""` to clear it.
 - `let q = "" @url;` is state that the address holds: `/?q=x` shows the page with `q` set, and a change of `q` is a step of the browser history.
+  Typing into a search or text field of such a state replaces the current entry instead: Back leaves the search, not each letter.
   A state at its initial value is not in the address. `let tab = "a" @local;` is state the browser keeps for the next visit (`localStorage`, by
   address): the first render has the initial value, then the kernel restores the stored one. `let theme = "light" @cookie;` is state in the cookie `g.theme`
   (one year, `Path=/`, for every page that names it): the server reads it on a visit that the address does not set, so the first render already shows the person's choice.
