@@ -384,7 +384,7 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
                 int length = ASN1_STRING_to_UTF8(&value, X509_NAME_ENTRY_get_data(entry));
                 if (length < 0) continue;
                 BIO_printf(text, "%s.%s\t%.*s\n", sides[side], OBJ_nid2sn(OBJ_obj2nid(X509_NAME_ENTRY_get_object(entry))), length, value);
-                OPENSSL_free(value);
+                tls_free(value);
             }
         }
         int at = X509_get_ext_by_NID(peer, NID_subject_alt_name, -1);
@@ -394,7 +394,7 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
         BIGNUM *serial = ASN1_INTEGER_to_BN(X509_get0_serialNumber(peer), NULL);
         char *hex = serial ? BN_bn2hex(serial) : NULL;
         BIO_printf(text, "\nserialNumber\t%s\n", hex ? hex : "");
-        OPENSSL_free(hex); BN_free(serial);
+        tls_free(hex); BN_free(serial);
         const char *digests[] = {"fingerprint", "fingerprint256"};
         const EVP_MD *kinds[] = {EVP_sha1(), EVP_sha256()};
         for (int d = 0; d < 2; d++) {
@@ -407,7 +407,7 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
         unsigned char *der = NULL;
         int length = i2d_X509(peer, &der);
         if (length > 0) { BIO_printf(text, "raw\t"); for (int i = 0; i < length; i++) BIO_printf(text, "%02x", der[i]); BIO_printf(text, "\n"); }
-        OPENSSL_free(der);
+        tls_free(der);
         X509_free(peer);
     }
     ERR_clear_error();
