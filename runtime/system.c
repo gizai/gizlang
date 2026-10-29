@@ -1377,6 +1377,10 @@ int64_t gizlang_stream_layer(int32_t *status, int64_t handle, const Gizlang_Stre
     if (stream->layer) return UV_EINVAL;
     stream->layer = layer; stream->layer_state = state; described = layer; return 0;
 }
+void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer) {
+    Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    return stream && stream->layer == layer ? stream->layer_state : NULL;
+}
 int64_t gizlang_stream_receive(int32_t *status, Gizlang_Context *context, int64_t handle, void *into, int64_t limit) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     return !stream ? 0 : limit <= 0 ? UV_EINVAL : receive(status, context, stream, into, (uint64_t)limit);
