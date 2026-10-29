@@ -13,3 +13,5 @@ inflate.flush(() => {
   bad.write(Buffer.from([0x22, 0xfa, 0xec, 0x78, 0x00, 0x00, 0xff, 0xff]));
   bad.flush(() => console.log('flushed'));
 });
+// An empty first fragment flushes to the empty stored block alone (ws: "compresses empty buffer as first fragment").
+console.log(zlib.deflateRawSync(Buffer.alloc(0), { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString('hex'));
