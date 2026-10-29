@@ -45,7 +45,7 @@ Flags go before the file:
 | Date | `jsdate.giz` | A host object holding its time value; local time from the C library zone (`localtime_r`), ISO and English date parsing, the setters and text forms |
 | Weak references | `jsweak.giz`, `heap.giz` | WeakMap, WeakSet, WeakRef and FinalizationRegistry, and Python's `weakref.ref`, over weak tables (raw blocks the collector does not trace): after marking, an ephemeron keeps its value only while its key lives, and a registry entry whose target died is queued for the event loop's cleanup |
 | Iterator helpers | `jsiter.giz` | `Iterator`, `Iterator.from` and the lazy and eager methods of `Iterator.prototype` over the VM's own iterators and any object with `next` |
-| Modules | `jsmodule.giz`, `jseval.giz` | CommonJS and ES modules resolved as Node resolves them (package.json `main`, `exports`, `imports`, `node_modules`, `.ts`), JSON modules, `eval` and `new Function` with completion values, syntax errors named by file and line |
+| Modules | `jsmodule.giz`, `jseval.giz` | CommonJS and ES modules resolved as Node resolves them (package.json `main`, `exports`, `imports`, `node_modules`, `.ts`; a module is its real path, so a link loads its target), JSON modules, `eval` and `new Function` with completion values, syntax errors named by file and line |
 | Decorators | `jsdecorate.giz`, `compile.giz` | A class with decorators or `accessor` elements is compiled to a call of a JavaScript runtime (TC39 2023: kinds, `context`, `addInitializer`, `access`, `metadata`) that the first such class evaluates; a `.ts` file takes the same path |
 | Explicit resource management | `jsparse.giz`, `jsusing.giz`, `jseval.giz` | The parser turns a block with `using` or `await using` into `try`/`catch`/`finally` over a scope record; `DisposableStack`, `AsyncDisposableStack` and `SuppressedError` are a JavaScript runtime that the first use of one of them, or the first `using`, evaluates |
 | Intl | `jsintl.giz` | `Intl` over the `host.giz` API, made at the first read of the global: a binding of `gizlang:locale` (CLDR) for number, date (tz database zones), plural, relative time, list and collator in every locale CLDR has; segmenter, locale and display names; currency and unit names are English |
@@ -65,7 +65,16 @@ its first read, and a response's head and body go out through one native write (
 head as Node's `_storeHeader` makes it). Anything else (other classes, async hooks, diagnostics channels) runs Node's
 own server code. `tests/vm/node/http-face.js` checks the bytes against Node's.
 
-Not built yet: workers (`worker_threads`), `vm` contexts, function source text in `toString`.
+Native addons (`.node` files) load through `process.dlopen` over Node-API (`node/napi.giz`): `runtime/napi.c`, built by
+`giz` into the cache as `libgiznapi` and passed as `GIZNAPI`, exports the `napi_*` functions. An addon runs on stacks of
+its own, as CPython's C does: each `napi_*` call that needs a value switches back to the VM, which serves it and resumes.
+A `napi_value` is an index in the table of the values of the calls in progress. The VM keeps no weak references, so a
+wrap's or an external's finalizer does not run; async work runs its execute on a task and its complete on the loop.
+
+A `vm` context's sandbox holds its globals; its `this` and `globalThis` are a proxy that reads a name the sandbox lacks
+from the real global (one realm: the builtins are the real ones).
+
+Not built yet: workers (`worker_threads`), function source text in `toString`.
 
 JavaScript callables keep `name` and `length` in ordinary property slots. Their initial descriptors are read-only,
 non-enumerable and configurable. Closures made by the interpreter and the JIT use the same layout. Bound callables
@@ -198,6 +207,7 @@ Strict global identifier stores check binding existence before writing, in the i
 `--exit-stress --gc-stress --rope-stress`) and compares the output with `NAME.expected`, what Node 24 or CPython 3.12 prints
 (`PYTHONHASHSEED=0`). A program named `fail.*` ends with an uncaught error. `tests/vm/node` holds the programs that
 start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `http`); they run in three modes.
+`napi/addon.js` loads `napi/addon.c`, a Node-API addon the suite builds with clang.
 
 ## 5. Performance
 
