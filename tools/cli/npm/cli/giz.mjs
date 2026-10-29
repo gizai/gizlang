@@ -191,7 +191,15 @@ async function jsonResponse(response, baseUrl) {
   let payload
   try { payload = JSON.parse(text) } catch {
     if (response.ok) throw new CliError('Giz API returned invalid JSON.', `Request: ${new URL(response.url).pathname}`)
-    payload = { message: text.slice(0, 500) }
+    // A gateway's error page is HTML: show the status, not the page.
+    payload = response.status >= 500 ? {} : { message: text.slice(0, 500) }
+  }
+  if (response.status >= 500) {
+    throw new CliError(
+      payload?.message || payload?.error?.message || `The Giz server is not available now (HTTP ${response.status}).`,
+      'Wait a minute, then run the same command again.',
+      response.status
+    )
   }
   if (!response.ok) {
     const message = payload?.message || payload?.error?.message || `Giz API returned HTTP ${response.status}.`
@@ -1178,7 +1186,12 @@ async function main() {
 main().catch((error) => {
   const { options } = parse(process.argv.slice(2))
   const json = options.json === true
-  const failure = { message: String(error?.message || error), hint: error?.hint, status: error?.status }
+  // fetch rejects with a TypeError when the network or the server cannot be reached.
+  const unreachable = error instanceof TypeError && error.message === 'fetch failed'
+  const failure = unreachable
+    ? { message: `Could not reach the Giz server (${error.cause?.code || error.cause?.message || 'network error'}).`,
+        hint: 'Check your network connection, then run the same command again.' }
+    : { message: String(error?.message || error), hint: error?.hint, status: error?.status }
   print('message', json ? { error: failure } : `Error: ${failure.message}${failure.hint ? `\nHint: ${failure.hint}` : ''}`, json, process.stderr)
   process.exitCode = 1
 })
