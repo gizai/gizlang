@@ -1,39 +1,32 @@
 ---
-description: A verified walkthrough of a collaborative GizWeb Todo application.
+description: "Build a collaborative Todo application with GizWeb: a typed model, a live page and one native process."
 ---
 # Todo application lab
 
-> **Volume:** 2: Application Engineering: Data & Web
-> **Source Directory:** [`examples/todo/`](https://github.com/gizai/gizlang/tree/main/examples/todo/)
-> **Components:** `model.giz`, `pages/index.ghtml`, `main.giz`
-> **Target Port:** Local HTTP (`http://127.0.0.1:8080` or custom port)
-> **Verification Status:** Verified via `tests/web/todo.test.giz` and CDP browser journey.
+In this lab you build a Todo application that two browser tabs share. A change in one tab shows in the other at once.
+You need the toolchain from the [Quickstart](../quickstart.md). The source is
+[`examples/todo/`](https://github.com/gizai/gizlang/tree/main/examples/todo/), and `tests/web/todo.test.giz` tests it.
 
----
-
-## 1. Project Initialization & File Structure
-
-Create a new project using the canonical `todo` template:
+## Make the project
 
 ```sh
 giz init my-todo-app --template todo
 cd my-todo-app
 ```
 
-The template generates three core files:
+The template makes three files:
+
 ```text
 my-todo-app/
-├── model.giz          # Data schema definition & validation rules
+├── model.giz          # The data model and its rules
 ├── pages/
-│   └── index.ghtml    # Declarative reactive user interface
-└── main.giz           # Application entry point & HTTP listener
+│   └── index.ghtml    # The page
+└── main.giz           # The entry point and the HTTP listener
 ```
 
----
+## Declare the model
 
-## 2. Step 1: Declaring the Model (`model.giz`)
-
-Open `model.giz`. The entire persistence contract is expressed in 11 lines of typed Gizlang code:
+`model.giz` declares one table:
 
 ```typescript gizlang file="examples/todo/model.giz"
 import * as Model from "gizdb:model";
@@ -49,16 +42,13 @@ export type Todo = {
 };
 ```
 
-**Key Points:**
-- `@Model.Table("todos")`: Registers the table in the embedded GizDB store.
-- `@Model.Key`: Auto-generates a monotonic, time-sorted unique string identifier upon insertion.
-- `@Model.Min(1) @Model.Max(80)`: Enforces input length bounds automatically on both form submission and API mutations.
+- `@Model.Table("todos")` declares the table in the GizDB database of the process.
+- `@Model.Key` makes a unique key when a record is added. The keys sort by time.
+- `@Model.Min(1) @Model.Max(80)` limits the length of the text. The form and every write check it.
 
----
+## Bind the page to the table
 
-## 3. Step 2: Constructing the Reactive View (`pages/index.ghtml`)
-
-In `pages/index.ghtml`, we bind the table to the reactive UI:
+The script of `pages/index.ghtml` declares the state of the page:
 
 ```html
 <script>
@@ -68,48 +58,40 @@ import {Todo} from "../model.giz";
 let filter = "all" @url;
 const todos = table<Todo>("id desc");
 </script>
+```
 
-<title>Todos ({todos.count(t => !t.done)} open)</title>
-<h1>Todos ({todos.count(t => !t.done)} open)</h1>
+- `table<Todo>("id desc")` is a live view of the table, newest first. A commit from any tab updates it.
+- `let filter = "all" @url` keeps the filter in the address, so a reload or a shared link keeps it.
 
-<form create={todos} class="ui-form">
-  <Field name="text" label="New todo" hint="">
-    <input id={controlId("text")} name="text" placeholder="What next?" aria-describedby={describedBy("text", false)}/>
+The markup reads and writes that state:
+
+```html
+<form create={todos} class="todo-composer">
+  <Field name="text" label="Add a task" hint="">
+    <input id={controlId("text")} name="text" placeholder="What needs your attention?" autocomplete="off" aria-describedby={describedBy("text", false)}/>
   </Field>
-  <button class="ui-button pri">Add</button>
+  <button class="ui-button pri">Add task</button>
 </form>
 
-<Field name="filter" label="Show" hint="">
-  <select id={controlId("filter")} value={filter} aria-describedby={describedBy("filter", false)}>
-    <option value="all">All</option>
-    <option value="open">Open</option>
-    <option value="done">Done</option>
-  </select>
-</Field>
-
-<ul class="todos">
+<ul class="todos" aria-label="Todos">
   <li each={t of todos.where(t => filter === "all" || t.done === (filter === "done"))} key={t.id} class:done={t.done}>
     <Check label={t.text}><input type="checkbox" checked={t.done}/></Check>
     <Chip if={t.done} label="Done" tone="ok"/>
-    <button class="ui-button ghost" onclick={todos.remove(t)}>Remove</button>
+    <button class="ui-button ghost todo-remove" onclick={todos.remove(t)} aria-label={"Remove " + t.text}>Remove</button>
   </li>
 </ul>
-
-<button class="ui-button" onclick={todos.removeWhere(t => t.done)}>Clear done</button>
-<p if={todos.length === 0} class="ui-muted">Nothing to do.</p>
-
-<style>
-  .todos { list-style: none; padding: 0; }
-  .todos li { display: flex; align-items: center; gap: 8px; }
-  .done .ui-check span { text-decoration: line-through; }
-</style>
 ```
 
----
+- `<form create={todos}>` adds a record from the fields of the form, after the model's rules pass.
+- `each`, with `key`, makes one item for each record. A checkbox `checked={t.done}` writes the field back.
+- `onclick={todos.remove(t)}` removes the record.
 
-## 4. Step 3: Application Entry Point (`main.giz`)
+The [whole page](https://github.com/gizai/gizlang/blob/main/examples/todo/pages/index.ghtml) also has the
+header, the filter, the empty state and its own layout. The [GizWeb guide](../guides/web.md) explains each form.
 
-In `main.giz`, configure the HTTP listener:
+## Serve it
+
+`main.giz` starts the application:
 
 ```typescript gizlang file="examples/todo/main.giz"
 // A live todo app over a typed table: the page reads and writes Todo records, the form checks the model's rules, and
@@ -128,27 +110,26 @@ function main(sys: System): i64 {
 }
 ```
 
----
+## Run it in two tabs
 
-## 5. Step 4: Running and Verifying Live Multi-Tab Sync
-
-Run the application:
 ```sh
 giz run main.giz
 ```
 
-Open two separate browser tabs at `http://127.0.0.1:8080`:
+Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
 
-### Live Initial View
-When first loaded, the embedded GizDB store provisions the table schema automatically:
+![The Todo application with no tasks](../images/guidebook/todo-app-initial.png)
 
-![Todo App Initial State](../images/guidebook/todo-app-initial.png)
+1. In tab A, type `Review the Learning page` and press **Add task**. Tab B shows the new task and the new count.
+2. In tab B, select the task's checkbox. Tab A shows it as done.
 
-### Active Multi-Client Collaborative State
-When concurrent clients interact with the application—adding tasks, updating filter views, and marking items complete—the embedded change stream keeps all views in synchronization:
+![Two tabs that show the same tasks](../images/guidebook/todo-app-active.png)
 
-![Todo App Collaborative State](../images/guidebook/todo-app-active.png)
+The database, the WebSocket channel and the page renderer all run in this one native process.
 
-1. **Adding an item in Tab A**: Type `"Review Gizlang Learning page"` and submit. Tab B immediately renders the new row and updates the open count without any manual page refresh.
-2. **Checking off an item in Tab B**: Click the checkbox next to `"Review Gizlang Learning page"`. Tab A instantly displays the strikethrough styling and `Done` badge.
-3. **Zero Configuration**: The database, WebSocket server, static asset bundler, and reactive state synchronization run entirely inside the single native Gizlang binary.
+## Next steps
+
+- [GizWeb guide](../guides/web.md): routes, forms, search and live data.
+- [Models and policies](../guides/model.md): rules, keys and who can read a record.
+- [Design screens](../guides/design.md): GizWeb's parts and tokens.
+- [GizDesk lab](gizdesk.md): a larger application on the same parts.

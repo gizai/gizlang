@@ -270,17 +270,17 @@ and every key is published).
 
 ## Carried sessions
 
-A refresh session of the earlier system moves as the SHA-256 (hex) of its refresh cookie, not
+A refresh session of another sign-in system moves as the SHA-256 (hex) of its refresh cookie, not
 the cookie. `importCarried(db, refreshToken, person, now, expires)` keeps one. At a request that
 carries the `refreshToken` cookie, `adoptRefresh(sys, db, refreshToken, now)` gives a new session
 of the person, once: the row is used up in the same step. The caller sets the session cookie and
 clears `refreshToken`. A person signed out after the import gets nothing.
 
-## Sub-modules are imported by file, for now
+## Import the sub-modules by file
 
 `OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey` and `Auth.Totp` are exported from
-`web/auth/main.giz`, but a checked program cannot reach them through `Auth` yet: the compiler
-does not resolve a namespace that is re-exported with `export * as`. Until that is fixed, import
+`web/auth/main.giz`, but a checked program cannot reach them through `Auth`: the compiler
+does not resolve a namespace that is re-exported with `export * as`. Import
 the file, as `tests/web/auth/run.giz` does (`web/auth/team.giz`, `web/auth/gate.giz`,
 `web/auth/passkey.giz`, `web/auth/totp.giz`). The functions are the same.
 
@@ -298,14 +298,17 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | `Tokens` | The API tokens, and the fresh one once | `createAction`, `revokeAction` |
 | `Devices` | The open devices, with a revoke for each other device and a sign-out of all | `revokeAction`, `signOutAction` |
 
-The components take their styles from `ui.css` (the chat tokens), so they match the rest
-of the app's pages.
+The components take their styles from GizWeb's parts and tokens, so they match the rest of the app's pages.
 
-## Not yet
+## Limits
 
-- The passkey browser script and a sign-in button for it.
-- The second page of two-factor sign-in, and a `SignIn` step for it.
-- Removing a person from a team when their group leaves the directory.
-- Routes for passkeys, providers, teams and two-factor sign-in. `Auth.routes` covers the mailed link and the
-  password; an app writes the others with the functions below.
-- Moving an existing GizStack account store to this module. That is GizStack's migration.
+- There is no passkey browser script or sign-in button for it.
+- Two-factor sign-in has no second page and no `SignIn` step.
+- A person stays in a team when their group leaves the directory.
+- `Auth.routes` covers the mailed link and the password. An app writes the routes for passkeys, providers, teams and
+  two-factor sign-in with the functions above.
+
+## Next steps
+
+- [GizWeb guide](web.md): pages, actions and live data.
+- [Models and policies](model.md): who can read and change a record.

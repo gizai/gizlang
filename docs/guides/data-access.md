@@ -457,7 +457,7 @@ as tested by `tests/web/data/records/run.giz`. Re-read changed keys to establish
 current membership and visibility; a lost watch requires a complete refresh.
 
 The GizDB SQL function `changes(...)` is a **separate** WAL-based committed change feed:
-read [GizDB live SQL](data.md#live-queries) for offsets and `GZ001` resync semantics.
+read [GizDB live SQL](data.md#follow-live-query-results) for offsets and `GZ001` resync semantics.
 
 ### Live from external PostgreSQL or SQLite
 

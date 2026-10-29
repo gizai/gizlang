@@ -1,13 +1,10 @@
 ---
-description: A complete reading path through Gizlang language, application, systems and operations documentation.
+description: "Learning paths by role, a tour of the platform with runnable examples, and complete labs."
 ---
 # Learn Gizlang
 
-> **Purpose:** Choose a learning path, then run source-backed examples and complete labs.
-> **Repository:** `gizlang:main`
-> **Language:** English
-
-This page is the learning layer over the canonical documentation: role-based paths, reading volumes, a catalog of complete examples and a platform tour of runnable snippets. It does not duplicate language, SQL, web, database or runtime references. The ownership rules are in [`DOCUMENTATION.md`](DOCUMENTATION.md).
+This page is for developers who want to learn Gizlang in order. Choose a path by your role, run the examples of the
+platform tour, and complete the labs. Each step links to the page that owns its subject.
 
 ## Choose a path
 

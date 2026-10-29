@@ -3,15 +3,21 @@ description: "How the toolchain is built and run: bin/giz, the command line and 
 ---
 # Tools
 
-All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler
-and the C runtime). It then runs the Gizlang command line, `tools/cli/main.giz`, for every command. A compiler edit
-starts from the build folder's last compiler, which is a fixed point of the previous sources. If that compiler emits
-the same IR, it is linked again. If not, the new IR is linked, and that compiler must compile its sources to the same IR
-(or link once more and do so). New syntax that the last compiler cannot compile, or no fixed point, starts from the seed
-(`bootstrap/compiler.ll.xz`). `giz bootstrap` always starts from the seed. On a shared server, a comment takes 6 s (the seed
-took 55 s). A code change compiles the one unit of each changed function and links in about 1.3 s (`ir_objects`, a unit
-per function; llvm-split's parts all missed the ThinLTO cache, 28-37 s). The tools and the prebuilt SDK are keyed by the
-compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
+This page is for maintainers of the toolchain. It says how `bin/giz` builds the toolchain and how the command line,
+the formatter, the language server and the debugger work inside. The [command-line guide](../guides/command-line.md)
+says how to use them.
+
+All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler and the C runtime), then runs
+the Gizlang command line, `tools/cli/main.giz`, for every command.
+
+- A compiler edit starts from the build folder's last compiler, which is a fixed point of the previous sources.
+- If that compiler emits the same IR, it is linked again. If not, the new IR is linked, and that compiler must compile
+  its sources to the same IR (or link once more and do so).
+- New syntax that the last compiler cannot compile, or no fixed point, starts from the seed (`bootstrap/compiler.ll.xz`).
+  `giz bootstrap` always starts from the seed.
+- A code change compiles one unit for each changed function, then links (`ir_objects`). Each function has its own
+  unit, so the ThinLTO cache keeps every unit that did not change.
+- The tools and the prebuilt SDK are keyed by the compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
 
 ## Contents
 
@@ -71,26 +77,21 @@ its doc comment. `giz doc` adds:
 
 `tests/tools/doc` holds the coverage ratchet of the SDK. Raise its numbers when you add docs. A
 release carries the reference as `share/gizlang/reference.json`, so an installed `giz doc`
-needs no SDK sources. Packages and registries are in [LANGUAGE](../reference/language.md#modules-and-packages).
+needs no SDK sources. Packages and registries are in the [package guide](../guides/packages.md).
 
 ## REPL
 
-`giz repl` reads, checks, runs and prints (`tools/repl/main.giz`).
-
-- Each entry is checked and run as part of one program.
-- Declarations (`import`, `function`, `type`, `interface`, `declare`) stay in the session.
-- Statements run in `main(sys: System)`, after the earlier statements of the session. The
-  earlier statements run again with their output hidden, so their bindings stay visible.
-- The REPL prints the value of an expression.
-- An entry continues on the next line while its brackets and strings are open.
-- Commands: `:show` (the program of the session), `:reset` and `:quit`.
+`giz repl` (`tools/repl/main.giz`) keeps one program for the session. Each entry is checked and run as part of it.
+Statements run in `main(sys: System)`, after the earlier statements of the session. The earlier statements run again
+with their output hidden, so their bindings stay visible. The [command-line guide](../guides/command-line.md#the-repl)
+has its commands.
 
 ## Catalogs of messages
 
 `giz i18n DIR [--add TAG]... [--check]` brings the catalogs `locales/TAG.json` of the `.ghtml` files under DIR up to date: each
 new message is added with an empty translation, a key no file shows is removed, and each catalog prints how much of it is translated.
 `--check` writes nothing and fails on a catalog that is behind or a translation that does not fit
-([MULTILINGUAL-ARCHITECTURE](localization.md)).
+([localization](localization.md)).
 
 ## Formatter
 
@@ -292,10 +293,8 @@ Behavior:
 
 ### VS Code
 
-The extension is in `tools/vscode` of the repository, and each toolchain release carries it as
-`share/gizlang/vscode/gizlang.vsix`; `giz vscode` installs that file. It starts `giz lsp` and adds the Test Explorer, debugging
-([Debugger](#debugger)), the `giz` task type and the Run, Debug, Check and Test File commands. To build it from a
-checkout:
+The extension is in `tools/vscode`, and each toolchain release carries it as `share/gizlang/vscode/gizlang.vsix`.
+To build it from a checkout:
 
 ```sh
 cd tools/vscode
@@ -304,24 +303,8 @@ npm run package
 code --install-extension gizlang-0.3.0.vsix
 ```
 
-Set `gizlang.path` to the `giz` command when it is not on `PATH`. In a Gizlang checkout, set it to
-`/absolute/path/to/gizlang/bin/giz`, and set `GIZLANG_BUILD` in the environment of VS Code.
-
-### Neovim
-
-For [Neovim 0.11+](https://neovim.io/doc/user/lsp.html), put this in `init.lua`. You do not
-need the lspconfig plugin.
-
-```lua
-vim.filetype.add({ extension = { giz = 'gizlang' } })
-vim.lsp.config('gizlang', {
-  cmd = { '/absolute/path/to/gizlang/bin/giz', 'lsp' },
-  cmd_env = { GIZLANG_BUILD = '/absolute/build/directory' },
-  filetypes = { 'gizlang' },
-  root_markers = { 'package.json', '.git' },
-})
-vim.lsp.enable('gizlang')
-```
+In a checkout, set `gizlang.path` to `/absolute/path/to/gizlang/bin/giz`, and set `GIZLANG_BUILD` in the environment
+of VS Code. The [command-line guide](../guides/command-line.md#editor-setup) has the setup of each editor.
 
 ### Test
 

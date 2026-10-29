@@ -3,22 +3,25 @@ description: "Gizlang documentation organized by the result you want."
 ---
 # Gizlang documentation
 
-Use the page that matches your immediate goal. The navigation follows the same split used by mature developer projects: a quick start for the first result, learning paths and runnable examples, task guides, exact references, and contributor internals.
+Choose the page that matches your goal.
 
 | Section | Use it for | Entry point |
 | --- | --- | --- |
-| Quickstart | Install Gizlang and run, test and build a first program | [Quickstart](quickstart.md) |
-| Learn | Choose a role-based path, explore the platform, and complete a lab | [Learn Gizlang](learning.md) |
-| User guides | Complete one task from an empty folder to a result | [Guides](#user-guides) |
-| Reference | Find an exact language, SQL, setting, command or declaration | [Reference](reference/README.md) |
-| Developer guide | Change the compiler, runtime, database, storage or web stack | [Internals](#developer-guide) |
-| Operations | Check measured results and release changes | [Operations](operations/benchmarks.md) |
+| Quickstart | Install Gizlang, then run, test and build a first program | [Quickstart](quickstart.md) |
+| Learn | Follow a path by role, tour the platform and complete a lab | [Learn Gizlang](learning.md) |
+| Guides | Complete one task, from an empty folder to a result | [Guides](#guides) |
+| Reference | Look up an exact rule of the language, SQL, a setting, a command or a declaration | [Reference](reference/README.md) |
+| Internals | Change the compiler, runtime, database, storage or web stack | [Internals](#internals) |
+| Operations | Check measured results, data safety and release changes | [Operations](#operations) |
 
-## Quickstart and learning
+## Labs
 
-[Quickstart](quickstart.md) is the shortest path to a working installation and a native executable. [Learn Gizlang](learning.md) contains the platform tour, role-based paths, runnable examples and complete labs. These two pages are the only general entry points; every deeper subject has one canonical owner.
+Each lab is a complete walkthrough that you can run.
 
-## User guides
+- [Todo application](labs/todo-app.md): a typed model, a live page and two tabs that share it.
+- [GizDesk workspace](labs/gizdesk.md): an AI workspace with search, a Drive and Data Studio.
+
+## Guides
 
 | Your task | Guides |
 | --- | --- |
@@ -34,18 +37,20 @@ Use the page that matches your immediate goal. The navigation follows the same s
 | Move an existing system | [Migration](guides/migrate.md) |
 | Access account services | [Giz account CLI](guides/giz-account.md) |
 
-## Developer guide
+## Internals
 
-| Area | Design and implementation owner |
+| Area | Pages |
 | --- | --- |
 | Compiler and language runtime | [Compiler](internals/compiler.md), [runtime](internals/runtime.md), [VM](internals/vm.md) |
 | System and tools | [System](internals/system.md), [tools](internals/tools.md), [memory](internals/memory.md) |
-| Web and database | [Web](internals/web.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
+| Web and database | [Web](internals/web.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
 | Storage and compute | [Storage](internals/storage.md), [compute](internals/compute.md) |
-| Measurement | [Performance rules](internals/performance.md), [benchmark record](operations/benchmarks.md), [data safety](operations/data-safety.md) |
+| Measurement | [Performance rules](internals/performance.md) |
 
-## Documentation rules
+## Operations
 
-Every subject has one canonical owner. Guides own working procedures, references own exact public contracts, internals own implementation and invariants, and operations owns measured evidence. Examples are source-backed and complete labs are kept under [`labs/`](labs/).
+- [Benchmarks](operations/benchmarks.md): each measured result with its date, machine and method.
+- [Data safety](operations/data-safety.md): what a release keeps and how to recover data.
+- [Changelog](operations/changelog.md): the changes of each release.
 
-Run `bin/giz test docs` after changing a page; it checks links, source-backed examples, declared outputs and reference coverage.
+To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/giz test docs` after a change.

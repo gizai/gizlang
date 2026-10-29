@@ -166,7 +166,7 @@ js2c places them (tools/cli/bundle.giz `nodeLibrary`).
 
 **Not done.**
 - The hand-written Node API layer is not kept. A JS shim of `fs`, `stream` or `buffer` is a second implementation of
-  Node's semantics. The former `sdk/node` adapters are gone; Node's `lib` runs over `vm/node/`.
+  Node's semantics. Node's `lib` runs over `vm/node/`.
 - V8 (see Embedded V8 above), and any C dependency, unless a measured gap remains after the SDK path.
 
 **Order.** Each step is accepted by the library's own tests.
@@ -234,8 +234,6 @@ you read any other module.**
 - Named function values use the ordinary closure adapter with their own parameter scope.
   Synthesized adapters have no captures of caller locals. Real lambdas keep their capture and
   parameter-shadow checks.
-- The growing integrated DB graph reached the former output limit. After this correction it
-  passed the source check. This is not a claim of bounded RSS.
 
 ## Driver
 
