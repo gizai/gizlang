@@ -14,3 +14,9 @@ console.log(vm.runInNewContext('a + b', { a: 2, b: 3 }));
 const lodashLike = vm.createContext({ _: { noConflict() { return 'lodash'; } } });
 vm.runInContext('this.lodash = this._.noConflict()', lodashLike);
 console.log(lodashLike.lodash, vm.isContext(lodashLike), vm.runInContext('typeof require', lodashLike));
+// The context's global is not its sandbox: it has the sandbox's keys and the builtins (Node's lib reads RegExp there).
+const sandbox = { a: 1 };
+const global = vm.runInNewContext('this', sandbox);
+console.log(global === sandbox, typeof global.RegExp, 'RegExp' in global, Object.keys(global), global.a);
+console.log(typeof vm.runInNewContext('this').RegExp, Object.keys(vm.runInNewContext('this')).length);
+console.log(vm.runInNewContext('globalThis === this; x = 5; typeof RegExp', sandbox), sandbox.x);
