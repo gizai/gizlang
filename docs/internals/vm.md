@@ -23,7 +23,7 @@ Flags go before the file:
 | `--no-jit` | The interpreter only |
 | `--jit-eager` | Each function compiles at its first call, each loop at its first turn |
 | `--exit-stress` | `--jit-eager`, and a guard exits at a random countdown |
-| `--gc-stress` | A collection at each slow allocation (each eighth one full); a dead object is poisoned, and each minor collection checks that no marked object holds an unmarked one |
+| `--gc-stress` | A collection at each slow allocation (each eighth one full); a dead object is poisoned, a native that gets a dead argument ends the run, and each minor collection checks that no marked object holds an unmarked one |
 | `--rope-stress` | Each concatenation of two characters or more makes a rope, so a reader that skips `flat()` shows |
 | `--jit-trace` | Reports each compile, with its code's address and size (the lines of a profiler's symbol map, such as perf's `/tmp/perf-PID.map`), and each exit; the code memory goes to `gizvm-code.bin` |
 | `--jit-mir` | Prints each graph before and after the optimizer |
