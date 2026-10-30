@@ -525,6 +525,8 @@ function describe(n: i64): string {
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
   (`gizlang: R004 thrown odd 7`).
+- `main` does not throw, even when it is written `: void throws E`: what it throws ends the program with that fault
+  and exit status 1, as an uncaught throw ends a TypeScript program.
 - A call that throws is the `Result` itself where a `Result` is expected:
   - a typed `const` (`const r: Result<i64, string> = half(n)`), an argument (a generic `Result<T, E>` one too), or a
     `return` of a function that returns a `Result`;
