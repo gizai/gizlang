@@ -60,6 +60,8 @@ typedef struct Loaded { struct Loaded *next; char hash[FUNCTION_HASH_BYTES]; int
 static Loaded *loaded;
 /* The ready calls that found no unit loaded: each caller ran on its interpreter instead (gizlang:functions missed). */
 static int64_t ready_missed;
+/* The kernel runs (gizlang:functions ran): a test checks with it that a compiled kernel answered. */
+static int64_t kernel_runs;
 static pthread_mutex_t loaded_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int hex_hash(const char *hash, size_t length) {
@@ -404,15 +406,17 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     pthread_mutex_unlock(&loaded_lock);
     return 0;
 }
-/* gizlang:functions missed (WHICH 0) and linked (1): the ready calls that found no unit loaded, and the units the
- * program links. */
+/* gizlang:functions missed (WHICH 0), linked (1) and ran (2): the ready calls that found no unit loaded, the units the
+ * program links, and the kernel runs. */
 int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t which) {
     (void)status; (void)ctx;
     if (which == 0) { pthread_mutex_lock(&loaded_lock); const int64_t missed = ready_missed; pthread_mutex_unlock(&loaded_lock); return missed; }
+    if (which == 2) { return __atomic_load_n(&kernel_runs, __ATOMIC_RELAXED); }
     return &gizlang_function_unit_count ? gizlang_function_unit_count : 0;
 }
 /* gizlang:functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
  * (status, context, the address of io) is this declaration's own after ENTRY, so the call forwards them unchanged. */
 void gizlang_function_kernel(int32_t *status, Gizlang_Context *ctx, int64_t entry, void *io) {
+    __atomic_fetch_add(&kernel_runs, 1, __ATOMIC_RELAXED);
     ((void (*)(int32_t *, Gizlang_Context *, void *))(uintptr_t)entry)(status, ctx, io);
 }
