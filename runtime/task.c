@@ -1212,9 +1212,17 @@ static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, co
     return status;
 }
 static int32_t wait_channel(Gizlang_Context *context, Channel *channel) { return wait_channel_until(context, channel, NULL); }
+static void retire_channel(Gizlang_Context *context, Channel *channel);
+static void free_slot(Channel *channel);
 static void release_channel(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
     Channel *channel = (Channel *)defer;
     if (channel->crossing) pthread_mutex_lock(&channel->lock);
+    retire_channel(context, channel);
+    if (channel->crossing) pthread_mutex_unlock(&channel->lock);
+    free_slot(channel);
+}
+/* Drops what CHANNEL holds and ends its generation; a crossing one's lock is held. */
+static void retire_channel(Gizlang_Context *context, Channel *channel) {
     channel->open = 0; wake_channel(channel);
     for (uint64_t i = 0; i < channel->count; i++) {
         uint64_t slot = (channel->head + i) % channel->capacity;
@@ -1225,18 +1233,27 @@ static void release_channel(Gizlang_Context *context, Gizlang_TaskDefer *defer) 
     free(channel->items); channel->items = NULL; channel->count = channel->reserved = 0; channel->version = 0;
     free(channel->holds); channel->holds = NULL;
     channel->closed_ends &= ~(1ull << (channel->generation & 63)); channel->live = 0; channel->generation++; channel->waiters = NULL;
+}
+/* Puts a retired CHANNEL's slot on its table's free list. */
+static void free_slot(Channel *channel) {
     if (channel->crossing) {
-        pthread_mutex_unlock(&channel->lock);
         pthread_mutex_lock(&crossings_lock); channel->free = crossings_free; crossings_free = channel; pthread_mutex_unlock(&crossings_lock);
     } else { channel->free = channels_free; channels_free = channel; }
 }
-/* A local channel closed, drained and with no task parked on it is released at once, not at its task's end: a
- * long task that opens and closes a channel a second filled the table (1,048,576 channels on gizstack.com, 10/15).
- * A crossing channel waits for its task's end, as its defer is on the creating thread's task list. */
+/* A channel closed, drained and with no task parked on it is released at once, not at its task's end: a long task
+ * that opens and closes a channel a second filled the table (1,048,576 channels on gizstack.com, 10/15). A crossing
+ * one is released so only on the thread whose task list holds its defer, the one that made it: another thread's list
+ * is not this one's to change. Kept to its thread's end, the cells an engine closed filled the crossing table: a
+ * process that opened ClickBench's 812 segments 65 times ended with R011 at 1.2 GB of 10. The caller holds the lock. */
 static void release_closed(Gizlang_Context *context, Channel *channel) {
-    if (channel->crossing || channel->open || !channel->live || channel->count || channel->reserved || channel->waiters) return;
-    gizlang_task_undefer(&channel->defer); release_channel(context, &channel->defer);
+    if (channel->open || !channel->live || channel->count || channel->reserved || channel->waiters) return;
+    if (channel->crossing) {
+        Gizlang_Scheduler *scheduler = of(context);
+        if (!scheduler || !channel->defer.task || channel->defer.task->scheduler != scheduler) return;
+    }
+    gizlang_task_undefer(&channel->defer); retire_channel(context, channel);
     channel->closed_ends |= 1ull << ((channel->generation - 1) & 63);
+    free_slot(channel);
 }
 /* A released slot of the process's crossing table, in O(1); else a new one. */
 static Channel *new_crossing(void) {
