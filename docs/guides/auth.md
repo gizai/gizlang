@@ -65,6 +65,8 @@ The rest of this guide is the `Auth` module itself, for an app that writes its o
 | `identities` | A provider's subject (provider and subject) linked to a person, with whether the link is active and the directory's profile |
 | `two_factor` | A person's authenticator secret (base32), the digest of their backup code, whether two-factor sign-in is on and the last step used |
 | `group_roles` | A directory group of a connection, mapped to a team and a role |
+| `team_domains` | A mail domain a team claimed, its TXT token, and when it was verified |
+| `team_sso` | A team's single sign-on: its OpenID Connect issuer, endpoints, client id and the sealed client secret |
 
 ## Sign-in in one call
 
@@ -210,6 +212,25 @@ Directory groups give team roles. `Teams.mapGroup(db, connection, group, team, r
 group to a role an invitation can give (never owner). `Teams.syncGroups(db, person, connection,
 groups, now)` puts the person in the mapped teams. A group only raises a role, never lowers one,
 and never changes an owner, so a group removed from the directory keeps its roles.
+
+### A team's own single sign-on
+
+With `Auth.Site.sso` (or `Pages.People.sso`) on, each team can sign its people in with its own OpenID Connect issuer.
+The sign-in page then links to `PREFIX/sso`, which asks for the work email and sends the browser to the issuer of
+the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEAM/sso`.
+
+- **Domains.** `Teams.claimDomain` gives a token. The team proves the domain with a TXT record
+  `gizstack-verify=TOKEN` at `_gizstack.DOMAIN`, and `Teams.verifyDomain` checks it. A domain belongs to one
+  team. A claim that is not verified never blocks the domain's owner, who takes it over. `Auth.Site.texts`
+  answers for DNS in a test; otherwise `sys.texts` reads it.
+- **The issuer.** `Teams.setSso` saves the issuer, its endpoints and the client. A public client (PKCE alone) is the
+  default. A confidential client's secret is sealed with AES-256-GCM under a key derived from the site secret, with the
+  team id as associated data. The page never shows the secret again. Saving checks each verified domain's record
+  again, and a domain that no longer proves itself is unverified.
+- **Who signs in.** `Auth.teamSignIn` admits only an address whose domain the team verified, with a verified email
+  claim. An address anywhere else is refused before any account is found or linked, so a team's issuer cannot sign
+  in or take over an outside account. The person joins the team as `Teams.SSO_ROLE` (editor) the first time.
+  Managers change the role after.
 
 ## Two-factor sign-in
 
