@@ -29,9 +29,9 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
   const args = settings().get<string[]>("server.args", ["lsp"]);
   const serverOptions: ServerOptions = { command: giz(), args };
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "gizlang" }, { scheme: "file", language: "ghtml" }],
+    // giz lsp serves only .giz files: a .ghtml document here fails every request with "Document is not open".
+    documentSelector: [{ scheme: "file", language: "gizlang" }],
     outputChannel: output,
-    synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.{giz,ghtml}") },
   };
   client = new LanguageClient("gizlang", "Gizlang", serverOptions, clientOptions);
   context.subscriptions.push(client);

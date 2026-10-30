@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- `.ghtml` files no longer raise "Document is not open" errors: only `.giz` files go to the language server.
+
 ## 0.3.1
 
 - `.giz` files show the Giz mark, and the extension has the Giz icon.
