@@ -805,6 +805,8 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | `sha256`, `sha512` | SHA-256 and SHA-512. |
 | `newSha256`, `newSha512` | Incremental hashes with `update` and a `digest` that does not consume the state. |
 | `hmacSha256`, `hmacSha512`, `hkdfSha256` | HMAC and HKDF. |
+| `blake2b(data, length)` | BLAKE2b (RFC 7693), 1 to 64 bytes, unkeyed. |
+| `argon2id(password, salt, passes, memoryKib, lanes, length, secret, data)` | Argon2id (RFC 9106) for stored passwords. `pbkdf2Sha256` and `bcrypt` read older hashes. |
 | `equal` | Constant-time byte comparison. |
 | `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. AES-GCM uses libcrypto, for the AES instructions of the CPU. |
 | `x25519`, `x25519Base` | Key agreement. Callers must reject an all-zero shared secret. |
