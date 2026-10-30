@@ -292,15 +292,15 @@ method, with no annotation, and compiles to a direct call.
 
 **Markup** is TSX that compiles to `Html` (`gizlang:html`). It is escaped by default.
 ```typescript gizlang
-import {Html, each, when} from "gizlang:html";
+import {Html} from "gizlang:html";
 
 type Todo = { id: string; title: string; done: bool; };
-function Row(t: Todo): Html { return <li class="todo" data-k={t.id}>{t.title}{when(t.done, () => <b>done</b>)}</li>; }
+function Row(t: Todo): Html { return <li class="todo" data-k={t.id}>{t.title}<b if={t.done}>done</b></li>; }
 type ListProps = { title: string; };
 function List(p: ListProps, children: Html): Html { return <section><h2>{p.title}</h2>{children}</section>; }
 
 export function page(todos: Vec<Todo>): Html {
-    return <List title="Todos"><ul>{each(todos, (t: Todo) => Row(t))}</ul></List>;
+    return <List title="Todos"><ul><template each={t of todos}>{Row(t)}</template></ul></List>;
 }
 ```
 Holes take text, numbers and `Html`. A `bool` attribute is present or absent. Markup has no
