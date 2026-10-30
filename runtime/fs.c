@@ -29,6 +29,8 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+/* statx by its system call: glibc wraps it only from 2.28, and a release runs on 2.27 (tools/native/payload.giz). */
+#include <linux/stat.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
 #include <sys/inotify.h>
@@ -739,7 +741,7 @@ static void posix_statx(const struct stat *st, uint8_t *out) {
 /* stat(2) of PATH, or lstat(2) when FOLLOW is 0, into OUT (256 bytes). */
 int32_t giz_posix_stat(const char *path, int32_t follow, uint8_t *out) {
 #if defined(__linux__)
-    return statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
+    return (int32_t)syscall(SYS_statx, AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, out);
 #elif defined(__APPLE__) || defined(_WIN32)
     struct stat st;
     if (fstatat(AT_FDCWD, path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0) return -1;
@@ -751,7 +753,7 @@ int32_t giz_posix_stat(const char *path, int32_t follow, uint8_t *out) {
 /* fstat(2) of FD into OUT (256 bytes). */
 int32_t giz_posix_stat_fd(int32_t fd, uint8_t *out) {
 #if defined(__linux__)
-    return statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, (struct statx *)out);
+    return (int32_t)syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, out);
 #elif defined(__APPLE__) || defined(_WIN32)
     struct stat st;
     if (fstat(fd, &st) < 0) return -1;
