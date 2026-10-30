@@ -395,11 +395,15 @@ INCREMENTAL is 1 when the kept program took the edit.
 An edit is a delta after the kept text: the new text of the file. The compiler scans and parses it behind the old tokens
 (`compiler/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
 one only in the bodies of functions, those functions take the new bodies and are checked again (`recheckBody`); nothing
-else is checked. Any other difference (a header, a type, a declaration added or removed, a generic or native function, a
-file that does not scan or parse) leaves the program as it was (`W_DELTA_AT` is -1) and the driver checks the whole
-program again. A body that does not check also makes the driver check the whole program (W_DELTA_AT -2), so a diagnostic
-is the one of a fresh check. Slots 132 to 134 of the header carry the delta offset and the kept text; slot 135 is
-`W_SDK_LOADED_HIGH`.
+else is checked. A function added to the file (with its doc) joins the program too: it goes among the roots after the
+declaration before it, as a fresh check has it, its signature resolves and it is checked (`checkAdded`) before the edited
+bodies, which may call it. An added function that is generic, native, a method or a test, or whose name the module
+already has, and one whose check makes roots (a closure, an instance) that a fresh check places elsewhere, make the
+driver check the whole program. Any other difference (a header, a type, a declaration removed, a generic or native
+function, a file that does not scan or parse) leaves the program as it was (`W_DELTA_AT` is -1) and the driver checks
+the whole program again. A body that does not check also makes the driver check the whole program (W_DELTA_AT -2), so
+a diagnostic is the one of a fresh check. Slots 132 to 134 of the header carry the delta offset and the kept text; slot
+135 is `W_SDK_LOADED_HIGH`.
 
 After an edit, the program is the one a fresh check of the new text makes: the header nodes of an edited function take
 the new header's tokens, and the nodes of its old body, and those of the delta that the program did not take, become
