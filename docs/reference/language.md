@@ -642,7 +642,7 @@ as AVX2, NEON, SSE or scalar code on other CPUs.
 
 Every build is for any x86-64 or ARM64 Linux with glibc 2.27 or later. No build is for the CPU
 of the machine that builds it, so a program built on one machine runs on all others. On x86-64,
-each function that uses SIMD types also has copies for x86-64-v3 (AVX2, FMA) and v4 (AVX-512),
+each function that uses SIMD types wider than 64 bits also has copies for x86-64-v3 (AVX2, FMA) and v4 (AVX-512),
 and its first call takes the copy for the highest level that the CPU has. All other code is
 compiled once, for the baseline. `GIZLANG_CPU=x86-64|v3|v4` selects one level. A `-O0` program
 (`--fast`, tests) has only baseline code of its own, and the SDK kernels that it links have their

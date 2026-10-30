@@ -424,7 +424,7 @@ Hello, Eve.
 - The build directory is `$GIZLANG_CACHE/build` for an installed toolchain
   ([environment variables](#environment-variables)).
 - No build is for the CPU of the machine that builds it, so you can copy an executable to
-  another machine of the same architecture. On x86-64, each function that uses SIMD types
+  another machine of the same architecture. On x86-64, each function that uses SIMD types wider than 64 bits
   also has copies for x86-64-v3 and v4, and runs the copy for the highest level that the CPU has.
 
 ### WebAssembly
