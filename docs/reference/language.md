@@ -385,7 +385,7 @@ namespace import through the namespace: `Text.IntegerParse.ok(n)`.
   propagates its error, as a call of a function that declares `: R throws E` does. Its value is the same as one of
   `(q: Q) => Result<R, E>`, so each goes where the other is expected. An arrow with no result type where a throwing
   type is expected throws too: `return v` gives ok(v). Where that type is a generic one (`make: () => T throws E`), a
-  parameterless arrow whose body is one `return v` takes v's type for T. A `throw` in an arrow returns the error only when the arrow
+  parameterless arrow whose body is one `return v` (or `return try v`) takes v's type for T. A `throw` in an arrow returns the error only when the arrow
   declares `throws`: `(q): R throws E => { ... }`.
 - A function type that returns a function type can be grouped, as in TypeScript: `(a: A) => ((b: B) => R) effects
   {fail}`. A row after the group is the row of the outer function type. Without the group it is the row of the inner one.
