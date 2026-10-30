@@ -80,7 +80,8 @@ route file has; an action function reads them too (the address a message was wri
 
 - `{expr}` is escaped text; `html={expr}` on `<template>` is raw `Html`. A quoted attribute value is fixed text, as in
   TSX: a value with holes is ``title={`Item ${label}`}``.
-- Directives are attributes: `if={c}`, `else-if={c}`, `else`, `each={x of xs}` or `each={x, i of xs}` with `key={k}`,
+- Directives are attributes, in `.giz` markup too ([LANGUAGE](language.md#directives)): `if={c}`, `else-if={c}`, `else`,
+  `each={x of xs}` or `each={x, i of xs}` with `key={k}` (not written),
   `class:name={c}`. On one element `each` runs first and `if` runs for each item.
 - `<template>` groups without an element: `<template if={c}>`, `<template match={v}><template case={Pattern(x)}>…`,
   `<template const={x = expr}/>`, `<template html={expr}/>`, and `<template fn="name(a: T)" export>…</template>` (a function of the file).
