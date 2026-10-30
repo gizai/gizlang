@@ -177,7 +177,8 @@ owner.
 - `Auth.Teams.create(sys, db, person, name, reserved, now)` makes a team, with the founder as
   its owner.
 - `Auth.Teams.invite(sys, db, actor, team, role, now)` returns the raw invitation once. The
-  database keeps its digest. `Auth.Teams.join(db, person, raw, now)` accepts it, once.
+  database keeps its digest. `Auth.Teams.invited(db, raw, now)` names its team while it works, and
+  `Auth.Teams.join(db, person, raw, now)` accepts it, once.
 - `Auth.Gate.allows(member, needed)` answers the one policy a route checks. Pass it the member row
   from `Auth.Teams.membership`, when the person is in the team.
 
