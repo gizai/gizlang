@@ -95,6 +95,8 @@ routes.push(...Auth.routes(site));
 - With `providers` (below), the panel has a button for each, and `GET /auth/with/NAME` starts its sign-in. The
   provider comes back to `GET /auth/with/NAME/callback` on `origin`, which links the identity and signs the person in
   (with the second step, when on).
+- `GET /auth/security` is the signed-in person's security page: it turns two-factor sign-in on (an authenticator's link,
+  its key, then its code), makes a new backup code (shown once) and turns it off with a code; it links to the passkeys.
 - `POST /auth/sign-out` ends this session and clears the cookie.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 
