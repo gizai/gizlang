@@ -191,8 +191,8 @@ gives the time to render and the reads and writes it made, for the network panel
 changes of rows that the person may read and of the removal of rows, and of nothing else (a row that the person may not read is never sent); it needs the tables of the host
 (`Pages.hosted(…, shapes, …)`).
 
-**Tools for an agent.** The tables of the host are also tools: `GET /_tools` lists `list_T`, `get_T`, `add_T`, `update_T` and `remove_T` for each
-table `T`, each with a JSON Schema of its input from the same Shape (so a limit of a field is the same limit), and `POST /_tools/NAME` with a JSON
+**Tools for an agent.** The tables of the host are also actions: `GET /_tools` lists `list_T`, `get_T`, `add_T`, `update_T` and `remove_T` for each
+table `T`, each with a JSON Schema of its input from the same Shape (so a limit of a field is the same limit), and `POST /_a/NAME` with a JSON
 body runs one. A tool runs as the person of the request through the Gate, reads at most the rows a page reads, and refuses with the same
 statuses and a JSON reason. A call must be `application/json`, so a form on another site cannot make it.
 
