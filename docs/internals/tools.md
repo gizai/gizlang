@@ -272,21 +272,27 @@ The server implements the
 - full document sync;
 - diagnostics on open and change;
 - document symbols;
-- hover, with declaration signatures and inferred effects;
+- hover: a declaration's signature, doc and inferred effects; a parameter, local, field or case as it is
+  declared, with the type the compiler inferred for a local whose type is not written (the last inlay hints); an
+  imported module by its specifier and the comment at its top;
 - definition lookup and references;
 - completion: after `value.`, the fields and methods of its type ([COMPILER](compiler.md#completion)), also
-  while the edit does not check; elsewhere, the declarations of the last outline and the keywords.
+  while the edit does not check; elsewhere, the declarations of the last outline and the keywords. In a `.ghtml` file,
+  also the names its script and markup declare; at a tag name, the components it may use (Name.ghtml near it, as the
+  CLI finds them, and its imports); in a tag, the directives.
 - signature help: the parameters of the called function and the argument at the cursor, for a method
   from the compiler's completion of its receiver, for a function from the last outline.
 - formatting: the layout of `giz fmt`, as one edit of the whole buffer, and none when the layout would
-  change a token;
+  change a token. A `.ghtml` file has no layout of its own and gets none;
 - rename of a declaration and its uses, by the compiler's rename transaction on a snapshot of the
   package ([COMPILER](compiler.md#rename)). The program must check after it, or the rename is refused.
-  Each changed file is one edit of the whole file. `prepareRename` gives the name at the cursor.
+  Each changed file is one edit of the whole file; a `.ghtml` file gets an edit at each changed name, and the rename
+  is refused unless the edited file makes the renamed module again. `prepareRename` gives the name at the cursor.
 - semantic tokens: each name the outline binds in the file, typed by the declaration it names (`type`,
   `enum` for a union, `interface`, `function`, `method`, `variable` for a constant), with the modifier
   `declaration` at the declaration. Locals have none; the grammar colors them;
-- folding ranges of brackets and block comments over more than one line;
+- folding ranges of brackets and block comments over more than one line; in a `.ghtml` file, of elements, comments
+  and the code of its script;
 - workspace symbols: the declarations of the programs of the open documents whose name contains the
   query, in any case.
 - code actions: the quick fix of each error whose diagnostic has a `fix`
@@ -299,10 +305,11 @@ Behavior:
 
 - Positions use UTF-16, also for astral text.
 - When a document closes, its diagnostics are cleared. Older document versions are ignored.
-- A file of a package is checked by one resident compiler of that package (`gizlang --serve`). Each
-  change writes the package snapshot again and sends `edit FILE`, so a changed function body is
-  checked alone. A single file is checked by a child process. Both use isolated temporary copies of
-  the editor buffers and never change a source file.
+- A document is checked on the compiler package that `giz check` makes of its file
+  (`tools/cli/nodelib.giz` `compilerInputWith`), with the open buffers as overlays: a module of a package with its
+  package, any other file with what it imports. One resident compiler (`gizlang --serve`) keeps each program: a check
+  moves it to the new snapshot and sends `edit FILE` for each changed file, so a changed function body is checked
+  alone (the live host drives it the same way). No source file is ever changed.
 - The outline is made only for a symbol, hover, definition, reference or completion request, once
   for each valid buffer.
 - Headers have a limit of 8 KiB. Bodies have a limit of 16 MiB.
@@ -312,20 +319,25 @@ Behavior:
 
 - Full buffers become immutable overlays through the source snapshot owner of the CLI.
 - Relative imports keep their original layout.
-- A source below a package manifest uses its declared source closure. Root source pins can be
-  stale in a working project. Restored dependencies must first agree with their original pins.
-- Manifest, import and native grants come from disk, never from editor buffers. Preview hashes
-  exist only in the temporary snapshot. User sources and manifests are never written.
+- A declared module of a package uses its declared source closure. Its pins are admitted from disk; a buffer then
+  takes the place of its file. Restored dependencies must first agree with their original pins.
+- Manifest, import and native grants come from disk, never from editor buffers. User sources and manifests are never
+  written.
 - The compiler outline gives checked file spans and resolved declaration bindings
   ([the compiler internals](compiler.md#outline)). Definitions, hover and references use those bindings across
   the checked closure. An unresolved or unsupported binding returns no result.
+- A `.ghtml` file is checked as the module the CLI writes from it. The names the two share are matched line by line
+  (`tools/cli/ghtml.giz` `aligned`), and the code of a hole that went to another line is found by its text; every
+  place the compiler gives is shown at its name in the file, and an error the file has no name for at its line
+  (`placeOf`, which `giz check` uses too).
 - Open buffers invalidate the affected contexts. Their checked closure can share one outline.
 - When a document closes, its overlay is discarded, and the remaining documents are read from
   disk again.
 - A maximum of 128 documents can be open. Their combined buffers must fit the source capacity
   of the compiler.
 - Document versions are signed LSP integers. Stale changes are ignored.
-- Only local `.giz` file URIs are admitted, with percent decoding and rejection of canonical-path collisions.
+- Only local `.giz` and `.ghtml` file URIs are admitted, with percent decoding and rejection of canonical-path
+  collisions.
 - Checks stay synchronous. These operations are read-only, so they need no edit transaction.
 - Before it handles a message, the server reads every message that has already come. A change that a newer change of
   the same document replaces, with no request between them, is not checked. A request that a later `$/cancelRequest`
@@ -340,8 +352,12 @@ To build it from a checkout:
 cd tools/vscode
 npm install
 npm run package
-code --install-extension gizlang-0.3.0.vsix
+code --install-extension gizlang-0.4.0.vsix
 ```
+
+In a `.ghtml` file, completion and hover outside the Gizlang code also ask VS Code's HTML and CSS features, through a
+virtual document that keeps that language and blanks the rest (`src/embedded.ts`); Emmet works, and a typed `>` of an
+opening tag adds its end tag.
 
 In a checkout, set `gizlang.path` to `/absolute/path/to/gizlang/bin/giz`, and set `GIZLANG_BUILD` in the environment
 of VS Code. The [command-line guide](../guides/command-line.md#editor-setup) has the setup of each editor.

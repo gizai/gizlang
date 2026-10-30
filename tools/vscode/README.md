@@ -1,7 +1,8 @@
 # Gizlang for VS Code
 
-Language support for `.giz` files, and highlighting of `.ghtml` files. The editor talks to `giz lsp`, so what it
-shows is what the compiler says.
+Language support for `.giz` and `.ghtml` files. The editor talks to `giz lsp`, so what it shows is what the
+compiler says. In a `.ghtml` file the script and the `{}` holes are Gizlang, and the HTML and CSS get the editor's own
+HTML and CSS features.
 
 - Diagnostics as you type, with the rule and the fix.
 - Hover, go to definition, find references, document and workspace symbols.
