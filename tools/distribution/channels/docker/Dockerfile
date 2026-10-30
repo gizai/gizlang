@@ -4,7 +4,7 @@
 FROM ubuntu:22.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY install.sh /tmp/@COMMAND@/
-RUN @VARIABLES@_INSTALL=/opt/@COMMAND@ sh /tmp/@COMMAND@/install.sh @ONLY@ --no-modify-path --version "@VERSION@" \
+RUN @VARIABLES@_INSTALL=/opt/@COMMAND@ sh /tmp/@COMMAND@/install.sh --no-modify-path --version "@VERSION@" \
     && rm -rf /tmp/@COMMAND@
 ENV PATH=/opt/@COMMAND@/bin:$PATH
 WORKDIR /work

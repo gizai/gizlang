@@ -12,7 +12,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 
 | Variable | Effect | More |
 | --- | --- | --- |
-| `GIZ_INSTALL`, `GIZDB_INSTALL` | The folder that the install script installs into. The defaults are `~/.giz` and `~/.gizdb`. | [Quickstart](../quickstart.md) |
+| `GIZ_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is `~/.giz`. | [Quickstart](../quickstart.md) |
 | `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over `gizlang.version` of `package.json`. | [Quickstart](../quickstart.md#keep-the-toolchain-current) |
 | `GIZ_ACCESS_TOKEN` | The access token of the gizstack.com preview, for the installer, `giz upgrade` and package reads. The default is the file `~/.config/gizstack/access-token`. It is sent to gizstack.com only. | |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which `giz update` runs. | |
