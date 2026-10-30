@@ -33,8 +33,8 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZLANG_NODE_LIB` | The folder of Node's `lib/` for the VM, instead of the copy in the cache. | [VM](../internals/vm.md) |
 | `GIZLANG_CLANG` | The `clang` that compiles LLVM IR. The default is the one of the toolchain. | [Tools](../internals/tools.md) |
 | `GIZLANG_HOST_LLVM` | For a macOS release built on Linux: the folder of the host LLVM tools. | [Tools](../internals/tools.md) |
-| `GIZLANG_WINDOWS_TOOLS` | For a Windows build (`giz build --target x86_64-pc-windows-gnu`): the work folder of `tools/windows/runtime.giz`, with `llvm-mingw/` and `openssl/`. | [Tools](../internals/tools.md) |
-| `GIZLANG_WINDOWS_RUNTIME` | For a Windows build: the output folder of `tools/windows/runtime.giz` (the runtime archive). | [Tools](../internals/tools.md) |
+| `GIZLANG_WINDOWS_TOOLS` | For a Windows build (`giz build --target x86_64-pc-windows-gnu`): the WORK folder of `tools/native/payload.giz build x86_64-pc-windows-gnu`, with `llvm-mingw/`. | [Tools](../internals/tools.md) |
+| `GIZLANG_WINDOWS_RUNTIME` | For a Windows build: `OUT/x86_64-pc-windows-gnu` of that build (the runtime and the libraries). | [Tools](../internals/tools.md) |
 
 ## Programs at run time
 
