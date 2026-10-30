@@ -222,12 +222,12 @@ reports them on stderr and exits with status 70. Thus each test run is also a le
 ## Windows
 
 `x86_64-pc-windows-gnu` (Windows 10 1709+ x64, UCRT) builds with llvm-mingw:
-`bin/giz tools/windows/runtime.giz build ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
-`libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, and `target.o` from pinned archives.
+`bin/giz tools/native/payload.giz build x86_64-pc-windows-gnu ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
+`libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, `target.o` and the libraries from pinned
+archives, and the payload of a Windows toolchain release (the Linux one comes from the same tool).
 The DLL holds the runtime, libuv, OpenSSL and winpthreads, and imports only Windows' own DLLs (the tool refuses
 anything else). The compiler's IR has no target triple and passes only scalars to the runtime, so the same IR is
 compiled for Windows. A program links `target.o` and the import library, and finds the DLL beside it or on `PATH`.
-There is no native construction yet (`tools/distribution/builder.giz`), so no Windows toolchain release links it.
 
 - One code path: `win32.h` gives the other files the POSIX names with their POSIX meaning (`openat` under a
   directory handle, `unlinkat` and `renameat` with POSIX semantics, `flock`, `posix_spawnp` handing the child only its
