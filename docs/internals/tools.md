@@ -310,6 +310,10 @@ Behavior:
   package, any other file with what it imports. One resident compiler (`gizlang --serve`) keeps each program: a check
   moves it to the new snapshot and sends `edit FILE` for each changed file, so a changed function body is checked
   alone (the live host drives it the same way). No source file is ever changed.
+- At most three resident compilers run, one for each program of the open documents most recently checked; each keeps
+  its program checked (near 1 GB for a GizWeb page), and the oldest ends.
+- A change of a buffer checks again the open documents whose program holds that file. A buffer opened or closed as
+  its file is on disk checks no other document.
 - The outline is made only for a symbol, hover, definition, reference or completion request, once
   for each valid buffer.
 - Headers have a limit of 8 KiB. Bodies have a limit of 16 MiB.
