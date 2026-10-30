@@ -127,6 +127,12 @@ Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
 
 The database, the WebSocket channel and the page renderer all run in this one native process.
 
+## An agent calls the same actions
+
+`GET /_tools` lists the five tools of the `Todo` table and the app's own `toggle` action, each with a JSON Schema of its
+input. An agent calls one with `POST /_a/NAME` and a JSON body, such as `{"id":"..."}` for `toggle`. The call runs as the
+person of the request, through the same rules as the page.
+
 ## Next steps
 
 - [GizWeb guide](../guides/web.md): routes, forms, search and live data.
