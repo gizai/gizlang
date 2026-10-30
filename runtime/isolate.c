@@ -69,7 +69,8 @@ static int write_file(const char *path, const char *text) {
 #define ISOLATE_ARCH AUDIT_ARCH_AARCH64
 #endif
 
-/* Refused with EPERM; another architecture's calls kill the process. */
+/* Refused with EPERM; another architecture's calls kill the process. A call newer than glibc 2.27, which a release
+ * builds against, has no SYS_ name there and takes the kernel's __NR_ one. */
 static const long refused[] = {
     SYS_mount, SYS_umount2, SYS_pivot_root, SYS_unshare, SYS_setns, SYS_chroot,
     SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev,
@@ -77,8 +78,8 @@ static const long refused[] = {
     SYS_bpf, SYS_perf_event_open, SYS_userfaultfd, SYS_keyctl, SYS_add_key, SYS_request_key,
     SYS_open_by_handle_at, SYS_name_to_handle_at, SYS_reboot, SYS_swapon, SYS_swapoff, SYS_acct,
     SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
-    SYS_setgroups, SYS_capset, SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register,
-    SYS_fsopen, SYS_fsmount, SYS_move_mount, SYS_open_tree, SYS_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
+    SYS_setgroups, SYS_capset, __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
+    __NR_fsopen, __NR_fsmount, __NR_move_mount, __NR_open_tree, __NR_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
 };
 
 static int filter(void) {
@@ -131,7 +132,7 @@ static int filter(void) {
     /* clone3 is not available, so threads come from clone (glibc falls back
      * on ENOSYS), whose flags in arg 0 the filter can see: threads are
      * allowed, new namespaces are not. */
-    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 3);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
