@@ -97,7 +97,7 @@ static int64_t entry_of(const char *path) {
     return (int64_t)(uintptr_t)entry;
 }
 /* The folder's units (HASH-TOOLCHAIN.so), read once per process and sorted, so a lookup is a binary search: the folder
- * keeps every unit any tree on the host built (37k files on backup), and a readdir of it per lookup made a warm npm CLI
+ * keeps every unit any tree on the host built (37k files), and a readdir of it per lookup made a warm npm CLI
  * start take seconds (ava --version loads 2,474 units; 10/17). A unit made after the read is a miss here, and its
  * compile (compile_unit) finds it in the store and gives its path. Called under loaded_lock. */
 static char **unit_names;
