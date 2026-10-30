@@ -112,7 +112,7 @@ new page, and the kernel morphs it in. Without JavaScript the same page is a pla
   The writes of one action are one transaction: a refused write undoes the writes before it too. A request that only sends
   state (no action, no field of a row) only reads, outside a transaction.
 - `value` or `checked` on an `input`, `select` or `textarea` is two-way when it is a state name (`value={filter}`) or a field of
-  the row of an `each` over a table (`checked={t.done}`, needs `key`). Such a control is named by the page; it has no `name`.
+  the row of an `each` over a table, or over a constant of the page that reads one table (`checked={t.done}`, needs `key`). Such a control is named by the page; it has no `name`.
   A state is sent on change; a field is written to its row on change, through the same Gate as an action.
 - A component that renders a control takes the binding as props: `<ModelPicker value={model}/>` or `value={a.model}`
   passes `form`, `name` and `value`, and the component puts `data-b` on its control when `form` is set. `onclick` on a
@@ -191,7 +191,7 @@ A refused write keeps its own status: 422 for what the model refuses, 409 for a 
 that the database failed is not an empty list: the request answers 500 with the table and the reason. `server-timing` on each page answer
 gives the time to render and the reads and writes it made, for the network panel of the browser. The live channel of a page tells a person of the
 changes of rows that the person may read and of the removal of rows, and of nothing else (a row that the person may not read is never sent); it needs the tables of the host
-(`Pages.hosted(…, shapes, …)`).
+(the `shapes` of `Pages.app` or `Pages.hosted`).
 
 **Tools for an agent.** The tables of the host are also actions: `GET /_tools` lists `list_T`, `get_T`, `add_T`, `update_T` and `remove_T` for each
 table `T`, each with a JSON Schema of its input from the same Shape (so a limit of a field is the same limit), and `POST /_a/NAME` with a JSON
@@ -224,14 +224,14 @@ function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")],
 export function serve(sys: System, brand: string): i64 {
     const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), true)!;   // the default theme and the brand: @theme
     const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
-    return Web.listen(sys, 8080, Pages.shell(css), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(css), Pages.standalone(own)));
+    return Pages.app(sys, site).theme(css).listen(8080);
 }
 ```
 
 - `class="p-4 text-brand-500"` and `class:font-bold={bold}` both work: the compiler cannot see a `class:` directive, so the module lists the names after
   `class:` in the `.ghtml` files as `@source inline(…)`.
-- `Pages.shell(css)` puts the built-in design system in the `components` layer, so a utility on an element beats a component's default, and the scoped
-  `<style>` of a component beats a utility. `Pages.shell("")` is the design system alone.
+- `app.theme(css)` puts the built-in design system in the `components` layer, so a utility on an element beats a component's default, and the scoped
+  `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
 **Design tokens and themes.** The parts, the tokens (`web/theme/`), brand and tenant themes, and the cascade layers are in
@@ -258,18 +258,36 @@ pages/
     Shared.giz         a module the endpoints import: no route
 ```
 
+The module `.tables` of a folder is written the same way: `tables()` is the Shape of each exported `@Model.Table` type of the
+`.giz` files below the folder (not a test, and not in `data/`, `node_modules/` or a folder whose name starts with `.`). An app
+names no page and no table by hand:
+
 ```
 import {System} from "gizlang:system";
-import * as Web from "gizweb";
 import * as Pages from "gizweb:pages";
 import {site} from "./pages/.routes";
+import {tables} from "./.tables";
 
 function main(sys: System): i64 {
-    return Web.listen(sys, 8080, Pages.shell(""), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(""), Pages.standalone(own)));
+    return Pages.app(sys, site, tables()).listen(8080);
 }
 ```
 
-A route file has `params` (the `[name]` values), `request` (the `Http.Request`) and `me` (the actor) as names; `<slot/>` in a layout is the page inside it. A page is the body of the page shell (`Web.listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first
+`Pages.app(sys, site, shapes = [], folder = "data")` keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
+and comes before `listen`:
+
+| Step | What it adds |
+| --- | --- |
+| `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
+| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizweb:admin`) |
+| `.signIn(Pages.People(…))` | Many people, signed in by gizweb Auth (§5); `app.account(email, name, password)` makes the owner's account |
+| `.actions(list)` | The app's own actions (`Model.action`), beside the five tools of each table |
+| `.mount(m)` | Answers that stream beside the pages (§5) |
+| `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
+
+`app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
+
+A route file has `params` (the `[name]` values), `request` (the `Http.Request`) and `me` (the actor) as names; `<slot/>` in a layout is the page inside it. A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first
 `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder
 without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except
 `_layout.ghtml`), a capital letter first, and other file types are no page.

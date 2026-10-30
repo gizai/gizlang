@@ -19,9 +19,8 @@ pages, and it passes the words and the actions to the components.
 ## Run a complete sign-in app
 
 After [installing the toolchain](../quickstart.md), copy the
-[sign-in example](https://github.com/gizai/gizlang/tree/main/examples/web/sign-in) into an empty project folder.
-It contains the complete `main.giz`, including database setup, account provisioning, sign-in routes, a protected
-page and sign-out. Set a password and a stable session secret in that folder:
+[notes example](https://github.com/gizai/gizlang/tree/main/examples/web/notes) into an empty project folder. Its
+`main.giz` turns sign-in on when a password and a stable session secret are set:
 
 ```sh
 export APP_PASSWORD='choose-a-local-password'
@@ -29,71 +28,29 @@ export APP_SESSION_SECRET='choose-a-stable-secret-of-at-least-32-characters'
 giz run main.giz
 ```
 
-1. Open `http://127.0.0.1:8080/`. The guest is redirected to `/auth/sign-in`.
-2. Sign in as `owner@example.com` with `APP_PASSWORD`. The private page appears.
-3. Press **Sign out**. Opening `/` again requires sign-in.
-4. Restart the app with the same settings: the account remains in `data/auth`.
+1. Open `http://127.0.0.1:8080/`. A visitor sees the link **Sign in** and no note.
+2. Sign in as `owner@example.com` with `APP_PASSWORD`. The notes and the admin appear.
+3. Restart the app with the same settings: the account remains in `data/db`.
 
-This is a local example. It uses password sign-in and explicitly refuses mail delivery; the email-link path does
-not pretend to send mail. Configure HTTPS, your public origin and a real mail sender before public deployment.
-Changing the environment password does not overwrite the stored account's password.
+The part of `main.giz` that does it:
 
-The complete example:
-
-```typescript gizlang file="examples/web/sign-in/main.giz"
-// A local password sign-in example. Configure a real mail sender before enabling links.
-import {System} from "gizlang:system";
-import * as Http from "gizlang:http";
-import * as Web from "gizweb";
-import * as Auth from "gizweb:auth/main";
-import * as Data from "gizdb:data";
-import * as Embedded from "gizdb:embedded";
-import {parseI64} from "gizlang:text";
-
-type Context = {sys: System; db: Data.Db;};
-
-function main(sys: System): i64 {
-    const secret = sys.environment("APP_SESSION_SECRET") ?? "";
-    const password = sys.environment("APP_PASSWORD") ?? "";
-    if (secret.length < 32 || password.length < 12) {
-        sys.printError("Set APP_SESSION_SECRET (32+ characters) and APP_PASSWORD (12+ characters).");
-        return 2;
-    }
-    const port = parseI64(sys.environment("APP_PORT") ?? "8080").valueOr(8080);
-    const origin = `http://127.0.0.1:${port}`;
-    const shell = Web.shell("en", [], Web.uiStyle());
-    const serving = {...Web.serving(), threads: 1};
-    return Web.listen(sys, port, shell, serving, (own: System) => {
-        const store = Embedded.open(own, "data/auth").mapErr(e => { own.printError(e.message); return e; })!;
-        const db = Data.connect(store, undefined, "app").mapErr(e => { own.printError(e.message); return e; })!;
-        Auth.install(db);
-        // Provision once; an existing account with a different password is refused.
-        match (Auth.signIn(own, db, "owner@example.com", password)) {
-            Result.ok(person) => {}
-            Result.err(reason) => { Auth.signUp(own, db, "owner@example.com", "Owner", password, own.time()); }
-        }
-        const context: Context = {sys: own, db: db};
-        const site: Auth.Site<Context> = {
-            prefix: "/auth", home: "/", origin: origin, title: "Private notes",
-            password: true, secret: utf8(secret),
-            db: (c) => c.db, sys: (c) => c.sys, shell: (c) => shell,
-            mail: (c, to, link) => false
-        };
-        let routes = Auth.routes(site);
-        routes.push(Web.route("GET", "/", (c: Context, request: Http.Request, params: Http.Params): Http.Response => {
-            const person = Auth.person(site, c, request, c.sys.time());
-            if (person === undefined) {
-                return Http.Response(303, [Http.Header("location", "/auth/sign-in")], b"");
-            }
-            return Web.page(request, shell, "Private notes", utf8(
-                "<h1>You are signed in</h1><form method=\"post\" action=\"/auth/sign-out\"><button>Sign out</button></form>"
-            ), "no-store");
-        }));
-        const router = Http.router(routes);
-        return (request: Http.Request): Http.Response => Web.serve(router, context, request);
-    });
-}
+```ts
+const owner = app.account("owner@example.com", "Owner", password);
+if (!owner.isOk()) { sys.printError(owner.unwrapErr()); return 1; }
+// This example sends no mail: a person signs in with the password.
+const mail = (served: Pages.Served): Pages.Mailing => Pages.Mailing((to: string, link: string): bool => false);
+const origin = sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080";
+return app.signIn(Pages.People("Notes", origin, true, utf8(secret), owner!, mail)).listen(8080);
 ```
+
+- `app.account` makes the owner's account on the first run and signs it in after that. An account that exists with
+  another password is refused, never overwritten: changing `APP_PASSWORD` does not change the stored password.
+- `app.signIn` serves `Auth.routes` at `/auth/…`, and each page asks as the person of the session. The Gate judges each
+  read and write.
+- The example refuses mail delivery, so the email-link path does not pretend to send mail. `mail(served)` with
+  `gizlang:mail` sends it. Configure HTTPS, your public origin (`APP_ORIGIN`) and a mail sender before public deployment.
+
+The rest of this guide is the `Auth` module itself, for an app that writes its own routes.
 
 ## The tables
 

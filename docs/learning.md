@@ -35,10 +35,11 @@ The tour examples are deliberately small. Use these complete examples when you n
 | --- | --- | --- |
 | [`examples/cli/wordcount.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/wordcount.giz) | Files, maps, errors (`throws`, `try`/`catch`) and exit codes | [Command line guide](guides/command-line.md) |
 | [`examples/cli/orders.giz`](https://github.com/gizai/gizlang/blob/main/examples/cli/orders.giz) | A model-backed command-line workflow: one record type is the table, the form check, the stored row and the JSON | [Model guide](guides/model.md) |
-| [`examples/web/http`](https://github.com/gizai/gizlang/tree/main/examples/web/http/) | A server-rendered app on `gizlang:http` alone: routes, markup components and a form | [GizWeb guide](guides/web.md) |
-| [`examples/web/notes`](https://github.com/gizai/gizlang/tree/main/examples/web/notes/) | Routes, forms, database access and tests | [GizWeb guide](guides/web.md) |
-| [`examples/web/admin`](https://github.com/gizai/gizlang/tree/main/examples/web/admin/) | An admin app from one annotated model, with no page or action written: generated pages and data policies | [Data access guide](guides/data-access.md) |
-| [`examples/todo`](https://github.com/gizai/gizlang/tree/main/examples/todo/) | A small live application | [Todo lab](labs/todo-app.md) |
+| [`examples/todo`](https://github.com/gizai/gizlang/tree/main/examples/todo/) | The smallest live app: one table and one page (`giz init --template todo`) | [Todo lab](labs/todo-app.md) |
+| [`examples/web/pages`](https://github.com/gizai/gizlang/tree/main/examples/web/pages/) | A site from a folder of files: layouts, Markdown, parameters and a 404 page | [GHTML](reference/ghtml.md#7-pages-a-folder-of-files-is-a-site) |
+| [`examples/web/notes`](https://github.com/gizai/gizlang/tree/main/examples/web/notes/) | A complete app: a model, live pages with search, an admin, agent tools, sign-in and tests | [GizWeb guide](guides/web.md) |
+| [`examples/web/http`](https://github.com/gizai/gizlang/tree/main/examples/web/http/) | The layer below GizWeb: routes, markup components and a form on `gizlang:http` alone | [GizWeb guide](guides/web.md) |
+| [`examples/visits`](https://github.com/gizai/gizlang/tree/main/examples/visits/) | A small HTTP service over SQL (`giz init --template visits`) | [Data access guide](guides/data-access.md) |
 | [`examples/ml`](https://github.com/gizai/gizlang/tree/main/examples/ml/) | Datasets, experiments and standalone inference | [Machine learning guide](guides/ml.md) |
 | [`examples/tour`](https://github.com/gizai/gizlang/tree/main/examples/tour/) | One program per platform subsystem | [Platform tour](#platform-tour) |
 
@@ -152,20 +153,13 @@ file is HTML with Gizlang in braces. This is `examples/web/pages`:
 
 ```typescript gizlang file="examples/web/pages/main.giz"
 // A site from files, like PHP or Next.js: every .ghtml, .md and .html file of pages/ is an address (docs/reference/ghtml.md).
-// Run: giz examples/web/pages/main.giz, then open http://127.0.0.1:8080
+// Run: giz run main.giz, then open http://127.0.0.1:8080
 import {System} from "gizlang:system";
-import * as Web from "gizweb";
 import * as Pages from "gizweb:pages";
 import {site} from "./pages/.routes";
 
 function main(sys: System): i64 {
-    return Web.listen(
-        sys,
-        8080,
-        Pages.shell(""),
-        Pages.serving(Pages.standalone),
-        (own: System) => Pages.handler(site(), Pages.shell(""), Pages.standalone(own))
-    );
+    return Pages.app(sys, site).listen(8080);
 }
 ```
 
@@ -179,7 +173,7 @@ function main(sys: System): i64 {
 </article>
 ```
 
-`giz examples/web/pages/main.giz` serves it at `http://127.0.0.1:8080`, and `/blog/hello` shows "Post: hello".
+`giz run main.giz` in that folder serves it at `http://127.0.0.1:8080`, and `/blog/hello` shows "Post: hello".
 
 Next: [build a web app](guides/web.md), where one model gives the table, the form, the checks and the API.
 
