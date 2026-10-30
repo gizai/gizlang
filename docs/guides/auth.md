@@ -85,6 +85,8 @@ routes.push(...Auth.routes(site));
   address, so it does not tell who has an account.
 - `GET /auth/link?token=…` signs the person in, sets the session cookie and goes to `home`.
 - With `password: true`, `POST /auth/sign-in` checks the password, and the panel offers the link as a second button.
+- With `password: true`, the panel links to `GET /auth/reset`, which mails a one-use reset link (`POST /auth/reset`, the
+  same answer for any address). The link's page sets a new password, ends every other session and signs the person in.
 - With two-factor sign-in on, the password or the link opens a second page, and `POST /auth/two-factor` takes the code.
 - The panel also has a passkey button. The page kernel asks the device, and `POST /auth/passkey` signs in with its
   answer. A passkey needs the person verified on the device, so it skips the second step.
