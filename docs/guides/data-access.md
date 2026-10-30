@@ -161,7 +161,9 @@ Rules:
   `Query.sql(text, …)` and `Query.statements(text)` read SQL text for tools, scripts and DDL, not for app code.
 - Write a Shape's records with `Store.insert(db, shape, record)` and `Store.insertAll(db, records, existing)`, change
   and delete them with `Store.update(db, find, sets)` and `Store.remove(db, find)`, and read them with
-  `Store.records`, `Store.record`, `Store.one` and `Store.count` of a `Model.find<T>()` (db/store.giz also has
+  `Store.records`, `Store.record`, `Store.one`, `Store.count` and `Store.sum(db, find, field)` of a `Model.find<T>()`.
+  A set is `Model.set(name, value)`, or `Model.increase(name, by)` that adds in the UPDATE itself; a record whose key
+  is there is refused, kept, replaced or added to (`Model.Existing.add()`: each numeric field adds the new value) (db/store.giz also has
   `migrate`). `Model.prepared(find, [])` is the same read as a `Query.Prepared`, which runs on each Source: `Access.native(connection, id)` (GizDB), `sqlite(database, id)` (db/ingest/sqlitesource.giz, so a program
   without SQLite does not link it),
   `Source.postgres(connection, id)` and `Source.odbc(connection, id, semantics)` (SQLite and MySQL
