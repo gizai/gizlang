@@ -139,7 +139,7 @@ A site of pages speaks English and the language of each catalog beside its pages
 
 ## 6. Cost
 
-Measured 2026-10-19 on backup (release build, 20 000 requests each, noisy host): the example site `tests/web/i18n` (two pages, one
+Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/web/i18n` (two pages, one
 component, a plural, a picker; English, Japanese, Korean, Polish).
 
 | Request | Time | Bytes |

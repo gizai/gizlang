@@ -193,7 +193,7 @@ Verification:
 - `Dir.syncFilesystem` makes all data written to the file system of a directory durable, with
   the entries of its directories, in one syncfs on the thread pool (sync where there is no
   syncfs). It needs write authority. Use it for many files: 950 kept blobs took 3 s of fsyncs
-  4 at a time on backup.
+  4 at a time on a 24-core host.
 - `readAt`, `writeAt` and `truncate` address a file by offset. `readMany` reads many offsets in one io_uring batch (runtime/uring.c).
 
 ### Teardown never guesses
@@ -245,7 +245,7 @@ compiled for Windows. A program links `target.o` and the import library, and fin
   Linux record layouts. User and group ids are -1, and setting them is `UV_ENOSYS`, on Windows.
 - Open: before a Windows release ships the DLL, `licenses/third-party` needs its rows: libuv, OpenSSL 3.6.5 (MSYS2
   clang64, not the Linux 3.0.13), winpthreads and the mingw-w64 runtime.
-- Checked on the `windows` guest: hello, files,
+- Checked on a Windows 11 guest: hello, files,
   directories, rename, removal, refused escapes, temporary folders, sleep, tasks, child processes and TLS to a public host.
 
 ## Status

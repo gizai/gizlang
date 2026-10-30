@@ -213,7 +213,7 @@ start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `h
 ## 5. Performance
 
 `bench/vm` holds the programs; `bin/giz bench/vm/run.giz` runs every one of them and checks that the VM prints what the
-reference prints. The table is a release build on a build host's bench CPUs (`bench host`, 2026-10-24), each program
+reference prints. The table is a release build on a build host's bench CPUs (2026-10-24), each program
 as a whole process, best of 3 (the empty programs best of 5), the VM and the reference alternately (Bun 1.3.11, PyPy
 7.3.20). Ratio = reference time / VM time (above 1: the VM is faster).
 

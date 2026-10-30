@@ -43,7 +43,7 @@ A case folder, a suite folder or a folder of test files that needs something tha
 a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host)
 or `cuda` (an NVIDIA GPU; a host runs one cuda job at a time). A test in a `cuda` folder
 checks that it found the GPU: a host without one fails it, never passes it. The files of a `cuda` folder run one
-at a time, each one test at a time: tests that share one GPU's memory take different paths. The slots file gives each host its capabilities (`caps=`, INFRA §2).
+at a time, each one test at a time: tests that share one GPU's memory take different paths. The slots file gives each host its capabilities (`caps=`).
 `bin/giz test` and `bin/giz build -o DIR` wait for a free fleet build host, fail when none answers, and never fall back to this machine; `GIZLANG_LOCAL=1` runs them here, at most two at once. A plain `bin/giz build` has no fleet form, so it also needs `GIZLANG_LOCAL=1`.
 `bin/giz test` collects the `needs` of the cases and suites that it selects and runs them only on a host that has
 all of them. When no one build host serves every set of needs well, the run is one part per host: each set goes to the
