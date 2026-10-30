@@ -898,7 +898,8 @@ code, and never receives a value of a changed type. A lambda is replaced the sam
 its function's name, its place among that function's lambdas of the same types, and its layout,
 captures included. A closure that an older generation made and still holds (a server's handler,
 a callback) runs its lambda's newest code at its next call (`runtime/live.c` gizlang_live_closure).
-A lambda whose captures or types changed is a new one: the closures made before keep the old code.
+Called outside a live call, a closure does not hold its table: a closure that runs a server's loop
+for the life of its thread serves each request with the newest generation. A lambda whose captures or types changed is a new one: the closures made before keep the old code.
 
 ### WebSocket compression
 
