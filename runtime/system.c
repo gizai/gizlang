@@ -59,6 +59,7 @@ typedef struct Ready Ready;
 typedef struct Stream Stream;
 int gizlang_limits_create(int64_t memory,int64_t millicores,int64_t processes,char *path,size_t size);
 void gizlang_limits_remove(const char *path);
+int gizlang_profiling(void);
 typedef struct ChildWait { Gizlang_Task *task; struct ChildWait *next; } ChildWait;
 typedef struct {
     Gizlang_ChildProcess *process;
@@ -2017,7 +2018,10 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
 #else
     for(int fd=0;fd<3;fd++){int flags=fcntl(fd,F_GETFL);if(flags>=0&&(flags&O_NONBLOCK))fcntl(fd,F_SETFL,flags&~O_NONBLOCK);}
     sigset_t none;sigemptyset(&none);
-    for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,SIG_DFL);}
+    /* A profiled process's sampler runs until execvp: a SIGPROF it sends meanwhile, at SIG_DFL, ended the program
+     * (exit 155 under tools/perf/profile.giz). Ignored, it is dropped; a profiled new program installs its own handler. */
+    const int sampled=gizlang_profiling();
+    for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,sampled&&sig==SIGPROF?SIG_IGN:SIG_DFL);}
     pthread_sigmask(SIG_SETMASK,&none,NULL);
     gizlang_inputs_spawn(program,NULL,env);environ=env;execvp(program,args);
     result=-errno;
