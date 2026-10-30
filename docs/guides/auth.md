@@ -139,7 +139,9 @@ before serving.
 - `Auth.signUp(sys, db, email, name, password, now)` makes an account. An empty password
   makes an account that signs in by link, by passkey or by provider only.
 - `Auth.signIn(sys, db, email, password)` checks a password. A failed sign-in gives the same
-  message whether the address exists or not.
+  message whether the address exists or not. The store counts the failures of an address, so
+  every process sees them: after 10 within 15 minutes, `signIn` refuses that address with a
+  429 and `Auth.SIGN_IN_PAUSED` until the window ends. A right password clears the count.
 - `Auth.linkFor(sys, db, email, purpose, now)` makes a one-use proof for `verify`, `login`
   or `reset`, and returns the raw value to send by mail. The database keeps its digest.
 - `Auth.verifyMailbox`, `Auth.signInWithLink` and `Auth.resetPassword` use a proof. A reset
