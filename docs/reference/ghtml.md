@@ -287,7 +287,7 @@ and comes before `listen`:
 
 `app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
 
-A route file has `params` (the `[name]` values; `[...name]` takes the rest of the address, `docs/[...path].ghtml` answers `/docs/a/b`), `request` (the `Http.Request`) and `me` (the actor) as names; `<slot/>` in a layout is the page inside it. A folder in parentheses, `(shop)/`, groups pages under its `_layout.ghtml` and adds nothing to their address. A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first
+A route file has `params` (the `[name]` values; `[...name]` takes the rest of the address, `docs/[...path].ghtml` answers `/docs/a/b`), `request` (the `Http.Request`) and `me` (the actor) as names; `<slot/>` in a layout is the page inside it. A folder in parentheses, `(shop)/`, groups pages under its `_layout.ghtml` and adds nothing to their address. A folder's `_middleware.giz` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response: a redirect to sign in, a 403. A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first
 `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder
 without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except
 `_layout.ghtml`), a capital letter first, and other file types are no page.
