@@ -55,6 +55,20 @@
 /* NOWAIT_REFUSED: the file system refused RWF_NOWAIT for this file (ZFS: EOPNOTSUPP), so gizlang_fs_read_now no longer
  * tries it: each try cost a failed syscall before the pool read. */
 typedef struct {int fd;uint32_t permissions;int temporary_parent;char temporary_name[32];_Atomic int nowait_refused;} FileGrant;
+/* fchmodat(PARENT, NAME, MODE, AT_SYMLINK_NOFOLLOW). glibc before 2.32 refuses that flag without a call (EOPNOTSUPP),
+ * and a release runs on 2.27: every installer publish failed there. This is 2.32's own emulation, on all versions. */
+static int chmod_entry(int parent,const char *name,mode_t mode) {
+#if defined(__linux__)
+    int fd=openat(parent,name,O_PATH|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return -1;
+    struct stat info;char at[32];int result=-1;
+    if(fstat(fd,&info)<0){}
+    else if(S_ISLNK(info.st_mode))errno=EOPNOTSUPP;
+    else{snprintf(at,sizeof(at),"/proc/self/fd/%d",fd);result=chmod(at,mode);}
+    int saved=errno;close(fd);errno=saved;return result;
+#else
+    return fchmodat(parent,name,mode,AT_SYMLINK_NOFOLLOW);
+#endif
+}
 /* Resource destructor: descriptor-relative and never follows a symlink. */
 static int32_t remove_contents(int fd) {
     /* The owner may have made its temporary directories unreadable. Restore
@@ -70,7 +84,7 @@ static int32_t remove_contents(int fd) {
         struct stat info;
         if(fstatat(fd,entry->d_name,&info,AT_SYMLINK_NOFOLLOW)<0){if(!error)error=-errno;continue;}
         if(S_ISDIR(info.st_mode)){
-            if(fchmodat(fd,entry->d_name,GIZLANG_FS_DIRECTORY_MODE,AT_SYMLINK_NOFOLLOW)<0){if(!error)error=-errno;continue;}
+            if(chmod_entry(fd,entry->d_name,GIZLANG_FS_DIRECTORY_MODE)<0){if(!error)error=-errno;continue;}
             int child=openat(fd,entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
             if(child<0){if(!error)error=-errno;continue;}
             int32_t result=remove_contents(child);close(child);if(result&&!error)error=result;
@@ -519,7 +533,7 @@ static int32_t mode_entry(int root,void *state) {
     struct stat info;int32_t error=0;
     if(fstatat(parent,last,&info,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
     else if(!S_ISREG(info.st_mode)&&!S_ISDIR(info.st_mode))error=GIZLANG_FS_DENIED;
-    else if(fchmodat(parent,last,work->mode,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+    else if(chmod_entry(parent,last,work->mode)<0)error=-errno;
     close(parent);return error;
 }
 int32_t gizlang_fs_set_mode(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,uint32_t mode) {
