@@ -410,9 +410,9 @@ at: a lowering's spelled token by its origin (`return v` in a function that thro
 closure's capture record goes with its closure, and the new body's closures take the old ones' place among the roots.
 The delta's end token names the scans before it, so a declaration at a token a lowering made is its own last token, as
 in a fresh check (`names.giz` `scanEnd`), and a made token has no file line (`scanned`). Markup is a body like any
-other: the instances an old body made for its own types (`Html.when<F>` for each closure of markup) and their closures
-leave the roots (`dropInstances`), and the calls it wrote at a callee's token go with it (`dropCalls`). The roots the
-new body makes take the places of the ones it dropped, one for one, and its records take the places of the old
+other: the instances an old body made for its own types (`Memory.region<F>` for each closure it passes) and their
+closures leave the roots (`dropInstances`), and the calls it wrote at a callee's token go with it (`dropCalls`).
+The roots the new body makes take the places of the ones it dropped, one for one, and its records take the places of the old
 records (`placeRoots`, `replaceRecords`), so names and order are the ones of a fresh check. The checker leaves no
 unused copies a key would count: a function type it already has and the type arguments of an instance it already has
 become scratch. So the resident `emit` writes the same bytes as `--emit-live-package`.

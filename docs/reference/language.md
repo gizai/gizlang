@@ -476,12 +476,11 @@ statement may run before the markup (an argument before it, `a && <p if={c}/>`):
 
 ### Helpers
 
-There is no spread, `&&` or `? :` in markup. In an expression, use these helpers:
+There is no spread, `&&` or `? :` in markup: the directives above choose and repeat. In an expression, use these
+helpers:
 
 | Helper | Use |
 | --- | --- |
-| `when(c, () => <b/>)` | Content only when `c` is true. |
-| `each(items, (x: T) => <li>{x}</li>)` | Content for each item. |
 | `raw(trusted)` | Trusted HTML, not escaped. |
 | `empty()` | No content. |
 

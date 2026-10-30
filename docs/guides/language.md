@@ -984,14 +984,14 @@ server got: ping
 Markup is TSX in ordinary `.giz` files. It compiles to an `Html` value from `gizlang:html`. Text in holes is escaped.
 
 ```typescript gizlang
-import {Html, each, when} from "gizlang:html";
+import {Html} from "gizlang:html";
 
 type Todo = { id: i64; title: string; done: bool; };
 
 type ListProps = { title: string; };
 
 function Row(t: Todo): Html {
-    return <li data-id={t.id}>{t.title}{when(t.done, () => <b> (done)</b>)}</li>;
+    return <li data-id={t.id}>{t.title}<b if={t.done}> (done)</b></li>;
 }
 
 function TodoList(p: ListProps, children: Html): Html {
@@ -1003,7 +1003,7 @@ function main(): void {
         { id: 1, title: "Write <docs>", done: true },
         { id: 2, title: "Ship", done: false },
     ];
-    const page = <TodoList title="Today"><ul>{each(todos, (t: Todo) => Row(t))}</ul></TodoList>;
+    const page = <TodoList title="Today"><ul><template each={t of todos}>{Row(t)}</template></ul></TodoList>;
     print(page.text());
 }
 ```
@@ -1014,7 +1014,7 @@ function main(): void {
 
 - A lowercase tag writes an HTML element.
 - A tag that starts with an uppercase letter calls a component function. The attributes are one record argument. The children are one `Html` argument.
-- Markup has no spread, `&&`, `? :` or `.map`. Use `when(cond, f)`, `each(items, f)` and `raw(trustedText)`.
+- Markup has no spread, `&&`, `? :` or `.map`. Use the directives `if={cond}` and `each={x of xs}`, and `raw(trustedText)`.
 - `page.text()` gives the HTML text.
 
 To serve pages, routes and static files, use Gizlang Web (`gizlang:http`). Refer to the [Gizlang Web guide](web.md).
