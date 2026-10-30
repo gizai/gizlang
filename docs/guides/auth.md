@@ -90,6 +90,9 @@ routes.push(...Auth.routes(site));
   answer. A passkey needs the person verified on the device, so it skips the second step.
 - `GET /auth/passkeys` lists the passkeys of the person signed in, with a form that adds one on this device
   (`POST /auth/passkeys`) and a remove for each (`POST /auth/passkeys/remove`).
+- With `providers` (below), the panel has a button for each, and `GET /auth/with/NAME` starts its sign-in. The
+  provider comes back to `GET /auth/with/NAME/callback` on `origin`, which links the identity and signs the person in
+  (with the second step, when on).
 - `POST /auth/sign-out` ends this session and clears the cookie.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 
@@ -188,7 +191,10 @@ OpenID nonce.
   over, as the mailbox owner, with its password and sessions ended; a new address makes an
   account. The link is kept, so a person can sign in with several providers.
 
-The provider's endpoints and client are the app's configuration. `OAuth.Provider` holds them.
+The provider's endpoints and client are the app's configuration. `OAuth.Provider` holds them: `OAuth.google(client,
+secret)` and `OAuth.github(client, secret)` make the two known ones, and `OAuth.oidc(name, issuer, authorize, token,
+client, secret)` a company's single sign-on (Okta, Entra ID, Keycloak: any OpenID Connect issuer). `Auth.Site.providers`
+(or `Pages.People`'s last field) lists the ones the sign-in page offers.
 
 An enterprise SSO connection is a provider of its own, named `Auth.ssoProvider(connection)`
 (`sso:` and the connection id). The directory's sync calls `Auth.linkSso(db, connection,
@@ -274,8 +280,8 @@ The components take their styles from GizWeb's parts and tokens, so they match t
 ## Limits
 
 - A person stays in a team when their group leaves the directory.
-- `Auth.routes` covers the mailed link, the password, two-factor sign-in and passkeys. An app writes the routes for
-  providers and teams with the functions above.
+- `Auth.routes` covers the mailed link, the password, two-factor sign-in, passkeys and providers. An app writes the
+  routes for teams and the directory sync with the functions above.
 
 ## Next steps
 
