@@ -386,6 +386,7 @@ connections there, one after the other, with the same requests, until the proces
 | `edit RELATIVE-PATH` | The file under the package folder changed on disk. |
 | `emit OUTPUT` | Write the kept program's live IR to OUTPUT, the bytes that `--emit-live-package` writes. |
 | `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. After an edit, the program is checked whole first: the declarations an edit did not change keep the text of the open. |
+| `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does, after a whole check as `outline`. |
 | `quit` | End. |
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
@@ -450,30 +451,6 @@ numeric index owner (`names.recordSourceRange`, `W_SOURCE_RANGES`).
 - White space does not invalidate graph units. Any change of graph content invalidates every
   graph unit. This conservative limit prevents stale linked code and distinguishes empty graph
   functions. It does not claim fine-grained reuse of the graph cache.
-
-### Definition digest
-
-The `definition_digest` of the outline is a conservative 256-bit definition of a declaration
-(64 hex digits). It is independent of the local 64-bit cache hints and of the source-edit CAS hash.
-
-- `meaning` shares its dependency discovery and SCC traversal between the two modes.
-- Strong mode frames the declaration modifiers, the bound annotation tokens, the body and
-  the referenced 256-bit definitions through the `integrity` SHA owner of the compiler.
-- The shapes of SCC members set their order. Ties conservatively keep the source order.
-- Graph mode frames all graph tokens and a member ordinal.
-- Unsupported declaration forms return `null`. When the scratch area is full, the outline is refused.
-- The digest is not mathematical equivalence. It is not an artifact signature, a persistent
-  layout compatibility, or a distributed Live barrier.
-
-Verification:
-
-- The strengthened definition reaches a new bootstrap fixed point.
-- `tools/units` passes the raw SHA oracle of the native transport, lexical formatting,
-  consistent renaming, dependency and SCC changes, declaration modifiers, bound annotation
-  changes and scratch refusal.
-- The `tools/units` scenario also compiles an internal Gizlang range fixture through the
-  compiler transport driver. This is a prerequisite of representation only.
-- Persistent callers must require exactly 32 digest bytes.
 
 ### IR names
 
@@ -656,8 +633,7 @@ declaration (`name`, `kind`, byte span, inferred `effects`, `doc`, `annotations`
 result), the source `hash` and `checked`, for scripts. A program that does not check still has an outline, for the
 editor; its `checked` is false, and `giz codec` refuses it.
 
-The pending 2026-10-12 source batch adds checked `files`, `symbols` and `bindings` metadata to
-the same outline:
+The outline also has checked `files`, `symbols`, `bindings` and `definitions`:
 
 - `declarations`, hashes and transport byte spans keep their edit meaning.
 - Each symbol has a file-relative `location` and `name_location`; a function with a body has `body`, the place of its `{`.
@@ -666,6 +642,10 @@ the same outline:
   matches of spelling.
 - Only declarations in the supplied source or package transport are shown. Embedded private
   SDK declarations are not shown.
+- The bindings and definitions are those of the uses in the program's own files, not in a toolchain library's
+  (`_gizlang_lib_` modules): gizweb and gizdb gave 178 MB of them for a small app. The resident compiler's outline,
+  which an editor asks for after each edit, also has only the library symbols that the program's files use; `giz
+  outline` and `giz doc` have them all.
 - Unsupported targets have no binding.
 - Diagnostic byte locations also include the exact selected source span when it is available.
   Otherwise the span is null.
