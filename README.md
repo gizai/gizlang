@@ -101,7 +101,8 @@ is required to use the language and libraries.
 
 Ask questions in [Discussions](https://github.com/gizai/gizlang/discussions), report bugs in
 [Issues](https://github.com/gizai/gizlang/issues), and report vulnerabilities using [SECURITY.md](SECURITY.md), never
-in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change.
+in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, and
+[GOVERNANCE.md](GOVERNANCE.md) for who decides and how releases are made.
 
 The language and repository are Apache-2.0 ([LICENSE](LICENSE)). GizDesk is AGPL-3.0-only
 ([desk/LICENSE](desk/LICENSE)). Shipped components retain their licenses in [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).

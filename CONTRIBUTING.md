@@ -7,8 +7,9 @@ Thank you for helping. Bug reports, fixes, tests and documentation are all welco
 - **A bug:** open an [issue](https://github.com/gizai/gizlang/issues/new/choose) with the smallest program that shows it,
   what you expected and what happened, and the output of `giz version`.
 - **A small fix** (a bug, a wrong document, a missing test): send a pull request directly.
-- **A larger change** (a language feature, a new SDK module, a change of a public API): open an issue or a
-  [discussion](https://github.com/gizai/gizlang/discussions) first, so that we agree on the design before you write it.
+- **A larger change** (a language feature, a new SDK module, a change of a public API): open a
+  [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml) first, so that we agree on the design
+  before you write it ([GOVERNANCE.md](GOVERNANCE.md)).
 
 ## Build and test
 
