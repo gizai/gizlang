@@ -85,6 +85,11 @@ routes.push(...Auth.routes(site));
   address, so it does not tell who has an account.
 - `GET /auth/link?token=…` signs the person in, sets the session cookie and goes to `home`.
 - With `password: true`, `POST /auth/sign-in` checks the password, and the panel offers the link as a second button.
+- With two-factor sign-in on, the password or the link opens a second page, and `POST /auth/two-factor` takes the code.
+- The panel also has a passkey button. The page kernel asks the device, and `POST /auth/passkey` signs in with its
+  answer. A passkey needs the person verified on the device, so it skips the second step.
+- `GET /auth/passkeys` lists the passkeys of the person signed in, with a form that adds one on this device
+  (`POST /auth/passkeys`) and a remove for each (`POST /auth/passkeys/remove`).
 - `POST /auth/sign-out` ends this session and clears the cookie.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 
@@ -156,8 +161,10 @@ owner.
   that does not grow.
 - Three algorithms are accepted: EdDSA on Ed25519 (-8), ES256 on P-256 (-7) and RS256 (-257).
   A key of another type is refused at registration.
-- The browser side (the call to `navigator.credentials`) is the app's script. The `SignIn`
-  component has no passkey button yet.
+- `Auth.passkeysOf(db, person)` lists a person's passkeys, and `Auth.removePasskey(db, person, id)` forgets one.
+- The page kernel runs the browser side. A form with `data-passkey` (`get` on the `SignIn` panel,
+  `create` on the `Passkeys` component) gets the device's answer and posts it. Without a script, or
+  in a browser without passkeys, the form says so.
 
 ## Sign-in with a provider
 
@@ -259,17 +266,16 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | `Members` | The members of a team with their roles; for a manager, the change, the removal and an invitation | `changeAction`, `removeAction`, `inviteAction` |
 | `Menu` | The teams to switch to: `label` is the current team, `links` the teams and `current` the href of the team in the page | none (links) |
 | `Tokens` | The API tokens, and the fresh one once | `createAction`, `revokeAction` |
+| `Passkeys` | The passkeys, and a form that adds one on this device | `addAction`, `removeAction` |
 | `Devices` | The open devices, with a revoke for each other device and a sign-out of all | `revokeAction`, `signOutAction` |
 
 The components take their styles from GizWeb's parts and tokens, so they match the rest of the app's pages.
 
 ## Limits
 
-- There is no passkey browser script or sign-in button for it.
-- Two-factor sign-in has no second page and no `SignIn` step.
 - A person stays in a team when their group leaves the directory.
-- `Auth.routes` covers the mailed link and the password. An app writes the routes for passkeys, providers, teams and
-  two-factor sign-in with the functions above.
+- `Auth.routes` covers the mailed link, the password, two-factor sign-in and passkeys. An app writes the routes for
+  providers and teams with the functions above.
 
 ## Next steps
 
