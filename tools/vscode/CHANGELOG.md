@@ -1,8 +1,15 @@
 # Changelog
 
-## 0.3.2
+## 0.4.0
 
-- `.ghtml` files no longer raise "Document is not open" errors: only `.giz` files go to the language server.
+- `.ghtml` files have the language features of `.giz` files in their script and `{}` holes: diagnostics at the place in
+  the file, hover, go to definition, references, rename, completion, signature help, semantic highlighting, inlay hints
+  and quick fixes. Completion offers the components a file may use and the directives of a tag.
+- The HTML and CSS of a `.ghtml` file get the editor's HTML and CSS completion and hover, Emmet, the end tag when a tag
+  is closed, folding by elements, and `<!-- -->` comments.
+- Hover shows parameters, locals (with their inferred types), fields and imported modules.
+- A module of a package checks with its package as `giz check` does, so its imports of toolchain libraries (`gizdb`,
+  `gizweb`) resolve.
 
 ## 0.3.1
 

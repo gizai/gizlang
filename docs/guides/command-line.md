@@ -617,10 +617,10 @@ Run, Debug, Check and Test File commands. Set `gizlang.path` to your `giz` when 
 For Neovim 0.11 and later, put this in `init.lua`. The lspconfig plugin is not necessary.
 
 ```lua
-vim.filetype.add({ extension = { giz = 'gizlang' } })
+vim.filetype.add({ extension = { giz = 'gizlang', ghtml = 'ghtml' } })
 vim.lsp.config('gizlang', {
   cmd = { 'giz', 'lsp' },
-  filetypes = { 'gizlang' },
+  filetypes = { 'gizlang', 'ghtml' },
   root_markers = { 'package.json', '.git' },
 })
 vim.lsp.enable('gizlang')

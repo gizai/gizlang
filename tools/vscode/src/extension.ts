@@ -7,6 +7,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
 import { registerDebugging } from "./debug";
+import { middleware, registerEmbedded } from "./embedded";
 import { registerTests } from "./tests";
 
 let client: LanguageClient | undefined;
@@ -29,9 +30,9 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
   const args = settings().get<string[]>("server.args", ["lsp"]);
   const serverOptions: ServerOptions = { command: giz(), args };
   const clientOptions: LanguageClientOptions = {
-    // giz lsp serves only .giz files: a .ghtml document here fails every request with "Document is not open".
-    documentSelector: [{ scheme: "file", language: "gizlang" }],
+    documentSelector: [{ scheme: "file", language: "gizlang" }, { scheme: "file", language: "ghtml" }],
     outputChannel: output,
+    middleware,
   };
   client = new LanguageClient("gizlang", "Gizlang", serverOptions, clientOptions);
   context.subscriptions.push(client);
@@ -111,6 +112,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
   registerTests(context, giz);
+  registerEmbedded(context);
   registerDebugging(context, giz, () => output);
   await startServer(context);
 }
