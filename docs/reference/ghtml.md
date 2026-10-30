@@ -78,7 +78,8 @@ route file has; an action function reads them too (the address a message was wri
 
 ## 3. Markup
 
-- `{expr}` is escaped text; `html={expr}` on `<template>` is raw `Html`.
+- `{expr}` is escaped text; `html={expr}` on `<template>` is raw `Html`. A quoted attribute value is fixed text, as in
+  TSX: a value with holes is ``title={`Item ${label}`}``.
 - Directives are attributes: `if={c}`, `else-if={c}`, `else`, `each={x of xs}` or `each={x, i of xs}` with `key={k}`,
   `class:name={c}`. On one element `each` runs first and `if` runs for each item.
 - `<template>` groups without an element: `<template if={c}>`, `<template match={v}><template case={Pattern(x)}>…`,
