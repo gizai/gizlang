@@ -22,6 +22,12 @@ bin/giz test FILE.test.giz         # one test file
 bin/giz test NAME                  # the cases and suites under tests/NAME
 ```
 
+`bin/giz` is a shell script. Its first run builds the compiler into `build/gizlang` and the command line
+(`tools/cli`). Every command then runs that command line. The shared cache `~/.cache/gizlang` keeps compilers and
+tools for each source key, so another checkout on the same machine does not build them again.
+[How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) maps a checkout to an
+installed release. You do not build a release: the maintainers make each release from `main`.
+
 Run the tests of what you changed before you push. Test data that is not in git (`tests/data.lock`) comes by hash
 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on the first test run. A behavior change
 comes with its test in `tests/` ([tests/README](tests/README.md)). Describe current behavior and distinguish

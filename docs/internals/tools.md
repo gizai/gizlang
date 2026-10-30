@@ -21,14 +21,54 @@ the Gizlang command line, `tools/cli/main.giz`, for every command.
 
 ## Contents
 
-1. [Commands](#commands)
-2. [REPL](#repl)
-3. [Formatter](#formatter)
-4. [C and TypeScript bindings](#c-and-typescript-bindings)
-5. [JSON codecs](#json-codecs)
-6. [Language server](#language-server)
-7. [Debugger](#debugger)
-8. [Private native release construction](#private-native-release-construction)
+1. [How the toolchain fits together](#how-the-toolchain-fits-together)
+2. [Commands](#commands)
+3. [REPL](#repl)
+4. [Formatter](#formatter)
+5. [C and TypeScript bindings](#c-and-typescript-bindings)
+6. [JSON codecs](#json-codecs)
+7. [Language server](#language-server)
+8. [Debugger](#debugger)
+9. [Private native release construction](#private-native-release-construction)
+
+## How the toolchain fits together
+
+A source checkout and an installed release hold the same pieces. A checkout builds them on first use. A release ships
+them built.
+
+| Piece | Source checkout | Installed release (`~/.giz/versions/ID`) |
+| --- | --- | --- |
+| Entry | `bin/giz`, a POSIX shell script | `bin/giz`, the launcher of the active version (`~/.giz/active-toolchain`) |
+| Compiler | `build/gizlang`, made by `bin/giz bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` |
+| Command line | `tools/cli/main.giz`, built once for each compiler | the same program, built |
+| Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
+| Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
+| C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools) |
+| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, OpenSSL, SQLite, Brotli and the sysroot), `lib/gizlang/libraries` |
+| Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, the VS Code extension) |
+| Integrity | git | `release.json`: each file with its size and SHA-256, signed |
+
+`bin/giz` stores what it builds in `$GIZLANG_CACHE` (default `~/.cache/gizlang`), which every checkout on the machine
+shares:
+
+- `compilers/KEY`: a bootstrapped compiler, keyed by the compiler sources, `runtime/glibc235.c` and the clang version.
+- `tools/NAME-KEY`: the command line and the developer tools.
+- Units and test passes, keyed by their content.
+
+A developer gets a release in one of two ways:
+
+- `npm install -g @gizai/cli` installs the giz.ai command line (`tools/cli/npm`, Node.js). It holds no compiler. Its
+  first Gizlang command runs the install script of gizstack.com, which installs the signed toolchain into `~/.giz`.
+- The [install channels](https://github.com/gizai/gizlang/blob/main/tools/distribution/channels/README.md) (the
+  install script, Homebrew, OCI images, a GitHub Action) run the same installer.
+
+`giz upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
+the release signature and the SHA-256 of each file. Then it moves the active version.
+
+The maintainers make each release from `main`. The tools make a candidate from the source and the pinned native
+inputs (LLVM, the sysroot, OpenSSL and Brotli). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
+the release metadata is signed, an installer is bound to the signature, and the catalog lists the release. The
+[private native release construction](#private-native-release-construction) section gives the construction contract.
 
 ## Commands
 
