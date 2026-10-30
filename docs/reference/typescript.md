@@ -304,8 +304,8 @@ export function page(todos: Vec<Todo>): Html {
 }
 ```
 Holes take text, numbers and `Html`. A `bool` attribute is present or absent. Markup has no
-spread, `&&`, `? :` or `.map`. Use `when`, `each` and `raw(trusted)`. `h.text()` is the
-response body.
+spread, `&&`, `? :` or `.map`. Use the directives of GHTML (`if={c}`, `each={x of xs}`), or `when`, `each` and
+`raw(trusted)` in an expression. `h.text()` is the response body.
 
 **Functions**: `function f(x: T): R { ... }`, and `: void` for no result. A function with no result type and no
 `return` of a value is `void`.

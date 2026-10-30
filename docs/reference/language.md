@@ -442,6 +442,9 @@ export function item(t: Todo): Html {
 - Element text is HTML as written: entities stay. The whitespace rule of JSX applies: a line
   break and the spaces around it go.
 - `<br/>` and the other void elements have no closing tag. `<>...</>` is a fragment.
+- `<!-- ... -->` in children is a comment and writes nothing. `{name}` is `name={name}`.
+- `class:name={c}` adds `name` to the `class` attribute when `c` is true; `class:name` alone is
+  `class:name={name}`. Only an element takes it.
 
 ### Components
 
@@ -449,11 +452,31 @@ export function item(t: Todo): Html {
   `<Ui.Card/>`) calls that function. The attributes are one record argument. The children,
   if any, are one `Html` argument after it; with children and no attribute, the record is `{}`. A component that may
   be used without either gives them defaults: `function Card(p: Props = {}, children: Html = empty()): Html`.
-- A bare attribute on a component is `E_PARSE`.
+- A bare attribute on a component is `E_PARSE`, except `else`. `key` is not a prop.
+
+### Directives
+
+Markup takes the directives of [GHTML](ghtml.md#3-markup): `if={c}`, `else-if={c}`, `else`,
+`each={x of xs}` or `each={x, i of xs}` (with `key={k}`, which is not written), and on `<template>`
+`const={x = e}`, `html={h}`, `match={v}` and `case={Pattern(x)}`. A `<template>` with no directive
+is the HTML element.
+
+```typescript gizlang
+import {Html} from "gizlang:html";
+
+type Item = { name: string; done: bool; };
+
+export function list(items: Vec<Item>): Html {
+    return <ul><li each={item of items} class:done={item.done}>{item.name}</li><li if={items.length === 0}>none</li></ul>;
+}
+```
+
+The compiler writes such markup with statements that run before its statement, so nothing of the
+statement may run before the markup (an argument before it, `a && <p if={c}/>`): that is `E_PARSE`.
 
 ### Helpers
 
-There is no spread, `&&` or `? :` in markup. Use these helpers:
+There is no spread, `&&` or `? :` in markup. In an expression, use these helpers:
 
 | Helper | Use |
 | --- | --- |
