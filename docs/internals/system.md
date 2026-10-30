@@ -888,7 +888,9 @@ When a generation changes the type of the state, the stored value moves into a n
   and the generation that asked is withdrawn (`runtime/state.c`, `runtime/live.c`).
 
 `Live.generation()` is the number of the newest generation (1, 2, ...; 0 outside a live host). A program that
-keeps a value made at its start compares it to see that a new generation took over (`Web.Generation` does).
+keeps a value made at its start compares it to see that a new generation took over. `Live.made(make)` keeps what a
+program makes from its code (a shell, routes, a handler): `renew` makes it again with the newest code once a newer
+generation runs, and a failure keeps the value. `Live.kept(value)` is one that no generation changes.
 `Live.reject()` withdraws the generation that runs when its startup failed: true on a deployed host (the one
 before it serves again), false on a development host, which keeps the generation so the next edit can fix it.
 
