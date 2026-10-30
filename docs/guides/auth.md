@@ -240,13 +240,12 @@ carries the `refreshToken` cookie, `adoptRefresh(sys, db, refreshToken, now)` gi
 of the person, once: the row is used up in the same step. The caller sets the session cookie and
 clears `refreshToken`. A person signed out after the import gets nothing.
 
-## Import the sub-modules by file
+## Sub-namespaces
 
-`OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey` and `Auth.Totp` are exported from
-`web/auth/main.giz`, but a checked program cannot reach them through `Auth`: the compiler
-does not resolve a namespace that is re-exported with `export * as`. Import
-the file, as `tests/web/auth/run.giz` does (`web/auth/team.giz`, `web/auth/gate.giz`,
-`web/auth/passkey.giz`, `web/auth/totp.giz`). The functions are the same.
+`OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
+`Auth.Oidc` and `Auth.Password` are the files of `web/auth/`. An app that stores its own account
+rows in its own transaction hashes a new password with `Auth.Password.credential(sys, password)`
+and checks one with `Auth.Password.matches`, so every new hash is Argon2id.
 
 ## Components
 
