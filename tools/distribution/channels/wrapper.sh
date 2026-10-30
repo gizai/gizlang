@@ -6,5 +6,5 @@
 # installs this version with the installer next to this file; install.sh checks
 # its SHA-256 and the installer checks the release signature and every file.
 root="${@VARIABLES@_INSTALL:-$HOME/@HOME@}"
-@VARIABLES@_INSTALL="$root" sh "@LIBEXEC@/install.sh" @ONLY@ --if-missing --no-modify-path --version "@VERSION@" --installer "@LIBEXEC@/@COMMAND@-installer" >&2 || exit 1
+@VARIABLES@_INSTALL="$root" sh "@LIBEXEC@/install.sh" --if-missing --no-modify-path --version "@VERSION@" --installer "@LIBEXEC@/@COMMAND@-installer" >&2 || exit 1
 exec "$root/bin/@COMMAND@" "$@"

@@ -8,9 +8,8 @@ Every channel installs the same compiled, signed release through the same steps:
    (`../install.giz`).
 
 No channel has its own verification or packaging logic. The scripts are templates with the catalog's channel
-releases written in (`channels.giz`). `packages.giz` makes the package channels from a catalog, for two products:
-`giz` (the toolchain) and `gizdb` (the installer's `--only gizdb`: the toolchain in a folder of its own, for its GizDB
-server, which compiles its scan kernels with it):
+releases written in (`channels.giz`). `packages.giz` makes the package channels of the toolchain from a catalog; its
+`gizdb` command comes with it, as from the npm package `@gizai/cli`:
 
 ```sh
 curl -fsSL https://gizstack.com/api/releases > catalog.json
@@ -20,8 +19,8 @@ bin/giz tools/distribution/channels/packages.giz catalog.json OUT
 | Path | What |
 | --- | --- |
 | `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.giz`). |
-| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formulas `giz` and `gizdb`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
-| `docker/Dockerfile` | The OCI build contexts `giz` and `gizdb`, one for both architectures, published as `ghcr.io/gizai/giz` and `ghcr.io/gizai/gizdb`. |
+| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `giz`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
+| `docker/Dockerfile` | The OCI build context `giz`, one for both architectures, published as `ghcr.io/gizai/giz`. |
 | `action/action.yml` | The GitHub Action `gizai/setup-giz@v0`. It runs `/install` and caches `~/.giz` for a fixed version. |
 
 ## Where each channel lives
@@ -32,7 +31,7 @@ The source repository is `github.com/gizai/gizlang` (Apache-2.0; `desk/` is AGPL
 | --- | --- |
 | npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `bin/giz tools/cli/npm/commands.giz` writes its list of toolchain commands. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain. |
 | Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/giz` |
-| OCI image | `ghcr.io/gizai/giz` and `ghcr.io/gizai/gizdb`, built from the generated `docker/` contexts |
+| OCI image | `ghcr.io/gizai/giz`, built from the generated `docker/` context |
 | GitHub Action | `github.com/gizai/setup-giz`: `uses: gizai/setup-giz@v0` |
 
 `packages.giz` writes all of them from a catalog; publishing copies each part to its home.
@@ -63,7 +62,7 @@ package channels fetch the installer from the same address, so its server log is
 
 | Channel | Action |
 | --- | --- |
-| Releases | The release maintainers publish a signed release with `"channels": true` for `toolchain` and for `gizdb`. Every channel below installs only such releases. |
+| Releases | The release maintainers publish a signed release with `"channels": true` for `toolchain`. Every channel below installs only such releases. |
 | Homebrew | Push the generated `Formula/` to `gizai/homebrew-tap`. |
 | OCI image | Build the generated `docker/` contexts for both architectures and push them to `ghcr.io/gizai`. |
 | GitHub Action | Push the generated `action/action.yml` to `gizai/setup-giz` and move its `v0` tag. |

@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Install Gizlang: curl -fsSL https://gizstack.com/install | sh
-# Install it for the GizDB server: curl -fsSL https://gizstack.com/install | sh -s -- --only gizdb
 # While gizstack.com is in private preview, the command on your signed-in page adds
 # -H "Authorization: Bearer TOKEN": the script served for it carries that access token
 # and stores it in ~/.config/gizstack/access-token, where the installer and
@@ -15,17 +14,14 @@
 # activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
-#   --only gizdb           install it for the GizDB server, into ~/.gizdb: bin/gizdb
-#                          runs the server, which compiles its scan kernels with it
 #   --version VERSION      install this published version (default: the newest)
 #   --no-modify-path       do not add the bin directory to shell profiles
 #   --installer FILE       use this downloaded installer (the npm and Homebrew
 #                          packages carry it); its SHA-256 is checked the same way
 #   --if-missing           do nothing when this version is installed already
 #                          (the package wrappers run it before each command)
-# Environment: @VARIABLES@_INSTALL (default ~/@HOME@; with --only gizdb,
-#   GIZDB_INSTALL, default ~/.gizdb), NO_MODIFY_PATH=1, NO_NEXT=1 (no next command:
-#   the npm package runs the one it was given).
+# Environment: @VARIABLES@_INSTALL (default ~/@HOME@), NO_MODIFY_PATH=1, NO_NEXT=1
+#   (no next command: the npm package runs the one it was given).
 #
 # Everything runs inside main(), called on the last line, so a download that
 # is cut off does nothing.
@@ -175,33 +171,22 @@ main() {
 	wanted=""
 	local_installer=""
 	if_missing=0
-	only=""
 	path_changes=1
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--only) [ $# -ge 2 ] || fail "--only needs a value"; [ "$2" = gizdb ] || fail "--only takes gizdb (the GizDB server), not $2"; only=gizdb; shift 2 ;;
 			--version) [ $# -ge 2 ] || fail "--version needs a value"; wanted=$2; shift 2 ;;
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;
-			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--only gizdb] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
+			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
 			*) fail "unknown option: $1 (see $SITE/docs/quickstart)" ;;
 		esac
 	done
-	# For the GizDB server the toolchain goes to a folder of its own: its bin/gizdb runs the server, which compiles its
-	# scan kernels with that toolchain (a server without a compiler ran every query on the interpreter).
-	if [ "$only" = gizdb ]; then
-		name=GizDB; command=gizdb; variable=GIZDB_INSTALL; root="${GIZDB_INSTALL:-}"; home=.gizdb
-	else
-		name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
-	fi
+	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
 		root="$HOME/$home"
-		# An install from before the command was gizstack (~/.gizlang) is upgraded in place: the installer then removes
-		# its gizlang command, and no second command stays on PATH.
-		if [ "$only" != gizdb ] && [ ! -e "$root" ] && [ -f "$HOME/.gizlang/active-toolchain" ]; then root="$HOME/.gizlang"; fi
 	fi
 	if [ "$wanted" = latest ]; then wanted=""; fi
 	case "$root" in
@@ -243,14 +228,8 @@ main() {
 
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
-	if [ "$only" = gizdb ]; then
-		# gizdb has no --version; its usage proves the installed server runs here.
-		"$root/bin/gizdb" --help >/dev/null || fail "$root/bin/gizdb does not run on this computer"
-		next="GIZDB_PASSWORD=... gizdb serve --dir ~/gizdb-data --port 5432"
-	else
-		"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
-		next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
-	fi
+	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
+	next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
 	shown=$root
 	case "$root" in "${HOME:-/nonexistent}"/*) shown="~${root#"$HOME"}" ;; esac
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
