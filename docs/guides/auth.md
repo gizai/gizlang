@@ -229,7 +229,7 @@ the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEA
   again, and a domain that no longer proves itself is unverified.
 - **Who signs in.** `Auth.teamSignIn` admits only an address whose domain the team verified, with a verified email
   claim. An address anywhere else is refused before any account is found or linked, so a team's issuer cannot sign
-  in or take over an outside account. The person joins the team as `Teams.SSO_ROLE` (editor) the first time.
+  in or take over an outside account. The person joins the team as `Teams.SSO_ROLE` (viewer) the first time.
   Managers change the role after.
 
 ## Two-factor sign-in
