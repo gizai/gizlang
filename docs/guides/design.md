@@ -117,7 +117,7 @@ import {site} from "./pages/.routes";
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(sys: System): i64 {
     const theme = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), false).unwrap();
-    return Web.listen(sys, 8080, Pages.shell(theme), Pages.serving(Pages.standalone), (own: System) => Pages.handler(site(), Pages.shell(theme), Pages.standalone(own)));
+    return Pages.app(sys, site).theme(theme).listen(8080);
 }
 ```
 
@@ -127,8 +127,8 @@ On a desktop, and at 390 px:
 
 ![The same screen at 390 px: the action under the title, the table and the form one under the other](../images/design/projects-phone.png)
 
-The screen did not choose a font, a color, a border, a padding or a breakpoint. `Pages.shell("")` serves the
-same screen in the default theme. Without `Pages.serving`, the site still works; only the grid's imports need it.
+The screen did not choose a font, a color, a border, a padding or a breakpoint. Without `.theme`, the app serves the
+same screen in the default theme.
 
 ## Parts
 
@@ -232,11 +232,11 @@ export function theme(brand: string, brandDark: string): string throws string {
 }
 ```
 
-Give the result to `Pages.shell(theme)`. The parts follow it, so one file of a few tokens changes every screen.
+Give the result to `app.theme(theme)`. The parts follow it, so one file of a few tokens changes every screen.
 An app shell of its own takes the same sheet: `App.shell(lang, handlers, theme + Web.uiComponents())`.
 
 **With Tailwind.** Write the tokens as Tailwind's `@theme` (`Tokens.css(…, true)`) and give them to
-`Tailwind.stylesheet`; its sheet goes to `Pages.shell(css)`. A utility then reads the same tokens:
+`Tailwind.stylesheet`; its sheet goes to `app.theme(css)`. A utility then reads the same tokens:
 `class="text-muted rounded-lg"`. See [GHTML §6](../reference/ghtml.md#6-style).
 
 ## The cascade

@@ -100,13 +100,12 @@ header, the filter, the empty state and its own layout. The [GizWeb guide](../gu
 // The todos live in the GizDB database that this process serves, in the folder data/db: there is no server to start.
 // DATABASE_URL may name a gizdb or PostgreSQL server instead.
 import {System} from "gizlang:system";
-import * as Model from "gizdb:model";
 import * as Pages from "gizweb:pages";
-import {Todo} from "./model.giz";
 import {site} from "./pages/.routes";
+import {tables} from "./.tables";
 
 function main(sys: System): i64 {
-    return Pages.app(sys, site, [Model.shape<Todo>()]).listen(8080);
+    return Pages.app(sys, site, tables()).listen(8080);
 }
 ```
 
