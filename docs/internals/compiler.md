@@ -385,8 +385,8 @@ connections there, one after the other, with the same requests, until the proces
 | `move PACKAGE.JSON` | The program is now this package. INCREMENTAL is 1 when its manifest is the one checked; else nothing is kept until the next open or edit. |
 | `edit RELATIVE-PATH` | The file under the package folder changed on disk. |
 | `emit OUTPUT` | Write the kept program's live IR to OUTPUT, the bytes that `--emit-live-package` writes. |
-| `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. After an edit, the program is checked whole first: the declarations an edit did not change keep the text of the open. |
-| `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does, after a whole check as `outline`. |
+| `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. An edit moves the declarations it did not change to the new text of their file (resident.giz repoint), so no whole check comes first. |
+| `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does. |
 | `quit` | End. |
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
