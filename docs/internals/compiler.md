@@ -278,6 +278,11 @@ kernel, 0x1b and 0x23 for user code. The kernel GS block holds the trap stack to
 frame's top; entries from ring 3 swap GS. The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only
 these instructions.
 
+`machine_secondary` gives the secondary-CPU entry: 16-bit code that the kernel copies below 1 MiB and starts the
+other CPUs at with INIT and SIPI. Each CPU takes a ticket, goes from real mode to long mode in one step and calls
+`secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`gizlang:target` lists the words the kernel
+fills). `machine_loadGs64` and `machine_storeGs64` read and write the running CPU's record at the GS base.
+
 `gizlang:target` owns raw machine declarations; `freestanding.giz` owns their
 instruction selection: volatile memory, block copy and fill, aligned 64-bit acquire/release/CAS,
 x86 port I/O, IRQ controls, descriptor-table loads, control registers, MSRs, CPUID, XSAVE state and
