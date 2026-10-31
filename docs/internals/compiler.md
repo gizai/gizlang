@@ -266,7 +266,8 @@ a language fault traps without calling the host fault runtime.
 
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds an x86-64 Multiboot2
 transition and IRQ0 entry. The entry exports `boot(magic: u64, info: i64): void`
-and `timer(): void`. Compile IR with `-target x86_64-unknown-none`,
+and `timer(): void`, plus `exception(vector: u64, error: u64, ip: u64, address: u64): void`.
+Compile IR with `-target x86_64-unknown-none`,
 `-ffreestanding`, `-mno-red-zone` and `-mgeneral-regs-only`. The image owner
 provides its linker layout. Boot maps the first GiB on one bootstrap CPU;
 it does not provide user isolation, exception recovery, SMP or stack guards.
@@ -278,6 +279,12 @@ switching. Callback status is stack-local, without host TLS. The stack-switch
 helper preserves an external ABI and is naked and noinline. Machine operations
 have full target authority. Atomic addresses require aligned normal RAM,
 never MMIO. Hosted CPU topology remains in `gizlang:machine`.
+
+`machine_vector` selects the compiler's CPU exception entries 0..31 or timer
+entry 32. The backend normalizes frames with and without CPU error codes and
+passes vector, error, IP and CR2 to the image's fatal exception policy. It
+cannot resume a fault or provide an IST recovery stack. Invalid-opcode and
+unmapped-page injections in GizOS verify both frame shapes.
 
 The target supplies no automatic heap, managed roots, task context or stack
 limit service. IR may contain unused hosted declarations. Freestanding images
