@@ -175,9 +175,17 @@ static int open_parent(int root,char *path,char **last) {
         parent=child;component=cursor+1;
     }
 }
+/* O_NONBLOCK keeps an open of a FIFO from waiting for its peer. Linux then fails an open that must break another
+ * file's lease (an NFS server's delegation of a file a client read) with EWOULDBLOCK; that open waits for the break as
+ * a blocking open does, and the descriptor is made non-blocking after it. */
+static int open_entry(int parent,const char *name,int flags,mode_t mode) {
+    int fd=openat(parent,name,flags|O_NONBLOCK,mode);
+    if(fd<0&&errno==EWOULDBLOCK){fd=openat(parent,name,flags,mode);if(fd>=0)fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);}
+    return fd;
+}
 static int open_relative(int root,char *path,int flags) {
     char *last=NULL;int parent=open_parent(root,path,&last);if(parent<0)return parent;
-    int child=openat(parent,last,flags|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,GIZLANG_FS_FILE_MODE);
+    int child=open_entry(parent,last,flags|O_NOFOLLOW|O_CLOEXEC,GIZLANG_FS_FILE_MODE);
     int error=child<0?-errno:0;close(parent);return error?error:child;
 }
 /* Borrow a directory grant holding `permission` and run `work` on its fd; the path is noted as KIND (replay.h). */
@@ -229,7 +237,7 @@ typedef struct {PathWork path;char name[GIZLANG_FS_ENTRY_CAPACITY];char value[GI
 static int32_t attribute_entry(int root,void *state){
 #if defined(__linux__) || defined(__APPLE__)
     AttributeWork *work=state;char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
-    int fd=openat(parent,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);int32_t error=fd<0?-errno:0;close(parent);if(error)return error;
+    int fd=open_entry(parent,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC,0);int32_t error=fd<0?-errno:0;close(parent);if(error)return error;
     ssize_t done;
     if(!work->set)done=fgetxattr(fd,work->name,work->value,GIZLANG_FS_ATTRIBUTE_BYTES XATTR_OPTIONS);
     else if(work->length)done=fsetxattr(fd,work->name,work->value,work->length SET_OPTIONS);
@@ -582,7 +590,7 @@ int32_t gizlang_fs_clone_file(Gizlang_Resources *resources,Gizlang_FSCap cap,Giz
     struct stat original;
     if(!error){source_parent=open_parent(source_grant->fd,work.from,&source_name);if(source_parent<0)error=source_parent;}
     if(!error){target_parent=open_parent(target_grant->fd,work.to,&target_name);if(target_parent<0)error=target_parent;}
-    if(!error){input=openat(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=GIZLANG_FS_DENIED;}
+    if(!error){input=open_entry(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC,0);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=GIZLANG_FS_DENIED;}
     if(!error){output=openat(target_parent,target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output<0)error=-errno;else created=true;}
     if(!error){
         CloneWork work={input,output,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&GIZLANG_FS_WRITE),original,created,kind};
