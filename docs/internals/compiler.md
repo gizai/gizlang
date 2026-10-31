@@ -195,6 +195,13 @@ you read any other module.**
   own scratch area when it starts.
 - Tokens stay indexes into the token table. Node identities stay aligned arena offsets. The
   named syntax owners access them.
+- The workspace is one flat view so that the compiler needs no heap. A request starts again by
+  clearing the header, and any word can hold a node identity.
+- Code reads and writes a node word only through its accessor. `syntax.giz` owns each word that
+  more than one pass reads (`a`, `next`, `resolvedTo`, `literalDatum`, and the others). It also
+  owns the moves of whole nodes: `copyNode`, `copyAlone`, `becomes` and `clearNode`. A word that
+  only one pass uses is a named constant in that pass, such as `FLATTENED` in `runtimecall.giz`.
+  A raw offset outside these owners is a defect.
 - The compiler allocates nothing on the heap. It never recurses past fixed depth limits (`E_LIMIT`).
 - For this reason, the compiler has its own small text, JSON, hex and Base64 readers (`text`,
   `json`, `lexer.hexValue`). The SDK readers allocate and grow values, and the workspace does
