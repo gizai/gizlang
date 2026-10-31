@@ -272,11 +272,13 @@ owner's linker script supplies the page-table storage, the page counts and the b
 and `-mgeneral-regs-only`.
 
 Every vector 0..255 and the `syscall` instruction (vector 256) build one frame and call `trap(frame: i64): i64`,
-which returns the frame to resume with `iretq`: the same frame or another thread's. A frame holds the fifteen
+which returns the frame to resume with `iretq`: the same frame or another thread's. A frame whose vector is 256 (made by
+`syscall`) returns with `sysretq`, which sets rcx and r11 from its rip and rflags; a kernel that restores every
+register of such a frame (as `rt_sigreturn` does) first sets its vector to another value. A frame holds the fifteen
 general registers, the vector, the error code and the CPU's interrupt frame. Selectors are 0x08 and 0x10 for the
-kernel, 0x1b and 0x23 for user code. The kernel GS block holds the trap stack top, a scratch word and the running
-frame's top; entries from ring 3 swap GS. The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only
-these instructions.
+kernel, 0x1b and 0x23 for user code; the kernel sets the STAR sysret base to 0x13 so that `sysretq` loads these.
+The kernel GS block holds the trap stack top, a scratch word and the running frame's top; entries from ring 3 swap GS.
+The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only these instructions.
 
 `machine_secondary` gives the secondary-CPU entry: 16-bit code that the kernel copies below 1 MiB and starts the
 other CPUs at with INIT and SIPI. Each CPU takes a ticket, goes from real mode to long mode in one step and calls
