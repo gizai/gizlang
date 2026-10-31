@@ -264,34 +264,37 @@ generic entries and throwing entries are refused. Each invocation owns its
 fault status on its stack. Normal returns preserve the actual result;
 a language fault traps without calling the host fault runtime.
 
-`--emit-kernel FILE -o OUT.ll` (and `-package`) adds an x86-64 Multiboot2
-transition and IRQ0 entry. The entry exports `boot(magic: u64, info: i64, imageEnd: u64): void`
-and `timer(): void`, plus `exception(vector: u64, error: u64, ip: u64, address: u64): void`.
-Compile IR with `-target x86_64-unknown-none`,
-`-ffreestanding`, `-mno-red-zone` and `-mgeneral-regs-only`. The image owner
-provides its linker layout. Boot maps the first GiB on one bootstrap CPU;
-it does not provide user isolation, exception recovery, SMP or stack guards.
+`--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
+loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
+2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image
+owner's linker script supplies the page-table storage, the page counts and the boot stack (`freestanding.giz`
+`kernelEntry` names the symbols). Compile IR with `-target x86_64-unknown-none`, `-ffreestanding`, `-mno-red-zone`
+and `-mgeneral-regs-only`.
+
+Every vector 0..255 and the `syscall` instruction (vector 256) build one frame and call `trap(frame: i64): i64`,
+which returns the frame to resume with `iretq`: the same frame or another thread's. A frame holds the fifteen
+general registers, the vector, the error code and the CPU's interrupt frame. Selectors are 0x08 and 0x10 for the
+kernel, 0x1b and 0x23 for user code. The kernel GS block holds the trap stack top, a scratch word and the running
+frame's top; entries from ring 3 swap GS. The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only
+these instructions.
 
 `gizlang:target` owns raw machine declarations; `freestanding.giz` owns their
-instruction selection: volatile memory, aligned 64-bit acquire/release/CAS,
-x86 port I/O, IRQ controls, IDT load, plain-function callbacks and SysV context
-switching. Callback status is stack-local, without host TLS. The stack-switch
-helper preserves an external ABI and is naked and noinline. Machine operations
+instruction selection: volatile memory, block copy and fill, aligned 64-bit acquire/release/CAS,
+x86 port I/O, IRQ controls, descriptor-table loads, control registers, MSRs, CPUID, XSAVE state and
+plain-function callbacks. Callback status is stack-local, without host TLS. Machine operations
 have full target authority. Atomic addresses require aligned normal RAM,
 never MMIO. Hosted CPU topology remains in `gizlang:machine`.
 
-`machine_vector` selects the compiler's CPU exception entries 0..31 or timer
-entry 32. The backend normalizes frames with and without CPU error codes and
-passes vector, error, IP and CR2 to the image's fatal exception policy. It
-cannot resume a fault or provide an IST recovery stack. Invalid-opcode and
-unmapped-page injections in GizOS verify both frame shapes.
+`machine_vector` gives the trap entry of a vector 0..255 and `machine_syscallEntry` the `syscall` entry. The backend
+normalizes frames with and without CPU error codes. GizOS resumes user page faults through it and verifies both
+frame shapes with invalid-opcode and unmapped-page injections.
 
 The target supplies no automatic heap, managed roots, task context or stack
 limit service. IR may contain unused hosted declarations. Freestanding images
 must reject undefined symbols after optimization and at the final link;
 unsupported runtime paths must never silently link the host runtime.
 The focused suite is `bin/giz test compiler/freestanding`. GizOS checks boot,
-faults, context switching and the serial shell in QEMU.
+faults, Linux programs in ring 3 and the serial shell in QEMU.
 
 ### Debug information
 
