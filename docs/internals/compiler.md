@@ -265,7 +265,7 @@ fault status on its stack. Normal returns preserve the actual result;
 a language fault traps without calling the host fault runtime.
 
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds an x86-64 Multiboot2
-transition and IRQ0 entry. The entry exports `boot(magic: u64, info: i64): void`
+transition and IRQ0 entry. The entry exports `boot(magic: u64, info: i64, imageEnd: u64): void`
 and `timer(): void`, plus `exception(vector: u64, error: u64, ip: u64, address: u64): void`.
 Compile IR with `-target x86_64-unknown-none`,
 `-ffreestanding`, `-mno-red-zone` and `-mgeneral-regs-only`. The image owner
