@@ -834,6 +834,3 @@ export function encodeItem(value: Item): string { let out = b""; writeItem(out, 
 export function decodeItem(text: string): _JsonCodecCore.Result<Item, JsonError> {
 …
 ```
-
-`giz bind HEADER LIB NAME...` prints `declare` lines for
-the named C functions of a header. Review the lines before you paste them.

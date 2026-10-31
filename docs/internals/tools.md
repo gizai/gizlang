@@ -25,11 +25,10 @@ the Gizlang command line, `tools/cli/main.giz`, for every command.
 2. [Commands](#commands)
 3. [REPL](#repl)
 4. [Formatter](#formatter)
-5. [C and TypeScript bindings](#c-and-typescript-bindings)
-6. [JSON codecs](#json-codecs)
-7. [Language server](#language-server)
-8. [Debugger](#debugger)
-9. [Private native release construction](#private-native-release-construction)
+5. [JSON codecs](#json-codecs)
+6. [Language server](#language-server)
+7. [Debugger](#debugger)
+8. [Private native release construction](#private-native-release-construction)
 
 ## How the toolchain fits together
 
@@ -161,71 +160,6 @@ The formatter writes a file only when the lexer of the compiler
  (`--tokens`) finds the same
 tokens before and after. Thus it can format files that do not check yet, and it cannot change
 the meaning of a file. `--check` lists the files that are not formatted and exits with 1.
-
-## C and TypeScript bindings
-
-### C headers
-
-`giz bind HEADER LIBRARY NAME...` prints a `declare` line for each named C function of
-HEADER. It reads the JSON AST of clang through the shared owner `tools/bind/bindings.giz`. It
-resolves typedefs. It maps types as the table in [C and C++](../guides/c-cpp.md#types) shows:
-
-| C | Gizlang |
-| --- | --- |
-| Integers and floats | By width. |
-| `const char *` | `string` |
-| `const` byte pointers | `bytes` |
-| Writable byte pointers | `mut bytes` |
-| Other writable scalar pointers | `mut` out-parameters |
-| `T **` | `mut u64` |
-| Any other pointer | `u64` |
-
-- A function that it cannot declare (variadic, a struct or function pointer by value,
-  `long double`) becomes a comment that gives the reason.
-- clang shows an array parameter as a pointer. Thus a line with `mut` scalars ends with a
-  comment that names them. Make sure that C writes one value there.
-- The output is source that you must review and paste. Its effects are the default `{io, fail}`.
-  The manifest must still grant the library.
-
-Reader selection:
-
-- The repository reader uses `GIZLANG_CLANG` if it is set. If not, it uses `clang`.
-- An installed binding uses the admitted release backend, with the same target, relocated
-  sysroot and Clang resource directory as native compilation. It ignores reader overrides from
-  the environment.
-- A reader must exit successfully before its JSON is admitted. Valid JSON from a reader that
-  failed is still an error.
-- The native entry `tools/bind/native.giz` imports the shared binding owner. Its import closure
-  does not include the repository TypeScript adapter.
-
-Tests:
-
-- `tests/tools/bind/run.giz` binds zlib from its header, and checks it against the `crc32` of
-  `gizlang:compress` and a round trip.
-- `tests/tools/bind/native/run.giz` specifies the selection of the native reader, the refusal
-  of `.d.ts`, and source-disclosure admission.
-
-### TypeScript declarations
-
-The repository adapter `tools/bind/main.giz` supports a `.d.ts` HEADER. It runs the checker
-of TypeScript on the VM in its own process (`tools/bind/typescript.js`, through `gizvm`). The
-`typescript` package is found from the folder of the file or from `NODE_PATH`. LIBRARY is the
-JavaScript module (`node:path`, `npm:slugify`).
-
-The output is a Gizlang module: for each name, a function that takes `sys: System` first,
-loads LIBRARY in the JavaScript realm and calls the export
-([SYSTEM](system.md#javascript-and-python)). Each function `throws string`.
-
-- Of the overloads of a function, the adapter binds the first one whose parameters and
-  result it can map: `string`, `number` (`f64`), `boolean` (`bool`), `void`, `string[]`
-  (`Vec<string>`) and `number[]` (`Vec<f64>`). Any other type is a gizvm `Value`. A
-  `Promise` result is awaited.
-- Optional and rest parameters are left out, with a comment.
-- A `bigint` type makes the function a comment that gives the reason.
-- `tests/tools/bind/run.giz` binds `node:path` from `@types/node` and calls it.
-
-The native entry, which keeps its source private, returns `E_BIND_TYPESCRIPT_UNAVAILABLE` for
-`.d.ts`. It contains no TypeScript checker. Native TypeScript binding is not available.
 
 ## JSON codecs
 
