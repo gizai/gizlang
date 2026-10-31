@@ -169,9 +169,6 @@ console.log(hypot(3.0, 4.0));
 `effects {}` says that the function has no effects that Gizlang can see. Without a row, the effects are
 `{io, fail}`. Gizlang cannot see into C, so the row is your promise.
 
-`giz bind HEADER LIBRARY NAME...` writes these declarations from a C header
-([the tools](../internals/tools.md#c-and-typescript-bindings)).
-
 ## Types
 
 The types of an imported file and of a declaration are the same:
