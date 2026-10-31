@@ -255,6 +255,37 @@ gizlang-compiler --imports FILE -o OUT.json    # import and re-export specifiers
 
 `bin/giz` wraps these modes.
 
+### Freestanding and kernel images
+
+`--emit-freestanding FILE -o OUT.ll` (and `-package`) emits scalar C entries
+named `gizlang_entry_NAME` without process startup or a hosted task context.
+i64, u64, bool and void are supported; owned entry values, mut parameters,
+generic entries and throwing entries are refused. Each invocation owns its
+fault status on its stack. Normal returns preserve the actual result;
+a language fault traps without calling the host fault runtime.
+
+`--emit-kernel FILE -o OUT.ll` (and `-package`) adds an x86-64 Multiboot2
+transition and IRQ0 entry. The entry exports `boot(magic: u64, info: i64): void`
+and `timer(): void`. Compile IR with `-target x86_64-unknown-none`,
+`-ffreestanding`, `-mno-red-zone` and `-mgeneral-regs-only`. The image owner
+provides its linker layout. Boot maps the first GiB on one bootstrap CPU;
+it does not provide user isolation, exception recovery, SMP or stack guards.
+
+`gizlang:target` owns raw machine declarations; `freestanding.giz` owns their
+instruction selection: volatile memory, aligned 64-bit acquire/release/CAS,
+x86 port I/O, IRQ controls, IDT load, plain-function callbacks and SysV context
+switching. Callback status is stack-local, without host TLS. The stack-switch
+helper preserves an external ABI and is naked and noinline. Machine operations
+have full target authority. Atomic addresses require aligned normal RAM,
+never MMIO. Hosted CPU topology remains in `gizlang:machine`.
+
+The target supplies no automatic heap, managed roots, task context or stack
+limit service. IR may contain unused hosted declarations. Freestanding images
+must reject undefined symbols after optimization and at the final link;
+unsupported runtime paths must never silently link the host runtime.
+The focused suite is `bin/giz test compiler/freestanding`. GizOS checks boot,
+faults, context switching and the serial shell in QEMU.
+
 ### Debug information
 
 `--emit-llvm-debug` is `--emit-llvm` with the source places as comments. Each function starts with
