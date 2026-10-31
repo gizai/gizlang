@@ -282,7 +282,8 @@ these instructions.
 instruction selection: volatile memory, block copy and fill, aligned 64-bit acquire/release/CAS,
 x86 port I/O, IRQ controls, descriptor-table loads, control registers, MSRs, CPUID, XSAVE state and
 plain-function callbacks. Callback status is stack-local, without host TLS. Machine operations
-have full target authority. Atomic addresses require aligned normal RAM,
+have full target authority. They lower the same way in a Linux program, which uses the system call, cycle and
+memory operations. Atomic addresses require aligned normal RAM,
 never MMIO. Hosted CPU topology remains in `gizlang:machine`.
 
 `machine_vector` gives the trap entry of a vector 0..255 and `machine_syscallEntry` the `syscall` entry. The backend
