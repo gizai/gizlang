@@ -261,3 +261,31 @@ A named property read whose map the feedback saw is two loads: the map compare a
 FastAPI (`/bench` returning a small dict, the ASGI app called in process, 10000 calls after 3000): VM 45.3 us,
 CPython 3.15 27.1 us a call (a build host bench CPUs, 2026-10-20). A regex match (`re` over the native `_sre`) is 0.43 us
 on the VM and 0.12 us on CPython (a build host; the bridge took 1.25 us).
+
+## 6. Pitfalls
+
+- A binary in `/tmp` does not identify its sources. Keep the source revision and the uncommitted diff with each
+  comparison. Run the baseline and the change on the same host, in turn, with the same build mode and Python bridge,
+  and read engine versions from that run.
+- List arithmetic keeps Python semantics before specialization: `+=` keeps the list's identity, `+` makes a new list,
+  subclasses can override operators, and JavaScript arrays coerce. `vm/object.giz` owns list storage;
+  `tests/vm/cases/list-subclass-ops.py` and `array-arith.js` cover the boundary.
+- An interpreter fast path still records feedback for the JIT. Fewer interpreter helper calls do not prove that the
+  compiled path improved: check the emitted MIR and the work counters.
+- An embedded VM needs the same environment for Python's native modules as a Python entry. `tools/cli/build.giz` owns
+  that setup for `giz run`; test an import such as `json` without a hand-set `GIZPYTHON`.
+- A bytecode pattern can hold a `MOV` between a call and `GETITER`. An escaping iterator stays an iterator: its aliases
+  can see it run out.
+- `OP_NEWSET` operand C is the number of input registers, not a capacity. The empty-set and comprehension forms carry
+  their flags in operand D.
+- A subclass constructor keeps its constructor metadata: `setPrototype(vm, f, parent)` changes the prototype lookup
+  and keeps `length` and `name` in their inline slots. Giving `f` the map of `rootMapFor(vm, parent, ...)` wipes those
+  slots, and the subclass then reports the name of its base class.
+- Generators and async generators are ordinary objects. In strict mode a property store on one (`iter.stream = stream`
+  in Node's readable streams) throws if `hasSlots` refuses `K_ITER` or if a receiver check compares maps shallowly
+  (`mapOf(gen) === st(vm, R_ASYNC_GEN_MAP)`); follow transitions to the root map through `M_PARENT`.
+- A sparse array has no backing store for its holes (`O_ELEMENTS == 0` or `cap < length`). Spread, `Array.from` and
+  `listFromArrayLike` check the capacity before they read `ld(v, O_ELEMENTS) + 8`.
+- Semantic output and the speed gate are separate checks. A failure on unchanged HEAD is a baseline defect, not a pass.
+  A benchmark comparison keeps every row, losing ones included, and is measured anew for each edit: wall time and peak
+  memory of release builds on the same CPUs.
