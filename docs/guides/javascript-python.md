@@ -161,7 +161,7 @@ You can use third-party packages installed via npm or pip directly through impor
 
 ## Conformance
 
-The suites run on a release build of the VM, one process per test (`bench/compiler/conformance`: `conformance test262
+The suites run on a release build of the VM, one process per test (`tools/conformance`: `conformance test262
 run` and `conformance cpython run`, each with `--engine` set to the VM).
 
 | Suite | Tests | Passed | Rate |
