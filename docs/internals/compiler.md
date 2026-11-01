@@ -145,8 +145,8 @@ js2c places them (tools/cli/bundle.giz `nodeLibrary`).
 **Why.**
 - *One implementation per capability.* Files, processes, sockets, TLS, HTTP, time, randomness, hashes, ciphers,
   compression, text codecs (UTF-8/16, base64, hex) and the WHATWG URL parser live once in the SDK, in Gizlang.
-  Three languages share them, and the SDK's own programs use them too. A capability the SDK lacks (brotli,
-  RSA and ECDSA, HTTP/2) is added to the SDK once. It is never added to one language's layer.
+  Three languages share them, and the SDK's own programs use them too. A capability the SDK lacks (RSA and
+  ECDSA, HTTP/2) is added to the SDK once. It is never added to one language's layer.
 - *The library's semantics come from the library.* The APIs, argument validation, error codes and messages, and event
   order come from Node's or CPython's or OpenJDK's own code, by construction. A rewrite chases them one bug at a time.
   Node's error codes and messages are what npm packages test against.
