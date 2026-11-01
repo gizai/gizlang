@@ -275,9 +275,16 @@ void gizlang_system_argument(int32_t *status, Gizlang_Context *context, int64_t 
     const char *text = (const char *)(uintptr_t)gizlang_entry_argument(index);
     owned_text(status, context, text, text_length(text), out);
 }
-/* The wall clock in milliseconds since 1970-01-01 UTC, as the host gives it. */
+/* The wall clock in milliseconds since 1970-01-01 UTC: by the host's clock function when it has one (no switch into
+ * the kernel), else by its clock call. The function is looked up once; one thread runs the bare runtime. */
+typedef int (*Gizlang_ClockFunction)(int clock, int64_t time[2]);
 int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t system) {
-    (void)status; (void)context; (void)system; return gizlang_entry_clock();
+    (void)status; (void)context; (void)system;
+    static Gizlang_ClockFunction direct; static int looked;
+    if (!looked) { direct = (Gizlang_ClockFunction)(uintptr_t)gizlang_entry_clockFunction(); looked = 1; }
+    int64_t time[2];
+    if (direct && direct(0, time) == 0) return time[0] * 1000 + time[1] / 1000000;
+    return gizlang_entry_clock();
 }
 /* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
 uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64_t system) {
