@@ -148,7 +148,7 @@ void gizlang_task_entry(void);
 #elif defined(__x86_64__)
 #define GIZLANG_SWITCH_BEGIN ".text\n.globl gizlang_switch\n.type gizlang_switch,@function\ngizlang_switch:\n"
 #define GIZLANG_SWITCH_END ".size gizlang_switch, .-gizlang_switch\n"
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 #define GIZLANG_SWITCH_BEGIN ".text\n.globl gizlang_switch\n.type gizlang_switch,%function\ngizlang_switch:\n"
 #define GIZLANG_SWITCH_END ".size gizlang_switch, .-gizlang_switch\n"
 #endif
@@ -218,8 +218,30 @@ void gizlang_stack_prepare(void **sp, void *stack, size_t size, void (*entry)(vo
     frame[11] = (uint64_t)(uintptr_t)entry;  /* x30 */
     *sp = frame;
 }
+#elif defined(__riscv) && __SIZEOF_POINTER__ == 8 && defined(__riscv_float_abi_double)
+/* RV64 with the D extension (lp64d): ra, s0-s11 and fs0-fs11, 25 words in a 208-byte frame that keeps sp 16-aligned. */
+__asm__(GIZLANG_SWITCH_BEGIN
+        "  addi sp, sp, -208\n"
+        "  sd ra, 0(sp)\n  sd s0, 8(sp)\n  sd s1, 16(sp)\n  sd s2, 24(sp)\n  sd s3, 32(sp)\n  sd s4, 40(sp)\n  sd s5, 48(sp)\n"
+        "  sd s6, 56(sp)\n  sd s7, 64(sp)\n  sd s8, 72(sp)\n  sd s9, 80(sp)\n  sd s10, 88(sp)\n  sd s11, 96(sp)\n"
+        "  fsd fs0, 104(sp)\n  fsd fs1, 112(sp)\n  fsd fs2, 120(sp)\n  fsd fs3, 128(sp)\n  fsd fs4, 136(sp)\n  fsd fs5, 144(sp)\n"
+        "  fsd fs6, 152(sp)\n  fsd fs7, 160(sp)\n  fsd fs8, 168(sp)\n  fsd fs9, 176(sp)\n  fsd fs10, 184(sp)\n  fsd fs11, 192(sp)\n"
+        "  sd sp, 0(a0)\n  mv sp, a1\n"
+        "  ld ra, 0(sp)\n  ld s0, 8(sp)\n  ld s1, 16(sp)\n  ld s2, 24(sp)\n  ld s3, 32(sp)\n  ld s4, 40(sp)\n  ld s5, 48(sp)\n"
+        "  ld s6, 56(sp)\n  ld s7, 64(sp)\n  ld s8, 72(sp)\n  ld s9, 80(sp)\n  ld s10, 88(sp)\n  ld s11, 96(sp)\n"
+        "  fld fs0, 104(sp)\n  fld fs1, 112(sp)\n  fld fs2, 120(sp)\n  fld fs3, 128(sp)\n  fld fs4, 136(sp)\n  fld fs5, 144(sp)\n"
+        "  fld fs6, 152(sp)\n  fld fs7, 160(sp)\n  fld fs8, 168(sp)\n  fld fs9, 176(sp)\n  fld fs10, 184(sp)\n  fld fs11, 192(sp)\n"
+        "  addi sp, sp, 208\n  ret\n"
+        GIZLANG_SWITCH_END);
+void gizlang_stack_prepare(void **sp, void *stack, size_t size, void (*entry)(void)) {
+    void *top = (char *)stack + size;
+    uint64_t *frame = (uint64_t *)top - 26;
+    memset(frame, 0, 26 * sizeof(uint64_t));
+    frame[0] = (uint64_t)(uintptr_t)entry;  /* ra */
+    *sp = frame;
+}
 #else
-#error "Gizlang tasks need an x86-64 or AArch64 stack switch"
+#error "Gizlang tasks need an x86-64, AArch64 or RV64GC stack switch"
 #endif
 /* A new stack that starts in ENTRY: a task's. */
 static void prepare_stack(void **sp, void *stack, size_t size) { gizlang_stack_prepare(sp, stack, size, gizlang_task_entry); }

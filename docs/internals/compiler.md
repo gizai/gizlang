@@ -264,12 +264,21 @@ gizlang-compiler --imports FILE -o OUT.json    # import and re-export specifiers
 
 ### Freestanding and kernel images
 
-`--emit-freestanding FILE -o OUT.ll` (and `-package`) emits scalar C entries
-named `gizlang_entry_NAME` without process startup or a hosted task context.
-i64, u64, bool and void are supported; owned entry values, mut parameters,
-generic entries and throwing entries are refused. Each invocation owns its
-fault status on its stack. Normal returns preserve the actual result;
-a language fault traps without calling the host fault runtime.
+`--emit-freestanding FILE -o OUT.ll` (and `-package`) emits a C symbol of its own name for each export of the entry
+module and for each name it re-exports (`export * from "./string"`), without process startup or a hosted task
+context. Parameters and results are i64, u64, f64, bool, void or a narrow `i8`..`u32`, `f32` or `f16`, with the
+extension C gives them (RISC-V 64 sign-extends 32-bit integers); a narrow result is narrowed when the function
+returns. Owned values, mut parameters, generic and throwing exports are refused. A last parameter `...arguments: i64`
+makes the symbol C variadic: it holds the address of the call's `va_list`, and `machine_argument(arguments)` and
+`machine_argumentFloat(arguments)` read the next integer or double (64-bit CPUs). Each invocation owns its fault
+status on its stack. Normal returns preserve the actual result; a language fault traps without calling the host fault
+runtime.
+
+A module `let` of an i64, u64, f64 or bool with a literal initializer is static data in a freestanding program; an
+exported one is also a C data symbol of its name (`export let environ: i64 = 0;`). Other module state needs a World
+and is refused. `machine_clone` starts a Linux thread that runs a callback with one argument, `machine_call` calls a C
+function pointer, `machine_threadPointer` reads the thread pointer and `machine_signalReturn` gives x86-64's signal
+restorer. `machine_copy` may copy between overlapping ranges.
 
 The `--emit-tool REQUEST.json -o reset.ll` request
 `GIZLANG-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for
@@ -322,8 +331,9 @@ LLD has no `elf32xtensa` emulation. The compiler suite accepts
 `--emit-freestanding-linux CPU FILE -o OUT.ll` (and `-package`) adds the Linux process entry for CPU: `x86_64`,
 `aarch64`, `riscv64`, `riscv32` or `xtensa` (the `gizlang:linux` ABIs). `machine_syscall` takes that CPU's register
 convention, `machine_linuxAbi()` is its ABI and `machine_setThreadPointer` sets its thread pointer. `_start` keeps the
-kernel's stack in word 0 of the 16 process words (`machine_process`; words 1-15 are the program's), calls
-`run(): void` and, when the link has a `main` (a hosted program on `runtime/bare.c`), runs `main(argc, argv)` and
+kernel's stack in word 0 of the process words (`machine_process`; words 1-15 are the program's, 16-21 the linker's
+bounds of the preinit, init and fini arrays), calls
+`run(): void` and, when the link has a `main` (a hosted program on `runtime/libc`), runs `main(argc, argv)` and
 exits with its result. Without a `main` the process exits with 0.
 
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or

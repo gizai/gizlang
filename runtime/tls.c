@@ -25,13 +25,14 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
+#include <uv.h>
+#ifndef GIZLANG_LIBC
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
-#include <string.h>
-#include <uv.h>
 /* OPENSSL_malloc and OPENSSL_free name this file (__FILE__) in the object, which a release must not hold. */
 #define tls_malloc(size) CRYPTO_malloc((size), "", 0)
 #define tls_free(pointer) CRYPTO_free((pointer), "", 0)
@@ -940,7 +941,9 @@ int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t han
     free(q);
     return 1;
 }
-#else
+#endif
+#endif
+#if defined(_WIN32) || defined(GIZLANG_LIBC)
 int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 0; }
 int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) { (void)status; (void)context; (void)credentials; (void)host_address; (void)host_length; (void)port; return -UV_ENOTSUP; }
 int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
@@ -959,6 +962,7 @@ int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context,
 int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
 #endif
 
+#ifndef GIZLANG_LIBC
 int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t credentials,int64_t lazy){
     uv_once(&credentials_once,credentials_init);uv_mutex_lock(&credentials_lock);
     Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
@@ -968,3 +972,39 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
     if(!settings){*status=GIZLANG_FAULT_TASK;return 0;}
     return start(status,context,handle,settings,NULL,lazy,1);
 }
+#else
+/* A static program has no OpenSSL to load (runtime/libc): TLS is not supported there until it is written in Gizlang. */
+int64_t gizlang_tls_authority(int32_t *status, Gizlang_Context *context, int64_t address, int64_t length) {
+    (void)status; (void)context; (void)address; (void)length; return UV_ENOTSUP;
+}
+int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
+                           int64_t authority, int64_t authority_length) {
+    (void)status; (void)context; (void)handle; (void)host_address; (void)host_length; (void)authority; (void)authority_length;
+    return UV_ENOTSUP;
+}
+int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
+                                     int64_t authority, int64_t authority_length) {
+    (void)status; (void)context; (void)handle; (void)name_address; (void)name_length; (void)authority; (void)authority_length;
+    return UV_ENOTSUP;
+}
+void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t handle, Gizlang_OwnedSlice *out) {
+    (void)status; (void)context; (void)handle; out->address = 0; out->length = 0;
+}
+int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address, int64_t name_length, int64_t other) {
+    (void)status; (void)context; (void)credentials; (void)name_address; (void)name_length; (void)other; return UV_ENOTSUP;
+}
+void gizlang_tls_ocsp_request(int32_t *status, Gizlang_Context *context, int64_t credentials, Gizlang_OwnedSlice *out) {
+    (void)status; (void)context; (void)credentials; out->address = 0; out->length = 0;
+}
+int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length) {
+    (void)status; (void)context; (void)credentials; (void)address; (void)length; return UV_ENOTSUP;
+}
+int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64_t chain_address, int64_t chain_length,
+                                int64_t key_address, int64_t key_length, int64_t previous) {
+    (void)status; (void)context; (void)chain_address; (void)chain_length; (void)key_address; (void)key_length; (void)previous;
+    return UV_ENOTSUP;
+}
+int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t credentials, int64_t lazy) {
+    (void)status; (void)context; (void)handle; (void)credentials; (void)lazy; return UV_ENOTSUP;
+}
+#endif

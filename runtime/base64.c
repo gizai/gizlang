@@ -66,7 +66,8 @@ __attribute__((target("avx2"))) static int64_t base64_decode_avx2(const uint8_t 
     }
     *produced = o; return i;
 }
-static int base64_avx2(void) { static int known = -1; if (known < 0) known = __builtin_cpu_supports("avx2") ? 1 : 0; return known; }
+int gizlang_cpu_supports(const char *name);
+static int base64_avx2(void) { static int known = -1; if (known < 0) known = gizlang_cpu_supports("avx2"); return known; }
 #endif
 void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
     memset(result, 0, sizeof(*result));

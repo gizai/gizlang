@@ -36,6 +36,7 @@
 #endif
 
 int32_t gizlang_cpu_level(void);
+int gizlang_cpu_supports(const char *name);
 
 typedef struct Text { char *data; size_t used, room; int failed; } Text;
 static void add(Text *t, const char *s, size_t n) {
@@ -89,9 +90,8 @@ static void cpu_text(Text *t0) {
     Text t = {0};
 #if defined(__x86_64__)
     word(&t, "x86-64");
-    __builtin_cpu_init();
     const int32_t level = gizlang_cpu_level();
-#define X86(feature, at) if (level >= (at) && __builtin_cpu_supports(feature)) word(&t, feature)
+#define X86(feature, at) if (level >= (at) && gizlang_cpu_supports(feature)) word(&t, feature)
     X86("sse4.2", 2); X86("popcnt", 2); X86("aes", 2); X86("pclmul", 2); X86("gfni", 2);
     X86("avx", 3); X86("avx2", 3); X86("fma", 3); X86("f16c", 3); X86("bmi2", 3); X86("vpclmulqdq", 3);
     X86("avx512f", 4); X86("avx512bw", 4); X86("avx512dq", 4); X86("avx512vl", 4); X86("avx512cd", 4);
