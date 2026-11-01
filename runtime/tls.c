@@ -973,13 +973,14 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
     return start(status,context,handle,settings,NULL,lazy,1);
 }
 #else
-/* A static program has no OpenSSL (runtime/libc). Its client and server are the Gizlang TLS 1.3 engines of
- * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); sessions, server name
- * aliases, OCSP and QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending`
- * needs no Gizlang call. */
+/* A static program has no OpenSSL (runtime/libc). Its client and server are the Gizlang TLS engines of
+ * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); server name aliases,
+ * OCSP and QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no
+ * Gizlang call. */
 #include <fcntl.h>
 int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
-                          int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random);
+                          int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random,
+                          int64_t unchecked);
 int64_t gizlang_tls_accept(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
                            int64_t key_length, int64_t random);
 int64_t gizlang_tls_check(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
@@ -987,6 +988,7 @@ int64_t gizlang_tls_check(int32_t *, Gizlang_Context *, int64_t chain, int64_t c
 int64_t gizlang_tls_output(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_feed(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_plain(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
+int64_t gizlang_tls_describe(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
 enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536 };
@@ -1146,8 +1148,8 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     }
     return 0;
 }
-int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
-                           int64_t authority, int64_t authority_length) {
+static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address,
+                             int64_t host_length, int64_t authority, int64_t authority_length, int64_t unchecked) {
     uv_once(&engines_once, engines_init);
     engines_drain(status, context);
     if (*status) return 0;
@@ -1162,17 +1164,28 @@ int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t ha
     engine->world = context->world_services;
     engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
-                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random);
+                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random, unchecked);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
     return engine_start(status, context, handle, engine, 0);
 }
+int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
+                           int64_t authority, int64_t authority_length) {
+    return engine_client(status, context, handle, host_address, host_length, authority, authority_length, 0);
+}
 int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
                                      int64_t authority, int64_t authority_length) {
-    (void)status; (void)context; (void)handle; (void)name_address; (void)name_length; (void)authority; (void)authority_length;
-    return UV_ENOTSUP;
+    return engine_client(status, context, handle, name_address, name_length, authority, authority_length, 1);
 }
 void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t handle, Gizlang_OwnedSlice *out) {
-    (void)status; (void)context; (void)handle; out->address = 0; out->length = 0;
+    out->address = 0; out->length = 0;
+    Engine *engine = gizlang_stream_layer_state(status, handle, &engine_layer);
+    if (!engine) return;
+    int64_t length = gizlang_tls_describe(status, context, engine->id, 0, 0);
+    if (*status || length <= 0) return;
+    unsigned char *copy = gizlang_buffer_allocate(context, (uint64_t)length);
+    if (!copy) { *status = GIZLANG_FAULT_MEMORY; return; }
+    gizlang_tls_describe(status, context, engine->id, (int64_t)(uintptr_t)copy, length);
+    if (!*status) *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, length};
 }
 int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address, int64_t name_length, int64_t other) {
     (void)status; (void)context; (void)credentials; (void)name_address; (void)name_length; (void)other; return UV_ENOTSUP;
