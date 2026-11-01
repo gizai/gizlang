@@ -28,6 +28,29 @@
 #include <string.h>
 #include <uv.h>
 enum { GIZLANG_TLS_PROTOCOL = -46000, GIZLANG_TLS_VERIFY = -47000, GIZLANG_TLS_LAST = -47999 };
+/* Server names: other credentials that answer for a name (RFC 6066 server_name) a client asks for. A name is exact or "*.suffix" (one label or
+ * more before the suffix). They are looked up by id at each handshake, so a renewal of either credentials is seen at once. */
+typedef struct Alias { char *pattern; int64_t id; struct Alias *next; } Alias;
+static int fold(int c){return c>='A'&&c<='Z'?c+32:c;}
+static int name_matches(const char *pattern,const char *name){
+    size_t length=strlen(name);
+    if(pattern[0]=='*'&&pattern[1]=='.'){
+        size_t tail=strlen(pattern+1);if(length<=tail)return 0;name+=length-tail;pattern++;
+    }
+    for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
+    return *pattern==0&&*name==0;
+}
+/* Sets (OTHER > 0) or drops (0) the alias PATTERN of LIST, which takes PATTERN when it adds it: 0 or UV_ENOMEM. */
+static int64_t alias_set(Alias **list,char **pattern,int64_t other){
+    Alias **link=list;while(*link&&strcmp((*link)->pattern,*pattern)!=0)link=&(*link)->next;
+    if(!other){if(*link){Alias *gone=*link;*link=gone->next;free(gone->pattern);free(gone);}return 0;}
+    if(*link){(*link)->id=other;return 0;}
+    Alias *added=calloc(1,sizeof(*added));if(!added)return UV_ENOMEM;
+    added->pattern=*pattern;*pattern=NULL;added->id=other;added->next=*list;*list=added;return 0;
+}
+static void aliases_free(Alias **list){
+    while(*list){Alias *gone=*list;*list=gone->next;free(gone->pattern);free(gone);}
+}
 #ifndef GIZLANG_LIBC
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
@@ -519,7 +542,6 @@ static SSL_CTX *server_settings(int32_t *status, int64_t chain_address, int64_t 
     return server_settings_for(TLS_server_method(), alpn_select, status, chain_address, chain_length, key_address, key_length, error);
 }
 
-typedef struct Alias { char *pattern; int64_t id; struct Alias *next; } Alias;
 /* OpenSSL contexts cannot be source values. This one TLS primitive owns them.
  * The creating task owns the cell until its children settle. A locked registry
  * validates monotonically issued IDs, including IDs shared with Task.thread.
@@ -546,19 +568,8 @@ static void credentials_end(Gizlang_Context *context,Gizlang_TaskDefer *end){
     if(*at)*at=value->next;
     SSL_CTX *old=value->settings;uv_mutex_unlock(&credentials_lock);
     SSL_CTX_free(old);SSL_CTX_free(value->quic);free(value->staple);
-    while(value->aliases){struct Alias *gone=value->aliases;value->aliases=gone->next;free(gone->pattern);free(gone);}
+    aliases_free(&value->aliases);
     free(value);
-}
-/* Server names: other credentials that answer for a name (RFC 6066 server_name) a client asks for. A name is exact or "*.suffix" (one label or
- * more before the suffix). They are looked up by id at each handshake, so a renewal of either credentials is seen at once. */
-static int fold(int c){return c>='A'&&c<='Z'?c+32:c;}
-static int name_matches(const char *pattern,const char *name){
-    size_t length=strlen(name);
-    if(pattern[0]=='*'&&pattern[1]=='.'){
-        size_t tail=strlen(pattern+1);if(length<=tail)return 0;name+=length-tail;pattern++;
-    }
-    for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
-    return *pattern==0&&*name==0;
 }
 /* The credentials NAME selects among those that VALUE answers for, with the lock held; NULL when none. */
 static Credentials *alias_target(Credentials *value,const char *name){
@@ -595,21 +606,15 @@ static void sni_use(SSL_CTX *settings,SSL_CTX *quic,Credentials *value){
 /* Credentials CREDENTIALS answer for NAME with credentials OTHER (0: no longer). */
 int64_t gizlang_tls_alias(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t name_address,int64_t name_length,int64_t other){
     (void)context;uv_once(&credentials_once,credentials_init);
-    if(name_length<=0||name_length>253)return -UV_EINVAL;
+    if(name_length<=0||name_length>253)return UV_EINVAL;
     char *pattern=malloc((size_t)name_length+1);if(!pattern){*status=GIZLANG_FAULT_MEMORY;return 0;}
     memcpy(pattern,(const void *)(uintptr_t)name_address,(size_t)name_length);pattern[name_length]=0;
     uv_mutex_lock(&credentials_lock);
     Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
     Credentials *target=credentials_head;while(target&&target->id!=other)target=target->next;
     int64_t result=0;
-    if(!at||(other&&!target))result=-UV_EINVAL;
-    else{
-        Alias **link=&at->aliases;while(*link&&strcmp((*link)->pattern,pattern)!=0)link=&(*link)->next;
-        if(!other){if(*link){Alias *gone=*link;*link=gone->next;free(gone->pattern);free(gone);}}
-        else if(*link)(*link)->id=other;
-        else{Alias *added=calloc(1,sizeof(*added));
-            if(!added)result=-UV_ENOMEM;else{added->pattern=pattern;pattern=NULL;added->id=other;added->next=at->aliases;at->aliases=added;}}
-    }
+    if(!at||(other&&!target))result=UV_EINVAL;
+    else result=alias_set(&at->aliases,&pattern,other);
     uv_mutex_unlock(&credentials_lock);free(pattern);return result;
 }
 /* OCSP stapling: the response of the certificate's responder is kept with the credentials, and a client that asks for the status
@@ -657,7 +662,7 @@ void gizlang_tls_ocsp_request(int32_t *status,Gizlang_Context *context,int64_t c
 int64_t gizlang_tls_ocsp_staple(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t address,int64_t length){
     (void)context;X509 *leaf,*issuer;SSL_CTX *settings=staple_parts(status,credentials,&leaf,&issuer);
     if(!settings)return 0;
-    int64_t result=-UV_EINVAL;
+    int64_t result=UV_EINVAL;
     const unsigned char *cursor=(const unsigned char *)(uintptr_t)address;
     OCSP_RESPONSE *response=length>0&&leaf&&issuer?d2i_OCSP_RESPONSE(NULL,&cursor,(long)length):NULL;
     OCSP_BASICRESP *basic=response&&OCSP_response_status(response)==OCSP_RESPONSE_STATUS_SUCCESSFUL?OCSP_response_get1_basic(response):NULL;
@@ -669,12 +674,12 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status,Gizlang_Context *context,int64_t
         int days=0,seconds=0;result=3600;
         if(next_update&&ASN1_TIME_diff(&days,&seconds,NULL,next_update)==1)result=(int64_t)days*86400+seconds;
         unsigned char *copy=malloc((size_t)length);
-        if(!copy)result=-UV_ENOMEM;
+        if(!copy)result=UV_ENOMEM;
         else{
             memcpy(copy,(const void *)(uintptr_t)address,(size_t)length);
             uv_mutex_lock(&credentials_lock);
             Credentials *at=credentials_head;while(at&&at->settings!=settings)at=at->next;
-            if(at){free(at->staple);at->staple=copy;at->staple_length=(long)length;}else{free(copy);result=-UV_EINVAL;}
+            if(at){free(at->staple);at->staple=copy;at->staple_length=(long)length;}else{free(copy);result=UV_EINVAL;}
             uv_mutex_unlock(&credentials_lock);
         }
     }
@@ -746,19 +751,19 @@ int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (voi
 /* A listener on host:port (UDP) with the QUIC side of credentials CREDENTIALS. */
 int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) {
     (void)context;
-    if (!quic_ready()) return -UV_ENOTSUP;
+    if (!quic_ready()) return UV_ENOTSUP;
     uint64_t generation;
     SSL_CTX *settings = quic_settings(credentials, &generation);
-    if (!settings) return -UV_ENOTSUP;
+    if (!settings) return UV_ENOTSUP;
     char host[64];
-    if (host_length < 0 || host_length >= (int64_t)sizeof(host) || port < 0 || port > 65535) { SSL_CTX_free(settings); return -UV_EINVAL; }
+    if (host_length < 0 || host_length >= (int64_t)sizeof(host) || port < 0 || port > 65535) { SSL_CTX_free(settings); return UV_EINVAL; }
     memcpy(host, (const void *)(uintptr_t)host_address, (size_t)host_length); host[host_length] = 0;
     struct sockaddr_storage address; socklen_t size = 0; memset(&address, 0, sizeof(address));
     struct sockaddr_in *v4 = (struct sockaddr_in *)&address; struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&address;
     if (host[0] == 0) { v6->sin6_family = AF_INET6; v6->sin6_addr = in6addr_any; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
     else if (inet_pton(AF_INET, host, &v4->sin_addr) == 1) { v4->sin_family = AF_INET; v4->sin_port = htons((uint16_t)port); size = sizeof(*v4); }
     else if (inet_pton(AF_INET6, host, &v6->sin6_addr) == 1) { v6->sin6_family = AF_INET6; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
-    else { SSL_CTX_free(settings); return -UV_EINVAL; }
+    else { SSL_CTX_free(settings); return UV_EINVAL; }
     int fd = socket(address.ss_family, SOCK_DGRAM, 0);
     int on = 1, off = 0;
     if (fd < 0) { SSL_CTX_free(settings); return -errno; }
@@ -769,7 +774,7 @@ int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t cre
     SSL *listener = quic_api.new_listener(settings, 0);
     if (!listener || !SSL_set_fd(listener, fd) || !quic_api.set_blocking(listener, 0) || !quic_api.listen(listener)) {
         if (listener) SSL_free(listener);
-        close(fd); SSL_CTX_free(settings); ERR_clear_error(); return -UV_EIO;
+        close(fd); SSL_CTX_free(settings); ERR_clear_error(); return UV_EIO;
     }
     int64_t handle = quic_add(status, listener, settings, QUIC_LISTENER, fd, 0);
     if (handle) { Quic *q = quic_table[(handle & ((1 << QUIC_INDEX_BITS) - 1)) - 1]; q->credentials = credentials; q->issued = generation; }
@@ -906,12 +911,12 @@ int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t ha
 int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) {
     (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
     if (!q) return 0;
-    if (length == 0) { if (last && !quic_api.conclude(q->ssl, 0)) { ERR_clear_error(); return -UV_EPIPE; } return 0; }
+    if (length == 0) { if (last && !quic_api.conclude(q->ssl, 0)) { ERR_clear_error(); return UV_EPIPE; } return 0; }
     size_t written = 0;
     if (quic_api.write_ex2(q->ssl, (const void *)(uintptr_t)address, (size_t)length, last ? QUIC_WRITE_CONCLUDE : 0, &written) == 1) return (int64_t)written;
     int reason = SSL_get_error(q->ssl, 0);
     ERR_clear_error();
-    return reason == SSL_ERROR_WANT_WRITE || reason == SSL_ERROR_WANT_READ ? 0 : -UV_EPIPE;
+    return reason == SSL_ERROR_WANT_WRITE || reason == SSL_ERROR_WANT_READ ? 0 : UV_EPIPE;
 }
 /* Stops sending on a stream with an application error code (RFC 9114 §8.1). */
 int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) {
@@ -945,7 +950,7 @@ int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t han
 #endif
 #if defined(_WIN32) || defined(GIZLANG_LIBC)
 int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 0; }
-int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) { (void)status; (void)context; (void)credentials; (void)host_address; (void)host_length; (void)port; return -UV_ENOTSUP; }
+int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) { (void)status; (void)context; (void)credentials; (void)host_address; (void)host_length; (void)port; return UV_ENOTSUP; }
 int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
 int64_t gizlang_quic_wait(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit) { (void)status; (void)context; (void)handle; (void)limit; return 0; }
 int64_t gizlang_quic_events(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
@@ -956,7 +961,7 @@ int64_t gizlang_quic_bidirectional(int32_t *status, Gizlang_Context *context, in
 int64_t gizlang_quic_alive(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
 void gizlang_quic_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) { (void)status; (void)context; (void)handle; (void)limit; out->address = 0; out->length = 0; }
 int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
-int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) { (void)status; (void)context; (void)handle; (void)address; (void)length; (void)last; return -UV_ENOTSUP; }
+int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) { (void)status; (void)context; (void)handle; (void)address; (void)length; (void)last; return UV_ENOTSUP; }
 int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
 int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
 int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
@@ -974,15 +979,18 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
 }
 #else
 /* A static program has no OpenSSL (runtime/libc). Its client and server are the Gizlang TLS engines of
- * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); server name aliases,
- * OCSP and QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no
+ * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); OCSP and
+ * QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no
  * Gizlang call. */
 #include <fcntl.h>
 int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
                           int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random,
                           int64_t unchecked);
 int64_t gizlang_tls_accept(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
-                           int64_t key_length, int64_t random);
+                           int64_t key_length, int64_t random, int64_t named);
+int64_t gizlang_tls_name(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
+int64_t gizlang_tls_choose(int32_t *, Gizlang_Context *, int64_t id, int64_t chain, int64_t chain_length, int64_t key,
+                           int64_t key_length);
 int64_t gizlang_tls_check(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
                           int64_t key_length);
 int64_t gizlang_tls_output(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
@@ -991,12 +999,13 @@ int64_t gizlang_tls_plain(int32_t *, Gizlang_Context *, int64_t id, int64_t into
 int64_t gizlang_tls_describe(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
-enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536 };
+enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536 };
 typedef struct Engine {
     int64_t id;
     struct Gizlang_WorldServices *world;  /* the World whose table holds the engine */
     uint8_t *plain; int64_t start, end, capacity;
     int64_t ended;                        /* ENGINE_ENDED or a failure code once the engine stopped */
+    int64_t credentials;                  /* a server's, whose aliases answer the name its client asks for */
     struct Engine *next;                  /* in `released` */
 } Engine;
 /* Engines whose streams ended. A release has no context to call Gizlang, so the next engine of the same World frees
@@ -1031,8 +1040,10 @@ static int64_t engine_flush(int32_t *status, Gizlang_Context *context, Engine *e
 }
 /* Gives the engine LENGTH bytes of the peer, sends what it answers and keeps the plaintext it opened: the engine's
  * progress (gizlang_tls_feed), or a negative code. */
+static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *engine);
 static int64_t engine_feed(int32_t *status, Gizlang_Context *context, Engine *engine, int64_t handle, const char *data, int64_t length) {
     int64_t progress = gizlang_tls_feed(status, context, engine->id, (int64_t)(uintptr_t)data, length);
+    if (!*status && progress == ENGINE_NAMED) progress = engine_choose(status, context, engine);
     if (*status) return 0;
     int64_t error = engine_flush(status, context, engine, handle);
     if (*status) return 0;
@@ -1187,9 +1198,6 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
     gizlang_tls_describe(status, context, engine->id, (int64_t)(uintptr_t)copy, length);
     if (!*status) *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, length};
 }
-int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address, int64_t name_length, int64_t other) {
-    (void)status; (void)context; (void)credentials; (void)name_address; (void)name_length; (void)other; return UV_ENOTSUP;
-}
 void gizlang_tls_ocsp_request(int32_t *status, Gizlang_Context *context, int64_t credentials, Gizlang_OwnedSlice *out) {
     (void)status; (void)context; (void)credentials; out->address = 0; out->length = 0;
 }
@@ -1199,7 +1207,11 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64
 /* Credentials keep their PEM bytes, and each handshake parses them in its own World: an engine is a World's value. A
  * handshake holds a reference to the bytes it started with, so a replacement never alters it. */
 typedef struct Pem { int64_t refs, chain_length, key_length; char data[]; } Pem;
-typedef struct Credentials { Gizlang_TaskDefer end; int64_t id; Pem *pem; struct Credentials *next; } Credentials;
+typedef struct Credentials {
+    Gizlang_TaskDefer end; int64_t id; Pem *pem;
+    Alias *aliases;  /* the names that other credentials answer for */
+    struct Credentials *next;
+} Credentials;
 static Credentials *credentials_head;
 static int64_t credentials_id;
 static void pem_release(Pem *pem) {
@@ -1212,7 +1224,46 @@ static void credentials_end(Gizlang_Context *context, Gizlang_TaskDefer *end) {
     Credentials **at = &credentials_head; while (*at && *at != value) at = &(*at)->next;
     if (*at) *at = value->next;
     uv_mutex_unlock(&engines_lock);
-    pem_release(value->pem); free(value);
+    aliases_free(&value->aliases); pem_release(value->pem); free(value);
+}
+/* Credentials CREDENTIALS answer for NAME with credentials OTHER (0: no longer). */
+int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address, int64_t name_length, int64_t other) {
+    (void)context; uv_once(&engines_once, engines_init);
+    if (name_length <= 0 || name_length > 253) return UV_EINVAL;
+    char *pattern = malloc((size_t)name_length + 1);
+    if (!pattern) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    memcpy(pattern, (const void *)(uintptr_t)name_address, (size_t)name_length); pattern[name_length] = 0;
+    uv_mutex_lock(&engines_lock);
+    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
+    Credentials *target = credentials_head; while (target && target->id != other) target = target->next;
+    int64_t result = !at || (other && !target) ? UV_EINVAL : alias_set(&at->aliases, &pattern, other);
+    uv_mutex_unlock(&engines_lock); free(pattern);
+    return result;
+}
+/* The server ENGINE paused at the name its client asked for: it goes on with the credentials of the alias that answers
+ * for the name, or with its own. Its progress, as gizlang_tls_feed's. */
+static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *engine) {
+    char name[256];
+    int64_t length = gizlang_tls_name(status, context, engine->id, (int64_t)(uintptr_t)name, (int64_t)sizeof name - 1);
+    if (*status) return 0;
+    Pem *pem = NULL;
+    if (length < (int64_t)sizeof name) {
+        name[length] = 0;
+        uv_mutex_lock(&engines_lock);
+        Credentials *at = credentials_head; while (at && at->id != engine->credentials) at = at->next;
+        for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
+            if (!name_matches(a->pattern, name)) continue;
+            Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
+            if (target) { pem = target->pem; pem->refs++; }
+        }
+        uv_mutex_unlock(&engines_lock);
+    }
+    int64_t progress = gizlang_tls_choose(status, context, engine->id, pem ? (int64_t)(uintptr_t)pem->data : 0,
+                                          pem ? pem->chain_length : 0,
+                                          pem ? (int64_t)(uintptr_t)(pem->data + pem->chain_length) : 0,
+                                          pem ? pem->key_length : 0);
+    if (pem) pem_release(pem);
+    return progress;
 }
 int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64_t chain_address, int64_t chain_length,
                                 int64_t key_address, int64_t key_length, int64_t previous) {
@@ -1247,7 +1298,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     if (*status) return 0;
     uv_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
-    Pem *pem = at ? at->pem : NULL;
+    Pem *pem = at ? at->pem : NULL; int64_t named = at && at->aliases;
     if (pem) pem->refs++;
     uv_mutex_unlock(&engines_lock);
     if (!pem) { *status = GIZLANG_FAULT_TASK; return 0; }
@@ -1255,10 +1306,10 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
     Engine *engine = error ? NULL : calloc(1, sizeof *engine);
     if (engine) {
-        engine->world = context->world_services;
+        engine->world = context->world_services; engine->credentials = credentials;
         engine->id = gizlang_tls_accept(status, context, (int64_t)(uintptr_t)pem->data, pem->chain_length,
                                         (int64_t)(uintptr_t)(pem->data + pem->chain_length), pem->key_length,
-                                        (int64_t)(uintptr_t)random);
+                                        (int64_t)(uintptr_t)random, named);
     }
     pem_release(pem);
     if (error) return error;
