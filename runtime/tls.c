@@ -53,7 +53,6 @@ static void aliases_free(Alias **list){
 }
 #ifndef GIZLANG_LIBC
 #include <openssl/err.h>
-#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -551,6 +550,7 @@ typedef struct Credentials {
     int64_t id;
     SSL_CTX *settings;
     unsigned char *staple; long staple_length;
+    char *chain; int64_t chain_length;  /* the PEM chain, which an OCSP answer was checked against */
     uint64_t generation;  /* how often the credentials were replaced */
     SSL_CTX *quic;  /* the same certificate for QUIC (HTTP/3); NULL when the OpenSSL has no QUIC server */
     struct Alias *aliases;  /* the names that other credentials answer for */
@@ -567,7 +567,7 @@ static void credentials_end(Gizlang_Context *context,Gizlang_TaskDefer *end){
     Credentials **at=&credentials_head;while(*at&&*at!=value)at=&(*at)->next;
     if(*at)*at=value->next;
     SSL_CTX *old=value->settings;uv_mutex_unlock(&credentials_lock);
-    SSL_CTX_free(old);SSL_CTX_free(value->quic);free(value->staple);
+    SSL_CTX_free(old);SSL_CTX_free(value->quic);free(value->staple);free(value->chain);
     aliases_free(&value->aliases);
     free(value);
 }
@@ -629,69 +629,45 @@ static int staple_send(SSL *ssl, void *arg){
     return SSL_TLSEXT_ERR_OK;
 }
 static void staple_use(SSL_CTX *settings,Credentials *value){SSL_CTX_set_tlsext_status_cb(settings,staple_send);SSL_CTX_set_tlsext_status_arg(settings,value);}
-/* The settings of credentials CREDENTIALS with a reference, its certificate and its issuer (the next of the chain). */
-static SSL_CTX *staple_parts(int32_t *status,int64_t credentials,X509 **leaf,X509 **issuer){
-    uv_once(&credentials_once,credentials_init);uv_mutex_lock(&credentials_lock);
+/* The PEM chain of credentials CREDENTIALS: sdk/net/tls.giz builds and checks their OCSP request and answer. */
+void gizlang_tls_chain(int32_t *status,Gizlang_Context *context,int64_t credentials,Gizlang_OwnedSlice *out){
+    out->address=0;out->length=0;uv_once(&credentials_once,credentials_init);
+    uv_mutex_lock(&credentials_lock);
     Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
-    SSL_CTX *settings=at?at->settings:NULL;if(settings)SSL_CTX_up_ref(settings);
+    int64_t length=at?at->chain_length:0;char *copy=length>0?malloc((size_t)length):NULL;
+    if(copy)memcpy(copy,at->chain,(size_t)length);
     uv_mutex_unlock(&credentials_lock);
-    if(!settings){*status=GIZLANG_FAULT_TASK;return NULL;}
-    STACK_OF(X509) *extra=NULL;*leaf=SSL_CTX_get0_certificate(settings);SSL_CTX_get_extra_chain_certs(settings,&extra);
-    *issuer=extra&&sk_X509_num(extra)>0?sk_X509_value(extra,0):NULL;
-    return settings;
+    if(!at){*status=GIZLANG_FAULT_TASK;return;}
+    unsigned char *data=copy?gizlang_buffer_allocate(context,(uint64_t)length):NULL;
+    if(!data){free(copy);*status=GIZLANG_FAULT_MEMORY;return;}
+    memcpy(data,copy,(size_t)length);free(copy);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,length};
 }
-/* The OCSP request of the credentials' certificate as "URL\n" and its DER; empty when the certificate names no responder. */
-void gizlang_tls_ocsp_request(int32_t *status,Gizlang_Context *context,int64_t credentials,Gizlang_OwnedSlice *out){
-    out->address=0;out->length=0;X509 *leaf,*issuer;SSL_CTX *settings=staple_parts(status,credentials,&leaf,&issuer);
-    if(!settings)return;
-    STACK_OF(OPENSSL_STRING) *urls=leaf&&issuer?X509_get1_ocsp(leaf):NULL;
-    if(urls&&sk_OPENSSL_STRING_num(urls)>0){
-        OCSP_REQUEST *request=OCSP_REQUEST_new();OCSP_CERTID *id=OCSP_cert_to_id(NULL,leaf,issuer);
-        if(request&&id&&OCSP_request_add0_id(request,id)){
-            id=NULL;const char *url=sk_OPENSSL_STRING_value(urls,0);size_t head=strlen(url)+1;int der=i2d_OCSP_REQUEST(request,NULL);
-            unsigned char *data=der>0?gizlang_buffer_allocate(context,(uint64_t)head+(uint64_t)der):NULL;
-            if(data){memcpy(data,url,head-1);data[head-1]='\n';unsigned char *at=data+head;i2d_OCSP_REQUEST(request,&at);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,(int64_t)head+der};}
-            else *status=GIZLANG_FAULT_MEMORY;
-        }
-        OCSP_CERTID_free(id);OCSP_REQUEST_free(request);
+/* Keeps the OCSP answer at ADDRESS, which sdk/net/tls.giz checked against the PEM chain at CHAIN, for stapling: 0, or
+ * UV_EAGAIN when the credentials were replaced since. */
+int64_t gizlang_tls_ocsp_staple(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t address,int64_t length,
+                                int64_t chain,int64_t chain_length){
+    (void)context;uv_once(&credentials_once,credentials_init);
+    unsigned char *copy=length>0?malloc((size_t)length):NULL;
+    if(!copy){*status=GIZLANG_FAULT_MEMORY;return 0;}
+    memcpy(copy,(const void *)(uintptr_t)address,(size_t)length);
+    uv_mutex_lock(&credentials_lock);
+    Credentials *at=credentials_head;while(at&&at->id!=credentials)at=at->next;
+    int64_t result=UV_EAGAIN;
+    if(at&&at->chain_length==chain_length&&memcmp(at->chain,(const void *)(uintptr_t)chain,(size_t)chain_length)==0){
+        free(at->staple);at->staple=copy;at->staple_length=(long)length;copy=NULL;result=0;
     }
-    X509_email_free(urls);SSL_CTX_free(settings);
-}
-/* Keeps a responder's answer for stapling after it checks it: successful, signed by the issuer (or a responder the issuer signed),
- * good for the certificate, and current. The seconds until its next update, or a negative error. */
-int64_t gizlang_tls_ocsp_staple(int32_t *status,Gizlang_Context *context,int64_t credentials,int64_t address,int64_t length){
-    (void)context;X509 *leaf,*issuer;SSL_CTX *settings=staple_parts(status,credentials,&leaf,&issuer);
-    if(!settings)return 0;
-    int64_t result=UV_EINVAL;
-    const unsigned char *cursor=(const unsigned char *)(uintptr_t)address;
-    OCSP_RESPONSE *response=length>0&&leaf&&issuer?d2i_OCSP_RESPONSE(NULL,&cursor,(long)length):NULL;
-    OCSP_BASICRESP *basic=response&&OCSP_response_status(response)==OCSP_RESPONSE_STATUS_SUCCESSFUL?OCSP_response_get1_basic(response):NULL;
-    X509_STORE *store=basic?X509_STORE_new():NULL;OCSP_CERTID *id=basic?OCSP_cert_to_id(NULL,leaf,issuer):NULL;
-    int state=0,reason=0;ASN1_GENERALIZEDTIME *revoked=NULL,*this_update=NULL,*next_update=NULL;
-    if(store&&id&&X509_STORE_add_cert(store,issuer)==1&&OCSP_basic_verify(basic,NULL,store,0)==1
-       &&OCSP_resp_find_status(basic,id,&state,&reason,&revoked,&this_update,&next_update)==1
-       &&state==V_OCSP_CERTSTATUS_GOOD&&OCSP_check_validity(this_update,next_update,300,-1)==1){
-        int days=0,seconds=0;result=3600;
-        if(next_update&&ASN1_TIME_diff(&days,&seconds,NULL,next_update)==1)result=(int64_t)days*86400+seconds;
-        unsigned char *copy=malloc((size_t)length);
-        if(!copy)result=UV_ENOMEM;
-        else{
-            memcpy(copy,(const void *)(uintptr_t)address,(size_t)length);
-            uv_mutex_lock(&credentials_lock);
-            Credentials *at=credentials_head;while(at&&at->settings!=settings)at=at->next;
-            if(at){free(at->staple);at->staple=copy;at->staple_length=(long)length;}else{free(copy);result=UV_EINVAL;}
-            uv_mutex_unlock(&credentials_lock);
-        }
-    }
-    OCSP_CERTID_free(id);X509_STORE_free(store);OCSP_BASICRESP_free(basic);OCSP_RESPONSE_free(response);SSL_CTX_free(settings);ERR_clear_error();
+    uv_mutex_unlock(&credentials_lock);free(copy);
+    if(!at)*status=GIZLANG_FAULT_TASK;
     return result;
 }
-
 int64_t gizlang_tls_credentials(int32_t *status,Gizlang_Context *context,int64_t chain_address,int64_t chain_length,
                                int64_t key_address,int64_t key_length,int64_t previous){
     uv_once(&credentials_once,credentials_init);
     int64_t error;SSL_CTX *settings=server_settings(status,chain_address,chain_length,key_address,key_length,&error);
     if(!settings)return error;
+    char *chain=malloc((size_t)chain_length);
+    if(!chain){SSL_CTX_free(settings);*status=GIZLANG_FAULT_MEMORY;return 0;}
+    memcpy(chain,(const void *)(uintptr_t)chain_address,(size_t)chain_length);
     SSL_CTX *quic=NULL;
 #ifndef _WIN32
     if(quic_ready()){int64_t ignored;quic=server_settings_for(quic_api.server_method(),alpn_select_h3,status,chain_address,chain_length,key_address,key_length,&ignored);ERR_clear_error();}
@@ -699,14 +675,14 @@ int64_t gizlang_tls_credentials(int32_t *status,Gizlang_Context *context,int64_t
     uv_mutex_lock(&credentials_lock);
     if(previous){
         Credentials *at=credentials_head;while(at&&at->id!=previous)at=at->next;
-        if(!at){uv_mutex_unlock(&credentials_lock);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_TASK;return 0;}
-        SSL_CTX *old_quic=at->quic;at->quic=quic;at->generation++;
+        if(!at){uv_mutex_unlock(&credentials_lock);free(chain);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_TASK;return 0;}
+        SSL_CTX *old_quic=at->quic;at->quic=quic;at->generation++;char *old_chain=at->chain;at->chain=chain;at->chain_length=chain_length;
         SSL_CTX *old=at->settings;staple_use(settings,at);sni_use(settings,quic,at);at->settings=settings;free(at->staple);at->staple=NULL;at->staple_length=0;
-        uv_mutex_unlock(&credentials_lock);SSL_CTX_free(old);SSL_CTX_free(old_quic);return previous;
+        uv_mutex_unlock(&credentials_lock);SSL_CTX_free(old);SSL_CTX_free(old_quic);free(old_chain);return previous;
     }
     Credentials *value=calloc(1,sizeof(*value));
-    if(!value||credentials_id==INT64_MAX){free(value);uv_mutex_unlock(&credentials_lock);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_MEMORY;return 0;}
-    value->id=++credentials_id;value->settings=settings;value->quic=quic;
+    if(!value||credentials_id==INT64_MAX){free(value);uv_mutex_unlock(&credentials_lock);free(chain);SSL_CTX_free(settings);SSL_CTX_free(quic);*status=GIZLANG_FAULT_MEMORY;return 0;}
+    value->id=++credentials_id;value->settings=settings;value->quic=quic;value->chain=chain;value->chain_length=chain_length;
     staple_use(settings,value);sni_use(settings,quic,value);value->next=credentials_head;credentials_head=value;
     uv_mutex_unlock(&credentials_lock);
     value->end.run=credentials_end;gizlang_task_defer(context,&value->end);return value->id;
@@ -979,18 +955,18 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
 }
 #else
 /* A static program has no OpenSSL (runtime/libc). Its client and server are the Gizlang TLS engines of
- * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); OCSP and
- * QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no
+ * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); QUIC is not
+ * supported there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no
  * Gizlang call. */
 #include <fcntl.h>
 int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
                           int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random,
                           int64_t unchecked);
 int64_t gizlang_tls_accept(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
-                           int64_t key_length, int64_t random, int64_t named);
+                           int64_t key_length, int64_t staple, int64_t staple_length, int64_t random, int64_t named);
 int64_t gizlang_tls_name(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_choose(int32_t *, Gizlang_Context *, int64_t id, int64_t chain, int64_t chain_length, int64_t key,
-                           int64_t key_length);
+                           int64_t key_length, int64_t staple, int64_t staple_length);
 int64_t gizlang_tls_check(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
                           int64_t key_length);
 int64_t gizlang_tls_output(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
@@ -1198,15 +1174,21 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
     gizlang_tls_describe(status, context, engine->id, (int64_t)(uintptr_t)copy, length);
     if (!*status) *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, length};
 }
-void gizlang_tls_ocsp_request(int32_t *status, Gizlang_Context *context, int64_t credentials, Gizlang_OwnedSlice *out) {
-    (void)status; (void)context; (void)credentials; out->address = 0; out->length = 0;
-}
-int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length) {
-    (void)status; (void)context; (void)credentials; (void)address; (void)length; return UV_ENOTSUP;
-}
 /* Credentials keep their PEM bytes, and each handshake parses them in its own World: an engine is a World's value. A
- * handshake holds a reference to the bytes it started with, so a replacement never alters it. */
-typedef struct Pem { int64_t refs, chain_length, key_length; char data[]; } Pem;
+ * handshake holds a reference to the bytes it started with, so a replacement never alters it. The bytes are the chain,
+ * the key and the OCSP answer to staple (none: 0 bytes); a new answer comes with a copy. */
+typedef struct Pem { int64_t refs, chain_length, key_length, staple_length; char data[]; } Pem;
+static char *pem_staple(Pem *pem) { return pem->data + pem->chain_length + pem->key_length; }
+static Pem *pem_new(int64_t chain, int64_t chain_length, int64_t key, int64_t key_length, int64_t staple,
+                    int64_t staple_length) {
+    Pem *pem = malloc(sizeof *pem + (size_t)(chain_length + key_length + staple_length));
+    if (!pem) return NULL;
+    pem->refs = 1; pem->chain_length = chain_length; pem->key_length = key_length; pem->staple_length = staple_length;
+    memcpy(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length);
+    memcpy(pem->data + chain_length, (const void *)(uintptr_t)key, (size_t)key_length);
+    if (staple_length) memcpy(pem->data + chain_length + key_length, (const void *)(uintptr_t)staple, (size_t)staple_length);
+    return pem;
+}
 typedef struct Credentials {
     Gizlang_TaskDefer end; int64_t id; Pem *pem;
     Alias *aliases;  /* the names that other credentials answer for */
@@ -1240,6 +1222,50 @@ int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t cre
     uv_mutex_unlock(&engines_lock); free(pattern);
     return result;
 }
+/* The credentials CREDENTIALS' bytes with a reference, or NULL (a task fault) when there are none. */
+static Pem *pem_of(int32_t *status, int64_t credentials) {
+    uv_once(&engines_once, engines_init);
+    uv_mutex_lock(&engines_lock);
+    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
+    Pem *pem = at ? at->pem : NULL;
+    if (pem) pem->refs++;
+    uv_mutex_unlock(&engines_lock);
+    if (!pem) *status = GIZLANG_FAULT_TASK;
+    return pem;
+}
+/* The PEM chain of credentials CREDENTIALS: sdk/net/tls.giz builds and checks their OCSP request and answer. */
+void gizlang_tls_chain(int32_t *status, Gizlang_Context *context, int64_t credentials, Gizlang_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    Pem *pem = pem_of(status, credentials);
+    if (!pem) return;
+    unsigned char *copy = gizlang_buffer_allocate(context, (uint64_t)pem->chain_length);
+    if (copy) { memcpy(copy, pem->data, (size_t)pem->chain_length); *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, pem->chain_length}; }
+    else *status = GIZLANG_FAULT_MEMORY;
+    pem_release(pem);
+}
+/* Keeps the OCSP answer at ADDRESS, which sdk/net/tls.giz checked against the PEM chain at CHAIN, for stapling: 0, or
+ * UV_EAGAIN when the credentials were replaced since. */
+int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length,
+                                int64_t chain, int64_t chain_length) {
+    (void)context;
+    Pem *pem = pem_of(status, credentials);
+    if (!pem) return 0;
+    Pem *stapled = NULL;
+    if (pem->chain_length == chain_length && memcmp(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length) == 0) {
+        stapled = pem_new((int64_t)(uintptr_t)pem->data, pem->chain_length, (int64_t)(uintptr_t)(pem->data + pem->chain_length),
+                          pem->key_length, address, length);
+        if (!stapled) { pem_release(pem); *status = GIZLANG_FAULT_MEMORY; return 0; }
+    }
+    int64_t result = UV_EAGAIN;
+    uv_mutex_lock(&engines_lock);
+    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
+    // Only the bytes the answer was checked against take it: a replacement in between keeps its own.
+    if (stapled && at && at->pem == pem) { at->pem = stapled; stapled = NULL; pem->refs--; result = 0; }
+    uv_mutex_unlock(&engines_lock);
+    if (stapled) free(stapled);
+    pem_release(pem);
+    return result;
+}
 /* The server ENGINE paused at the name its client asked for: it goes on with the credentials of the alias that answers
  * for the name, or with its own. Its progress, as gizlang_tls_feed's. */
 static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *engine) {
@@ -1261,7 +1287,8 @@ static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *
     int64_t progress = gizlang_tls_choose(status, context, engine->id, pem ? (int64_t)(uintptr_t)pem->data : 0,
                                           pem ? pem->chain_length : 0,
                                           pem ? (int64_t)(uintptr_t)(pem->data + pem->chain_length) : 0,
-                                          pem ? pem->key_length : 0);
+                                          pem ? pem->key_length : 0, pem ? (int64_t)(uintptr_t)pem_staple(pem) : 0,
+                                          pem ? pem->staple_length : 0);
     if (pem) pem_release(pem);
     return progress;
 }
@@ -1272,11 +1299,8 @@ int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64
     int64_t usable = gizlang_tls_check(status, context, chain_address, chain_length, key_address, key_length);
     if (*status) return 0;
     if (!usable) return UV_EINVAL;
-    Pem *pem = malloc(sizeof *pem + (size_t)(chain_length + key_length));
+    Pem *pem = pem_new(chain_address, chain_length, key_address, key_length, 0, 0);
     if (!pem) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    pem->refs = 1; pem->chain_length = chain_length; pem->key_length = key_length;
-    memcpy(pem->data, (const void *)(uintptr_t)chain_address, (size_t)chain_length);
-    memcpy(pem->data + chain_length, (const void *)(uintptr_t)key_address, (size_t)key_length);
     uv_mutex_lock(&engines_lock);
     if (previous) {
         Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
@@ -1309,7 +1333,8 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
         engine->world = context->world_services; engine->credentials = credentials;
         engine->id = gizlang_tls_accept(status, context, (int64_t)(uintptr_t)pem->data, pem->chain_length,
                                         (int64_t)(uintptr_t)(pem->data + pem->chain_length), pem->key_length,
-                                        (int64_t)(uintptr_t)random, named);
+                                        (int64_t)(uintptr_t)pem_staple(pem), pem->staple_length, (int64_t)(uintptr_t)random,
+                                        named);
     }
     pem_release(pem);
     if (error) return error;

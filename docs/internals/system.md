@@ -926,7 +926,8 @@ supported. Messages are not compressed. `Http.openH2` is the HTTP/2 client under
 ### OCSP stapling
 
 `credentials.staple()` asks the OCSP responder named in the certificate (its AIA extension) for the certificate's status, checks the
-answer (signed by the issuer, good, current) and keeps it: a client that asks for the status gets the answer in the TLS handshake.
+answer with `gizlang:crypto` `ocspSeconds` (signed by the issuer or a responder it signed for OCSP, good, current) and keeps it: a
+client that asks for the status gets the answer in the TLS handshake.
 The issuer must be the second certificate of the chain. It returns the seconds until the answer's next update; `Tls.keepStapled`
 asks again at half that time, in a task of its own. Replacing the credentials drops the answer, since the certificate changed.
 
