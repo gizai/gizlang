@@ -43,7 +43,7 @@ them built.
 | Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
 | Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools) |
-| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, OpenSSL, SQLite, Brotli and the sysroot), `lib/gizlang/libraries` |
+| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, OpenSSL, SQLite and the sysroot), `lib/gizlang/libraries` |
 | Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, the VS Code extension) |
 | Integrity | git | `release.json`: each file with its size and SHA-256, signed |
 
@@ -65,7 +65,7 @@ A developer gets a release in one of two ways:
 the release signature and the SHA-256 of each file. Then it moves the active version.
 
 The maintainers make each release from `main`. The tools make a candidate from the source and the pinned native
-inputs (LLVM, the sysroot, OpenSSL and Brotli). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
+inputs (LLVM, the sysroot and OpenSSL). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
 the release metadata is signed, an installer is bound to the signature, and the catalog lists the release. The
 [private native release construction](#private-native-release-construction) section gives the construction contract.
 

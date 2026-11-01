@@ -14,7 +14,7 @@ Thank you for helping. Bug reports, fixes, tests and documentation are all welco
 ## Build and test
 
 On Ubuntu or Debian, install the build tools first:
-`sudo apt install clang cmake xz-utils curl libssl-dev libbrotli-dev libsqlite3-dev`.
+`sudo apt install clang cmake xz-utils curl libssl-dev libsqlite3-dev`.
 Clone the whole history (`git clone https://github.com/gizai/gizlang`, not `--depth 1`): the compiler is built from
 the SDK of the commit that `compiler/sdk.pin` names. On a clean Ubuntu 24.04 the bootstrap takes about 70 s.
 

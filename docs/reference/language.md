@@ -1287,10 +1287,13 @@ it runs:
 - `newDeflater(framing, level)` is the streaming encoder: `write(input)`, `flush(kind)` with `NO_FLUSH`,
   `SYNC_FLUSH` (ends on the empty stored block `00 00 ff ff`), `FULL_FLUSH` or `FINISH`, then `read()` takes the
   output made so far. `setLevel` applies from the next block. It pairs with `inflater(framing)`.
-- `newBrotliEncoder()` and `newBrotliDecoder()` stream Brotli (RFC 7932) through libbrotli: the encoder's `write(input, op)`
-  takes `BROTLI_PROCESS`, `BROTLI_FLUSH` or `BROTLI_FINISH` and `read()` gives the output; the decoder's `write(input)` is an
-  error with libbrotli's name (`errorCode()` its code) and `done()` says the stream ended. `setParameter(param, value)`
-  takes the BROTLI_PARAM_* / BROTLI_DECODER_PARAM_* numbers.
+- `newBrotliEncoder()` and `newBrotliDecoder()` stream Brotli (RFC 7932), written in Gizlang. The encoder's
+  `write(input, op)` takes `BROTLI_PROCESS`, `BROTLI_FLUSH` or `BROTLI_FINISH`, and `read()` gives the output. It finds
+  repeats in a hash chain over the window (deeper at a higher quality) and writes one prefix code for each alphabet in a
+  meta-block. The decoder reads the whole format, the static dictionary and context modeling included. Its
+  `write(input)` fails with libbrotli's error name (`errorCode()` is the code), and `done()` says the stream ended.
+  `setParameter(param, value)` takes the BROTLI_PARAM_* and BROTLI_DECODER_PARAM_* numbers; the encoder uses the
+  quality and the window, and takes the others with no effect.
 - DEFLATE uses a 32 KB hash-chain window. Inputs below 512 bytes use greedy matching.
   Larger inputs use lazy matching. The chain limit is 4 below 512 bytes, 16 below 16384
   bytes, and 32 otherwise. It writes one block in dynamic or fixed Huffman codes, the
