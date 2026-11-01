@@ -271,6 +271,20 @@ generic entries and throwing entries are refused. Each invocation owns its
 fault status on its stack. Normal returns preserve the actual result;
 a language fault traps without calling the host fault runtime.
 
+The `--emit-tool REQUEST.json -o reset.ll` request
+`GIZLANG-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for
+`aarch64`, `armv6`, `armv7`, `riscv32`, `riscv64` or `avr`. Unknown profiles fail.
+Link this object with the freestanding program; the image owns its linker layout,
+`__stack_top`, `__bss_start` and `__bss_end`. Non-AVR entries clear BSS and call
+`run(): void`; avr-libc supplies vectors and data initialization, and the compiler
+emits its `main` bridge. The AArch64 secondary entry is a separate section: use
+`--gc-sections` to discard it on single-core boards. A PSCI HVC board can call
+`machine_startSecondaryAarch64(cpu)` and supply `__secondary_stack_top` and
+`secondary(): void`; check its returned status. Board selection and which CPUs to
+start are image policy. `gizlang:machine` `firmwareTarget` owns the matching LLVM
+triple, ISA/ABI flags and linker emulation; CPU model and memory remain board facts.
+These reset contracts do not establish interrupts, MMU isolation or a full OS port.
+
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
 2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image
