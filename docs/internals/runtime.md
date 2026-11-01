@@ -41,13 +41,23 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `live.c` | The `giz live` host. A builder builds generations when sources change. A forked host loads a complete immutable function table and publishes it through the execution owner. |
 | `profile.c` | `GIZLANG_PROFILE`: the sampling profiler of every Gizlang executable, programs and the compiler alike. SIGPROF at `GIZLANG_PROFILE_HZ` of the process CPU time appends the thread's stack to the file; `tools/perf/profile.giz` reads it. Refer to [Performance](performance.md#profile-by-owner). |
 | `compiler_driver.c`, `compiler_transport.c` | The file transport of the compiler executable, linked with `memory.c`, `format.c` (string conversion and search) and `profile.c`. |
-| `wasm.c`, `wasm/`, `wasm.mjs` | The Wasm platform layer (wasm64, no C library). `wasm/` declares the C functions that it defines. `format.c`, `refs.c`, `state.c`, `heap.c`, `resources.c` and `value_layout.c` are built for it. Refer to [Wasm](#wasm). |
+| `bare.c`, `bare.h`, `bare/` | The runtime without a C library: blocks, the memory budget, one World, the console, the arguments, and the C functions that `bare/` declares. `format.c`, `refs.c`, `state.c`, `heap.c`, `resources.c` and `value_layout.c` are built with it. Its host gives memory, the console and the arguments. Refer to [Without a C library](#without-a-c-library). |
+| `wasm.c`, `wasm.mjs` | The Wasm host of `bare.c` (wasm64), and its host calls. Refer to [Wasm](#wasm). |
+| `linux.giz` | The Linux host of `bare.c`, in Gizlang: a static program with no C library and no loader. |
 
 ### Base64 in C
 
 Base64 stays in C: a Gizlang version must come within 1.3 times of the AVX2 C on 30 MB and on 64 KB
 (`bench/compiler/perf`). `string()` validates its output, so an encoder that gives ASCII by construction still pays
 for that check.
+
+### Without a C library
+
+`giz build --target CPU-unknown-linux-none FILE` (CPU `x86_64`, `aarch64` or `riscv64`) links a static Linux program:
+the program, `bare.c` and its host `linux.giz`, which the compiler builds as a freestanding Linux process of that CPU
+(`--emit-freestanding-linux`). The process entry keeps the kernel's stack, `run()` copies the TLS segment and sets the
+thread pointer, and then the program's `main` runs. It has no INTERP and no DT_NEEDED entry. It gives the console and
+the arguments; files, sockets, time and tasks are not provided yet.
 
 ### Wasm
 

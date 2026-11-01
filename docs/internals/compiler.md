@@ -319,6 +319,13 @@ Xtensa codegen needs Espressif Clang and a CPU-specific GNU linker; generic
 LLD has no `elf32xtensa` emulation. The compiler suite accepts
 `GIZLANG_XTENSA_CLANG` for that vendor compiler.
 
+`--emit-freestanding-linux CPU FILE -o OUT.ll` (and `-package`) adds the Linux process entry for CPU: `x86_64`,
+`aarch64`, `riscv64`, `riscv32` or `xtensa` (the `gizlang:linux` ABIs). `machine_syscall` takes that CPU's register
+convention, `machine_linuxAbi()` is its ABI and `machine_setThreadPointer` sets its thread pointer. `_start` keeps the
+kernel's stack in word 0 of the 16 process words (`machine_process`; words 1-15 are the program's), calls
+`run(): void` and, when the link has a `main` (a hosted program on `runtime/bare.c`), runs `main(argc, argv)` and
+exits with its result. Without a `main` the process exits with 0.
+
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
 2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image
