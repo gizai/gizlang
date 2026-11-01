@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+/* The runtime without a C library (bare.c) and what its host gives it: wasm.c on Wasm, linux.giz on Linux (its
+ * exports, which the compiler names gizlang_entry_NAME). */
+#ifndef GIZLANG_BARE_H
+#define GIZLANG_BARE_H
+#include "runtime.h"
+
+/* Host: writes LENGTH bytes at ADDRESS to the standard output (1) or error (2). */
+void gizlang_entry_write(int64_t stream, int64_t address, int64_t length);
+/* Host: fresh memory of at least the word at SIZE bytes, and the word becomes its size; 0 when there is no more.
+ * Memory that starts where the last region ended extends it. */
+int64_t gizlang_entry_memory(int64_t size);
+/* Host: the process's arguments after the program's name, each NUL-terminated. */
+int64_t gizlang_entry_arguments(void);
+int64_t gizlang_entry_argument(int64_t index);
+/* Linux host: the value of TYPE in the kernel's auxiliary vector, 0 when it has none. */
+int64_t gizlang_entry_auxiliary(int64_t type);
+
+/* The one World and the context code runs in (bare.c): a host call opens it once and keeps it. */
+extern Gizlang_Context gizlang_bare_context;
+extern Gizlang_Context *gizlang_bare_running;
+int32_t gizlang_bare_open(void);
+#endif
