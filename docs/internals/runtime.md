@@ -68,9 +68,9 @@ Feature checks read CPUID (`format.c`
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). A client also speaks TLS 1.2 to a server without TLS 1.3 (ECDHE, AES-GCM and ChaCha20-Poly1305,
 the extended master secret) and checks the chain with `gizlang:crypto` `verifyChain` against
-`/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256 or Ed25519 key. `runtime/tls.c` calls the entries by
-name: a top-level function named `gizlang_*` keeps that linker name. TLS 1.2 clients of a server, RSA server keys,
-sessions, server name aliases, OCSP and QUIC are not supported there.
+`/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256, Ed25519 or RSA key. `runtime/tls.c` calls the
+entries by name: a top-level function named `gizlang_*` keeps that linker name. TLS 1.2 clients of a server, sessions,
+server name aliases, OCSP and QUIC are not supported there.
 
 ### Wasm
 
