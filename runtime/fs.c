@@ -369,7 +369,8 @@ int32_t gizlang_fs_open(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t 
         if(permissions&GIZLANG_FS_APPEND)flags|=O_APPEND;
         fd=open_relative(parent->fd,local,flags);
         if(fd<0)error=fd;
-        else {struct stat info;if(fstat(fd,&info)<0)error=-errno;else if(!S_ISREG(info.st_mode))error=GIZLANG_FS_DENIED;}
+        // A block device is a disk a storage service opens (GizOS /dev/vda); character devices, FIFOs and sockets stay out.
+        else {struct stat info;if(fstat(fd,&info)<0)error=-errno;else if(!S_ISREG(info.st_mode)&&!S_ISBLK(info.st_mode))error=GIZLANG_FS_DENIED;}
     }
     int32_t returned=gizlang_resource_return(resources,&borrow);
     if(error||returned){if(fd>=0)close(fd);return error?error:returned;}
