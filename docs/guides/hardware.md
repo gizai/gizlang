@@ -61,6 +61,13 @@ ABI; the image owns board addresses, memory placement and which CPUs to start.
 The [compiler contract](../internals/compiler.md#freestanding-and-kernel-images)
 is the source for reset requests, linker symbols and PSCI startup.
 
+`gizlang:linux` owns Linux LP64 wire identities, syscall-number decoding and
+record packing for x86-64, AArch64 and RV64. A kernel decodes a native number to
+a named operation before applying shared syscall policy. Seccomp still receives
+the original number and audit architecture; a restarted call keeps its original
+number. These ABI facts do not provide an MMU, signal frame, scheduler or driver
+port for a different CPU.
+
 [GizOS](https://github.com/gizai/gizos) applies this boundary to one portable
 terminal and one shared ARM framebuffer renderer. Its
 [hardware matrix, reproduction command and capture gallery](https://github.com/gizai/gizos/tree/main/ports/bringup)
