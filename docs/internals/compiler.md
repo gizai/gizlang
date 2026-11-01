@@ -304,8 +304,9 @@ Compile its reset object with the windowed target feature enabled to assemble
 the overflow/underflow vectors; ordinary kernel functions keep Call0 codegen.
 `machine_runXtensa(entry, stack, frame)` takes a caller-owned, aligned 112-byte
 frame. Words 0..15 are a0..a15, followed by EPC1, EXCCAUSE, EXCVADDR and PS.
-The remaining words save the kernel SP, VECBASE, EXCSAVE1, PS, WINDOWBASE and
-WINDOWSTART. Initialize a4/a5/a6 and PS before entry. Call0 and windowed code
+The remaining words save the kernel SP, VECBASE, EXCSAVE1, PS, WINDOWBASE,
+WINDOWSTART and, at each trap, SCOMPARE1, so a kernel can emulate an S32C1I
+that the memory refuses (external RAM on the ESP32-S3). Initialize a4/a5/a6 and PS before entry. Call0 and windowed code
 are admitted through PS; a windowed entry needs CALLINC=1 for its root frame.
 The vectors spill and restore 4/8/12-register windows using the ABI stack areas.
 `trap(frame): i64` returns the frame to resume, or zero to return its a2 value
