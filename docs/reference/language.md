@@ -807,7 +807,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | --- | --- |
 | `sha256`, `sha512` | SHA-256 and SHA-512. |
 | `newSha256`, `newSha512` | Incremental hashes with `update` and a `digest` that does not consume the state. |
-| `hmacSha256`, `hmacSha512`, `hkdfSha256` | HMAC and HKDF. |
+| `hmacSha256`, `hmacSha512`, `hmacSha1`, `hkdfSha256` | HMAC and HKDF. `hmacSha1` is for protocols that name it (TOTP). |
 | `blake2b(data, length)` | BLAKE2b (RFC 7693), 1 to 64 bytes, unkeyed. |
 | `argon2id(password, salt, passes, memoryKib, lanes, length, secret, data)` | Argon2id (RFC 9106) for stored passwords. `pbkdf2Sha256` and `bcrypt` read older hashes. |
 | `equal` | Constant-time byte comparison. |
@@ -827,10 +827,12 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
   Signatures are 64 bytes.
 - Get secure key bytes from `System.randomBytes(n)`.
 
-Named algorithms go through libcrypto (the Node `crypto` binding is a thin adapter of these):
+Named algorithms go through the system's libcrypto (OpenSSL 3), which their first call loads (R015 when the system
+has none). The Node `crypto` binding is a thin adapter of these. `randomBytes(n)` reads the OS, as `System.randomBytes`
+does.
 
 - `newDigest(name)` (`update`, `copy`, `digest(length)` for XOFs), `digest(name, data)`, `newHmac(name, key)`,
-  `hmac`, `pbkdf2`, `scrypt`, `hkdf`, `randomBytes(n)`, `randomPrime(bits, safe)`, `isPrime`.
+  `hmac`, `pbkdf2`, `scrypt`, `hkdf`, `randomPrime(bits, safe)`, `isPrime`.
 - `newCipher(name, encrypt, key, iv, authTagLength)` gives a `Cipher` with `update`, `final`, `setPadding`,
   `setAad`, `tag`, `setTag`; `cipherInfo(name)`, `cipherAccepts(name, keyLength, ivLength)`.
 - `Key`: `parsePrivateKey`/`parsePublicKey(data, format, keyType, passphrase)`, `write`, `raw`, `rawKey`,
