@@ -69,7 +69,6 @@ That bring-up environment is separate from GizOS's full x86-64 kernel; emulator
 success does not establish physical-board support, process isolation or Chromium
 on those devices.
 
-![GizLang on Raspberry Pi Zero: actual guest framebuffer captured by QEMU](https://raw.githubusercontent.com/gizai/gizos/main/docs/images/ports/pizero-live.png)
-
-*Actual ARMv6 Gizlang code renders the guest framebuffer through the BCM2835
-mailbox. The image is maintained by GizOS and reused here, without a second copy.*
+[View the actual Raspberry Pi Zero framebuffer](https://github.com/gizai/gizos/blob/main/docs/images/ports/pizero-live.png).
+Native ARMv6 Gizlang code renders it through the BCM2835 mailbox. Captures remain
+in GizOS; this guide links to their original files with the repository's access controls.
