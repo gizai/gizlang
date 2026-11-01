@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* The Wasm host of the bare runtime (bare.c): wasm64 without a C library. The host grants one thing, writing
- * bytes to its standard output or error (`gizlang.write`); a program is handed nothing else, so it reaches the
- * console and no file, socket or clock. Memory grows by memory.grow. Besides a process main, the host calls the
- * entry module's exports between runs. */
+/* The Wasm host of the bare runtime (bare.c): wasm64 without a C library. The host grants writing bytes to its
+ * standard output or error (`gizlang.write`), the clock (`gizlang.clock`), random bytes (`gizlang.random`) and the
+ * end of the run (`gizlang.quit`); a program reaches no file or socket. Memory grows by memory.grow. Besides a process
+ * main, the host calls the entry module's exports between runs. */
 #include "bare.h"
 #include "process.h"
 #include "services.h"
@@ -31,6 +31,14 @@ int64_t gizlang_entry_memory(int64_t size) {
 /* A module is handed no arguments. */
 int64_t gizlang_entry_arguments(void) { return 0; }
 int64_t gizlang_entry_argument(int64_t index) { (void)index; return 0; }
+__attribute__((import_module("gizlang"), import_name("clock"))) int64_t gizlang_host_clock(void);
+int64_t gizlang_entry_clock(void) { return gizlang_host_clock(); }
+__attribute__((import_module("gizlang"), import_name("random"))) int64_t gizlang_host_random(uint64_t address, uint64_t length);
+int64_t gizlang_entry_random(int64_t address, int64_t length) { return gizlang_host_random((uint64_t)address, (uint64_t)length); }
+__attribute__((import_module("gizlang"), import_name("quit"))) void gizlang_host_quit(int32_t code);
+void gizlang_entry_quit(int64_t code) { gizlang_host_quit((int32_t)code); }
+/* A module is handed no environment. */
+int64_t gizlang_entry_environment(int64_t index) { (void)index; return 0; }
 
 /* Host calls: the entry module's `export function NAME(input: bytes): bytes`
  * (compiler/entry.giz emitExports). The host writes the input into a buffer

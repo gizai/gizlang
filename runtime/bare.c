@@ -253,22 +253,92 @@ int gizlang_run_main(Gizlang_Entry entry, int32_t kind, int argc, char **argv) {
     return kind == 0 ? 0 : (int)(result & 255);
 }
 
-/* System, as far as a bare host gives it: the arguments after the program's name. The root is one handle, which
- * nothing releases. */
+/* System, as far as a bare host gives it: the arguments, the clock, random bytes, the environment and exit. The root is
+ * one handle, which nothing releases. */
 int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 1; }
 int64_t gizlang_system_argument_count(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)status; (void)context; (void)system; return gizlang_entry_arguments();
+}
+static int64_t text_length(const char *text) { int64_t length = 0; while (text[length]) length++; return length; }
+/* A copy of LENGTH bytes at TEXT as the program's bytes. */
+static void owned_text(int32_t *status, Gizlang_Context *context, const char *text, int64_t length, Gizlang_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    if (!length) return;
+    void *copy = gizlang_buffer_allocate(context, (uint64_t)length);
+    if (!copy) { *status = GIZLANG_FAULT_MEMORY; return; }
+    memcpy(copy, text, (size_t)length); out->address = (uint64_t)(uintptr_t)copy; out->length = length;
 }
 void gizlang_system_argument(int32_t *status, Gizlang_Context *context, int64_t system, int64_t index, Gizlang_OwnedSlice *out) {
     (void)system;
     out->address = 0; out->length = 0;
     if (index < 0 || index >= gizlang_entry_arguments()) { *status = 1; return; }
     const char *text = (const char *)(uintptr_t)gizlang_entry_argument(index);
-    int64_t length = 0; while (text[length]) length++;
-    if (!length) return;
-    void *copy = gizlang_buffer_allocate(context, (uint64_t)length);
-    if (!copy) { *status = GIZLANG_FAULT_MEMORY; return; }
-    memcpy(copy, text, (size_t)length); out->address = (uint64_t)(uintptr_t)copy; out->length = length;
+    owned_text(status, context, text, text_length(text), out);
+}
+/* The wall clock in milliseconds since 1970-01-01 UTC, as the host gives it. */
+int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t system) {
+    (void)status; (void)context; (void)system; return gizlang_entry_clock();
+}
+/* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
+uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64_t system) {
+    (void)context; (void)system; uint64_t bits = 0;
+    if (gizlang_entry_random((int64_t)(uintptr_t)&bits, 8) < 0) *status = GIZLANG_FAULT_MEMORY;
+    return bits;
+}
+/* sdk/core/system.giz RandomBytes: the bytes, or the host's negative error. */
+typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_RandomBytes;
+void gizlang_system_random_bytes(int32_t *status, Gizlang_Context *context, int64_t system, int64_t count, Gizlang_RandomBytes *out) {
+    (void)system; memset(out, 0, sizeof(*out));
+    if (count < 0) { out->error = -22; return; }
+    if (!count) return;
+    void *data = gizlang_buffer_allocate(context, (uint64_t)count);
+    if (!data) { *status = GIZLANG_FAULT_MEMORY; return; }
+    int64_t error = gizlang_entry_random((int64_t)(uintptr_t)data, count);
+    if (error < 0) { out->error = error; gizlang_buffer_free(context, data); return; }
+    out->data.address = (uint64_t)(uintptr_t)data; out->data.length = count;
+}
+/* The value of the variable named by LENGTH bytes at ADDRESS, or 0. */
+static const char *variable(int64_t address, int64_t length) {
+    const char *name = (const char *)(uintptr_t)address;
+    for (int64_t index = 0;; index++) {
+        const char *entry = (const char *)(uintptr_t)gizlang_entry_environment(index);
+        if (!entry) return 0;
+        int64_t at = 0;
+        while (at < length && entry[at] && entry[at] == name[at]) at++;
+        if (at == length && entry[at] == '=') return entry + at + 1;
+    }
+}
+bool gizlang_system_has_environment(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
+    (void)status; (void)context; (void)system; return variable(address, length) != 0;
+}
+void gizlang_system_environment(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length, Gizlang_OwnedSlice *out) {
+    (void)system; const char *value = variable(address, length);
+    out->address = 0; out->length = 0;
+    if (value) owned_text(status, context, value, text_length(value), out);
+}
+/* Every variable as NAME=VALUE entries, each ended by a NUL. */
+void gizlang_system_environment_all(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_OwnedSlice *out) {
+    (void)system; out->address = 0; out->length = 0;
+    int64_t room = 0;
+    for (int64_t index = 0; gizlang_entry_environment(index); index++) room += text_length((const char *)(uintptr_t)gizlang_entry_environment(index)) + 1;
+    if (!room) return;
+    char *text = gizlang_buffer_allocate(context, (uint64_t)room);
+    if (!text) { *status = GIZLANG_FAULT_MEMORY; return; }
+    int64_t used = 0;
+    for (int64_t index = 0; gizlang_entry_environment(index); index++) {
+        const char *entry = (const char *)(uintptr_t)gizlang_entry_environment(index);
+        int64_t length = text_length(entry) + 1;
+        memcpy(text + used, entry, (size_t)length); used += length;
+    }
+    out->address = (uint64_t)(uintptr_t)text; out->length = used;
+}
+/* Errors are Linux's -errno on a bare host, the numbers the SDK names (system.c gizlang_error_portable). */
+int64_t gizlang_error_portable(int32_t *status, Gizlang_Context *context, int64_t code) { (void)status; (void)context; return code; }
+/* Ends the process with CODE (0-255); another code is EINVAL. */
+int64_t gizlang_system_exit(int32_t *status, Gizlang_Context *context, int64_t system, int64_t code) {
+    (void)status; (void)context; (void)system;
+    if (code < 0 || code > 255) return -22;
+    gizlang_entry_quit(code); return 0;
 }
 
 #if defined(__aarch64__) && defined(__linux__)

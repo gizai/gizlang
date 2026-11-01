@@ -56,8 +56,9 @@ for that check.
 `giz build --target CPU-unknown-linux-none FILE` (CPU `x86_64`, `aarch64` or `riscv64`) links a static Linux program:
 the program, `bare.c` and its host `linux.giz`, which the compiler builds as a freestanding Linux process of that CPU
 (`--emit-freestanding-linux`). The process entry keeps the kernel's stack, `run()` copies the TLS segment and sets the
-thread pointer, and then the program's `main` runs. It has no INTERP and no DT_NEEDED entry. It gives the console and
-the arguments; files, sockets, time and tasks are not provided yet.
+thread pointer, and then the program's `main` runs. It has no INTERP and no DT_NEEDED entry. It gives the console, the
+arguments, the environment, the clock, random bytes and exit (the Wasm host all but the environment); files, sockets
+and tasks are not provided yet.
 
 ### Wasm
 
