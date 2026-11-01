@@ -273,7 +273,7 @@ a language fault traps without calling the host fault runtime.
 
 The `--emit-tool REQUEST.json -o reset.ll` request
 `GIZLANG-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for
-`aarch64`, `armv6`, `armv7`, `riscv32`, `riscv64` or `avr`. Unknown profiles fail.
+`aarch64`, `armv6`, `armv7`, `riscv32`, `riscv64`, `xtensa` or `avr`. Unknown profiles fail.
 Link this object with the freestanding program; the image owns its linker layout,
 `__stack_top`, `__bss_start` and `__bss_end`. Non-AVR entries clear BSS and call
 `run(): void`; avr-libc supplies vectors and data initialization, and the compiler
@@ -298,6 +298,25 @@ sign-extends the 32-bit result. `gizlang:linux` owns the RV32 ELF class, wire
 identity and reviewed scalar syscall decoding; it does not substitute LP64
 structure or time layouts. Adding a board that uses this CPU boundary needs no
 copy of these instruction bodies or ABI tables.
+
+`xtensa-process` adds a native Xtensa exception boundary. The kernel uses Call0.
+Compile its reset object with the windowed target feature enabled to assemble
+the overflow/underflow vectors; ordinary kernel functions keep Call0 codegen.
+`machine_runXtensa(entry, stack, frame)` takes a caller-owned, aligned 112-byte
+frame. Words 0..15 are a0..a15, followed by EPC1, EXCCAUSE, EXCVADDR and PS.
+The remaining words save the kernel SP, VECBASE, EXCSAVE1, PS, WINDOWBASE and
+WINDOWSTART. Initialize a4/a5/a6 and PS before entry. Call0 and windowed code
+are admitted through PS; a windowed entry needs CALLINC=1 for its root frame.
+The vectors spill and restore 4/8/12-register windows using the ABI stack areas.
+`trap(frame): i64` returns the frame to resume, or zero to return its a2 value
+to the Call0 kernel caller. This is a flat execution boundary without isolation.
+`machine_syscallXtensa` uses a2 for the wire number/result and a6/a3/a4/a5/a8/a9
+for arguments, sign-extending the result. Linux wire identity and scalar decoding
+remain in `gizlang:linux`; FDPIC relocation and OS services are image responsibilities.
+
+Xtensa codegen needs Espressif Clang and a CPU-specific GNU linker; generic
+LLD has no `elf32xtensa` emulation. The compiler suite accepts
+`GIZLANG_XTENSA_CLANG` for that vendor compiler.
 
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's

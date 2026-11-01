@@ -53,7 +53,7 @@ Do not infer physical-device support from a code-generation test alone.
 ## Freestanding CPUs and GizOS
 
 The native compiler can also emit freestanding code for ARMv6, ARMv7, AArch64,
-RV32, RV64 and AVR. This is cross-compilation from the supported development
+RV32, RV64, Xtensa LX7 and AVR. This is cross-compilation from the supported development
 host; it does not mean the hosted SDK or every Gizlang application runs on each
 chip. Use `gizlang:machine` `firmwareTarget` for CPU toolchain facts and
 `gizlang:target` for machine operations. The compiler owns reset instructions and
@@ -67,6 +67,11 @@ a named operation before applying shared syscall policy. Seccomp still receives
 the original number and audit architecture; a restarted call keeps its original
 number. These ABI facts do not provide an MMU, signal frame, scheduler or driver
 port for a different CPU.
+
+RV32 and Xtensa have ELF32 wire identities and reviewed scalar syscall decoding
+in the same module. Their process profiles provide native traps and return to
+the kernel caller. Xtensa supports a Call0 kernel with windowed process code;
+this does not provide FDPIC linking, libc, a filesystem or Bash by itself.
 
 [GizOS](https://github.com/gizai/gizos) applies this boundary to one portable
 terminal and one shared ARM framebuffer renderer. Its
