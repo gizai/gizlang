@@ -285,6 +285,20 @@ start are image policy. `gizlang:machine` `firmwareTarget` owns the matching LLV
 triple, ISA/ABI flags and linker emulation; CPU model and memory remain board facts.
 These reset contracts do not establish interrupts, MMU isolation or a full OS port.
 
+`riscv32-process` adds a machine-mode execution boundary to the RV32 reset entry.
+`machine_runRiscv32(entry, stack)` saves the kernel caller's registers and CSRs,
+enters native code with interrupts disabled and directs exceptions to
+`trap(frame): i64`. The 144-byte frame holds x0..x31 followed by mepc, mcause,
+mtval and mstatus, all 32-bit words. Return the frame to resume with `mret`, or
+zero to return its a0 value to the kernel caller. This boundary does not install
+PMP protection or an address space. The image owns memory and exception policy.
+
+`machine_syscallRiscv32` emits RV32 Linux's `ecall` register convention and
+sign-extends the 32-bit result. `gizlang:linux` owns the RV32 ELF class, wire
+identity and reviewed scalar syscall decoding; it does not substitute LP64
+structure or time layouts. Adding a board that uses this CPU boundary needs no
+copy of these instruction bodies or ABI tables.
+
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
 2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image
