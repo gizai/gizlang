@@ -61,10 +61,12 @@ the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>`
 (`tools/cli/bare.giz` `callsHeader`). The process entry keeps the kernel's stack and calls `run()`; the link wraps
 `main` (`--wrap=main`), so the C library sets up the thread, the environment, the standard files and the constructors
 before the program's `main`. Clocks read the vDSO first. Feature checks read CPUID (`format.c`
-`gizlang_cpu_supports`), so the link needs no compiler-rt. Such a program links no OpenSSL: `gizlang:tls` clients run the
-Gizlang TLS 1.3 engine of `sdk/net/tls.giz` (X25519; AES-128-GCM and ChaCha20-Poly1305; the chain checked by
-`gizlang:crypto` `verifyChain` against `/etc/ssl/certs/ca-certificates.crt`). `runtime/tls.c` calls its entries by name:
-a top-level function named `gizlang_*` keeps that linker name. TLS 1.2 peers, servers and QUIC are not supported there.
+`gizlang_cpu_supports`), so the link needs no compiler-rt. Such a program links no OpenSSL: `gizlang:tls` runs the
+Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
+ChaCha20-Poly1305). A client checks the chain with `gizlang:crypto` `verifyChain` against
+`/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256 or Ed25519 key. `runtime/tls.c` calls the entries by
+name: a top-level function named `gizlang_*` keeps that linker name. TLS 1.2 peers, RSA server keys, sessions, server
+name aliases, OCSP and QUIC are not supported there.
 
 ### Wasm
 
