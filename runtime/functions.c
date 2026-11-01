@@ -85,15 +85,12 @@ static int units_folder(char *path) {
     else return 0;
     return n > 0 && n < FUNCTION_PATH_CAPACITY;
 }
-/* Why the last load under loaded_lock found no entry (gizlang_function_error): a unit that is there but does not load
- * (an undefined SDK symbol, another toolchain) reads otherwise as "no compiler is reachable". */
-static char load_error[512];
 static int64_t entry_of(const char *path) {
     gizlang_inputs_library(path);
     void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!library) { const char *why = dlerror(); snprintf(load_error, sizeof load_error, "%s", why ? why : path); return 0; }
+    if (!library) return 0;
     void *entry = dlsym(library, FUNCTION_ENTRY_SYMBOL);
-    if (!entry) { snprintf(load_error, sizeof load_error, "%s has no %s", path, FUNCTION_ENTRY_SYMBOL); dlclose(library); return 0; }
+    if (!entry) { dlclose(library); return 0; }
     return (int64_t)(uintptr_t)entry;
 }
 /* The folder's units (HASH-TOOLCHAIN.so), read once per process and sorted, so a lookup is a binary search: the folder
@@ -153,7 +150,6 @@ static int64_t cached_entry(const char *hash) {
         int n = snprintf(path, sizeof path, "%s/%s", folder, unit_names[at]);
         if (n <= 0 || n >= (int)sizeof path) continue;
         entry = entry_of(path);
-        if (!entry && strstr(load_error, "gizlang_toolchain_")) load_error[0] = 0;
     }
     return entry;
 }
@@ -313,7 +309,6 @@ int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t has
     int64_t entry = static_entry(word);
     if (entry) { pthread_mutex_unlock(&loaded_lock); return entry; }
     char path[FUNCTION_PATH_CAPACITY];
-    load_error[0] = 0;
     entry = cached_entry(word);
     if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path);
     if (entry) {
@@ -323,19 +318,6 @@ int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t has
     }
     pthread_mutex_unlock(&loaded_lock);
     return entry;
-}
-/* Why the last gizlang_function_load returned 0, when its unit failed to load: "" when there was none, or it loaded. */
-void gizlang_function_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
-    pthread_mutex_lock(&loaded_lock);
-    char text[sizeof load_error]; memcpy(text, load_error, sizeof text); text[sizeof text - 1] = 0;
-    pthread_mutex_unlock(&loaded_lock);
-    /* A unit that is not there yet is the usual miss: only a present one that fails says why. */
-    if (strstr(text, "No such file")) text[0] = 0;
-    const size_t used = strlen(text);
-    void *data = gizlang_buffer_allocate(ctx, (int64_t)used);
-    if (!data && used) { *status = GIZLANG_FAULT_MEMORY; return; }
-    memcpy(data, text, used);
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)used};
 }
 
 /* gizlang:functions ready: the entry of a unit this process loaded, links or finds in the cache, else 0 at once. On the
