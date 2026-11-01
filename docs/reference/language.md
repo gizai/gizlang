@@ -811,7 +811,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | `blake2b(data, length)` | BLAKE2b (RFC 7693), 1 to 64 bytes, unkeyed. |
 | `argon2id(password, salt, passes, memoryKib, lanes, length, secret, data)` | Argon2id (RFC 9106) for stored passwords. `pbkdf2Sha256` and `bcrypt` read older hashes. |
 | `equal` | Constant-time byte comparison. |
-| `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. AES-GCM uses libcrypto, for the AES instructions of the CPU. |
+| `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. Both are Gizlang and run in constant time; AES-GCM is bitsliced. |
 | `x25519`, `x25519Base` | Key agreement. Callers must reject an all-zero shared secret. |
 | `ed25519PublicKey`, `ed25519Sign`, `ed25519Verify` | Signatures. |
 | `p256Key(sys)`, `p256PublicKey(key32)` | Generate a P-256 private scalar from OS random bytes. Export its public point as 64-byte `x || y`. |
