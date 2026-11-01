@@ -1,0 +1,569 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Threads and their locks, on the kernel's futex. A thread is one mapping: a guard page, its stack and its storage,
+// which holds its record and its TLS (core.giz thread). The kernel clears the record's tid when the thread ends
+// (CLONE_CHILD_CLEARTID) and wakes a joiner; a detached thread's mapping is reclaimed by the next pthread_create.
+// The layouts of libc.h: pthread_attr_t {detached, stack size at 8, stack at 16, guard at 24, policy 32, priority 36,
+// inherit 40}, pthread_mutex_t {state, type, owner, count}, pthread_cond_t {sequence, clock}, pthread_rwlock_t
+// {state, waiters}, pthread_barrier_t {count, round, limit}, sem_t {value, waiters}; 32-bit words.
+import {
+    machine_load8 as load8,
+    machine_load32 as load32,
+    machine_load64 as load64,
+    machine_store8 as store8,
+    machine_store32 as store32,
+    machine_store64 as store64,
+    machine_copy as copy,
+    machine_fill as fill,
+    machine_clone as clone,
+    machine_call as call,
+    machine_pause as pause,
+    machine_linuxAbi as linuxAbi
+} from "gizlang:target";
+import * as Linux from "gizlang:linux";
+import {
+    kernel,
+    kernel0,
+    kernel1,
+    kernel2,
+    kernel3,
+    kernel4,
+    result,
+    call0,
+    call1,
+    call2,
+    call3,
+    fail,
+    code,
+    record,
+    recordOf,
+    thread, threadBytes, map, roundUp, state, lock, unlock, lockWord, wait, wake, load, swapIf, exchange, add,
+    lockUntil, unlockWord, auxiliary, put, decimal, length,
+    TID, DETACHED, FUNCTION, ARGUMENT, RESULT, MAP, MAP_SIZE, STACK, STACK_SIZE, NEXT, NAME, VALUES, BUFFER, KEYS,
+    DESTRUCTORS, KEYS_USED, FORKS, FORK_LIMIT, LOCK_THREADS, LOCK_KEYS, PAGE, CLOCK_REALTIME, CLOCK_MONOTONIC,
+    EINVAL, EAGAIN, EBUSY, EDEADLK, EPERM, ESRCH, ERANGE, ETIMEDOUT, ENOMEM
+} from "core";
+import {exit} from "start";
+
+const CLONE_VM = 0x100;
+const CLONE_FS = 0x200;
+const CLONE_FILES = 0x400;
+const CLONE_SIGHAND = 0x800;
+const CLONE_THREAD = 0x10000;
+const CLONE_SYSVSEM = 0x40000;
+const CLONE_SETTLS = 0x80000;
+const CLONE_PARENT_SETTID = 0x100000;
+const CLONE_CHILD_CLEARTID = 0x200000;
+const MAP_STACK = 0x20000;
+const PROT_NONE = 0;
+const DESTRUCTOR_ROUNDS = 4;
+const STACK_MINIMUM = 131072;
+const MUTEX_NORMAL = 0;
+const MUTEX_ERRORCHECK = 2;
+const BARRIER_SERIAL = -1;
+const RLIMIT_STACK = 3;
+const PR_SET_NAME = 15;
+const O_WRONLY = 1;
+const O_CLOEXEC = 0x80000;
+const AT_FDCWD = -100;
+const ALL = 0x7fffffff;
+// Every thread but the main one, through their records' NEXT, for reclaiming detached ones and clearing a new key.
+let threads: i64 = 0;
+let forkCount: i64 = 0;
+
+function at32(address: i64): i64 { return signed(load32(address), 32); }
+function at64(address: i64): i64 { return i64(load64(address)); }
+function main(thread: i64): bool { return at64(thread + MAP) === 0; }
+
+export function pthread_self(): i64 { return record(); }
+export function pthread_equal(a: i64, b: i64): i32 { return a === b ? 1 : 0; }
+export function gettid(): i32 { return kernel0(Linux.GETTID); }
+
+// Keys: a destructor per key, a value per thread in its record.
+export function pthread_key_create(key: i64, destructor: i64): i32 {
+    lock(LOCK_KEYS);
+    let found = 0;
+    while (found < KEYS && load8(state() + KEYS_USED + found) !== 0u) { found += 1; }
+    if (found < KEYS) {
+        store8(state() + KEYS_USED + found, 1u); store64(state() + DESTRUCTORS + found * 8, u64(destructor));
+        // A reused key starts empty in every thread.
+        store64(record() + VALUES + found * 8, 0u);
+        lock(LOCK_THREADS);
+        for (let t = threads; t !== 0; t = at64(t + NEXT)) { store64(t + VALUES + found * 8, 0u); }
+        unlock(LOCK_THREADS);
+    }
+    unlock(LOCK_KEYS);
+    if (found === KEYS) { return EAGAIN; }
+    store32(key, u64(found));
+    return 0;
+}
+export function pthread_key_delete(key: i32): i32 {
+    if (key < 0 || key >= KEYS) { return EINVAL; }
+    lock(LOCK_KEYS);
+    store8(state() + KEYS_USED + key, 0u); store64(state() + DESTRUCTORS + key * 8, 0u);
+    unlock(LOCK_KEYS);
+    return 0;
+}
+export function pthread_getspecific(key: i32): i64 {
+    return key >= 0 && key < KEYS ? at64(record() + VALUES + key * 8) : 0;
+}
+export function pthread_setspecific(key: i32, value: i64): i32 {
+    if (key < 0 || key >= KEYS) { return EINVAL; }
+    store64(record() + VALUES + key * 8, unsigned(value, 64));
+    return 0;
+}
+function keysEnd(thread: i64): void {
+    for (let round = 0; round < DESTRUCTOR_ROUNDS; round += 1) {
+        let called = false;
+        for (let key = 0; key < KEYS; key += 1) {
+            const value = at64(thread + VALUES + key * 8); const destructor = at64(state() + DESTRUCTORS + key * 8);
+            if (value !== 0 && destructor !== 0) {
+                store64(thread + VALUES + key * 8, 0u); call(u64(destructor), value, 0, 0, 0, 0, 0); called = true;
+            }
+        }
+        if (!called) { return; }
+    }
+}
+
+export function pthread_exit(value: i64): void {
+    const self = record();
+    store64(self + RESULT, unsigned(value, 64));
+    keysEnd(self);
+    if (main(self)) { exit(0); }
+    while (true) { kernel1(Linux.EXIT, 0); }
+}
+function begin(self: i64): void {
+    pthread_exit(call(load64(self + FUNCTION), at64(self + ARGUMENT), 0, 0, 0, 0, 0));
+}
+function forget(thread: i64): void {
+    if (threads === thread) { threads = at64(thread + NEXT); return; }
+    for (let t = threads; t !== 0; t = at64(t + NEXT)) {
+        if (at64(t + NEXT) === thread) { store64(t + NEXT, load64(thread + NEXT)); return; }
+    }
+}
+/** Unmaps the detached threads that have ended: the kernel cleared their tid after their last instruction. */
+function reclaim(): void {
+    lock(LOCK_THREADS);
+    let t = threads;
+    while (t !== 0) {
+        const after = at64(t + NEXT);
+        if (at32(t + DETACHED) !== 0 && load(t + TID) === 0) {
+            forget(t);
+            kernel2(Linux.MUNMAP, at64(t + MAP), at64(t + MAP_SIZE));
+        }
+        t = after;
+    }
+    unlock(LOCK_THREADS);
+}
+
+export function pthread_create(out: i64, attributes: i64, body: i64, argument: i64): i32 {
+    reclaim();
+    const given = attributes !== 0 ? at64(attributes + 16) : 0;
+    const wanted = attributes !== 0 ? at64(attributes + 8) : 8388608;
+    const guard = given !== 0 ? 0 : roundUp(attributes !== 0 ? at64(attributes + 24) : PAGE, PAGE);
+    const stack = given !== 0 ? 0 : roundUp(wanted, PAGE);
+    const storage = roundUp(threadBytes(), 64);
+    const size = roundUp(guard + stack + storage, PAGE);
+    const area = kernel(
+        Linux.MMAP, 0, size, Linux.PROT_READ | Linux.PROT_WRITE, Linux.mapAnonymous(linuxAbi()) | MAP_STACK, -1, 0
+    );
+    if (area < 0 && area > -4096) { return EAGAIN; }
+    if (guard !== 0) { kernel3(Linux.MPROTECT, area, guard, PROT_NONE); }
+    const pointer = thread(area + guard + stack);
+    const self = recordOf(pointer);
+    store64(self + FUNCTION, u64(body)); store64(self + ARGUMENT, u64(argument));
+    store64(self + MAP, u64(area)); store64(self + MAP_SIZE, u64(size));
+    store32(self + DETACHED, u64(attributes !== 0 ? at32(attributes) : 0));
+    const top = given !== 0 ? given + wanted : area + guard + stack;
+    store64(self + STACK, u64(top)); store64(self + STACK_SIZE, u64(given !== 0 ? wanted : stack));
+    lock(LOCK_THREADS);
+    store64(self + NEXT, u64(threads)); threads = self;
+    unlock(LOCK_THREADS);
+    const flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS
+        | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+    const done = clone(u64(flags), top, self + TID, pointer, self + TID, begin, self);
+    if (done < 0) {
+        lock(LOCK_THREADS); forget(self); unlock(LOCK_THREADS);
+        kernel2(Linux.MUNMAP, area, size);
+        return -done;
+    }
+    store64(out, u64(self));
+    return 0;
+}
+export function pthread_join(thread: i64, value: i64): i32 {
+    if (thread === record()) { return EDEADLK; }
+    if (at32(thread + DETACHED) !== 0) { return EINVAL; }
+    let tid = load(thread + TID);
+    while (tid !== 0) { wait(thread + TID, tid, CLOCK_MONOTONIC, 0); tid = load(thread + TID); }
+    if (value !== 0) { store64(value, load64(thread + RESULT)); }
+    lock(LOCK_THREADS); forget(thread); unlock(LOCK_THREADS);
+    kernel2(Linux.MUNMAP, at64(thread + MAP), at64(thread + MAP_SIZE));
+    return 0;
+}
+export function pthread_detach(thread: i64): i32 { return swapIf(thread + DETACHED, 0, 1) ? 0 : EINVAL; }
+export function pthread_kill(thread: i64, signal: i32): i32 {
+    const tid = load(thread + TID);
+    if (tid === 0) { return ESRCH; }
+    return code(kernel3(Linux.TGKILL, kernel0(Linux.GETPID), tid, signal));
+}
+
+export function pthread_attr_init(attributes: i64): i32 {
+    fill(attributes, 0u, 48);
+    store64(attributes + 8, 8388608u); store64(attributes + 24, u64(PAGE));
+    return 0;
+}
+export function pthread_attr_destroy(attributes: i64): i32 { return 0; }
+export function pthread_attr_setdetachstate(attributes: i64, detached: i32): i32 {
+    store32(attributes, u64(detached));
+    return 0;
+}
+export function pthread_attr_getdetachstate(attributes: i64, detached: i64): i32 {
+    store32(detached, load32(attributes));
+    return 0;
+}
+export function pthread_attr_setstacksize(attributes: i64, size: i64): i32 {
+    if (size < STACK_MINIMUM) { return EINVAL; }
+    store64(attributes + 8, u64(size));
+    return 0;
+}
+export function pthread_attr_getstacksize(attributes: i64, size: i64): i32 {
+    store64(size, load64(attributes + 8));
+    return 0;
+}
+export function pthread_attr_setstack(attributes: i64, stack: i64, size: i64): i32 {
+    store64(attributes + 16, u64(stack)); store64(attributes + 8, u64(size));
+    return 0;
+}
+export function pthread_attr_getstack(attributes: i64, stack: i64, size: i64): i32 {
+    store64(stack, load64(attributes + 16)); store64(size, load64(attributes + 8));
+    return 0;
+}
+export function pthread_attr_setguardsize(attributes: i64, size: i64): i32 {
+    store64(attributes + 24, u64(size));
+    return 0;
+}
+export function pthread_attr_setschedpolicy(attributes: i64, policy: i32): i32 {
+    store32(attributes + 32, u64(policy));
+    return 0;
+}
+export function pthread_attr_setschedparam(attributes: i64, parameter: i64): i32 {
+    store32(attributes + 36, load32(parameter));
+    return 0;
+}
+export function pthread_attr_setinheritsched(attributes: i64, inherit: i32): i32 {
+    store32(attributes + 40, u64(inherit));
+    return 0;
+}
+/** The main thread's stack ends above the program's name (AT_EXECFN), the highest text the kernel put on it, and
+ * reaches down as far as RLIMIT_STACK lets it grow. */
+export function pthread_getattr_np(thread: i64, attributes: i64): i32 {
+    pthread_attr_init(attributes);
+    store32(attributes, load32(thread + DETACHED));
+    if (!main(thread)) {
+        store64(attributes + 16, u64(at64(thread + STACK) - at64(thread + STACK_SIZE)));
+        store64(attributes + 8, load64(thread + STACK_SIZE));
+        return 0;
+    }
+    let top = auxiliary(Linux.AT_EXECFN);
+    if (top === 0) { top = at64(thread + STACK); }
+    top = roundUp(top + 1, PAGE);
+    const limit = record() + BUFFER; let size = 8388608;
+    if (kernel4(Linux.PRLIMIT64, 0, RLIMIT_STACK, 0, limit) === 0 && load64(limit) < 0x100000000u) {
+        size = roundUp(at64(limit), PAGE);
+    }
+    store64(attributes + 16, u64(top - size)); store64(attributes + 8, u64(size));
+    return 0;
+}
+export function pthread_getschedparam(thread: i64, policy: i64, parameter: i64): i32 {
+    const done = kernel1(Linux.SCHED_GETSCHEDULER, load(thread + TID));
+    if (done < 0) { return -done; }
+    store32(policy, u64(done));
+    return code(kernel2(Linux.SCHED_GETPARAM, load(thread + TID), parameter));
+}
+export function pthread_setschedparam(thread: i64, policy: i32, parameter: i64): i32 {
+    return code(kernel3(Linux.SCHED_SETSCHEDULER, load(thread + TID), policy, parameter));
+}
+export function pthread_setaffinity_np(thread: i64, size: i64, set: i64): i32 {
+    return code(kernel3(Linux.SCHED_SETAFFINITY, load(thread + TID), size, set));
+}
+export function pthread_getaffinity_np(thread: i64, size: i64, set: i64): i32 {
+    const done = kernel3(Linux.SCHED_GETAFFINITY, load(thread + TID), size, set);
+    if (done < 0) { return -done; }
+    fill(set + done, 0u, size - done);
+    return 0;
+}
+/** A thread's name: prctl for the caller, its comm file for another. */
+export function pthread_setname_np(thread: i64, name: i64): i32 {
+    const size = length(name);
+    if (size > 15) { return ERANGE; }
+    copy(thread + NAME, name, size + 1);
+    if (thread === record()) { return code(kernel2(Linux.PRCTL, PR_SET_NAME, name)); }
+    const path = record() + BUFFER;
+    let at = put(path, b"/proc/self/task/");
+    at = decimal(at, u64(load(thread + TID)));
+    at = put(at, b"/comm");
+    store8(at, 0u);
+    const fd = kernel4(Linux.OPENAT, AT_FDCWD, path, O_WRONLY | O_CLOEXEC, 0);
+    if (fd < 0) { return -fd; }
+    const done = kernel3(Linux.WRITE, fd, name, size);
+    kernel1(Linux.CLOSE, fd);
+    return code(done);
+}
+export function pthread_getname_np(thread: i64, to: i64, size: i64): i32 {
+    const kept = length(thread + NAME);
+    if (size <= kept) { return ERANGE; }
+    copy(to, thread + NAME, kept + 1);
+    return 0;
+}
+export function pthread_setcancelstate(wanted: i32, old: i64): i32 { if (old !== 0) { store32(old, 0u); } return 0; }
+
+/** Fork handlers, run by fork() (spawn.giz). */
+export function pthread_atfork(prepare: i64, parent: i64, child: i64): i32 {
+    lock(LOCK_THREADS);
+    const full = forkCount === FORK_LIMIT;
+    if (!full) {
+        const slot = state() + FORKS + forkCount * 24;
+        store64(slot, u64(prepare)); store64(slot + 8, u64(parent)); store64(slot + 16, u64(child));
+        forkCount += 1;
+    }
+    unlock(LOCK_THREADS);
+    return full ? ENOMEM : 0;
+}
+/** Runs the pthread_atfork handlers: PHASE 0 before fork, 1 in the parent after it, 2 in the child. */
+export function forkHandlers(phase: i64): void {
+    if (phase === 0) {
+        for (let index = forkCount - 1; index >= 0; index -= 1) {
+            const handler = load64(state() + FORKS + index * 24);
+            if (handler !== 0u) { call(handler, 0, 0, 0, 0, 0, 0); }
+        }
+        return;
+    }
+    for (let index = 0; index < forkCount; index += 1) {
+        const handler = load64(state() + FORKS + index * 24 + phase * 8);
+        if (handler !== 0u) { call(handler, 0, 0, 0, 0, 0, 0); }
+    }
+    // The child is the one thread left: its record now holds the new tid.
+    if (phase === 2) {
+        store32(record() + TID, u64(kernel0(Linux.GETTID))); threads = 0; store32(lockWord(LOCK_THREADS), 0u);
+    }
+}
+
+// Mutexes: the state word of core.giz lockUntil, and the owner's tid for the recursive and error-checking kinds.
+export function pthread_mutex_init(mutex: i64, attributes: i64): i32 {
+    fill(mutex, 0u, 16);
+    store32(mutex + 4, attributes !== 0 ? load32(attributes) : 0u);
+    return 0;
+}
+export function pthread_mutex_destroy(mutex: i64): i32 { return 0; }
+function mutexLock(mutex: i64, deadline: i64, attempt: bool): i64 {
+    const self = load(record() + TID); const type = at32(mutex + 4);
+    if (type !== MUTEX_NORMAL && load(mutex + 8) === self) {
+        if (type === MUTEX_ERRORCHECK) { return EDEADLK; }
+        store32(mutex + 12, u64(at32(mutex + 12) + 1));
+        return 0;
+    }
+    if (attempt) { if (!swapIf(mutex, 0, 1)) { return EBUSY; } }
+    else {
+        const done = lockUntil(mutex, CLOCK_REALTIME, deadline);
+        if (done !== 0) { return done; }
+    }
+    store32(mutex + 8, u64(self)); store32(mutex + 12, 1u);
+    return 0;
+}
+export function pthread_mutex_lock(mutex: i64): i32 { return mutexLock(mutex, 0, false); }
+export function pthread_mutex_trylock(mutex: i64): i32 { return mutexLock(mutex, 0, true); }
+export function pthread_mutex_timedlock(mutex: i64, deadline: i64): i32 { return mutexLock(mutex, deadline, false); }
+export function pthread_mutex_unlock(mutex: i64): i32 {
+    if (at32(mutex + 4) !== MUTEX_NORMAL) {
+        if (load(mutex + 8) !== load(record() + TID)) { return EPERM; }
+        const count = at32(mutex + 12) - 1;
+        store32(mutex + 12, u64(count));
+        if (count > 0) { return 0; }
+    }
+    store32(mutex + 8, 0u);
+    unlockWord(mutex);
+    return 0;
+}
+export function pthread_mutexattr_init(attributes: i64): i32 { store32(attributes, 0u); return 0; }
+export function pthread_mutexattr_destroy(attributes: i64): i32 { return 0; }
+export function pthread_mutexattr_settype(attributes: i64, type: i32): i32 {
+    if (type < 0 || type > MUTEX_ERRORCHECK) { return EINVAL; }
+    store32(attributes, u64(type));
+    return 0;
+}
+export function pthread_mutexattr_gettype(attributes: i64, type: i64): i32 {
+    store32(type, load32(attributes));
+    return 0;
+}
+
+// Condition variables: a sequence each signal advances; a waiter sleeps while it is unchanged. Waking may be spurious,
+// as POSIX allows.
+export function pthread_cond_init(cond: i64, attributes: i64): i32 {
+    store32(cond, 0u); store32(cond + 4, attributes !== 0 ? load32(attributes) : u64(CLOCK_REALTIME));
+    return 0;
+}
+export function pthread_cond_destroy(cond: i64): i32 { return 0; }
+export function pthread_cond_timedwait(cond: i64, mutex: i64, deadline: i64): i32 {
+    const sequence = load(cond); const count = at32(mutex + 12);
+    store32(mutex + 12, 1u);
+    pthread_mutex_unlock(mutex);
+    const done = wait(cond, sequence, at32(cond + 4), deadline);
+    // Relock as contended: another waiter may sleep on the mutex after this one woke.
+    while (exchange(mutex, 2) !== 0) { wait(mutex, 2, CLOCK_MONOTONIC, 0); }
+    store32(mutex + 8, u64(load(record() + TID))); store32(mutex + 12, u64(count));
+    return done;
+}
+export function pthread_cond_wait(cond: i64, mutex: i64): i32 { return pthread_cond_timedwait(cond, mutex, 0); }
+export function pthread_cond_signal(cond: i64): i32 { add(cond, 1); wake(cond, 1); return 0; }
+export function pthread_cond_broadcast(cond: i64): i32 { add(cond, 1); wake(cond, ALL); return 0; }
+export function pthread_condattr_init(attributes: i64): i32 { store32(attributes, u64(CLOCK_REALTIME)); return 0; }
+export function pthread_condattr_destroy(attributes: i64): i32 { return 0; }
+export function pthread_condattr_setclock(attributes: i64, clock: i32): i32 {
+    store32(attributes, u64(clock));
+    return 0;
+}
+export function pthread_condattr_getclock(attributes: i64, clock: i64): i32 {
+    store32(clock, load32(attributes));
+    return 0;
+}
+
+// Read-write locks: the state counts readers, -1 is a writer; waiters sleep on the state.
+export function pthread_rwlock_init(rwlock: i64, attributes: i64): i32 { store64(rwlock, 0u); return 0; }
+export function pthread_rwlock_destroy(rwlock: i64): i32 { return 0; }
+export function pthread_rwlock_tryrdlock(rwlock: i64): i32 {
+    let current = load(rwlock);
+    while (current >= 0) {
+        if (swapIf(rwlock, current, current + 1)) { return 0; }
+        current = load(rwlock);
+    }
+    return EBUSY;
+}
+export function pthread_rwlock_trywrlock(rwlock: i64): i32 { return swapIf(rwlock, 0, -1) ? 0 : EBUSY; }
+function rwlockWait(rwlock: i64, current: i64): void {
+    add(rwlock + 4, 1);
+    if (load(rwlock) === current) { wait(rwlock, current, CLOCK_MONOTONIC, 0); }
+    add(rwlock + 4, -1);
+}
+export function pthread_rwlock_rdlock(rwlock: i64): i32 {
+    while (pthread_rwlock_tryrdlock(rwlock) !== 0) { rwlockWait(rwlock, -1); }
+    return 0;
+}
+export function pthread_rwlock_wrlock(rwlock: i64): i32 {
+    while (!swapIf(rwlock, 0, -1)) {
+        const current = load(rwlock);
+        if (current !== 0) { rwlockWait(rwlock, current); }
+    }
+    return 0;
+}
+export function pthread_rwlock_unlock(rwlock: i64): i32 {
+    let left = 0;
+    if (load(rwlock) === -1) { exchange(rwlock, 0); } else { left = add(rwlock, -1); }
+    if (left === 0 && load(rwlock + 4) !== 0) { wake(rwlock, ALL); }
+    return 0;
+}
+
+/** 0 not run, 1 running, 2 done. */
+export function pthread_once(once: i64, body: i64): i32 {
+    while (true) {
+        const current = load(once);
+        if (current === 2) { return 0; }
+        if (current === 0 && swapIf(once, 0, 1)) {
+            call(u64(body), 0, 0, 0, 0, 0, 0);
+            exchange(once, 2);
+            wake(once, ALL);
+            return 0;
+        }
+        if (current === 1) { wait(once, 1, CLOCK_MONOTONIC, 0); }
+    }
+    return 0;
+}
+
+export function pthread_barrier_init(barrier: i64, attributes: i64, count: i32): i32 {
+    if (count <= 0) { return EINVAL; }
+    store32(barrier, 0u); store32(barrier + 4, 0u); store32(barrier + 8, u64(count));
+    return 0;
+}
+export function pthread_barrier_destroy(barrier: i64): i32 { return 0; }
+export function pthread_barrier_wait(barrier: i64): i32 {
+    const round = load(barrier + 4);
+    if (add(barrier, 1) === at32(barrier + 8)) {
+        store32(barrier, 0u);
+        add(barrier + 4, 1);
+        wake(barrier + 4, ALL);
+        return BARRIER_SERIAL;
+    }
+    while (load(barrier + 4) === round) { wait(barrier + 4, round, CLOCK_MONOTONIC, 0); }
+    return 0;
+}
+
+export function pthread_spin_init(spin: i64, shared: i32): i32 { store32(spin, 0u); return 0; }
+export function pthread_spin_destroy(spin: i64): i32 { return 0; }
+export function pthread_spin_lock(spin: i64): i32 {
+    while (exchange(spin, 1) !== 0) { while (load(spin) !== 0) { pause(); } }
+    return 0;
+}
+export function pthread_spin_trylock(spin: i64): i32 { return exchange(spin, 1) !== 0 ? EBUSY : 0; }
+export function pthread_spin_unlock(spin: i64): i32 { exchange(spin, 0); return 0; }
+
+// Semaphores of one process: the value, and a count of sleepers so a post wakes only when one waits.
+export function sem_init(semaphore: i64, shared: i32, value: u32): i32 {
+    store32(semaphore, u64(value)); store32(semaphore + 4, 0u);
+    return 0;
+}
+export function sem_destroy(semaphore: i64): i32 { return 0; }
+export function sem_trywait(semaphore: i64): i32 {
+    let value = load(semaphore);
+    while (value > 0) {
+        if (swapIf(semaphore, value, value - 1)) { return 0; }
+        value = load(semaphore);
+    }
+    return fail(EAGAIN);
+}
+export function sem_timedwait(semaphore: i64, deadline: i64): i32 {
+    while (sem_trywait(semaphore) !== 0) {
+        add(semaphore + 4, 1);
+        const done = wait(semaphore, 0, CLOCK_REALTIME, deadline);
+        add(semaphore + 4, -1);
+        if (done === ETIMEDOUT) { return fail(ETIMEDOUT); }
+    }
+    return 0;
+}
+export function sem_wait(semaphore: i64): i32 { return sem_timedwait(semaphore, 0); }
+export function sem_post(semaphore: i64): i32 {
+    add(semaphore, 1);
+    if (load(semaphore + 4) !== 0) { wake(semaphore, 1); }
+    return 0;
+}
+export function sem_getvalue(semaphore: i64, value: i64): i32 { store32(value, load32(semaphore)); return 0; }
+
+export function sched_yield(): i32 { return call0(Linux.SCHED_YIELD); }
+export function sched_getcpu(): i32 {
+    const cpu = record() + BUFFER;
+    return call3(Linux.GETCPU, cpu, 0, 0) < 0 ? -1 : at32(cpu);
+}
+export function sched_getaffinity(pid: i32, size: i64, set: i64): i32 {
+    const done = call3(Linux.SCHED_GETAFFINITY, pid, size, set);
+    if (done < 0) { return -1; }
+    fill(set + done, 0u, size - done);
+    return 0;
+}
+export function sched_setaffinity(pid: i32, size: i64, set: i64): i32 {
+    return call3(Linux.SCHED_SETAFFINITY, pid, size, set);
+}
+export function sched_get_priority_max(policy: i32): i32 { return call1(Linux.SCHED_GET_PRIORITY_MAX, policy); }
+export function sched_get_priority_min(policy: i32): i32 { return call1(Linux.SCHED_GET_PRIORITY_MIN, policy); }
+export function sched_setscheduler(pid: i32, policy: i32, parameter: i64): i32 {
+    return call3(Linux.SCHED_SETSCHEDULER, pid, policy, parameter);
+}
+export function sched_getscheduler(pid: i32): i32 { return call1(Linux.SCHED_GETSCHEDULER, pid); }
+export function sched_getparam(pid: i32, parameter: i64): i32 { return call2(Linux.SCHED_GETPARAM, pid, parameter); }
+export function sched_setparam(pid: i32, parameter: i64): i32 { return call2(Linux.SCHED_SETPARAM, pid, parameter); }
+export function __sched_cpucount(size: i64, set: i64): i32 {
+    let count = 0;
+    for (let at = 0; at < size; at += 1) {
+        let bits = i64(load8(set + at));
+        while (bits !== 0) { count += bits & 1; bits = bits >> 1; }
+    }
+    return count;
+}

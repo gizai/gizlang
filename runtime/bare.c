@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The runtime without a C library: what generated code calls of the runtime, for a host that gives only
- * memory and the console (bare.h): Wasm (wasm.c) and a static Linux program (linux.c). It keeps the native ABI
- * (64-bit pointers, the context's word offsets), so the same IR compiles for all. Single threaded: blocks come
+ * memory and the console (bare.h): Wasm (wasm.c). It keeps the native ABI (64-bit pointers, the context's word
+ * offsets), so the same IR compiles for native and Wasm. Single threaded: blocks come
  * from per-class free lists over the host's memory, and tasks, threads and I/O are not provided yet. Shared with
  * the native runtime: value text and search (format.c), and Refs over one World's heap (refs.c, heap.c,
- * resources.c, value_layout.c), which build against the C library runtime/bare/ declares. */
+ * resources.c, value_layout.c), which build against the headers of runtime/libc. */
 #include "bare.h"
 #include "process.h"
 #include "services.h"
@@ -275,16 +275,9 @@ void gizlang_system_argument(int32_t *status, Gizlang_Context *context, int64_t 
     const char *text = (const char *)(uintptr_t)gizlang_entry_argument(index);
     owned_text(status, context, text, text_length(text), out);
 }
-/* The wall clock in milliseconds since 1970-01-01 UTC: by the host's clock function when it has one (no switch into
- * the kernel), else by its clock call. The function is looked up once; one thread runs the bare runtime. */
-typedef int (*Gizlang_ClockFunction)(int clock, int64_t time[2]);
+/* The wall clock in milliseconds since 1970-01-01 UTC. */
 int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t system) {
-    (void)status; (void)context; (void)system;
-    static Gizlang_ClockFunction direct; static int looked;
-    if (!looked) { direct = (Gizlang_ClockFunction)(uintptr_t)gizlang_entry_clockFunction(); looked = 1; }
-    int64_t time[2];
-    if (direct && direct(0, time) == 0) return time[0] * 1000 + time[1] / 1000000;
-    return gizlang_entry_clock();
+    (void)status; (void)context; (void)system; return gizlang_entry_clock();
 }
 /* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
 uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64_t system) {
@@ -347,11 +340,6 @@ int64_t gizlang_system_exit(int32_t *status, Gizlang_Context *context, int64_t s
     if (code < 0 || code > 255) return -22;
     gizlang_entry_quit(code); return 0;
 }
-
-#if defined(__aarch64__) && defined(__linux__)
-/* format.c finds the CRC32 instructions by getauxval: the Linux host reads the kernel's auxiliary vector. */
-unsigned long getauxval(unsigned long type) { return (unsigned long)gizlang_entry_auxiliary((int64_t)type); }
-#endif
 
 /* new Function units (runtime/functions.c): a bare program loads no shared object, so the entry is 0 and new
  * Function throws its EvalError. */

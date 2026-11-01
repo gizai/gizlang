@@ -33,7 +33,6 @@ int64_t gizlang_entry_arguments(void) { return 0; }
 int64_t gizlang_entry_argument(int64_t index) { (void)index; return 0; }
 __attribute__((import_module("gizlang"), import_name("clock"))) int64_t gizlang_host_clock(void);
 int64_t gizlang_entry_clock(void) { return gizlang_host_clock(); }
-int64_t gizlang_entry_clockFunction(void) { return 0; }
 __attribute__((import_module("gizlang"), import_name("random"))) int64_t gizlang_host_random(uint64_t address, uint64_t length);
 int64_t gizlang_entry_random(int64_t address, int64_t length) { return gizlang_host_random((uint64_t)address, (uint64_t)length); }
 __attribute__((import_module("gizlang"), import_name("quit"))) void gizlang_host_quit(int32_t code);
