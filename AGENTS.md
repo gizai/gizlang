@@ -68,8 +68,8 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   with `--baseline`. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
   (minutes): start it detached and poll its log; `GIZLANG_LOCAL=1` builds here instead of on a remote slot.
-- `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. `bin/giz` re-embeds the SDK module names
-  (`compiler/sdk_sources.giz`) when their sources change; commit it with your change, and on a conflict regenerate it.
+- `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. A new SDK module is an entry in `sdk/package.json`:
+  the compiler reads the names from the bundle the host appends, so no compiler source changes.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
 - A new `.giz` file, and one that was laid out, stays laid out (`bin/giz fmt`).
 - A new source file starts with the SPDX header of its folder: `Apache-2.0`, and `AGPL-3.0-only` under `desk/` and

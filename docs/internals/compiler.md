@@ -28,7 +28,7 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Parse source into nodes. | `parser`, `syntax` (node arena) |
 | Or import a `.gizgraph`. | `graph`, `json`, `index` |
 | Or load a package (two passes, refer to [Packages](#packages)). | `package`, `integrity` (sha256) |
-| Add the SDK modules that a program imports. | `sdk`, `sdk_sources` (generated) |
+| Add the SDK modules that a program imports. | `sdk/package.json` only: `sdk_sources` reads the names from the bundle |
 | Resolve modules, imports and exports. | `modules` |
 | Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries` |
 | Lower markup (TSX) to `gizlang:html` calls on a hidden buffer, when the checker gets to it. | `markup` |
@@ -469,7 +469,6 @@ read-only. A tool payload cannot request files.
 | `project` | Canonical source. |
 | `inspect` | Entities and dependencies. |
 | `plan <0..4> <stable-id>` | The impact plan for an edit of one graph entity. |
-| `regenerate-sdk` | `sdk_sources.giz`, the module names of `sdk/package.json`. The module sources are not in the compiler: the host appends them to each request (the bundle beside the binary, `BINARY.sdk`). |
 | `imports` | A JSON array of the import and re-export specifiers, in source order, before resolution. |
 
 `imports` parses source declarations with the same lexer, parser and Unicode string decoder. The native driver gives it
@@ -1039,8 +1038,8 @@ Each golden case has an `.expected` file. A golden case is a `.giz` file, a pack
 `.gizgraph` file anywhere under `tests/` ([tests/README](https://github.com/gizai/gizlang/blob/main/tests/README.md)). The `.expected`
 file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 
-`bin/giz test` compiles, links, runs and compares each case. It also runs every example,
-and checks that `sdk_sources.giz` agrees with `sdk/package.json`.
+`bin/giz test` compiles, links, runs and compares each case. It also runs every example.
+
 
 ### Result reuse
 

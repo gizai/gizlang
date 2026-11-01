@@ -64,7 +64,7 @@ Implementation:
    ./conformance ucd
    ```
 
-3. Copy `unicode.giz` to `sdk/core/unicode.giz`. Then run `giz sdk` and bootstrap.
+3. Copy `unicode.giz` to `sdk/core/unicode.giz` and add it to `sdk/package.json`. No compiler change is needed.
 
 ## Conformance
 
