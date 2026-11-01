@@ -1548,7 +1548,8 @@ PostgreSQL protocol v3 over a `System` `Stream`.
 
 ### `gizlang:sqlite`
 
-The same shape as `gizlang:postgres`, over the system SQLite library (`-lsqlite3`).
+The same shape as `gizlang:postgres`, over the system SQLite library. The program does not link it: the first call
+loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015 when the system has none.
 
 - `open(path)` creates the database when it is missing. Use `":memory:"` for a database in
   memory. It returns a `Database`.
@@ -1889,6 +1890,7 @@ large 1000 bytes 266240000 kept 0
 | R012 | Task cancelled. |
 | R013 | Deadlock: a task waits for something that nothing can cause. |
 | R014 | A task or handle used after it ended or closed. |
+| R015 | No library a declaration names (`from "libNAME.so.0 libNAME.dylib"`) is on the system, or none has the function. |
 
 Imported `find` and `sumBy` on a `Vec<T>` also permit `v.find(x => ...)`
 and `v.sumBy(x => ...)`: the lambda parameter has type `T`. Receiver spelling

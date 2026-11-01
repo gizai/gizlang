@@ -293,6 +293,7 @@ static const char *fault_name(int32_t status) {
     case 4:return "assertion failed";case 5:return "shift out of range";case 6:return "console";case 7:return "ensures failed";
     case 9:return "stack exhausted";case 10:return "no variant matched";case 11:return "memory limit";
     case 12:return "task cancelled";case 13:return "deadlock";case 14:return "used after it ended or closed";
+    case 15:return "no library has the declared function";
     default:return "fault";
     }
 }
