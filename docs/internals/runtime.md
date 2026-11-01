@@ -60,7 +60,10 @@ of that CPU (`--emit-freestanding-linux-package`). The C library reaches the ker
 the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>` takes the numbers from it too
 (`tools/cli/bare.giz` `callsHeader`). The process entry keeps the kernel's stack and calls `run()`; the link wraps
 `main` (`--wrap=main`), so the C library sets up the thread, the environment, the standard files and the constructors
-before the program's `main`. Clocks read the vDSO first. Feature checks read CPUID (`format.c`
+before the program's `main`. Clocks read the vDSO first. `dlopen` maps 64-bit shared objects itself (`libc/loader.giz`):
+the link exports the C library in the program's dynamic table, so an object built for the system C library binds
+`libc.so.6` and its kin to it. As in musl, `dlclose` unloads nothing; an object with thread-local storage is refused.
+Feature checks read CPUID (`format.c`
 `gizlang_cpu_supports`), so the link needs no compiler-rt. Such a program links no OpenSSL: `gizlang:tls` runs the
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). A client checks the chain with `gizlang:crypto` `verifyChain` against

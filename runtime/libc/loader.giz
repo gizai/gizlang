@@ -1,0 +1,665 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// dlopen for a static program: maps a 64-bit ELF shared object and the objects it needs, relocates them and runs their
+// constructors. A loaded object's symbols resolve first to the program's, which the link exports in its own dynamic
+// table (tools/cli/build.giz linkLinux), so libc.so.6 and its kin are the program itself. As musl's, dlclose unloads
+// nothing. An object with thread-local storage is refused.
+import {
+    machine_linuxAbi as linuxAbi,
+    machine_load8 as load8,
+    machine_load16 as load16,
+    machine_load32 as load32,
+    machine_load64 as load64,
+    machine_store8 as store8,
+    machine_store64 as store64,
+    machine_copy as copy,
+    machine_fill as fill,
+    machine_call as call
+} from "gizlang:target";
+import * as Linux from "gizlang:linux";
+import {
+    kernel, kernel1, kernel2, kernel3, map, auxiliary, word, machineWord, record, length, put, text, decimal, lock,
+    unlock, roundUp, LOCK_LOADER, TID, PAGE
+} from "core";
+import {environment, secure_getenv} from "stdlib";
+
+// An object's record, one page: the list link, where it is, its dynamic tables, its state and its dependencies.
+const NEXT = 0;
+const BASE = 8; // load address minus link address
+const DYNAMIC = 16;
+const SYMBOLS = 24;
+const STRINGS = 32;
+const GNU_HASH = 40;
+const HASH = 48;
+const VERSIONS = 56;
+const MAP = 64; // the mapping and its size, 0 for the program and the vDSO
+const MAP_SIZE = 72;
+const STAGE = 80; // MAPPED, RELOCATED, READY
+const GLOBAL = 88; // 1 when its symbols are in the global scope
+const MARK = 96; // the walk that last reached it
+const RELRO = 104; // the range made read-only after relocation, and its size
+const RELRO_SIZE = 112;
+const RUNPATH = 120; // its DT_RUNPATH or DT_RPATH text, or 0
+const DEPENDENCIES = 128; // their count
+const PATH = 256; // the file, 1024 bytes
+const NAME = 1280; // the name it was asked by, 256 bytes
+const LIST = 1536; // the dependencies' records, DEPENDENCY_LIMIT words
+const DEPENDENCY_LIMIT = 64;
+const RECORD = PAGE;
+const MAPPED = 0;
+const RELOCATED = 1;
+const READY = 2;
+
+// The loader's pages: the message dlerror gives, a path being built, the search folders, a breadth-first queue of
+// records, then the header and program headers of a file being opened.
+const MESSAGE = 0;
+const BUILT = 512;
+const FOLDERS = 2560;
+const QUEUE = PAGE;
+const QUEUE_LIMIT = 1024;
+const HEADER = 3 * PAGE;
+const PAGES = 4 * PAGE;
+
+let pages: i64 = 0;
+let first: i64 = 0; // the program, then objects in load order
+let failure: i64 = 0; // the message dlerror gives next, or 0
+let walk: i64 = 0;
+let owner: i64 = 0; // the thread in the loader and its depth: constructors may call dlopen
+let depth: i64 = 0;
+
+function w64(at: i64): i64 { return signed(load64(at), 64); }
+function w32(at: i64): i64 { return i64(load32(at)); }
+function set(at: i64, value: i64): void { store64(at, unsigned(value, 64)); }
+
+function enter(): void {
+    const me = w32(record() + TID);
+    if (owner === me) { depth += 1; return; }
+    lock(LOCK_LOADER);
+    owner = me; depth = 1;
+    if (pages === 0) { pages = map(PAGES); }
+}
+function leave(): void {
+    depth -= 1;
+    if (depth === 0) { owner = 0; unlock(LOCK_LOADER); }
+}
+
+/** Sets the message dlerror gives: the object NAME, then WHAT and DETAIL (a text address, or 0). */
+function refuse(name: i64, what: bytes, detail: i64): i64 {
+    let at = text(pages + MESSAGE, name, 200);
+    at = put(at, what);
+    if (detail !== 0) { at = text(at, detail, 200); }
+    store8(at, 0u);
+    failure = pages + MESSAGE;
+    return 0;
+}
+function sameText(a: i64, b: i64): bool {
+    let at = 0;
+    while (load8(a + at) === load8(b + at)) {
+        if (load8(a + at) === 0u) { return true; }
+        at += 1;
+    }
+    return false;
+}
+function startsWith(address: i64, prefix: bytes): bool {
+    for (let index = 0; index < len(prefix); index += 1) {
+        if (load8(address + index) !== u64(prefix[index])) { return false; }
+    }
+    return true;
+}
+/** The text after the last slash of the text at ADDRESS. */
+function baseName(address: i64): i64 {
+    let last = address;
+    for (let at = address; load8(at) !== 0u; at += 1) { if (load8(at) === 47u) { last = at + 1; } }
+    return last;
+}
+
+// Symbols.
+/** The GNU hash of the text at NAME. */
+function gnuHash(name: i64): u64 {
+    let hash = 5381u;
+    for (let at = name; load8(at) !== 0u; at += 1) { hash = (hash * 33u + load8(at)) & 0xffffffffu; }
+    return hash;
+}
+/** The address of the ELF64 symbol at SYMBOL of OBJECT: its value moved by the load, an absolute one as it is, an
+ * indirect function's by calling its resolver. */
+function addressOf(object: i64, symbol: i64): i64 {
+    const kind = i64(load8(symbol + 4)) & 15;
+    const value = w64(symbol + 8);
+    let address = i64(load16(symbol + 6)) === 0xfff1 ? value : w64(object + BASE) + value;
+    if (kind === 10) { address = call(unsigned(address, 64), 0, 0, 0, 0, 0, 0); }
+    return address;
+}
+/** Whether symbol INDEX of OBJECT is a definition another object may bind to. */
+function exported(object: i64, index: i64): bool {
+    const symbol = w64(object + SYMBOLS) + index * 24;
+    if (i64(load16(symbol + 6)) === 0 || (i64(load8(symbol + 4)) >> 4) === 0) { return false; }
+    const versions = w64(object + VERSIONS);
+    if (versions === 0) { return true; }
+    // A hidden version (bit 15) is an old one that only a versioned reference reaches; 0 is a local symbol.
+    const version = i64(load16(versions + index * 2));
+    return version !== 0 && (version & 0x8000) === 0;
+}
+/** The address OBJECT defines for the text at NAME, whose GNU hash is HASH, or 0. */
+function find(object: i64, name: i64, hash: u64): i64 {
+    const symbols = w64(object + SYMBOLS); const strings = w64(object + STRINGS);
+    const gnu = w64(object + GNU_HASH);
+    if (gnu !== 0) {
+        const buckets = load32(gnu); const offset = w32(gnu + 4); const words = load32(gnu + 8);
+        const shift = load32(gnu + 12);
+        const bloom = gnu + 16; const table = bloom + i64(words) * 8; const chains = table + i64(buckets) * 4;
+        const filter = load64(bloom + i64((hash >> 6u) % words) * 8);
+        if (((filter >> (hash & 63u)) & 1u) === 0u || ((filter >> ((hash >> shift) & 63u)) & 1u) === 0u) { return 0; }
+        let index = w32(table + i64(hash % buckets) * 4);
+        if (index < offset || index === 0) { return 0; }
+        while (true) {
+            const other = load32(chains + (index - offset) * 4);
+            if ((other | 1u) === (hash | 1u) && exported(object, index)) {
+                const symbol = symbols + index * 24;
+                if (sameText(strings + w32(symbol), name)) { return addressOf(object, symbol); }
+            }
+            if ((other & 1u) !== 0u) { return 0; }
+            index += 1;
+        }
+    }
+    // DT_HASH (the vDSO of some CPUs): its second word counts the symbols.
+    const old = w64(object + HASH);
+    if (old === 0) { return 0; }
+    for (let index = 1; index < w32(old + 4); index += 1) {
+        const symbol = symbols + index * 24;
+        if (exported(object, index) && sameText(strings + w32(symbol), name)) { return addressOf(object, symbol); }
+    }
+    return 0;
+}
+
+// Dynamic tables.
+const DT_NEEDED = 1;
+const DT_PLTRELSZ = 2;
+const DT_HASH = 4;
+const DT_STRTAB = 5;
+const DT_SYMTAB = 6;
+const DT_RELA = 7;
+const DT_RELASZ = 8;
+const DT_INIT = 12;
+const DT_RPATH = 15;
+const DT_REL = 17;
+const DT_TEXTREL = 22;
+const DT_JMPREL = 23;
+const DT_INIT_ARRAY = 25;
+const DT_INIT_ARRAYSZ = 27;
+const DT_RUNPATH = 29;
+const DT_FLAGS = 30;
+const DT_RELRSZ = 35;
+const DT_RELR = 36;
+const DT_GNU_HASH = 0x6ffffef5;
+const DT_VERSYM = 0x6ffffff0;
+
+/** The value of the first TAG among OBJECT's dynamic entries, or 0. */
+function entry(object: i64, tag: i64): i64 {
+    for (let at = w64(object + DYNAMIC); load64(at) !== 0u; at += 16) {
+        if (w64(at) === tag) { return w64(at + 8); }
+    }
+    return 0;
+}
+/** OBJECT's entry for TAG as an address in memory, or 0. */
+function place(object: i64, tag: i64): i64 {
+    const value = entry(object, tag);
+    return value === 0 ? 0 : w64(object + BASE) + value;
+}
+/** Fills OBJECT's tables from its dynamic entries, at DYNAMIC. */
+function describe(object: i64): void {
+    set(object + SYMBOLS, place(object, DT_SYMTAB));
+    set(object + STRINGS, place(object, DT_STRTAB));
+    set(object + GNU_HASH, place(object, DT_GNU_HASH));
+    set(object + HASH, place(object, DT_HASH));
+    set(object + VERSIONS, place(object, DT_VERSYM));
+    let path = entry(object, DT_RUNPATH);
+    if (path === 0) { path = entry(object, DT_RPATH); }
+    set(object + RUNPATH, path === 0 ? 0 : w64(object + STRINGS) + path);
+}
+/** A record for an image already in memory, whose program headers are COUNT at HEADERS and whose load address minus
+ * link address is BIAS. */
+function image(headers: i64, count: i64, bias: i64): i64 {
+    const object = map(RECORD);
+    if (object === 0) { return 0; }
+    set(object + BASE, bias);
+    for (let index = 0; index < count; index += 1) {
+        const header = headers + index * 56;
+        if (w32(header) === Linux.PT_DYNAMIC) { set(object + DYNAMIC, bias + w64(header + 16)); }
+    }
+    if (w64(object + DYNAMIC) !== 0) { describe(object); }
+    set(object + STAGE, READY);
+    set(object + GLOBAL, 1);
+    return object;
+}
+
+/** The address of the vDSO's function NAME, or 0. The kernel maps the vDSO at AT_SYSINFO_EHDR. */
+export function vdsoFunction(name: bytes): i64 {
+    const at = auxiliary(Linux.AT_SYSINFO_EHDR);
+    if (at === 0 || Linux.wordBytes(linuxAbi()) !== 8) { return 0; }
+    const headers = at + w64(at + 32); const count = i64(load16(at + 56));
+    let bias = -1;
+    for (let index = 0; index < count && bias < 0; index += 1) {
+        const header = headers + index * 56;
+        if (w32(header) === Linux.PT_LOAD) { bias = at + w64(header + 8) - w64(header + 16); }
+    }
+    if (bias < 0) { return 0; }
+    enter();
+    const object = image(headers, count, bias);
+    let found = 0;
+    if (object !== 0 && w64(object + DYNAMIC) !== 0) {
+        const wanted = put(pages + BUILT, name);
+        store8(wanted, 0u);
+        found = find(object, pages + BUILT, gnuHash(pages + BUILT));
+    }
+    if (object !== 0) { kernel2(Linux.MUNMAP, object, RECORD); }
+    leave();
+    return found;
+}
+
+/** The program's record: its own dynamic table holds the C library and the runtime that it exports. */
+function program(): i64 {
+    if (first !== 0) { return first; }
+    const headers = auxiliary(Linux.AT_PHDR); const count = auxiliary(Linux.AT_PHNUM);
+    let bias = 0;
+    for (let index = 0; index < count; index += 1) {
+        const header = headers + index * 56;
+        if (w32(header) === 6) { bias = headers - w64(header + 16); }
+    }
+    first = image(headers, count, bias);
+    return first;
+}
+
+// Symbol scopes.
+/** OBJECT's address for NAME: the global scope (the program and objects opened RTLD_GLOBAL, in load order) when
+ * GLOBALS, then OBJECT and its dependencies, breadth first. 0 when none defines it. */
+function lookup(object: i64, name: i64, globals: bool): i64 {
+    const hash = gnuHash(name);
+    if (globals) {
+        for (let at = first; at !== 0; at = w64(at + NEXT)) {
+            if (w64(at + GLOBAL) !== 0) {
+                const found = find(at, name, hash);
+                if (found !== 0) { return found; }
+            }
+        }
+    }
+    walk += 1;
+    const queue = pages + QUEUE;
+    let head = 0; let tail = 1;
+    set(queue, object); set(object + MARK, walk);
+    while (head < tail) {
+        const at = w64(queue + head * 8); head += 1;
+        if (!globals || w64(at + GLOBAL) === 0) {
+            const found = find(at, name, hash);
+            if (found !== 0) { return found; }
+        }
+        for (let index = 0; index < w64(at + DEPENDENCIES); index += 1) {
+            const next = w64(at + LIST + index * 8);
+            if (w64(next + MARK) !== walk && tail < QUEUE_LIMIT) {
+                set(next + MARK, walk); set(queue + tail * 8, next); tail += 1;
+            }
+        }
+    }
+    return 0;
+}
+/** Puts OBJECT and its dependencies in the global scope. */
+function publish(object: i64): void {
+    if (w64(object + GLOBAL) !== 0) { return; }
+    set(object + GLOBAL, 1);
+    for (let index = 0; index < w64(object + DEPENDENCIES); index += 1) { publish(w64(object + LIST + index * 8)); }
+}
+
+// Finding and mapping files.
+const O_CLOEXEC = 0x80000;
+const AT_FDCWD = -100;
+const MAP_PRIVATE = 2;
+const MAP_FIXED = 0x10;
+
+/** Opens the file at PATH when it is a shared object of this CPU, with its header and program headers at HEADER:
+ * the file, or -1. */
+function candidate(path: i64): i64 {
+    const fd = kernel(Linux.OPENAT, AT_FDCWD, path, O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) { return -1; }
+    const header = pages + HEADER;
+    // ELF64 little-endian: class 2 and data 1 at 4 and 5, type 3 (shared) at 16, the machine at 18, the program
+    // headers' offset at 32, their size and count at 54 and 56.
+    if (
+        kernel(Linux.PREAD64, fd, header, 64, 0, 0, 0) === 64
+            && load32(header) === 0x464c457fu
+            && load8(header + 4) === 2u
+            && load8(header + 5) === 1u && i64(load16(header + 16)) === 3
+            && i64(load16(header + 18)) === Linux.elfMachine(linuxAbi()) && i64(load16(header + 54)) === 56
+            && i64(load16(header + 56)) * 56 <= PAGE - 64
+    ) {
+        const size = i64(load16(header + 56)) * 56;
+        if (kernel(Linux.PREAD64, fd, header + 64, size, w64(header + 32), 0, 0) === size) { return fd; }
+    }
+    kernel1(Linux.CLOSE, fd);
+    return -1;
+}
+/** Tries each folder of the colon-separated text at LIST for NAME; $ORIGIN is the folder of the file at ORIGIN.
+ * The file, with its path at BUILT, or -1. */
+function search(list: i64, name: i64, origin: i64): i64 {
+    let at = list;
+    while (list !== 0 && load8(at) !== 0u) {
+        let end = at;
+        while (load8(end) !== 0u && load8(end) !== 58u) { end += 1; }
+        if (end > at) {
+            let out = pages + BUILT;
+            let from = at;
+            if (origin !== 0 && startsWith(at, b"$ORIGIN")) {
+                const folder = baseName(origin) - 1;
+                if (folder > origin) { copy(out, origin, folder - origin); out += folder - origin; }
+                from = at + 7;
+            }
+            if (end - from + (out - pages - BUILT) + length(name) < 2000) {
+                copy(out, from, end - from); out += end - from;
+                store8(out, 47u); out = text(out + 1, name, 255); store8(out, 0u);
+                const fd = candidate(pages + BUILT);
+                if (fd >= 0) { return fd; }
+            }
+        }
+        at = load8(end) === 0u ? end : end + 1;
+    }
+    return -1;
+}
+/** Writes at AT the folders a name without a slash is looked for in last, as other C libraries search them on this
+ * CPU, ending in NUL. The C library builds no Gizlang values: each piece is put in place. */
+function systemFolders(at: i64): void {
+    const abi = linuxAbi();
+    const triple = abi === Linux.AARCH64 ? b"aarch64-linux-gnu" : abi === Linux.RISCV64 ? b"riscv64-linux-gnu"
+    : b"x86_64-linux-gnu";
+    let end = put(put(at, b"/lib/"), triple);
+    end = put(put(end, b":/usr/lib/"), triple);
+    end = put(put(end, b":/lib64:/usr/lib64:/lib:/usr/lib:/usr/local/lib/"), triple);
+    store8(put(end, b":/usr/local/lib"), 0u);
+}
+/** Opens NAME for an object that REQUESTER needs (0 for dlopen): a path as it is, else by LD_LIBRARY_PATH,
+ * REQUESTER's run path, then the system folders. The file, with its path at BUILT, or -1. */
+function open(name: i64, requester: i64): i64 {
+    for (let at = name; load8(at) !== 0u; at += 1) {
+        if (load8(at) === 47u) {
+            if (length(name) >= 1000) { return -1; }
+            const fd = candidate(name);
+            if (fd >= 0) { store8(text(pages + BUILT, name, 1000), 0u); }
+            return fd;
+        }
+    }
+    store8(put(pages + FOLDERS, b"LD_LIBRARY_PATH"), 0u);
+    let fd = search(secure_getenv(pages + FOLDERS), name, 0);
+    if (fd < 0 && requester !== 0) { fd = search(w64(requester + RUNPATH), name, requester + PATH); }
+    if (fd < 0) {
+        systemFolders(pages + FOLDERS);
+        fd = search(pages + FOLDERS, name, 0);
+    }
+    return fd;
+}
+/** Maps the loadable segments of the open file FD, whose headers are at HEADER, into OBJECT. */
+function mapSegments(fd: i64, object: i64): bool {
+    const header = pages + HEADER; const count = i64(load16(header + 56)); const headers = header + 64;
+    const page = PAGE;
+    let low = -1; let high = 0;
+    for (let index = 0; index < count; index += 1) {
+        const segment = headers + index * 56;
+        const type = w32(segment);
+        if (type === Linux.PT_TLS) {
+            return refuse(object + NAME, b": thread-local storage is not supported", 0) !== 0;
+        }
+        if (type === Linux.PT_LOAD) {
+            const start = w64(segment + 16) & ~(page - 1);
+            const end = roundUp(w64(segment + 16) + w64(segment + 40), page);
+            if (low < 0 || start < low) { low = start; }
+            if (end > high) { high = end; }
+        }
+    }
+    if (low < 0) { return refuse(object + NAME, b": no loadable segment", 0) !== 0; }
+    const flags = Linux.mapAnonymous(linuxAbi());
+    const room = kernel(Linux.MMAP, 0, high - low, 0, flags, -1, 0);
+    if (room < 0 && room > -4096) { return refuse(object + NAME, b": out of memory", 0) !== 0; }
+    const bias = room - low;
+    set(object + BASE, bias); set(object + MAP, room); set(object + MAP_SIZE, high - low);
+    for (let index = 0; index < count; index += 1) {
+        const segment = headers + index * 56;
+        const type = w32(segment); const bits = w32(segment + 4);
+        const address = bias + w64(segment + 16); const fileSize = w64(segment + 32); const size = w64(segment + 40);
+        if (type === Linux.PT_DYNAMIC) { set(object + DYNAMIC, address); }
+        if (type === 0x6474e552) {
+            const start = address & ~(page - 1);
+            set(object + RELRO, start); set(object + RELRO_SIZE, ((address + size) & ~(page - 1)) - start);
+        }
+        if (type !== Linux.PT_LOAD) { continue; }
+        // ELF segment flags are X 1, W 2, R 4; mmap's protections are R 1, W 2, X 4.
+        const protection = ((bits & 4) !== 0 ? 1 : 0) | (bits & 2) | ((bits & 1) !== 0 ? 4 : 0);
+        const start = address & ~(page - 1);
+        let filled = start;
+        if (fileSize > 0) {
+            filled = roundUp(address + fileSize, page);
+            const offset = w64(segment + 8) & ~(page - 1);
+            const done = kernel(Linux.MMAP, start, filled - start, protection, MAP_PRIVATE | MAP_FIXED, fd, offset);
+            if (done < 0 && done > -4096) { return refuse(object + NAME, b": cannot map a segment", 0) !== 0; }
+            // The rest of the last file page is the start of the segment's zeroed part.
+            if (size > fileSize && (protection & 2) !== 0) {
+                const zero = address + fileSize; const stop = address + size < filled ? address + size : filled;
+                if (stop > zero) { fill(zero, 0u, stop - zero); }
+            }
+        }
+        const end = roundUp(address + size, page);
+        if (end > filled) {
+            const done = kernel(Linux.MMAP, filled, end - filled, protection, flags | MAP_FIXED, -1, 0);
+            if (done < 0 && done > -4096) { return refuse(object + NAME, b": out of memory", 0) !== 0; }
+        }
+    }
+    if (w64(object + DYNAMIC) === 0) { return refuse(object + NAME, b": not a dynamic object", 0) !== 0; }
+    return true;
+}
+
+// Relocation.
+const NONE = 0;
+const SYMBOL = 1;
+const RELATIVE = 2;
+const INDIRECT = 3;
+/** What relocation TYPE of this CPU writes: S + A, B + A, the result of the resolver at B + A, or nothing. -1 for
+ * one this loader does not apply. */
+function relocationKind(type: i64): i64 {
+    const abi = linuxAbi();
+    if (type === 0) { return NONE; }
+    if (abi === Linux.X86_64) {
+        return type === 1 || type === 6 || type === 7 ? SYMBOL : type === 8 ? RELATIVE : type === 37 ? INDIRECT : -1;
+    }
+    if (abi === Linux.AARCH64) {
+        return type === 257 || type === 1025 || type === 1026 ? SYMBOL : type === 1027 ? RELATIVE : type === 1032
+        ? INDIRECT: -1;
+    }
+    if (abi === Linux.RISCV64) {
+        return type === 2 || type === 5 ? SYMBOL : type === 3 ? RELATIVE : type === 58 ? INDIRECT : -1;
+    }
+    return -1;
+}
+/** The address symbol INDEX of OBJECT binds to: 0 for a missing weak one, -1 (and the message) for a missing one. */
+function bind(object: i64, index: i64): i64 {
+    if (index === 0) { return 0; }
+    const symbol = w64(object + SYMBOLS) + index * 24;
+    const binding = i64(load8(symbol + 4)) >> 4;
+    if (binding === 0) { return addressOf(object, symbol); }
+    const name = w64(object + STRINGS) + w32(symbol);
+    const found = lookup(object, name, true);
+    if (found !== 0) { return found; }
+    if (binding === 2) { return 0; }
+    refuse(object + NAME, b": undefined symbol: ", name);
+    return -1;
+}
+/** Applies the RELA table at TABLE, of SIZE bytes, to OBJECT. */
+function applyTable(object: i64, table: i64, size: i64): bool {
+    const base = w64(object + BASE);
+    for (let at = table; at < table + size; at += 24) {
+        const target = base + w64(at); const info = load64(at + 8); const addend = w64(at + 16);
+        const type = i64(info & 0xffffffffu);
+        const kind = relocationKind(type);
+        if (kind === RELATIVE) {
+            set(target, base + addend);
+        } else if (kind === SYMBOL) {
+            const value = bind(object, i64(info >> 32u));
+            if (value === -1) { return false; }
+            set(target, value + addend);
+        } else if (kind === INDIRECT) {
+            set(target, call(unsigned(base + addend, 64), 0, 0, 0, 0, 0, 0));
+        } else if (kind !== NONE) {
+            store8(decimal(pages + BUILT, unsigned(type, 64)), 0u);
+            refuse(object + NAME, b": unsupported relocation ", pages + BUILT);
+            return false;
+        }
+    }
+    return true;
+}
+/** Applies OBJECT's packed relative relocations (DT_RELR): an even word is an address, an odd one a bitmap of the 63
+ * words after the last. */
+function applyPacked(object: i64, table: i64, size: i64): void {
+    const base = w64(object + BASE);
+    let next = 0;
+    for (let at = table; at < table + size; at += 8) {
+        const value = load64(at);
+        if ((value & 1u) === 0u) {
+            const where = base + signed(value, 64);
+            set(where, w64(where) + base);
+            next = where + 8;
+        } else {
+            let bits = value >> 1u;
+            for (let where = next; bits !== 0u; where += 8) {
+                if ((bits & 1u) !== 0u) { set(where, w64(where) + base); }
+                bits = bits >> 1u;
+            }
+            next += 63 * 8;
+        }
+    }
+}
+function relocate(object: i64): bool {
+    if (entry(object, DT_REL) !== 0 || entry(object, DT_TEXTREL) !== 0 || (entry(object, DT_FLAGS) & 4) !== 0) {
+        return refuse(object + NAME, b": REL or text relocations are not supported", 0) !== 0;
+    }
+    applyPacked(object, place(object, DT_RELR), entry(object, DT_RELRSZ));
+    if (!applyTable(object, place(object, DT_RELA), entry(object, DT_RELASZ))) { return false; }
+    if (!applyTable(object, place(object, DT_JMPREL), entry(object, DT_PLTRELSZ))) { return false; }
+    if (w64(object + RELRO_SIZE) > 0) {
+        kernel3(Linux.MPROTECT, w64(object + RELRO), w64(object + RELRO_SIZE), Linux.PROT_READ);
+    }
+    set(object + STAGE, RELOCATED);
+    return true;
+}
+/** Runs OBJECT's constructors after its dependencies', with argc, argv and the environment as other loaders do. */
+function initialize(object: i64): void {
+    if (w64(object + STAGE) !== RELOCATED) { return; }
+    set(object + STAGE, READY);
+    for (let index = 0; index < w64(object + DEPENDENCIES); index += 1) { initialize(w64(object + LIST + index * 8)); }
+    const top = word(0); const argc = machineWord(top); const argv = top + 8;
+    const init = place(object, DT_INIT);
+    if (init !== 0) { call(unsigned(init, 64), argc, argv, environment(), 0, 0, 0); }
+    const array = place(object, DT_INIT_ARRAY);
+    for (let at = array; array !== 0 && at < array + entry(object, DT_INIT_ARRAYSZ); at += 8) {
+        call(load64(at), argc, argv, environment(), 0, 0, 0);
+    }
+}
+
+// Loading.
+/** Whether NAME is one of the C libraries the program holds itself. */
+function provided(name: i64): bool {
+    const at = baseName(name);
+    return startsWith(at, b"libc.so") || startsWith(at, b"libm.so") || startsWith(at, b"libpthread.so")
+        || startsWith(at, b"libdl.so") || startsWith(at, b"librt.so") || startsWith(at, b"libutil.so")
+        || startsWith(at, b"ld-linux");
+}
+/** The last record of the list. */
+function last(): i64 {
+    let at = first;
+    while (w64(at + NEXT) !== 0) { at = w64(at + NEXT); }
+    return at;
+}
+/** The record of NAME, which REQUESTER needs (0 for dlopen), mapped with the objects it needs; 0 and the message
+ * when it cannot be. */
+function load(name: i64, requester: i64): i64 {
+    if (provided(name)) { return first; }
+    for (let at = w64(first + NEXT); at !== 0; at = w64(at + NEXT)) {
+        if (sameText(at + NAME, name)) { return at; }
+    }
+    const fd = open(name, requester);
+    if (fd < 0) { return refuse(name, b": cannot open shared object file", 0); }
+    for (let at = w64(first + NEXT); at !== 0; at = w64(at + NEXT)) {
+        if (sameText(at + PATH, pages + BUILT)) { kernel1(Linux.CLOSE, fd); return at; }
+    }
+    const object = map(RECORD);
+    if (object === 0) { kernel1(Linux.CLOSE, fd); return refuse(name, b": out of memory", 0); }
+    store8(text(object + PATH, pages + BUILT, 1000), 0u);
+    store8(text(object + NAME, name, 255), 0u);
+    set(last() + NEXT, object);
+    const mapped = mapSegments(fd, object);
+    kernel1(Linux.CLOSE, fd);
+    if (!mapped) { return 0; }
+    describe(object);
+    if (w64(object + SYMBOLS) === 0 || w64(object + STRINGS) === 0 || w64(object + GNU_HASH) === 0) {
+        return refuse(name, b": no GNU symbol hash table", 0);
+    }
+    for (let at = w64(object + DYNAMIC); load64(at) !== 0u; at += 16) {
+        if (w64(at) !== DT_NEEDED) { continue; }
+        const needed = load(w64(object + STRINGS) + w64(at + 8), object);
+        if (needed === 0) { return 0; }
+        const count = w64(object + DEPENDENCIES);
+        if (count === DEPENDENCY_LIMIT) { return refuse(name, b": too many dependencies", 0); }
+        set(object + LIST + count * 8, needed); set(object + DEPENDENCIES, count + 1);
+    }
+    return object;
+}
+/** Unmaps the objects after KEPT, a load that failed. */
+function forget(kept: i64): void {
+    let at = w64(kept + NEXT);
+    set(kept + NEXT, 0);
+    while (at !== 0) {
+        const next = w64(at + NEXT);
+        if (w64(at + MAP) !== 0) { kernel2(Linux.MUNMAP, w64(at + MAP), w64(at + MAP_SIZE)); }
+        kernel2(Linux.MUNMAP, at, RECORD);
+        at = next;
+    }
+}
+
+const RTLD_NOLOAD = 4;
+const RTLD_GLOBAL = 0x100;
+export function dlopen(path: i64, flags: i32): i64 {
+    enter();
+    if (pages === 0 || program() === 0) { leave(); return 0; }
+    if (path === 0) { leave(); return first; }
+    const kept = last();
+    let object = 0;
+    if ((flags & RTLD_NOLOAD) !== 0) {
+        for (let at = w64(first + NEXT); at !== 0 && object === 0; at = w64(at + NEXT)) {
+            if (sameText(at + NAME, path) || sameText(at + PATH, path)) { object = at; }
+        }
+    } else {
+        object = load(path, 0);
+        for (let at = w64(kept + NEXT); object !== 0 && at !== 0; at = w64(at + NEXT)) {
+            if (!relocate(at)) { object = 0; }
+        }
+        if (object === 0) { forget(kept); }
+    }
+    if (object !== 0) {
+        if ((flags & RTLD_GLOBAL) !== 0) { publish(object); }
+        initialize(object);
+    }
+    leave();
+    return object;
+}
+export function dlsym(library: i64, name: i64): i64 {
+    enter();
+    if (pages === 0 || program() === 0) { leave(); return 0; }
+    // RTLD_DEFAULT (0), RTLD_NEXT (-1) and the program's handle search the global scope.
+    const global = library === 0 || library === -1 || library === first;
+    const found = lookup(global ? first : library, name, global);
+    if (found === 0) { refuse((global ? first : library) + NAME, b": undefined symbol: ", name); }
+    leave();
+    return found;
+}
+export function dlclose(library: i64): i32 { return 0; }
+export function dlerror(): i64 {
+    const message = failure;
+    failure = 0;
+    return message;
+}
+/** Objects call it from their destructors to run their atexit handlers early; nothing is unloaded, so they run at exit. */
+export function __cxa_finalize(object: i64): void {}
