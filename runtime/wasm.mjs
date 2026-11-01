@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a
-// wasm64 Gizlang program and grants it one import, gizlang.write, which
-// reaches only the console it is given.
+// The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a wasm64 Gizlang program and grants it the
+// console it is given (gizlang.write), the clock, random bytes and the end of the run.
 //   const program = await instantiate(bytes);  // or a compiled WebAssembly.Module (Workers)
 //   program.call("act", input)  // an `export function act(input: bytes): bytes`
 //   program.main()              // a process main's exit status
@@ -11,13 +10,23 @@
 export async function instantiate(code, console = lines()) {
     let memory;
     const write = (stream, address, length) => console.write(stream, new Uint8Array(memory.buffer, Number(address), Number(length)).slice());
+    const clock = () => BigInt(Date.now());
+    // getRandomValues fills at most 65536 bytes per call.
+    const random = (address, length) => {
+        for (let at = 0; at < Number(length); at += 65536) {
+            crypto.getRandomValues(new Uint8Array(memory.buffer, Number(address) + at, Math.min(65536, Number(length) - at)));
+        }
+        return 0n;
+    };
+    // System.exit ends the run: main returns its code, and a host call throws it.
+    const quit = (code) => { throw new Exit(code); };
     // Bytes give {module, instance}; a Module (an edge host compiles it at deploy) gives the Instance.
-    const made = await WebAssembly.instantiate(code, { gizlang: { write } });
+    const made = await WebAssembly.instantiate(code, { gizlang: { write, clock, random, quit } });
     const instance = made instanceof WebAssembly.Instance ? made : made.instance;
     memory = instance.exports.memory;
     const x = instance.exports;
     return {
-        main: () => x.main(0, 0n),
+        main() { try { return x.main(0, 0n); } catch (error) { if (error instanceof Exit) return error.code; throw error; } },
         /** INPUT (a Uint8Array) to the export NAME; its result bytes, or an
          * Error naming the fault as the native runtime prints it. */
         call(name, input = new Uint8Array(0)) {
@@ -36,6 +45,8 @@ export async function instantiate(code, console = lines()) {
         },
     };
 }
+/** System.exit's code, thrown out of the module. */
+class Exit extends Error { constructor(code) { super(`exit ${code}`); this.code = code; } }
 /** A console that prints whole lines with console.log (a browser's). */
 function lines() {
     const pending = ["", "", ""], decoder = new TextDecoder();

@@ -15,6 +15,14 @@ int64_t gizlang_entry_memory(int64_t size);
 /* Host: the process's arguments after the program's name, each NUL-terminated. */
 int64_t gizlang_entry_arguments(void);
 int64_t gizlang_entry_argument(int64_t index);
+/* Host: the wall clock in milliseconds since 1970-01-01 UTC. */
+int64_t gizlang_entry_clock(void);
+/* Host: fills LENGTH bytes at ADDRESS with random bytes: 0, or a negative error. */
+int64_t gizlang_entry_random(int64_t address, int64_t length);
+/* Host: the address of environment entry INDEX (NAME=VALUE, NUL-terminated), or 0 past the last. */
+int64_t gizlang_entry_environment(int64_t index);
+/* Host: ends the process with CODE. */
+void gizlang_entry_quit(int64_t code);
 /* Linux host: the value of TYPE in the kernel's auxiliary vector, 0 when it has none. */
 int64_t gizlang_entry_auxiliary(int64_t type);
 
