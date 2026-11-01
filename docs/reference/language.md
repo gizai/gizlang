@@ -807,7 +807,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | --- | --- |
 | `sha256`, `sha512` | SHA-256 and SHA-512. |
 | `newSha256`, `newSha512` | Incremental hashes with `update` and a `digest` that does not consume the state. |
-| `hmacSha256`, `hmacSha512`, `hmacSha1`, `hkdfSha256` | HMAC and HKDF. `hmacSha1` is for protocols that name it (TOTP). |
+| `hmacSha256`, `hmacSha384`, `hmacSha512`, `hmacSha1`, `hkdfSha256` | HMAC and HKDF. `hmacSha1` is for protocols that name it (TOTP). |
 | `blake2b(data, length)` | BLAKE2b (RFC 7693), 1 to 64 bytes, unkeyed. |
 | `argon2id(password, salt, passes, memoryKib, lanes, length, secret, data)` | Argon2id (RFC 9106) for stored passwords. `pbkdf2Sha256` and `bcrypt` read older hashes. |
 | `equal` | Constant-time byte comparison. |
