@@ -973,18 +973,23 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
     return start(status,context,handle,settings,NULL,lazy,1);
 }
 #else
-/* A static program has no OpenSSL (runtime/libc). Its client is the Gizlang TLS 1.3 engine of sdk/net/tls.giz, which
- * these entries reach by name (compiler/native_module.giz runtimeEntry); servers, sessions and QUIC are not supported
- * there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no Gizlang call. */
+/* A static program has no OpenSSL (runtime/libc). Its client and server are the Gizlang TLS 1.3 engines of
+ * sdk/net/tls.giz, which these entries reach by name (compiler/native_module.giz runtimeEntry); sessions, server name
+ * aliases, OCSP and QUIC are not supported there yet. The layer keeps the plaintext a read has not taken, so `pending`
+ * needs no Gizlang call. */
 #include <fcntl.h>
 int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
                           int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random);
+int64_t gizlang_tls_accept(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
+                           int64_t key_length, int64_t random);
+int64_t gizlang_tls_check(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
+                          int64_t key_length);
 int64_t gizlang_tls_output(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_feed(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_plain(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
-enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, MOST_ROOTS_BYTES = 4 << 20 };
+enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536 };
 typedef struct Engine {
     int64_t id;
     struct Gizlang_WorldServices *world;  /* the World whose table holds the engine */
@@ -992,15 +997,15 @@ typedef struct Engine {
     int64_t ended;                        /* ENGINE_ENDED or a failure code once the engine stopped */
     struct Engine *next;                  /* in `released` */
 } Engine;
-/* Engines whose streams ended. A release has no context to call Gizlang, so the next client of the same World frees
- * their slots. */
+/* Engines whose streams ended. A release has no context to call Gizlang, so the next engine of the same World frees
+ * their slots. The lock also guards the credentials below. */
 static Engine *released;
-static uv_mutex_t released_lock;
+static uv_mutex_t engines_lock;
 static uv_once_t engines_once = UV_ONCE_INIT;
 /* The system's roots, read once per process: Gizlang parses them once per World. */
 static char *system_roots; static int64_t system_roots_length;
 static void engines_init(void) {
-    uv_mutex_init(&released_lock);
+    uv_mutex_init(&engines_lock);
     int fd = open("/etc/ssl/certs/ca-certificates.crt", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     char *data = malloc(MOST_ROOTS_BYTES); int64_t length = 0;
@@ -1081,7 +1086,7 @@ static void engine_finish(int32_t *status, Gizlang_Context *context, void *state
 static void engine_release(void *state) {
     Engine *engine = state;
     free(engine->plain); engine->plain = NULL;
-    uv_mutex_lock(&released_lock); engine->next = released; released = engine; uv_mutex_unlock(&released_lock);
+    uv_mutex_lock(&engines_lock); engine->next = released; released = engine; uv_mutex_unlock(&engines_lock);
 }
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
 static const char *engine_describe(int64_t code) {
@@ -1107,37 +1112,26 @@ static const Gizlang_StreamLayer engine_layer = {
 int64_t gizlang_tls_authority(int32_t *status, Gizlang_Context *context, int64_t address, int64_t length) {
     (void)status; (void)context; (void)address; (void)length; return UV_ENOTSUP;
 }
-int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
-                           int64_t authority, int64_t authority_length) {
-    uv_once(&engines_once, engines_init);
-    /* Free the slots of this World's ended engines. */
-    uv_mutex_lock(&released_lock);
+/* Frees the slots of this World's ended engines. */
+static void engines_drain(int32_t *status, Gizlang_Context *context) {
+    uv_mutex_lock(&engines_lock);
     Engine **link = &released, *mine = NULL;
     while (*link) {
         Engine *at = *link;
         if (at->world == context->world_services) { *link = at->next; at->next = mine; mine = at; } else link = &at->next;
     }
-    uv_mutex_unlock(&released_lock);
+    uv_mutex_unlock(&engines_lock);
     while (mine) {
         Engine *next = mine->next;
-        gizlang_tls_end(status, context, mine->id, 0); free(mine);
-        if (*status) return 0;
+        if (!*status) gizlang_tls_end(status, context, mine->id, 0);
+        free(mine);
         mine = next;
     }
-    uint8_t random[64];
-    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
-    if (error) return error;
-    uv_timeval64_t now;
-    error = uv_gettimeofday(&now);
-    if (error) return error;
-    Engine *engine = calloc(1, sizeof *engine);
-    if (!engine) return UV_ENOMEM;
-    engine->world = context->world_services;
-    engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
-                                   (int64_t)(uintptr_t)system_roots, system_roots_length,
-                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random);
-    if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
-    int64_t progress = engine_flush(status, context, engine, handle);
+}
+/* Runs the handshake of ENGINE over HANDLE and installs the layer: 0 or a negative code. A lazy server's handshake runs
+ * in its first read instead. */
+static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t handle, Engine *engine, int64_t lazy) {
+    int64_t progress = lazy ? ENGINE_OPEN : engine_flush(status, context, engine, handle);
     char chunk[CHUNK];
     while (!*status && progress == 0) {
         int64_t count = gizlang_stream_receive(status, context, handle, chunk, CHUNK);
@@ -1151,6 +1145,26 @@ int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t ha
         return *status ? 0 : progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
     }
     return 0;
+}
+int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
+                           int64_t authority, int64_t authority_length) {
+    uv_once(&engines_once, engines_init);
+    engines_drain(status, context);
+    if (*status) return 0;
+    uint8_t random[64];
+    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
+    if (error) return error;
+    uv_timeval64_t now;
+    error = uv_gettimeofday(&now);
+    if (error) return error;
+    Engine *engine = calloc(1, sizeof *engine);
+    if (!engine) return UV_ENOMEM;
+    engine->world = context->world_services;
+    engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
+                                   (int64_t)(uintptr_t)system_roots, system_roots_length,
+                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random);
+    if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
+    return engine_start(status, context, handle, engine, 0);
 }
 int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
                                      int64_t authority, int64_t authority_length) {
@@ -1169,12 +1183,74 @@ void gizlang_tls_ocsp_request(int32_t *status, Gizlang_Context *context, int64_t
 int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length) {
     (void)status; (void)context; (void)credentials; (void)address; (void)length; return UV_ENOTSUP;
 }
+/* Credentials keep their PEM bytes, and each handshake parses them in its own World: an engine is a World's value. A
+ * handshake holds a reference to the bytes it started with, so a replacement never alters it. */
+typedef struct Pem { int64_t refs, chain_length, key_length; char data[]; } Pem;
+typedef struct Credentials { Gizlang_TaskDefer end; int64_t id; Pem *pem; struct Credentials *next; } Credentials;
+static Credentials *credentials_head;
+static int64_t credentials_id;
+static void pem_release(Pem *pem) {
+    uv_mutex_lock(&engines_lock); int64_t refs = --pem->refs; uv_mutex_unlock(&engines_lock);
+    if (!refs) free(pem);
+}
+static void credentials_end(Gizlang_Context *context, Gizlang_TaskDefer *end) {
+    (void)context; Credentials *value = (Credentials *)end;
+    uv_mutex_lock(&engines_lock);
+    Credentials **at = &credentials_head; while (*at && *at != value) at = &(*at)->next;
+    if (*at) *at = value->next;
+    uv_mutex_unlock(&engines_lock);
+    pem_release(value->pem); free(value);
+}
 int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64_t chain_address, int64_t chain_length,
                                 int64_t key_address, int64_t key_length, int64_t previous) {
-    (void)status; (void)context; (void)chain_address; (void)chain_length; (void)key_address; (void)key_length; (void)previous;
-    return UV_ENOTSUP;
+    uv_once(&engines_once, engines_init);
+    if (chain_length <= 0 || chain_length > MOST_PEM_BYTES || key_length <= 0 || key_length > MOST_PEM_BYTES) return UV_EINVAL;
+    int64_t usable = gizlang_tls_check(status, context, chain_address, chain_length, key_address, key_length);
+    if (*status) return 0;
+    if (!usable) return UV_EINVAL;
+    Pem *pem = malloc(sizeof *pem + (size_t)(chain_length + key_length));
+    if (!pem) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    pem->refs = 1; pem->chain_length = chain_length; pem->key_length = key_length;
+    memcpy(pem->data, (const void *)(uintptr_t)chain_address, (size_t)chain_length);
+    memcpy(pem->data + chain_length, (const void *)(uintptr_t)key_address, (size_t)key_length);
+    uv_mutex_lock(&engines_lock);
+    if (previous) {
+        Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
+        if (!at) { uv_mutex_unlock(&engines_lock); free(pem); *status = GIZLANG_FAULT_TASK; return 0; }
+        Pem *old = at->pem; at->pem = pem;
+        uv_mutex_unlock(&engines_lock); pem_release(old); return previous;
+    }
+    Credentials *value = calloc(1, sizeof *value);
+    if (!value || credentials_id == INT64_MAX) {
+        uv_mutex_unlock(&engines_lock); free(value); free(pem); *status = GIZLANG_FAULT_MEMORY; return 0;
+    }
+    value->id = ++credentials_id; value->pem = pem; value->next = credentials_head; credentials_head = value;
+    uv_mutex_unlock(&engines_lock);
+    value->end.run = credentials_end; gizlang_task_defer(context, &value->end); return value->id;
 }
 int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t credentials, int64_t lazy) {
-    (void)status; (void)context; (void)handle; (void)credentials; (void)lazy; return UV_ENOTSUP;
+    uv_once(&engines_once, engines_init);
+    engines_drain(status, context);
+    if (*status) return 0;
+    uv_mutex_lock(&engines_lock);
+    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
+    Pem *pem = at ? at->pem : NULL;
+    if (pem) pem->refs++;
+    uv_mutex_unlock(&engines_lock);
+    if (!pem) { *status = GIZLANG_FAULT_TASK; return 0; }
+    uint8_t random[64];
+    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
+    Engine *engine = error ? NULL : calloc(1, sizeof *engine);
+    if (engine) {
+        engine->world = context->world_services;
+        engine->id = gizlang_tls_accept(status, context, (int64_t)(uintptr_t)pem->data, pem->chain_length,
+                                        (int64_t)(uintptr_t)(pem->data + pem->chain_length), pem->key_length,
+                                        (int64_t)(uintptr_t)random);
+    }
+    pem_release(pem);
+    if (error) return error;
+    if (!engine) return UV_ENOMEM;
+    if (*status || engine->id == 0) { free(engine); return *status ? 0 : UV_EINVAL; }
+    return engine_start(status, context, handle, engine, lazy);
 }
 #endif
