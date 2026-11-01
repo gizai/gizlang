@@ -12,8 +12,8 @@
 
 __attribute__((import_module("gizlang"), import_name("write")))
 void gizlang_host_write(int32_t stream, const void *bytes, uint64_t length);
-void gizlang_entry_write(int64_t stream, int64_t address, int64_t length) {
-    gizlang_host_write((int32_t)stream, (const void *)(uintptr_t)address, (uint64_t)length);
+int64_t gizlang_entry_write(int64_t stream, int64_t address, int64_t length) {
+    gizlang_host_write((int32_t)stream, (const void *)(uintptr_t)address, (uint64_t)length); return length;
 }
 /* The linear memory past the program's data, grown by whole pages; each region starts where the last one ended. */
 static unsigned char *next, *end;
@@ -33,6 +33,7 @@ int64_t gizlang_entry_arguments(void) { return 0; }
 int64_t gizlang_entry_argument(int64_t index) { (void)index; return 0; }
 __attribute__((import_module("gizlang"), import_name("clock"))) int64_t gizlang_host_clock(void);
 int64_t gizlang_entry_clock(void) { return gizlang_host_clock(); }
+int64_t gizlang_entry_clockFunction(void) { return 0; }
 __attribute__((import_module("gizlang"), import_name("random"))) int64_t gizlang_host_random(uint64_t address, uint64_t length);
 int64_t gizlang_entry_random(int64_t address, int64_t length) { return gizlang_host_random((uint64_t)address, (uint64_t)length); }
 __attribute__((import_module("gizlang"), import_name("quit"))) void gizlang_host_quit(int32_t code);
