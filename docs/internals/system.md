@@ -436,7 +436,8 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 ## TLS
 
-`gizlang:tls` secures a TCP `Stream` in place. Only a program that imports the module links OpenSSL.
+`gizlang:tls` secures a TCP `Stream` in place. Only a program that imports the module links OpenSSL; a static program
+runs a Gizlang TLS 1.3 client instead ([RUNTIME](runtime.md#without-a-system-c-library)).
 
 ```typescript gizlang
 import {System, Stream, IoError} from "gizlang:system";

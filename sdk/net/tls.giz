@@ -5,9 +5,11 @@
 // `client` or `server` succeeds, the same Stream reads and writes through TLS,
 // and `close` sends close_notify first. A failed handshake leaves the stream
 // to close. Failures are IoError values whose message() names the TLS or
-// certificate error. Importing this module links OpenSSL.
+// certificate error. Importing this module links OpenSSL; a static program runs
+// the Gizlang TLS 1.3 client engine below instead.
 import {Result, Option} from "gizlang:core";
 import * as Text from "gizlang:text";
+import * as Crypto from "gizlang:crypto";
 import {
     System, Stream, Dir, Listener, Ready, IoError, IO_FAILURE, INVALID_ARGUMENT, ready, publicAddress,
     osError
@@ -469,4 +471,507 @@ export function openPublic(
         }
     }
     throw "Too many redirects.";
+}
+
+// ---- TLS 1.3 (RFC 8446) in Gizlang: a client engine without I/O ---------------------------------------------------
+// The engine takes the bytes the peer sent (receive) and the application's plaintext (send); the bytes to transmit
+// collect in `output` and the peer's plaintext in `plain`. It offers X25519 and the SHA-256 suites
+// TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256, and checks the server's chain against the given roots.
+
+const RECORD_CHANGE = 20u;
+const RECORD_ALERT = 21u;
+const RECORD_HANDSHAKE = 22u;
+const RECORD_DATA = 23u;
+const MOST_RECORD = 16384;
+/** The random of a HelloRetryRequest (RFC 8446 4.1.3). */
+const RETRY_RANDOM = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+
+/** Engine states: waiting for ServerHello, for the encrypted flight, then open; closed by either side. */
+const AWAIT_HELLO = 0;
+const AWAIT_FLIGHT = 1;
+const OPEN = 2;
+const CLOSED = 3;
+
+export type Engine = {
+    _state: i64;
+    _host: string;
+    _roots: Vec<Crypto.Certificate>;
+    _now: i64;
+    _secret: bytes;
+    _transcript: bytes;
+    _suite: u64;
+    _handshakeSecret: bytes;
+    _clientSecret: bytes;
+    _serverSecret: bytes;
+    _readKey: bytes;
+    _readIv: bytes;
+    _readSequence: u64;
+    _writeKey: bytes;
+    _writeIv: bytes;
+    _writeSequence: u64;
+    _received: bytes;
+    _messages: bytes;
+    _chain: Vec<bytes>;
+    _requested: bool;
+    _protocol: string;
+    /** The alert that ended the engine, sent or received; 0 for none. */
+    _alert: i64;
+    /** Bytes for the peer, in order. */
+    output: bytes;
+    /** The peer's application data not taken yet. */
+    plain: bytes;
+    /** Why the engine stopped; "" while it runs or after a clean close_notify. */
+    failure: string;
+};
+
+function u16(value: i64): bytes {
+    let out = b"";
+    out.push(u64(value >> 8) & 255u);
+    out.push(u64(value) & 255u);
+    return out;
+}
+function u24(value: i64): bytes { let out = b""; out.push(u64(value >> 16) & 255u); return out + u16(value & 65535); }
+function vector8(data: bytes): bytes { let out = b""; out.push(u64(data.length)); return out + data; }
+function vector16(data: bytes): bytes { return u16(data.length) + data; }
+function vector24(data: bytes): bytes { return u24(data.length) + data; }
+function handshakeMessage(kind: u64, body: bytes): bytes { let out = b""; out.push(kind); return out + vector24(body); }
+function extension(kind: i64, body: bytes): bytes { return u16(kind) + vector16(body); }
+function readU16(data: bytes, at: i64): i64 { return i64(data[at]) * 256 + i64(data[at + 1]); }
+function readU24(data: bytes, at: i64): i64 {
+    return i64(data[at]) * 65536 + i64(data[at + 1]) * 256 + i64(data[at + 2]);
+}
+
+/** HKDF-Extract and HKDF-Expand-Label of RFC 8446 7.1 with SHA-256. */
+function extract(salt: bytes, input: bytes): bytes { return Crypto.hmacSha256(salt, input); }
+function expandLabel(secret: bytes, label: string, context: bytes, length: i64): bytes {
+    const info = u16(length) + vector8(utf8("tls13 " + label)) + vector8(context);
+    let out = b""; let block = b""; let counter = 1u;
+    while (out.length < length) {
+        let input = block + info; input.push(counter);
+        block = Crypto.hmacSha256(secret, input); out = out + block; counter += 1u;
+    }
+    return out.slice(0, length);
+}
+function deriveSecret(secret: bytes, label: string, messages: bytes): bytes {
+    return expandLabel(secret, label, Crypto.sha256(messages), 32);
+}
+function zeros(n: i64): bytes { let out = b""; for (const i of range(0, n)) { out.push(0u); } return out; }
+
+function keyLength(suite: u64): i64 { return suite === 0x1301u ? 16 : 32; }
+function nonceOf(iv: bytes, sequence: u64): bytes {
+    let nonce = iv + b"";
+    for (const i of range(0, 8)) { nonce[11 - i] = nonce[11 - i] ^ ((sequence >> u64(8 * i)) & 255u); }
+    return nonce;
+}
+function sealRecord(suite: u64, key: bytes, nonce: bytes, plaintext: bytes, aad: bytes): bytes {
+    if (suite === 0x1301u) { return Crypto.aes128GcmSeal(key, nonce, plaintext, aad); }
+    return Crypto.chacha20Poly1305Seal(key, nonce, plaintext, aad);
+}
+function openRecord(suite: u64, key: bytes, nonce: bytes, sealed: bytes, aad: bytes): Option<bytes> {
+    if (suite === 0x1301u) { return Crypto.aes128GcmOpen(key, nonce, sealed, aad); }
+    return Crypto.chacha20Poly1305Open(key, nonce, sealed, aad);
+}
+
+/** A client for HOST (the SNI name and the name the certificate must carry; no check when HOST is an empty string)
+ * trusting ROOTS at NOW (milliseconds since the epoch). RANDOM holds 64 fresh random bytes: the hello random and the
+ * X25519 secret. PROTOCOLS are ALPN names; the ClientHello is in `output` at once. */
+export function engineClient(
+    host: string, roots: Vec<Crypto.Certificate>, now: i64, random: bytes, protocols: Vec<string>
+): Engine
+requires random.length === 64
+{
+    let self: Engine = {
+        _state: AWAIT_HELLO, _host: host, _roots: roots, _now: now, _secret: random.slice(32, 64), _transcript: b"",
+        _suite: 0u, _handshakeSecret: b"", _clientSecret: b"", _serverSecret: b"", _readKey: b"", _readIv: b"",
+        _readSequence: 0u,
+        _writeKey: b"",
+        _writeIv: b"",
+        _writeSequence: 0u,
+        _received: b"",
+        _messages: b"",
+        _chain: [],
+        _requested: false, _protocol: "", _alert: 0, output: b"", plain: b"", failure: "",
+    };
+    let extensions = b"";
+    if (host !== "" && Crypto.dnsName(host)) {
+        extensions = extensions + extension(0, vector16(b"\u0000" + vector16(utf8(host))));
+    }
+    extensions = extensions + extension(10, vector16(u16(0x1d)));
+    // ECDSA, RSA-PSS and Ed25519 for CertificateVerify; PKCS #1 v1.5 for the signatures inside certificates.
+    let schemes = b"";
+    for (const scheme of [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601]) {
+        schemes = schemes + u16(scheme);
+    }
+    extensions = extensions + extension(13, vector16(schemes));
+    extensions = extensions + extension(43, vector8(u16(0x0304)));
+    extensions = extensions + extension(51, vector16(u16(0x1d) + vector16(Crypto.x25519Base(self._secret))));
+    if (protocols.length > 0) {
+        let names = b"";
+        for (const name of protocols) { names = names + vector8(utf8(name)); }
+        extensions = extensions + extension(16, vector16(names));
+    }
+    // A session id and a ChangeCipherSpec keep middleboxes that expect TLS 1.2 out of the way (RFC 8446 D.4).
+    const body = u16(0x0303) + random.slice(0, 32) + vector8(Crypto.sha256(random).slice(0, 32))
+        + vector16(u16(0x1301) + u16(0x1303)) + b"\u0001\u0000" + vector16(extensions);
+    const hello = handshakeMessage(1u, body);
+    self._transcript = hello;
+    self.output = record(RECORD_HANDSHAKE, hello);
+    return self;
+}
+function record(kind: u64, body: bytes): bytes {
+    let out = b"";
+    out.push(kind);
+    return out + u16(0x0303) + vector16(body);
+}
+
+/** Fails the engine with an alert to the peer. */
+function Engine.fail(self: mut Engine, reason: string, alert: u64): void {
+    if (self._state === CLOSED) { return; }
+    let body = b"\u0002"; body.push(alert);
+    if (self._writeKey.length > 0) {
+        self.sendRecord(RECORD_ALERT, body);
+    } else {
+        self.output = self.output + record(RECORD_ALERT, body);
+    }
+    self.failure = reason; self._alert = i64(alert); self._state = CLOSED;
+}
+function Engine.sendRecord(self: mut Engine, kind: u64, data: bytes): void {
+    let inner = data + b""; inner.push(kind);
+    const header = b"\u0017\u0003\u0003" + u16(inner.length + 16);
+    const sealed = sealRecord(self._suite, self._writeKey, nonceOf(self._writeIv, self._writeSequence), inner, header);
+    self._writeSequence += 1u;
+    self.output = self.output + header + sealed;
+}
+function Engine.setRead(self: mut Engine, secret: bytes): void {
+    self._readKey = expandLabel(secret, "key", b"", keyLength(self._suite));
+    self._readIv = expandLabel(secret, "iv", b"", 12);
+    self._readSequence = 0u;
+}
+function Engine.setWrite(self: mut Engine, secret: bytes): void {
+    self._writeKey = expandLabel(secret, "key", b"", keyLength(self._suite));
+    self._writeIv = expandLabel(secret, "iv", b"", 12);
+    self._writeSequence = 0u;
+}
+
+/** Encrypts DATA for the peer once the handshake is done; false before or after. */
+export function Engine.send(self: mut Engine, data: bytes): bool {
+    if (self._state !== OPEN) { return false; }
+    let at = 0;
+    while (at < data.length) {
+        let end = at + MOST_RECORD; if (end > data.length) { end = data.length; }
+        self.sendRecord(RECORD_DATA, data.slice(at, end)); at = end;
+    }
+    return true;
+}
+/** Sends close_notify; the engine takes no more data. */
+export function Engine.close(self: mut Engine): void {
+    if (self._state === OPEN) { self.sendRecord(RECORD_ALERT, b"\u0001\u0000"); }
+    self._state = CLOSED;
+}
+/** Whether the handshake is done and the connection open. */
+export function Engine.open(self: Engine): bool { return self._state === OPEN; }
+/** Whether the engine ended: the peer's close_notify, a failure or close. */
+export function Engine.closed(self: Engine): bool { return self._state === CLOSED; }
+/** The ALPN protocol the server chose, or "". */
+export function Engine.protocol(self: Engine): string { return self._protocol; }
+
+/** Takes the peer's bytes DATA: whole records are decrypted and handled; a partial one waits for the rest. */
+export function Engine.receive(self: mut Engine, data: bytes): void {
+    self._received = self._received + data;
+    let at = 0;
+    while (self._state !== CLOSED && at + 5 <= self._received.length) {
+        const kind = self._received[at]; const length = readU16(self._received, at + 3);
+        if (length > MOST_RECORD + 256) { self.fail("record too long", 22u); return; }
+        if (at + 5 + length > self._received.length) { break; }
+        const header = self._received.slice(at, at + 5); const body = self._received.slice(at + 5, at + 5 + length);
+        at += 5 + length;
+        if (kind === RECORD_CHANGE && self._state !== OPEN) { continue; }
+        if (self._readKey.length === 0) {
+            if (kind === RECORD_HANDSHAKE) { self.handshake(body); }
+            else if (kind === RECORD_ALERT) { self.alert(body); }
+            else { self.fail("unexpected record", 10u); }
+            continue;
+        }
+        if (kind !== RECORD_DATA) { self.fail("unexpected plaintext record", 10u); return; }
+        match (openRecord(self._suite, self._readKey, nonceOf(self._readIv, self._readSequence), body, header)) {
+            Option.none() => { self.fail("record authentication failed", 20u); return; }
+            Option.some(inner) => {
+                self._readSequence += 1u;
+                let end = inner.length;
+                while (end > 0 && inner[end - 1] === 0u) { end -= 1; }
+                if (end === 0) { self.fail("record without a type", 10u); return; }
+                const content = inner.slice(0, end - 1);
+                const type = inner[end - 1];
+                if (type === RECORD_DATA) {
+                    if (self._state !== OPEN) { self.fail("data before the handshake ended", 10u); return; }
+                    self.plain = self.plain + content;
+                }
+                else if (type === RECORD_HANDSHAKE) { self.handshake(content); }
+                else if (type === RECORD_ALERT) { self.alert(content); }
+                else { self.fail("unexpected record type", 10u); }
+            }
+        }
+    }
+    self._received = self._received.slice(at, self._received.length);
+}
+function Engine.alert(self: mut Engine, body: bytes): void {
+    if (body.length === 2 && body[1] === 0u) { self._state = CLOSED; return; }
+    self.failure = body.length === 2 ? `peer alert ${body[1]}` : "malformed alert";
+    self._alert = body.length === 2 ? i64(body[1]) : 50; self._state = CLOSED;
+}
+/** Collects handshake bytes and handles each whole message. */
+function Engine.handshake(self: mut Engine, data: bytes): void {
+    self._messages = self._messages + data;
+    while (self._state !== CLOSED && self._messages.length >= 4) {
+        const length = readU24(self._messages, 1);
+        if (self._messages.length < 4 + length) { return; }
+        const message = self._messages.slice(0, 4 + length);
+        self._messages = self._messages.slice(4 + length, self._messages.length);
+        self.message(message[0], message.slice(4, message.length), message);
+    }
+}
+function Engine.message(self: mut Engine, kind: u64, body: bytes, whole: bytes): void {
+    if (self._state === AWAIT_HELLO) {
+        if (kind !== 2u) { self.fail("expected ServerHello", 10u); return; }
+        self.serverHello(body, whole); return;
+    }
+    if (self._state === OPEN) {
+        if (kind === 4u) { return; }
+        if (kind === 24u && body.length === 1) {
+            const read = expandLabel(self._serverSecret, "traffic upd", b"", 32);
+            self._serverSecret = read;
+            self.setRead(read);
+            if (body[0] === 1u) {
+                self.sendRecord(RECORD_HANDSHAKE, handshakeMessage(24u, b"\u0000"));
+                const write = expandLabel(self._clientSecret, "traffic upd", b"", 32);
+                self._clientSecret = write;
+                self.setWrite(write);
+            }
+            return;
+        }
+        self.fail("unexpected handshake message", 10u); return;
+    }
+    if (kind === 8u) { self.encryptedExtensions(body); self._transcript = self._transcript + whole; return; }
+    if (kind === 13u) { self._requested = true; self._transcript = self._transcript + whole; return; }
+    if (kind === 11u) { self.certificate(body); self._transcript = self._transcript + whole; return; }
+    if (kind === 15u) { self.certificateVerify(body); self._transcript = self._transcript + whole; return; }
+    if (kind === 20u) { self.finished(body, whole); return; }
+    self.fail("unexpected handshake message", 10u);
+}
+function Engine.serverHello(self: mut Engine, body: bytes, whole: bytes): void {
+    if (body.length < 38 || Text.hexEncode(body.slice(2, 34)) === RETRY_RANDOM) {
+        self.fail("server asked for a group other than X25519", 40u); return;
+    }
+    let at = 34; const session = i64(body[at]); at += 1 + session;
+    if (at + 3 > body.length) { self.fail("malformed ServerHello", 50u); return; }
+    const suite = u64(readU16(body, at)); at += 3;
+    if (suite !== 0x1301u && suite !== 0x1303u) { self.fail("server chose a suite not offered", 47u); return; }
+    if (at + 2 > body.length) { self.fail("malformed ServerHello", 50u); return; }
+    const end = at + 2 + readU16(body, at); at += 2;
+    if (end !== body.length) { self.fail("malformed ServerHello", 50u); return; }
+    let version = 0; let share = b"";
+    while (at + 4 <= end) {
+        const type = readU16(body, at); const size = readU16(body, at + 2); at += 4;
+        if (at + size > end) { self.fail("malformed ServerHello", 50u); return; }
+        if (type === 43 && size === 2) { version = readU16(body, at); }
+        if (type === 51 && size === 36 && readU16(body, at) === 0x1d && readU16(body, at + 2) === 32) {
+            share = body.slice(at + 4, at + 36);
+        }
+        at += size;
+    }
+    if (version !== 0x0304) { self.fail("server did not choose TLS 1.3", 70u); return; }
+    if (share.length !== 32) { self.fail("server sent no X25519 share", 47u); return; }
+    const shared = Crypto.x25519(self._secret, share);
+    if (Crypto.equal(shared, zeros(32))) { self.fail("X25519 share of low order", 47u); return; }
+    self._suite = suite;
+    self._transcript = self._transcript + whole;
+    const early = extract(zeros(32), zeros(32));
+    self._handshakeSecret = extract(deriveSecret(early, "derived", b""), shared);
+    self._clientSecret = deriveSecret(self._handshakeSecret, "c hs traffic", self._transcript);
+    self._serverSecret = deriveSecret(self._handshakeSecret, "s hs traffic", self._transcript);
+    const serverSecret = self._serverSecret; self.setRead(serverSecret);
+    self._state = AWAIT_FLIGHT;
+}
+function Engine.encryptedExtensions(self: mut Engine, body: bytes): void {
+    if (body.length < 2 || 2 + readU16(body, 0) !== body.length) {
+        self.fail("malformed EncryptedExtensions", 50u);
+        return;
+    }
+    let at = 2;
+    while (at + 4 <= body.length) {
+        const type = readU16(body, at); const size = readU16(body, at + 2); at += 4;
+        if (at + size > body.length) { self.fail("malformed EncryptedExtensions", 50u); return; }
+        if (type === 16 && size >= 4) {
+            const length = i64(body[at + 2]);
+            if (3 + length <= size && body.isUtf8(at + 3, at + 3 + length)) {
+                self._protocol = string(body.slice(at + 3, at + 3 + length));
+            }
+        }
+        at += size;
+    }
+}
+function Engine.certificate(self: mut Engine, body: bytes): void {
+    if (body.length < 4) { self.fail("malformed Certificate", 50u); return; }
+    let at = 1 + i64(body[0]);
+    if (at + 3 > body.length) { self.fail("malformed Certificate", 50u); return; }
+    const end = at + 3 + readU24(body, at); at += 3;
+    if (end !== body.length) { self.fail("malformed Certificate", 50u); return; }
+    let chain: Vec<bytes> = [];
+    while (at + 3 <= end) {
+        const size = readU24(body, at); at += 3;
+        if (at + size + 2 > end) { self.fail("malformed Certificate", 50u); return; }
+        chain.push(body.slice(at, at + size)); at += size;
+        at += 2 + readU16(body, at);
+    }
+    if (chain.length === 0) { self.fail("server sent no certificate", 50u); return; }
+    const problem = Crypto.verifyChain(chain, self._roots, self._host, self._now);
+    if (problem !== "") { self.fail(problem, 42u); return; }
+    self._chain = chain;
+}
+function Engine.certificateVerify(self: mut Engine, body: bytes): void {
+    if (self._chain.length === 0 || body.length < 4 || 4 + readU16(body, 2) !== body.length) {
+        self.fail("malformed CertificateVerify", 50u); return;
+    }
+    const scheme = readU16(body, 0); const signature = body.slice(4, body.length);
+    let content = b"";
+    for (const i of range(0, 64)) { content.push(32u); }
+    content = content + utf8("TLS 1.3, server CertificateVerify") + b"\u0000" + Crypto.sha256(self._transcript);
+    const leaf = Crypto.parseCertificate(self._chain[0])!;
+    let valid = false;
+    if (scheme === 0x0403 && leaf.keyType === "p256") {
+        valid = Crypto.p256VerifyDigest(leaf.key, Crypto.sha256(content), Crypto.derToP1363(signature, 32));
+    } else if (scheme === 0x0503 && leaf.keyType === "p384") {
+        valid = Crypto.p384Verify(leaf.key, Crypto.sha384(content), Crypto.derToP1363(signature, 48));
+    } else if (scheme >= 0x0804 && scheme <= 0x0806 && leaf.keyType === "rsa") {
+        const hash = scheme === 0x0804 ? "sha256" : scheme === 0x0805 ? "sha384" : "sha512";
+        valid = Crypto.rsaVerify(leaf.key, leaf.exponent, hash, Crypto.hashOf(hash, content)!, signature, true);
+    } else if (scheme === 0x0807 && leaf.keyType === "ed25519") {
+        valid = Crypto.ed25519Verify(leaf.key, content, signature);
+    }
+    if (!valid) { self.fail("server signature does not verify", 51u); }
+}
+function Engine.finished(self: mut Engine, body: bytes, whole: bytes): void {
+    if (self._chain.length === 0) { self.fail("Finished before the certificate", 10u); return; }
+    const expected = Crypto.hmacSha256(
+        expandLabel(self._serverSecret, "finished", b"", 32), Crypto.sha256(self._transcript)
+    );
+    if (!Crypto.equal(expected, body)) { self.fail("server Finished does not verify", 51u); return; }
+    self._transcript = self._transcript + whole;
+    const master = extract(deriveSecret(self._handshakeSecret, "derived", b""), zeros(32));
+    const clientApplication = deriveSecret(master, "c ap traffic", self._transcript);
+    const serverApplication = deriveSecret(master, "s ap traffic", self._transcript);
+    self.output = self.output + record(RECORD_CHANGE, b"\u0001");
+    const clientSecret = self._clientSecret; self.setWrite(clientSecret);
+    if (self._requested) {
+        const empty = handshakeMessage(11u, b"\u0000\u0000\u0000\u0000");
+        self.sendRecord(RECORD_HANDSHAKE, empty); self._transcript = self._transcript + empty;
+    }
+    const verify = Crypto.hmacSha256(
+        expandLabel(self._clientSecret, "finished", b"", 32), Crypto.sha256(self._transcript)
+    );
+    self.sendRecord(RECORD_HANDSHAKE, handshakeMessage(20u, verify));
+    self._clientSecret = clientApplication; self._serverSecret = serverApplication;
+    self.setWrite(clientApplication); self.setRead(serverApplication);
+    self._transcript = b""; self._state = OPEN;
+}
+
+// ---- The TLS of a static program ----------------------------------------------------------------------------------
+// A program linked without a C library has no OpenSSL: runtime/tls.c (GIZLANG_LIBC) runs the engine above through these
+// entries, which it calls by name. Addresses are runtime/tls.c's buffers; an engine's id is its slot in this World's
+// table plus one. Codes are runtime/tls.c's: GIZLANG_TLS_VERIFY - (X509 code), GIZLANG_TLS_PROTOCOL - (alert).
+let engines: Vec<Engine> = [];
+let idle: Vec<i64> = [];
+let systemRoots: Vec<Crypto.Certificate> = [];
+declare function memcpy(destination: mut bytes, source: u64, size: u64): u64 effects {};
+declare function memmove(destination: u64, source: bytes, size: u64): u64 effects {};
+
+function copied(address: u64, length: i64): bytes {
+    let out: bytes = filled(length, 0u);
+    if (length > 0) { memcpy(out, address, u64(length)); }
+    return out;
+}
+/** A client engine for the name at HOST, trusting the PEM at AUTHORITY, or the system's PEM at SYSTEM when AUTHORITY is
+ * empty, at NOW (milliseconds since the epoch), with the 64 random bytes at RANDOM: its id, or 0 without a root. */
+export function gizlang_tls_begin(
+    host: u64,
+    hostLength: i64,
+    authority: u64,
+    authorityLength: i64,
+    system: u64,
+    systemLength: i64,
+    now: i64,
+    random: u64
+): i64 {
+    let roots = systemRoots;
+    if (authorityLength > 0) { roots = Crypto.certificatesOf(copied(authority, authorityLength)); }
+    else if (roots.length === 0) {
+        systemRoots = Crypto.certificatesOf(copied(system, systemLength));
+        roots = systemRoots;
+    }
+    if (roots.length === 0) { return 0; }
+    const engine = engineClient(string(copied(host, hostLength)), roots, now, copied(random, 64), []);
+    let all = engines; engines = [];
+    let slot = all.length;
+    if (idle.length > 0) { slot = idle[idle.length - 1]; idle = idle.slice(0, idle.length - 1); all[slot] = engine; }
+    else { all.push(engine); }
+    engines = all;
+    return slot + 1;
+}
+/** Moves up to LIMIT bytes for the peer to INTO: their count. */
+export function gizlang_tls_output(id: i64, into: u64, limit: i64): i64 {
+    let all = engines; engines = [];
+    const output = all[id - 1].output; let count = output.length; if (count > limit) { count = limit; }
+    if (count > 0) { memmove(into, output, u64(count)); all[id - 1].output = output.slice(count, output.length); }
+    engines = all;
+    return count;
+}
+/** Takes LENGTH bytes of the peer at FROM: 0 while the handshake runs, 1 when open, 2 after the peer's close_notify,
+ * or a negative code. */
+export function gizlang_tls_feed(id: i64, from: u64, length: i64): i64 {
+    let all = engines; engines = [];
+    all[id - 1].receive(copied(from, length));
+    const engine = all[id - 1]; engines = all;
+    return progress(engine);
+}
+function progress(engine: Engine): i64 {
+    if (engine.open()) { return 1; }
+    if (!engine.closed()) { return 0; }
+    if (engine.failure === "") { return 2; }
+    const verify = [
+        "certificate expired or not yet valid",
+        "certificate chain does not lead to a trusted root",
+        "certificate chain too long",
+        "certificate not for servers", "certificate does not name the host",
+    ];
+    const codes = [10, 20, 22, 26, 62];
+    for (const at of range(0, verify.length)) { if (engine.failure === verify[at]) { return -47000 - codes[at]; } }
+    return -46000 - engine._alert;
+}
+/** Moves up to LIMIT bytes of the peer's plaintext to INTO: their count. */
+export function gizlang_tls_plain(id: i64, into: u64, limit: i64): i64 {
+    let all = engines; engines = [];
+    const plain = all[id - 1].plain; let count = plain.length; if (count > limit) { count = limit; }
+    if (count > 0) { memmove(into, plain, u64(count)); all[id - 1].plain = plain.slice(count, plain.length); }
+    engines = all;
+    return count;
+}
+/** Encrypts LENGTH bytes at FROM for the peer: 1, or 0 when the engine is not open. */
+export function gizlang_tls_send(id: i64, from: u64, length: i64): i64 {
+    let all = engines; engines = [];
+    const sent = all[id - 1].send(copied(from, length));
+    engines = all;
+    return sent ? 1 : 0;
+}
+/** Sends close_notify when CLOSE is 1; otherwise frees the engine's slot. */
+export function gizlang_tls_end(id: i64, close: i64): i64 {
+    let all = engines; engines = [];
+    if (close === 1) { all[id - 1].close(); }
+    else {
+        // The slot keeps a closed engine that holds nothing until the next client takes it.
+        all[id - 1]._state = CLOSED; all[id - 1]._roots = []; all[id - 1]._chain = []; all[id - 1]._transcript = b"";
+        all[id - 1]._received = b""; all[id - 1]._messages = b""; all[id - 1].output = b""; all[id - 1].plain = b"";
+        let free = idle; idle = []; free.push(id - 1); idle = free;
+    }
+    engines = all;
+    return 0;
 }

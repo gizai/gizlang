@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
+enum { GIZLANG_TLS_PROTOCOL = -46000, GIZLANG_TLS_VERIFY = -47000, GIZLANG_TLS_LAST = -47999 };
 #ifndef GIZLANG_LIBC
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
@@ -61,7 +62,6 @@ OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef trust, Boolean allowFetch);
 bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error);
 #endif
 
-enum { GIZLANG_TLS_PROTOCOL = -46000, GIZLANG_TLS_VERIFY = -47000, GIZLANG_TLS_LAST = -47999 };
 enum { CHUNK = 16384, MOST_AUTHORITY_BYTES = 65536 };
 
 #ifdef __APPLE__
@@ -973,14 +973,184 @@ int64_t gizlang_tls_server(int32_t *status,Gizlang_Context *context,int64_t hand
     return start(status,context,handle,settings,NULL,lazy,1);
 }
 #else
-/* A static program has no OpenSSL to load (runtime/libc): TLS is not supported there until it is written in Gizlang. */
+/* A static program has no OpenSSL (runtime/libc). Its client is the Gizlang TLS 1.3 engine of sdk/net/tls.giz, which
+ * these entries reach by name (compiler/native_module.giz runtimeEntry); servers, sessions and QUIC are not supported
+ * there yet. The layer keeps the plaintext a read has not taken, so `pending` needs no Gizlang call. */
+#include <fcntl.h>
+int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
+                          int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random);
+int64_t gizlang_tls_output(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
+int64_t gizlang_tls_feed(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
+int64_t gizlang_tls_plain(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
+int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
+int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
+enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, MOST_ROOTS_BYTES = 4 << 20 };
+typedef struct Engine {
+    int64_t id;
+    struct Gizlang_WorldServices *world;  /* the World whose table holds the engine */
+    uint8_t *plain; int64_t start, end, capacity;
+    int64_t ended;                        /* ENGINE_ENDED or a failure code once the engine stopped */
+    struct Engine *next;                  /* in `released` */
+} Engine;
+/* Engines whose streams ended. A release has no context to call Gizlang, so the next client of the same World frees
+ * their slots. */
+static Engine *released;
+static uv_mutex_t released_lock;
+static uv_once_t engines_once = UV_ONCE_INIT;
+/* The system's roots, read once per process: Gizlang parses them once per World. */
+static char *system_roots; static int64_t system_roots_length;
+static void engines_init(void) {
+    uv_mutex_init(&released_lock);
+    int fd = open("/etc/ssl/certs/ca-certificates.crt", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char *data = malloc(MOST_ROOTS_BYTES); int64_t length = 0;
+    while (data && length < MOST_ROOTS_BYTES) {
+        ssize_t count = read(fd, data + length, (size_t)(MOST_ROOTS_BYTES - length));
+        if (count <= 0) break;
+        length += count;
+    }
+    close(fd);
+    system_roots = data; system_roots_length = data ? length : 0;
+}
+static int64_t engine_flush(int32_t *status, Gizlang_Context *context, Engine *engine, int64_t handle) {
+    char chunk[CHUNK];
+    for (;;) {
+        int64_t count = gizlang_tls_output(status, context, engine->id, (int64_t)(uintptr_t)chunk, CHUNK);
+        if (*status || count == 0) return 0;
+        int64_t sent = gizlang_stream_transmit(status, context, handle, chunk, count);
+        if (*status) return 0;
+        if (sent < 0) return sent;
+    }
+}
+/* Gives the engine LENGTH bytes of the peer, sends what it answers and keeps the plaintext it opened: the engine's
+ * progress (gizlang_tls_feed), or a negative code. */
+static int64_t engine_feed(int32_t *status, Gizlang_Context *context, Engine *engine, int64_t handle, const char *data, int64_t length) {
+    int64_t progress = gizlang_tls_feed(status, context, engine->id, (int64_t)(uintptr_t)data, length);
+    if (*status) return 0;
+    int64_t error = engine_flush(status, context, engine, handle);
+    if (*status) return 0;
+    for (;;) {
+        if (engine->start > 0 && engine->start == engine->end) engine->start = engine->end = 0;
+        if (engine->capacity - engine->end < CHUNK) {
+            int64_t capacity = engine->capacity ? engine->capacity * 2 : 2 * CHUNK;
+            uint8_t *grown = realloc(engine->plain, (size_t)capacity);
+            if (!grown) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+            engine->plain = grown; engine->capacity = capacity;
+        }
+        int64_t count = gizlang_tls_plain(status, context, engine->id, (int64_t)(uintptr_t)(engine->plain + engine->end),
+                                          engine->capacity - engine->end);
+        if (*status) return 0;
+        if (count == 0) break;
+        engine->end += count;
+    }
+    if (progress < 0 || progress == ENGINE_ENDED) engine->ended = progress;
+    return error < 0 ? error : progress;
+}
+static int64_t engine_read(int32_t *status, Gizlang_Context *context, void *state, int64_t handle, void *into, int64_t limit) {
+    Engine *engine = state;
+    char chunk[CHUNK];
+    while (engine->start == engine->end) {
+        /* A peer that closes without close_notify ends a read like a clean end. */
+        if (engine->ended) return engine->ended == ENGINE_ENDED ? 0 : engine->ended;
+        int64_t count = gizlang_stream_receive(status, context, handle, chunk, CHUNK);
+        if (*status) return 0;
+        if (count <= 0) return count;
+        int64_t progress = engine_feed(status, context, engine, handle, chunk, count);
+        if (*status) return 0;
+        if (progress < 0 && engine->start == engine->end) return progress;
+    }
+    int64_t count = engine->end - engine->start < limit ? engine->end - engine->start : limit;
+    memcpy(into, engine->plain + engine->start, (size_t)count);
+    engine->start += count;
+    return count;
+}
+static int64_t engine_write(int32_t *status, Gizlang_Context *context, void *state, int64_t handle, const void *data, int64_t length) {
+    Engine *engine = state;
+    if (engine->ended) return engine->ended < 0 ? engine->ended : UV_EPIPE;
+    int64_t sent = gizlang_tls_send(status, context, engine->id, (int64_t)(uintptr_t)data, length);
+    if (*status) return 0;
+    if (!sent) return UV_EPIPE;
+    int64_t error = engine_flush(status, context, engine, handle);
+    return *status ? 0 : error < 0 ? error : length;
+}
+static void engine_finish(int32_t *status, Gizlang_Context *context, void *state, int64_t handle) {
+    Engine *engine = state;
+    gizlang_tls_end(status, context, engine->id, 1);
+    if (!*status) engine_flush(status, context, engine, handle);
+}
+static void engine_release(void *state) {
+    Engine *engine = state;
+    free(engine->plain); engine->plain = NULL;
+    uv_mutex_lock(&released_lock); engine->next = released; released = engine; uv_mutex_unlock(&released_lock);
+}
+static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
+static const char *engine_describe(int64_t code) {
+    static const struct { int64_t code; const char *text; } texts[] = {
+        {GIZLANG_TLS_VERIFY - 10, "certificate has expired"},
+        {GIZLANG_TLS_VERIFY - 20, "unable to get local issuer certificate"},
+        {GIZLANG_TLS_VERIFY - 22, "certificate chain too long"},
+        {GIZLANG_TLS_VERIFY - 26, "unsupported certificate purpose"},
+        {GIZLANG_TLS_VERIFY - 62, "hostname mismatch"},
+        {GIZLANG_TLS_PROTOCOL - 10, "unexpected message"}, {GIZLANG_TLS_PROTOCOL - 20, "bad record mac"},
+        {GIZLANG_TLS_PROTOCOL - 22, "record overflow"}, {GIZLANG_TLS_PROTOCOL - 40, "handshake failure"},
+        {GIZLANG_TLS_PROTOCOL - 42, "bad certificate"}, {GIZLANG_TLS_PROTOCOL - 47, "illegal parameter"},
+        {GIZLANG_TLS_PROTOCOL - 50, "decode error"}, {GIZLANG_TLS_PROTOCOL - 51, "decrypt error"},
+        {GIZLANG_TLS_PROTOCOL - 70, "protocol version"},
+    };
+    for (size_t at = 0; at < sizeof texts / sizeof texts[0]; at++) if (texts[at].code == code) return texts[at].text;
+    return "TLS handshake failed";
+}
+static const Gizlang_StreamLayer engine_layer = {
+    engine_read, engine_write, engine_finish, engine_release, engine_describe, GIZLANG_TLS_PROTOCOL, GIZLANG_TLS_LAST,
+    engine_pending,
+};
 int64_t gizlang_tls_authority(int32_t *status, Gizlang_Context *context, int64_t address, int64_t length) {
     (void)status; (void)context; (void)address; (void)length; return UV_ENOTSUP;
 }
 int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
                            int64_t authority, int64_t authority_length) {
-    (void)status; (void)context; (void)handle; (void)host_address; (void)host_length; (void)authority; (void)authority_length;
-    return UV_ENOTSUP;
+    uv_once(&engines_once, engines_init);
+    /* Free the slots of this World's ended engines. */
+    uv_mutex_lock(&released_lock);
+    Engine **link = &released, *mine = NULL;
+    while (*link) {
+        Engine *at = *link;
+        if (at->world == context->world_services) { *link = at->next; at->next = mine; mine = at; } else link = &at->next;
+    }
+    uv_mutex_unlock(&released_lock);
+    while (mine) {
+        Engine *next = mine->next;
+        gizlang_tls_end(status, context, mine->id, 0); free(mine);
+        if (*status) return 0;
+        mine = next;
+    }
+    uint8_t random[64];
+    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
+    if (error) return error;
+    uv_timeval64_t now;
+    error = uv_gettimeofday(&now);
+    if (error) return error;
+    Engine *engine = calloc(1, sizeof *engine);
+    if (!engine) return UV_ENOMEM;
+    engine->world = context->world_services;
+    engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
+                                   (int64_t)(uintptr_t)system_roots, system_roots_length,
+                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random);
+    if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
+    int64_t progress = engine_flush(status, context, engine, handle);
+    char chunk[CHUNK];
+    while (!*status && progress == 0) {
+        int64_t count = gizlang_stream_receive(status, context, handle, chunk, CHUNK);
+        if (*status) break;
+        progress = count < 0 ? count : count == 0 ? UV_ECONNRESET : engine_feed(status, context, engine, handle, chunk, count);
+    }
+    if (!*status && progress == ENGINE_OPEN) progress = gizlang_stream_layer(status, handle, &engine_layer, engine);
+    if (*status || progress != 0) {
+        if (!*status) gizlang_tls_end(status, context, engine->id, 0);
+        free(engine->plain); free(engine);
+        return *status ? 0 : progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
+    }
+    return 0;
 }
 int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
                                      int64_t authority, int64_t authority_length) {
