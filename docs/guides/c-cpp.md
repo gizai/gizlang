@@ -166,6 +166,11 @@ console.log(hypot(3.0, 4.0));
 5
 ```
 
+A `from` that names library files, such as `from "libsqlite3.so.0 libsqlite3.dylib winsqlite3.dll"`, links nothing.
+The first call loads the first of those files that the system has, and later calls use the same function. When no file
+is there or none has the function, the call faults with R015. Use this form for a library that some systems do not
+have: a program that never calls it runs without it.
+
 `effects {}` says that the function has no effects that Gizlang can see. Without a row, the effects are
 `{io, fail}`. Gizlang cannot see into C, so the row is your promise.
 

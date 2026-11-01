@@ -459,7 +459,7 @@ compares the canonical `Release.metadata` identity with the constructed candidat
 
 - Installer construction copies candidate bytes through `Native.auditTo` into private pinned snapshots.
 - It then uses the native link owner with the candidate backend, sysroot, startup, SDK and
-  runtime, and the exact static OpenSSL and sqlite archives from `Common.sdkLibraryInputs`.
+  runtime, and the exact static OpenSSL archives from `Common.sdkLibraryInputs`.
 - It does no host lookup of `-lssl`, `-lcrypto`, `-lsqlite3` or a separate `-luv`.
 - The final private installer output is published without replacement, through the atomic file owner.
 

@@ -49,6 +49,28 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
     if (name != small) free(name);
     return (int64_t)(uintptr_t)symbol;
 }
+/* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary), bound at its
+ * first call: TEXT holds the library names, then the function's name, each ended by a zero byte. The first library
+ * the system has that defines the name wins, and SLOT keeps it. Fault 15 when none does. */
+void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *) *slot, const char *text) {
+    (void)ctx;
+    void *bound = atomic_load_explicit(slot, memory_order_acquire);
+    if (bound) return bound;
+    const char *name = text + strlen(text) + 1;
+    for (const char *at = text; *at;) {
+        size_t n = strcspn(at, " ");
+        char path[256];
+        if (n < sizeof(path)) {
+            memcpy(path, at, n); path[n] = 0;
+            void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (library) bound = dlsym(library, name);
+            if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
+        }
+        at += n; while (*at == ' ') at++;
+    }
+    *status = GIZLANG_FAULT_LIBRARY;
+    return NULL;
+}
 typedef uint64_t W;
 /* FUNCTION called with the little-endian words of ARGUMENTS (at most 16);
  * its integer result, or 0 for a void function. Status 3 for more words. */
