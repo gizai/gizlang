@@ -8,6 +8,7 @@
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/quickstart)
+[![Freestanding: ARM, RISC-V and AVR](https://img.shields.io/badge/freestanding-ARM%20%C2%B7%20RISC--V%20%C2%B7%20AVR-6458d6)](docs/guides/hardware.md#freestanding-cpus-and-gizos)
 
 </div>
 
@@ -50,6 +51,7 @@ The toolchain runs on Linux x86-64 with glibc 2.35 or later, including WSL 2. Se
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |
 | Run models or train ML | [Compute and generative AI](docs/guides/compute.md) · [Machine learning](docs/guides/ml.md) |
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
+| Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Build an agent | [Agent SDK](docs/guides/agent.md) · [GizDesk](docs/guides/desk.md) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Move an existing application | [Migrate](docs/guides/migrate.md) |

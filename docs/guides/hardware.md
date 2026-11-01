@@ -49,3 +49,27 @@ function that uses it. Grant access to the device you need rather than running a
 
 The [compute internals](../internals/compute.md) distinguish backend implementation and measured hardware results.
 Do not infer physical-device support from a code-generation test alone.
+
+## Freestanding CPUs and GizOS
+
+The native compiler can also emit freestanding code for ARMv6, ARMv7, AArch64,
+RV32, RV64 and AVR. This is cross-compilation from the supported development
+host; it does not mean the hosted SDK or every Gizlang application runs on each
+chip. Use `gizlang:machine` `firmwareTarget` for CPU toolchain facts and
+`gizlang:target` for machine operations. The compiler owns reset instructions and
+ABI; the image owns board addresses, memory placement and which CPUs to start.
+The [compiler contract](../internals/compiler.md#freestanding-and-kernel-images)
+is the source for reset requests, linker symbols and PSCI startup.
+
+[GizOS](https://github.com/gizai/gizos) applies this boundary to one portable
+terminal and one shared ARM framebuffer renderer. Its
+[hardware matrix, reproduction command and capture gallery](https://github.com/gizai/gizos/tree/main/ports/bringup)
+own the board-specific instructions, supported image formats and verified results.
+That bring-up environment is separate from GizOS's full x86-64 kernel; emulator
+success does not establish physical-board support, process isolation or Chromium
+on those devices.
+
+![GizLang on Raspberry Pi Zero: actual guest framebuffer captured by QEMU](https://raw.githubusercontent.com/gizai/gizos/main/docs/images/ports/pizero-live.png)
+
+*Actual ARMv6 Gizlang code renders the guest framebuffer through the BCM2835
+mailbox. The image is maintained by GizOS and reused here, without a second copy.*
