@@ -5,6 +5,10 @@ description: "How the VM runs JavaScript and Python: values, the collector, the 
 
 One VM runs JavaScript and Python programs: `vm/`, built as `gizvm`. This document states what is built.
 
+Beside it, `vm/lua.giz` (`gizvm:lua`) is Lua 5.1 to embed: a small interpreter of its own, generic over the host that
+adds libraries (GizDB KV adds `redis` for EVAL). It keeps Lua's byte strings and tables, and a run's values live in
+arenas that the run's end drops, so it needs no collector.
+
 ## 1. Run
 
 ```sh
