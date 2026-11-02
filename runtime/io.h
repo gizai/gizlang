@@ -144,6 +144,13 @@ Gizlang_UDP *gizlang_udp_create(Gizlang_IO *, uint64_t world);
 int32_t gizlang_udp_bind(Gizlang_UDP *, const char *address, uint16_t port, uint64_t world, int32_t *bound);
 int32_t gizlang_udp_send(Gizlang_UDP *, const char *address, uint16_t port, Gizlang_Buffer *, uint64_t start,
                       uint64_t size, uint64_t world, Gizlang_IOCallback, void *, Gizlang_IOOp **);
+/* Send or take a datagram only if the socket can at once: the bytes, or a
+ * negative code (UV_EAGAIN when it would wait, or sends are queued). */
+int64_t gizlang_udp_try_send(Gizlang_UDP *, const char *address, uint16_t port, const void *data, uint64_t size,
+                             uint64_t world);
+int64_t gizlang_udp_option(Gizlang_UDP *, int32_t which, int64_t value, uint64_t world);
+int64_t gizlang_udp_try_receive(Gizlang_UDP *, void *data, uint64_t size, char *sender, int32_t *sender_port,
+                                uint64_t world);
 int32_t gizlang_udp_receive(Gizlang_UDP *, Gizlang_Buffer *, uint64_t start, uint64_t size, char *sender,
                          int32_t *sender_port, uint64_t world, Gizlang_IOCallback, void *, Gizlang_IOOp **);
 int32_t gizlang_udp_close(Gizlang_UDP *, uint64_t world, Gizlang_IOCallback, void *);

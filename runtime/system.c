@@ -1690,10 +1690,18 @@ int64_t gizlang_system_send(int32_t *status, Gizlang_Context *context, int64_t h
     char numeric[GIZLANG_RESOLVE_MAX * 64]; int64_t count = 0;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
-    Gizlang_Buffer *buffer = gizlang_buffer_create(size ? (uint64_t)size : 1);
-    if (!buffer) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    if (size) memcpy(gizlang_buffer_data(buffer), (const void *)(uintptr_t)data, (size_t)size);
+    Gizlang_Buffer *buffer = NULL;
     for (int64_t i = 0; i < count; i++) {
+        /* A socket with room takes the datagram now: no copy and no turn of the loop, which cost 46 us a datagram. */
+        int64_t sent = gizlang_services_udp_try_send(context->world_services, stream->udp, numeric + i * 64, (uint16_t)port, (const void *)(uintptr_t)data, (uint64_t)size);
+        if (sent >= 0) { error = 0; break; }
+        error = (int32_t)sent;
+        if (sent != UV_EAGAIN) continue;
+        if (!buffer) {
+            buffer = gizlang_buffer_create(size ? (uint64_t)size : 1);
+            if (!buffer) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+            if (size) memcpy(gizlang_buffer_data(buffer), (const void *)(uintptr_t)data, (size_t)size);
+        }
         Wait wait = {gizlang_task_current(context), 0, {0}}; Gizlang_IOOp *operation = NULL;
         error = gizlang_services_udp_send(context->world_services, stream->udp, numeric + i * 64, (uint16_t)port, buffer, 0, (uint64_t)size, finished, &wait, &operation);
         if (!error) *status = await(context, &wait, operation);
@@ -1701,7 +1709,7 @@ int64_t gizlang_system_send(int32_t *status, Gizlang_Context *context, int64_t h
         if (!error) error = wait.result.status;
         if (!error) break;
     }
-    gizlang_buffer_release(buffer);
+    if (buffer) gizlang_buffer_release(buffer);
     return *status ? 0 : error ? error : size;
 }
 /* The next datagram, at most `limit` bytes of it; its sender is kept for
@@ -1712,15 +1720,34 @@ void gizlang_system_receive(int32_t *status, Gizlang_Context *context, int64_t h
     if (!stream) return;
     if (limit <= 0) { stream->error = UV_EINVAL; return; }
     uint64_t size = limit > 65536 ? 65536 : (uint64_t)limit;
-    Gizlang_Buffer *buffer = gizlang_buffer_create(size);
-    if (!buffer) { *status = GIZLANG_FAULT_MEMORY; return; }
-    Wait wait = {gizlang_task_current(context), 0, {0}}; Gizlang_IOOp *operation = NULL;
-    int32_t error = gizlang_services_udp_receive(context->world_services, stream->udp, buffer, 0, size, stream->sender, &stream->sender_port, finished, &wait, &operation);
-    if (!error) *status = await(context, &wait, operation);
-    if (!error && !*status) error = wait.result.status;
-    if (!*status && !error) owned(context, status, gizlang_buffer_data(buffer), wait.result.transferred, out);
+    /* One buffer per socket, as a stream's inbox: a fresh 64 KiB block per datagram was an mmap and a munmap each, and
+     * their TLB shootdowns took most of a receiver's time. A cancelled wait may still hold it, so it is dropped then. */
+    if (!stream->inbox || gizlang_buffer_size(stream->inbox) < size) {
+        gizlang_buffer_release(stream->inbox); stream->inbox = gizlang_buffer_create(65536);
+        if (!stream->inbox) { *status = GIZLANG_FAULT_MEMORY; return; }
+    }
+    Gizlang_Buffer *buffer = stream->inbox; gizlang_buffer_retain(buffer);
+    /* A datagram already there is taken now; the loop waits only for one that is not. */
+    int64_t taken = gizlang_services_udp_try_receive(context->world_services, stream->udp, gizlang_buffer_data(buffer), size, stream->sender, &stream->sender_port);
+    if (taken >= 0) { owned(context, status, gizlang_buffer_data(buffer), taken, out); gizlang_buffer_release(buffer); return; }
+    int32_t error = 0;
+    if (taken != UV_EAGAIN) error = (int32_t)taken;
+    else {
+        Wait wait = {gizlang_task_current(context), 0, {0}}; Gizlang_IOOp *operation = NULL;
+        error = gizlang_services_udp_receive(context->world_services, stream->udp, buffer, 0, size, stream->sender, &stream->sender_port, finished, &wait, &operation);
+        if (!error) *status = await(context, &wait, operation);
+        if (!error && !*status) error = wait.result.status;
+        if (!*status && !error) owned(context, status, gizlang_buffer_data(buffer), wait.result.transferred, out);
+    }
     if (error && !*status) stream->error = error;
+    if (*status) { gizlang_buffer_release(stream->inbox); stream->inbox = NULL; }
     gizlang_buffer_release(buffer);
+}
+/* A datagram socket's kernel option (gizlang_udp_option): 0, or a negative code. */
+int64_t gizlang_system_datagram_option(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t which, int64_t value) {
+    Stream *stream = find(status, handle, 1u << DATAGRAM);
+    if (!stream) return 0;
+    return gizlang_services_udp_option(context->world_services, stream->udp, (int32_t)which, value);
 }
 void gizlang_system_sender(int32_t *status, Gizlang_Context *context, int64_t handle, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;

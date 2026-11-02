@@ -403,6 +403,18 @@ int32_t gizlang_services_udp_bind(Gizlang_WorldServices *world,Gizlang_UDP *udp,
     int32_t error=world_owner(world);if(error)return error;
     return gizlang_udp_bind(udp,address,port,world->epoch,bound);
 }
+int64_t gizlang_services_udp_try_send(Gizlang_WorldServices *world,Gizlang_UDP *udp,const char *address,uint16_t port,const void *data,uint64_t size){
+    int32_t error=world_owner(world);if(error)return error;
+    return gizlang_udp_try_send(udp,address,port,data,size,world->epoch);
+}
+int64_t gizlang_services_udp_try_receive(Gizlang_WorldServices *world,Gizlang_UDP *udp,void *data,uint64_t size,char *sender,int32_t *sender_port){
+    int32_t error=world_owner(world);if(error)return error;
+    return gizlang_udp_try_receive(udp,data,size,sender,sender_port,world->epoch);
+}
+int64_t gizlang_services_udp_option(Gizlang_WorldServices *world,Gizlang_UDP *udp,int32_t which,int64_t value){
+    int32_t error=world_owner(world);if(error)return error;
+    return gizlang_udp_option(udp,which,value,world->epoch);
+}
 int32_t gizlang_services_udp_send(Gizlang_WorldServices *world,Gizlang_UDP *udp,const char *address,uint16_t port,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output){
     WORLD_SUBMIT(gizlang_udp_send(udp,address,port,buffer,start,size,world->epoch,completed,state,output))
 }
