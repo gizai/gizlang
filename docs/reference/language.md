@@ -1460,8 +1460,8 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   reads Huffman strings and the dynamic table (4,096 bytes); replies use no Huffman coding and no
   dynamic table. A connection has at most `H2_STREAMS` (100) open streams. There is no server push.
   `tests/sdk/http/h2/run.giz` checks the RFC 7541 C.4 requests, a body, flow control and PING.
-- `gizlang:http3` serves HTTP/3 (RFC 9114) over QUIC with the same handler and reply plans as HTTP/2; see [HTTP/3](../internals/system.md#http-3).
-  It needs OpenSSL 3.5 or later (`giz openssl` builds one); `Http3.supported()` says whether it is there.
+- `gizlang:http3` serves HTTP/3 (RFC 9114) over `gizlang:quic`, the QUIC of Gizlang, with the same handler and reply plans as HTTP/2;
+  see [HTTP/3](../internals/system.md#http-3).
 - `webSocket(request, protocol, session)` answers a WebSocket opening (RFC 6455) on HTTP/1.1 with
   101 and runs `session(socket)`; any other request gets 426. `openWebSocket(sys, stream, host,
   path, headers)` opens one as a client. `socket.receive()` gives the next `Message` (text or

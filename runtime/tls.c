@@ -11,8 +11,8 @@
  * system's own trust decision (SecTrust) on the server's chain.
  *
  * Failures are IoError codes: GIZLANG_TLS_VERIFY - (X509 verify result) when the peer's certificate is rejected,
- * GIZLANG_TLS_PROTOCOL - (TLS alert) otherwise. The QUIC server of gizlang:http3 is OpenSSL's, loaded at its first
- * listener; no program links OpenSSL. */
+ * GIZLANG_TLS_PROTOCOL - (TLS alert) otherwise. gizlang:quic runs the same engines over UDP and reads the credentials
+ * here (gizlang_tls_identity). */
 #include "stream.h"
 #include "runtime.h"
 #ifdef _WIN32
@@ -444,7 +444,6 @@ static Pem *pem_new(int64_t chain, int64_t chain_length, int64_t key, int64_t ke
 }
 typedef struct Credentials {
     Gizlang_TaskDefer end; int64_t id; Pem *pem;
-    uint64_t generation;  /* how often the credentials were replaced: a QUIC listener takes the new certificate */
     Alias *aliases;  /* the names that other credentials answer for */
     struct Credentials *next;
 } Credentials;
@@ -520,6 +519,20 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64
     pem_release(pem);
     return result;
 }
+/* The bytes of the credentials that answer for NAME among the aliases of CREDENTIALS, with a reference; NULL when none
+ * does. */
+static Pem *pem_alias(int64_t credentials, const char *name) {
+    Pem *pem = NULL;
+    uv_mutex_lock(&engines_lock);
+    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
+    for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
+        if (!name_matches(a->pattern, name)) continue;
+        Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
+        if (target) { pem = target->pem; pem->refs++; }
+    }
+    uv_mutex_unlock(&engines_lock);
+    return pem;
+}
 /* The server ENGINE paused at the name its client asked for: it goes on with the credentials of the alias that answers
  * for the name, or with its own. Its progress, as gizlang_tls_feed's. */
 static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *engine) {
@@ -527,17 +540,7 @@ static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *
     int64_t length = gizlang_tls_name(status, context, engine->id, (int64_t)(uintptr_t)name, (int64_t)sizeof name - 1);
     if (*status) return 0;
     Pem *pem = NULL;
-    if (length < (int64_t)sizeof name) {
-        name[length] = 0;
-        uv_mutex_lock(&engines_lock);
-        Credentials *at = credentials_head; while (at && at->id != engine->credentials) at = at->next;
-        for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
-            if (!name_matches(a->pattern, name)) continue;
-            Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
-            if (target) { pem = target->pem; pem->refs++; }
-        }
-        uv_mutex_unlock(&engines_lock);
-    }
+    if (length < (int64_t)sizeof name) { name[length] = 0; pem = pem_alias(engine->credentials, name); }
     int64_t progress = gizlang_tls_choose(status, context, engine->id, pem ? (int64_t)(uintptr_t)pem->data : 0,
                                           pem ? pem->chain_length : 0,
                                           pem ? (int64_t)(uintptr_t)(pem->data + pem->chain_length) : 0,
@@ -559,7 +562,7 @@ int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64
     if (previous) {
         Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
         if (!at) { uv_mutex_unlock(&engines_lock); free(pem); *status = GIZLANG_FAULT_TASK; return 0; }
-        Pem *old = at->pem; at->pem = pem; at->generation++;
+        Pem *old = at->pem; at->pem = pem;
         uv_mutex_unlock(&engines_lock); pem_release(old); return previous;
     }
     Credentials *value = calloc(1, sizeof *value);
@@ -596,428 +599,24 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : UV_EINVAL; }
     return engine_start(status, context, handle, engine, lazy);
 }
-
-/* HTTP/3 transport (RFC 9000, RFC 9114): the QUIC server of OpenSSL 3.5 or later, loaded at the first listener by the
- * one loader of native libraries (runtime/native.c gizlang_native_bind), so no program links OpenSSL and a host without
- * it, or with an older one, runs everything else while `gizlang_quic_supported` says 0. OpenSSL owns the UDP socket;
- * gizlang:http3 drives it: `wait` sleeps off the event loop until a datagram or the next timer, `events` runs the
- * engine, and the connections and streams are non-blocking handles. A handle belongs to the thread that opened it. A
- * listener builds its certificate from the credentials' PEM bytes, and again when they are replaced. */
-#if !defined(_WIN32) && !defined(GIZLANG_LIBC)
-#include <netinet/in.h>
-#include <poll.h>
-#include <stdatomic.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *) *slot, const char *text);
-typedef struct ssl_st SSL; typedef struct ssl_ctx_st SSL_CTX; typedef struct ssl_method_st SSL_METHOD;
-typedef struct x509_st X509; typedef struct evp_pkey_st EVP_PKEY; typedef struct bio_st BIO;
-/* OpenSSL's values (ssl.h, quic.h). */
-enum {
-    SSL_CTRL_MODE = 33, SSL_MODE_PARTIAL_MOVING = 3, SSL_CTRL_SERVERNAME_CB = 53, SSL_CTRL_SERVERNAME_ARG = 54,
-    SSL_CTRL_CHAIN = 88, SSL_CTRL_CHAIN_CERT = 89, SSL_ERROR_WANT_READ = 2, SSL_ERROR_WANT_WRITE = 3,
-    SSL_ERROR_ZERO_RETURN = 6, SSL_TLSEXT_ERR_OK = 0, SSL_TLSEXT_ERR_ALERT_FATAL = 2, OPENSSL_NPN_NEGOTIATED = 1,
-    QUIC_LISTENER = 1, QUIC_CONNECTION, QUIC_STREAM, QUIC_ACCEPT_NO_BLOCK = 1, QUIC_STREAM_UNI = 1,
-    QUIC_STREAM_NO_BLOCK = 2, QUIC_WRITE_CONCLUDE = 1, QUIC_STREAM_BIDI_TYPE = 3, QUIC_NO_DEFAULT_STREAM = 0,
-    QUIC_INDEX_BITS = 20, MOST_CHAIN = 16,
-};
-typedef struct { uint64_t error_code; } QuicReset;
-typedef struct { uint64_t error_code; const char *reason; } QuicShutdown;
-typedef int (*AlpnSelect)(SSL *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *);
-static struct QuicApi {
-    void (*clear_error)(void);
-    BIO *(*bio_buffer)(const void *, int);
-    int (*bio_free)(BIO *);
-    X509 *(*read_certificate)(BIO *, X509 **, void *, void *);
-    EVP_PKEY *(*read_key)(BIO *, EVP_PKEY **, void *, void *);
-    void (*certificate_free)(X509 *);
-    void (*key_free)(EVP_PKEY *);
-    SSL_CTX *(*context_new)(const SSL_METHOD *);
-    void (*context_free)(SSL_CTX *);
-    long (*context_ctrl)(SSL_CTX *, int, long, void *);
-    long (*context_callback)(SSL_CTX *, int, void (*)(void));
-    void (*alpn)(SSL_CTX *, AlpnSelect, void *);
-    int (*next_protocol)(unsigned char **, unsigned char *, const unsigned char *, unsigned int, const unsigned char *,
-                         unsigned int);
-    int (*use_certificate)(SSL_CTX *, X509 *);
-    int (*use_key)(SSL_CTX *, EVP_PKEY *);
-    int (*check_key)(const SSL_CTX *);
-    const char *(*servername)(const SSL *, int);
-    int (*use_identity)(SSL *, X509 *, EVP_PKEY *, void *, int);
-    long (*ctrl)(SSL *, int, long, void *);
-    int (*set_fd)(SSL *, int);
-    void (*free)(SSL *);
-    int (*read_ex)(SSL *, void *, size_t, size_t *);
-    int (*error)(const SSL *, int);
-    int (*shutdown_state)(const SSL *);
-    const SSL_METHOD *(*server_method)(void);
-    SSL *(*new_listener)(SSL_CTX *, uint64_t);
-    int (*listen)(SSL *);
-    SSL *(*accept_connection)(SSL *, uint64_t);
-    SSL *(*accept_stream)(SSL *, uint64_t);
-    SSL *(*new_stream)(SSL *, uint64_t);
-    int (*handle_events)(SSL *);
-    int (*get_event_timeout)(SSL *, struct timeval *, int *);
-    int (*write_ex2)(SSL *, const void *, size_t, uint64_t, size_t *);
-    int (*conclude)(SSL *, uint64_t);
-    int (*stream_type)(SSL *);
-    int (*stream_reset)(SSL *, const QuicReset *, size_t);
-    int (*shutdown_ex)(SSL *, uint64_t, const QuicShutdown *, size_t);
-    int (*set_blocking)(SSL *, int);
-    int (*set_default_stream_mode)(SSL *, uint32_t);
-} quic_api;
-/* libcrypto first: OpenSSL's libssl then finds the same one (by its soname) wherever the program's run path found it. */
-#define CRYPTO_LIBRARIES "libcrypto.so.3 @rpath/libcrypto.3.dylib /opt/homebrew/lib/libcrypto.3.dylib /usr/local/lib/libcrypto.3.dylib"
-#define SSL_LIBRARIES "libssl.so.3 @rpath/libssl.3.dylib /opt/homebrew/lib/libssl.3.dylib /usr/local/lib/libssl.3.dylib"
-#define CRYPTO(field, name) { (void **)&quic_api.field, CRYPTO_LIBRARIES "\0" name }
-#define LIBSSL(field, name) { (void **)&quic_api.field, SSL_LIBRARIES "\0" name }
-static const struct { void **slot; const char *text; } quic_symbols[] = {
-    CRYPTO(clear_error, "ERR_clear_error"), CRYPTO(bio_buffer, "BIO_new_mem_buf"), CRYPTO(bio_free, "BIO_free"),
-    CRYPTO(read_certificate, "PEM_read_bio_X509"), CRYPTO(read_key, "PEM_read_bio_PrivateKey"),
-    CRYPTO(certificate_free, "X509_free"), CRYPTO(key_free, "EVP_PKEY_free"),
-    LIBSSL(context_new, "SSL_CTX_new"), LIBSSL(context_free, "SSL_CTX_free"), LIBSSL(context_ctrl, "SSL_CTX_ctrl"),
-    LIBSSL(context_callback, "SSL_CTX_callback_ctrl"), LIBSSL(alpn, "SSL_CTX_set_alpn_select_cb"),
-    LIBSSL(next_protocol, "SSL_select_next_proto"), LIBSSL(use_certificate, "SSL_CTX_use_certificate"),
-    LIBSSL(use_key, "SSL_CTX_use_PrivateKey"), LIBSSL(check_key, "SSL_CTX_check_private_key"),
-    LIBSSL(servername, "SSL_get_servername"), LIBSSL(use_identity, "SSL_use_cert_and_key"), LIBSSL(ctrl, "SSL_ctrl"),
-    LIBSSL(set_fd, "SSL_set_fd"), LIBSSL(free, "SSL_free"), LIBSSL(read_ex, "SSL_read_ex"),
-    LIBSSL(error, "SSL_get_error"), LIBSSL(shutdown_state, "SSL_get_shutdown"),
-    LIBSSL(server_method, "OSSL_QUIC_server_method"), LIBSSL(new_listener, "SSL_new_listener"),
-    LIBSSL(listen, "SSL_listen"), LIBSSL(accept_connection, "SSL_accept_connection"),
-    LIBSSL(accept_stream, "SSL_accept_stream"), LIBSSL(new_stream, "SSL_new_stream"),
-    LIBSSL(handle_events, "SSL_handle_events"), LIBSSL(get_event_timeout, "SSL_get_event_timeout"),
-    LIBSSL(write_ex2, "SSL_write_ex2"), LIBSSL(conclude, "SSL_stream_conclude"),
-    LIBSSL(stream_type, "SSL_get_stream_type"), LIBSSL(stream_reset, "SSL_stream_reset"),
-    LIBSSL(shutdown_ex, "SSL_shutdown_ex"), LIBSSL(set_blocking, "SSL_set_blocking_mode"),
-    LIBSSL(set_default_stream_mode, "SSL_set_default_stream_mode"),
-};
-static uv_once_t quic_once = UV_ONCE_INIT;
-static int quic_supported;
-static void quic_load(void) {
-    for (size_t at = 0; at < sizeof quic_symbols / sizeof quic_symbols[0]; at++) {
-        int32_t missing = 0; _Atomic(void *) slot = NULL;
-        void *bound = gizlang_native_bind(&missing, NULL, &slot, quic_symbols[at].text);
-        if (!bound) return;
-        *quic_symbols[at].slot = bound;
-    }
-    quic_supported = 1;
-}
-static int quic_ready(void) { uv_once(&quic_once, quic_load); return quic_supported; }
-/* h3 only (RFC 9114 §3.1). */
-static int alpn_select_h3(SSL *ssl, const unsigned char **out, unsigned char *out_length,
-                          const unsigned char *offered, unsigned int offered_length, void *argument) {
-    (void)ssl; (void)argument;
-    static const unsigned char preferred[] = "\x02h3";
-    unsigned char *selected = NULL;
-    if (quic_api.next_protocol(&selected, out_length, preferred, sizeof(preferred) - 1, offered, offered_length) != OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_ALERT_FATAL;
-    *out = selected;
-    return SSL_TLSEXT_ERR_OK;
-}
-/* A certificate chain and its key, parsed from credentials' PEM bytes. */
-typedef struct { X509 *chain[MOST_CHAIN]; int count; EVP_PKEY *key; } Identity;
-static void identity_free(Identity *identity) {
-    for (int at = 0; at < identity->count; at++) quic_api.certificate_free(identity->chain[at]);
-    if (identity->key) quic_api.key_free(identity->key);
-    identity->count = 0; identity->key = NULL;
-}
-static int identity_of(Pem *pem, Identity *identity) {
-    identity->count = 0; identity->key = NULL;
-    BIO *source = quic_api.bio_buffer(pem->data, (int)pem->chain_length);
-    X509 *certificate;
-    while (source && identity->count < MOST_CHAIN && (certificate = quic_api.read_certificate(source, NULL, NULL, NULL)))
-        identity->chain[identity->count++] = certificate;
-    if (source) quic_api.bio_free(source);
-    source = quic_api.bio_buffer(pem->data + pem->chain_length, (int)pem->key_length);
-    if (source) { identity->key = quic_api.read_key(source, NULL, NULL, NULL); quic_api.bio_free(source); }
-    quic_api.clear_error();
-    if (identity->count && identity->key) return 1;
-    identity_free(identity);
-    return 0;
-}
-/* The bytes of credentials CREDENTIALS with a reference, and their generation; NULL when there are none. */
-static Pem *pem_generation(int64_t credentials, uint64_t *generation) {
-    uv_once(&engines_once, engines_init);
-    uv_mutex_lock(&engines_lock);
-    Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
-    Pem *pem = at ? at->pem : NULL;
-    if (pem) { pem->refs++; *generation = at->generation; }
-    uv_mutex_unlock(&engines_lock);
-    return pem;
-}
-/* SETTINGS present the certificate of PEM: whether they took it. */
-static int quic_identity(SSL_CTX *settings, Pem *pem) {
-    Identity identity;
-    if (!identity_of(pem, &identity)) return 0;
-    int used = quic_api.use_certificate(settings, identity.chain[0]) == 1 && quic_api.use_key(settings, identity.key) == 1
-               && quic_api.check_key(settings) == 1;
-    if (used) {
-        quic_api.context_ctrl(settings, SSL_CTRL_CHAIN, 0, NULL);
-        for (int at = 1; at < identity.count; at++) quic_api.context_ctrl(settings, SSL_CTRL_CHAIN_CERT, 1, identity.chain[at]);
-    }
-    identity_free(&identity); quic_api.clear_error();
-    return used;
-}
-/* A connection takes the certificate of the credentials that answer for the name its client asks for. */
-static int sni_quic(SSL *ssl, int *alert, void *argument) {
-    (void)alert; const char *name = quic_api.servername(ssl, 0);
-    if (!name) return SSL_TLSEXT_ERR_OK;
-    Pem *pem = NULL;
-    uv_mutex_lock(&engines_lock);
-    Credentials *at = credentials_head; while (at && at->id != (int64_t)(intptr_t)argument) at = at->next;
-    for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
-        if (!name_matches(a->pattern, name)) continue;
-        Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
-        if (target) { pem = target->pem; pem->refs++; }
-    }
-    uv_mutex_unlock(&engines_lock);
-    if (!pem) return SSL_TLSEXT_ERR_OK;
-    Identity identity;
-    if (identity_of(pem, &identity)) {
-        if (quic_api.use_identity(ssl, identity.chain[0], identity.key, NULL, 1) == 1)
-            for (int index = 1; index < identity.count; index++) quic_api.ctrl(ssl, SSL_CTRL_CHAIN_CERT, 1, identity.chain[index]);
-        identity_free(&identity);
-    }
-    quic_api.clear_error(); pem_release(pem);
-    return SSL_TLSEXT_ERR_OK;
-}
-typedef struct { SSL *ssl; SSL_CTX *ctx; int kind, fd, fin, bidi; int64_t error; uint32_t generation; int64_t credentials; uint64_t issued; } Quic;
-static GIZLANG_TLS Quic **quic_table;
-static GIZLANG_TLS uint32_t quic_count, quic_capacity, quic_generation;
-static Quic *quic_find(int32_t *status, int64_t handle, int kind) {
-    uint32_t index = (uint32_t)(handle & ((1 << QUIC_INDEX_BITS) - 1)); uint32_t generation = (uint32_t)(handle >> QUIC_INDEX_BITS);
-    if (index == 0 || index > quic_count || !quic_table[index - 1] || quic_table[index - 1]->generation != generation || quic_table[index - 1]->kind != kind) { *status = GIZLANG_FAULT_TASK; return NULL; }
-    return quic_table[index - 1];
-}
-static int64_t quic_add(int32_t *status, SSL *ssl, SSL_CTX *ctx, int kind, int fd, int bidi) {
-    Quic *entry = calloc(1, sizeof(*entry));
-    if (!entry) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    uint32_t index = 0;
-    while (index < quic_count && quic_table[index]) index++;
-    if (index == quic_count) {
-        if (quic_count == quic_capacity) {
-            uint32_t capacity = quic_capacity ? quic_capacity * 2 : 64;
-            Quic **grown = realloc(quic_table, capacity * sizeof(*grown));
-            if (!grown || capacity >= (1u << QUIC_INDEX_BITS)) { free(entry); *status = GIZLANG_FAULT_MEMORY; return 0; }
-            quic_table = grown; quic_capacity = capacity;
-        }
-        quic_count++;
-    }
-    entry->ssl = ssl; entry->ctx = ctx; entry->kind = kind; entry->fd = fd; entry->bidi = bidi; entry->generation = ++quic_generation & 0x3fffffff;
-    quic_table[index] = entry;
-    return ((int64_t)entry->generation << QUIC_INDEX_BITS) | (int64_t)(index + 1);
-}
-int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return quic_ready(); }
-/* A listener on host:port (UDP) with the certificate of credentials CREDENTIALS. */
-int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) {
-    (void)context;
-    if (!quic_ready()) return UV_ENOTSUP;
-    char host[64];
-    if (host_length < 0 || host_length >= (int64_t)sizeof(host) || port < 0 || port > 65535) return UV_EINVAL;
-    memcpy(host, (const void *)(uintptr_t)host_address, (size_t)host_length); host[host_length] = 0;
-    uint64_t generation = 0;
-    Pem *pem = pem_generation(credentials, &generation);
-    if (!pem) { *status = GIZLANG_FAULT_TASK; return 0; }
-    SSL_CTX *settings = quic_api.context_new(quic_api.server_method());
-    int ready = settings && quic_identity(settings, pem);
-    pem_release(pem);
-    if (!ready) { if (settings) quic_api.context_free(settings); quic_api.clear_error(); return UV_EINVAL; }
-    quic_api.alpn(settings, alpn_select_h3, NULL);
-    quic_api.context_callback(settings, SSL_CTRL_SERVERNAME_CB, (void (*)(void))sni_quic);
-    quic_api.context_ctrl(settings, SSL_CTRL_SERVERNAME_ARG, 0, (void *)(intptr_t)credentials);
-    struct sockaddr_storage address; socklen_t size = 0; memset(&address, 0, sizeof(address));
-    struct sockaddr_in *v4 = (struct sockaddr_in *)&address; struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&address;
-    if (host[0] == 0) { v6->sin6_family = AF_INET6; v6->sin6_addr = in6addr_any; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
-    else if (inet_pton(AF_INET, host, &v4->sin_addr) == 1) { v4->sin_family = AF_INET; v4->sin_port = htons((uint16_t)port); size = sizeof(*v4); }
-    else if (inet_pton(AF_INET6, host, &v6->sin6_addr) == 1) { v6->sin6_family = AF_INET6; v6->sin6_port = htons((uint16_t)port); size = sizeof(*v6); }
-    else { quic_api.context_free(settings); return UV_EINVAL; }
-    int fd = socket(address.ss_family, SOCK_DGRAM, 0);
-    int on = 1, off = 0;
-    if (fd < 0) { int error = errno; quic_api.context_free(settings); return -error; }
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)); setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
-    if (address.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, host[0] == 0 ? &off : &on, sizeof(on));
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    if (bind(fd, (struct sockaddr *)&address, size) != 0) { int error = errno; close(fd); quic_api.context_free(settings); return -error; }
-    SSL *listener = quic_api.new_listener(settings, 0);
-    if (!listener || !quic_api.set_fd(listener, fd) || !quic_api.set_blocking(listener, 0) || !quic_api.listen(listener)) {
-        if (listener) quic_api.free(listener);
-        close(fd); quic_api.context_free(settings); quic_api.clear_error(); return UV_EIO;
-    }
-    int64_t handle = quic_add(status, listener, settings, QUIC_LISTENER, fd, 0);
-    if (handle) { Quic *q = quic_table[(handle & ((1 << QUIC_INDEX_BITS) - 1)) - 1]; q->credentials = credentials; q->issued = generation; }
-    else { quic_api.free(listener); close(fd); quic_api.context_free(settings); }
-    return handle;
-}
-/* The UDP port a listener is bound to. */
-int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
-    if (!q) return 0;
-    struct sockaddr_storage address; socklen_t size = sizeof(address);
-    if (getsockname(q->fd, (struct sockaddr *)&address, &size) != 0) return 0;
-    return ntohs(address.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&address)->sin6_port : ((struct sockaddr_in *)&address)->sin_port);
-}
-typedef struct { int fd; int milliseconds; } QuicWait;
-static int32_t quic_poll(void *state) {
-    QuicWait *wait = state; struct pollfd p = { wait->fd, POLLIN, 0 };
-    poll(&p, 1, wait->milliseconds);
-    return 0;
-}
-/* Sleeps off the event loop until the listener's socket has a datagram or `limit` milliseconds pass (the engine's own timer, when
- * sooner). */
-int64_t gizlang_quic_wait(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit) {
-    Quic *q = quic_find(status, handle, QUIC_LISTENER);
-    if (!q) return 0;
-    struct timeval timer; int infinite = 1;
-    int64_t milliseconds = limit < 0 ? 0 : limit;
-    if (quic_api.get_event_timeout(q->ssl, &timer, &infinite) == 1 && !infinite) {
-        int64_t soon = (int64_t)timer.tv_sec * 1000 + (timer.tv_usec + 999) / 1000;
-        if (soon < milliseconds) milliseconds = soon;
-    }
-    quic_api.clear_error();
-    QuicWait wait = { q->fd, (int)milliseconds };
-    gizlang_native_work(status, context, quic_poll, &wait);
-    return 0;
-}
-/* New handshakes take the certificate of the listener's context: when the credentials were replaced, their new
- * certificate goes into it. This runs on the listener's thread, the one that makes the handshakes. */
-static void quic_refresh(Quic *q) {
-    uint64_t generation = 0;
-    Pem *pem = pem_generation(q->credentials, &generation);
-    if (!pem) return;
-    if (generation != q->issued && quic_identity(q->ctx, pem)) q->issued = generation;
-    pem_release(pem);
-}
-/* Runs the engine (receives, sends, timers); the milliseconds until its next timer, or -1 when it has none. */
-int64_t gizlang_quic_events(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
-    if (!q) return 0;
-    quic_refresh(q);
-    quic_api.handle_events(q->ssl);
-    struct timeval timer; int infinite = 1;
-    quic_api.clear_error();
-    if (quic_api.get_event_timeout(q->ssl, &timer, &infinite) != 1 || infinite) return -1;
-    return (int64_t)timer.tv_sec * 1000 + (timer.tv_usec + 999) / 1000;
-}
-/* The next connection whose handshake is done, or 0. */
-int64_t gizlang_quic_accept(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_LISTENER);
-    if (!q) return 0;
-    SSL *connection = quic_api.accept_connection(q->ssl, QUIC_ACCEPT_NO_BLOCK);
-    quic_api.clear_error();
-    if (!connection) return 0;
-    quic_api.set_default_stream_mode(connection, QUIC_NO_DEFAULT_STREAM);
-    int64_t added = quic_add(status, connection, NULL, QUIC_CONNECTION, -1, 0);
-    if (!added) quic_api.free(connection);
-    return added;
-}
-static int64_t quic_stream(int32_t *status, SSL *stream) {
-    if (!stream) { quic_api.clear_error(); return 0; }
-    quic_api.ctrl(stream, SSL_CTRL_MODE, SSL_MODE_PARTIAL_MOVING, NULL);
-    int64_t added = quic_add(status, stream, NULL, QUIC_STREAM, -1, quic_api.stream_type(stream) == QUIC_STREAM_BIDI_TYPE);
-    if (!added) quic_api.free(stream);
-    return added;
-}
-/* The next stream that the peer opened on a connection, or 0. */
-int64_t gizlang_quic_accept_stream(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
-    return q ? quic_stream(status, quic_api.accept_stream(q->ssl, QUIC_ACCEPT_NO_BLOCK)) : 0;
-}
-/* A stream that only this side writes. */
-int64_t gizlang_quic_open_uni(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
-    return q ? quic_stream(status, quic_api.new_stream(q->ssl, QUIC_STREAM_UNI | QUIC_STREAM_NO_BLOCK)) : 0;
-}
-/* Whether a stream carries data both ways (a request), not one (a control stream). */
-int64_t gizlang_quic_bidirectional(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
-    return q ? q->bidi : 0;
-}
-/* Whether a connection is open: 0 once either side closed it. */
-int64_t gizlang_quic_alive(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
-    return q && quic_api.shutdown_state(q->ssl) == 0;
-}
-/* At most `limit` bytes that arrived on a stream; empty when none did (see state). */
-void gizlang_quic_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) {
+/* The PEM bytes that answer a client asking for the name at NAME: an alias's, none (0 bytes) when no alias answers, and
+ * the credentials' own for an empty name. The lengths of the chain and the key (8 bytes each, the host's order), then
+ * the chain, the key and the OCSP answer: the QUIC server of gizlang:quic reads them (sdk/net/tls.giz identity). */
+void gizlang_tls_identity(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address,
+                          int64_t name_length, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
-    Quic *q = quic_find(status, handle, QUIC_STREAM);
-    if (!q || limit <= 0 || q->fin || q->error) return;
-    if (limit > 65536) limit = 65536;
-    /* Read into a scratch buffer of the thread, and copy out only what arrived: most polls find nothing. */
-    static GIZLANG_TLS unsigned char *scratch;
-    if (!scratch && !(scratch = malloc(65536))) { *status = GIZLANG_FAULT_MEMORY; return; }
-    size_t got = 0;
-    if (quic_api.read_ex(q->ssl, scratch, (size_t)limit, &got) == 1 && got > 0) {
-        unsigned char *data = gizlang_buffer_allocate(context, (uint64_t)got);
-        if (!data) { *status = GIZLANG_FAULT_MEMORY; return; }
-        memcpy(data, scratch, got);
-        *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)got};
-        return;
+    Pem *pem = NULL;
+    if (name_length == 0) pem = pem_of(status, credentials);
+    else if (name_length < 256) {
+        char name[256]; memcpy(name, (const void *)(uintptr_t)name_address, (size_t)name_length); name[name_length] = 0;
+        uv_once(&engines_once, engines_init); pem = pem_alias(credentials, name);
     }
-    int reason = quic_api.error(q->ssl, 0);
-    if (reason == SSL_ERROR_ZERO_RETURN) q->fin = 1;
-    else if (reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) q->error = -UV_ECONNRESET;
-    quic_api.clear_error();
+    if (!pem) return;
+    int64_t held = pem->chain_length + pem->key_length + pem->staple_length;
+    unsigned char *copy = gizlang_buffer_allocate(context, (uint64_t)(16 + held));
+    if (copy) {
+        memcpy(copy, &pem->chain_length, 8); memcpy(copy + 8, &pem->key_length, 8); memcpy(copy + 16, pem->data, (size_t)held);
+        *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, 16 + held};
+    } else *status = GIZLANG_FAULT_MEMORY;
+    pem_release(pem);
 }
-/* 0 while a stream may deliver more; 1 once the peer finished it and every byte was read; -1 if it was reset or the connection closed. */
-int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
-    return q ? (q->error ? -1 : q->fin) : -1;
-}
-/* Writes at most `length` bytes; the count written, 0 when flow control blocks, or a negative error. With `last`, the stream ends
- * (FIN) once all of them are written. */
-int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
-    if (!q) return 0;
-    if (length == 0) { if (last && !quic_api.conclude(q->ssl, 0)) { quic_api.clear_error(); return UV_EPIPE; } return 0; }
-    size_t written = 0;
-    if (quic_api.write_ex2(q->ssl, (const void *)(uintptr_t)address, (size_t)length, last ? QUIC_WRITE_CONCLUDE : 0, &written) == 1) return (int64_t)written;
-    int reason = quic_api.error(q->ssl, 0);
-    quic_api.clear_error();
-    return reason == SSL_ERROR_WANT_WRITE || reason == SSL_ERROR_WANT_READ ? 0 : UV_EPIPE;
-}
-/* Stops sending on a stream with an application error code (RFC 9114 §8.1). */
-int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_STREAM);
-    if (!q) return 0;
-    QuicReset args = { (uint64_t)code };
-    int done = quic_api.stream_reset(q->ssl, &args, sizeof(args));
-    quic_api.clear_error();
-    return done == 1;
-}
-/* Starts closing a connection with an application error code, without waiting for the peer. */
-int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) {
-    (void)context; Quic *q = quic_find(status, handle, QUIC_CONNECTION);
-    if (!q) return 0;
-    QuicShutdown args = { (uint64_t)code, "" };
-    quic_api.shutdown_ex(q->ssl, 1u << 2, &args, sizeof(args));
-    quic_api.clear_error();
-    return 1;
-}
-/* Releases a listener, connection or stream handle. */
-int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    (void)context; uint32_t index = (uint32_t)(handle & ((1 << QUIC_INDEX_BITS) - 1));
-    if (index == 0 || index > quic_count || !quic_table[index - 1] || quic_table[index - 1]->generation != (uint32_t)(handle >> QUIC_INDEX_BITS)) { *status = GIZLANG_FAULT_TASK; return 0; }
-    Quic *q = quic_table[index - 1]; quic_table[index - 1] = NULL;
-    quic_api.free(q->ssl);
-    if (q->kind == QUIC_LISTENER) { close(q->fd); quic_api.context_free(q->ctx); }
-    free(q);
-    return 1;
-}
-#else
-int64_t gizlang_quic_supported(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 0; }
-int64_t gizlang_quic_open(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t host_address, int64_t host_length, int64_t port) { (void)status; (void)context; (void)credentials; (void)host_address; (void)host_length; (void)port; return UV_ENOTSUP; }
-int64_t gizlang_quic_port(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-int64_t gizlang_quic_wait(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit) { (void)status; (void)context; (void)handle; (void)limit; return 0; }
-int64_t gizlang_quic_events(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
-int64_t gizlang_quic_accept(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-int64_t gizlang_quic_accept_stream(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-int64_t gizlang_quic_open_uni(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-int64_t gizlang_quic_bidirectional(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-int64_t gizlang_quic_alive(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-void gizlang_quic_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) { (void)status; (void)context; (void)handle; (void)limit; out->address = 0; out->length = 0; }
-int64_t gizlang_quic_state(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return -1; }
-int64_t gizlang_quic_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t last) { (void)status; (void)context; (void)handle; (void)address; (void)length; (void)last; return UV_ENOTSUP; }
-int64_t gizlang_quic_reset(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
-int64_t gizlang_quic_close_connection(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t code) { (void)status; (void)context; (void)handle; (void)code; return 0; }
-int64_t gizlang_quic_free(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)status; (void)context; (void)handle; return 0; }
-#endif
