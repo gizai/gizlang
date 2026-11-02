@@ -83,6 +83,8 @@ struct Stream {
     void *layer_state;
     int64_t offset, error;
     int64_t positional;  /* positional reads and writes in flight (read_at, write_at) */
+    uint64_t unsent;  /* bytes gizlang_system_write_queued queued and the socket has not taken yet; later sends queue behind them */
+    int64_t send_error;  /* the failure of a queued write, which the next one reports */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
     int64_t deadline;  /* when the current wait times out, on the monotonic clock */
     int64_t until;  /* a deadline on the monotonic clock no wait passes (a TLS handshake's); 0 for none */
@@ -1038,6 +1040,51 @@ int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t 
     const void *data = (const void *)(uintptr_t)address;
     return stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
                          : transmit(status, context, stream, data, length);
+}
+/* A send that did not wait: its copied rest, until the socket took it. */
+typedef struct { Stream *stream; Gizlang_Buffer *buffer; uint64_t size; } Sending;
+static void sent(void *user, Gizlang_IOResult result) {
+    Sending *sending = user;
+    sending->stream->unsent -= sending->size;
+    if (result.status && !sending->stream->send_error) sending->stream->send_error = result.status;
+    gizlang_buffer_release(sending->buffer);
+    free(sending);
+}
+/* Writes LENGTH bytes to a TCP connection without waiting: what its socket takes now goes at once, the rest is copied
+ * and queued behind the sends before it. A server with many connections sends with it: a wait for one slow reader
+ * (transmit) stopped every other connection of its task, and a KV shard sent 64 KB values at a fifth of Redis's rate.
+ * Another stream writes as gizlang_system_write. LENGTH, or a negative code (a queued send's failure too). */
+int64_t gizlang_system_write_queued(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    if (!stream || length <= 0) return 0;
+    if (stream->kind != TCP_STREAM || stream->layer) return gizlang_system_write(status, context, handle, address, length);
+    if (stream->access && !(stream->access & 2)) return UV_EBADF;
+    if (stream->send_error) return stream->send_error;
+    if (!stream->tcp) return UV_EBADF;
+    const char *data = (const char *)(uintptr_t)address;
+    int64_t taken = 0;
+    if (!stream->unsent) {
+        taken = gizlang_services_tcp_try_write(context->world_services, stream->tcp, data, (uint64_t)length);
+        if (taken == length) return length;
+        if (taken == UV_EAGAIN || taken == UV_ENOSYS) taken = 0;
+        else if (taken < 0) return taken;
+    }
+    uint64_t rest = (uint64_t)(length - taken);
+    Gizlang_Buffer *buffer = gizlang_buffer_create(rest);
+    Sending *sending = buffer ? malloc(sizeof *sending) : NULL;
+    if (!sending) { if (buffer) gizlang_buffer_release(buffer); *status = GIZLANG_FAULT_MEMORY; return 0; }
+    memcpy(gizlang_buffer_data(buffer), data + taken, (size_t)rest);
+    *sending = (Sending){stream, buffer, rest};
+    Gizlang_IOOp *operation = NULL;
+    int32_t error = gizlang_services_tcp_write(context->world_services, stream->tcp, buffer, 0, rest, sent, sending, &operation);
+    if (error) { gizlang_buffer_release(buffer); free(sending); return error; }
+    stream->unsent += rest;
+    return length;
+}
+/* The bytes of a connection's queued writes that its socket has not taken yet (gizlang_system_write_queued). */
+int64_t gizlang_system_unsent(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    return stream ? (int64_t)stream->unsent : 0;
 }
 /* The bytes a plain TCP connection takes now, without waiting: fewer than LENGTH (0 too) while its socket buffer is
  * full, as a libuv write tries first. Another stream writes all of them, waiting as gizlang_system_write does. */
