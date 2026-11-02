@@ -64,7 +64,7 @@ before the program's `main`. Clocks read the vDSO first. `dlopen` maps 64-bit sh
 the link exports the C library in the program's dynamic table, so an object built for the system C library binds
 `libc.so.6` and its kin to it. As in musl, `dlclose` unloads nothing; an object with thread-local storage is refused.
 Feature checks read CPUID (`format.c`
-`gizlang_cpu_supports`), so the link needs no compiler-rt. Such a program links no OpenSSL: `gizlang:tls` runs the
+`gizlang_cpu_supports`), so the link needs no compiler-rt. `gizlang:tls` runs the
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). Both sides also speak TLS 1.2 to a peer without TLS 1.3 (ECDHE, AES-GCM and ChaCha20-Poly1305,
 the extended master secret). A client checks the chain with `gizlang:crypto` `verifyChain` against
@@ -260,7 +260,7 @@ compiled for Windows. A program links `target.o` and the import library, and fin
 - One code path: `win32.h` gives the other files the POSIX names with their POSIX meaning (`openat` under a
   directory handle, `unlinkat` and `renameat` with POSIX semantics, `flock`, `posix_spawnp` handing the child only its
   three standard handles); `win32.c` implements them. Paths the runtime returns separate with `/`, and a capability
-  path with `\` or `:` is refused (`fs.c valid_path`). TLS trusts the system ROOT store (`org.openssl.winstore://`).
+  path with `\` or `:` is refused (`fs.c valid_path`). TLS trusts the certificates of the system ROOT store.
 - The task switch also saves `rdi`, `rsi`, `xmm6`–`xmm15` and the thread block's stack bounds (`task.c`).
 - Not on Windows (`UV_ENOSYS`, or exit 2 for `GIZLANG_WORKERS`): `exec`, stream pairs, descriptor handoff over Unix
   sockets, the parent lifeline and worker processes. Tests run one after another in the process. Signals are `INT`
