@@ -212,7 +212,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | --- | --- |
 | `sys.files()` | The working directory, as a `Dir`. |
 | `sys.directory(path)` | Any other directory, by an absolute or relative path (for example, a path from the command line). |
-| `sys.connect(host, port)`, `sys.listen(host, port)` | TCP. Names resolve through DNS. |
+| `sys.connect(host, port)`, `sys.listen(host, port)` | TCP. Names resolve through DNS. On Linux a connection whose handshake took 2 ms or more is on a long path: it gets BBR and `TCP_NOTSENT_LOWAT` 128 KiB; a near peer keeps the system's settings. |
 | `sys.bind(host, port)` | UDP. |
 | `sys.listenUnix(path)`, `sys.connectUnix(path)` | Unix-domain sockets. Refer to [Streams](#streams-listeners-and-sockets). |
 | `sys.arguments()`, `sys.environment(name)` | The command line and the environment. |
@@ -395,7 +395,8 @@ A `Stream` is a file or a connection.
   `port()` is 0. When the listener closes, its file is removed. An isolated process can reach a
   socket in its folder, or in the folder of its database, and nothing outside.
 - A `Socket` (UDP) has `send(host, port, data)`, `receive(limit)` (a `Datagram` with the
-  `host` and `port` of its sender) and `port()`.
+  `host` and `port` of its sender) and `port()`. On Linux `segment(size)` cuts one send into datagrams of SIZE bytes
+  (UDP GSO), `pace(bytes)` spaces what it sends at BYTES a second (fq) and `buffers(bytes)` sizes both kernel buffers.
 
 ### Errors and ownership
 
