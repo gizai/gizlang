@@ -973,12 +973,22 @@ int32_t gizlang_tcp_accept(Gizlang_TCP *tcp,uint64_t world,Gizlang_TCP **accepte
 static void resolved(uv_getaddrinfo_t *request,int status,struct addrinfo *result) {
     Gizlang_IOOp *operation=request->data;
     int64_t count=0;
-    for(struct addrinfo *entry=status?NULL:result;entry&&count<GIZLANG_RESOLVE_MAX;entry=entry->ai_next){
-        char *slot=operation->address+count*64;int error;
-        if(entry->ai_family==AF_INET6)error=uv_ip6_name((struct sockaddr_in6 *)entry->ai_addr,slot,64);
-        else if(entry->ai_family==AF_INET)error=uv_ip4_name((struct sockaddr_in *)entry->ai_addr,slot,64);
-        else continue;
-        if(!error)count++;
+    /* Each family keeps half the slots first, then the rest fill in order: a name with more than
+     * GIZLANG_RESOLVE_MAX IPv6 addresses listed first (a CDN) still gives an IPv4-only host its IPv4 ones. */
+    int64_t kept[2]={0,0};
+    for(int pass=0;pass<2;pass++){
+        for(struct addrinfo *entry=status?NULL:result;entry&&count<GIZLANG_RESOLVE_MAX;entry=entry->ai_next){
+            if(entry->ai_family!=AF_INET6&&entry->ai_family!=AF_INET)continue;
+            const int family=entry->ai_family==AF_INET6;
+            if(pass==0&&kept[family]>=GIZLANG_RESOLVE_MAX/2)continue;
+            if(pass==1&&entry->ai_flags==-1)continue;
+            char *slot=operation->address+count*64;
+            const int error=family?uv_ip6_name((struct sockaddr_in6 *)entry->ai_addr,slot,64)
+                :uv_ip4_name((struct sockaddr_in *)entry->ai_addr,slot,64);
+            /* A taken entry is marked so the second pass skips it. */
+            if(!error){count++;kept[family]++;}
+            entry->ai_flags=-1;
+        }
     }
     operation->transferred=count;
     if(result)uv_freeaddrinfo(result);
