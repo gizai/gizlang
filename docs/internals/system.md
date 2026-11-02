@@ -436,8 +436,8 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 ## TLS
 
-`gizlang:tls` secures a TCP `Stream` in place. Only a program that imports the module links OpenSSL; a static program
-runs Gizlang TLS 1.3 clients and servers instead ([RUNTIME](runtime.md#without-a-system-c-library)).
+`gizlang:tls` secures a TCP `Stream` in place with the Gizlang TLS 1.3 and 1.2 engines of `sdk/net/tls.giz`, on every
+target ([RUNTIME](runtime.md#without-a-system-c-library)). No program links OpenSSL.
 
 ```typescript gizlang
 import {System, Stream, IoError} from "gizlang:system";
@@ -463,7 +463,7 @@ export function secure(sys: System): Stream throws IoError {
 | `Tls.openUrlTrusting(system, url, request, pem)`, `openAtTrusting` | HTTPS with explicit trust. `openAtTrusting` takes an admitted connection address. |
 
 - After the handshake, the stream reads and writes through TLS. `close()` sends close_notify first.
-- Handshake and certificate failures are `IoError` values that name the OpenSSL or X.509 error.
+- Handshake and certificate failures are `IoError` values that name the TLS alert or the X.509 error.
 - Keep the task that creates `Credentials` alive while servers use it. The runtime releases
   the context when that task ends, after its child tasks settle.
 - Replacement affects subsequent server connections. Existing connections keep their context.
@@ -474,30 +474,25 @@ export function secure(sys: System): Stream throws IoError {
 - The authority owner admits 1 to 65,536 UTF-8 bytes that contain only public PEM CA
   certificates and white space.
 - It refuses leaf certificates, private keys, and malformed or trailing content.
-- It uses the same OpenSSL context and parser as the handshake.
+- It uses the same certificate parser as the handshake.
 - Explicit trust refuses empty bundles and HTTP before it connects. It checks the URL host. It
   never uses the system roots in place of the given authority.
 - `client` is the separate operation with system roots.
 - `tests/runtime/system/tls-authority/run.giz` verifies these limits and real TLS requests
   with the test credentials on Linux.
 
-### macOS (not executed)
+### System roots
 
-The Darwin source path is not executed yet.
+`Tls.client` and `clientUnchecked` without an authority use the trust of the system (`runtime/tls.c` `engines_init`):
 
-- For ordinary `client` calls, it uses the `SecTrust` SSL policy of the operating system. It
-  keeps the configured DNS name or IP reference.
-- It does not copy anchors. It does not read the OpenSSL root-path environment overrides, and
-  it does not use the default OpenSSL files. Linux keeps its OpenSSL system-root path.
-- Explicit authority keeps its separate PEM policy.
-- Peer conversion admits a maximum of 32 certificates, 65,536 DER bytes for each certificate,
-  and 262,144 DER bytes in total. Native intermediate fetch is disabled.
-- Evaluation uses the bounded pending quota of I/O services and the libuv worker pool. Only
-  the calling task waits. Cancellation settles the worker before trust is freed or a TLS layer
-  is admitted.
-- A `SecTrustEvaluateWithError` that is already running cannot be interrupted. Thus its
-  settlement is not an absolute guarantee of wall time.
-- Legacy renegotiation is disabled for this system-trust context.
+- Linux and other Unix systems: `SSL_CERT_FILE` and `SSL_CERT_DIR` when set, else the first CA bundle the
+  distribution has (`/etc/ssl/certs/ca-certificates.crt` and its kin), read once per process, at most 4 MiB.
+- Windows: the certificates of the system ROOT store.
+- macOS (not executed yet): the engine checks the handshake, then `SecTrust` with the SSL policy for the host
+  judges the server's chain before the program reads a byte. It copies no anchors, and native intermediate fetch is
+  off. It takes at most 32 certificates of 65,536 DER bytes each. The evaluation runs on the libuv worker pool, and
+  only the calling task waits; a running evaluation cannot be interrupted.
+- Explicit authority keeps its own PEM policy on every system.
 
 ## Many connections
 
@@ -933,9 +928,9 @@ asks again at half that time, in a task of its own. Replacing the credentials dr
 
 ### HTTP/3
 
-`gizlang:http3` serves HTTP/3 (RFC 9114) over the QUIC server of OpenSSL 3.5 or later. The runtime finds that server at run time, so a
+`gizlang:http3` serves HTTP/3 (RFC 9114) over the QUIC server of OpenSSL 3.5 or later, which the runtime loads at the first listener, so a
 host with an older OpenSSL still runs everything else; `Http3.supported()` says whether HTTP/3 is available (`bin/giz openssl` builds OpenSSL 3.5.4 into
-`$GIZLANG_CACHE/openssl`, and the runtime, the CLI and the live host link and rpath to it). `Http3.open(credentials, host, port)` listens on UDP (host `""` is every
+`$GIZLANG_CACHE/openssl`, which is on the run path of the runtime and of every program; no program links it). `Http3.open(credentials, host, port)` listens on UDP (host `""` is every
 address, port 0 any) with the certificate of the TLS credentials, and `server.serve(sys, reply)` answers every request with
 `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until `server.close()`. A request body streams
 through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to `Http.MOST_BODY` without it. Header fields use QPACK with the static
