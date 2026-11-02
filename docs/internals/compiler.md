@@ -1082,7 +1082,8 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 ### Ownership of link and file operations
 
 - `tools/cli/toolchain.giz` owns the link policy for native programs, shared generations and Wasm,
-  including split objects; `tools/cli/levels.giz` owns the CPU level copies of vector functions.
+  including split objects; `tools/cli/levels.giz` owns the CPU level copies of vector functions, and `tools/cli/machine.giz` the definitions of the
+  machine builtins (`aes_round`, `clmul`) for the target CPU, made where IR becomes an object.
 - `bin/giz` keeps only the prerequisite seed bootstrap to a fixed point, the build of the
   native C and libuv runtime, and the link of the first CLI executable.
 - Steady CLI file operations use the bounded copy, tree and atomic publication owners of the SDK.
