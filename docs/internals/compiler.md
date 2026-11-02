@@ -456,9 +456,10 @@ it by that name, not by a relative path, as it imports a dependency (`package:mo
   the limit of 62 SDK modules.
 - A release ships the libraries as interfaces and objects, not as source
   (`builder.giz libraryArtifacts`):
-  1. The builder makes one package for each library, in the order `LIBRARY_ORDER` (hw, ml, fs, db, web): each imports
-     only the ones before it. A package holds the library's files and the interfaces of the
-     libraries before it, each with its `gizlang:binary` grant, as an installed CLI gives them.
+  1. The builder makes one package for each library unit: each package of `structure/packages` whose paths lie in a
+     library folder (`db` is `db/` except `db/ml/`; `db-ml` is `db/ml/` and the `gizdb` program). The units come in the
+     order of their `depends`, each after the ones it imports. A package holds the unit's files and the interfaces of
+     the units before it, each with its `gizlang:binary` grant, as an installed CLI gives them.
      Each module has the publication fields `["*"]`.
   2. The compiler checks each package once. With the selection `*`,
      `--interface-module-package` gives the interface of each module, and
@@ -664,9 +665,12 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   - A release links each toolchain program statically, with ThinLTO and its cache.
   - `giz live` links live units at `-O0` into a shared object for each generation.
 - **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizWeb app after
-  it builds the prebuilt SDK and the units of hw, ai, fs, db and web, unless the build store holds them: 102 s on 16
-  cores, half of it the `-O1` compile of db's 232 MB of IR (2026-10-23). The CLI says each one that it builds or
-  waits for, and a live host shows that line in its heartbeat.
+  it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
+  after the units its `depends` names in `structure/packages`. A unit no file of the program reaches is not built
+  or loaded: a GizWeb app links no ai or hw unless it imports them, and `CREATE EXTENSION pgml` works where the
+  program links PostgresML (the `gizdb` server; `Server.Options.pgml`). The program compiles against the
+  interfaces it reaches, not all of each unit's. The CLI says each unit that it builds or waits for, and a live
+  host shows that line in its heartbeat.
 - **The runtime library is an archive of stored objects.** `bin/giz` `runtime_archive` makes the host's
   (a release target builds its own with `tools/native/payload.giz`). An unchanged runtime compiles nothing (0.15 s), and an
   edit to one file compiles that file (0.3 s). One serial build of all files took 645 s in a release (2026-10-13).
