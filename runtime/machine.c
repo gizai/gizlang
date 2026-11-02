@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #endif
@@ -86,6 +89,21 @@ void gizlang_machine_cpu(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSli
 }
 void gizlang_machine_topology(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
     pthread_once(&read_once, read_facts); give(status, ctx, out, &topology);
+}
+/* The CPUs this process may run on: its affinity on Linux, the online CPUs on macOS, the active CPUs of every group on
+ * Windows. At least 1. */
+int64_t gizlang_machine_cpus(void) {
+    int64_t n = 0;
+#if defined(__linux__)
+    cpu_set_t set; CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+    else n = sysconf(_SC_NPROCESSORS_ONLN);
+#elif defined(_WIN32)
+    n = (int64_t)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    return n < 1 ? 1 : n;
 }
 static void cpu_text(Text *t0) {
     Text t = {0};

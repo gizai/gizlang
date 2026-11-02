@@ -13,7 +13,7 @@ typedef int64_t (*Gizlang_Entry)(int32_t *status,Gizlang_Context *context);
 typedef struct { Gizlang_Services *services; Gizlang_WorldServices *world; Gizlang_Scheduler *scheduler; int exit_on_fault; } Gizlang_Process;
 typedef struct { const char *name; uint64_t fingerprint; Gizlang_Entry run; } Gizlang_Test;
 
-/* The CPUs this process may use (its affinity), at least 1 (parallel.c). */
+/* gizlang_cpus_allowed (runtime.h), lowered by GIZLANG_THREADS (parallel.c). */
 int64_t gizlang_cpus(void);
 /* RUN(ARGUMENT) on a thread of the one OS thread pool (parallel.c); RUN returns nonzero when that thread must exit. */
 int gizlang_pool_run(int (*run)(void *), void *argument);

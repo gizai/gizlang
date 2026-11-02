@@ -29,7 +29,6 @@
  * nesting than it, so no wait closes a cycle. Past POSTED it runs on its
  * caller alone. */
 #include "runtime.h"
-#include <uv.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -297,17 +296,22 @@ static int64_t cgroup_cpus(void) {
     return lowest;
 }
 #endif
-/* Affinity, then the cgroup quota, then GIZLANG_THREADS, each only lowering it.
+/* The CPUs this process may use: its affinity (machine.c), then the cgroup quota on Linux. */
+int64_t gizlang_cpus_allowed(void) {
+    int64_t n = gizlang_machine_cpus();
+#if defined(__linux__)
+    int64_t quota = cgroup_cpus();
+    if (quota >= 1 && quota < n) n = quota;
+#endif
+    return n;
+}
+/* gizlang_cpus_allowed, then GIZLANG_THREADS, which only lowers it.
  * Found once: the quota is a file read and every parallel section asks. */
 static _Atomic int64_t cpus_found;
 int64_t gizlang_cpus(void) {
     int64_t found = atomic_load_explicit(&cpus_found, memory_order_relaxed);
     if (found) return found;
-    int64_t n = (int64_t)uv_available_parallelism();
-#if defined(__linux__)
-    int64_t quota = cgroup_cpus();
-    if (quota >= 1 && quota < n) n = quota;
-#endif
+    int64_t n = gizlang_cpus_allowed();
     const char *text = getenv("GIZLANG_THREADS");
     if (text) { char *end; long long wanted = strtoll(text, &end, 10); if (*end == 0 && wanted >= 1 && wanted < n) n = wanted; }
     atomic_store_explicit(&cpus_found, n, memory_order_relaxed);

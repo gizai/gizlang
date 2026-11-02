@@ -218,7 +218,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | `sys.arguments()`, `sys.environment(name)` | The command line and the environment. |
 | `sys.time()` | Wall-clock milliseconds since 1970. |
 | `sys.entropy()` | An unpredictable 64-bit seed. |
-| `sys.randomBytes(n)` | `Result<bytes, IoError>`: `n` secure bytes from the OS, through the synchronous CSPRNG primitive of libuv, for keys and nonces. Zero gives empty bytes. A negative length gives `IoError`. An OS failure gives no partial result. |
+| `sys.randomBytes(n)` | `Result<bytes, IoError>`: `n` secure bytes from the OS (`getentropy`; `BCryptGenRandom` on Windows), for keys and nonces. Zero gives empty bytes. A negative length gives `IoError`. An OS failure gives no partial result. |
 | `sys.usage()` | Process measurements. Refer to [Usage](#usage). |
 | `sys.stdin()`, `sys.stdout()`, `sys.stderr()` | Standard streams. Refer to [Processes](#processes-and-standard-streams). |
 | `sys.printError(line)` | Writes `line` and a newline on standard error, for diagnostics. |

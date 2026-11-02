@@ -31,6 +31,9 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include "win32.h"
+#include <iphlpapi.h>
+#include <tlhelp32.h>
+#include <userenv.h>
 #else
 #include <unistd.h>
 #include <sys/resource.h>
@@ -40,6 +43,20 @@
 #include <termios.h>
 #include <pwd.h>
 #include <grp.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#include <mach-o/dyld.h>
+#include <net/if_dl.h>
+#elif defined(__linux__)
+#include <netpacket/packet.h>
+#include <sys/sysinfo.h>
+#endif
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <sys/utsname.h>
+extern char **environ;
 #endif
 #ifdef __APPLE__
 #include <sys/random.h> // getentropy; glibc declares it in unistd.h
@@ -50,7 +67,7 @@
 
 enum {
     STREAM_TABLE_INITIAL_CAPACITY = 16, STREAM_READ_MAX_BYTES = 1 << 20, READ_WHOLE_BYTES = 64 << 20,
-    RANDOM_READ_MAX_BYTES = 256 * 1024, DNS_HOST_CAPACITY = 256,
+    RANDOM_READ_MAX_BYTES = 256, DNS_HOST_CAPACITY = 256,
     SYSTEM_ERROR_BOUND = 4096, PROCESS_EXIT_MAX = 255
 };
 
@@ -479,10 +496,17 @@ static int process_io(int64_t *read, int64_t *written) {
 typedef struct {int64_t resident,peak,user_micros,system_micros,read,written,error;} Gizlang_ProcessUsage;
 void gizlang_system_process_usage(int32_t *status,Gizlang_Context *context,int64_t system,Gizlang_ProcessUsage *out){
     (void)context; *out=(Gizlang_ProcessUsage){0};if(!find(status,system,1u<<SYSTEM))return;
-    uv_rusage_t usage;int error=uv_getrusage(&usage);if(error){out->error=error;return;}
+#ifdef _WIN32
+    FILETIME created,ended,kernel,user;
+    if(!GetProcessTimes(GetCurrentProcess(),&created,&ended,&kernel,&user)){out->error=uv_translate_sys_error(GetLastError());return;}
+    out->user_micros=(int64_t)((((uint64_t)user.dwHighDateTime<<32)|user.dwLowDateTime)/10);
+    out->system_micros=(int64_t)((((uint64_t)kernel.dwHighDateTime<<32)|kernel.dwLowDateTime)/10);
+#else
+    struct rusage usage;if(getrusage(RUSAGE_SELF,&usage)<0){out->error=-errno;return;}
     out->user_micros=(int64_t)usage.ru_utime.tv_sec*1000000+usage.ru_utime.tv_usec;
     out->system_micros=(int64_t)usage.ru_stime.tv_sec*1000000+usage.ru_stime.tv_usec;
-    error=process_memory(0,&out->resident,&out->peak);if(!error)error=process_io(&out->read,&out->written);
+#endif
+    int error=process_memory(0,&out->resident,&out->peak);if(!error)error=process_io(&out->read,&out->written);
     out->error=error;
 }
 /* System.memoryOf: another process's memory (process_memory). */
@@ -492,19 +516,98 @@ void gizlang_system_process_memory(int32_t *status,Gizlang_Context *context,int6
     if(pid<=0){out->error=UV_EINVAL;return;}
     out->error=process_memory(pid,&out->resident,&out->peak);
 }
-/* System.cpuInfo: one line a CPU, "SPEED USER NICE SYS IDLE IRQ MODEL" (MHz and milliseconds, libuv's uv_cpu_info). */
+#ifdef _WIN32
+/* WIDE (LENGTH wide characters, or -1 up to its NUL) as UTF-8 in OUT, ROOM bytes ended by a NUL ("" when it does not
+ * fit); its length. */
+static int utf8_of(const wchar_t *wide, int length, char *out, int room) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, length, out, room - 1, NULL, NULL);
+    if (n < 0) n = 0;
+    if (length == -1 && n > 0) n -= 1;
+    out[n] = 0; return n;
+}
+/* The REG_SZ value NAME of key PATH under HKEY_LOCAL_MACHINE as UTF-8 in OUT, or "". */
+static void machine_registry_text(const wchar_t *path, const wchar_t *name, char *out, int room) {
+    wchar_t value[256]; DWORD size = sizeof value; out[0] = 0;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, path, name, RRF_RT_REG_SZ, NULL, value, &size) == ERROR_SUCCESS) utf8_of(value, -1, out, room);
+}
+#endif
+/* One line of the CPU text: "SPEED USER NICE SYS IDLE IRQ MODEL", MHz and milliseconds. */
+static void cpu_line(char **text, size_t *used, size_t *room, int64_t speed, uint64_t user, uint64_t nice, uint64_t sys,
+                     uint64_t idle, uint64_t irq, const char *model) {
+    if (!*text) return;
+    size_t need = 128 + strlen(model);
+    if (*used + need > *room) {
+        size_t grown = (*room + need) * 2; char *more = realloc(*text, grown);
+        if (!more) { free(*text); *text = NULL; return; }
+        *text = more; *room = grown;
+    }
+    *used += (size_t)snprintf(*text + *used, *room - *used, "%lld %llu %llu %llu %llu %llu %s\n", (long long)speed,
+                              (unsigned long long)user, (unsigned long long)nice, (unsigned long long)sys,
+                              (unsigned long long)idle, (unsigned long long)irq, model);
+}
+/* System.cpuInfo: one line a CPU, "SPEED USER NICE SYS IDLE IRQ MODEL" (MHz and milliseconds, as Node's os.cpus): Linux
+ * /proc/stat, /proc/cpuinfo and cpufreq, macOS the host's processor load and sysctl, Windows the processor performance
+ * counters and the registry. */
 void gizlang_system_cpus(int32_t *status,Gizlang_Context *context,int64_t system,Gizlang_OwnedSlice *out){
     *out=(Gizlang_OwnedSlice){0};if(!find(status,system,1u<<SYSTEM))return;
-    uv_cpu_info_t *cpus;int count;if(uv_cpu_info(&cpus,&count))return;
-    size_t room=1;for(int i=0;i<count;i++)room+=128+strlen(cpus[i].model);
-    char *text=malloc(room);size_t used=0;
-    for(int i=0;text&&i<count;i++){
-        const uv_cpu_info_t *c=&cpus[i];
-        used+=(size_t)snprintf(text+used,room-used,"%d %llu %llu %llu %llu %llu %s\n",c->speed,
-            (unsigned long long)c->cpu_times.user,(unsigned long long)c->cpu_times.nice,(unsigned long long)c->cpu_times.sys,
-            (unsigned long long)c->cpu_times.idle,(unsigned long long)c->cpu_times.irq,c->model);
+    size_t room = 4096, used = 0; char *text = malloc(room);
+#if defined(__linux__)
+    const uint64_t tick = 1000 / (uint64_t)(sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100);
+    char models[256][128]; int named = 0; char line[1024];
+    FILE *info = fopen("/proc/cpuinfo", "r");
+    while (info && fgets(line, sizeof line, info) && named < 256) {
+        if (strncmp(line, "model name", 10) != 0) continue;
+        const char *value = strchr(line, ':'); if (!value) continue;
+        value += value[1] == ' ' ? 2 : 1;
+        snprintf(models[named], sizeof models[named], "%.*s", (int)strcspn(value, "\n"), value); named++;
     }
-    uv_free_cpu_info(cpus,count);
+    if (info) fclose(info);
+    FILE *stat = fopen("/proc/stat", "r");
+    while (stat && fgets(line, sizeof line, stat)) {
+        unsigned cpu; unsigned long long user, nice, sys, idle, wait, irq;
+        if (strncmp(line, "cpu", 3) != 0 || line[3] < '0' || line[3] > '9') continue;
+        if (sscanf(line + 3, "%u %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice, &sys, &idle, &wait, &irq) != 7) continue;
+        char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", cpu);
+        long long khz = 0; FILE *frequency = fopen(path, "r");
+        if (frequency) { if (fscanf(frequency, "%lld", &khz) != 1) khz = 0; fclose(frequency); }
+        cpu_line(&text, &used, &room, khz / 1000, user * tick, nice * tick, sys * tick, idle * tick, irq * tick,
+                 (int)cpu < named ? models[cpu] : named ? models[0] : "unknown");
+    }
+    if (stat) fclose(stat);
+#elif defined(__APPLE__)
+    natural_t count = 0; processor_info_array_t loads = NULL; mach_msg_type_number_t size = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &loads, &size) == KERN_SUCCESS) {
+        const uint64_t tick = 1000 / (uint64_t)(sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100);
+        char model[256] = "unknown"; size_t model_size = sizeof model; uint64_t hertz = 0; size_t hertz_size = sizeof hertz;
+        if (sysctlbyname("machdep.cpu.brand_string", model, &model_size, NULL, 0) != 0) strcpy(model, "unknown");
+        if (sysctlbyname("hw.cpufrequency", &hertz, &hertz_size, NULL, 0) != 0) hertz = 0;
+        const processor_cpu_load_info_data_t *each = (const processor_cpu_load_info_data_t *)loads;
+        for (natural_t i = 0; i < count; i++)
+            cpu_line(&text, &used, &room, (int64_t)(hertz / 1000000), (uint64_t)each[i].cpu_ticks[CPU_STATE_USER] * tick,
+                     (uint64_t)each[i].cpu_ticks[CPU_STATE_NICE] * tick, (uint64_t)each[i].cpu_ticks[CPU_STATE_SYSTEM] * tick,
+                     (uint64_t)each[i].cpu_ticks[CPU_STATE_IDLE] * tick, 0, model);
+        vm_deallocate(mach_task_self(), (vm_address_t)loads, (vm_size_t)size * sizeof(integer_t));
+    }
+#elif defined(_WIN32)
+    /* SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION of NtQuerySystemInformation (class 8); its kernel time holds the idle time. */
+    typedef struct { LARGE_INTEGER idle, kernel, user, dpc, interrupt; ULONG interrupts; } Performance;
+    typedef LONG (WINAPI *Query)(int, void *, ULONG, ULONG *);
+    Query query = (Query)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    const DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    Performance *each = count ? calloc(count, sizeof *each) : NULL; ULONG got = 0;
+    if (query && each && query(8, each, (ULONG)(count * sizeof *each), &got) == 0) {
+        for (DWORD i = 0; i < got / sizeof *each; i++) {
+            wchar_t path[96]; char model[256]; DWORD mhz = 0, size = sizeof mhz;
+            swprintf(path, 96, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%lu", (unsigned long)i);
+            machine_registry_text(path, L"ProcessorNameString", model, sizeof model);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, path, L"~MHz", RRF_RT_REG_DWORD, NULL, &mhz, &size) != ERROR_SUCCESS) mhz = 0;
+            cpu_line(&text, &used, &room, mhz, (uint64_t)each[i].user.QuadPart / 10000, 0,
+                     (uint64_t)(each[i].kernel.QuadPart - each[i].idle.QuadPart) / 10000, (uint64_t)each[i].idle.QuadPart / 10000,
+                     (uint64_t)each[i].interrupt.QuadPart / 10000, model[0] ? model : "unknown");
+        }
+    }
+    free(each);
+#endif
     if(!text){*status=GIZLANG_FAULT_MEMORY;return;}
     owned(context,status,text,(int64_t)used,out);free(text);
 }
@@ -530,7 +633,7 @@ uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64
     return bits;
 }
 /* The secure OS bytes primitive: one allocation, filled by synchronous
- * libuv OS randomness in bounded chunks; never return partial bytes.
+ * OS randomness (getentropy, 256 bytes a call) in bounded chunks; never return partial bytes.
  * Result layout matches sdk/core/system.giz RandomBytes (bytes, error). */
 typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_RandomBytes;
 void gizlang_system_random_bytes(int32_t *status, Gizlang_Context *context,
@@ -545,7 +648,7 @@ void gizlang_system_random_bytes(int32_t *status, Gizlang_Context *context,
     while (done < (uint64_t)count) {
         size_t chunk = (uint64_t)count - done;
         if (chunk > RANDOM_READ_MAX_BYTES) chunk = RANDOM_READ_MAX_BYTES;
-        int error = uv_random(NULL, NULL, (char *)data + done, chunk, 0, NULL);
+        int error = getentropy((char *)data + done, chunk) ? -errno : 0;
         if (error) {
             out->error = error;
             gizlang_buffer_free(context, data); return;
@@ -582,22 +685,32 @@ void gizlang_system_environment(int32_t *status, Gizlang_Context *context, int64
     out->address = 0; out->length = 0;
     if (value) owned(context, status, value, (int64_t)strlen(value), out);
 }
-/* System.environmentVariables: every variable as NAME=VALUE entries, each ended by a NUL (libuv uv_os_environ: UTF-8 on
- * every OS, where Windows' environ is the ANSI code page). Each entry is noted, as a read of one name is. */
+/* System.environmentVariables: every variable as NAME=VALUE entries, each ended by a NUL, UTF-8 on every OS (Windows'
+ * environ is the ANSI code page, so its wide block is read there). Each entry is noted, as a read of one name is. */
 void gizlang_system_environment_all(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     if (!find(status, system, 1u << SYSTEM)) return;
-    uv_env_item_t *items; int count;
-    if (uv_os_environ(&items, &count)) return;
-    size_t room = 0;
-    for (int i = 0; i < count; i++) room += strlen(items[i].name) + strlen(items[i].value) + 2;
-    char *text = malloc(room ? room : 1); size_t used = 0;
-    for (int i = 0; text && i < count; i++) {
-        int n = snprintf(text + used, room - used, "%s=%s", items[i].name, items[i].value);
-        gizlang_inputs_note('e', -1, text + used, (size_t)n);
-        used += (size_t)n + 1; text[used - 1] = 0;
+    size_t room = 1, used = 0;
+#ifdef _WIN32
+    wchar_t *block = GetEnvironmentStringsW();
+    for (wchar_t *at = block; at && *at; at += wcslen(at) + 1) room += wcslen(at) * 3 + 1;
+    char *text = malloc(room);
+    // Entries that start with '=' are the shell's hidden per-drive folders, not variables.
+    for (wchar_t *at = block; text && at && *at; at += wcslen(at) + 1) {
+        if (at[0] == L'=' || !wcschr(at, L'=')) continue;
+        int n = utf8_of(at, -1, text + used, (int)(room - used)); if (n <= 0) continue;
+        gizlang_inputs_note('e', -1, text + used, (size_t)n); used += (size_t)n + 1;
     }
-    uv_os_free_environ(items, count);
+    if (block) FreeEnvironmentStringsW(block);
+#else
+    for (char **at = environ; at && *at; at++) room += strlen(*at) + 1;
+    char *text = malloc(room);
+    for (char **at = environ; text && at && *at; at++) {
+        const char *equals = strchr(*at, '='); if (!equals || equals == *at) continue;
+        size_t n = strlen(*at); memcpy(text + used, *at, n + 1);
+        gizlang_inputs_note('e', -1, text + used, n); used += n + 1;
+    }
+#endif
     if (!text) { *status = GIZLANG_FAULT_MEMORY; return; }
     owned(context, status, text, (int64_t)used, out); free(text);
 }
@@ -633,6 +746,34 @@ static int64_t descriptor_access(int fd){
     return (access==O_RDONLY||access==O_RDWR?1:0)|(access==O_WRONLY||access==O_RDWR?2:0);
 }
 static int descriptor_allows(int fd,int64_t mode){return (descriptor_access(fd)&mode)==mode;}
+/* What descriptor FD is: a terminal, a file (a regular file or another device), a pipe (a fifo or a stream socket) or a
+ * datagram socket. HANDLE_UNKNOWN when it is closed or none of these. */
+enum { HANDLE_UNKNOWN, HANDLE_FILE, HANDLE_TTY, HANDLE_PIPE, HANDLE_DATAGRAM };
+static int handle_kind(int fd) {
+#if defined(_WIN32)
+    HANDLE handle = (HANDLE)_get_osfhandle(fd); DWORD mode;
+    if (handle == INVALID_HANDLE_VALUE) return HANDLE_UNKNOWN;
+    switch (GetFileType(handle)) {
+    case FILE_TYPE_DISK: return HANDLE_FILE;
+    case FILE_TYPE_PIPE: return HANDLE_PIPE;
+    case FILE_TYPE_CHAR: return GetConsoleMode(handle, &mode) ? HANDLE_TTY : HANDLE_FILE;
+    default: return HANDLE_UNKNOWN;
+    }
+#else
+    if (isatty(fd)) return HANDLE_TTY;
+    struct stat info; if (fstat(fd, &info) < 0) return HANDLE_UNKNOWN;
+    if (S_ISREG(info.st_mode) || S_ISCHR(info.st_mode)) return HANDLE_FILE;
+    if (S_ISFIFO(info.st_mode)) return HANDLE_PIPE;
+    if (!S_ISSOCK(info.st_mode)) return HANDLE_UNKNOWN;
+    int type; socklen_t length = sizeof type;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length)) return HANDLE_UNKNOWN;
+    if (type == SOCK_STREAM) return HANDLE_PIPE;
+    /* A Unix datagram socket is an IPC channel too (a parent's channel of messages). */
+    struct sockaddr_storage address; length = sizeof address;
+    if (getsockname(fd, (struct sockaddr *)&address, &length)) return HANDLE_UNKNOWN;
+    return address.ss_family == AF_UNIX ? HANDLE_PIPE : type == SOCK_DGRAM ? HANDLE_DATAGRAM : HANDLE_UNKNOWN;
+#endif
+}
 /* A socket or pipe stream given to a child: the child gets the OS descriptor with all its access, so a stream narrowed
  * below that access (an import or duplicate with less) is refused, as a narrowed file grant is. 0, or a negative code. */
 static int64_t stream_grant(Gizlang_Context *context,Stream *source,int64_t need,int *fd){
@@ -652,8 +793,8 @@ int64_t gizlang_system_import_descriptor(int32_t *status,Gizlang_Context *contex
     if(fd<0||fd>INT32_MAX||access<1||access>3||(mode&~(polled|3)))return UV_EINVAL;
     /* A socket or fifo (an IPC channel, a pipe end) is a stream, which reads and writes at once: as a file, the reader
      * task's wait turned every write away with EBUSY (a cluster worker's first process.send). */
-    uv_handle_type type=uv_guess_handle((int)fd);
-    if(type==UV_NAMED_PIPE||type==UV_TCP||(mode&polled)){
+    int kind=handle_kind((int)fd);
+    if(kind==HANDLE_PIPE||(mode&polled)){
         if(!descriptor_allows((int)fd,access))return UV_EACCES;
         Stream *stream=create(context,status,PIPE_STREAM);if(!stream)return 0;
         int error=gizlang_services_standard(context->world_services,(int)fd,&stream->tcp);
@@ -1679,9 +1820,11 @@ void gizlang_system_stream_pair(int32_t *status, Gizlang_Context *context, int64
         out->first = UV_EMFILE; return;
     }
 #else
-    // libuv sets close-on-exec on each OS (macOS has no SOCK_CLOEXEC).
-    int made_pair = uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
-    if (made_pair) { out->first = made_pair; return; }
+    // Close-on-exec by fcntl: macOS has no SOCK_CLOEXEC.
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { out->first = -errno; return; }
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) || fcntl(fds[1], F_SETFD, FD_CLOEXEC)) {
+        out->first = -errno; close(fds[0]); close(fds[1]); return;
+    }
 #endif
     Stream *made[2] = {NULL, NULL};
     for (int i = 0; i < 2; i++) {
@@ -1981,8 +2124,8 @@ int64_t gizlang_system_standard(int32_t *status,Gizlang_Context *context,int64_t
     if(!find(status,system,1u<<SYSTEM))return 0;
     if(fd<0||fd>2)return UV_EINVAL;
     struct stat info;if(fstat((int)fd,&info)<0)return -errno;
-    uv_handle_type type=uv_guess_handle((int)fd);
-    int file=type==UV_FILE||type==UV_UNKNOWN_HANDLE;
+    int kind=handle_kind((int)fd);
+    int file=kind==HANDLE_FILE||kind==HANDLE_UNKNOWN;
     Stream *stream=create(context,status,file?FILE_STREAM:PIPE_STREAM);if(!stream)return 0;
     int error;
     if(file){
@@ -2017,7 +2160,6 @@ static char **unpack(char *data,size_t size,size_t prefix) {
     for(size_t i=0;i<size;){list[index++]=data+i;i+=strlen(data+i)+1;}
     return list;
 }
-extern char **environ;
 /* The environment of a new program (System.spawn, System.exec): ADDS (NAME=VALUE; the last of a name wins), then,
  * when INHERIT, this process's entries that ADDS does not replace. An explicitly empty environment never copies
  * platform secrets. NULL with *ERROR set when an entry has no name or memory runs out. */
@@ -2474,11 +2616,22 @@ typedef struct {Gizlang_OwnedSlice path;int64_t error;} SystemPath;
  * and environment are caller-controlled spellings, not installation identity. */
 void gizlang_system_executable_path(int32_t *status,Gizlang_Context *context,int64_t system,SystemPath *out){
     memset(out,0,sizeof(*out));if(!find(status,system,1u<<SYSTEM))return;
-    char path[GIZLANG_FS_PATH_BYTES];size_t size=sizeof(path);
-    int error=uv_exepath(path,&size);
-    if(error){out->error=error;return;}
-    /* Darwin libuv can report capacity-1 after silently truncating. Refuse
-     * that boundary instead of returning a partial installation identity. */
+    char path[GIZLANG_FS_PATH_BYTES];size_t size=0;
+#if defined(__linux__)
+    ssize_t n=readlink("/proc/self/exe",path,sizeof(path));
+    if(n<0){out->error=-errno;return;}
+    size=(size_t)n;
+#elif defined(__APPLE__)
+    char found[GIZLANG_FS_PATH_BYTES];uint32_t room=sizeof(found);
+    if(_NSGetExecutablePath(found,&room)!=0){out->error=UV_ENAMETOOLONG;return;}
+    char *resolved=realpath(found,NULL);if(!resolved){out->error=-errno;return;}
+    size=strlen(resolved);if(size<sizeof(path))memcpy(path,resolved,size);free(resolved);
+#elif defined(_WIN32)
+    wchar_t wide[GIZLANG_FS_PATH_BYTES/3];DWORD length=GetModuleFileNameW(NULL,wide,GIZLANG_FS_PATH_BYTES/3);
+    if(!length||length>=GIZLANG_FS_PATH_BYTES/3){out->error=length?UV_ENAMETOOLONG:uv_translate_sys_error(GetLastError());return;}
+    size=(size_t)utf8_of(wide,(int)length,path,sizeof(path));
+#endif
+    /* A path that fills the buffer may be cut: refuse it rather than return a partial installation identity. */
     if(!size||size>=sizeof(path)-1){out->error=UV_ENAMETOOLONG;return;}
 #ifdef _WIN32
     for(size_t i=0;i<size;i++)if(path[i]=='\\')path[i]='/';  /* the SDK's paths separate with / (sdk/core/path.giz) */
@@ -2519,7 +2672,7 @@ static void system_text(int32_t *status, Gizlang_Context *context, const char *t
 }
 int64_t gizlang_system_is_terminal(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
-    return fd >= 0 && fd <= INT32_MAX && uv_guess_handle((uv_file)fd) == UV_TTY;
+    return fd >= 0 && fd <= INT32_MAX && handle_kind((int)fd) == HANDLE_TTY;
 }
 typedef struct { int64_t columns, rows, error; } Gizlang_TerminalSize;
 void gizlang_system_terminal_size(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd, Gizlang_TerminalSize *out) {
@@ -2573,19 +2726,41 @@ int64_t gizlang_system_terminal_raw(int32_t *status, Gizlang_Context *context, i
 #endif
     return terminal_set((int)fd, &mode);
 }
-/* System.userInfo: user UID (-1: the effective user) as "UID\nGID\nNAME\nHOME\nSHELL" (libuv; on Windows only the
- * current user, with UID and GID -1 and no shell). */
+/* System.userInfo: user UID (-1: the effective user) as "UID\nGID\nNAME\nHOME\nSHELL" (on Windows only the current
+ * user, with UID and GID -1 and no shell). */
 void gizlang_system_user(int32_t *status, Gizlang_Context *context, int64_t system, int64_t uid, Gizlang_SystemText *out) {
     memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
-    uv_passwd_t user; int error = uid < 0 ? uv_os_get_passwd(&user) : uv_os_get_passwd2(&user, (uv_uid_t)uid);
-    if (error) { out->error = error; return; }
-    size_t room = 64 + strlen(user.username) + (user.homedir ? strlen(user.homedir) : 0) + (user.shell ? strlen(user.shell) : 0);
-    char *text = malloc(room);
-    if (!text) { uv_os_free_passwd(&user); *status = GIZLANG_FAULT_MEMORY; return; }
-    int n = snprintf(text, room, "%lld\n%lld\n%s\n%s\n%s", (long long)user.uid, (long long)user.gid, user.username,
-                     user.homedir ? user.homedir : "", user.shell ? user.shell : "");
-    uv_os_free_passwd(&user);
+#if defined(_WIN32)
+    if (uid >= 0) { out->error = UV_ENOTSUP; return; }
+    wchar_t wide[512]; DWORD size = 257; char name[1024], home[1024] = "";
+    if (!GetUserNameW(wide, &size)) { out->error = uv_translate_sys_error((int)GetLastError()); return; }
+    if (!utf8_of(wide, -1, name, sizeof name)) { out->error = UV_ENAMETOOLONG; return; }
+    HANDLE token;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_READ, &token)) {
+        size = 512; if (GetUserProfileDirectoryW(token, wide, &size) && !utf8_of(wide, -1, home, sizeof home)) home[0] = 0;
+        CloseHandle(token);
+    }
+    for (char *c = home; *c; c++) if (*c == '\\') *c = '/';  /* the SDK's paths separate with / (sdk/core/path.giz) */
+    char text[2200]; int n = snprintf(text, sizeof text, "-1\n-1\n%s\n%s\n", name, home);
+    system_text(status, context, text, n > 0 ? (size_t)n : 0, 0, out);
+#else
+    struct passwd record, *found = NULL; size_t room = 4096; char *buffer = NULL; int error;
+    for (;;) {
+        char *grown = realloc(buffer, room); if (!grown) { free(buffer); *status = GIZLANG_FAULT_MEMORY; return; }
+        buffer = grown;
+        error = getpwuid_r(uid < 0 ? geteuid() : (uid_t)uid, &record, buffer, room, &found);
+        if (error != ERANGE || room >= 1u << 20) break;
+        room *= 4;
+    }
+    if (error || !found) { free(buffer); out->error = error ? -error : UV_ENOENT; return; }
+    size_t size = 64 + strlen(record.pw_name) + (record.pw_dir ? strlen(record.pw_dir) : 0) + (record.pw_shell ? strlen(record.pw_shell) : 0);
+    char *text = malloc(size);
+    if (!text) { free(buffer); *status = GIZLANG_FAULT_MEMORY; return; }
+    int n = snprintf(text, size, "%lld\n%lld\n%s\n%s\n%s", (long long)record.pw_uid, (long long)record.pw_gid, record.pw_name,
+                     record.pw_dir ? record.pw_dir : "", record.pw_shell ? record.pw_shell : "");
+    free(buffer);
     system_text(status, context, text, n > 0 ? (size_t)n : 0, 0, out); free(text);
+#endif
 }
 /* System.credentials: "UID EUID GID EGID GROUP..." of this process; on Windows "-1 -1 -1 -1". */
 void gizlang_system_credentials(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_SystemText *out) {
@@ -2645,29 +2820,205 @@ int64_t gizlang_system_init_groups(int32_t *status, Gizlang_Context *context, in
     return initgroups(name, (gid_t)group) < 0 ? -errno : 0;
 #endif
 }
-/* System.interfaces: one line an address, "NAME\tADDRESS\tNETMASK\tFAMILY\tMAC\tINTERNAL\tSCOPE" (libuv's
- * uv_interface_addresses, as Node's os.networkInterfaces). */
+/* System.interfaces: one line an address of each running interface, "NAME\tADDRESS\tNETMASK\tFAMILY\tMAC\tINTERNAL\tSCOPE"
+ * (as Node's os.networkInterfaces; SCOPE -1 for IPv4). */
+static size_t interface_line(char *text, size_t room, const char *name, const struct sockaddr *address, const struct sockaddr *mask,
+                             const unsigned char *mac, int internal) {
+    char host[64] = "", netmask[64] = "", hardware[18]; int six = address->sa_family == AF_INET6; long long scope = -1;
+    if (six) {
+        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)address;
+        inet_ntop(AF_INET6, &at->sin6_addr, host, sizeof host); scope = (long long)at->sin6_scope_id;
+        if (mask) inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)mask)->sin6_addr, netmask, sizeof netmask);
+    } else {
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)address)->sin_addr, host, sizeof host);
+        if (mask) inet_ntop(AF_INET, &((const struct sockaddr_in *)mask)->sin_addr, netmask, sizeof netmask);
+    }
+    snprintf(hardware, sizeof hardware, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    int n = snprintf(text, room, "%s\t%s\t%s\t%s\t%s\t%d\t%lld\n", name, host, netmask, six ? "IPv6" : "IPv4", hardware, internal, scope);
+    return n > 0 && (size_t)n < room ? (size_t)n : 0;
+}
 void gizlang_system_interfaces(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_SystemText *out) {
     memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
-    uv_interface_address_t *list; int count; int error = uv_interface_addresses(&list, &count);
-    if (error) { out->error = error; return; }
-    size_t room = 1; for (int i = 0; i < count; i++) room += strlen(list[i].name) + 200;
-    char *text = malloc(room); size_t used = 0;
-    for (int i = 0; text && i < count; i++) {
-        const uv_interface_address_t *item = &list[i]; char address[64] = "", mask[64] = "", mac[18];
-        int six = item->address.address4.sin_family == AF_INET6; long long scope = -1;
-        if (six) {
-            uv_ip6_name(&item->address.address6, address, sizeof address); uv_ip6_name(&item->netmask.netmask6, mask, sizeof mask);
-            scope = (long long)item->address.address6.sin6_scope_id;
-        } else {
-            uv_ip4_name(&item->address.address4, address, sizeof address); uv_ip4_name(&item->netmask.netmask4, mask, sizeof mask);
-        }
-        const unsigned char *p = (const unsigned char *)item->phys_addr;
-        snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x", p[0], p[1], p[2], p[3], p[4], p[5]);
-        used += (size_t)snprintf(text + used, room - used, "%s\t%s\t%s\t%s\t%s\t%d\t%lld\n", item->name, address, mask,
-                                 six ? "IPv6" : "IPv4", mac, item->is_internal ? 1 : 0, scope);
+#if defined(_WIN32)
+    ULONG size = 16384; IP_ADAPTER_ADDRESSES *list = NULL; ULONG error = ERROR_BUFFER_OVERFLOW;
+    for (int tries = 0; error == ERROR_BUFFER_OVERFLOW && tries < 4; tries++) {
+        free(list); list = malloc(size); if (!list) { *status = GIZLANG_FAULT_MEMORY; return; }
+        error = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, list, &size);
     }
-    uv_free_interface_addresses(list, count);
+    if (error != ERROR_SUCCESS) { free(list); out->error = uv_translate_sys_error((int)error); return; }
+    size_t room = 1;
+    for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) room += 1200;
+    char *text = malloc(room); size_t used = 0;
+    for (IP_ADAPTER_ADDRESSES *a = list; text && a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        char name[1024]; if (!utf8_of(a->FriendlyName, -1, name, sizeof name)) continue;
+        unsigned char mac[6] = {0}; memcpy(mac, a->PhysicalAddress, a->PhysicalAddressLength < 6 ? a->PhysicalAddressLength : 6);
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            const struct sockaddr *address = u->Address.lpSockaddr;
+            if (address->sa_family != AF_INET && address->sa_family != AF_INET6) continue;
+            struct sockaddr_storage mask; memset(&mask, 0, sizeof mask); mask.ss_family = address->sa_family;
+            unsigned char *bits = address->sa_family == AF_INET6 ? (unsigned char *)&((struct sockaddr_in6 *)&mask)->sin6_addr
+                                                                 : (unsigned char *)&((struct sockaddr_in *)&mask)->sin_addr;
+            for (unsigned i = 0; i < u->OnLinkPrefixLength && i < 128; i++) bits[i / 8] |= (unsigned char)(0x80 >> (i % 8));
+            used += interface_line(text + used, room - used, name, address, (struct sockaddr *)&mask, mac,
+                                   a->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+        }
+    }
+    free(list);
+#else
+    struct ifaddrs *list;
+    if (getifaddrs(&list)) { out->error = -errno; return; }
+    size_t room = 1;
+    for (struct ifaddrs *a = list; a; a = a->ifa_next) room += strlen(a->ifa_name) + 200;
+    char *text = malloc(room); size_t used = 0;
+    for (struct ifaddrs *a = list; text && a; a = a->ifa_next) {
+        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING)) continue;
+        if (a->ifa_addr->sa_family != AF_INET && a->ifa_addr->sa_family != AF_INET6) continue;
+        /* The hardware address is a separate entry of the same name: AF_PACKET on Linux, AF_LINK on macOS. */
+        unsigned char mac[6] = {0};
+        for (struct ifaddrs *b = list; b; b = b->ifa_next) {
+            if (!b->ifa_addr || strcmp(b->ifa_name, a->ifa_name)) continue;
+#if defined(__linux__)
+            if (b->ifa_addr->sa_family == AF_PACKET) { memcpy(mac, ((struct sockaddr_ll *)b->ifa_addr)->sll_addr, 6); break; }
+#elif defined(__APPLE__)
+            if (b->ifa_addr->sa_family == AF_LINK) { memcpy(mac, LLADDR((struct sockaddr_dl *)b->ifa_addr), 6); break; }
+#endif
+        }
+        used += interface_line(text + used, room - used, a->ifa_name, a->ifa_addr, a->ifa_netmask, mac, (a->ifa_flags & IFF_LOOPBACK) != 0);
+    }
+    freeifaddrs(list);
+#endif
     if (!text) { *status = GIZLANG_FAULT_MEMORY; return; }
     system_text(status, context, text, used, 0, out); free(text);
+}
+/* System.hostname and osInfo: "HOSTNAME\nSYSNAME\nRELEASE\nVERSION\nMACHINE" (uname; on Windows "Windows_NT", the
+ * build as MAJOR.MINOR.BUILD and the product name). */
+void gizlang_system_host(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_SystemText *out) {
+    memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    char text[2048];
+#if defined(_WIN32)
+    wchar_t wide[256]; DWORD size = 256; char host[1024], release[64], version[256];
+    if (!GetComputerNameExW(ComputerNameDnsHostname, wide, &size)) { out->error = uv_translate_sys_error((int)GetLastError()); return; }
+    utf8_of(wide, -1, host, sizeof host);
+    /* RtlGetVersion tells the true build; GetVersionEx answers what the manifest claims. */
+    RTL_OSVERSIONINFOW info = {.dwOSVersionInfoSize = sizeof info};
+    LONG (WINAPI *get_version)(RTL_OSVERSIONINFOW *) =
+        (LONG (WINAPI *)(RTL_OSVERSIONINFOW *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (!get_version || get_version(&info)) memset(&info, 0, sizeof info);
+    snprintf(release, sizeof release, "%lu.%lu.%lu", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
+    machine_registry_text(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"ProductName", version, sizeof version);
+    SYSTEM_INFO machine; GetNativeSystemInfo(&machine);
+    const char *architecture = machine.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "x86_64"
+        : machine.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? "arm64"
+        : machine.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL ? "i686" : "unknown";
+    int n = snprintf(text, sizeof text, "%s\nWindows_NT\n%s\n%s\n%s", host, release, version, architecture);
+#else
+    char host[256]; struct utsname name;
+    if (gethostname(host, sizeof host)) { out->error = -errno; return; }
+    host[sizeof host - 1] = 0;
+    if (uname(&name)) { out->error = -errno; return; }
+    int n = snprintf(text, sizeof text, "%s\n%s\n%s\n%s\n%s", host, name.sysname, name.release, name.version, name.machine);
+#endif
+    system_text(status, context, text, n > 0 && (size_t)n < sizeof text ? (size_t)n : 0, 0, out);
+}
+/* System.loadAverage, uptime and memoryInfo: "ONE FIVE FIFTEEN UPTIME TOTAL AVAILABLE", the load averages (0 on
+ * Windows, which has none), seconds since boot and bytes of physical memory (Linux MemAvailable, macOS free and inactive
+ * pages, Windows available physical memory). */
+void gizlang_system_load(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_OwnedSlice *out) {
+    *out = (Gizlang_OwnedSlice){0}; if (!find(status, system, 1u << SYSTEM)) return;
+    double load[3] = {0, 0, 0}, uptime = 0; uint64_t total = 0, available = 0;
+#if defined(_WIN32)
+    uptime = (double)GetTickCount64() / 1000;
+    MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
+    if (GlobalMemoryStatusEx(&memory)) { total = memory.ullTotalPhys; available = memory.ullAvailPhys; }
+#else
+    if (getloadavg(load, 3) < 0) load[0] = load[1] = load[2] = 0;
+#if defined(__linux__)
+    struct timespec boot; if (!clock_gettime(CLOCK_BOOTTIME, &boot)) uptime = (double)boot.tv_sec + (double)boot.tv_nsec / 1e9;
+    FILE *file = fopen("/proc/meminfo", "r"); char line[256];
+    while (file && fgets(line, sizeof line, file)) {
+        unsigned long long kib;
+        if (sscanf(line, "MemTotal: %llu kB", &kib) == 1) total = kib * 1024;
+        else if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) available = kib * 1024;
+    }
+    if (file) fclose(file);
+    struct sysinfo info;
+    if ((!total || !available) && !sysinfo(&info)) {
+        if (!total) total = (uint64_t)info.totalram * info.mem_unit;
+        if (!available) available = (uint64_t)info.freeram * info.mem_unit;
+    }
+#elif defined(__APPLE__)
+    struct timeval boot; size_t size = sizeof boot; int boot_name[2] = {CTL_KERN, KERN_BOOTTIME};
+    if (!sysctl(boot_name, 2, &boot, &size, NULL, 0)) uptime = difftime(time(NULL), boot.tv_sec);
+    uint64_t memory; size = sizeof memory; if (!sysctlbyname("hw.memsize", &memory, &size, NULL, 0)) total = memory;
+    vm_statistics64_data_t pages; mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&pages, &count) == KERN_SUCCESS)
+        available = ((uint64_t)pages.free_count + pages.inactive_count) * (uint64_t)sysconf(_SC_PAGESIZE);
+#endif
+#endif
+    char text[256];
+    int n = snprintf(text, sizeof text, "%.17g %.17g %.17g %.17g %llu %llu", load[0], load[1], load[2], uptime,
+                     (unsigned long long)total, (unsigned long long)available);
+    owned(context, status, text, n, out);
+}
+typedef struct { int64_t value, error; } Gizlang_SystemValue;
+#if defined(_WIN32)
+/* The process PID (0: this one), opened for ACCESS, or NULL with the error in *ERROR. */
+static HANDLE process_open(int64_t pid, DWORD access, int64_t *error) {
+    HANDLE process = pid == 0 ? GetCurrentProcess() : OpenProcess(access, FALSE, (DWORD)pid);
+    if (!process) *error = uv_translate_sys_error((int)GetLastError());
+    return process;
+}
+#endif
+/* System.priority: the nice value of PID (0: this process), -20 to 19; Windows' priority classes map onto it. */
+void gizlang_system_priority(int32_t *status, Gizlang_Context *context, int64_t system, int64_t pid, Gizlang_SystemValue *out) {
+    (void)context; memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+#if defined(_WIN32)
+    HANDLE process = process_open(pid, PROCESS_QUERY_LIMITED_INFORMATION, &out->error); if (!process) return;
+    DWORD class = GetPriorityClass(process);
+    if (!class) out->error = uv_translate_sys_error((int)GetLastError());
+    if (pid != 0) CloseHandle(process);
+    out->value = class == REALTIME_PRIORITY_CLASS ? -20 : class == HIGH_PRIORITY_CLASS ? -14
+        : class == ABOVE_NORMAL_PRIORITY_CLASS ? -7 : class == BELOW_NORMAL_PRIORITY_CLASS ? 10
+        : class == IDLE_PRIORITY_CLASS ? 19 : 0;
+#else
+    /* -1 is a valid priority: only errno tells a failure. */
+    errno = 0; int value = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (value == -1 && errno) out->error = -errno; else out->value = value;
+#endif
+}
+/* System.setPriority: sets the nice value of PID (0: this process) to PRIORITY, -20 to 19; on Windows the nearest
+ * priority class. */
+int64_t gizlang_system_set_priority(int32_t *status, Gizlang_Context *context, int64_t system, int64_t pid, int64_t priority) {
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    if (priority < -20 || priority > 19) return UV_EINVAL;
+#if defined(_WIN32)
+    int64_t error = 0; HANDLE process = process_open(pid, PROCESS_SET_INFORMATION, &error); if (!process) return error;
+    DWORD class = priority < -14 ? REALTIME_PRIORITY_CLASS : priority < -7 ? HIGH_PRIORITY_CLASS
+        : priority < 0 ? ABOVE_NORMAL_PRIORITY_CLASS : priority < 10 ? NORMAL_PRIORITY_CLASS
+        : priority < 19 ? BELOW_NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS;
+    if (!SetPriorityClass(process, class)) error = uv_translate_sys_error((int)GetLastError());
+    if (pid != 0) CloseHandle(process);
+    return error;
+#else
+    return setpriority(PRIO_PROCESS, (id_t)pid, (int)priority) ? -errno : 0;
+#endif
+}
+/* System.parentProcessId: the id of the process that started this one; 0 when Windows no longer knows it. */
+int64_t gizlang_system_parent(int32_t *status, Gizlang_Context *context, int64_t system) {
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+#if defined(_WIN32)
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry = {.dwSize = sizeof entry}; DWORD self = GetCurrentProcessId(); int64_t parent = 0;
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+        if (entry.th32ProcessID == self) { parent = entry.th32ParentProcessID; break; }
+    CloseHandle(snapshot); return parent;
+#else
+    return getppid();
+#endif
+}
+/* System.availableParallelism: the CPUs this process may run on, lowered by the cgroup quota (parallel.c). */
+int64_t gizlang_system_parallelism(int32_t *status, Gizlang_Context *context, int64_t system) {
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    return gizlang_cpus_allowed();
 }
