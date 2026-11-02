@@ -718,7 +718,12 @@ byte-identical IR, and a partial generation emits the same units as a full gener
   current SDK beside it (`gizlang.sdk`) for the programs that it compiles. `giz ci` also runs
   `bin/giz bootstrap --current-sdk`, which checks the fixed point against the current SDK.
 - It keeps toolchain programs in `$GIZLANG_CACHE/tools/NAME-KEY`. The key is the compiler key,
-  the SDK modules that the program imports and the program sources.
+  the SDK modules that the program imports and the program sources. The program's IR is kept beside it in the build
+  folder by its own key, without the runtime: an edit of the runtime or the C library links the program again but
+  compiles no module.
+- A bootstrap links the compiler on the system C library, since no CLI exists yet. The first CLI call after it links
+  the compiler again, static on the Gizlang C library (`giz _link-compiler`), under the build folder's lock, once
+  for each compiler it places (`build/gizlang.static`).
 - A new build folder copies a stored compiler and CLI instead of a bootstrap and a link. A build
   folder whose compiler or tool is current but not in the store puts it back.
   `bin/giz bootstrap` always bootstraps and checks the fixed point, then stores the result.
