@@ -145,16 +145,46 @@ level, and one more level for a continued statement. It puts spaces between toke
 It keeps the lines of the author, the comments, the inside of braces, and the spacing of `<`
 and `>`.
 
-Before the layout, `fmt` rewrites old spellings to the modern ones that the checker proves the
-same (`Option.some(x)` to `x`, `x.unwrap()` to `x!`, `join(v, s)` to `v.join(s)`, string `+`
-chains to template strings, and unused imports removed;
-[COMPILER](compiler.md#modernize)). `--check` does not rewrite. It changes only the files it is given; the
-files of one program share each round's one check. A file whose bytes a check with the same compiler found modern is
-not checked again (a mark under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda
-head. A check takes no build slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`,
-`s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`,
-`s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. A land needs no `fmt`: `wt.giz land` lays out the changed files
-that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
+Before the layout, `fmt` rewrites old spellings to the modern ones (tools/cli/modern.giz). The rules are code of the
+tool: they read the compiler's facts of the program ([COMPILER](compiler.md#facts)) and the tokens of the file, so a
+rule changes with no new compiler. Each round asks the facts, makes the rewrites the rules find, and checks the
+rewritten files before it writes them: a declaration whose rewrite fails the check keeps its text (fmt says why), and
+a rewrite that must reach the same declaration (`v.filter(f)` for `filter(v, f)`, `new X()` for `newX()`) is kept
+only where the check finds that it does. A rewrite inside another waits for the next round; fmt makes up to 6.
+
+| Old | Modern | Where |
+| --- | --- | --- |
+| `Option.some(x)` | `x` (`({ ... })` after `=>`) | an `Option` is expected, outside a generic function (its T may be an Option); an object literal with no `kind` |
+| `Option.none()` | `undefined` | an `Option` is expected |
+| `let o = Option.none<T>()` | `let o: T \| undefined = undefined` | a local with no written type |
+| `join(v, ",")`, `Text.trim(s)` | `v.join(",")`, `s.trim()` | a prelude function that is a method of the first argument's type |
+| `newMap<K, V>()`, `ns.newX()` | `new Map<K, V>()`, `new ns.X()` | a constructor function of a type that the call site names |
+| `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` or a `Result` (`x` alone: an `Option`) |
+| `x.isSome()`, `x.isNone()`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
+| `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own) |
+| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), and no call in its body faults where it would propagate. In a caller that does not throw, `f()!` and `f().unwrap()` become `f()` |
+| `expect(!f().isOk()).toBe(true)`, `expect(f().isOk()).toBe(true)` | `expect(() => f()).toThrow()`, `.not.toThrow()` | `f()` is one call chain |
+| `return x;` after `while (true) {...}` or a return | nothing | the last statement of a function of written type |
+| `x.kind === "some"` | `x !== undefined` | `x` is an `Option` |
+| `"n=" + string(n)` | `` `n=${n}` `` | a string `+` chain on one line with text, a template or `string(x)`, and values |
+| `string(n)`, `string(s)` | `` `${n}` ``, `s` | `n` a number or bool, `s` a string; `string(bytes)` (a UTF-8 decode) stays |
+| `match (e) { Option.some(x) => {A} Option.none() => {B} }` | `const x = e; if (x !== undefined) {A} else {B}` | `e` is an `Option`; `if (e !== undefined)` when A does not read `x`, which no other token of the function may spell; an empty arm goes |
+| `(i: Item): bool => i.ok` | `i => i.ok` | the check gives the same parameter types without the annotations (a pass of its own, last) |
+
+An SDK import (`gizlang:...`) or a prelude name that the file no longer uses goes; a relative import stays, as other
+code can need the methods of its module. A module of the SDK keeps its imports: the SDK builds its modules without the
+prelude. `--check` does not rewrite. It changes only the files it is given; the files of one program share each
+round's check. A file whose bytes a check with the same compiler and CLI found modern is not checked again (a mark
+under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda head. A check takes no build
+slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
+`s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
+`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. A land needs no `fmt`: `wt.giz land`
+lays out the changed files that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
+
+`fmt --tree ROOT... [-- AREA...]` applies the Result→throws rule to exported functions: a census reads the facts of
+every program under the ROOTs (on build slots when they have the trees), and a function that no program reads in
+another way is rewritten in the files under the AREAs. `--count` prints them, and each kept one with why (`value`,
+`method`, `local` or `fault`) and the line that keeps it. A program that does not check stops the rewrite.
 
 The formatter writes a file only when the lexer of the compiler
  (`--tokens`) finds the same

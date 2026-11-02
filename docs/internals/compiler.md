@@ -817,6 +817,39 @@ local. When the check stops, the locals that it typed are still listed.
 
 An instance of a generic function repeats its locals, each with its type in that instance.
 
+### Facts
+
+`gizlang --facts FILE -o OUT` (or `--facts-package`) checks the program and tells tools what the check found about
+the code as written. The rewrites of `giz fmt` read it ([TOOLS](tools.md#formatter)); the rules live in the tool, so a new
+or changed rule needs no new compiler. The request is one line on stdin, the files to describe by their unit paths
+(none: every file of the program):
+
+```json
+{"files": ["lib/money.giz"]}
+```
+
+When the check fails, the reply is its diagnostic. Else it has one fact a line, its words split by tabs, each offset
+from the first byte of its file:
+
+| Line | Meaning |
+| --- | --- |
+| `unit U PATH` | a file described, and its number U |
+| `node U START END KIND TYPE EXPECTED DECLARATION READ FUNCTION` | an expression as written: its bytes, its kind (`call`, `member`, `name`, `literal`, `binary`, `unary`, `index`, `array`, `object`, `other`), its type, the declaration it reaches, the function it is in. A line of KIND `-` adds the type EXPECTED there, or a READ, to the expression of its bytes |
+| `lambda U START END TYPE...` | a lambda's head to its `=>`, and each parameter's type (`mut TYPE` for one passed in place) |
+| `function U DECLARATION START` | a function and the first byte of its name |
+| `warning U CODE START END` | a warning (code 18: code the check cut as never run) |
+| `type ID CATEGORY PART... TEXT` | a type: `option` (its value type), `result` (its ok and error types), `string`, `bytes`, `number`, `bool`, `record`, `union` or `other` |
+| `declaration ID KIND FLAGS KEY` | a function, type or value, its flags (`exported`, `generic`, `instance`, `throws`, `throws-void`, `extern`), and its key `MODULE:NAME@OFFSET` (or `builtin:NAME`), the same in every check |
+| `prelude NAME` | a type that every module has without an import |
+
+READ says how the code reads a call's Result: `raw` (the Result itself), `try` (an implicit try), `fault` (a failure
+faults, as the function cannot return it) or `ambiguous` (a Result method or an untyped local that the value type
+reads the same way). `whole` marks a name narrowed to its value, and `method` a call with its receiver first. An
+expression of a generic function's body is listed once for each instance.
+
+The check runs in facts mode (`W_FACTS`): the parser keeps the tokens of each expression (node word 11) and the checker
+records each written expression before it rewrites the node (compiler/facts.giz). Facts mode changes no meaning.
+
 ### Context
 
 `giz context FILE WORD...` gives, in one call, what a change about those words must read:
@@ -872,54 +905,6 @@ an import in FILE writes them.
 - A name that the new module already binds refuses the move (`E_NAME`). A re-export of the old
   module also refuses it (`E_MODULE`).
 - A request holds one move.
-
-#### Modernize
-
-`{"modernize": ""}` rewrites old spellings to the modern ones in FILE and every module of its
-program. The checker records a rewrite only where it proves that both spellings have the same
-types and meaning:
-
-| Old | Modern | Where |
-| --- | --- | --- |
-| `Option.some(x)` | `x` (`({ ... })` after `=>`) | an `Option` is expected; an object literal with no `kind` |
-| `Option.none()` | `undefined` | an `Option` is expected |
-| `let o = Option.none<T>()` | `let o: T \| undefined = undefined` | a local with no written type |
-| `join(v, ",")`, `Text.trim(s)` | `v.join(",")`, `s.trim()` | a prelude function that is a method of the first argument's type |
-| `newMap<K, V>()`, `ns.newX()` | `new Map<K, V>()`, `new ns.X()` | a constructor function of a type that the call site names |
-| `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` or a `Result` (`x` alone: an `Option`) |
-| `x.isSome()` | `x !== undefined` | `x` is an `Option` |
-| `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own), as where `x !== undefined` holds |
-| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each return is `Result.ok(...)` or `Result.err(...)`, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), and no call in its body faults where it would propagate. In a caller that does not throw, `f()!` and `f().unwrap()` become `f()` |
-| `expect(!f().isOk()).toBe(true)`, `expect(f().isOk()).toBe(true)` | `expect(() => f()).toThrow()`, `expect(() => f()).not.toThrow()` | `f()` is one call chain; toThrow reads the arrow's Result, returned or thrown |
-| `return x;` after `while (true) {...}` or a return | nothing | the function has a written type |
-| `x.kind === "some"`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
-| `(i: Item): bool => i.ok` | `i => i.ok` | the call or the expected type gives the parameter types (pass `{"modernize": "lambdas"}`) |
-| `"n=" + string(n)`, `` `a` + string(n) `` | `` `n=${n}` ``, `` `a${n}` `` | a string `+` chain with text, a template or `string(x)`, and values |
-| `string(n)`, `string(s)` | `` `${n}` ``, `s` | `n` a number or bool, `s` a string; `string(bytes)` (a UTF-8 decode) stays |
-| `match (e) { Option.some(x) => {A} Option.none() => {B} }` | `const x = e; if (x !== undefined) {A} else {B}` | `e` is an `Option`; `if (e !== undefined)` when A does not read `x`, which no other token of the function may spell; an empty arm goes |
-
-- An SDK import (`gizlang:...`) or a prelude name that the program no longer uses is removed. A relative
-  import stays, as other code can need the methods of its module. `{"modernize": "sdk"}` (`giz fmt` sends it
-  for a module of the SDK, under the package.json of `@gizlang/sdk`) keeps all imports: the SDK builds its modules
-  without the prelude.
-- An edit inside another edit waits for the next request. `giz fmt` sends the request up
-  to 6 times, until nothing changes.
-- An edit with `"from"` (a unit path) rewrites only that file; several such edits name several files. `giz fmt`
-  names its files, one request per program and round: a module they import is not rewritten (it is its own run).
-- The request holds no other edit. The base may be empty. `{"modernize": "lambdas"}` makes only the lambda
-  rewrites, so a lambda whose types do not come back without its annotations keeps the other rewrites of its file;
-  `giz fmt` sends it after the other rounds.
-- `{"modernize": "bytes"}` (`giz fmt --bytes`) makes only the byte-name rewrites of a string's members: `s.length`,
-  `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`,
-  `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and `s.byteLastIndexOf(x)`. The other passes make none of them.
-- A module whose rewritten program fails the check keeps its old text; the others change. `giz fmt` prints each own
-  function that keeps its `Result<T, E>` as ``NAME keeps its Result: WHY at `LINE` ``, with the line that reads it.
-- `{"modernize": "census"}` (`giz fmt --tree`) rewrites nothing. The checker applies the `Result` → `throws` rule to
-  the exported functions only (`W_MODERN` 5). The reply lists each function as `KEPT OFFSET NAME PATH`, with KEPT 1
-  when the program reads its Result in another way. A kept row is followed by `= WHY OFFSET PATH`: why (`value`,
-  `argument`, `method`, `fault` or `local`) and the token that keeps it. The CLI joins the replies of all programs
-  under its roots. A program that does not check (a test of a refusal, a fragment) is listed and skipped.
-  `{"modernize": "throws NAME..."}` then rewrites only those exported functions of the file.
 
 #### Transaction rules
 
