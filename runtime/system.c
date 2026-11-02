@@ -1041,16 +1041,34 @@ int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t 
     return stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
                          : transmit(status, context, stream, data, length);
 }
-/* A send that did not wait: its copied rest, until the socket took it. */
-typedef struct { Stream *stream; Gizlang_Buffer *buffer; uint64_t size; } Sending;
+/* A queued write holds the program's bytes, not a copy: their buffer (count at data - 16) becomes shared, as a value
+ * sent to another thread does, so its bytes leave the World's budget, and the write's reference is one more. A copy of
+ * the rest cost a fresh buffer each time: a KV reply of 16 values of 64 KB spent most of its time faulting one in. */
+static void bytes_hold(uint64_t data) {
+    int64_t *block = (int64_t *)(uintptr_t)data - 2; int64_t count = __atomic_load_n(block, __ATOMIC_RELAXED);
+    if (count == -1) return;
+    if (count >= 0) { gizlang_marked_bytes += gizlang_buffer_capacity(block) + 16; block[0] = -1 - count; }
+    __atomic_fetch_sub(block, 1, __ATOMIC_RELAXED);
+}
+static void bytes_drop(uint64_t data) {
+    int64_t *block = (int64_t *)(uintptr_t)data - 2;
+    if (__atomic_load_n(block, __ATOMIC_RELAXED) == -1) return;
+    if (__atomic_fetch_add(block, 1, __ATOMIC_ACQ_REL) != -2) return;
+    int64_t total = gizlang_buffer_capacity(block) + 16;
+    atomic_fetch_sub_explicit(&gizlang_shared_bytes, total, memory_order_relaxed);
+    gizlang_block_free(block, (uint64_t)total);
+}
+/* A write that did not wait: the program's bytes it holds, until the socket took them. */
+typedef struct { Stream *stream; Gizlang_Buffer *buffer; uint64_t size, data; } Sending;
 static void sent(void *user, Gizlang_IOResult result) {
     Sending *sending = user;
     sending->stream->unsent -= sending->size;
     if (result.status && !sending->stream->send_error) sending->stream->send_error = result.status;
     gizlang_buffer_release(sending->buffer);
+    bytes_drop(sending->data);
     free(sending);
 }
-/* Writes LENGTH bytes to a TCP connection without waiting: what its socket takes now goes at once, the rest is copied
+/* Writes LENGTH bytes to a TCP connection without waiting: what its socket takes now goes at once, the rest is held
  * and queued behind the sends before it. A server with many connections sends with it: a wait for one slow reader
  * (transmit) stopped every other connection of its task, and a KV shard sent 64 KB values at a fifth of Redis's rate.
  * Another stream writes as gizlang_system_write. LENGTH, or a negative code (a queued send's failure too). */
@@ -1070,14 +1088,14 @@ int64_t gizlang_system_write_queued(int32_t *status, Gizlang_Context *context, i
         else if (taken < 0) return taken;
     }
     uint64_t rest = (uint64_t)(length - taken);
-    Gizlang_Buffer *buffer = gizlang_buffer_create(rest);
+    Gizlang_Buffer *buffer = gizlang_buffer_borrow((void *)(data + taken), rest);
     Sending *sending = buffer ? malloc(sizeof *sending) : NULL;
     if (!sending) { if (buffer) gizlang_buffer_release(buffer); *status = GIZLANG_FAULT_MEMORY; return 0; }
-    memcpy(gizlang_buffer_data(buffer), data + taken, (size_t)rest);
-    *sending = (Sending){stream, buffer, rest};
+    bytes_hold((uint64_t)address);
+    *sending = (Sending){stream, buffer, rest, (uint64_t)address};
     Gizlang_IOOp *operation = NULL;
     int32_t error = gizlang_services_tcp_write(context->world_services, stream->tcp, buffer, 0, rest, sent, sending, &operation);
-    if (error) { gizlang_buffer_release(buffer); free(sending); return error; }
+    if (error) { gizlang_buffer_release(buffer); bytes_drop((uint64_t)address); free(sending); return error; }
     stream->unsent += rest;
     return length;
 }
