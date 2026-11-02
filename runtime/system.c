@@ -1259,8 +1259,9 @@ bool gizlang_system_close(int32_t *status, Gizlang_Context *context, int64_t han
     close_stream(context, stream); return true;
 }
 
-/* Put bytes back before what the connection reads next (a parser's
- * unfinished message); it then reads ahead. 0, or a negative code. */
+/* Put bytes back before what the connection reads next (a parser's unfinished message); it then reads ahead. 0, or a
+ * negative code. Only the bytes put back are not news (given_back): bytes already ahead that the reader did not take
+ * still report the connection, or a reader that read less than all of them and put a part back waited forever. */
 int64_t gizlang_system_unread(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || length <= 0) return 0;
@@ -1268,7 +1269,7 @@ int64_t gizlang_system_unread(int32_t *status, Gizlang_Context *context, int64_t
     int32_t error = ahead_on(stream, context->world_services);
     if (error) return error;
     const char *data = (const char *)(uintptr_t)address; size_t held = stream->ahead_end - stream->ahead_start;
-    if (stream->ahead_start >= (size_t)length) { stream->ahead_start -= (size_t)length; memcpy(stream->ahead + stream->ahead_start, data, (size_t)length); stream->given_back = held + (size_t)length; return 0; }
+    if (stream->ahead_start >= (size_t)length) { stream->ahead_start -= (size_t)length; memcpy(stream->ahead + stream->ahead_start, data, (size_t)length); stream->given_back += (size_t)length; return 0; }
     size_t need = held + (size_t)length;
     if (need > stream->ahead_size) {
         size_t grown = stream->ahead_size ? stream->ahead_size : AHEAD_FIRST; while (grown < need) grown *= 2;
@@ -1279,7 +1280,7 @@ int64_t gizlang_system_unread(int32_t *status, Gizlang_Context *context, int64_t
     memmove(stream->ahead + length, stream->ahead + stream->ahead_start, held);
     memcpy(stream->ahead, data, (size_t)length);
     stream->ahead_start = 0; stream->ahead_end = need;
-    stream->given_back = need;
+    stream->given_back += (size_t)length;
     return 0;
 }
 
