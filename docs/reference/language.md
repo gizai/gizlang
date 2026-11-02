@@ -819,7 +819,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | `es256Sign(key32, message)`, `es256Verify(publicKey64, message, signature64)` | ECDSA P-256 with SHA-256. Signing uses RFC 6979. The signature is 32-byte `r || s`, as ES256 requires. |
 | `rsaVerify(modulus, exponent, hash, digest, signature, pss)`, `p384Verify(publicKey96, digest, signature96)`, `p256VerifyDigest` | RSASSA-PKCS1-v1_5 or RSASSA-PSS over a digest by `hashOf(hash, data)`; ECDSA P-384 and P-256 over a digest. |
 | `rsaPssSign(key, hash, digest, salt)`, `privateKeyOf(pem)` | RSASSA-PSS by an RSAPrivateKey (DER) in time that depends only on the key size; the first P-256, Ed25519 or RSA private key of a PEM text. |
-| `parseCertificate(der)`, `certificatesOf(pem)`, `verifyChain(chain, roots, host, now)` | X.509 certificates with RSA, P-256, P-384 or Ed25519 keys; a chain checked against roots, time and host name (`""` when it holds, else the reason). |
+| `parseCertificate(der)`, `certificatesOf(pem)`, `verifyChain(chain, roots, host, now)` | X.509 certificates with RSA (2048 to 8192 bits), P-256, P-384 or Ed25519 keys; a chain checked against roots, time, host name, key usage, path length and DNS, address and subject name constraints, trying each issuer of a cross-signed certificate (`""` when it holds, else the reason). |
 | `p256Jwk(publicKey64)`, `p256Thumbprint(publicKey64)` | Public JWK and RFC 7638 SHA-256 thumbprint. |
 | `der(tag, contents)`, `es256Der(signature64)` | Definite-length DER and a DER ECDSA signature. |
 | `p256Csr(key32, domains)`, `p256PrivatePem(key32)` | PKCS#10 DER request with a CN and DNS SANs; PKCS#8 PEM private key. Invalid keys or DNS names give `none`. |
