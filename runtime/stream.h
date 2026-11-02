@@ -31,6 +31,8 @@ int64_t gizlang_stream_layer(int32_t *status, int64_t handle, const Gizlang_Stre
 void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer);
 int64_t gizlang_stream_receive(int32_t *status, Gizlang_Context *, int64_t handle, void *into, int64_t limit);
 int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *, int64_t handle, const void *data, int64_t length);
+/* A deadline on the monotonic clock (gizlang_clock_ms) that no read or write of a TCP stream passes; 0 removes it. */
+void gizlang_stream_until(int32_t *status, int64_t handle, int64_t until);
 /* General trusted native work, on the existing Services I/O owner. Suspends the
  * caller, then settles cancellation before its retained state can be released. */
 int64_t gizlang_native_work(int32_t *status,Gizlang_Context *,Gizlang_NativeWork,void *state);

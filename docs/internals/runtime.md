@@ -68,7 +68,11 @@ Feature checks read CPUID (`format.c`
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). Both sides also speak TLS 1.2 to a peer without TLS 1.3 (ECDHE, AES-GCM and ChaCha20-Poly1305,
 the extended master secret). A client checks the chain with `gizlang:crypto` `verifyChain` against
-`/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256, Ed25519 or RSA key. `runtime/tls.c` calls the
+`/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256, Ed25519 or RSA key. The engines refuse a message
+out of order, twice or across a key change, a duplicate extension, an empty record and a handshake message over 64 KiB;
+they wipe the handshake secrets once open and rotate a 1.3 AES-GCM write key before 2^24 records. A handshake ends
+within 30 s (`HANDSHAKE_MS`, a deadline on the stream beside its timeout). A peer that closes without close_notify
+between records ends a read like a close; one that stops inside a record fails it. `runtime/tls.c` calls the
 entries by name: a top-level function named `gizlang_*` keeps that linker name. A server engine with server name
 aliases stops after the ClientHello until `runtime/tls.c` gives it the credentials of the name, and it staples the
 OCSP answer of `Credentials.staple` to its certificate. QUIC is not supported there.

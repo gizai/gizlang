@@ -85,6 +85,7 @@ struct Stream {
     int64_t positional;  /* positional reads and writes in flight (read_at, write_at) */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
     int64_t deadline;  /* when the current wait times out, on the monotonic clock */
+    int64_t until;  /* a deadline on the monotonic clock no wait passes (a TLS handshake's); 0 for none */
     int64_t due;  /* when the armed timer fires, on the monotonic clock */
     Gizlang_IOOp *timer, *waiting;  /* the stream's armed timer; the wait it guards */
     Gizlang_IOOp *read_op;  /* the socket read a task waits in, which cancelRead ends */
@@ -239,7 +240,7 @@ static void arm(Stream *stream, int64_t delay) {
 static void expired(void *user, Gizlang_IOResult result) {
     Stream *stream = user; stream->timer = NULL;
     if (stream->closer) { gizlang_task_wake(stream->closer); return; }
-    if (result.status || (!stream->waiting && !stream->reader) || stream->timeout <= 0) return;
+    if (result.status || (!stream->waiting && !stream->reader) || (stream->timeout <= 0 && stream->until <= 0)) return;
     int64_t left = stream->deadline - gizlang_clock_ms();
     if (left > 0) { arm(stream, left); return; }
     stream->timed_out = 1;
@@ -255,6 +256,12 @@ static void timed(Gizlang_Context *context, Stream *stream) {
     }
     if (!stream->timer) { stream->timer_world = context->world_services; arm(stream, stream->deadline - gizlang_clock_ms()); }
 }
+/* When a wait that starts now times out: at the stream's timeout or its deadline (until), whichever comes first; 0
+ * waits forever. */
+static int64_t deadline_of(Stream *stream) {
+    int64_t at = stream->timeout > 0 ? gizlang_clock_ms() + stream->timeout : 0;
+    return stream->until > 0 && (!at || stream->until < at) ? stream->until : at;
+}
 static int32_t await_stream(Gizlang_Context *context, Stream *stream, Wait *wait, Gizlang_IOOp *operation) {
     if(stream->kind==FILE_STREAM||stream->kind==DIRECTORY){
         stream->waiting=operation;
@@ -263,8 +270,9 @@ static int32_t await_stream(Gizlang_Context *context, Stream *stream, Wait *wait
         if(stream->closer)gizlang_task_wake(stream->closer);
         return fault;
     }
-    if (stream->timeout <= 0 || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM)) return await(context, wait, operation);
-    stream->deadline = gizlang_clock_ms() + stream->timeout; stream->waiting = operation; stream->timed_out = 0;
+    int64_t deadline = deadline_of(stream);
+    if (!deadline || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM)) return await(context, wait, operation);
+    stream->deadline = deadline; stream->waiting = operation; stream->timed_out = 0;
     timed(context, stream);
     int32_t fault = await(context, wait, operation);
     stream->waiting = NULL;
@@ -793,10 +801,8 @@ static int64_t ahead_wait(int32_t *status, Gizlang_Context *context, Stream *str
     stream->timed_out = 0;
     while (stream->ahead_start == stream->ahead_end && !stream->ended) {
         if (stream->ahead_paused && ahead_resume(stream)) break;
-        if (stream->timeout > 0) {
-            stream->deadline = gizlang_clock_ms() + stream->timeout;
-            timed(context, stream);
-        }
+        int64_t deadline = deadline_of(stream);
+        if (deadline) { stream->deadline = deadline; timed(context, stream); }
         stream->reader = gizlang_task_current(context);
         int32_t fault = gizlang_task_park(context);
         stream->reader = NULL;
@@ -1413,6 +1419,10 @@ void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_
 int64_t gizlang_stream_receive(int32_t *status, Gizlang_Context *context, int64_t handle, void *into, int64_t limit) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     return !stream ? 0 : limit <= 0 ? UV_EINVAL : receive(status, context, stream, into, (uint64_t)limit);
+}
+void gizlang_stream_until(int32_t *status, int64_t handle, int64_t until) {
+    Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    if (stream) stream->until = until;
 }
 int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *context, int64_t handle, const void *data, int64_t length) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);

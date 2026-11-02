@@ -975,13 +975,18 @@ int64_t gizlang_tls_plain(int32_t *, Gizlang_Context *, int64_t id, int64_t into
 int64_t gizlang_tls_describe(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
 int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, int64_t from, int64_t length);
 int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
-enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536 };
+int64_t gizlang_tls_eof(int32_t *, Gizlang_Context *, int64_t id);
+/* A handshake ends within HANDSHAKE_MS whatever each wait's timeout: a peer that sends a byte at a time holds no
+ * engine longer. */
+enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536,
+       HANDSHAKE_MS = 30000 };
 typedef struct Engine {
     int64_t id;
     struct Gizlang_WorldServices *world;  /* the World whose table holds the engine */
     uint8_t *plain; int64_t start, end, capacity;
     int64_t ended;                        /* ENGINE_ENDED or a failure code once the engine stopped */
     int64_t credentials;                  /* a server's, whose aliases answer the name its client asks for */
+    int64_t handshaking;                  /* the handshake's deadline is on the stream */
     struct Engine *next;                  /* in `released` */
 } Engine;
 /* Engines whose streams ended. A release has no context to call Gizlang, so the next engine of the same World frees
@@ -1038,17 +1043,26 @@ static int64_t engine_feed(int32_t *status, Gizlang_Context *context, Engine *en
         engine->end += count;
     }
     if (progress < 0 || progress == ENGINE_ENDED) engine->ended = progress;
+    if (engine->handshaking && progress != 0 && progress != ENGINE_NAMED) {
+        engine->handshaking = 0; gizlang_stream_until(status, handle, 0);
+    }
     return error < 0 ? error : progress;
 }
 static int64_t engine_read(int32_t *status, Gizlang_Context *context, void *state, int64_t handle, void *into, int64_t limit) {
     Engine *engine = state;
     char chunk[CHUNK];
     while (engine->start == engine->end) {
-        /* A peer that closes without close_notify ends a read like a clean end. */
         if (engine->ended) return engine->ended == ENGINE_ENDED ? 0 : engine->ended;
         int64_t count = gizlang_stream_receive(status, context, handle, chunk, CHUNK);
         if (*status) return 0;
-        if (count <= 0) return count;
+        if (count < 0) return count;
+        /* A peer that closes without close_notify between records ends a read like a clean end (as most servers do);
+         * one that stops inside a record cut the stream. */
+        if (count == 0) {
+            int64_t end = gizlang_tls_eof(status, context, engine->id);
+            if (!*status && end < 0) engine->ended = end;
+            return *status ? 0 : end;
+        }
         int64_t progress = engine_feed(status, context, engine, handle, chunk, count);
         if (*status) return 0;
         if (progress < 0 && engine->start == engine->end) return progress;
@@ -1089,7 +1103,8 @@ static const char *engine_describe(int64_t code) {
         {GIZLANG_TLS_PROTOCOL - 22, "record overflow"}, {GIZLANG_TLS_PROTOCOL - 40, "handshake failure"},
         {GIZLANG_TLS_PROTOCOL - 42, "bad certificate"}, {GIZLANG_TLS_PROTOCOL - 47, "illegal parameter"},
         {GIZLANG_TLS_PROTOCOL - 50, "decode error"}, {GIZLANG_TLS_PROTOCOL - 51, "decrypt error"},
-        {GIZLANG_TLS_PROTOCOL - 70, "protocol version"},
+        {GIZLANG_TLS_PROTOCOL - 70, "protocol version"}, {GIZLANG_TLS_PROTOCOL - 86, "inappropriate fallback"},
+        {GIZLANG_TLS_PROTOCOL - 109, "missing extension"}, {GIZLANG_TLS_PROTOCOL - 110, "unsupported extension"},
     };
     for (size_t at = 0; at < sizeof texts / sizeof texts[0]; at++) if (texts[at].code == code) return texts[at].text;
     return "TLS handshake failed";
@@ -1120,6 +1135,7 @@ static void engines_drain(int32_t *status, Gizlang_Context *context) {
 /* Runs the handshake of ENGINE over HANDLE and installs the layer: 0 or a negative code. A lazy server's handshake runs
  * in its first read instead. */
 static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t handle, Engine *engine, int64_t lazy) {
+    engine->handshaking = 1; gizlang_stream_until(status, handle, gizlang_clock_ms() + HANDSHAKE_MS);
     int64_t progress = lazy ? ENGINE_OPEN : engine_flush(status, context, engine, handle);
     char chunk[CHUNK];
     while (!*status && progress == 0) {
@@ -1129,6 +1145,7 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     }
     if (!*status && progress == ENGINE_OPEN) progress = gizlang_stream_layer(status, handle, &engine_layer, engine);
     if (*status || progress != 0) {
+        if (!*status) gizlang_stream_until(status, handle, 0);
         if (!*status) gizlang_tls_end(status, context, engine->id, 0);
         free(engine->plain); free(engine);
         return *status ? 0 : progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
