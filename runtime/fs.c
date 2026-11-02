@@ -427,7 +427,8 @@ int32_t gizlang_fs_read_now(Gizlang_Resources *resources,Gizlang_File file,uint6
     FileGrant *grant=borrow.value;ssize_t count=-1;
     if((grant->permissions&GIZLANG_FS_READ)&&!atomic_load_explicit(&grant->nowait_refused,memory_order_relaxed)){
         struct iovec bytes={data+start,(size_t)size};
-        count=syscall(SYS_preadv2,grant->fd,&bytes,1,(long)offset,(long)((uint64_t)offset>>32),RWF_NOWAIT);
+        /* Each argument a long: the last goes on the stack, where an int left flags unknown, which EOPNOTSUPP refused for good. */
+        count=syscall(SYS_preadv2,(long)grant->fd,(long)&bytes,1L,(long)offset,(long)((uint64_t)offset>>32),(long)RWF_NOWAIT);
         if(count<0&&errno==EOPNOTSUPP)atomic_store_explicit(&grant->nowait_refused,1,memory_order_relaxed);
     }
     int32_t returned=gizlang_resource_return(resources,&borrow);
