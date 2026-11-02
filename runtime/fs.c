@@ -161,9 +161,24 @@ static int32_t valid_path(const char *path,uint32_t length) {
         }
     }return 1;
 }
+#if defined(__linux__) && !defined(SYS_openat2)
+#define SYS_openat2 437 /* the same number on every Linux CPU */
+#endif
 /* The directory holding the last component of `path` (opened without
  * following links) and that component, or a negative errno. */
 static int open_parent(int root,char *path,char **last) {
+#if defined(__linux__)
+    /* The directory part in one openat2 (Linux 5.6): RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+     * refuse what the walk by components below refuses. That walk opened each component: a build's stat of every
+     * source in a deep tree spent most of its CPU in open. A kernel or filter without it takes the walk. */
+    char *slash=strrchr(path,'/');
+    if(slash){
+        struct {uint64_t flags,mode,resolve;} how={O_RDONLY|O_DIRECTORY|O_CLOEXEC,0,0x08|0x04|0x02};
+        *slash='\0';int parent=(int)syscall(SYS_openat2,root,path,&how,sizeof how);*slash='/';
+        if(parent>=0){*last=slash+1;return parent;}
+        if(errno!=ENOSYS&&errno!=EPERM)return -errno;
+    }
+#endif
     int parent=fcntl(root,F_DUPFD_CLOEXEC,0);if(parent<0)return -errno;
     char *component=path;
     for(char *cursor=path;;cursor++){
@@ -499,6 +514,13 @@ static void stat_values(const struct stat *info,int64_t out[4]) {
 #endif
     out[2]=S_ISREG(info->st_mode)?0:S_ISDIR(info->st_mode)?1:S_ISLNK(info->st_mode)?2:3;
     out[3]=info->st_mode&GIZLANG_FS_MODE_MASK;
+}
+/* What path_info says of PATH (relative to the working directory, or absolute) by the process's own authority: one
+ * fstatat. System.info opened the directory as a grant for each path, used it once and closed it. */
+int32_t gizlang_fs_stat_path(const char *path,size_t length,int64_t out[4]) {
+    memset(out,0,4*sizeof(*out));gizlang_inputs_note('i',-1,path,length);
+    struct stat info;if(fstatat(AT_FDCWD,path,&info,AT_SYMLINK_NOFOLLOW)<0)return -errno;
+    stat_values(&info,out);return 0;
 }
 typedef struct {char path[GIZLANG_FS_PATH_CAPACITY];int64_t *info;uint32_t mode;} MetadataWork;
 static int32_t inspect_entry(int root,void *state) {
