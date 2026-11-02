@@ -112,11 +112,12 @@ static void cpu_text(Text *t0) {
     if (caps & (1UL << 20)) word(&t, "dotprod");
     if (caps & (1UL << 9)) word(&t, "fullfp16");
     if (caps & (1UL << 7)) word(&t, "crc");
+    if ((caps & 24) == 24) word(&t, "aes"); /* HWCAP_AES and HWCAP_PMULL */
     if (caps2 & (1UL << 1)) word(&t, "sve2");
     if (caps2 & (1UL << 14)) word(&t, "bf16");
     if (caps2 & (1UL << 23)) word(&t, "sme");
 #elif defined(__APPLE__)
-    word(&t, "dotprod"); word(&t, "fullfp16"); word(&t, "crc");
+    word(&t, "dotprod"); word(&t, "fullfp16"); word(&t, "crc"); word(&t, "aes");
 #endif
 #else
     word(&t, "generic");
@@ -265,4 +266,19 @@ static void topology_text(Text *t0) {
 #endif
     (void)path; (void)line;
     *t0 = t;
+}
+
+/* Whether the CPU has the AES round and the 64-bit carry-less product (the builtins aes_round and clmul,
+ * tools/cli/machine.giz): AES-NI and PCLMULQDQ, or ARMv8 AES with PMULL. */
+int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx) {
+    (void)status; (void)ctx;
+#if defined(__x86_64__)
+    return gizlang_cpu_supports("aes") && gizlang_cpu_supports("pclmul");
+#elif defined(__aarch64__) && defined(__linux__)
+    return (getauxval(AT_HWCAP) & 24) == 24;
+#elif defined(__aarch64__) && defined(__APPLE__)
+    return 1;
+#else
+    return 0;
+#endif
 }
