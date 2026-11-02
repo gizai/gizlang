@@ -2208,6 +2208,15 @@ int64_t gizlang_system_clone_file(int32_t *status,Gizlang_Context *context,int64
     Offload offload = {status, context};
     return gizlang_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable,offloaded,&offload);
 }
+/* Dir.info of PATH by the process's authority (System), without a grant of its directory for one call. */
+void gizlang_system_path_info(int32_t *status,Gizlang_Context *context,int64_t system,int64_t address,int64_t length,SystemFileInfo *out){
+    (void)context;memset(out,0,sizeof(*out));
+    if(!find(status,system,1u<<SYSTEM)){*status=0;out->error=UV_EBADF;return;}
+    char path[GIZLANG_FS_PATH_BYTES];
+    if(!terminated(path,sizeof(path),address,length)||!path[0]){out->error=UV_EINVAL;return;}
+    int64_t info[4]={0};out->error=gizlang_fs_stat_path(path,(size_t)length,info);
+    out->size=info[0];out->modified=info[1];out->kind=info[2];out->mode=info[3];
+}
 void gizlang_system_info(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length,bool file,SystemFileInfo *out){
     memset(out,0,sizeof(*out));
     Stream *stream=find(status,handle,1u<<(file?FILE_STREAM:DIRECTORY));

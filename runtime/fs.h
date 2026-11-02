@@ -76,6 +76,7 @@ int32_t gizlang_fs_entries(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,cons
 int32_t gizlang_fs_entries_read(Gizlang_Resources *,Gizlang_Resource,uint64_t world,uint32_t limit,char **names,size_t *size);
 /* Metadata: size, modified milliseconds, kind (file=0/dir=1/link=2/other=3), mode. */
 int32_t gizlang_fs_path_info(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,const char *,uint32_t length,int64_t out[4]);
+int32_t gizlang_fs_stat_path(const char *path,size_t length,int64_t out[4]);
 int32_t gizlang_fs_file_info(Gizlang_Resources *,Gizlang_File,uint64_t world,int64_t out[4]);
 /* An exclusive lock on the open file without waiting: *taken 1 when held now. */
 int32_t gizlang_fs_file_lock(Gizlang_Resources *,Gizlang_File,uint64_t world,int32_t *taken);
