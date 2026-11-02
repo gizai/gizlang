@@ -178,8 +178,8 @@ round's check. A file whose bytes a check with the same compiler and CLI found m
 under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda head. A check takes no build
 slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
 `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
-`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. A land needs no `fmt`: `wt.giz land`
-lays out the changed files that must stay laid out (`giz ci layout`); `fmt` is the owner's sweep of its paths.
+`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. Neither the push gate nor a land needs
+`fmt`: `fmt` is the owner's optional sweep of its paths.
 
 `fmt --tree ROOT... [-- AREA...]` applies the Result→throws rule to exported functions: a census reads the facts of
 every program under the ROOTs (on build slots when they have the trees), and a function that no program reads in
