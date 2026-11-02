@@ -105,6 +105,8 @@ struct Stream {
     /* Read ahead (a connection of a Ready set, or one given bytes back): the
      * runtime reads whenever data arrives into ahead[start, end). */
     char *ahead; size_t ahead_start, ahead_end, ahead_size;  /* a program buffer's data (ahead_resize) */
+    size_t ahead_hint;  /* the size of the last buffer a read took whole: the next buffer starts at it (ahead_take) */
+    char *spare;  /* the last buffer a read took whole, held for reuse (ahead_new) */
     int reading_ahead, ahead_paused;  /* reading is on; stopped while ahead is full */
     int64_t ended;  /* 1 at the end of the stream, or its negative error */
     Gizlang_Task *reader;  /* a task waiting in read for bytes ahead */
@@ -172,6 +174,27 @@ static char *ahead_resize(char *data, size_t size, size_t *room) {
 }
 static void ahead_free(char *data) {
     if (data) { int64_t *block = (int64_t *)(void *)data - 2; gizlang_block_free(block, (uint64_t)gizlang_buffer_capacity(block) + 16); }
+}
+static void bytes_hold(uint64_t data);
+static void bytes_drop(uint64_t data);
+static void spare_drop(Stream *stream) { if (stream->spare) bytes_drop((uint64_t)(uintptr_t)stream->spare); stream->spare = NULL; }
+/* A buffer for SIZE bytes ahead, at least ahead_hint: the connection's spare once the program has let it go, else a
+ * fresh one. A read that takes a buffer whole leaves it the spare (gizlang_system_read): a client that pipelines a
+ * megabyte at a time faulted in a fresh buffer for each (half of a SET of 64 KiB values). NULL when out of memory. */
+static char *ahead_new(Stream *stream, size_t size) {
+    if (size < stream->ahead_hint) size = stream->ahead_hint;
+    if (stream->spare) {
+        int64_t *block = (int64_t *)(void *)stream->spare - 2; int64_t only = -2;
+        /* -2: shared, and the spare's reference is the only one (bytes_hold). */
+        if ((size_t)gizlang_buffer_capacity(block) >= size
+            && __atomic_compare_exchange_n(block, &only, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            atomic_fetch_sub_explicit(&gizlang_shared_bytes, gizlang_buffer_capacity(block) + 16, memory_order_relaxed);
+            char *data = stream->spare; stream->spare = NULL;
+            stream->ahead_size = (size_t)gizlang_buffer_capacity(block);
+            return data;
+        }
+    }
+    return ahead_resize(NULL, size, &stream->ahead_size);
 }
 static void closed_at_end(Gizlang_Context *context, Gizlang_TaskDefer *defer) { close_stream(context, (Stream *)defer); }
 static Stream *create(Gizlang_Context *context, int32_t *status, Kind kind) {
@@ -345,6 +368,7 @@ static void close_stream(Gizlang_Context *context, Stream *stream) {
     free(stream->scratch); stream->scratch = NULL; stream->scratch_size = 0;
     gizlang_buffer_release(stream->inbox); stream->inbox = NULL;
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
+    spare_drop(stream);
     free(stream->temporary_path);stream->temporary_path=NULL;
     if (stream->kind == LISTENER) gizlang_task_listening(-1);
     stream->kind = FREE; stream->generation++; stream->resource = 0;
@@ -764,7 +788,7 @@ void gizlang_system_entries_read(int32_t *status, Gizlang_Context *context, int6
  * the bytes it got are kept, so an idle keep-alive connection holds no read
  * buffer (16 KiB each made 2,000 idle connections hold 33 MB). */
 /* AHEAD_MOST holds a whole request at gizlang:http's limits. */
-enum { AHEAD_FIRST = 16384, AHEAD_MOST = 1 << 25, AHEAD_ROOM = 4096 };
+enum { AHEAD_FIRST = 16384, AHEAD_MOST = 1 << 25, AHEAD_ROOM = 4096, AHEAD_HAND = 65536 };
 /* A loop thread reads one connection at a time: give, then take. */
 static GIZLANG_TLS char ahead_scratch[AHEAD_FIRST];
 static void ready_push(Stream *stream);
@@ -781,6 +805,7 @@ static void ahead_give(void *user, char **base, size_t *size) {
     }
     if (stream->ahead_size - stream->ahead_end < AHEAD_ROOM && stream->ahead_size < AHEAD_MOST) {
         size_t grown = stream->ahead_size * 2 < AHEAD_FIRST ? AHEAD_FIRST : stream->ahead_size * 2;
+        if (grown < stream->ahead_hint) grown = stream->ahead_hint;
         char *larger = ahead_resize(stream->ahead, grown, &stream->ahead_size);
         if (larger) stream->ahead = larger;
     }
@@ -789,8 +814,10 @@ static void ahead_give(void *user, char **base, size_t *size) {
 }
 static void ahead_take(void *user, int64_t count) {
     Stream *stream = user;
-    if (count > 0 && !stream->ahead) {  /* in the scratch: keep exactly these bytes */
-        stream->ahead = ahead_resize(NULL, (size_t)count, &stream->ahead_size);
+    if (count > 0 && !stream->ahead) {  /* in the scratch: keep these bytes, in a buffer the size of the last one taken */
+        /* A connection that sends a megabyte at a time grew each buffer from 16 KiB by doubling, each step a copy or
+         * fresh pages (a third of a SET of 64 KiB values); a buffer that grows (ahead_give) also goes to that size. */
+        stream->ahead = ahead_new(stream, (size_t)count);
         if (stream->ahead) { memcpy(stream->ahead, ahead_scratch, (size_t)count); stream->ahead_end = (size_t)count; stream->ahead_start = 0; }
         else stream->ended = UV_ENOMEM;
     } else if (count > 0) stream->ahead_end += (size_t)count; else stream->ended = count < 0 ? count : 1;
@@ -894,17 +921,26 @@ void gizlang_system_read(int32_t *status, Gizlang_Context *context, int64_t hand
     int64_t count;
     if (!stream->layer && stream->reading_ahead) {
         count = ahead_wait(status, context, stream);
-        if (count > (int64_t)size) count = (int64_t)size;
+        if (count > limit) count = limit;
         if (!*status && count > 0) {
-            /* All the bytes ahead, at the front of a buffer not much larger: the program takes the buffer itself. */
-            if (stream->ahead_start == 0 && (size_t)count == stream->ahead_end && stream->ahead_size <= 2 * (size_t)count) {
+            /* All the bytes ahead, at the front of a buffer not much larger or holding 64 KiB or more: the program takes
+             * the buffer itself, past the cap of a copy too. A smaller part is copied, and the next buffer starts
+             * smaller. */
+            if (stream->ahead_start == 0 && (size_t)count == stream->ahead_end
+                && (stream->ahead_size <= 2 * (size_t)count || count >= AHEAD_HAND)) {
+                stream->ahead_hint = stream->ahead_size;
                 int64_t *budget = (int64_t *)context; int64_t total = (int64_t)stream->ahead_size + 16;
                 while (total > budget[4]) if (!gizlang_memory_more(budget, total)) { *status = GIZLANG_FAULT_MEMORY; return; }
                 budget[4] -= total;
                 out->address = (uint64_t)(uintptr_t)stream->ahead; out->length = count;
+                spare_drop(stream);
+                if (count >= AHEAD_HAND) { bytes_hold(out->address); stream->spare = stream->ahead; }
                 stream->ahead = NULL; stream->ahead_size = stream->ahead_end = 0; stream->given_back = 0;
                 if (stream->ahead_paused) ahead_resume(stream);
             } else {
+                stream->ahead_hint /= 2;
+                if (stream->ahead_hint < AHEAD_HAND) spare_drop(stream);
+                if (count > (int64_t)size) count = (int64_t)size;
                 owned(context, status, stream->ahead + stream->ahead_start, count, out);
                 if (!*status) ahead_consume(stream, (size_t)count);
             }
@@ -1271,6 +1307,10 @@ int64_t gizlang_system_unread(int32_t *status, Gizlang_Context *context, int64_t
     const char *data = (const char *)(uintptr_t)address; size_t held = stream->ahead_end - stream->ahead_start;
     if (stream->ahead_start >= (size_t)length) { stream->ahead_start -= (size_t)length; memcpy(stream->ahead + stream->ahead_start, data, (size_t)length); stream->given_back += (size_t)length; return 0; }
     size_t need = held + (size_t)length;
+    if (!stream->ahead) {
+        stream->ahead = ahead_new(stream, need);
+        if (!stream->ahead) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    }
     if (need > stream->ahead_size) {
         size_t grown = stream->ahead_size ? stream->ahead_size : AHEAD_FIRST; while (grown < need) grown *= 2;
         char *larger = ahead_resize(stream->ahead, grown, &stream->ahead_size);
