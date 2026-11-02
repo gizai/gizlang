@@ -941,6 +941,8 @@ does these steps:
 3. It compiles `compiler/` with stage1 (stage2).
 4. It requires that the IR of stage1 and stage2 is the same.
 
+`compiler/` imports no SDK module, so it keeps its own hex, base64 and sha256 encoders; `runtime/libc/` imports only the SDK's `target`, `linux`, `time` and `math`.
+
 The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
 and `bin/giz seed` writes it from the compiler sources of the commit that stores it, so a reviewer can rebuild it and
 compare.
