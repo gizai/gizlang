@@ -66,7 +66,8 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
 - Work in the one main checkout. Make no copy of the tree: no worktree, clone, export or temporary folder of it, on
   this host or a build host. A worktree needs explicit permission from the maintainers first. Keep no work-in-progress commit
   and no temporary branch; commit finished work yourself, in fairly large batches. Edit, `check` while you edit,
-  then run the tests of the changed paths once. CI runs the rest.
+  then run the tests of the changed paths once. CI runs the rest. Size a command to end within 10 s; run one over 5 s
+  in the background and keep working meanwhile.
 - A slow command is profiled before it is tuned: measure with `tools/perf/profile.giz`, fix the largest owner, compare
   with `--baseline`. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
