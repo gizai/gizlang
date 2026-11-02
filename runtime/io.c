@@ -488,11 +488,14 @@ static void stream_options(Gizlang_TCP *tcp) {
     if(uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&peer,&length))return;
     if(loopback_address((const struct sockaddr *)&peer)){loopback_buffer(tcp,(struct sockaddr *)&peer);return;}
 #ifdef __linux__
-    /* Another machine: BBR sets the rate from the path's measured bandwidth and round trip, not from loss, so a long or
-     * lossy path keeps its speed (where the host allows it; else its default stays). The unsent bytes stay under 128 KiB,
-     * so the large buffer that autotuning grows on a long path adds no delay to what the program writes next. */
+    /* A long path (a handshake round trip of 2 ms or more): BBR sets the rate from the path's measured bandwidth and round
+     * trip, not from loss, so a long or lossy path keeps its speed (where the host has it; else its default stays). The
+     * unsent bytes stay under 128 KiB, so the large buffer that autotuning grows there adds no delay to what the program
+     * writes next. A near peer keeps the system's defaults: there loss-based control and fewer wakeups do as well. */
     uv_os_fd_t descriptor;
-    if(!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor)){
+    uint32_t info[26]={0};socklen_t size=sizeof(info);
+    if(!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor)
+       &&!getsockopt(descriptor,IPPROTO_TCP,11 /* TCP_INFO */,info,&size)&&size>=72&&info[17] /* tcpi_rtt, microseconds */>=2000){
         int unsent=131072;(void)setsockopt(descriptor,IPPROTO_TCP,25 /* TCP_NOTSENT_LOWAT */,&unsent,sizeof(unsent));
         (void)setsockopt(descriptor,IPPROTO_TCP,13 /* TCP_CONGESTION */,"bbr",3);
     }
