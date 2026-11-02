@@ -153,8 +153,8 @@ caught divide by zero
 
 ## Declare one C function
 
-To call one function of a library, declare it. `from "LIBRARY"` links `-lLIBRARY`; without it, the function comes from
-the C library.
+To call one function of a library, declare it. Without `from`, or with `from "m"` (or `c`, `pthread`, `dl`, `rt`),
+the function comes from the C library, which every program holds.
 
 ```typescript gizlang run title="hypot.giz"
 declare function hypot(x: f64, y: f64): f64 effects {} from "m";
@@ -166,10 +166,10 @@ console.log(hypot(3.0, 4.0));
 5
 ```
 
-A `from` with a dot names library files, such as `from "libsqlite3.so.0 libsqlite3.dylib winsqlite3.dll"`, and links nothing.
-The first call loads the first of those files that the system has, and later calls use the same function. When no file
-is there or none has the function, the call faults with R015. Use this form for a library that some systems do not
-have: a program that never calls it runs without it.
+No program links any other library. `from "NAME"` loads `libNAME.so`, `libNAME.dylib` or `NAME.dll`, and a `from`
+with a dot names the library files, such as `from "libsqlite3.so.0 libsqlite3.dylib winsqlite3.dll"`. The first call
+loads the first of those files that the system has, and later calls use the same function. When no file is there or
+none has the function, the call faults with R015, so a program that never calls it runs without it.
 
 Many declarations of one library share its name: `from SQLITE` takes the string of `const SQLITE = "...";` written
 above it in the same file.

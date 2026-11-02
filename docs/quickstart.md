@@ -33,9 +33,9 @@ runner, the formatter, the language server, live code swap and the GizDB server.
 
 ### Platforms
 
-The toolchain runs on Linux x86-64 with glibc 2.27 or later (Ubuntu 18.04, Debian 10, RHEL 8 and newer). On macOS and
+The toolchain runs on Linux x86-64 and needs no system C library. On macOS and
 Windows, use WSL 2, a Linux machine, or the [Playground](https://gizstack.com/play). A program that the toolchain
-builds runs on any x86-64 or ARM64 Linux with glibc 2.27 or later. The
+builds runs on any x86-64 or ARM64 Linux: it is static, with the Gizlang C library in it. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project

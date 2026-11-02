@@ -1081,7 +1081,7 @@ static void process_exited(uv_process_t *handle,int64_t code,int signal) {
 /* Set by a Gizlang main (process.c exec_child): its children start through it and die with it. A library in another
  * program (a C host) starts them as they are. */
 int gizlang_spawn_dies_with_parent=0;
-#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__)
 /* Whether execvp would find PROGRAM: a path (from CWD when relative), or a file in the PATH of ENV (this process's when
  * ENV is NULL). A missing program stays a spawn error, though the exec happens in the child (exec_child). */
 static int executable(const char *program,const char *cwd,char **env) {
@@ -1132,7 +1132,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     gizlang_inputs_spawn(program,cwd,env);
     *out=NULL;*pid=0;
     int error=owner(runtime);if(error)return error;
-#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__)
     if(gizlang_spawn_dies_with_parent&&!executable(program,cwd,env))return UV_ENOENT;
 #endif
     uint64_t needed=1;for(int i=0;i<3;i++)if(modes[i]==1)needed++;
@@ -1169,7 +1169,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
     process->handle.data=process;
     char **wrapped=NULL;
-#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
     if(gizlang_spawn_dies_with_parent&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;

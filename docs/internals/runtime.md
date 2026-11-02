@@ -3,12 +3,15 @@ description: "How the C runtime works: the platform layer that every program lin
 ---
 # Runtime
 
-`runtime/` is the C platform layer. Generated programs link against it. `bin/giz` builds
-it as `libgizlang_runtime.a` and `libgizlang_runtime.so`. A program an installed toolchain builds on Linux or macOS loads
-the release's `lib/gizlang/TARGET/libgizlang_runtime.so` (`.dylib` on macOS: the runtime and libuv) from its versions folder,
-so a runtime fix reaches it without a relink and the programs on a host share one copy; a fast (-O0) source build
-loads the build folder's. `GIZLANG_RUNTIME_STATIC=1` links the archive, for a program copied to a machine without
-the toolchain. The toolchain's own programs link the archive (tools/cli/build.giz runtimeShared). Windows: see [Windows](#windows).
+`runtime/` is the C platform layer. Generated programs link against it. A Linux program is static: the CLI compiles
+the runtime and libuv on the Gizlang C library (`runtime/libc`, its headers and its `libc.o`, which the compiler builds
+for the CPU) and links them into the program, with no system C library and no loader (tools/cli/build.giz
+staticRuntime). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`, `libc.o`, `libc.exports`
+and `include/`. The C library is exported to the shared objects the program loads (`libc.so.6` and its kin are the
+program), and a library a program declares loads at its first call. On macOS a program an installed toolchain builds
+loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its versions folder, and a fast (-O0) source
+build loads the build folder's; `GIZLANG_RUNTIME_STATIC=1` links the archive. `bin/giz` builds the archive for the
+bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
 
 The runtime owns no language semantics. The compiler checks types, effects and borrows. The
 runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
@@ -62,12 +65,21 @@ the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>`
 `main` (`--wrap=main`), so the C library sets up the thread, the environment, the standard files and the constructors
 before the program's `main`. Clocks read the vDSO first. `dlopen` maps 64-bit shared objects itself (`libc/loader.giz`):
 the link exports the C library in the program's dynamic table, so an object built for the system C library binds
-`libc.so.6` and its kin to it. As in musl, `dlclose` unloads nothing; an object with thread-local storage is refused.
+`libc.so.6` and its kin to it. Names resolve through `/etc/ld.so.cache`, and symbol versions and SONAMEs match as
+glibc's loader does. A call to a function no object defines binds lazily: the call prints the names and aborts, and
+an object that never makes it loads. A missing data symbol refuses the load. As in musl, `dlclose` unloads nothing.
+Each thread keeps a 64 KiB surplus beside its TLS block (`core.giz` `surplusBlock`). A loaded object's
+thread-local storage gets one block at the same offset in every thread, which its code reaches at initial-exec
+offsets or through `__tls_get_addr`; its initial image is copied into each running thread and each later one. The
+one locale is C.UTF-8 (`libc/locale.giz`), with glibc's `locale_t` layout that libstdc++ reads.
+program that loads kernel units also exports `gizlang_*` to them.
 Feature checks read CPUID (`format.c`
 `gizlang_cpu_supports`), so the link needs no compiler-rt. `gizlang:tls` runs the
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). Both sides also speak TLS 1.2 to a peer without TLS 1.3 (ECDHE, AES-GCM and ChaCha20-Poly1305,
-the extended master secret). A client checks the chain with `gizlang:crypto` `verifyChain` against
+the extended master secret), with the 1.2 state in a record of its own. The 1.3 key schedule (`handshakeTrafficSecrets`,
+`applicationTrafficSecrets`, `nextTrafficSecret`, `expandLabel`) holds no record state: QUIC can derive its packet
+keys from it. A client checks the chain with `gizlang:crypto` `verifyChain` against
 `/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256, Ed25519 or RSA key. The engines refuse a message
 out of order, twice or across a key change, a duplicate extension, an empty record and a handshake message over 64 KiB;
 they wipe the handshake secrets once open and rotate a 1.3 AES-GCM write key before 2^24 records. A handshake ends

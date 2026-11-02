@@ -278,7 +278,8 @@ A module `let` of an i64, u64, f64 or bool with a literal initializer is static 
 exported one is also a C data symbol of its name (`export let environ: i64 = 0;`). Other module state needs a World
 and is refused. `machine_clone` starts a Linux thread that runs a callback with one argument, `machine_call` calls a C
 function pointer, `machine_threadPointer` reads the thread pointer and `machine_signalReturn` gives x86-64's signal
-restorer. `machine_copy` may copy between overlapping ranges.
+restorer. `machine_copy` may copy between overlapping ranges. `machine_longjmp` jumps to a `setjmp` buffer;
+in the C library it also defines `setjmp`, a naked function that saves the callee-saved registers.
 
 The `--emit-tool REQUEST.json -o reset.ll` request
 `GIZLANG-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for

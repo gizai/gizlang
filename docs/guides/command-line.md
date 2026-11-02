@@ -381,9 +381,9 @@ this file when you distribute the program. Each notice gives the component,
 its source or system package version, its SPDX identifier and its full license
 text. The link inputs select the components. A library outside those inputs is
 not listed.
-The runtime includes libuv. On Linux and macOS the program loads it from the toolchain's versions folder
-(`libgizlang_runtime.so` or `.dylib`, with OpenSSL), so a copy that runs on a machine without the toolchain is built with
-`GIZLANG_RUNTIME_STATIC=1`. The native driver also adds system inputs.
+The runtime includes libuv. A Linux program is static, so its driver adds no system input. On macOS the program
+loads the runtime from the toolchain's versions folder (`libgizlang_runtime.dylib`), so a copy that runs on a machine
+without the toolchain is built with `GIZLANG_RUNTIME_STATIC=1`, and the native driver adds system inputs.
 The Wasm runtime has no third-party link inputs, so its notice file is empty.
 
 To print the native notices without building an executable, run:
@@ -412,7 +412,7 @@ Hello, Eve.
 
 | Option | Result |
 | --- | --- |
-| (none) | An executable for any x86-64 or ARM64 CPU, in the build directory (`…/build/main`). A Linux program runs on glibc 2.27 and later. |
+| (none) | An executable for any x86-64 or ARM64 CPU, in the build directory (`…/build/main`). A Linux program is static: it needs no system C library. |
 | `-o PATH` | The executable at PATH. It may come before or after FILE. |
 | `--fast` | Link fast: -O0. The test runner builds its suites so, and every build inside a suite is linked so too. Do not use it for a program that you ship. |
 | `--release` | Link optimized (-O2, ThinLTO) inside a test run as well, for a suite that measures speed. |
