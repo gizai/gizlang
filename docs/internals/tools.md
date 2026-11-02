@@ -43,7 +43,7 @@ them built.
 | Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
 | Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools) |
-| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, OpenSSL, SQLite and the sysroot), `lib/gizlang/libraries` |
+| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, SQLite and the sysroot), `lib/gizlang/libraries` |
 | Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, the VS Code extension) |
 | Integrity | git | `release.json`: each file with its size and SHA-256, signed |
 
@@ -65,7 +65,7 @@ A developer gets a release in one of two ways:
 the release signature and the SHA-256 of each file. Then it moves the active version.
 
 The maintainers make each release from `main`. The tools make a candidate from the source and the pinned native
-inputs (LLVM, the sysroot and OpenSSL). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
+inputs (LLVM, the sysroot, and OpenSSL for the ssl module of the shipped CPython). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
 the release metadata is signed, an installer is bound to the signature, and the catalog lists the release. The
 [private native release construction](#private-native-release-construction) section gives the construction contract.
 
@@ -459,7 +459,7 @@ compares the canonical `Release.metadata` identity with the constructed candidat
 
 - Installer construction copies candidate bytes through `Native.auditTo` into private pinned snapshots.
 - It then uses the native link owner with the candidate backend, sysroot, startup, SDK and
-  runtime, and the exact static OpenSSL archives from `Common.sdkLibraryInputs`.
+  runtime, and the system libraries from `Common.sdkLibraryInputs`.
 - It does no host lookup of `-lssl`, `-lcrypto`, `-lsqlite3` or a separate `-luv`.
 - The final private installer output is published without replacement, through the atomic file owner.
 
