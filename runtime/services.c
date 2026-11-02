@@ -189,6 +189,10 @@ int32_t gizlang_services_fs_open(Gizlang_WorldServices *world,Gizlang_FSCap cap,
     if(output)*output=0;int32_t error=world_owner(world);if(error)return error;
     return gizlang_fs_open(world->services->resources,cap,world->epoch,path,length,permissions,output);
 }
+int32_t gizlang_services_fs_open_path(Gizlang_WorldServices *world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *output){
+    if(output)*output=0;int32_t error=world_owner(world);if(error)return error;
+    return gizlang_fs_open_path(world->services->resources,world->epoch,path,length,permissions,output);
+}
 int32_t gizlang_services_fs_remove(Gizlang_WorldServices *world,Gizlang_FSCap cap,const char *path,uint32_t length){
     int32_t error=world_owner(world);if(error)return error;
     return gizlang_fs_remove(world->services->resources,cap,world->epoch,path,length);

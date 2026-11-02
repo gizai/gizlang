@@ -44,6 +44,8 @@ int32_t gizlang_fs_attenuate(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,
  * Revocation of a parent does not retroactively revoke delegated open files. */
 int32_t gizlang_fs_open(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,
                      const char *path,uint32_t length,uint32_t permissions,Gizlang_File *);
+/* The file PATH (NUL-terminated) by the process's authority: relative to the working directory or absolute, links followed. */
+int32_t gizlang_fs_open_path(Gizlang_Resources *,uint64_t world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *);
 /* Remove a file (WRITE), with the same path rules as open. */
 int32_t gizlang_fs_remove(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,const char *path,uint32_t length);
 int32_t gizlang_fs_touch(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,const char *path,uint32_t length);

@@ -135,6 +135,7 @@ int32_t gizlang_services_timer(Gizlang_WorldServices *,uint64_t delay_ms,
 int32_t gizlang_services_fs_grant(Gizlang_WorldServices *,int32_t root_fd,uint32_t permissions,Gizlang_FSCap *);
 int32_t gizlang_services_fs_attenuate(Gizlang_WorldServices *,Gizlang_FSCap,uint32_t permissions,Gizlang_FSCap *);
 int32_t gizlang_services_fs_open(Gizlang_WorldServices *,Gizlang_FSCap,const char *,uint32_t length,uint32_t permissions,Gizlang_File *);
+int32_t gizlang_services_fs_open_path(Gizlang_WorldServices *,const char *,uint32_t length,uint32_t permissions,Gizlang_File *);
 int32_t gizlang_services_fs_read(Gizlang_WorldServices *,Gizlang_File,Gizlang_Buffer *,
                                uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback,void *,Gizlang_IOOp **);
 /* gizlang_fs_read_now for this World: 0 and the count, or GIZLANG_FS_LATER. */

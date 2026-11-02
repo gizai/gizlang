@@ -366,30 +366,56 @@ int32_t gizlang_fs_entries_read(Gizlang_Resources *resources,Gizlang_Resource en
     int32_t returned=gizlang_resource_return(resources,&borrow);if(!error)error=returned;
     if(error){free(buffer);return error;}*names=buffer;*size=used;return 0;
 }
+/* The open(2) flags of PERMISSIONS. */
+static int open_flags(uint32_t permissions) {
+    int flags=O_RDONLY;
+    if(permissions&GIZLANG_FS_WRITE)flags=(permissions&GIZLANG_FS_READ)?O_RDWR:O_WRONLY;
+    if(permissions&GIZLANG_FS_CREATE)flags|=O_CREAT;
+    if(permissions&GIZLANG_FS_TRUNCATE)flags|=O_TRUNC;
+    if(permissions&GIZLANG_FS_APPEND)flags|=O_APPEND;
+    return flags;
+}
+static int open_valid(uint32_t permissions) {
+    uint32_t authority=permissions&GIZLANG_FS_PERMISSION_MASK;
+    return !(permissions&~GIZLANG_FS_OPEN_MASK)&&permissions_valid(authority)
+        &&(!(permissions&GIZLANG_FS_APPEND)||(authority&GIZLANG_FS_WRITE));
+}
+/* FD as a file grant of PERMISSIONS, or its error. A block device is a disk a storage service opens (GizOS /dev/vda);
+ * character devices, FIFOs and sockets stay out. FD is closed on an error. */
+static int32_t file_granted(Gizlang_Resources *resources,int fd,uint32_t permissions,uint64_t world,Gizlang_File *output) {
+    struct stat info;int32_t error=fstat(fd,&info)<0?-errno:0;
+    if(!error&&!S_ISREG(info.st_mode)&&!S_ISBLK(info.st_mode))error=GIZLANG_FS_DENIED;
+    if(error){close(fd);return error;}
+    return add_grant(resources,fd,permissions,FS_FILE_KIND,world,output);
+}
 int32_t gizlang_fs_open(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *output) {
     if(output)*output=0;
-    uint32_t authority=permissions&GIZLANG_FS_PERMISSION_MASK;
-    if(!output||(permissions&~GIZLANG_FS_OPEN_MASK)||!permissions_valid(authority)||((permissions&GIZLANG_FS_APPEND)&&!(authority&GIZLANG_FS_WRITE)))return GIZLANG_RESOURCE_ARGUMENT;
+    if(!output||!open_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
     if(!valid_path(path,length))return GIZLANG_FS_PATH;
     Gizlang_Borrow borrow={0};int32_t error=gizlang_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
     FileGrant *parent=borrow.value;int fd=-1;
-    if((authority&parent->permissions)!=authority)error=GIZLANG_FS_DENIED;
+    if((permissions&GIZLANG_FS_PERMISSION_MASK&parent->permissions)!=(permissions&GIZLANG_FS_PERMISSION_MASK))error=GIZLANG_FS_DENIED;
     else {
         char local[GIZLANG_FS_PATH_CAPACITY];memcpy(local,path,length);local[length]='\0';
-        int flags=O_RDONLY;
         gizlang_inputs_note((permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE|GIZLANG_FS_TRUNCATE|GIZLANG_FS_APPEND))?'w':'r',parent->fd,path,length);
-        if(permissions&GIZLANG_FS_WRITE)flags=(permissions&GIZLANG_FS_READ)?O_RDWR:O_WRONLY;
-        if(permissions&GIZLANG_FS_CREATE)flags|=O_CREAT;
-        if(permissions&GIZLANG_FS_TRUNCATE)flags|=O_TRUNC;
-        if(permissions&GIZLANG_FS_APPEND)flags|=O_APPEND;
-        fd=open_relative(parent->fd,local,flags);
+        fd=open_relative(parent->fd,local,open_flags(permissions));
         if(fd<0)error=fd;
-        // A block device is a disk a storage service opens (GizOS /dev/vda); character devices, FIFOs and sockets stay out.
-        else {struct stat info;if(fstat(fd,&info)<0)error=-errno;else if(!S_ISREG(info.st_mode)&&!S_ISBLK(info.st_mode))error=GIZLANG_FS_DENIED;}
     }
     int32_t returned=gizlang_resource_return(resources,&borrow);
     if(error||returned){if(fd>=0)close(fd);return error?error:returned;}
-    return add_grant(resources,fd,permissions,FS_FILE_KIND,world,output);
+    return file_granted(resources,fd,permissions,world,output);
+}
+/* The file PATH (NUL-terminated, LENGTH bytes) opened by the process's authority (System), as any program opens it: a
+ * path relative to the working directory or absolute, links followed. Without the grant of its directory that each
+ * System.readFile opened (open, fstat, dup and close more), and a file behind a link (/etc/resolv.conf) reads. */
+int32_t gizlang_fs_open_path(Gizlang_Resources *resources,uint64_t world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *output) {
+    if(output)*output=0;
+    if(!output||!open_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
+    if(!length||memchr(path,'\0',length))return GIZLANG_FS_PATH;
+    gizlang_inputs_note((permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE|GIZLANG_FS_TRUNCATE|GIZLANG_FS_APPEND))?'w':'r',-1,path,length);
+    int fd=open_entry(AT_FDCWD,path,open_flags(permissions)|O_CLOEXEC,GIZLANG_FS_FILE_MODE);
+    if(fd<0)return -errno;
+    return file_granted(resources,fd,permissions,world,output);
 }
 int32_t gizlang_fs_file_info(Gizlang_Resources *,Gizlang_File,uint64_t,int64_t out[4]);
 int32_t gizlang_fs_info(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,uint64_t *size,int64_t *modified) {
