@@ -485,7 +485,18 @@ static void stream_options(Gizlang_TCP *tcp) {
     if(tcp->unix_socket)return;
     uv_tcp_nodelay(&tcp->handle,1);
     struct sockaddr_storage peer;int length=sizeof(peer);
-    if(!uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&peer,&length))loopback_buffer(tcp,(struct sockaddr *)&peer);
+    if(uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&peer,&length))return;
+    if(loopback_address((const struct sockaddr *)&peer)){loopback_buffer(tcp,(struct sockaddr *)&peer);return;}
+#ifdef __linux__
+    /* Another machine: BBR sets the rate from the path's measured bandwidth and round trip, not from loss, so a long or
+     * lossy path keeps its speed (where the host allows it; else its default stays). The unsent bytes stay under 128 KiB,
+     * so the large buffer that autotuning grows on a long path adds no delay to what the program writes next. */
+    uv_os_fd_t descriptor;
+    if(!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor)){
+        int unsent=131072;(void)setsockopt(descriptor,IPPROTO_TCP,25 /* TCP_NOTSENT_LOWAT */,&unsent,sizeof(unsent));
+        (void)setsockopt(descriptor,IPPROTO_TCP,13 /* TCP_CONGESTION */,"bbr",3);
+    }
+#endif
 }
 static void connected(uv_connect_t *request,int status) {
     Gizlang_IOOp *operation=request->data;Gizlang_TCP *tcp=operation->tcp;
@@ -847,6 +858,53 @@ int32_t gizlang_udp_send(Gizlang_UDP *udp,const char *address,uint16_t port,Gizl
     error=uv_udp_send(&operation->request.send,&udp->handle,&bytes,1,(const struct sockaddr *)&storage,sent);
     if(error){unlease(operation);release(operation);return error;}
     udp->runtime->pending++;*output=operation;return 0;
+}
+int64_t gizlang_udp_try_send(Gizlang_UDP *udp,const char *address,uint16_t port,const void *data,uint64_t size,uint64_t world) {
+    if(address){char t[160];int n=snprintf(t,sizeof(t),"%s:%u",address,(unsigned)port);gizlang_inputs_note('c',-1,t,n<0?0:(size_t)n<sizeof(t)?(size_t)n:sizeof(t)-1);}
+    int32_t error=udp_owner(udp,world);if(error)return error;
+    if(!address||!port||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
+    struct sockaddr_storage storage;
+    error=endpoint(address,port,&storage);if(error)return error;
+    /* UV_EAGAIN while queued sends must leave first, so datagrams keep their order. */
+    uv_buf_t bytes=uv_buf_init((char *)data,(unsigned int)size);
+    return uv_udp_try_send(&udp->handle,&bytes,1,(const struct sockaddr *)&storage);
+}
+int64_t gizlang_udp_try_receive(Gizlang_UDP *udp,void *data,uint64_t size,char *sender,int32_t *sender_port,uint64_t world) {
+    int32_t error=udp_owner(udp,world);if(error)return error;
+    if(!udp->bound||!data||!size||!sender||!sender_port||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
+    if(udp->receiving)return GIZLANG_IO_BUSY;
+#ifdef _WIN32
+    return UV_EAGAIN;
+#else
+    uv_os_fd_t descriptor;error=uv_fileno((uv_handle_t *)&udp->handle,&descriptor);if(error)return error;
+    struct sockaddr_storage from;socklen_t length=sizeof(from);
+    ssize_t count;
+    do count=recvfrom(descriptor,data,(size_t)size,MSG_DONTWAIT,(struct sockaddr *)&from,&length); while(count<0&&errno==EINTR);
+    if(count<0)return errno==EAGAIN||errno==EWOULDBLOCK?UV_EAGAIN:-errno;
+    error=address_name((const struct sockaddr *)&from,sender,sender_port);
+    return error?error:(int64_t)count;
+#endif
+}
+/* A datagram socket's kernel option: 1 cuts each send into datagrams of VALUE bytes (Linux UDP_SEGMENT, GSO), 2 paces
+ * what it sends at VALUE bytes a second (SO_MAX_PACING_RATE, which the fq qdisc keeps), 3 gives each direction VALUE
+ * bytes of buffer (SO_RCVBUF, SO_SNDBUF). 0, or a negative code; UV_ENOTSUP where the system has no such option. */
+int64_t gizlang_udp_option(Gizlang_UDP *udp,int32_t which,int64_t value,uint64_t world) {
+    int32_t error=udp_owner(udp,world);if(error)return error;
+    if(!udp->bound||value<0)return GIZLANG_IO_ARGUMENT;
+#ifndef __linux__
+    (void)which;return UV_ENOTSUP;
+#else
+    uv_os_fd_t descriptor;error=uv_fileno((uv_handle_t *)&udp->handle,&descriptor);if(error)return error;
+    int result=-1;
+    if(which==1){int size=value>65535?65535:(int)value;result=setsockopt(descriptor,17 /* SOL_UDP */,103 /* UDP_SEGMENT */,&size,sizeof(size));}
+    else if(which==2){uint64_t rate=(uint64_t)value;result=setsockopt(descriptor,SOL_SOCKET,47 /* SO_MAX_PACING_RATE */,&rate,sizeof(rate));}
+    else if(which==3){
+        int bytes=value>INT_MAX?INT_MAX:(int)value;
+        result=setsockopt(descriptor,SOL_SOCKET,SO_RCVBUF,&bytes,sizeof(bytes));
+        if(!result)result=setsockopt(descriptor,SOL_SOCKET,SO_SNDBUF,&bytes,sizeof(bytes));
+    } else return GIZLANG_IO_ARGUMENT;
+    return result<0?-errno:0;
+#endif
 }
 static void receive_allocate(uv_handle_t *handle,size_t suggested,uv_buf_t *bytes) {
     (void)suggested;Gizlang_UDP *udp=handle->data;Gizlang_IOOp *operation=udp->receiving;

@@ -215,6 +215,11 @@ Gizlang_UDP *gizlang_services_udp_create(Gizlang_WorldServices *);
 int32_t gizlang_services_udp_bind(Gizlang_WorldServices *,Gizlang_UDP *,const char *address,uint16_t port,int32_t *bound);
 int32_t gizlang_services_udp_send(Gizlang_WorldServices *,Gizlang_UDP *,const char *address,uint16_t port,Gizlang_Buffer *,
                                 uint64_t start,uint64_t size,Gizlang_IOCallback,void *,Gizlang_IOOp **);
+int64_t gizlang_services_udp_try_send(Gizlang_WorldServices *,Gizlang_UDP *,const char *address,uint16_t port,const void *data,
+                                     uint64_t size);
+int64_t gizlang_services_udp_try_receive(Gizlang_WorldServices *,Gizlang_UDP *,void *data,uint64_t size,char *sender,
+                                        int32_t *sender_port);
+int64_t gizlang_services_udp_option(Gizlang_WorldServices *,Gizlang_UDP *,int32_t which,int64_t value);
 int32_t gizlang_services_udp_receive(Gizlang_WorldServices *,Gizlang_UDP *,Gizlang_Buffer *,uint64_t start,uint64_t size,
                                    char *sender,int32_t *sender_port,Gizlang_IOCallback,void *,Gizlang_IOOp **);
 int32_t gizlang_services_udp_close(Gizlang_WorldServices *,Gizlang_UDP *,Gizlang_IOCallback,void *);
