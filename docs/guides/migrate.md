@@ -66,9 +66,9 @@ For the supported external engine and verification stages of `gizdb migrate`, co
 :::status{of="gizdb-kv"}
 :::
 
-Start GizDB with `--kv-port 6379`. `redis-cli` and the Redis clients connect. Strings, hashes,
-lists, sets, sorted sets and TTLs are on the same durable database as your tables: a write reply
-waits for the log sync.
+Start GizDB with `--kv-port 6379`, or `gizdb kv --port 6379 --dir data` alone. `redis-cli` and the Redis clients
+connect. Strings, hashes, lists, sets, sorted sets, streams and TTLs persist in DIR/kv, and SQL reads them in the
+view `gizdb_kv`. Under `gizdb serve` a write reply waits for the log sync.
 
 ## From S3
 
