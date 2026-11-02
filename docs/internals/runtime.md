@@ -5,7 +5,7 @@ description: "How the C runtime works: the platform layer that every program lin
 
 `runtime/` is the C platform layer. Generated programs link against it. `bin/giz` builds
 it as `libgizlang_runtime.a` and `libgizlang_runtime.so`. A program an installed toolchain builds on Linux or macOS loads
-the release's `lib/gizlang/TARGET/libgizlang_runtime.so` (`.dylib` on macOS: the runtime, libuv and OpenSSL) from its versions folder,
+the release's `lib/gizlang/TARGET/libgizlang_runtime.so` (`.dylib` on macOS: the runtime and libuv) from its versions folder,
 so a runtime fix reaches it without a relink and the programs on a host share one copy; a fast (-O0) source build
 loads the build folder's. `GIZLANG_RUNTIME_STATIC=1` links the archive, for a program copied to a machine without
 the toolchain. The toolchain's own programs link the archive (tools/cli/build.giz runtimeShared). Windows: see [Windows](#windows).
@@ -253,7 +253,7 @@ reports them on stderr and exits with status 70. Thus each test run is also a le
 `bin/giz tools/native/payload.giz build x86_64-pc-windows-gnu ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
 `libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, `target.o` and the libraries from pinned
 archives, and the payload of a Windows toolchain release (the Linux one comes from the same tool).
-The DLL holds the runtime, libuv, OpenSSL and winpthreads, and imports only Windows' own DLLs (the tool refuses
+The DLL holds the runtime, libuv and winpthreads, and imports only Windows' own DLLs (the tool refuses
 anything else). The compiler's IR has no target triple and passes only scalars to the runtime, so the same IR is
 compiled for Windows. A program links `target.o` and the import library, and finds the DLL beside it or on `PATH`.
 
@@ -271,8 +271,8 @@ compiled for Windows. A program links `target.o` and the import library, and fin
 - Host and process facts (memory, CPUs, caches, NUMA nodes, environment, usage), terminals, users, priorities and network
   interfaces come from libuv or the OS API in the runtime (`memory.c`, `machine.c`, `system.c`), not from `/proc` or
   Linux record layouts. User and group ids are -1, and setting them is `UV_ENOSYS`, on Windows.
-- Open: before a Windows release ships the DLL, `licenses/third-party` needs its rows: libuv, OpenSSL 3.6.5 (MSYS2
-  clang64, not the Linux 3.0.13), winpthreads and the mingw-w64 runtime.
+- Open: before a Windows release ships the DLL, `licenses/third-party` needs its rows: libuv, winpthreads and the
+  mingw-w64 runtime.
 - Checked on a Windows 11 guest: hello, files,
   directories, rename, removal, refused escapes, temporary folders, sleep, tasks, child processes and TLS to a public host.
 
