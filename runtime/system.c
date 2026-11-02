@@ -587,6 +587,19 @@ int64_t gizlang_system_open(int32_t *status, Gizlang_Context *context, int64_t d
     if (!stream) { gizlang_services_close(context->world_services, file); return 0; }
     stream->resource = file; return handle_of(stream);
 }
+/* The file PATH opened by the process's authority (fs.c gizlang_fs_open_path), a stream as Dir.open's is. */
+int64_t gizlang_system_open_path(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length, int64_t mode) {
+    if (!find(status, system, 1u << SYSTEM)) return 0;
+    if (mode <= 0 || mode > GIZLANG_FS_OPEN_MASK) return GIZLANG_FS_PATH;
+    char path[GIZLANG_FS_PATH_BYTES];
+    if (!terminated(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
+    Gizlang_File file = 0;
+    int32_t error = gizlang_services_fs_open_path(context->world_services, path, (uint32_t)length, (uint32_t)mode, &file);
+    if (error) return error;
+    Stream *stream = create(context, status, FILE_STREAM);
+    if (!stream) { gizlang_services_close(context->world_services, file); return 0; }
+    stream->resource = file; return handle_of(stream);
+}
 /* Whether the OS open-file description of FD allows the access MODE asks (1 read, 2 write): an import or a grant
  * never gives an access the descriptor lacks. */
 static int64_t descriptor_access(int fd){
