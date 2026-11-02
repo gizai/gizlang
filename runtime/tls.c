@@ -272,8 +272,10 @@ static void engine_release(void *state) {
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
 static const char *engine_describe(int64_t code) {
     static const struct { int64_t code; const char *text; } texts[] = {
+        {GIZLANG_TLS_VERIFY - 9, "certificate is not yet valid"},
         {GIZLANG_TLS_VERIFY - 10, "certificate has expired"},
         {GIZLANG_TLS_VERIFY - 18, "self-signed certificate"},
+        {GIZLANG_TLS_VERIFY - 19, "self-signed certificate in certificate chain"},
         {GIZLANG_TLS_VERIFY - 20, "unable to get local issuer certificate"},
         {GIZLANG_TLS_VERIFY - 22, "certificate chain too long"},
         {GIZLANG_TLS_VERIFY - 26, "unsupported certificate purpose"},
