@@ -59,12 +59,14 @@ void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *)
     const char *name = text + strlen(text) + 1;
     for (const char *at = text; *at;) {
         size_t n = strcspn(at, " ");
-        char path[256];
+        /* A library path is at most a file path; a library without the name is closed again. */
+        char path[4096];
         if (n < sizeof(path)) {
             memcpy(path, at, n); path[n] = 0;
             void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
             if (library) bound = dlsym(library, name);
             if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
+            if (library) dlclose(library);
         }
         at += n; while (*at == ' ') at++;
     }

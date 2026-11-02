@@ -37,6 +37,7 @@
 
 int32_t gizlang_cpu_level(void);
 int gizlang_cpu_supports(const char *name);
+int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx);
 
 typedef struct Text { char *data; size_t used, room; int failed; } Text;
 static void add(Text *t, const char *s, size_t n) {
@@ -112,7 +113,7 @@ static void cpu_text(Text *t0) {
     if (caps & (1UL << 20)) word(&t, "dotprod");
     if (caps & (1UL << 9)) word(&t, "fullfp16");
     if (caps & (1UL << 7)) word(&t, "crc");
-    if ((caps & 24) == 24) word(&t, "aes"); /* HWCAP_AES and HWCAP_PMULL */
+    if (gizlang_machine_crypto(NULL, NULL)) word(&t, "aes");
     if (caps2 & (1UL << 1)) word(&t, "sve2");
     if (caps2 & (1UL << 14)) word(&t, "bf16");
     if (caps2 & (1UL << 23)) word(&t, "sme");
@@ -275,7 +276,7 @@ int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx) {
 #if defined(__x86_64__)
     return gizlang_cpu_supports("aes") && gizlang_cpu_supports("pclmul");
 #elif defined(__aarch64__) && defined(__linux__)
-    return (getauxval(AT_HWCAP) & 24) == 24;
+    return (getauxval(AT_HWCAP) & 24) == 24; /* HWCAP_AES (1 << 3) and HWCAP_PMULL (1 << 4) */
 #elif defined(__aarch64__) && defined(__APPLE__)
     return 1;
 #else
