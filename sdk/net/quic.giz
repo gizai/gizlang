@@ -1,0 +1,1670 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// gizlang:quic: QUIC version 1 (RFC 9000) on a UDP socket. Packets are protected with the keys of a TLS 1.3 handshake
+// (RFC 9001, the engines of gizlang:tls in QUIC mode), and losses and the congestion window follow RFC 9002
+// (gizlang:recovery). An Endpoint owns one socket and its connections: one task reads datagrams, one runs the timers.
+// A connection's state is one value in a Ref. Each step takes it, changes it and stores it back without waiting in
+// between, then sends the datagrams the step queued; tasks never see a state half changed. A step that the network
+// moved stores the endpoint's progress Cell, which wakes the tasks that wait for a stream, a connection or credit.
+import {Result, Option} from "gizlang:core";
+import {System, IoError, Socket, Datagram, osError, CONNECTION_REFUSED} from "gizlang:system";
+import * as Task from "gizlang:task";
+import * as Memory from "gizlang:memory";
+import * as Crypto from "gizlang:crypto";
+import * as Tls from "gizlang:tls";
+import * as Recovery from "gizlang:recovery";
+import {Map, newMap} from "gizlang:collections";
+
+const VERSION = 1u;
+/** Every datagram this side sends holds at most this many bytes: the least every path carries (RFC 9000 14). */
+const DATAGRAM = 1200;
+/** The bytes of a connection ID this side chooses. */
+const ID_SIZE = 8;
+/** What this side lets a peer send before it reads: per stream, per connection, and how many streams it may open. */
+const STREAM_WINDOW = 1048576;
+const CONNECTION_WINDOW = 16777216;
+const STREAMS = 100;
+const IDLE_MS = 30000;
+/** How long this side may hold an acknowledgement (the default max_ack_delay, RFC 9000 18.2), in microseconds. */
+const ACK_DELAY = 25000;
+/** A writer waits while this many of its bytes are not yet sent. */
+const WRITE_BUFFER = 1048576;
+/** The most ACK ranges kept and sent; older ones are forgotten (the peer then resends what they covered). */
+const RANGES = 32;
+/** Out-of-order CRYPTO bytes past what was read: more is an attack (CRYPTO_BUFFER_EXCEEDED). */
+const CRYPTO_BUFFER = 65536;
+
+/** Transport error codes (RFC 9000 20.1). */
+export const NO_ERROR = 0;
+export const INTERNAL_ERROR = 1;
+export const FLOW_CONTROL_ERROR = 3;
+export const STREAM_LIMIT_ERROR = 4;
+export const STREAM_STATE_ERROR = 5;
+export const FINAL_SIZE_ERROR = 6;
+export const FRAME_ENCODING_ERROR = 7;
+export const TRANSPORT_PARAMETER_ERROR = 8;
+export const PROTOCOL_VIOLATION = 10;
+export const APPLICATION_ERROR = 12;
+export const CRYPTO_BUFFER_EXCEEDED = 13;
+/** A TLS alert ends the connection with this plus the alert (RFC 9001 4.8). */
+export const CRYPTO_ERROR = 256;
+
+const INITIAL = 0;
+const HANDSHAKE = 1;
+const APPLICATION = 2;
+
+const HANDSHAKING = 0;
+const OPEN = 1;
+const CLOSING = 2;
+const DRAINING = 3;
+const CLOSED = 4;
+
+/** What a lost packet's control frames were: sent again when lost (RFC 9000 13.3). */
+const RESEND_DONE = 1;
+const RESEND_DATA = 2;
+const RESEND_STREAM_DATA = 3;
+const RESEND_BIDI = 4;
+const RESEND_UNI = 5;
+const RESEND_RESET = 6;
+const RESEND_STOP = 7;
+
+function bytesOf(values: Vec<i64>): bytes {
+    let out = b"";
+    for (const v of values) { out.push(u64(v)); }
+    return out;
+}
+/** The salt of the Initial secrets of version 1 (RFC 9001 5.2). */
+const SALT = bytesOf([
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a
+]);
+
+/** Appends V as a variable-length integer (RFC 9000 16), in the fewest bytes. */
+export function putVar(out: mut bytes, v: i64): void {
+    if (v < 64) { out.push(u64(v)); }
+    else if (v < 16384) { out.push(64u | u64(v >> 8)); out.push(u64(v) & 255u); }
+    else if (v < 1073741824) {
+        out.push(128u | u64(v >> 24));
+        for (const i of range(1, 4)) { out.push(u64(v >> ((3 - i) * 8)) & 255u); }
+    }
+    else { out.push(192u | u64(v >> 56)); for (const i of range(1, 8)) { out.push(u64(v >> ((7 - i) * 8)) & 255u); } }
+}
+/** A variable-length integer at AT: its value (-1 when DATA ends first) and the index after it. */
+export type Var = { value: i64; next: i64; };
+export function takeVar(data: bytes, at: i64): Var {
+    if (at >= data.length) { return Var(-1, at); }
+    const size = 1 << i64((data[at] >> 6u) & 3u);
+    if (at + size > data.length) { return Var(-1, at); }
+    let v = i64(data[at] & 63u);
+    for (const i of range(1, size)) { v = v * 256 + i64(data[at + i]); }
+    return Var(v, at + size);
+}
+function bigEndian(data: bytes, at: i64, size: i64): i64 {
+    let v = 0;
+    for (const i of range(0, size)) { v = v * 256 + i64(data[at + i]); }
+    return v;
+}
+function putBigEndian(out: mut bytes, v: i64, size: i64): void {
+    for (const i of range(0, size)) { out.push(u64(v >> ((size - 1 - i) * 8)) & 255u); }
+}
+
+/** A frame's fields, read in order; `bad` once one ran past the end. */
+type Reader = { data: bytes; at: i64; bad: bool; };
+function Reader.var(self: mut Reader): i64 {
+    const v = takeVar(self.data, self.at);
+    if (v.value < 0) { self.bad = true; return 0; }
+    self.at = v.next;
+    return v.value;
+}
+function Reader.take(self: mut Reader, n: i64): bytes {
+    if (n < 0 || self.at + n > self.data.length) { self.bad = true; return b""; }
+    const out = self.data.slice(self.at, self.at + n);
+    self.at += n;
+    return out;
+}
+
+/** Sorted, disjoint ranges [start, end) as a flat list of pairs. */
+function spanAdd(spans: Vec<i64>, start: i64, end: i64): Vec<i64> {
+    if (start >= end) { return spans; }
+    let out: Vec<i64> = [];
+    let s = start; let e = end; let placed = false;
+    let i = 0;
+    while (i < spans.length) {
+        const a = spans[i]; const b = spans[i + 1];
+        if (b < s) { out.push(a); out.push(b); }
+        else if (a > e) {
+            if (!placed) { out.push(s); out.push(e); placed = true; }
+            out.push(a); out.push(b);
+        }
+        else { s = Math.min(s, a); e = Math.max(e, b); }
+        i += 2;
+    }
+    if (!placed) { out.push(s); out.push(e); }
+    return out;
+}
+function holds(values: Vec<i64>, x: i64): bool {
+    for (const v of values) { if (v === x) { return true; } }
+    return false;
+}
+function spanHas(spans: Vec<i64>, x: i64): bool {
+    let i = 0;
+    while (i < spans.length) {
+        if (x >= spans[i] && x < spans[i + 1]) { return true; }
+        i += 2;
+    }
+    return false;
+}
+
+/** The keys of one direction at one level (RFC 9001 5.1), and the secret the next key phase derives from. */
+type Keys = { key: bytes; iv: bytes; hp: bytes; chacha: bool; secret: bytes; };
+function keysOf(secret: bytes, chacha: bool): Keys {
+    const size = chacha ? 32 : 16;
+    return {
+        key: Tls.expandLabel(secret, "quic key", b"", size), iv: Tls.expandLabel(secret, "quic iv", b"", 12),
+        hp: Tls.expandLabel(secret, "quic hp", b"", size), chacha, secret,
+    };
+}
+/** The keys of the next key phase (RFC 9001 6): the packet keys change, header protection stays. */
+function Keys.next(self: Keys): Keys {
+    const secret = Tls.expandLabel(self.secret, "quic ku", b"", 32);
+    const size = self.chacha ? 32 : 16;
+    return {
+        key: Tls.expandLabel(secret, "quic key", b"", size), iv: Tls.expandLabel(secret, "quic iv", b"", 12),
+        hp: self.hp, chacha: self.chacha, secret,
+    };
+}
+/** The Initial keys of each side, from the client's first Destination Connection ID (RFC 9001 5.2). */
+export function initialSecrets(id: bytes): Vec<bytes> {
+    const initial = Crypto.hmacSha256(SALT, id);
+    return [Tls.expandLabel(initial, "client in", b"", 32), Tls.expandLabel(initial, "server in", b"", 32)];
+}
+function nonceOf(iv: bytes, number: i64): bytes {
+    let nonce = iv + b"";
+    for (const i of range(0, 8)) { nonce[11 - i] = nonce[11 - i] ^ (u64(number >> (8 * i)) & 255u); }
+    return nonce;
+}
+function Keys.seal(self: Keys, number: i64, header: bytes, payload: bytes): bytes {
+    const nonce = nonceOf(self.iv, number);
+    if (self.chacha) { return Crypto.chacha20Poly1305Seal(self.key, nonce, payload, header); }
+    return Crypto.aes128GcmSeal(self.key, nonce, payload, header);
+}
+function Keys.open(self: Keys, number: i64, header: bytes, sealed: bytes): Option<bytes> {
+    const nonce = nonceOf(self.iv, number);
+    if (self.chacha) { return Crypto.chacha20Poly1305Open(self.key, nonce, sealed, header); }
+    return Crypto.aes128GcmOpen(self.key, nonce, sealed, header);
+}
+/** The five bytes that hide a packet's first byte and number (RFC 9001 5.4), from 16 bytes of its ciphertext. */
+function Keys.mask(self: Keys, sample: bytes): bytes {
+    if (!self.chacha) { return Crypto.aesBlockEncrypt(self.hp, sample).slice(0, 5); }
+    let counter = 0u;
+    for (const i of range(0, 4)) { counter = counter | (sample[i] << u64(8 * i)); }
+    return Crypto.chacha20(self.hp, sample.slice(4, 16), counter, bytesOf([0, 0, 0, 0, 0]));
+}
+
+/** A packet in flight: what it carried, to count it when acknowledged and to send its frames again when lost. Stream
+ * pieces are (id, start, end, fin) and CRYPTO pieces (start, end); controls are (kind, stream). */
+type Sent = { number: i64; time: i64; size: i64; crypto: Vec<i64>; streams: Vec<i64>; controls: Vec<i64>; };
+type Piece = { offset: i64; data: bytes; };
+/** One packet number space (RFC 9000 12.3): its keys, what was received and must be acknowledged, what was sent and
+ * is in flight, and its CRYPTO stream each way. */
+type Space = {
+    read: Option<Keys>;
+    write: Option<Keys>;
+    discarded: bool;
+    next: i64;
+    largestAcked: i64;
+    received: Vec<i64>;
+    largestTime: i64;
+    unacked: i64;
+    ackAt: i64;
+    sent: Vec<Sent>;
+    lossTime: i64;
+    lastEliciting: i64;
+    probe: i64;
+    cryptoOut: bytes;
+    cryptoSent: i64;
+    cryptoLost: Vec<i64>;
+    cryptoIn: i64;
+    cryptoPieces: Vec<Piece>;
+};
+function newSpace(): Space {
+    return {
+        read: Option.none(), write: Option.none(), discarded: false, next: 0, largestAcked: -1, received: [],
+        largestTime: 0, unacked: 0, ackAt: 0, sent: [], lossTime: 0, lastEliciting: 0, probe: 0, cryptoOut: b"",
+        cryptoSent: 0, cryptoLost: [], cryptoIn: 0, cryptoPieces: [],
+    };
+}
+function Space.largestReceived(self: Space): i64 {
+    return self.received.length === 0 ? -1 : self.received[self.received.length - 1] - 1;
+}
+
+/** One stream as this side keeps it (RFC 9000 3). Receiving: `readable` holds the bytes from `readAt` to `received`
+ * in order, `pieces` those past a gap; `limit` is the credit given. Sending: `out` holds the bytes from `outBase` not
+ * yet acknowledged, `sendAt` is the next new offset, `lost` the ranges to send again. */
+type Flow = {
+    id: i64;
+    canRead: bool;
+    canWrite: bool;
+    readable: bytes;
+    readAt: i64;
+    received: i64;
+    highest: i64;
+    pieces: Vec<Piece>;
+    finalSize: i64;
+    resetIn: i64;
+    limit: i64;
+    readDone: bool;
+    pendingMax: bool;
+    stopCode: i64;
+    pendingStop: bool;
+    out: bytes;
+    outBase: i64;
+    sendAt: i64;
+    lost: Vec<i64>;
+    acked: Vec<i64>;
+    peerLimit: i64;
+    finWanted: bool;
+    finSent: bool;
+    finLost: bool;
+    finAcked: bool;
+    resetOut: i64;
+    pendingReset: bool;
+};
+function Flow.end(self: Flow): i64 { return self.outBase + self.out.length; }
+function Flow.readEnded(self: Flow): bool {
+    return self.resetIn >= 0 || self.stopCode >= 0 || (self.finalSize >= 0 && self.readAt === self.finalSize);
+}
+function Flow.retired(self: Flow): bool {
+    const reading = self.canRead && !self.readDone;
+    const writing = self.canWrite && self.resetOut < 0 && !(self.finAcked && self.out.length === 0);
+    return !reading && !writing && !self.pendingReset && !self.pendingStop && !self.pendingMax;
+}
+
+/** One connection. */
+type Conn = {
+    server: bool;
+    engine: Tls.Engine;
+    credentials: Option<Tls.Credentials>;
+    spaces: Vec<Space>;
+    local: bytes;
+    peer: bytes;
+    peerKnown: bool;
+    original: bytes;
+    host: string;
+    port: i64;
+    path: Recovery.Path;
+    probes: i64;
+    state: i64;
+    confirmed: bool;
+    validated: bool;
+    bytesIn: i64;
+    bytesOut: i64;
+    parsed: bool;
+    peerIdle: i64;
+    peerAckDelay: i64;
+    peerExponent: i64;
+    peerData: i64;
+    creditBidiLocal: i64;
+    creditBidiRemote: i64;
+    creditUni: i64;
+    peerStreamsBidi: i64;
+    peerStreamsUni: i64;
+    dataLimit: i64;
+    dataReceived: i64;
+    dataRead: i64;
+    dataSent: i64;
+    pendingData: bool;
+    pendingDone: bool;
+    pendingBidi: bool;
+    pendingUni: bool;
+    flows: Vec<Flow>;
+    rotate: i64;
+    nextBidi: i64;
+    nextUni: i64;
+    peerBidi: i64;
+    peerUni: i64;
+    retiredBidi: i64;
+    retiredUni: i64;
+    incoming: Vec<i64>;
+    responses: Vec<bytes>;
+    error: i64;
+    reason: string;
+    closeAt: i64;
+    closing: bytes;
+    closeSends: i64;
+    lastSeen: i64;
+    phase: i64;
+    announced: bool;
+    out: Vec<bytes>;
+};
+
+function micros(): i64 { return Task.nanos() / 1000; }
+
+/** A transport parameter (RFC 9000 18). */
+function parameter(out: mut bytes, id: i64, value: bytes): void { putVar(out, id); putVar(out, value.length); out += value; }
+function integer(out: mut bytes, id: i64, v: i64): void { let value = b""; putVar(value, v); parameter(out, id, value); }
+/** This side's transport parameters: a server names the client's first Destination Connection ID (ORIGINAL). */
+function parametersOf(server: bool, original: bytes, local: bytes): bytes {
+    let out = b"";
+    if (server) { parameter(out, 0x00, original); }
+    integer(out, 0x01, IDLE_MS);
+    integer(out, 0x04, CONNECTION_WINDOW);
+    integer(out, 0x05, STREAM_WINDOW);
+    integer(out, 0x06, STREAM_WINDOW);
+    integer(out, 0x07, STREAM_WINDOW);
+    integer(out, 0x08, STREAMS);
+    integer(out, 0x09, STREAMS);
+    parameter(out, 0x0c, b"");
+    parameter(out, 0x0f, local);
+    return out;
+}
+
+function newConn(
+    server: bool, engine: Tls.Engine, credentials: Option<Tls.Credentials>, original: bytes, local: bytes, peer: bytes,
+    host: string, port: i64, now: i64
+): Conn {
+    let spaces = [newSpace(), newSpace(), newSpace()];
+    const secrets = initialSecrets(original);
+    spaces[0].read = Option.some(keysOf(secrets[server ? 0 : 1], false));
+    spaces[0].write = Option.some(keysOf(secrets[server ? 1 : 0], false));
+    let conn: Conn = {
+        server, engine, credentials, spaces, local, peer, peerKnown: server, original, host, port,
+        path: Recovery.newPath(DATAGRAM), probes: 0, state: HANDSHAKING, confirmed: false, validated: !server,
+        bytesIn: 0, bytesOut: 0, parsed: false, peerIdle: 0, peerAckDelay: ACK_DELAY, peerExponent: 3, peerData: 0,
+        creditBidiLocal: 0, creditBidiRemote: 0, creditUni: 0, peerStreamsBidi: 0, peerStreamsUni: 0,
+        dataLimit: CONNECTION_WINDOW, dataReceived: 0, dataRead: 0, dataSent: 0, pendingData: false,
+        pendingDone: false, pendingBidi: false, pendingUni: false, flows: [], rotate: 0, nextBidi: 0, nextUni: 0,
+        peerBidi: 0, peerUni: 0, retiredBidi: 0, retiredUni: 0, incoming: [], responses: [], error: -1, reason: "",
+        closeAt: 0, closing: b"", closeSends: 0, lastSeen: now, phase: 0, announced: false, out: [],
+    };
+    conn.handshake(now);
+    return conn;
+}
+
+function Conn.pto(self: Conn, level: i64): i64 {
+    return self.path.probeTimeout(level === APPLICATION ? self.peerAckDelay : 0) << self.probes;
+}
+function Conn.idle(self: Conn): i64 {
+    const peer = self.peerIdle > 0 ? self.peerIdle : IDLE_MS;
+    return Math.max(Math.min(IDLE_MS, peer) * 1000, 3 * self.pto(APPLICATION));
+}
+/** Ends the connection with ERROR (an application's code when APP): CONNECTION_CLOSE in every space with keys, sent
+ * again for a while when the peer keeps sending (RFC 9000 10.2.1). */
+function Conn.close(self: mut Conn, error: i64, reason: string, app: bool, now: i64): void {
+    if (self.state >= CLOSING) { return; }
+    self.error = error; self.reason = reason;
+    self.state = CLOSING; self.closeAt = now + 3 * self.pto(APPLICATION);
+    let levels: Vec<i64> = [];
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        if (self.spaces[level].write.isSome() && (level !== APPLICATION || self.engine.open())) { levels.push(level); }
+    }
+    // A datagram with an Initial packet is padded to the full size (RFC 9000 14.1).
+    const pad = levels.length > 0 && levels[0] === INITIAL ? DATAGRAM : 0;
+    let datagram = b"";
+    for (const k of range(0, levels.length)) {
+        const level = levels[k];
+        let frame = b"";
+        if (app && level === APPLICATION) { putVar(frame, 0x1d); putVar(frame, error); }
+        else { putVar(frame, 0x1c); putVar(frame, app ? APPLICATION_ERROR : error); putVar(frame, 0); }
+        // An application's reason stays out of the handshake packets (RFC 9000 10.2.3).
+        const text = app && level !== APPLICATION ? b"" : utf8(reason).slice(0, 64);
+        putVar(frame, text.length); frame += text;
+        datagram += self.packet(level, frame, k === levels.length - 1 && pad > 0 ? pad - datagram.length : 0);
+    }
+    self.closing = datagram;
+    if (datagram.length > 0) { self.out.push(datagram); }
+}
+/** The peer closed: no more sending, and the state is kept a while for its late packets (RFC 9000 10.2.2). */
+function Conn.drain(self: mut Conn, error: i64, reason: string, now: i64): void {
+    if (self.state >= DRAINING) { return; }
+    if (self.state !== CLOSING) { self.error = error; self.reason = reason; }
+    self.state = DRAINING; self.closeAt = now + 3 * self.pto(APPLICATION);
+}
+function Conn.fail(self: mut Conn, error: i64, reason: string, now: i64): void { self.close(error, reason, false, now); }
+
+/** Moves the handshake on: the TLS engine's new secrets become keys, its messages go to the CRYPTO streams, and its
+ * end (open or failed) ends the handshake. */
+function Conn.handshake(self: mut Conn, now: i64): void {
+    if (self.engine.naming()) {
+        match (self.credentials) { Option.some(c) => { c.choose(self.engine); } Option.none() => {} }
+    }
+    const chacha = self.engine.suite() === 0x1303u;
+    for (const i of range(0, self.engine.readSecrets.length)) {
+        const level = i + 1;
+        if (!self.spaces[level].read.isSome() && !self.spaces[level].discarded) {
+            self.spaces[level].read = Option.some(keysOf(self.engine.readSecrets[i], chacha));
+        }
+    }
+    for (const i of range(0, self.engine.writeSecrets.length)) {
+        const level = i + 1;
+        if (!self.spaces[level].write.isSome() && !self.spaces[level].discarded) {
+            self.spaces[level].write = Option.some(keysOf(self.engine.writeSecrets[i], chacha));
+        }
+    }
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        if (self.engine.crypto[level].length > 0) {
+            self.spaces[level].cryptoOut += self.engine.crypto[level];
+            self.engine.crypto[level] = b"";
+        }
+    }
+    if (self.engine.closed()) {
+        const code = CRYPTO_ERROR + self.engine.alertCode(); const why = self.engine.failure;
+        if (self.state < CLOSING) { self.fail(code, why, now); }
+        return;
+    }
+    if (self.engine.open() && !self.parsed) {
+        self.parsed = true;
+        const parameters = self.engine.peerParameters;
+        const why = self.hearParameters(parameters);
+        if (why !== "") { self.fail(TRANSPORT_PARAMETER_ERROR, why, now); return; }
+        if (self.state === HANDSHAKING) { self.state = OPEN; }
+        if (self.server) { self.confirmed = true; self.pendingDone = true; }
+    }
+}
+/** Takes the peer's transport parameters; why they are wrong, or "". */
+function Conn.hearParameters(self: mut Conn, data: bytes): string {
+    let r = Reader(data, 0, false);
+    let seen: Vec<i64> = [];
+    let source = false; let original = false;
+    while (r.at < data.length) {
+        const id = r.var(); const size = r.var();
+        const value = r.take(size);
+        if (r.bad) { return "malformed transport parameters"; }
+        if (id < 64) { if (holds(seen, id)) { return "a transport parameter twice"; } seen.push(id); }
+        let v = 0;
+        if (id === 0x01 || id === 0x03 || (id >= 0x04 && id <= 0x0b) || id === 0x0e) {
+            const n = takeVar(value, 0);
+            if (n.value < 0 || n.next !== value.length) { return "a transport parameter is not an integer"; }
+            v = n.value;
+        }
+        if (id === 0x00 || id === 0x02) {
+            if (self.server) { return "a client sent a server's transport parameter"; }
+            if (id === 0x00) { if (value !== self.original) { return "original_destination_connection_id differs"; } original = true; }
+        }
+        else if (id === 0x01) { self.peerIdle = v; }
+        else if (id === 0x03) { if (v < 1200) { return "max_udp_payload_size below 1200"; } }
+        else if (id === 0x04) { self.peerData = v; }
+        else if (id === 0x05) { self.creditBidiLocal = v; }
+        else if (id === 0x06) { self.creditBidiRemote = v; }
+        else if (id === 0x07) { self.creditUni = v; }
+        else if (id === 0x08) { if (v > (1 << 60)) { return "initial_max_streams_bidi too large"; } self.peerStreamsBidi = v; }
+        else if (id === 0x09) { if (v > (1 << 60)) { return "initial_max_streams_uni too large"; } self.peerStreamsUni = v; }
+        else if (id === 0x0a) { if (v > 20) { return "ack_delay_exponent above 20"; } self.peerExponent = v; }
+        else if (id === 0x0b) { if (v >= 16384) { return "max_ack_delay too large"; } self.peerAckDelay = v * 1000; }
+        else if (id === 0x0e) { if (v < 2) { return "active_connection_id_limit below 2"; } }
+        else if (id === 0x0f) { if (value !== self.peer) { return "initial_source_connection_id differs"; } source = true; }
+        else if (id === 0x10) { if (self.server) { return "a client sent retry_source_connection_id"; } return "a Retry this client never saw"; }
+    }
+    if (!source) { return "no initial_source_connection_id"; }
+    if (!self.server && !original) { return "no original_destination_connection_id"; }
+    for (const i of range(0, self.flows.length)) {
+        const id = self.flows[i].id;
+        if (self.flows[i].canWrite) { self.flows[i].peerLimit = self.limitFor(id); }
+    }
+    return "";
+}
+function Conn.mine(self: Conn, id: i64): bool { return (id & 1) === (self.server ? 1 : 0); }
+/** The credit the peer's parameters give this side's sending on stream ID. */
+function Conn.limitFor(self: Conn, id: i64): i64 {
+    if ((id & 2) !== 0) { return self.creditUni; }
+    return self.mine(id) ? self.creditBidiRemote : self.creditBidiLocal;
+}
+function Conn.flowAt(self: Conn, id: i64): i64 {
+    for (const i of range(0, self.flows.length)) { if (self.flows[i].id === id) { return i; } }
+    return -1;
+}
+function Conn.newFlow(self: mut Conn, id: i64): void {
+    const bidi = (id & 2) === 0;
+    const mine = self.mine(id);
+    const canWrite = bidi || mine;
+    self.flows.push({
+        id, canRead: bidi || !mine, canWrite, readable: b"", readAt: 0, received: 0, highest: 0, pieces: [],
+        finalSize: -1, resetIn: -1, limit: STREAM_WINDOW, readDone: false, pendingMax: false, stopCode: -1,
+        pendingStop: false, out: b"", outBase: 0, sendAt: 0, lost: [], acked: [],
+        peerLimit: canWrite ? self.limitFor(id) : 0, finWanted: false, finSent: false, finLost: false, finAcked: false,
+        resetOut: -1, pendingReset: false,
+    });
+}
+/** The index of stream ID that a frame of the peer names, opening the peer's streams up to it (RFC 9000 3.2); -1 for
+ * a stream that already ended, -2 after an error. */
+function Conn.flowFor(self: mut Conn, id: i64, now: i64): i64 {
+    const found = self.flowAt(id);
+    if (found >= 0) { return found; }
+    const index = id >> 2;
+    const bidi = (id & 2) === 0;
+    if (self.mine(id)) {
+        if (index >= (bidi ? self.nextBidi : self.nextUni)) { self.fail(STREAM_STATE_ERROR, "a stream not opened", now); return -2; }
+        return -1;
+    }
+    const opened = bidi ? self.peerBidi : self.peerUni;
+    if (index < opened) { return -1; }
+    if (index >= STREAMS + (bidi ? self.retiredBidi : self.retiredUni)) {
+        self.fail(STREAM_LIMIT_ERROR, "too many streams", now); return -2;
+    }
+    for (const n of range(opened, index + 1)) {
+        const next = (n << 2) | (id & 3);
+        self.newFlow(next);
+        self.incoming.push(next);
+    }
+    if (bidi) { self.peerBidi = index + 1; } else { self.peerUni = index + 1; }
+    return self.flows.length - 1;
+}
+/** Forgets streams that are done both ways; the peer's own give it credit for new ones. */
+function Conn.retire(self: mut Conn): void {
+    let kept: Vec<Flow> = [];
+    for (const f of self.flows) {
+        if (!f.retired() || holds(self.incoming, f.id)) { kept.push(f); continue; }
+        if (self.mine(f.id)) { continue; }
+        if ((f.id & 2) === 0) { self.retiredBidi += 1; self.pendingBidi = true; }
+        else { self.retiredUni += 1; self.pendingUni = true; }
+    }
+    if (kept.length !== self.flows.length) { self.flows = kept; }
+}
+function Conn.discard(self: mut Conn, level: i64): void {
+    if (self.spaces[level].discarded) { return; }
+    for (const s of self.spaces[level].sent) { self.path.discarded(s.size); }
+    let space = newSpace();
+    space.discarded = true;
+    self.spaces[level] = space;
+    self.probes = 0;
+}
+
+/** One datagram from the peer: each packet in it (RFC 9000 12.2). */
+function Conn.receive(self: mut Conn, data: bytes, now: i64): void {
+    if (self.state === CLOSED) { return; }
+    self.bytesIn += data.length;
+    let at = 0;
+    while (at < data.length && self.state !== DRAINING && self.state !== CLOSED) {
+        const end = self.unpack(data, at, now);
+        if (end <= at) { break; }
+        at = end;
+    }
+    if (self.state === CLOSING && self.closing.length > 0 && self.closeSends < 8) {
+        self.closeSends += 1; self.out.push(self.closing);
+    }
+}
+/** The packet at AT: opened and handled. The index after it, or AT when the rest of the datagram cannot be read. */
+function Conn.unpack(self: mut Conn, data: bytes, at: i64, now: i64): i64 {
+    const first = data[at];
+    const long = (first & 0x80u) !== 0u;
+    let level = APPLICATION;
+    let pnAt = 0; let end = data.length;
+    if (long) {
+        if (at + 7 > data.length || u64(bigEndian(data, at + 1, 4)) !== VERSION) { return at; }
+        let r = Reader(data, at + 6, false);
+        const dcid = r.take(i64(data[at + 5]));
+        const scidSize = r.take(1);
+        if (r.bad) { return at; }
+        const scid = r.take(i64(scidSize[0]));
+        const kind = i64((first >> 4u) & 3u);
+        if (kind === 3) { return at; }
+        if (kind === 0) { r.take(r.var()); }
+        const length = r.var();
+        if (r.bad || r.at + length > data.length) { return at; }
+        pnAt = r.at; end = r.at + length;
+        if (kind === 1) { return end; }
+        level = kind === 0 ? INITIAL : HANDSHAKE;
+        if (dcid !== self.local && !(self.server && dcid === self.original)) { return end; }
+        if (!self.peerKnown && level === INITIAL) {
+            // The server's first packet names the ID it chose; the client sends to it from then on (RFC 9000 7.2).
+            self.peer = scid; self.peerKnown = true;
+        }
+    } else {
+        if ((first & 0x40u) === 0u || at + 1 + self.local.length > data.length) { return at; }
+        if (data.slice(at + 1, at + 1 + self.local.length) !== self.local) { return at; }
+        pnAt = at + 1 + self.local.length;
+    }
+    if (end - pnAt < 20) { return end; }
+    if (!self.spaces[level].read.isSome()) { return end; }
+    const keys = self.spaces[level].read.unwrap();
+    const mask = keys.mask(data.slice(pnAt + 4, pnAt + 20));
+    const opened = first ^ (mask[0] & (long ? 0x0fu : 0x1fu));
+    const size = i64(opened & 3u) + 1;
+    let header = data.slice(at, pnAt + size);
+    header[0] = opened;
+    let truncated = 0;
+    for (const i of range(0, size)) {
+        const b = data[pnAt + i] ^ mask[1 + i];
+        header[pnAt - at + i] = b;
+        truncated = truncated * 256 + i64(b);
+    }
+    const number = decodeNumber(self.spaces[level].largestReceived(), truncated, size * 8);
+    const sealed = data.slice(pnAt + size, end);
+    let plain: Option<bytes> = Option.none();
+    let flipped = false;
+    if (!long && i64((opened >> 2u) & 1u) !== self.phase) {
+        // A key update by the peer (RFC 9001 6.2): the next keys open it, and this side follows.
+        const next = keys.next();
+        plain = next.open(number, header, sealed);
+        if (plain.isSome()) { self.spaces[level].read = Option.some(next); flipped = true; }
+    } else {
+        plain = keys.open(number, header, sealed);
+    }
+    if (!plain.isSome()) { return end; }
+    const payload = plain.unwrap();
+    if ((opened & (long ? 0x0cu : 0x18u)) !== 0u) { self.fail(PROTOCOL_VIOLATION, "reserved bits set", now); return end; }
+    if (flipped) {
+        self.phase = 1 - self.phase;
+        match (self.spaces[level].write) {
+            Option.some(w) => { self.spaces[level].write = Option.some(w.next()); }
+            Option.none() => {}
+        }
+    }
+    if (spanHas(self.spaces[level].received, number)) { return end; }
+    let received = spanAdd(self.spaces[level].received, number, number + 1);
+    if (received.length > 2 * RANGES) { received = received.slice(received.length - 2 * RANGES, received.length); }
+    if (number > self.spaces[level].largestReceived()) { self.spaces[level].largestTime = now; }
+    self.spaces[level].received = received;
+    self.lastSeen = now;
+    if (self.server && level === HANDSHAKE) {
+        // A Handshake packet proves the client's address and ends the Initial space (RFC 9001 4.9.1).
+        self.validated = true;
+        self.discard(INITIAL);
+    }
+    if (self.hearFrames(level, payload, now)) {
+        self.spaces[level].unacked += 1;
+        const due = level !== APPLICATION || self.spaces[level].unacked >= 2 ? now : now + ACK_DELAY;
+        if (self.spaces[level].ackAt === 0 || due < self.spaces[level].ackAt) { self.spaces[level].ackAt = due; }
+    }
+    self.handshake(now);
+    return end;
+}
+/** The full packet number from its last BITS bits (RFC 9000 A.3). */
+function decodeNumber(largest: i64, truncated: i64, bits: i64): i64 {
+    const expected = largest + 1;
+    const window = 1 << bits;
+    const half = window / 2;
+    const candidate = (expected & ~(window - 1)) | truncated;
+    if (candidate <= expected - half && candidate < (1 << 62) - window) { return candidate + window; }
+    if (candidate > expected + half && candidate >= window) { return candidate - window; }
+    return candidate;
+}
+
+/** The frames of a packet at LEVEL; whether one asks for an acknowledgement. */
+function Conn.hearFrames(self: mut Conn, level: i64, payload: bytes, now: i64): bool {
+    let r = Reader(payload, 0, false);
+    let eliciting = false;
+    if (payload.length === 0) { self.fail(PROTOCOL_VIOLATION, "a packet without frames", now); return false; }
+    while (r.at < payload.length && self.state < CLOSING) {
+        const kind = r.var();
+        if (r.bad) { break; }
+        if (level !== APPLICATION && kind !== 0x00 && kind !== 0x01 && kind !== 0x02 && kind !== 0x03 && kind !== 0x06
+                && kind !== 0x1c) {
+            self.fail(PROTOCOL_VIOLATION, "a frame not allowed before 1-RTT", now); return false;
+        }
+        if (kind !== 0x00 && kind !== 0x02 && kind !== 0x03 && kind !== 0x1c && kind !== 0x1d) { eliciting = true; }
+        if (kind === 0x00 || kind === 0x01) {}
+        else if (kind === 0x02 || kind === 0x03) {
+            const largest = r.var(); const delay = r.var(); const count = r.var(); const first = r.var();
+            let spans: Vec<i64> = [];
+            let smallest = largest - first;
+            if (smallest < 0) { r.bad = true; break; }
+            spans = spanAdd(spans, smallest, largest + 1);
+            for (const i of range(0, count)) {
+                const gap = r.var(); const length = r.var();
+                if (r.bad) { break; }
+                const high = smallest - gap - 2;
+                smallest = high - length;
+                if (smallest < 0) { r.bad = true; break; }
+                spans = spanAdd(spans, smallest, high + 1);
+            }
+            if (kind === 0x03) { r.var(); r.var(); r.var(); }
+            if (r.bad) { break; }
+            self.hearAck(level, spans, largest, delay, now);
+        }
+        else if (kind === 0x04) {
+            const id = r.var(); const code = r.var(); const size = r.var();
+            if (r.bad) { break; }
+            self.hearReset(id, code, size, now);
+        }
+        else if (kind === 0x05) {
+            const id = r.var(); const code = r.var();
+            if (r.bad) { break; }
+            const i = self.flowFor(id, now);
+            if (i === -2) { return false; }
+            if (i >= 0) {
+                if (!self.flows[i].canWrite) { self.fail(STREAM_STATE_ERROR, "STOP_SENDING for a receive stream", now); return false; }
+                self.resetFlow(i, code);
+            }
+        }
+        else if (kind === 0x06) {
+            const offset = r.var(); const data = r.take(r.var());
+            if (r.bad) { break; }
+            self.hearCrypto(level, offset, data, now);
+        }
+        else if (kind === 0x07) {
+            r.take(r.var());
+            if (self.server) { self.fail(PROTOCOL_VIOLATION, "a client sent NEW_TOKEN", now); return false; }
+        }
+        else if (kind >= 0x08 && kind <= 0x0f) {
+            const id = r.var();
+            const offset = (kind & 4) !== 0 ? r.var() : 0;
+            const size = (kind & 2) !== 0 ? r.var() : payload.length - r.at;
+            const data = r.take(size);
+            if (r.bad) { break; }
+            self.hearStream(id, offset, data, (kind & 1) !== 0, now);
+        }
+        else if (kind === 0x10) { self.peerData = Math.max(self.peerData, r.var()); }
+        else if (kind === 0x11) {
+            const id = r.var(); const most = r.var();
+            if (r.bad) { break; }
+            const i = self.flowFor(id, now);
+            if (i === -2) { return false; }
+            if (i >= 0) {
+                if (!self.flows[i].canWrite) { self.fail(STREAM_STATE_ERROR, "MAX_STREAM_DATA for a receive stream", now); return false; }
+                self.flows[i].peerLimit = Math.max(self.flows[i].peerLimit, most);
+            }
+        }
+        else if (kind === 0x12 || kind === 0x13) {
+            const most = r.var();
+            if (most > (1 << 60)) { self.fail(FRAME_ENCODING_ERROR, "MAX_STREAMS too large", now); return false; }
+            if (kind === 0x12) { self.peerStreamsBidi = Math.max(self.peerStreamsBidi, most); }
+            else { self.peerStreamsUni = Math.max(self.peerStreamsUni, most); }
+        }
+        else if (kind === 0x14 || kind === 0x16 || kind === 0x17) { r.var(); }
+        else if (kind === 0x15) { r.var(); r.var(); }
+        else if (kind === 0x18) {
+            r.var(); r.var();
+            const size = r.take(1);
+            if (r.bad) { break; }
+            r.take(i64(size[0])); r.take(16);
+            if (size[0] < 1u || size[0] > 20u) { self.fail(FRAME_ENCODING_ERROR, "a connection ID of a bad length", now); return false; }
+        }
+        else if (kind === 0x19) { r.var(); }
+        else if (kind === 0x1a) { const data = r.take(8); if (!r.bad) { self.responses.push(data); } }
+        else if (kind === 0x1b) { r.take(8); }
+        else if (kind === 0x1c || kind === 0x1d) {
+            const code = r.var();
+            if (kind === 0x1c) { r.var(); }
+            r.take(r.var());
+            if (r.bad) { break; }
+            self.drain(code, "closed by the peer", now);
+            return false;
+        }
+        else if (kind === 0x1e) {
+            if (self.server) { self.fail(PROTOCOL_VIOLATION, "a client sent HANDSHAKE_DONE", now); return false; }
+            self.confirmed = true;
+            self.discard(HANDSHAKE);
+        }
+        else { self.fail(FRAME_ENCODING_ERROR, "an unknown frame", now); return false; }
+    }
+    if (r.bad) { self.fail(FRAME_ENCODING_ERROR, "a malformed frame", now); return false; }
+    return eliciting;
+}
+function Conn.hearCrypto(self: mut Conn, level: i64, offset: i64, data: bytes, now: i64): void {
+    const end = offset + data.length;
+    if (end > self.spaces[level].cryptoIn + CRYPTO_BUFFER) {
+        self.fail(CRYPTO_BUFFER_EXCEEDED, "too much handshake data ahead", now); return;
+    }
+    if (end <= self.spaces[level].cryptoIn) { return; }
+    if (offset > self.spaces[level].cryptoIn) { self.spaces[level].cryptoPieces.push(Piece(offset, data)); return; }
+    let ready = data.slice(self.spaces[level].cryptoIn - offset, data.length);
+    let reached = end;
+    let moved = true;
+    while (moved) {
+        moved = false;
+        let kept: Vec<Piece> = [];
+        for (const p of self.spaces[level].cryptoPieces) {
+            if (p.offset <= reached) {
+                if (p.offset + p.data.length > reached) {
+                    ready += p.data.slice(reached - p.offset, p.data.length); reached = p.offset + p.data.length;
+                }
+                moved = true;
+            } else { kept.push(p); }
+        }
+        self.spaces[level].cryptoPieces = kept;
+    }
+    self.spaces[level].cryptoIn = reached;
+    self.engine.hearCrypto(level, ready);
+}
+function Conn.hearStream(self: mut Conn, id: i64, offset: i64, data: bytes, fin: bool, now: i64): void {
+    const i = self.flowFor(id, now);
+    if (i < 0) { return; }
+    if (!self.flows[i].canRead) { self.fail(STREAM_STATE_ERROR, "STREAM on a send stream", now); return; }
+    const end = offset + data.length;
+    if (end > self.flows[i].limit) { self.fail(FLOW_CONTROL_ERROR, "a stream past its credit", now); return; }
+    const final = self.flows[i].finalSize;
+    if ((final >= 0 && end > final) || (fin && ((final >= 0 && final !== end) || end < self.flows[i].highest))) {
+        self.fail(FINAL_SIZE_ERROR, "a stream past its end", now); return;
+    }
+    if (fin) { self.flows[i].finalSize = end; }
+    if (end > self.flows[i].highest) {
+        const more = end - self.flows[i].highest;
+        self.dataReceived += more; self.flows[i].highest = end;
+        if (self.dataReceived > self.dataLimit) { self.fail(FLOW_CONTROL_ERROR, "a connection past its credit", now); return; }
+        // A stream this side stopped reading drops what comes; it counts as read, so the connection's credit comes back.
+        if (self.flows[i].stopCode >= 0) { self.dataRead += more; }
+    }
+    if (self.flows[i].resetIn >= 0 || self.flows[i].stopCode >= 0) { return; }
+    const at = self.flows[i].received;
+    if (end <= at) { return; }
+    if (offset > at) { self.flows[i].pieces.push(Piece(offset, data)); return; }
+    self.flows[i].readable += data.slice(at - offset, data.length);
+    let reached = end;
+    let moved = true;
+    while (moved && self.flows[i].pieces.length > 0) {
+        moved = false;
+        let kept: Vec<Piece> = [];
+        for (const p of self.flows[i].pieces) {
+            if (p.offset <= reached) {
+                if (p.offset + p.data.length > reached) {
+                    self.flows[i].readable += p.data.slice(reached - p.offset, p.data.length);
+                    reached = p.offset + p.data.length;
+                }
+                moved = true;
+            } else { kept.push(p); }
+        }
+        self.flows[i].pieces = kept;
+    }
+    self.flows[i].received = reached;
+}
+function Conn.hearReset(self: mut Conn, id: i64, code: i64, size: i64, now: i64): void {
+    const i = self.flowFor(id, now);
+    if (i < 0) { return; }
+    if (!self.flows[i].canRead) { self.fail(STREAM_STATE_ERROR, "RESET_STREAM on a send stream", now); return; }
+    const final = self.flows[i].finalSize;
+    if ((final >= 0 && final !== size) || size < self.flows[i].highest) {
+        self.fail(FINAL_SIZE_ERROR, "a reset before the stream's end", now); return;
+    }
+    if (size > self.flows[i].limit) { self.fail(FLOW_CONTROL_ERROR, "a reset past its credit", now); return; }
+    self.dataReceived += size - self.flows[i].highest; self.flows[i].highest = size;
+    self.flows[i].finalSize = size;
+    if (self.flows[i].resetIn < 0) {
+        // The bytes the reader will never take still count as read, so the connection's credit comes back.
+        self.dataRead += size - self.flows[i].readAt;
+        self.flows[i].resetIn = code; self.flows[i].readable = b""; self.flows[i].pieces = [];
+    }
+}
+/** This side stops sending on flow I with CODE (RESET_STREAM, RFC 9000 19.4). */
+function Conn.resetFlow(self: mut Conn, i: i64, code: i64): void {
+    if (self.flows[i].resetOut >= 0 || (self.flows[i].finAcked && self.flows[i].out.length === 0)) { return; }
+    self.flows[i].resetOut = code; self.flows[i].pendingReset = true;
+    self.flows[i].out = b""; self.flows[i].outBase = self.flows[i].sendAt; self.flows[i].lost = [];
+}
+
+function Conn.hearAck(self: mut Conn, level: i64, spans: Vec<i64>, largest: i64, delay: i64, now: i64): void {
+    if (largest >= self.spaces[level].next) { self.fail(PROTOCOL_VIOLATION, "an ACK of a packet never sent", now); return; }
+    let kept: Vec<Sent> = [];
+    let acked: Vec<Sent> = [];
+    for (const s of self.spaces[level].sent) {
+        if (spanHas(spans, s.number)) { acked.push(s); } else { kept.push(s); }
+    }
+    if (acked.length === 0) { return; }
+    self.spaces[level].sent = kept;
+    self.spaces[level].largestAcked = Math.max(self.spaces[level].largestAcked, largest);
+    const newest = acked[acked.length - 1];
+    if (newest.number === largest) {
+        self.path.sample(now - newest.time, delay << self.peerExponent, self.peerAckDelay, self.confirmed);
+    }
+    for (const s of acked) {
+        self.path.acked(s.size, s.time);
+        let k = 0;
+        while (k < s.streams.length) {
+            const i = self.flowAt(s.streams[k]);
+            if (i >= 0) { self.ackStream(i, s.streams[k + 1], s.streams[k + 2], s.streams[k + 3] === 1); }
+            k += 4;
+        }
+    }
+    // A client that hears an acknowledgement of a Handshake packet is sure the server has its keys.
+    if (!(level === INITIAL && !self.server && !self.spaces[HANDSHAKE].write.isSome())) { self.probes = 0; }
+    self.detectLoss(level, now);
+}
+function Conn.ackStream(self: mut Conn, i: i64, start: i64, end: i64, fin: bool): void {
+    if (fin) { self.flows[i].finAcked = true; }
+    if (self.flows[i].resetOut >= 0 || end <= self.flows[i].outBase) { return; }
+    self.flows[i].acked = spanAdd(self.flows[i].acked, start, end);
+    const spans = self.flows[i].acked;
+    if (spans[0] > self.flows[i].outBase) { return; }
+    const through = spans[1];
+    self.flows[i].acked = spans.slice(2, spans.length);
+    // Dropping the acknowledged front copies what is left, so it waits until the front is large or all of it.
+    const front = through - self.flows[i].outBase;
+    if (through === self.flows[i].end() || front >= 65536) {
+        self.flows[i].out = self.flows[i].out.slice(front, self.flows[i].out.length);
+        self.flows[i].outBase = through;
+    } else {
+        self.flows[i].acked = spanAdd(self.flows[i].acked, self.flows[i].outBase, through);
+    }
+}
+/** Packets sent before the largest acknowledged that are now too old or too far behind are lost (RFC 9002 6.1). */
+function Conn.detectLoss(self: mut Conn, level: i64, now: i64): void {
+    const delay = self.path.lossDelay();
+    const largest = self.spaces[level].largestAcked;
+    let kept: Vec<Sent> = [];
+    let lost: Vec<Sent> = [];
+    let lossTime = 0;
+    for (const s of self.spaces[level].sent) {
+        if (s.number > largest) { kept.push(s); }
+        else if (s.time <= now - delay || largest >= s.number + Recovery.PACKET_THRESHOLD) { lost.push(s); }
+        else {
+            kept.push(s);
+            if (lossTime === 0 || s.time + delay < lossTime) { lossTime = s.time + delay; }
+        }
+    }
+    self.spaces[level].lossTime = lossTime;
+    if (lost.length === 0) { return; }
+    self.spaces[level].sent = kept;
+    for (const s of lost) { self.path.lost(s.size, s.time, now); self.resend(level, s); }
+    // Losses that span more than the persistent congestion duration start the window over (RFC 9002 7.6).
+    const span = lost[lost.length - 1].time - lost[0].time;
+    if (lost.length >= 2 && self.path.smoothed > 0 && span > 3 * self.path.probeTimeout(self.peerAckDelay)) {
+        self.path.collapse();
+    }
+}
+/** The frames of the lost packet S go out again. */
+function Conn.resend(self: mut Conn, level: i64, s: Sent): void {
+    let k = 0;
+    while (k < s.crypto.length) {
+        self.spaces[level].cryptoLost = spanAdd(self.spaces[level].cryptoLost, s.crypto[k], s.crypto[k + 1]);
+        k += 2;
+    }
+    k = 0;
+    while (k < s.streams.length) {
+        const i = self.flowAt(s.streams[k]);
+        if (i >= 0 && self.flows[i].resetOut < 0) {
+            const start = Math.max(s.streams[k + 1], self.flows[i].outBase);
+            self.flows[i].lost = spanAdd(self.flows[i].lost, start, s.streams[k + 2]);
+            if (s.streams[k + 3] === 1 && !self.flows[i].finAcked) { self.flows[i].finLost = true; }
+        }
+        k += 4;
+    }
+    k = 0;
+    while (k < s.controls.length) {
+        const kind = s.controls[k];
+        const i = self.flowAt(s.controls[k + 1]);
+        if (kind === RESEND_DONE) { self.pendingDone = true; }
+        else if (kind === RESEND_DATA) { self.pendingData = true; }
+        else if (kind === RESEND_BIDI) { self.pendingBidi = true; }
+        else if (kind === RESEND_UNI) { self.pendingUni = true; }
+        else if (i >= 0 && kind === RESEND_STREAM_DATA) { self.flows[i].pendingMax = true; }
+        else if (i >= 0 && kind === RESEND_RESET) { self.flows[i].pendingReset = true; }
+        else if (i >= 0 && kind === RESEND_STOP) { self.flows[i].pendingStop = true; }
+        k += 2;
+    }
+}
+
+/** When the connection next needs the timer: a loss, a probe, an acknowledgement, the idle end; 0 for never. */
+function Conn.deadline(self: Conn): i64 {
+    if (self.state === CLOSED) { return 0; }
+    if (self.state >= CLOSING) { return self.closeAt; }
+    let at = self.lastSeen + self.idle();
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        const space = self.spaces[level];
+        if (space.ackAt > 0) { at = Math.min(at, space.ackAt); }
+        if (space.lossTime > 0) { at = Math.min(at, space.lossTime); }
+        else if (space.sent.length > 0) { at = Math.min(at, space.lastEliciting + self.pto(level)); }
+    }
+    if (!self.server && !self.confirmed && self.inFlight() === 0) {
+        // A client probes until the handshake is confirmed, so a server held by its amplification limit can go on
+        // (RFC 9002 6.2.2.1).
+        const level = self.spaces[HANDSHAKE].write.isSome() ? HANDSHAKE : INITIAL;
+        at = Math.min(at, Math.max(self.spaces[level].lastEliciting, self.spaces[INITIAL].lastEliciting) + self.pto(level));
+    }
+    return at;
+}
+function Conn.inFlight(self: Conn): i64 {
+    return self.spaces[0].sent.length + self.spaces[1].sent.length + self.spaces[2].sent.length;
+}
+/** The timer passed NOW. */
+function Conn.timeout(self: mut Conn, now: i64): void {
+    if (self.state >= CLOSING) { if (now >= self.closeAt) { self.state = CLOSED; } return; }
+    if (now >= self.lastSeen + self.idle()) { self.state = CLOSED; self.error = NO_ERROR; self.reason = "idle"; return; }
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        if (self.spaces[level].lossTime > 0 && self.spaces[level].lossTime <= now) { self.detectLoss(level, now); }
+    }
+    let probe = -1;
+    let earliest = 0;
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        const space = self.spaces[level];
+        if (space.sent.length === 0 || space.lossTime > 0) { continue; }
+        const due = space.lastEliciting + self.pto(level);
+        if (due <= now && (probe < 0 || due < earliest)) { probe = level; earliest = due; }
+    }
+    if (probe < 0 && !self.server && !self.confirmed && self.inFlight() === 0) {
+        const level = self.spaces[HANDSHAKE].write.isSome() ? HANDSHAKE : INITIAL;
+        const last = Math.max(self.spaces[level].lastEliciting, self.spaces[INITIAL].lastEliciting);
+        if (last + self.pto(level) <= now) { probe = level; }
+    }
+    if (probe >= 0) {
+        // The probe timeout passed: what is in flight there goes out again in up to two packets that need no window
+        // (RFC 9002 6.2.4).
+        self.probes += 1;
+        const sent = self.spaces[probe].sent;
+        self.spaces[probe].sent = [];
+        for (const s of sent) { self.path.discarded(s.size); self.resend(probe, s); }
+        self.spaces[probe].probe = 2;
+    }
+}
+
+/** Seals PAYLOAD as the next packet at LEVEL, padded so its datagram reaches PAD bytes. */
+function Conn.packet(self: mut Conn, level: i64, payload: bytes, pad: i64): bytes {
+    const keys = self.spaces[level].write.unwrap();
+    const number = self.spaces[level].next;
+    self.spaces[level].next = number + 1;
+    let header = b"";
+    let body = payload;
+    if (level === APPLICATION) {
+        header.push(0x40u | (u64(self.phase) << 2u) | 3u);
+        header += self.peer;
+    } else {
+        header.push(level === INITIAL ? 0xc3u : 0xe3u);
+        putBigEndian(header, i64(VERSION), 4);
+        header.push(u64(self.peer.length)); header += self.peer;
+        header.push(u64(self.local.length)); header += self.local;
+        if (level === INITIAL) { header.push(0u); }
+    }
+    const lengthAt = header.length;
+    const fixed = lengthAt + (level === APPLICATION ? 0 : 2) + 4 + 16;
+    if (pad > fixed + body.length) { const zeros: bytes = filled(pad - fixed - body.length, 0u); body += zeros; }
+    if (level !== APPLICATION) {
+        const length = 4 + body.length + 16;
+        header.push(64u | u64(length >> 8)); header.push(u64(length) & 255u);
+    }
+    const pnAt = header.length;
+    putBigEndian(header, number, 4);
+    let packet = header + keys.seal(number, header, body);
+    const mask = keys.mask(packet.slice(pnAt + 4, pnAt + 20));
+    packet[0] = packet[0] ^ (mask[0] & (level === APPLICATION ? 0x1fu : 0x0fu));
+    for (const i of range(0, 4)) { packet[pnAt + i] = packet[pnAt + i] ^ mask[1 + i]; }
+    return packet;
+}
+/** The bytes a packet at LEVEL adds around its frames. */
+function Conn.overhead(self: Conn, level: i64): i64 {
+    if (level === APPLICATION) { return 1 + self.peer.length + 4 + 16; }
+    return 1 + 4 + 1 + self.peer.length + 1 + self.local.length + (level === INITIAL ? 1 : 0) + 2 + 4 + 16;
+}
+/** The ACK frame of LEVEL (RFC 9000 19.3): its newest ranges, the delay in units of 8 microseconds. */
+function Conn.ackFrame(self: Conn, level: i64, now: i64): bytes {
+    const spans = self.spaces[level].received;
+    let out = b"";
+    const last = spans.length - 2;
+    const largest = spans[last + 1] - 1;
+    putVar(out, 0x02); putVar(out, largest);
+    putVar(out, level === APPLICATION ? Math.max(now - self.spaces[level].largestTime, 0) >> 3 : 0);
+    putVar(out, last / 2);
+    putVar(out, largest - spans[last]);
+    let k = last - 2;
+    let smallest = spans[last];
+    while (k >= 0) {
+        putVar(out, smallest - spans[k + 1] - 1);
+        putVar(out, spans[k + 1] - spans[k] - 1);
+        smallest = spans[k];
+        k -= 2;
+    }
+    return out;
+}
+/** The frames of the next packet at LEVEL within ROOM bytes, and what it carries for the record of its flight. */
+type Built = { payload: bytes; sent: Sent; eliciting: bool; };
+function Conn.build(self: mut Conn, level: i64, room: i64, now: i64): Built {
+    let sent: Sent = {number: 0, time: now, size: 0, crypto: [], streams: [], controls: []};
+    let body = b"";
+    let space = room;
+    const owesAck = self.spaces[level].unacked > 0 || (self.spaces[level].ackAt > 0);
+    const ackDue = owesAck && self.spaces[level].ackAt > 0 && self.spaces[level].ackAt <= now;
+    const ack = owesAck && self.spaces[level].received.length > 0 ? self.ackFrame(level, now) : b"";
+    space -= ack.length;
+    const probing = self.spaces[level].probe > 0;
+    const windowed = probing || self.path.room() >= DATAGRAM;
+    if (windowed && space > 0) {
+        // CRYPTO: what was lost first, then what is new.
+        while (space > 24) {
+            let start = -1; let end = -1;
+            if (self.spaces[level].cryptoLost.length > 0) {
+                start = self.spaces[level].cryptoLost[0]; end = self.spaces[level].cryptoLost[1];
+            } else if (self.spaces[level].cryptoSent < self.spaces[level].cryptoOut.length) {
+                start = self.spaces[level].cryptoSent; end = self.spaces[level].cryptoOut.length;
+            }
+            if (start < 0) { break; }
+            end = Math.min(end, start + space - 24);
+            let frame = b"";
+            putVar(frame, 0x06); putVar(frame, start); putVar(frame, end - start);
+            frame += self.spaces[level].cryptoOut.slice(start, end);
+            body += frame; space -= frame.length;
+            sent.crypto.push(start); sent.crypto.push(end);
+            if (self.spaces[level].cryptoLost.length > 0 && self.spaces[level].cryptoLost[0] === start) {
+                if (end >= self.spaces[level].cryptoLost[1]) {
+                    self.spaces[level].cryptoLost = self.spaces[level].cryptoLost.slice(2, self.spaces[level].cryptoLost.length);
+                } else { self.spaces[level].cryptoLost[0] = end; }
+            } else { self.spaces[level].cryptoSent = end; }
+        }
+        if (level === APPLICATION) { self.buildControls(body, space, sent); space = room - ack.length - body.length; }
+        if (level === APPLICATION) { space = self.buildStreams(body, space, sent); }
+    }
+    let eliciting = body.length > 0;
+    if (probing && !eliciting) { body.push(0x01u); eliciting = true; }
+    if (!eliciting && !(ack.length > 0 && (ackDue || level !== APPLICATION))) {
+        return {payload: b"", sent, eliciting: false};
+    }
+    if (ack.length > 0) { self.spaces[level].unacked = 0; self.spaces[level].ackAt = 0; }
+    if (eliciting && probing) { self.spaces[level].probe -= 1; }
+    return {payload: ack + body, sent, eliciting};
+}
+function Conn.buildControls(self: mut Conn, body: mut bytes, room: i64, sent: mut Sent): void {
+    let space = room;
+    if (self.pendingDone && space > 1) {
+        body.push(0x1eu); space -= 1; self.pendingDone = false;
+        sent.controls.push(RESEND_DONE); sent.controls.push(0);
+    }
+    while (self.responses.length > 0 && space > 9) {
+        body.push(0x1bu); body += self.responses[0]; space -= 9;
+        self.responses = self.responses.slice(1, self.responses.length);
+    }
+    if (self.pendingData && space > 9) {
+        body.push(0x10u); putVar(body, self.dataLimit); space -= 9; self.pendingData = false;
+        sent.controls.push(RESEND_DATA); sent.controls.push(0);
+    }
+    if (self.pendingBidi && space > 9) {
+        body.push(0x12u); putVar(body, STREAMS + self.retiredBidi); space -= 9; self.pendingBidi = false;
+        sent.controls.push(RESEND_BIDI); sent.controls.push(0);
+    }
+    if (self.pendingUni && space > 9) {
+        body.push(0x13u); putVar(body, STREAMS + self.retiredUni); space -= 9; self.pendingUni = false;
+        sent.controls.push(RESEND_UNI); sent.controls.push(0);
+    }
+    for (const i of range(0, self.flows.length)) {
+        if (space < 26) { break; }
+        const id = self.flows[i].id;
+        if (self.flows[i].pendingMax) {
+            body.push(0x11u); putVar(body, id); putVar(body, self.flows[i].limit); space -= 17;
+            self.flows[i].pendingMax = false; sent.controls.push(RESEND_STREAM_DATA); sent.controls.push(id);
+        }
+        if (self.flows[i].pendingStop) {
+            body.push(0x05u); putVar(body, id); putVar(body, self.flows[i].stopCode); space -= 17;
+            self.flows[i].pendingStop = false; sent.controls.push(RESEND_STOP); sent.controls.push(id);
+        }
+        if (self.flows[i].pendingReset) {
+            body.push(0x04u); putVar(body, id); putVar(body, self.flows[i].resetOut); putVar(body, self.flows[i].sendAt);
+            space -= 25; self.flows[i].pendingReset = false; sent.controls.push(RESEND_RESET); sent.controls.push(id);
+        }
+    }
+}
+/** STREAM frames into BODY within ROOM, taking the streams in turn; the room left. */
+function Conn.buildStreams(self: mut Conn, body: mut bytes, room: i64, sent: mut Sent): i64 {
+    let space = room;
+    const count = self.flows.length;
+    for (const step of range(0, count)) {
+        if (space < 32) { break; }
+        const i = (self.rotate + step) % count;
+        if (!self.flows[i].canWrite || self.flows[i].resetOut >= 0) { continue; }
+        while (space >= 32) {
+            const id = self.flows[i].id;
+            const end = self.flows[i].end();
+            let start = -1; let stop = -1; let fresh = false;
+            if (self.flows[i].lost.length > 0) { start = self.flows[i].lost[0]; stop = self.flows[i].lost[1]; }
+            else {
+                const credit = Math.min(self.flows[i].peerLimit, self.flows[i].sendAt + self.peerData - self.dataSent);
+                stop = Math.min(end, credit);
+                start = self.flows[i].sendAt;
+                fresh = true;
+                const finDue = self.flows[i].finWanted && (!self.flows[i].finSent || self.flows[i].finLost) && start === end;
+                if (stop <= start && !finDue) { break; }
+            }
+            stop = Math.min(stop, start + space - 25);
+            const fin = self.flows[i].finWanted && stop === end;
+            let frame = b"";
+            frame.push(0x0au | (start > 0 ? 4u : 0u) | (fin ? 1u : 0u));
+            putVar(frame, id);
+            if (start > 0) { putVar(frame, start); }
+            putVar(frame, stop - start);
+            frame += self.flows[i].out.slice(start - self.flows[i].outBase, stop - self.flows[i].outBase);
+            body += frame; space -= frame.length;
+            sent.streams.push(id); sent.streams.push(start); sent.streams.push(stop); sent.streams.push(fin ? 1 : 0);
+            if (fin) { self.flows[i].finSent = true; self.flows[i].finLost = false; }
+            if (fresh) { self.dataSent += stop - start; self.flows[i].sendAt = stop; }
+            else if (stop >= self.flows[i].lost[1]) { self.flows[i].lost = self.flows[i].lost.slice(2, self.flows[i].lost.length); }
+            else { self.flows[i].lost[0] = stop; }
+            if (fresh && (fin || stop === start)) { break; }
+        }
+    }
+    if (count > 0) { self.rotate = (self.rotate + 1) % count; }
+    return space;
+}
+/** The next datagram to send: a packet of each level with something to say, coalesced (RFC 9000 12.2); empty for none. */
+function Conn.datagram(self: mut Conn, now: i64): bytes {
+    let limit = DATAGRAM;
+    if (!self.validated) { limit = Math.min(limit, 3 * self.bytesIn - self.bytesOut); }
+    if (limit < 64) { return b""; }
+    let built: Vec<Built> = [];
+    let levels: Vec<i64> = [];
+    let used = 0;
+    for (const level of [INITIAL, HANDSHAKE, APPLICATION]) {
+        if (!self.spaces[level].write.isSome()) { continue; }
+        if (level === APPLICATION && !self.engine.open() && !self.server) { continue; }
+        const room = limit - used - self.overhead(level);
+        if (room < 8) { break; }
+        const b = self.build(level, room, now);
+        if (b.payload.length === 0) { continue; }
+        used += b.payload.length + self.overhead(level);
+        built.push(b); levels.push(level);
+    }
+    if (built.length === 0) { return b""; }
+    // A datagram that carries an Initial packet is padded to the full size (RFC 9000 14.1).
+    const pad = levels[0] === INITIAL && limit >= DATAGRAM ? DATAGRAM : 0;
+    let datagram = b"";
+    for (const k of range(0, built.length)) {
+        const level = levels[k];
+        const last = k === built.length - 1;
+        const number = self.spaces[level].next;
+        const packet = self.packet(level, built[k].payload, last && pad > 0 ? pad - datagram.length : 0);
+        datagram += packet;
+        if (built[k].eliciting) {
+            let s = built[k].sent;
+            s.number = number; s.size = packet.length;
+            self.spaces[level].sent.push(s);
+            self.spaces[level].lastEliciting = now;
+            self.path.sent(packet.length);
+        }
+        if (!self.server && level === HANDSHAKE) { self.discard(INITIAL); }
+    }
+    self.bytesOut += datagram.length;
+    return datagram;
+}
+/** Queues every datagram the connection may send now. */
+function Conn.flush(self: mut Conn, now: i64): void {
+    if (self.state >= CLOSING) { return; }
+    self.retire();
+    for (const n of range(0, 64)) {
+        const d = self.datagram(now);
+        if (d.length === 0) { break; }
+        self.out.push(d);
+    }
+    if (self.server && self.engine.open() && !self.spaces[HANDSHAKE].discarded && self.spaces[HANDSHAKE].unacked === 0
+            && self.spaces[HANDSHAKE].ackAt === 0) {
+        // The handshake is confirmed at the server once done (RFC 9001 4.1.2); its acknowledgement of the client's
+        // Finished went out above.
+        self.discard(HANDSHAKE);
+    }
+}
+
+/** A UDP socket and its connections: a server's (listen) or one client's (connect). */
+export type Endpoint = {
+    _socket: Socket;
+    _credentials: Option<Tls.Credentials>;
+    _protocols: Vec<string>;
+    _conns: Ref<Map<bytes, Ref<Conn>>>;
+    _all: Ref<Vec<Ref<Conn>>>;
+    _accepted: Ref<Vec<Ref<Conn>>>;
+    _progress: Task.Cell<i64>;
+    _kick: Task.Cell<i64>;
+    _stopped: Ref<bool>;
+    _tasks: Ref<Vec<Task.Task<bool>>>;
+};
+/** A QUIC connection. */
+export type Connection = { _endpoint: Endpoint; _conn: Ref<Conn>; };
+/** A stream of a connection (RFC 9000 2). */
+export type Stream = { _connection: Connection; id: i64; };
+
+function endpointOf(socket: Socket, credentials: Option<Tls.Credentials>, protocols: Vec<string>): Endpoint {
+    const self: Endpoint = {
+        _socket: socket, _credentials: credentials, _protocols: protocols,
+        _conns: Memory.create(newMap<bytes, Ref<Conn>>()), _all: Memory.create([]), _accepted: Memory.create([]),
+        _progress: Task.cell(0), _kick: Task.cell(0), _stopped: Memory.create(false), _tasks: Memory.create([]),
+    };
+    const reading = Task.spawn((): bool => { return self.reading(); });
+    const timing = Task.spawn((): bool => { return self.timing(); });
+    Memory.store(self._tasks, [reading, timing]);
+    return self;
+}
+/** A server on UDP HOST:PORT ("" for every address, port 0 for any) with the certificates of CREDENTIALS, speaking
+ * one of PROTOCOLS (ALPN names). */
+export function listen(
+    sys: System, credentials: Tls.Credentials, host: string, port: i64, protocols: Vec<string>
+): Endpoint throws IoError {
+    const socket = try sys.bind(host, port);
+    return endpointOf(socket, Option.some(credentials), protocols);
+}
+/** A connection to HOST:PORT whose certificate names NAME and comes from one of ROOTS, speaking one of PROTOCOLS; it
+ * returns once the handshake is done. */
+export function connect(
+    sys: System, host: string, port: i64, name: string, roots: Vec<Crypto.Certificate>, protocols: Vec<string>
+): Connection throws IoError {
+    const socket = try sys.bind(host.includes(":") ? "::" : "0.0.0.0", 0);
+    const endpoint = endpointOf(socket, Option.none(), protocols);
+    const local = try sys.randomBytes(ID_SIZE);
+    const original = try sys.randomBytes(ID_SIZE);
+    const random = try sys.randomBytes(64);
+    const engine = Tls.quicClient(name, roots, sys.time(), random, protocols, parametersOf(false, b"", local));
+    const now = micros();
+    const conn = Memory.create(newConn(false, engine, Option.none(), original, local, original, host, port, now));
+    endpoint.register(local, conn);
+    const connection = Connection(endpoint, conn);
+    connection.step(false);
+    while (true) {
+        const c = Memory.load(conn);
+        if (c.state === OPEN) { return connection; }
+        if (c.state >= CLOSING) {
+            endpoint.close(NO_ERROR);
+            throw osError(CONNECTION_REFUSED);
+        }
+        endpoint.wait();
+    }
+}
+function Endpoint.register(self: Endpoint, id: bytes, conn: Ref<Conn>): void {
+    let conns = Memory.take(self._conns);
+    conns.set(id, conn);
+    Memory.store(self._conns, conns);
+    let all = Memory.take(self._all);
+    let known = false;
+    for (const c of all) { if (c === conn) { known = true; } }
+    if (!known) { all.push(conn); }
+    Memory.store(self._all, all);
+}
+/** The UDP port of the endpoint. */
+export function Endpoint.port(self: Endpoint): i64 { return self._socket.port(); }
+/** Wakes the tasks that wait for the network. */
+function Endpoint.wake(self: Endpoint): void { self._progress.store(0); }
+/** Parks the task until the network moved something, or a second passed. */
+function Endpoint.wait(self: Endpoint): void { self._progress.wait(self._progress.version(), 1000); }
+/** Sends the datagrams a connection queued. */
+function Endpoint.send(self: Endpoint, host: string, port: i64, out: Vec<bytes>): void {
+    for (const d of out) {
+        match (self._socket.send(host, port, d)) { Result.ok(n) => {} Result.err(e) => {} }
+    }
+}
+/** Takes the next datagram until the endpoint closes. */
+function Endpoint.reading(self: Endpoint): bool {
+    while (!Memory.load(self._stopped)) {
+        match (self._socket.receive(65536)) {
+            Result.ok(d) => { self.hear(d); }
+            Result.err(e) => { if (e.code !== CONNECTION_REFUSED) { break; } }
+        }
+    }
+    return true;
+}
+/** Runs the connections' timers until the endpoint closes. */
+function Endpoint.timing(self: Endpoint): bool {
+    let seen = self._kick.version();
+    while (!Memory.load(self._stopped)) {
+        const now = micros();
+        let next = 0;
+        let moved = false;
+        let gone = false;
+        for (const ref of Memory.load(self._all)) {
+            let at = Memory.load(ref).deadline();
+            if (at > 0 && at <= now) {
+                let c = Memory.take(ref);
+                c.timeout(now);
+                c.flush(now);
+                const out = c.out; c.out = [];
+                at = c.deadline();
+                if (c.state === CLOSED) { gone = true; }
+                const host = c.host; const port = c.port;
+                Memory.store(ref, c);
+                self.send(host, port, out);
+                moved = true;
+            }
+            if (at > 0 && (next === 0 || at < next)) { next = at; }
+        }
+        if (gone) { self.forget(); }
+        if (moved) { self.wake(); }
+        const wait = next === 0 ? 1000 : Math.max((next - micros() + 999) / 1000, 1);
+        seen = self._kick.wait(seen, wait);
+        if (seen < 0) { break; }
+    }
+    return true;
+}
+/** Drops the connections that ended. */
+function Endpoint.forget(self: Endpoint): void {
+    let conns = Memory.take(self._conns);
+    for (const id of conns.keys()) {
+        const ref = conns.get(id).unwrap();
+        if (Memory.load(ref).state === CLOSED) { conns.delete(id); }
+    }
+    Memory.store(self._conns, conns);
+    let live: Vec<Ref<Conn>> = [];
+    for (const ref of Memory.load(self._all)) { if (Memory.load(ref).state !== CLOSED) { live.push(ref); } }
+    Memory.store(self._all, live);
+}
+/** One datagram from HOST:PORT: to its connection, or a new one for a server. */
+function Endpoint.hear(self: Endpoint, d: Datagram): void {
+    const data = d.data;
+    if (data.length < 7) { return; }
+    const now = micros();
+    const long = (data[0] & 0x80u) !== 0u;
+    let id = data.slice(1, 1 + ID_SIZE);
+    if (long) {
+        const size = i64(data[5]);
+        if (size > 20 || 6 + size >= data.length) { return; }
+        id = data.slice(6, 6 + size);
+    }
+    let found: Option<Ref<Conn>> = Memory.load(self._conns).get(id);
+    if (!found.isSome()) {
+        if (!long) { return; }
+        found = self.admit(d, id, now);
+    }
+    if (!found.isSome()) { return; }
+    const ref = found.unwrap();
+    let c = Memory.take(ref);
+    c.receive(data, now);
+    c.flush(now);
+    const out = c.out; c.out = [];
+    let announce = false;
+    if (c.server && c.state === OPEN && !c.announced) { c.announced = true; announce = true; }
+    Memory.store(ref, c);
+    self.send(d.host, d.port, out);
+    if (announce) {
+        let accepted = Memory.take(self._accepted);
+        accepted.push(ref);
+        Memory.store(self._accepted, accepted);
+    }
+    self.wake();
+    self._kick.store(0);
+}
+/** A client's first datagram opens a connection on a server; another version gets the versions this side speaks
+ * (RFC 9000 6). */
+function Endpoint.admit(self: Endpoint, d: Datagram, dcid: bytes, now: i64): Option<Ref<Conn>> {
+    const data = d.data;
+    const credentials = try self._credentials;
+    if (data.length < DATAGRAM || Memory.load(self._stopped)) { return Option.none(); }
+    const version = u64(bigEndian(data, 1, 4));
+    const at = 6 + dcid.length;
+    const size = i64(data[at]);
+    if (size > 20 || at + 1 + size > data.length) { return Option.none(); }
+    const scid = data.slice(at + 1, at + 1 + size);
+    if (version !== VERSION) {
+        if (version === 0u) { return Option.none(); }
+        let reply = b"";
+        reply.push(0x80u | (data[0] & 0x7fu));
+        putBigEndian(reply, 0, 4);
+        reply.push(u64(scid.length)); reply += scid;
+        reply.push(u64(dcid.length)); reply += dcid;
+        putBigEndian(reply, i64(VERSION), 4);
+        self.send(d.host, d.port, [reply]);
+        return Option.none();
+    }
+    if (((data[0] >> 4u) & 3u) !== 0u || dcid.length < 8) { return Option.none(); }
+    const local = Crypto.randomBytes(ID_SIZE);
+    const engine = try credentials.quicServer(Crypto.randomBytes(64), self._protocols, parametersOf(true, dcid, local));
+    const conn = Memory.create(newConn(true, engine, Option.some(credentials), dcid, local, scid, d.host, d.port, now));
+    self.register(local, conn);
+    self.register(dcid, conn);
+    return Option.some(conn);
+}
+/** The next connection whose handshake is done; none once the endpoint closed. */
+export function Endpoint.accept(self: Endpoint): Option<Connection> {
+    while (!Memory.load(self._stopped)) {
+        let accepted = Memory.take(self._accepted);
+        if (accepted.length > 0) {
+            const first = accepted[0];
+            accepted = accepted.slice(1, accepted.length);
+            Memory.store(self._accepted, accepted);
+            return Option.some(Connection(self, first));
+        }
+        Memory.store(self._accepted, accepted);
+        self.wait();
+    }
+    return Option.none();
+}
+/** Closes every connection with the application's CODE, then the socket. */
+export function Endpoint.close(self: Endpoint, code: i64): void {
+    if (Memory.load(self._stopped)) { return; }
+    const now = micros();
+    for (const ref of Memory.load(self._all)) {
+        let c = Memory.take(ref);
+        c.close(code, "", true, now);
+        const out = c.out; c.out = [];
+        const host = c.host; const port = c.port;
+        Memory.store(ref, c);
+        self.send(host, port, out);
+    }
+    Memory.store(self._stopped, true);
+    const tasks = Memory.load(self._tasks);
+    Task.cancel(tasks[0]);
+    self._kick.store(0);
+    for (const t of tasks) { match (Task.join(t)) { Result.ok(done) => {} Result.err(e) => {} } }
+    self._socket.close();
+    self.wake();
+}
+
+/** Runs a step on the connection's state: what it queued is sent, and the network-side waiters wake when WAKE. */
+function Connection.step(self: Connection, wake: bool): void {
+    let c = Memory.take(self._conn);
+    c.flush(micros());
+    const out = c.out; c.out = [];
+    const host = c.host; const port = c.port;
+    Memory.store(self._conn, c);
+    self._endpoint.send(host, port, out);
+    self._endpoint._kick.store(0);
+    if (wake) { self._endpoint.wake(); }
+}
+/** Whether the connection still runs. */
+export function Connection.alive(self: Connection): bool { return Memory.load(self._conn).state <= OPEN; }
+/** The ALPN protocol the peers chose. */
+export function Connection.protocol(self: Connection): string { return Memory.load(self._conn).engine.protocol(); }
+/** The error code that ended the connection, -1 while it runs. */
+export function Connection.error(self: Connection): i64 { return Memory.load(self._conn).error; }
+/** The next stream the peer opened; none once the connection ended. */
+export function Connection.acceptStream(self: Connection): Option<Stream> {
+    while (true) {
+        let c = Memory.take(self._conn);
+        if (c.incoming.length > 0) {
+            const id = c.incoming[0];
+            c.incoming = c.incoming.slice(1, c.incoming.length);
+            Memory.store(self._conn, c);
+            return Option.some(Stream(self, id));
+        }
+        const ended = c.state > OPEN || Memory.load(self._endpoint._stopped);
+        Memory.store(self._conn, c);
+        if (ended) { return Option.none(); }
+        self._endpoint.wait();
+    }
+}
+/** Opens a stream of this side: both ways, or only out when UNI; it waits for the peer's credit. None once the
+ * connection ended. */
+export function Connection.open(self: Connection, uni: bool): Option<Stream> {
+    while (true) {
+        let c = Memory.take(self._conn);
+        if (c.state > OPEN) { Memory.store(self._conn, c); return Option.none(); }
+        const count = uni ? c.nextUni : c.nextBidi;
+        if (c.state === OPEN && count < (uni ? c.peerStreamsUni : c.peerStreamsBidi)) {
+            const id = (count << 2) | (uni ? 2 : 0) | (c.server ? 1 : 0);
+            if (uni) { c.nextUni += 1; } else { c.nextBidi += 1; }
+            c.newFlow(id);
+            Memory.store(self._conn, c);
+            return Option.some(Stream(self, id));
+        }
+        Memory.store(self._conn, c);
+        self._endpoint.wait();
+    }
+}
+/** Closes the connection with the application's CODE (RFC 9000 10.2). A client's endpoint closes with it. */
+export function Connection.close(self: Connection, code: i64): void {
+    let c = Memory.take(self._conn);
+    c.close(code, "", true, micros());
+    const out = c.out; c.out = [];
+    const host = c.host; const port = c.port; const server = c.server;
+    Memory.store(self._conn, c);
+    self._endpoint.send(host, port, out);
+    self._endpoint.wake();
+    if (!server) { self._endpoint.close(code); }
+}
+
+/** Whether the stream goes both ways. */
+export function Stream.bidirectional(self: Stream): bool { return (self.id & 2) === 0; }
+/** Why a stream ended early: the application code of the peer's reset, or the error that ended the connection. */
+export type StreamError = { code: i64; };
+/** The next bytes the peer sent, waiting for them; empty at the stream's end. It throws when the peer reset the
+ * stream or the connection ended first. */
+export function Stream.read(self: Stream): bytes throws StreamError {
+    const conn = self._connection._conn;
+    while (true) {
+        let c = Memory.take(conn);
+        const i = c.flowAt(self.id);
+        if (i < 0) { Memory.store(conn, c); return b""; }
+        const data = c.flows[i].readable;
+        if (data.length > 0) {
+            c.flows[i].readable = b"";
+            c.flows[i].readAt += data.length;
+            c.dataRead += data.length;
+            if (c.flows[i].finalSize < 0 && c.flows[i].limit - c.flows[i].readAt < STREAM_WINDOW / 2) {
+                c.flows[i].limit = c.flows[i].readAt + STREAM_WINDOW; c.flows[i].pendingMax = true;
+            }
+            if (c.dataLimit - c.dataRead < CONNECTION_WINDOW / 2) {
+                c.dataLimit = c.dataRead + CONNECTION_WINDOW; c.pendingData = true;
+            }
+            const credit = c.flows[i].pendingMax || c.pendingData;
+            Memory.store(conn, c);
+            if (credit) { self._connection.step(false); }
+            return data;
+        }
+        const reset = c.flows[i].resetIn;
+        const error = c.error;
+        if (c.flows[i].readEnded()) {
+            c.flows[i].readDone = true;
+            Memory.store(conn, c);
+            self._connection.step(false);
+            if (reset >= 0) { throw StreamError(reset); }
+            return b"";
+        }
+        const ended = c.state > OPEN;
+        Memory.store(conn, c);
+        if (ended) { throw StreamError(error); }
+        self._connection._endpoint.wait();
+    }
+}
+/** Sends DATA, and the end of the stream after it when LAST; it waits while much is still unsent. It throws when the
+ * stream can no longer send: the peer asked it to stop, it ended, or the connection ended. */
+export function Stream.write(self: Stream, data: bytes, last: bool): void throws StreamError {
+    const conn = self._connection._conn;
+    let c = Memory.take(conn);
+    const i = c.flowAt(self.id);
+    const error = c.error;
+    if (i < 0 || c.state > OPEN || !c.flows[i].canWrite || c.flows[i].resetOut >= 0 || c.flows[i].finWanted) {
+        const code = i >= 0 && c.flows[i].resetOut >= 0 ? c.flows[i].resetOut : error;
+        Memory.store(conn, c);
+        throw StreamError(code);
+    }
+    c.flows[i].out += data;
+    if (last) { c.flows[i].finWanted = true; }
+    Memory.store(conn, c);
+    self._connection.step(false);
+    while (true) {
+        const now = Memory.load(conn);
+        const k = now.flowAt(self.id);
+        if (k < 0) { return; }
+        if (now.state > OPEN) { throw StreamError(now.error); }
+        if (now.flows[k].resetOut >= 0) { throw StreamError(now.flows[k].resetOut); }
+        if (now.flows[k].end() - now.flows[k].sendAt <= WRITE_BUFFER) { return; }
+        self._connection._endpoint.wait();
+    }
+}
+/** Abandons sending with the application's CODE (RESET_STREAM). */
+export function Stream.reset(self: Stream, code: i64): void {
+    let c = Memory.take(self._connection._conn);
+    const i = c.flowAt(self.id);
+    if (i >= 0 && c.flows[i].canWrite) { c.resetFlow(i, code); }
+    Memory.store(self._connection._conn, c);
+    self._connection.step(true);
+}
+/** Asks the peer to stop sending, with the application's CODE (STOP_SENDING); what arrives is dropped. */
+export function Stream.stop(self: Stream, code: i64): void {
+    let c = Memory.take(self._connection._conn);
+    const i = c.flowAt(self.id);
+    if (i >= 0 && c.flows[i].canRead && !c.flows[i].readEnded()) {
+        c.flows[i].stopCode = code; c.flows[i].pendingStop = true; c.flows[i].readDone = true;
+        c.dataRead += c.flows[i].highest - c.flows[i].readAt;
+        c.flows[i].readable = b""; c.flows[i].pieces = [];
+    }
+    Memory.store(self._connection._conn, c);
+    self._connection.step(true);
+}

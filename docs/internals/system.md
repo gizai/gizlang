@@ -438,7 +438,7 @@ independent I/O ownership. It narrows the permissions when you request it.
 ## TLS
 
 `gizlang:tls` secures a TCP `Stream` in place with the Gizlang TLS 1.3 and 1.2 engines of `sdk/net/tls.giz`, on every
-target ([RUNTIME](runtime.md#without-a-system-c-library)). No program links OpenSSL.
+target ([RUNTIME](runtime.md#without-a-system-c-library)). The runtime links no OpenSSL.
 
 ```typescript gizlang
 import {System, Stream, IoError} from "gizlang:system";
@@ -927,20 +927,33 @@ client that asks for the status gets the answer in the TLS handshake.
 The issuer must be the second certificate of the chain. It returns the seconds until the answer's next update; `Tls.keepStapled`
 asks again at half that time, in a task of its own. Replacing the credentials drops the answer, since the certificate changed.
 
+### QUIC
+
+`gizlang:quic` is QUIC version 1 (RFC 9000) in Gizlang, on a UDP socket of `gizlang:system`. The TLS 1.3 engines of `gizlang:tls`
+run in QUIC mode (`Tls.quicClient`, `Credentials.quicServer`, RFC 9001): they carry the transport parameters, send no record,
+session id or ChangeCipherSpec, and hand their handshake bytes and secrets to the connection per encryption level. Packets are
+protected with AES-128-GCM or ChaCha20-Poly1305 and their headers with AES or ChaCha20; a peer's key update is followed. Losses,
+probe timeouts and the congestion window (NewReno) follow RFC 9002 in `gizlang:recovery`, a record of plain numbers that any
+transport can keep. `Quic.listen(sys, credentials, host, port, protocols)` gives an `Endpoint`: `accept()` returns each connection
+whose handshake is done, and `Connection.acceptStream()` each stream its peer opens. `Quic.connect(sys, host, port, name, roots,
+protocols)` returns a client connection once its handshake is done. A `Stream` reads with `read()` (empty at its end; it throws
+`StreamError` with the peer's code after a reset) and writes with `write(data, last)`, which waits while 1 MiB is still unsent.
+An endpoint has a task that reads datagrams and one that runs the timers; a connection's state is one value that each step takes
+and stores whole, so no task sees it half changed. Datagrams are at most 1200 bytes. A server sends at most three times what it
+received until the client's address is proven, answers an unknown version with Version Negotiation, and keeps no Retry and no
+0-RTT. Each side lets its peer open 100 streams of each kind and send 1 MiB per stream and 16 MiB per connection ahead of its
+reader; a connection idle for 30 s ends.
+
 ### HTTP/3
 
-`gizlang:http3` serves HTTP/3 (RFC 9114) over the QUIC server of OpenSSL 3.5 or later, which the runtime loads at the first listener, so a
-host with an older OpenSSL still runs everything else; `Http3.supported()` says whether HTTP/3 is available (`bin/giz openssl` builds OpenSSL 3.5.4 into
-`$GIZLANG_CACHE/openssl`, which is on the run path of the runtime and of every program; no program links it). `Http3.open(credentials, host, port)` listens on UDP (host `""` is every
-address, port 0 any) with the certificate of the TLS credentials, and `server.serve(sys, reply)` answers every request with
-`reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until `server.close()`. A request body streams
-through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to `Http.MOST_BODY` without it. Header fields use QPACK with the static
-table only (the server announces a dynamic table of capacity 0). `Web.listen` with a domain opens HTTP/3 on the same port number
-over UDP when it is available, and the TLS answers carry `alt-svc: h3=":PORT"; ma=86400`. The peer address of an HTTP/3 request is
-not available (OpenSSL has no getter for it). A certificate that is
-renewed (`Credentials.replace`) reaches an open listener: the next handshake offers it.
-A test needs an HTTP/3 client: `tests/sdk/http3` runs the client in `GIZLANG_H3_CLIENT` (quic-go's `http3.Transport`) and says so
-when it or QUIC is missing.
+`gizlang:http3` serves HTTP/3 (RFC 9114) over `gizlang:quic`. `Http3.open(sys, credentials, host, port)` listens on UDP (host `""`
+is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(sys, reply, head)`
+answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
+`server.close()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
+`Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
+0). `Web.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
+`alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
+handshake offers it. `tests/runtime/system/http3.giz` runs a client and a server of its own against each other.
 
 ### Gateway
 
