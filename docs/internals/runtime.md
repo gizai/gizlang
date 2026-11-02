@@ -6,12 +6,13 @@ description: "How the C runtime works: the platform layer that every program lin
 `runtime/` is the C platform layer. Generated programs link against it. A Linux program is static: the CLI compiles
 the runtime and libuv on the Gizlang C library (`runtime/libc`, its headers and its `libc.o`, which the compiler builds
 for the CPU) and links them into the program, with no system C library and no loader (tools/cli/build.giz
-staticRuntime). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`, `libc.o`, `libc.exports`
-and `include/`. The C library is exported to the shared objects the program loads (`libc.so.6` and its kin are the
-program), and a library a program declares loads at its first call. On macOS a program an installed toolchain builds
-loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its versions folder, and a fast (-O0) source
-build loads the build folder's; `GIZLANG_RUNTIME_STATIC=1` links the archive. `bin/giz` builds the archive for the
-bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
+staticRuntime). The CLI is one too: the bootstrap links a first CLI on the system C library, which then links
+its own IR so (bin/giz `self_link`). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`,
+`libc.o`, `libc.exports` and `include/`. The C library is exported to the shared objects the program loads
+(`libc.so.6` and its kin are the program), and a library a program declares loads at its first call. On macOS a
+program an installed toolchain builds loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its
+versions folder, and a fast (-O0) source build loads the build folder's; `GIZLANG_RUNTIME_STATIC=1` links the archive.
+`bin/giz` builds the archive for the bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
 
 The runtime owns no language semantics. The compiler checks types, effects and borrows. The
 runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
@@ -66,12 +67,14 @@ the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>`
 before the program's `main`. Clocks read the vDSO first. `dlopen` maps 64-bit shared objects itself (`libc/loader.giz`):
 the link exports the C library in the program's dynamic table, so an object built for the system C library binds
 `libc.so.6` and its kin to it. Names resolve through `/etc/ld.so.cache`, and symbol versions and SONAMEs match as
-glibc's loader does. A call to a function no object defines binds lazily: the call prints the names and aborts, and
+glibc's loader does. A call to a function no object defines binds lazily: the call prints its name and aborts, and
 an object that never makes it loads. A missing data symbol refuses the load. As in musl, `dlclose` unloads nothing.
 Each thread keeps a 64 KiB surplus beside its TLS block (`core.giz` `surplusBlock`). A loaded object's
 thread-local storage gets one block at the same offset in every thread, which its code reaches at initial-exec
 offsets or through `__tls_get_addr`; its initial image is copied into each running thread and each later one. The
-one locale is C.UTF-8 (`libc/locale.giz`), with glibc's `locale_t` layout that libstdc++ reads.
+one locale is C.UTF-8 (`libc/locale.giz`), with glibc's `locale_t` layout that libstdc++ reads. `regexec`
+(`libc/regex.giz`) gives the leftmost match that a greedy backtracking search finds first, which is not always POSIX's
+longest, and `regcomp` refuses back-references. Rounding stays to nearest, and `fetestexcept` reports no flag.
 program that loads kernel units also exports `gizlang_*` to them.
 Feature checks read CPUID (`format.c`
 `gizlang_cpu_supports`), so the link needs no compiler-rt. `gizlang:tls` runs the
