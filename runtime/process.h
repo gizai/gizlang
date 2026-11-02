@@ -34,19 +34,21 @@ int32_t gizlang_process_call(Gizlang_Process *,Gizlang_Entry,int64_t *result,int
 /* kind: 0 void (nothing printed), 1 i64, 2 u64, 3 f64, 4 bool. */
 int gizlang_main_status(int64_t bits,int32_t kind);
 void gizlang_fault_report(const Gizlang_Context *context,int32_t status);
+/* The fault report as text that the caller frees (a joined task's or thread's, Task.Fault.message). */
+char *gizlang_fault_text(const Gizlang_Context *context,int32_t status);
 int gizlang_run_main(Gizlang_Entry,int32_t kind,int argc,char **argv);
 /* Task.thread's body on the calling OS thread, in a fresh World as a process's
  * main runs (console, memory limit, root task, its root System): its status,
  * in *held the bytes it allocated and did not free (its result, values it sent
  * over crossing channels; negative for what it freed of other Worlds'), which the joiner now owns, and
- * in *ran 0 when the body did not run (the box holds its closure), 1 when it
+ * in *report the text of its fault (NULL when it returned or was cancelled), in *ran 0 when the body did not run (the box holds its closure), 1 when it
  * failed (it holds nothing), 2 when it returned (it holds the result). HOOK
  * (with USER) enters before the body, validates a successful result, then
  * leaves while the World is still whole. A rejected result is dropped there;
  * its nonzero hook status makes the box empty, as a failed body does. */
 enum { GIZLANG_THREAD_LEAVE = 0, GIZLANG_THREAD_ENTER = 1, GIZLANG_THREAD_RESULT = 2 };
 typedef int32_t (*Gizlang_ThreadHook)(void *user, Gizlang_Context *, int phase);
-int32_t gizlang_process_thread(Gizlang_ThreadRun,void *box,int64_t *held,int *ran,Gizlang_ThreadHook hook,void *user);
+int32_t gizlang_process_thread(Gizlang_ThreadRun,void *box,int64_t *held,int *ran,char **report,Gizlang_ThreadHook hook,void *user);
 /* The arguments after the program name, as its System gives them (runtime/system.c). */
 void gizlang_system_arguments(int count,char **values);
 /* Unbind the process call's named live state (runtime/state.c). */

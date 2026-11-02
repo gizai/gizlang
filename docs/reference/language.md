@@ -52,6 +52,8 @@ export function main(): i64 { return ANSWER + 2; }
 - A constant without an annotation stays untyped, as the literal is. An annotation gives it a type.
 - Any other initializer (`const NAMES = ["a", "b"];`, an object, a call) is computed once, at its first use. No
   assignment changes it, but a changing method or an element assignment does, as in TypeScript.
+- What an initializer makes for a task (a `Task.cell`, a channel) belongs to the World, as the constant does, not to the
+  task that read it first: a later request's task still uses it.
 
 ### Records
 
@@ -545,6 +547,10 @@ function describe(n: i64): string {
   So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`match (r)`, `r.isOk()`), it is
   the join's, whose `err` is the `Fault`. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
   whether the task ended without a fault, and `Task.join(t).unwrap()` is its value.
+- The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
+  is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
+  thread, and a replay line). A `Fault` that nothing catches is reported with its message, as a thrown `Error` is. A
+  thread's fault that nothing joined is printed when its spawner ends.
 - `void f();` runs the call and drops its value, as in TypeScript. A failure of a call that throws is dropped too:
   `void sys.remove(path);` ignores a file that is not there.
 
@@ -1884,7 +1890,7 @@ large 1000 bytes 266240000 kept 0
 | R001 | Index out of bounds. |
 | R002 | Division by zero. |
 | R003 | Integer overflow or conversion. |
-| R004 | `requires` or `assert`. |
+| R004 | `requires` or `assert` (the report names the condition: `R004 assertion failed: n >= 0`). |
 | R005 | Shift. |
 | R006 | Console. |
 | R007 | `ensures`. |

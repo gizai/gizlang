@@ -141,7 +141,11 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   I/O waited, the scheduler names it on stderr at its next suspension (`task.c` held). A loop that never suspends
   reaches no suspension: once its World has spawned a task, a watchdog thread names a task that still runs after 1 s
   while other tasks of its World exist (`task.c` watch). Its World still waits for it. A tool that listens to no one
-  (the CLI computing beside a child's pipe) delays no client, so it gets no line.
+  (the CLI computing beside a child's pipe) delays no client, so it gets no line. Both lines name the task by its id
+  and where its code is: the function of its closure with FILE:LINE (`task 3 (serve closure (app.giz:40))`), the
+  closure of a thread's root, or `main`.
+- A joined task's or thread's fault is not printed: its report (`gizlang_fault_text`) goes to the joiner as
+  `Task.Fault.message`. A thread's fault that nothing joined is printed when its spawner ends.
 - Each task keeps its own root chain. While the task is suspended, the chain is parked in the
   heap, so collection traces every task.
 - Each task keeps its own stack floor: the end of its stack plus the reserve
