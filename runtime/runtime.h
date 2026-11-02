@@ -123,6 +123,10 @@ extern int64_t (*gizlang_live_numbering)(void);
 void gizlang_live_notify(void);
 /* Set by a live host: the file that holds the diagnostics of its newest failed build (runtime/state.c gizlang_live_build_error). */
 extern const char *gizlang_live_failure;
+/* The CPUs this process may run on, at least 1 (machine.c). */
+int64_t gizlang_machine_cpus(void);
+/* gizlang_machine_cpus, lowered by the cgroup quota on Linux (parallel.c). */
+int64_t gizlang_cpus_allowed(void);
 
 /* A context for calls on the calling thread's stack. */
 static inline Gizlang_Context gizlang_context(void) {

@@ -31,6 +31,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <sys/random.h> // getentropy; glibc declares it in unistd.h
+#endif
 #include <uv.h>
 enum { GIZLANG_TLS_PROTOCOL = -46000, GIZLANG_TLS_VERIFY = -47000, GIZLANG_TLS_LAST = -47999 };
 /* Server names: other credentials that answer for a name (RFC 6066 server_name) a client asks for. A name is exact or "*.suffix" (one label or
@@ -125,8 +131,8 @@ typedef struct Engine {
 /* Engines whose streams ended. A release has no context to call Gizlang, so the next engine of the same World frees
  * their slots. The lock also guards the credentials below. */
 static Engine *released;
-static uv_mutex_t engines_lock;
-static uv_once_t engines_once = UV_ONCE_INIT;
+static pthread_mutex_t engines_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t engines_once = PTHREAD_ONCE_INIT;
 /* The system's roots, read once per process: Gizlang parses them once per World. PEM text, or DER certificates one
  * after another (the Windows ROOT store). macOS has none here: SecTrust decides (darwin_judge). */
 static char *system_roots; static int64_t system_roots_length;
@@ -160,7 +166,6 @@ static void roots_folder(const char *path) {
 }
 #endif
 static void engines_init(void) {
-    uv_mutex_init(&engines_lock);
     system_roots = malloc(MOST_ROOTS_BYTES);
     if (!system_roots) return;
 #ifdef _WIN32
@@ -267,7 +272,7 @@ static void engine_finish(int32_t *status, Gizlang_Context *context, void *state
 static void engine_release(void *state) {
     Engine *engine = state;
     free(engine->plain); engine->plain = NULL;
-    uv_mutex_lock(&engines_lock); engine->next = released; released = engine; uv_mutex_unlock(&engines_lock);
+    pthread_mutex_lock(&engines_lock); engine->next = released; released = engine; pthread_mutex_unlock(&engines_lock);
 }
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
 static const char *engine_describe(int64_t code) {
@@ -297,13 +302,13 @@ static const Gizlang_StreamLayer engine_layer = {
 };
 /* Frees the slots of this World's ended engines. */
 static void engines_drain(int32_t *status, Gizlang_Context *context) {
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Engine **link = &released, *mine = NULL;
     while (*link) {
         Engine *at = *link;
         if (at->world == context->world_services) { *link = at->next; at->next = mine; mine = at; } else link = &at->next;
     }
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     while (mine) {
         Engine *next = mine->next;
         if (!*status) gizlang_tls_end(status, context, mine->id, 0);
@@ -384,14 +389,14 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     // A checked client needs a name; an unchecked one may send none (SNI only).
     if (host_length < !unchecked || host_length > 255 || authority_length < 0 || authority_length > MOST_AUTHORITY_BYTES
         || memchr((const void *)(uintptr_t)host_address, 0, (size_t)host_length)) return UV_EINVAL;
-    uv_once(&engines_once, engines_init);
+    pthread_once(&engines_once, engines_init);
     engines_drain(status, context);
     if (*status) return 0;
     uint8_t random[64];
-    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
+    int error = getentropy(random, sizeof random) ? -errno : 0;
     if (error) return error;
-    uv_timeval64_t now;
-    error = uv_gettimeofday(&now);
+    struct timespec now;
+    error = clock_gettime(CLOCK_REALTIME, &now) ? -errno : 0;
     if (error) return error;
     Engine *engine = calloc(1, sizeof *engine);
     if (!engine) return UV_ENOMEM;
@@ -404,7 +409,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
 #endif
     engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
-                                   now.tv_sec * 1000 + now.tv_usec / 1000, (int64_t)(uintptr_t)random, judged);
+                                   (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
     return engine_start(status, context, handle, engine, 0);
 }
@@ -450,39 +455,39 @@ typedef struct Credentials {
 static Credentials *credentials_head;
 static int64_t credentials_id;
 static void pem_release(Pem *pem) {
-    uv_mutex_lock(&engines_lock); int64_t refs = --pem->refs; uv_mutex_unlock(&engines_lock);
+    pthread_mutex_lock(&engines_lock); int64_t refs = --pem->refs; pthread_mutex_unlock(&engines_lock);
     if (!refs) free(pem);
 }
 static void credentials_end(Gizlang_Context *context, Gizlang_TaskDefer *end) {
     (void)context; Credentials *value = (Credentials *)end;
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Credentials **at = &credentials_head; while (*at && *at != value) at = &(*at)->next;
     if (*at) *at = value->next;
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     aliases_free(&value->aliases); pem_release(value->pem); free(value);
 }
 /* Credentials CREDENTIALS answer for NAME with credentials OTHER (0: no longer). */
 int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address, int64_t name_length, int64_t other) {
-    (void)context; uv_once(&engines_once, engines_init);
+    (void)context; pthread_once(&engines_once, engines_init);
     if (name_length <= 0 || name_length > 253) return UV_EINVAL;
     char *pattern = malloc((size_t)name_length + 1);
     if (!pattern) { *status = GIZLANG_FAULT_MEMORY; return 0; }
     memcpy(pattern, (const void *)(uintptr_t)name_address, (size_t)name_length); pattern[name_length] = 0;
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Credentials *target = credentials_head; while (target && target->id != other) target = target->next;
     int64_t result = !at || (other && !target) ? UV_EINVAL : alias_set(&at->aliases, &pattern, other);
-    uv_mutex_unlock(&engines_lock); free(pattern);
+    pthread_mutex_unlock(&engines_lock); free(pattern);
     return result;
 }
 /* The credentials CREDENTIALS' bytes with a reference, or NULL (a task fault) when there are none. */
 static Pem *pem_of(int32_t *status, int64_t credentials) {
-    uv_once(&engines_once, engines_init);
-    uv_mutex_lock(&engines_lock);
+    pthread_once(&engines_once, engines_init);
+    pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Pem *pem = at ? at->pem : NULL;
     if (pem) pem->refs++;
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     if (!pem) *status = GIZLANG_FAULT_TASK;
     return pem;
 }
@@ -510,11 +515,11 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64
         if (!stapled) { pem_release(pem); *status = GIZLANG_FAULT_MEMORY; return 0; }
     }
     int64_t result = UV_EAGAIN;
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     // Only the bytes the answer was checked against take it: a replacement in between keeps its own.
     if (stapled && at && at->pem == pem) { at->pem = stapled; stapled = NULL; pem->refs--; result = 0; }
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     if (stapled) free(stapled);
     pem_release(pem);
     return result;
@@ -523,14 +528,14 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64
  * does. */
 static Pem *pem_alias(int64_t credentials, const char *name) {
     Pem *pem = NULL;
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
         if (!name_matches(a->pattern, name)) continue;
         Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
         if (target) { pem = target->pem; pem->refs++; }
     }
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     return pem;
 }
 /* The server ENGINE paused at the name its client asked for: it goes on with the credentials of the alias that answers
@@ -551,40 +556,40 @@ static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *
 }
 int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64_t chain_address, int64_t chain_length,
                                 int64_t key_address, int64_t key_length, int64_t previous) {
-    uv_once(&engines_once, engines_init);
+    pthread_once(&engines_once, engines_init);
     if (chain_length <= 0 || chain_length > MOST_PEM_BYTES || key_length <= 0 || key_length > MOST_PEM_BYTES) return UV_EINVAL;
     int64_t usable = gizlang_tls_check(status, context, chain_address, chain_length, key_address, key_length);
     if (*status) return 0;
     if (!usable) return UV_EINVAL;
     Pem *pem = pem_new(chain_address, chain_length, key_address, key_length, 0, 0);
     if (!pem) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     if (previous) {
         Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
-        if (!at) { uv_mutex_unlock(&engines_lock); free(pem); *status = GIZLANG_FAULT_TASK; return 0; }
+        if (!at) { pthread_mutex_unlock(&engines_lock); free(pem); *status = GIZLANG_FAULT_TASK; return 0; }
         Pem *old = at->pem; at->pem = pem;
-        uv_mutex_unlock(&engines_lock); pem_release(old); return previous;
+        pthread_mutex_unlock(&engines_lock); pem_release(old); return previous;
     }
     Credentials *value = calloc(1, sizeof *value);
     if (!value || credentials_id == INT64_MAX) {
-        uv_mutex_unlock(&engines_lock); free(value); free(pem); *status = GIZLANG_FAULT_MEMORY; return 0;
+        pthread_mutex_unlock(&engines_lock); free(value); free(pem); *status = GIZLANG_FAULT_MEMORY; return 0;
     }
     value->id = ++credentials_id; value->pem = pem; value->next = credentials_head; credentials_head = value;
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     value->end.run = credentials_end; gizlang_task_defer(context, &value->end); return value->id;
 }
 int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t credentials, int64_t lazy) {
-    uv_once(&engines_once, engines_init);
+    pthread_once(&engines_once, engines_init);
     engines_drain(status, context);
     if (*status) return 0;
-    uv_mutex_lock(&engines_lock);
+    pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Pem *pem = at ? at->pem : NULL; int64_t named = at && at->aliases;
     if (pem) pem->refs++;
-    uv_mutex_unlock(&engines_lock);
+    pthread_mutex_unlock(&engines_lock);
     if (!pem) { *status = GIZLANG_FAULT_TASK; return 0; }
     uint8_t random[64];
-    int error = uv_random(NULL, NULL, random, sizeof random, 0, NULL);
+    int error = getentropy(random, sizeof random) ? -errno : 0;
     Engine *engine = error ? NULL : calloc(1, sizeof *engine);
     if (engine) {
         engine->world = context->world_services; engine->credentials = credentials;
@@ -609,7 +614,7 @@ void gizlang_tls_identity(int32_t *status, Gizlang_Context *context, int64_t cre
     if (name_length == 0) pem = pem_of(status, credentials);
     else if (name_length < 256) {
         char name[256]; memcpy(name, (const void *)(uintptr_t)name_address, (size_t)name_length); name[name_length] = 0;
-        uv_once(&engines_once, engines_init); pem = pem_alias(credentials, name);
+        pthread_once(&engines_once, engines_init); pem = pem_alias(credentials, name);
     }
     if (!pem) return;
     int64_t held = pem->chain_length + pem->key_length + pem->staple_length;
