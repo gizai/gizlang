@@ -427,11 +427,11 @@ void gizlang_limits_enter_if_asked(void);
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
  * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours
  * (2026-10-23). On Linux it takes the parent-death signal, which exec keeps. It runs before every other constructor
- * (priority 101; glibc and dyld give a constructor argc and argv): one of them set the file pool size in the
- * environment the program got, another opened the program's replay log. Windows needs none of this: libuv puts each
- * child in its job object, which ends the child when this process ends. */
+ * (priority 101; the Gizlang C library, glibc and dyld give a constructor argc and argv): one of them set the file
+ * pool size in the environment the program got, another opened the program's replay log. Windows needs none of this:
+ * libuv puts each child in its job object, which ends the child when this process ends. */
 extern int gizlang_spawn_dies_with_parent;
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__)
 __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
     static const char mark[]="gizlang:exec-child:";
     if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;

@@ -646,7 +646,7 @@ A SIMD type holds lanes of one width in one value. Its name has the form
 The compiler does not know the CPU. The same code runs as AVX-512 on a CPU that has it, and
 as AVX2, NEON, SSE or scalar code on other CPUs.
 
-Every build is for any x86-64 or ARM64 Linux with glibc 2.27 or later. No build is for the CPU
+Every build is for any x86-64 or ARM64 Linux, static with the Gizlang C library in it. No build is for the CPU
 of the machine that builds it, so a program built on one machine runs on all others. On x86-64,
 each function that uses SIMD types wider than 64 bits also has copies for x86-64-v3 (AVX2, FMA) and v4 (AVX-512),
 and its first call takes the copy for the highest level that the CPU has. All other code is
