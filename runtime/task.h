@@ -37,11 +37,12 @@ void gizlang_scheduler_destroy(Gizlang_Scheduler *);
  * (at closure_offset); the task first runs at the parent's next suspension
  * point. `key` spells the result's value layout (constant storage); take
  * checks it. A closure or result holding Refs passes its value layout, and
- * the heap holds it while it is in the box. */
+ * the heap holds it while it is in the box. SITE names where its closure is, `NAME (FILE:LINE)`, for
+ * the report of a task that holds its thread (constant storage). */
 int32_t gizlang_task_spawn(Gizlang_Context *, Gizlang_TaskRun, Gizlang_TaskDrop, uint64_t box_size,
                            const char *key, int64_t key_length,
                            const Gizlang_ValueLayout *result, const Gizlang_ValueLayout *closure, uint64_t closure_offset,
-                           void **box, int64_t *id);
+                           void **box, int64_t *id, const char *site);
 /* Wait for a child; *fault is its status: 0, a runtime fault or 12. */
 int32_t gizlang_task_join(Gizlang_Context *, int64_t id, int64_t *fault);
 /* The successful child's box, whose result the caller now owns (once), when
@@ -62,7 +63,7 @@ typedef int32_t (*Gizlang_ThreadRun)(Gizlang_Context *, void *box, int64_t syste
 int32_t gizlang_thread_spawn(Gizlang_Context *, Gizlang_ThreadRun, Gizlang_TaskDrop, uint64_t box_size,
                              const Gizlang_ValueLayout *result, const Gizlang_ValueLayout *closure_layout,
                              const char *key, int64_t key_length, const void *closure, uint64_t closure_size,
-                             uint64_t closure_offset, int64_t *id);
+                             uint64_t closure_offset, int64_t *id, const char *site);
 int32_t gizlang_thread_join(Gizlang_Context *, int64_t id, int64_t *fault);
 int32_t gizlang_thread_take(Gizlang_Context *, int64_t id, const char *key, int64_t key_length, void **box);
 /* Monotonic milliseconds. */

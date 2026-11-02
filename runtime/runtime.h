@@ -89,6 +89,12 @@ extern GIZLANG_TLS void *gizlang_live_generation;
 enum { GIZLANG_THROWN_BYTES = 65536 };
 extern GIZLANG_TLS char *gizlang_thrown_text;
 extern GIZLANG_TLS int64_t gizlang_thrown_length;
+/* What the thrown text is: a thrown string or a failed expectation (0), or a failed assert's source (format.c
+ * gizlang_fault_assert), which the report says after the fault's name. */
+enum { GIZLANG_THROWN_ASSERT = 1 };
+extern GIZLANG_TLS int32_t gizlang_thrown_kind;
+/* Set by the native runtime: moduleGet's initializer bracket (format.c gizlang_module_making). */
+extern void (*gizlang_module_hook)(Gizlang_Context *, int64_t);
 /* The running test's mark, time limit and failed soft expectations (format.c gizlang_test_mark, gizlang_test_soft_failed), and the soft messages, which run_test reads. */
 extern GIZLANG_TLS int64_t gizlang_test_marked;
 extern GIZLANG_TLS int64_t gizlang_test_limit_ms;

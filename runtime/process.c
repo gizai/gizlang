@@ -139,8 +139,8 @@ int32_t gizlang_process_call(Gizlang_Process *process,Gizlang_Entry entry,int64_
     return status?status:left;
 }
 int64_t gizlang_system_root(int32_t *status,Gizlang_Context *context);
-int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int *ran,Gizlang_ThreadHook hook,void *user) {
-    Gizlang_Process process;*held=0;*ran=0;
+int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int *ran,char **report,Gizlang_ThreadHook hook,void *user) {
+    Gizlang_Process process;*held=0;*ran=0;*report=NULL;
     int32_t status=gizlang_process_open(&process);if(status)return status;
     Gizlang_ServiceCall call;memset(&call,0,sizeof(call));
     status=gizlang_services_enter(process.world,&call,NULL,0);
@@ -150,9 +150,8 @@ int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int
         int64_t root=gizlang_system_root(&status,&call.context);
         if(!status){
             status=hook(user,&call.context,GIZLANG_THREAD_ENTER);
-            /* A faulting thread reports its trace as main does: join returns only the
-             * code, so without this a failure inside Task.thread has no line. */
-            if(!status){status=run(&call.context,box,root);if(status&&status!=GIZLANG_FAULT_CANCELLED)gizlang_fault_report(&call.context,status);if(!status)status=hook(user,&call.context,GIZLANG_THREAD_RESULT);*ran=status?1:2;}
+            /* A faulting thread keeps its report for the joiner (Thread.join), as a task does. */
+            if(!status){status=run(&call.context,box,root);if(status&&status!=GIZLANG_FAULT_CANCELLED)*report=gizlang_fault_text(&call.context,status);if(!status)status=hook(user,&call.context,GIZLANG_THREAD_RESULT);*ran=status?1:2;}
             int32_t leaving=hook(user,&call.context,GIZLANG_THREAD_LEAVE);if(!status)status=leaving;
         }
         gizlang_scheduler_finish(&call.context);
@@ -256,7 +255,7 @@ static int write_arguments(FILE *out,const Gizlang_Context *context,int replay) 
 /* `gizlang: replay: test("replay f", () => { f(5); });`:
  * the faulting call as a test that repeats it, when its arguments were kept
  * and the frame is a named function (a closure or receiver function is not). */
-static void print_replay(const Gizlang_Context *context) {
+static void print_replay(FILE *to,const Gizlang_Context *context) {
     if(!context->traced||!context->arguments)return;
     const char *name=context->trace[0];if(strpbrk(name," ."))return;
     char *call=NULL;size_t size=0;
@@ -270,7 +269,7 @@ static void print_replay(const Gizlang_Context *context) {
     FILE *out=open_memstream(&call,&size);if(!out)return;
     int exact=write_arguments(out,context,1);fclose(out);
 #endif
-    if(exact)fprintf(stderr,"gizlang: replay: test(\"replay %s\", () => { %s(%s); });\n",name,name,call);
+    if(exact)fprintf(to,"gizlang: replay: test(\"replay %s\", () => { %s(%s); });\n",name,name,call);
     free(call);
 }
 /* The source file of a one-file program, which its frames do not name (compiler/llvm.giz frameFile): the CLI that ran it
@@ -297,6 +296,13 @@ static const char *fault_name(int32_t status) {
     default:return "fault";
     }
 }
+/* Task.Fault.name: `R004 assertion failed`, as a report's first line names CODE. */
+void gizlang_fault_named(int32_t *status,Gizlang_Context *context,int64_t code,Gizlang_OwnedSlice *out) {
+    out->address=0;out->length=0;
+    char text[96];int length=snprintf(text,sizeof(text),"R%03lld %s",(long long)code,fault_name((int32_t)code));
+    void *data=gizlang_buffer_allocate(context,(uint64_t)length);if(!data){*status=GIZLANG_FAULT_MEMORY;return;}
+    memcpy(data,text,(size_t)length);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,length};
+}
 static int census_to_stderr(void *user,const char *bytes,size_t n){(void)user;return fwrite(bytes,1,n,stderr)==n;}
 /* After a memory-limit fault's stack, where the memory went (Memory.census): what the process holds, the World's
  * objects by type and the blocks by size, from static storage. Only the first such report prints one: each thread past
@@ -317,28 +323,49 @@ static void print_census(const Gizlang_Context *context){
  *     gizlang: R001 index out of bounds
  *         at inner (a.giz:7) (xs = [1, 2, 3], i = 5)
  *         at main (a.giz:12) */
-void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
-    if(context->traced<=0)return;
-    fflush(stdout);
+static void write_report(FILE *out,const Gizlang_Context *context,int32_t status) {
     if(gizlang_thrown_length>=0){
         const int kept=gizlang_thrown_length<GIZLANG_THROWN_BYTES?(int)gizlang_thrown_length:GIZLANG_THROWN_BYTES;
-        fprintf(stderr,"gizlang: R%03d thrown %.*s%s\n",status,kept,gizlang_thrown_text,gizlang_thrown_length>kept?"...":"");
-        gizlang_thrown_length=-1;
-    } else fprintf(stderr,"gizlang: R%03d %s\n",status,fault_name(status));
+        const char *more=gizlang_thrown_length>kept?"...":"";
+        /* A failed assert gives its source text (compiler/llvm.giz), a throw its string. */
+        if(gizlang_thrown_kind==GIZLANG_THROWN_ASSERT)fprintf(out,"gizlang: R%03d %s: %.*s%s\n",status,fault_name(status),kept,gizlang_thrown_text,more);
+        else fprintf(out,"gizlang: R%03d thrown %.*s%s\n",status,kept,gizlang_thrown_text,more);
+        gizlang_thrown_length=-1;gizlang_thrown_kind=0;
+    } else fprintf(out,"gizlang: R%03d %s\n",status,fault_name(status));
     int64_t shown=context->traced<GIZLANG_TRACE?context->traced:GIZLANG_TRACE;
     for(int64_t i=0;i<shown;i++){
         const char *file=context->trace[i]+strlen(context->trace[i])+1;
         if(!*file&&source_name)file=source_name;
-        fprintf(stderr,"    at %s",context->trace[i]);
-        if(*file&&context->lines[i]>0)fprintf(stderr," (%s:%lld)",file,(long long)context->lines[i]);
-        else if(*file)fprintf(stderr," (%s)",file);
-        else if(context->lines[i]>0)fprintf(stderr," (line %lld)",(long long)context->lines[i]);
-        if(i==0&&context->arguments){fputs(" (",stderr);write_arguments(stderr,context,0);fputc(')',stderr);}
-        fputc('\n',stderr);
+        fprintf(out,"    at %s",context->trace[i]);
+        if(*file&&context->lines[i]>0)fprintf(out," (%s:%lld)",file,(long long)context->lines[i]);
+        else if(*file)fprintf(out," (%s)",file);
+        else if(context->lines[i]>0)fprintf(out," (line %lld)",(long long)context->lines[i]);
+        if(i==0&&context->arguments){fputs(" (",out);write_arguments(out,context,0);fputc(')',out);}
+        fputc('\n',out);
     }
-    if(context->traced>shown)fprintf(stderr,"    ... %lld more\n",(long long)(context->traced-shown));
-    print_replay(context);
+    if(context->traced>shown)fprintf(out,"    ... %lld more\n",(long long)(context->traced-shown));
+    print_replay(out,context);
+}
+void gizlang_fault_report(const Gizlang_Context *context,int32_t status) {
+    if(context->traced<=0)return;
+    fflush(stdout);write_report(stderr,context,status);
     if(status==GIZLANG_FAULT_MEMORY)print_census(context);
+}
+/* The report of a joined task's or thread's fault as text (malloc'd, NULL when there is no memory): the joiner decides
+ * where it goes (Task.Fault.message). A report printed by the runtime instead was lost in a server's log or not written
+ * at all: a chat request's fault became "Internal error" with no line anywhere (2026-11-02). */
+char *gizlang_fault_text(const Gizlang_Context *context,int32_t status) {
+    char *text=NULL;size_t size=0;
+#ifdef _WIN32
+    FILE *out=tmpfile();if(!out)return NULL;
+    write_report(out,context,status);size=(size_t)ftell(out);rewind(out);
+    text=malloc(size+1);if(text){size=fread(text,1,size,out);text[size]=0;}
+    fclose(out);
+#else
+    FILE *out=open_memstream(&text,&size);if(!out)return NULL;
+    write_report(out,context,status);fclose(out);
+#endif
+    return text;
 }
 void gizlang_profile_if_asked(void);void gizlang_profile_forked(void);
 /* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
