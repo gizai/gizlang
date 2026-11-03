@@ -37,6 +37,10 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Or print source, inspect, or plan. | `projection`, `inspection` |
 | Entry, tool protocol, error names. | `main` |
 
+`doc` validates `@mustUse` on nominal record/union declarations before function bodies check. The checker rejects
+expression statements of these types with `E_MUST_USE`; generic instances read the contract of their template.
+The contract stays in projected documentation and does not change storage, copying or destruction.
+
 ### Markup lowering
 
 1. The lexer scans markup with its tag and children states. A `<` opens a tag only where an
@@ -202,6 +206,9 @@ you read any other module.**
   owns the moves of whole nodes: `copyNode`, `copyAlone`, `becomes` and `clearNode`. A word that
   only one pass uses is a named constant in that pass, such as `FLATTENED` in `runtimecall.giz`.
   A raw offset outside these owners is a defect.
+- Native layout queries use `ir.giz`'s existing `naturalSize`, `naturalAlign` and `naturalOffset`. The checker validates
+  fixed unmanaged fields and contracts, and direct lowering and module-constant folding share `layoutQuery`.
+  Queries remain semantic calls in canonical source; projecting a program never removes a layout contract.
 - The compiler allocates nothing on the heap. It never recurses past fixed depth limits (`E_LIMIT`).
 - For this reason, the compiler has its own small text, JSON, hex and Base64 readers (`text`,
   `json`, `lexer.hexValue`). The SDK readers allocate and grow values, and the workspace does
