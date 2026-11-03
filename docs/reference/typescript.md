@@ -14,7 +14,7 @@ TypeScript meaning on the JavaScript compatibility engine, with the types erased
 statements at the top level of a file run in order as its `main`; such a file has no `function main`.
 
 **Types.** `i64` and `f64` (`number` is `f64`), `u64`, `bool`, `string`, `bytes`, `Vec<T>`
-(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count UTF-16 code units, as in TypeScript; `len(s)` and the
+(`T[]`). A `string` is UTF-8. Its `.length` and its indexes count UTF-16 code units, as in TypeScript; `s.byteLength` and the
 `byte*` members count bytes. The one implicit conversion is an integer
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
@@ -37,7 +37,7 @@ function main(): void {
     const xs = [1, 2];
     const ys = [3];
     const all = [0, ...xs, 9, ...ys];          // join vectors in order: [0].concat(xs).concat([9]).concat(ys)
-    print(`${s.kind === "paid"} ${l2.qty} ${all.length}`);
+    console.log(`${s.kind === "paid"} ${l2.qty} ${all.length}`);
 }
 ```
 A `let` local changes in place at any path: `o.lines[i].qty = 3; o.lines.push(l);`. A
@@ -76,7 +76,7 @@ function main(): void {
     const c = new Counter(1);
     const d = c;
     d.add(2);
-    print(`${c.value}`);   // 3
+    console.log(`${c.value}`);   // 3
 }
 ```
 **Enums** are numbers or strings. `enum Color { Red, Green = 5, Blue }` makes `Color.Blue` 6, and the type `Color` is an
@@ -94,10 +94,15 @@ expected, and where nothing is expected its items have different types (`new Map
 fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
 `const [a, , c] = t;` binds items of a tuple or a Vec.
 
-**`async` and `await`**: an async function runs to its end when it is called. So `Promise<T>` is `T`, and `await e` is
-`e`: `Promise.all(xs)` and `Promise.resolve(x)` are their argument. Concurrent work uses `Task` (`Task.zip`, `Task.thread`).
-`new Promise(resolve => ...)` (and `new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until
-it resolves: `await new Promise(r => setTimeout(r, 100))` waits 100 ms. A call of `reject` throws its reason.
+**`async` and `await`**: as in TypeScript, a call of an async function gives its `Promise<T>` at once, and its body runs
+as a task of its own (gizlang:task `Promise`). The body is suspended where it waits (`await`, `sleep`, I/O), so calls
+made one after another run at once. `await p` suspends the calling task until `p` settles: its value, or its rejection
+thrown. A body that throws rejects its Promise; `Promise<T, E>` (or `: Promise<T> throws E`) names the rejection, and a
+Promise with no rejection is `Promise<T, never>`. A fault in the body is a fault of the awaiter. `Promise.all(ps)` and
+`Promise.resolve(x)` are gizlang:task's `all` and `resolved`. `new Promise(resolve => ...)` (and
+`new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until it resolves:
+`await new Promise(r => setTimeout(r, 100))` waits 100 ms. A call of `reject` rejects it, and an async function that
+returns `new Promise(...)` gives that Promise's value. The body runs at the call up to its first wait, so a call that is never awaited still runs.
 `return f();` in a `void` function is `f(); return;`.
 
 **Timers**: `setTimeout(f, ms)` and `setInterval(f, ms)` give an id for `clearTimeout` and `clearInterval`. A timer runs
@@ -117,13 +122,14 @@ assignment changes it, but a changing method or an element assignment does, as i
 **`as`, `readonly`**: `e as T` is checked, as `e satisfies T` is (there is no unchecked cast). `as const` changes
 nothing, and `readonly` on a field or a type changes nothing: a value is never changed through another name anyway.
 
-**match** reads a union. Write one arm for each case and `{}` for no action. There is no
-default arm. `status.kind === "paid"` (or `!==`) tests one case, and the compiler checks the name.
+**switch** reads a union by its `kind`. Write one `case` for each kind and `{}` for no action. A `switch`
+that covers every kind needs no `default`. `status.kind === "paid"` (or `!==`) tests one case, and the compiler
+checks the name.
 ```typescript gizlang
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
 
 export function paid(status: Status): i64 {
-    match (status) { Status.open() => { return 0; } Status.paid(amount) => { return amount; } }
+    switch (status.kind) { case "open": { return 0; } case "paid": { return status.amount; } }
 }
 ```
 `status.kind === "paid"` also narrows a `const` or parameter, so `r.value` reads the case:
@@ -174,8 +180,8 @@ See [LANGUAGE: Errors](language.md#errors).
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
-A value that may be absent is an `Option<T>` from `gizlang:core` (`Option.some(v)`, `Option.none()`). A call that
-throws, read as a value, is a `Result<T, E>` (`ok` or `err`). `try e` unwraps `ok` or `some`. It returns any other
+A value that may be absent is an `Option<T>` from `gizlang:core`: the value itself, or `undefined`. A call that
+throws, read as a value, is a `Result<T, E>` (`ok` or `err`). `try e` unwraps `ok` or a value. It returns any other
 case from the function. The result type of the function must have that case.
 ```typescript gizlang
 import {Option} from "gizlang:core";
@@ -183,10 +189,10 @@ import {Option} from "gizlang:core";
 type Line = { sku: string; qty: i64; };
 
 function find(id: string): Option<Line> {
-    if (id === "") { return Option.none(); }
-    return Option.some({ sku: id, qty: 1 });
+    if (id === "") { return undefined; }
+    return { sku: id, qty: 1 };
 }
-export function total(id: string): Option<i64> { const o = try find(id); return Option.some(o.qty); }
+export function total(id: string): Option<i64> { const o = try find(id); return o.qty; }
 ```
 Use `opt ?? fallback`, `res.valueOr(fallback)` and `x!`. `x!` faults when
 the value is absent.
@@ -287,7 +293,7 @@ method, with no annotation, and compiles to a direct call.
   `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (its field names), and `parseInt(s, radix)` and
   `parseFloat(s)`, which give an `Option` (`parseInt(s) ?? 0`) where TypeScript gives `NaN`. `console.log` and `${x}`
   print an `Option` as its value or `undefined`.
-- Import the rest by name: `gizlang:text` (`parseI64`, a union `IntegerParse.ok(n)`/`invalid`/`overflow`,
+- Import the rest by name: `gizlang:text` (`parseI64`, a union by `kind`: `"ok"`, `"invalid"`, `"overflow"`,
   `parseF64`, an `Option`, and `fixed(x, digits)`) and `gizlang:math` (`floor`, `round`, `min`, `max`, `pow`, ...).
 
 **Markup** is TSX that compiles to `Html` (`gizlang:html`). It is escaped by default.
@@ -335,13 +341,11 @@ infers both the `x: T` input and the result type from `f(x)`. Generic callback
 parameters can use the same syntax after earlier call arguments establish their
 types. The compiler keeps effect checking and preserves absent/error branches.
 
-**Imported functions are receiver-callable.** An imported free function whose first argument
-accepts the receiver is also a method: `x.f(a)` calls `f(x, a)`, with its signature, effects
-and `mut` rules. A generic callback parameter bounded by a function type
+**Callback parameters.** A generic callback parameter bounded by a function type
 (`F extends (value: T) => bool`) gives a lambda its parameter types, and `F` stays the lambda's
 own closure type.
 
 **Composing fallible results.** `result.mapErr(e => message(e))` converts only
 an error. `result.andThen(x => next(x))` chains another `Result` with the same
 error type. `try parser(input).mapErr(e => explanation(e))` propagates a mapped
-error without a temporary default and a two-arm `match`.
+error without a temporary default and a two-case `switch`.

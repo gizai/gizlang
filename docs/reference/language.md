@@ -21,7 +21,7 @@ read [TYPESCRIPT](typescript.md) first. It shows on one page what you write diff
 7. [SIMD](#simd)
 8. [Standard library](#standard-library)
 9. [Tests](#tests)
-10. [Effects and contracts](#effects-and-contracts)
+10. [Effects and assertions](#effects-and-assertions)
 11. [Not in the language](#not-in-the-language)
 12. [Diagnostics](#diagnostics)
 
@@ -59,10 +59,8 @@ export function main(): i64 { return ANSWER + 2; }
 
 - A record is an immutable value with a fixed layout. `.giz` refuses TypeScript's `readonly` (it would say nothing); a `.ts` file keeps it.
 - A record cannot contain itself by value.
-- Make a record with a literal, `{ x: 1, y: 2 }`, where the expected type is known, or with its type as a
-  constructor, `Point(1, 2)`, which takes every field in declaration order. Both give the same value. Use the
-  literal when a reader needs the field names (more than three fields, or fields of one type); the constructor
-  is for short records and annotations.
+- Make a record with a literal, `{ x: 1, y: 2 }`, where the expected type is known. There is no positional
+  constructor: a record is never built from its fields in declaration order.
 - A field name can be a reserved word, as in TypeScript: `{ type: string; if: bool; }`, `ref.type` and
   `{ type: "doc" }`. A shorthand field or pattern binding (`{ if }`) reads or binds a variable, so a reserved word is
   refused there (`E_NAME`). `type` is not reserved: it starts a declaration only at the start of a statement, so
@@ -72,16 +70,16 @@ export function main(): i64 { return ANSWER + 2; }
 
 - A string field `kind` discriminates the cases of a union.
 - `u.kind === "name"` (or `!==`) tests one case. The compiler checks the name against the union.
-- Make a value with `Shape.circle(1.0)`, or with an object literal that has an expected type.
+- Make a value with an object literal that has an expected type: `{ kind: "circle", radius: 1.0 }`.
 - A generic union gets its type arguments from the expected type or from the matched value:
-  `return Option.some(5);`, `Option.none() => ...`.
+  in a function that returns `Option<i64>`, `return 5;` is the case that holds a value, and `undefined` is the empty case.
 - The cases share storage, as Rust enums do. A union takes the size of its tag and its largest case.
-- A pattern binding of a place that no arm writes borrows its field.
+- A pattern binding of a place that no case writes borrows its field.
 
 ### Private fields
 
 A field with the name `_name` belongs to the folder of the module that declares its type. The
-modules of that folder can read the field, make a value with it and bind it in a match. Modules
+modules of that folder can read the field, make a value with it and narrow it in a `switch`. Modules
 of other folders and other packages cannot. Thus a module, or a folder of modules, can give out
 values (capabilities, handles, validated data) that only its own functions can make.
 A spread (`{ ...x }`) copies every field of `x`, private fields too, from any folder: the copy is
@@ -147,8 +145,9 @@ module reaches it only through a function of its module (`E_MODULE`). The state 
 
 ### Async functions
 
-`async function f(): Promise<T>` and `async (x) => ...` run to their end when they are called: `Promise<T>` is `T`
-and `await e` is `e`. Concurrent work uses gizlang:task.
+A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang:task's `Promise<T, never>` at once,
+and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
+thrown ([TypeScript](typescript.md)).
 
 ### Functions
 
@@ -395,21 +394,21 @@ different device types do not implicitly convert. Device-specific barriers and s
   `for (init; condition; update)`.
 - `return`, `break` and `continue`. `break` and `continue` apply to the innermost loop of the
   same function. Owned locals bound after the start of the loop are released on the way out.
-- The exhaustive statement `match (value) { ... }`:
+- The exhaustive statement `switch (value.kind) { ... }` narrows a union by its `kind`:
 
 ```typescript gizlang
 type Shape = | { kind: "circle"; radius: f64; } | { kind: "square"; side: f64; };
 
 export function area(shape: Shape): f64 {
-    match (shape) {
-        Shape.circle(radius) => { return 3.0 * radius * radius; }
-        Shape.square(side) => { return side * side; }
+    switch (shape.kind) {
+        case "circle": { return 3.0 * shape.radius * shape.radius; }
+        case "square": { return shape.side * shape.side; }
     }
 }
 ```
 
-Each arm covers one case, one time, and binds its whole payload. Name a union from a
-namespace import through the namespace: `Text.IntegerParse.ok(n)`.
+Each `case` covers one kind, one time. A `switch` that covers every kind needs no `default` and no
+`return` after it. A kind that no `case` covers is `E_MATCH`.
 
 ### Closures and function values
 
@@ -555,7 +554,7 @@ function describe(n: i64): string {
 }
 ```
 
-- `throw e;` is `return Result.err(e);` in a function that throws. In a `try` block it leaves the block.
+- `throw e;` in a function that throws makes the call fail with `e`. In a `try` block it leaves the block.
 - `try { ... } catch (e) { ... }` runs the handler when a call that throws, or a `throw`, fails in the block. `e` is
   the failure; its type is that of the first failure of the block, or the one written (`catch (e: string)`), and
   every other failure of the block has it (`E_TYPE`). `break` and `continue` in the block leave the loop around it.
@@ -572,8 +571,8 @@ function describe(n: i64): string {
 - A call that throws is the `Result` itself where a `Result` is expected:
   - a typed `const` (`const r: Result<i64, string> = half(n)`), an argument (a generic `Result<T, E>` one too), or a
     `return` of a function that returns a `Result`;
-  - a `match` subject whose arms are the cases of `Result`, the operand of `try`, and `f().kind === "err"`;
-  - an untyped `const r = half(n)` that the rest of its block reads as a `Result` (`match (r)`, `r.isOk()`, `r.kind`,
+  - a `switch` subject whose cases are the cases of `Result`, the operand of `try`, and `f().kind === "err"`;
+  - an untyped `const r = half(n)` that the rest of its block reads as a `Result` (`switch (r.kind)`, `r.isOk()`, `r.kind`,
     or `return r;` in a function that returns a `Result`), or as `try r`, `r!` or `r.unwrap()` where the value is not
     an `Option`;
   - the value of a lambda whose result type its `return`s give: a lambda cannot throw (`Task.spawn(() => read())`).
@@ -584,15 +583,16 @@ function describe(n: i64): string {
 - A `Fault` (`gizlang:task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
   `try Task.join(t)` of a task whose value is a `Result<T, E>` is `T`, and the task's failure goes on to the caller.
-  So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`match (r)`, `r.isOk()`), it is
+  So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`switch (r.kind)`, `r.isOk()`), it is
   the join's, whose `err` is the `Fault`. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
   whether the task ended without a fault, and `Task.join(t).unwrap()` is its value.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
   thread, and a replay line). A `Fault` that nothing catches is reported with its message, as a thrown `Error` is. A
   thread's fault that nothing joined is printed when its spawner ends.
-- `void f();` runs the call and drops its value, as in TypeScript. A failure of a call that throws is dropped too:
-  `void sys.remove(path);` ignores a file that is not there.
+- `void f();` runs the call and drops its value, as in TypeScript. A failure of a call that throws is not dropped:
+  it goes on to the caller, as in TypeScript. To ignore it, write `try { f(); } catch {}`:
+  `try { sys.remove(path); } catch {}` ignores a file that is not there.
 
 A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gizlang:core`, is a value as any other.
 `try e` unwraps that first case. Any other case of `e` returns from the function. It becomes the case with the same
@@ -602,18 +602,17 @@ name in the declared result type. That case must have the same payload types.
 import {Option} from "gizlang:core";
 
 function first(v: Vec<i64>): Option<i64> {
-    if (v.length === 0) { return Option.none(); }
-    return Option.some(v[0]);
+    if (v.length === 0) { return undefined; }
+    return v[0];
 }
 export function firstTimes100(v: Vec<i64>): Option<i64> {
-    const q = try first(v);               // returns Option.none() when v is empty
-    return Option.some(q * 100);
+    const q = try first(v);               // returns undefined when v is empty
+    return q * 100;
 }
 ```
 
 - Error unions widen by case name. `try` on `| {kind: "ok"; ...} | {kind: "empty"}` works in
   a function that returns `| {kind: "ok"; ...} | {kind: "empty"} | {kind: "range"; ...}`.
-- The early return runs `ensures`, as every return does. Contracts cannot contain `try`.
 - Faults (overflow, bounds, `assert`) are not values. They stop the call. Refer to
   [Diagnostics](#diagnostics).
 
@@ -621,11 +620,11 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 | Type | Meaning |
 | --- | --- |
-| `i64`, `u64` | Checked integers. Overflow, division by zero and out-of-range shifts fail. `wrapping_add`, `wrapping_sub` and `wrapping_mul` are modular. |
+| `i64`, `u64` | Checked integers. Overflow, division by zero and out-of-range shifts fail. `wrappingAdd`, `wrappingSub` and `wrappingMul` are modular. |
 | `f64` (`number`) | Strict IEEE double. There is no fast-math. |
 | `i8` to `i32`, `u8` to `u32`, `f32` | Storage widths for record fields, union fields and Vec elements. A `Ref` can hold records of them. `Ref<u8>` alone is an error. A read widens to `i64`, `u64` or `f64`. A write that does not fit fails (R003, as for a byte of `bytes`). An `f32` write rounds. Locals, parameters and results are 64-bit. The exception is a native function, which uses its C types ([C and C++](../guides/c-cpp.md#types)). |
 | `bool` (`boolean`) | True or false. |
-| `string` | Valid UTF-8. `len` and indexes count **bytes**. An indexed byte is a `u64`. Literal escapes are `\n \r \t \b \f \" \' \\ \/`, `\uHHHH` (a surrogate pair gives one scalar), `\u{H...}` (one to six hex digits, up to U+10FFFF) and `\xHH` (U+00HH, as in TypeScript). `\'` is only in a `'...'` literal. Any other escape is `E_LITERAL`. |
+| `string` | Valid UTF-8. `.length`, indexes and `slice` count UTF-16 code units, as in TypeScript; `.byteLength` and the `byte*` members count bytes ([Built-in functions](#built-in-functions)). Literal escapes are `\n \r \t \b \f \" \' \\ \/`, `\uHHHH` (a surrogate pair gives one scalar), `\u{H...}` (one to six hex digits, up to U+10FFFF) and `\xHH` (U+00HH, as in TypeScript). `\'` is only in a `'...'` literal. Any other escape is `E_LITERAL`. |
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
 | `Vec<T>` (`T[]`) | An immutable vector value. `push` returns the longer vector. `map` allocates one time. `v.map<T>(callback)` selects the element storage explicitly: callback values widen as usual, then each write checks the integer range or rounds to `f32`. Without a type argument, the value type of the callback sets the elements. |
 | `View<T>`, `MutableView<T>` | Numeric borrows, for parameters only. They never escape. Mutable views cannot be aliases. A local `Vec<T>` lends its cells to one for a call; a `MutableView` takes a `let` local only. |
@@ -643,22 +642,22 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 | Built-in | Meaning |
 | --- | --- |
-| `len(x)`, `x.length` | The elements of bytes, a Vec or a view. For a string, `len(s)` is its bytes and `s.length` its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). |
+| `x.length` | The elements of bytes, a Vec or a view. For a string, `s.length` is its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). Its bytes are `s.byteLength`. |
 | `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x, from)`, `s.byteLastIndexOf(x)` | A string's UTF-8 bytes: their count, byte i (a `u64`), the text of bytes a to b (R001 for a split character), the byte offset of x. |
-| `slice(x, start, end)`, `x.slice(start, end)` | A copy of the bytes or elements `start..end`, as TypeScript reads the range: a negative index counts from the end, and each is clamped to the length (`[1, 2].slice(1, 9)` is `[2]`). R001 for a split UTF-8 character. |
+| `x.slice(start, end)` | A copy of the bytes or elements `start..end`, as TypeScript reads the range: a negative index counts from the end, and each is clamped to the length (`[1, 2].slice(1, 9)` is `[2]`). R001 for a split UTF-8 character. |
 | `push(v, x)` | `v` with `x` added at the end. For bytes, `x` is a `u64` byte (R003 above 255), or a SIMD value of at most 512 bits whose lanes go on as little-endian bytes in one step (`out.push(u8x8(u32x2([lo, hi])))`). |
 | `filled(n, x)` | A new Vec of `n` copies of a scalar `x` (R001 for `n < 0`), set as one block fill. Where `bytes` are expected, it gives `n` copies of the byte `x`: `let out: bytes = filled(n, 0u)`, then write by index, as C writes a buffer. A zero `x` costs only the pages that the program uses. |
-| `with_capacity(n, x)` | An empty Vec of the type of `x` with room for `n` cells (`x` only names the type, so it may be a string or a record) (R001 for `n < 0`): `n` pushes, or appends of `n` cells in all, never grow it. Where a narrower Vec is expected, it gives that Vec: `let codes: Vec<u32> = with_capacity(n, 0u)`; where bytes are expected, bytes with room for `n`: `let out: bytes = with_capacity(n, 0u)`. |
-| `v.length = k` | `v` (a Vec or bytes) cut to its first `k` cells, as TypeScript shortens an array (R001 unless `0 <= k <= v.length`: a Vec has no holes). A local or a field that no one else shares keeps its buffer and capacity, so a bound reserved with `with_capacity` is shortened without a copy; a shared one gets a copy of the cells it keeps. |
+| `withCapacity(n, x)` | An empty Vec of the type of `x` with room for `n` cells (`x` only names the type, so it may be a string or a record) (R001 for `n < 0`): `n` pushes, or appends of `n` cells in all, never grow it. Where a narrower Vec is expected, it gives that Vec: `let codes: Vec<u32> = withCapacity(n, 0u)`; where bytes are expected, bytes with room for `n`: `let out: bytes = withCapacity(n, 0u)`. |
+| `v.length = k` | `v` (a Vec or bytes) cut to its first `k` cells, as TypeScript shortens an array (R001 unless `0 <= k <= v.length`: a Vec has no holes). A local or a field that no one else shares keeps its buffer and capacity, so a bound reserved with `withCapacity` is shortened without a copy; a shared one gets a copy of the cells it keeps. |
 | `a + b`, `a += b` on Vecs | A Vec of the cells of `a` then of `b`, for a Vec whose cells hold no buffer (numbers, bools, records of them). One memcpy of `b`; `a += b` on a local or a field appends in place when no one shares `a`. A list literal on the right takes the type of `a`. |
-| `mul_high(a, b)` | The high 64 bits of the 128-bit product of two `u64` values. With `wrapping_mul`, this gives the whole product. |
-| `f64_bits(x)`, `f64_from_bits(u)` | The IEEE bits of an `f64` as a `u64`, and back. |
-| `f32_bits(x)`, `f32_from_bits(u)` | `x` rounded to `f32` (as an `f32` field stores it), as its 32 bits in a `u64`, and back. R003 if `u` has more than 32 bits. |
-| `trailing_zeros(u)`, `leading_zeros(u)`, `count_ones(u)` | The bit counts of a `u64`, as `i64`. 0 has 64 zeros. |
+| `mulHigh(a, b)` | The high 64 bits of the 128-bit product of two `u64` values. With `wrappingMul`, this gives the whole product. |
+| `f64Bits(x)`, `f64FromBits(u)` | The IEEE bits of an `f64` as a `u64`, and back. |
+| `f32Bits(x)`, `f32FromBits(u)` | `x` rounded to `f32` (as an `f32` field stores it), as its 32 bits in a `u64`, and back. R003 if `u` has more than 32 bits. |
+| `trailingZeros(u)`, `leadingZeros(u)`, `countOnes(u)` | The bit counts of a `u64`, as `i64`. 0 has 64 zeros. |
 | `===`, `<`, ... on strings and bytes | Bytewise comparison. For strings, this is code point order. |
 | `string(x)` | Valid UTF-8 bytes as a string (R003 otherwise), or a number or bool as text. An `f64` gives the text of JavaScript `String(x)`: the shortest digits that read back exactly (`0.1`, `1e+21`, `1e-7`, `NaN`, `Infinity`). |
-| `print(text)` | Writes `text` and a newline to the console. The effect is `console`. |
-| `printError(text)` | As `print`, on standard error. `console.error` and `console.warn` call it. |
+| `console.log(text)` | Writes `text` and a newline to the console. The effect is `console`. |
+| `console.error(text)` | As `console.log`, on standard error. `console.warn` writes there too. |
 
 ### Conversions and equality
 
@@ -707,10 +706,10 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `select(mask, a, b)`, `any(m)`, `all(m)`, `bitmask(m)` | The lane of `a` where the mask lane is not zero, else the lane of `b`. Whether some or all lanes are not zero. The top bit of each lane as a `u64`, with lane 0 lowest. |
 | `shuffle(a, [k, ...])`, `shuffle(a, b, [k, ...])` | The lanes at constant indexes of `a`, then of `b`. The result has as many lanes as indexes. |
 | `lookup(table, i)` | For a table of any lanes of any type, its lane at each lane of `i` modulo its lane count, with as many lanes as `i`. One instruction: a `u8x16` table with any index `pshufb` or NEON `tbl`; a table that fills one register and is as wide as the index `vpermb` (`u8x64`, AVX-512 VBMI, else lane by lane, so prefer 32 lanes there), `vpermw` (`u16x32`), `vpermps` (`f32x16`, a 4-bit codebook) or `vpermd`. Two `u16x32` tables of f16 bits and a `select` make a 64-entry codebook. |
-| `reduce_add`, `reduce_min`, `reduce_max` | One lane value. A float sum can add in any order. |
-| `aes_round(state, key)`, `aes_round_last(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang:machine` is true. |
-| `min`, `max`, `abs`, `fma`, `saturating_add`, `saturating_sub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
-| `len`, `sqrt`, `wrapping_add/sub/mul`, `mul_high`, `trailing_zeros`, `leading_zeros`, `count_ones` | The scalar built-ins, lane by lane. `len` is the lane count. |
+| `reduceAdd`, `reduceMin`, `reduceMax` | One lane value. A float sum can add in any order. |
+| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang:machine` is true. |
+| `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
+| `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). It never faults, also past the end. True. |
 
 ```typescript gizlang
@@ -719,7 +718,7 @@ function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
     let i = 0;
     while (i + 32 <= text.length) {
         const v = u8x32(text, i);
-        count += count_ones(bitmask((v >= 48u) & (v <= 57u)));
+        count += countOnes(bitmask((v >= 48u) & (v <= 57u)));
         i += 32;
     }
     while (i < text.length) { if (text[i] >= 48u && text[i] <= 57u) { count += 1; } i += 1; }
@@ -776,7 +775,7 @@ Functions:
 | Function | Meaning |
 | --- | --- |
 | `join(parts, sep)` | Joins strings. |
-| `parseI64` | A union: `IntegerParse.ok(n)`, `invalid` or `overflow`. |
+| `parseI64` | A union by `kind`: `"ok"` (with `value`), `"invalid"` or `"overflow"` (each with `offset`). |
 | `parseF64` | An `Option`. |
 | `decimalPrefix(data, start, end)` | The number at a byte range, read one time with eight digits for each step. Gives its value, its end, and whether it is valid number text or strict JSON. `parseF64`, `csv` and `json` share it. |
 | `readU16LE`/`BE`, `readU32…`, `readU64…`, `readF32…`, `readF64…` | Binary fields at an offset, unsigned. |
@@ -1484,8 +1483,8 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   connection runs in its first read.
 - To select streamed request bodies, use `serveStreamed(listener, handler, onHead)`
   (`serveReadyStreamed`, `Tls.serveStreamed` for the other two). The hook receives a `Request` with an
-  empty body. Return `Option.none()` to use the complete-request handler. Return
-  `Option.some(render)` to handle the request through a borrowed `Exchange`. The loop
+  empty body. Return `undefined` to use the complete-request handler. Return
+  `render` to handle the request through a borrowed `Exchange`. The loop
   does not collect its body before it calls `render`.
 - In that exchange, `next()` reads one body piece. `whole()` reads at most `MOST_BODY`
   bytes. `acceptBody()` sends `100 Continue` after admission. Use `respond`, `write`,
@@ -1614,7 +1613,7 @@ loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015
 ### `gizlang:collections`
 
 Every program has `gizlang:core`, `gizlang:collections` and `gizlang:text` without an import: their
-free functions are methods of their first argument (`v.filter(f)`), as TypeScript's built-ins are. A
+receiver functions are methods of their receiver (`v.filter(f)`), as TypeScript's built-ins are. A
 callback parameter is bounded by its function type (`F extends (value: T) => bool`), so an arrow
 function needs no annotation and the call is direct.
 
@@ -1656,7 +1655,7 @@ import {newPageDirectory} from "gizlang:collections";
 function main(): void {
     let pages = newPageDirectory<Vec<i64>>();
     pages.append([1])!;
-    print(`${pages.count()}`);
+    console.log(`${pages.count()}`);
 }
 ```
 
@@ -1760,15 +1759,16 @@ task that it spawns. The call runs fully in that generation: its callees are of 
 generation, so one call never mixes old and new code. The loop of `main` keeps the code that
 it started with.
 
-## Effects and contracts
+## Effects and assertions
 
 ```typescript gizlang
-function increment(x: i64): i64
-requires x < 100
-ensures result > x
-effects {fail}
-{ return x + 1; }
+function increment(x: i64): i64 {
+    assert(x < 100);
+    return x + 1;
+}
 ```
+
+Use `assert` for a condition that must hold. It is the only contract form: a failed `assert` is R004.
 
 ### Effects
 
@@ -1781,7 +1781,7 @@ effects {fail}
 | `io` | Tasks, time, files and the network. |
 
 - An effect row can also contain the rows of callable parameters: `effects {f, fail}`.
-- A process `main` holds the console. The compiler and library calls do not. A `print` there
+- A process `main` holds the console. The compiler and library calls do not. A `console.log` there
   is fault R006.
 - The compiler infers effects over the call graph.
 - A declared row is an upper limit that callers depend on. The same is true for the row of
@@ -1791,12 +1791,6 @@ effects {fail}
   implementations of that method in the program, not every effect. Thus a `Task.thread` or
   `parallel` body can call such a method when its implementations are pure.
 - A `Task.parallel` body can only fail. What it calls through values must declare a maximum of `{fail}`.
-
-### Contracts
-
-- `requires` and `ensures` run at run time. They can only fail. They cannot read or write
-  managed state, and they cannot print.
-- `result` names the return value. It is available only in `ensures`.
 
 ## Not in the language
 
@@ -1821,7 +1815,7 @@ FILE:LINE:COLUMN: error CODE in DECLARATION: meaning
 ```
 
 The output also gives the reason when it is known (expected and actual types, argument
-counts, a case that a match does not cover), the source line with a caret, and a hint for a
+counts, a case that a switch does not cover), the source line with a caret, and a hint for a
 probable name or a TypeScript habit.
 
 A module of a package is checked in its package. A module of the SDK (`sdk/format/html.giz`) is checked in the SDK,
@@ -1860,12 +1854,11 @@ to this table.
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
 | `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
 | `E_MUST_USE` | An expression statement drops a record or union marked `@mustUse`. | Bind, return or pass the value to a consumer. |
-| `E_ESCAPE` | A closure captures a view or a mutable local it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
+| `E_ESCAPE` | A closure captures a view or a `mut` parameter, which it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
 | `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. |
 | `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
-| `E_CONTRACT_EFFECT` | A `requires` or `ensures` has effects. | A contract may only compute and fail: move the call into the body. |
 | `E_RETURN` | A path does not return, or returns the wrong kind of value. | Return on every path, with the declared type. |
-| `E_MATCH` | A match does not have exactly one arm for each case. | Add the missing case, or remove the repeated one. |
+| `E_MATCH` | A `switch` does not have exactly one `case` for each kind of its union. | Add the missing case, or remove the repeated one. |
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly. | Check the name and the receiver type: `export function Type.name(self: Type, ...)`. |
 | `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang:http`). |
@@ -1932,12 +1925,11 @@ large 1000 bytes 266240000 kept 0
 | R001 | Index out of bounds. |
 | R002 | Division by zero. |
 | R003 | Integer overflow or conversion. |
-| R004 | `requires` or `assert` (the report names the condition: `R004 assertion failed: n >= 0`). |
+| R004 | `assert` (the report names the condition: `R004 assertion failed: n >= 0`). |
 | R005 | Shift. |
 | R006 | Console. |
-| R007 | `ensures`. |
 | R009 | Stack exhausted: recursion into the last 256 KiB of the stack of a thread or task. |
-| R010 | No variant matched: a `match` reached no arm, or a live call found no code for its declaration (a generation removed it). |
+| R010 | No variant matched: a `switch` reached no case, or a live call found no code for its declaration (a generation removed it). |
 | R011 | Memory limit (`GIZLANG_MEMORY_LIMIT` bytes, default 80% of the machine's memory). |
 | R012 | Task cancelled. |
 | R013 | Deadlock: a task waits for something that nothing can cause. |
@@ -1948,7 +1940,4 @@ Imported `find` and `sumBy` on a `Vec<T>` also permit `v.find(x => ...)`
 and `v.sumBy(x => ...)`: the lambda parameter has type `T`. Receiver spelling
 is an ordinary SDK call, not another collection representation.
 
-Uniform call syntax: when `x.f(args)` finds no receiver function or function-valued field, a free function in scope or an
-ambient builtin named `f` is called with `x` as its first argument: `values.toSorted(before)` is `toSorted(values, before)`,
-`text.slice(1, 3)` is `slice(text, 1, 3)`. The function's own signature, effect row and `mut` rules decide whether the call
-is valid. `Math.f(x)` is the builtin `f(x)` unless a namespace named `Math` has the member.
+`Math.f(x)` is the builtin `f(x)` unless a namespace named `Math` has the member.

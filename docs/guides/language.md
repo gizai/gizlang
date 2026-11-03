@@ -276,13 +276,13 @@ function main(): void {
     const ready: bool = true;
     const name: string = "Gizlang";
     const raw: bytes = b"GIZ";
-    print(string(count / 2));
-    print(string(f64(count) * ratio));
-    print(string(big));
-    print(string(ready));
-    print(name + " has " + string(name.length) + " bytes");
-    print(string(raw.length));
-    print(string("한글".length));
+    console.log(string(count / 2));
+    console.log(string(f64(count) * ratio));
+    console.log(string(big));
+    console.log(string(ready));
+    console.log(name + " has " + string(name.length) + " characters");
+    console.log(string(raw.length));
+    console.log(string("한글".length) + " " + string("한글".byteLength));
 }
 ```
 
@@ -291,9 +291,9 @@ function main(): void {
 3.5
 18446744073709551615
 true
-Gizlang has 7 bytes
+Gizlang has 7 characters
 3
-6
+2 6
 ```
 
 | Type | Meaning |
@@ -301,7 +301,7 @@ Gizlang has 7 bytes
 | `i64`, `u64` | Checked 64-bit integers. Write a `u64` literal with the suffix `u`. |
 | `f64` | A 64-bit IEEE float. `number` is the same type. |
 | `bool` | `true` or `false`. `boolean` is the same type. |
-| `string` | UTF-8 text. `.length` and indexes count bytes, not characters. |
+| `string` | UTF-8 text. `.length` and indexes count UTF-16 code units, as in TypeScript; `.byteLength` and the `byte*` members count bytes. |
 | `bytes` | Immutable bytes. Write a literal as `b"..."`. |
 
 - Integer `/` truncates.
@@ -313,7 +313,7 @@ function double(x: i64): i64 {
     return x * 2;
 }
 function main(): void {
-    print(string(double(9223372036854775807)));
+    console.log(string(double(9223372036854775807)));
 }
 ```
 
@@ -340,7 +340,7 @@ function main(): void {
     let words: Vec<string> = [];
     words.push(greeting);
     words.push("there");
-    print(string(total) + " " + string(words.length));
+    console.log(string(total) + " " + string(words.length));
 }
 ```
 
@@ -356,7 +356,7 @@ function main(): void {
 function main(): void {
     const total = 1;
     total = 2;
-    print(string(total));
+    console.log(string(total));
 }
 ```
 
@@ -377,7 +377,7 @@ function main(): void {
     const total = 1;
     if (total > 0) {
         const total = 5;
-        print(string(total));
+        console.log(string(total));
     }
 }
 ```
@@ -406,16 +406,16 @@ function makeAdder(n: i64): (x: i64) => i64 {
 function main(): void {
     const addTen = makeAdder(10);
     const double = (x: i64): i64 => { return x * 2; };
-    print(string(add(2, 3)));
-    print(string(apply(addTen, 5)));
-    print(string(apply(double, 5)));
+    console.log(string(add(2, 3)));
+    console.log(string(apply(addTen, 5)));
+    console.log(string(apply(double, 5)));
     const steps: Vec<(x: i64) => i64> = [addTen, double];
     let value = 1;
     for (const step of steps) {
         value = step(value);
     }
-    print(string(value));
-    print(string([1, 2, 3].map(double).length));
+    console.log(string(value));
+    console.log(string([1, 2, 3].map(double).length));
 }
 ```
 
@@ -430,20 +430,21 @@ function main(): void {
 - Declare a function with `function name(param: Type): Result`.
 - An arrow function `(x: T): R => { ... }` is a closure.
 - A function type `(x: T) => R` is a value type. A parameter, a result, a field or a `Vec` element can have it.
-- A closure copies the values that it captures. It cannot capture a `let` local:
+- A closure captures a `const` by value. A `let` that it names is shared: the closure and the code around it see each
+  other's changes, as in TypeScript.
 
 ```typescript gizlang
 function main(): void {
     let count = 0;
-    const next = (): i64 => { return count + 1; };
-    print(string(next()));
+    const next = (): void => { count += 1; };
+    next();
+    next();
+    console.log(string(count));
 }
 ```
 
 ```text
-capture.giz:3:38: error E_ESCAPE in main: a closure cannot capture a mutable local or a view `count`: bind a const copy before the closure (const copy = count;) and use that
-        const next = (): i64 => { return count + 1; };
-                                         ^^^^^
+2
 ```
 
 ## Records and unions
@@ -464,9 +465,9 @@ function moveRight(p: mut Point, dx: i64): void {
 }
 
 function area(shape: Shape): f64 {
-    match (shape) {
-        Shape.circle(radius) => { return 3.14159 * radius * radius; }
-        Shape.rect(width, height) => { return width * height; }
+    switch (shape.kind) {
+        case "circle": { return 3.14159 * shape.radius * shape.radius; }
+        case "rect": { return shape.width * shape.height; }
     }
 }
 
@@ -477,14 +478,14 @@ function main(): void {
     moveRight(b, 5);
     const c = a + b;
     const d = { ...c, y: 0 };
-    print(string(a.x) + " " + string(b.x) + " " + string(c.x) + "," + string(c.y) + " " + string(d.y));
+    console.log(string(a.x) + " " + string(b.x) + " " + string(c.x) + "," + string(c.y) + " " + string(d.y));
     const same: Point = { x: 1, y: 2 };
-    print(string(a === same));
-    const shapes: Vec<Shape> = [Shape.circle(1.0), { kind: "rect", width: 2.0, height: 3.0 }];
+    console.log(string(a === same));
+    const shapes: Vec<Shape> = [{ kind: "circle", radius: 1.0 }, { kind: "rect", width: 2.0, height: 3.0 }];
     for (const s of shapes) {
-        print(string(area(s)));
+        console.log(string(area(s)));
     }
-    print(string(shapes[1].kind === "rect"));
+    console.log(string(shapes[1].kind === "rect"));
 }
 ```
 
@@ -503,7 +504,7 @@ true
 - An operator on a record is its method of that name: `a + b` is `a.add(b)`. The others are `- * /` (sub, mul,
   div), `< <= > >=` (lt, le, gt, ge) and unary `-` (neg).
 - `{ ...c, y: 0 }` copies `c` and replaces one field. The spread source must be a name, a field or an element, not a call.
-- A union is a set of cases. The string field `kind` names the case. Make a case with `Shape.circle(1.0)` or with an object literal that has an expected type.
+- A union is a set of cases. The string field `kind` names the case. Make a case with an object literal that has an expected type, such as `{ kind: "circle", radius: 1.0 }`.
 - `===` compares records by their fields.
 - A `class` is an object with methods, as in TypeScript. There is no inheritance ([classes](../reference/typescript.md)).
 
@@ -538,11 +539,11 @@ function main(): void {
     const t: Team = { name: "core", size: 4 };
     const all: Vec<Named> = [u, t];
     for (const n of all) {
-        print(n.label());
+        console.log(n.label());
     }
-    print(shout(t));
+    console.log(shout(t));
     const b: Box<string> = { value: "boxed" };
-    print(b.value);
+    console.log(b.value);
 }
 ```
 
@@ -567,22 +568,22 @@ function main(): void {
     const big = nums.filter(n => n > 2);
     const total = nums.reduce((acc, n) => acc + n, 0);
     const order = nums.toSorted((a, b) => a - b);
-    print(`${big.length} ${total} ${order[0]}`);
-    print(`${nums.findIndex(n => n === 8)} ${nums.includes(3)} ${nums.at(-1) ?? 0}`);
-    print(string(nums.slice(1, 3).length));
+    console.log(`${big.length} ${total} ${order[0]}`);
+    console.log(`${nums.findIndex(n => n === 8)} ${nums.includes(3)} ${nums.at(-1) ?? 0}`);
+    console.log(string(nums.slice(1, 3).length));
 
     const words = "the cat saw the dog".split(" ");
     const counts = new Map<string, i64>();
     for (const w of words) {
         counts.merge(w, 1, (a, b) => a + b);
     }
-    print(`${counts.get("the") ?? 0} ${counts.get("cow") ?? 0}`);
-    print(counts.keys().join(","));
+    console.log(`${counts.get("the") ?? 0} ${counts.get("cow") ?? 0}`);
+    console.log(counts.keys().join(","));
 
     const seen = new Set<string>();
     seen.add("a");
     seen.add("a");
-    print(`${seen.size} ${seen.has("a")}`);
+    console.log(`${seen.size} ${seen.has("a")}`);
 }
 ```
 
@@ -624,7 +625,7 @@ function main(): void {
         }
         line = line + label(i) + " ";
     }
-    print(line);
+    console.log(line);
     let n = 27;
     let steps = 0;
     while (n !== 1) {
@@ -638,7 +639,7 @@ function main(): void {
             break;
         }
     }
-    print("steps: " + string(steps));
+    console.log("steps: " + string(steps));
 }
 ```
 
@@ -650,25 +651,26 @@ steps: 111
 - `if`, `else if`, `while`, `break` and `continue` work as in TypeScript.
 - `for (const i of range(lo, hi))` counts from `lo` to `hi - 1`.
 - `for (const x of v)` reads each element of a `Vec`.
-- `match` reads a union. Refer to [Records and unions](#records-and-unions).
-- `c ? a : b` and `switch` work as in TypeScript. Use `match` for a union: the compiler checks that it names every case.
+- `switch (x.kind)` reads a union. Refer to [Records and unions](#records-and-unions).
+- `c ? a : b` and `switch` work as in TypeScript. Use `switch` on the `kind` of a union: the compiler checks that it names every case.
 
 ## Errors: throws, try and Option
 
 ```typescript gizlang
 import {Option} from "gizlang:core";
-import {parseI64, IntegerParse} from "gizlang:text";
+import {parseI64} from "gizlang:text";
 
 function parseAge(text: string): i64 throws string {
-    match (parseI64(text)) {
-        IntegerParse.ok(n) => {
-            if (n < 0) {
+    const r = parseI64(text);
+    switch (r.kind) {
+        case "ok": {
+            if (r.value < 0) {
                 throw "negative: " + text;
             }
-            return n;
+            return r.value;
         }
-        IntegerParse.invalid(at) => { throw "not a number: " + text; }
-        IntegerParse.overflow(at) => { throw "too large: " + text; }
+        case "invalid": { throw "not a number: " + text; }
+        case "overflow": { throw "too large: " + text; }
     }
 }
 
@@ -679,24 +681,24 @@ function ageNextYear(text: string): i64 throws string {
 function firstLong(words: Vec<string>): Option<string> {
     for (const w of words) {
         if (w.length > 3) {
-            return Option.some(w);
+            return w;
         }
     }
-    return Option.none();
+    return undefined;
 }
 
 function main(): void {
     for (const input of ["41", "-2", "abc"]) {
         try {
-            print("next year: " + string(ageNextYear(input)));
+            console.log("next year: " + string(ageNextYear(input)));
         } catch (e) {
-            print("error: " + e);
+            console.log("error: " + e);
         }
     }
-    print(string(ageNextYear("x").valueOr(0)));
-    print(firstLong(["a", "tree"]) ?? "none");
-    print(firstLong(["a"]) ?? "none");
-    print(firstLong(["house"])!);
+    console.log(string(ageNextYear("x").valueOr(0)));
+    console.log(firstLong(["a", "tree"]) ?? "none");
+    console.log(firstLong(["a"]) ?? "none");
+    console.log(firstLong(["house"])!);
 }
 ```
 
@@ -712,12 +714,12 @@ house
 
 - A function that can fail says `throws E` after its result type. `throw e;` fails with `e`, and `return v;` gives the value.
 - A call of a function that throws passes its failure on. Its caller throws too, or catches the failure in `try { ... } catch (e) { ... }`.
-- `Option<T>` has the cases `some(value)` and `none()`. Import it from `gizlang:core`.
-- Where code reads a call that throws as a value, it is a `Result<T, E>`, with the cases `ok(value)` and `err(error)`: `f().valueOr(fallback)` gives a default.
-- `try e` gives the value of `ok` or `some`. For any other case, `try` returns that case from the function, or goes to the `catch` of the `try` block around it.
+- `Option<T>` is a value or `undefined`. Import the type from `gizlang:core`.
+- Where code reads a call that throws as a value, it is a `Result<T, E>`, with the cases `ok` and `err`: `f().valueOr(fallback)` gives a default.
+- `try e` gives the value of `ok`, or the value of an `Option`. For any other case, `try` returns that case from the function, or goes to the `catch` of the `try` block around it.
 - `option ?? fallback` gives a default.
 - `x!` gives the value. When there is no value, it faults.
-- A match arm binds the whole payload of its case. `IntegerParse.invalid` has a payload (the byte position), so the arm is `IntegerParse.invalid(at)`.
+- A `switch` case reads the fields of its kind. `IntegerParse` has an `offset` in its `invalid` case, so `case "invalid":` reads the byte position as `r.offset`.
 - `throw` and `try`-`catch` work with `throws`: `function f(): T throws E` returns a `Result` that its callers take as `T` (see [Step 4: Errors](#step-4-errors)). `finally` runs when the statement ends.
 
 ## Modules and imports
@@ -753,7 +755,7 @@ function main(): void {
     const a: Point = { x: 0, y: 0 };
     const b: Point = { x: 3, y: -4 };
     const parts = [string(distance(a, b)).padStart(4, "."), "steps"];
-    print(Text.join(parts, " "));
+    console.log(Text.join(parts, " "));
 }
 ```
 
@@ -802,7 +804,8 @@ another by its manifest name (`"geometry"`). To make a package, add dependencies
 
 ## Tasks and channels
 
-An `async` function runs to its end when it is called, so `await` changes nothing ([details](../reference/typescript.md)). For concurrent work, use tasks. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
+An `async` function runs as a task: its call gives a Promise at once, and `await` waits for its value
+([details](../reference/typescript.md)). Tasks are the general form. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
 
 ```typescript gizlang
 import * as Task from "gizlang:task";
@@ -819,10 +822,10 @@ function main(): void {
     const slow = Task.spawn(() => { Task.sleep(20); return fib(20); });
     const fast = Task.spawn(() => { return fib(10); });
     try {
-        print("fast: " + string(try Task.join(fast)));
-        print("slow: " + string(try Task.join(slow)));
+        console.log("fast: " + string(try Task.join(fast)));
+        console.log("slow: " + string(try Task.join(slow)));
     } catch (f) {
-        print("task failed: " + string(f.code));
+        console.log("task failed: " + string(f.code));
     }
 
     const lines = Task.channel<string>(4);
@@ -835,14 +838,12 @@ function main(): void {
     });
     let more = true;
     while (more) {
-        match (Task.receive(lines)) {
-            Option.some(word) => { print("got " + word); }
-            Option.none() => { more = false; }
-        }
+        const word = Task.receive(lines);
+        if (word === undefined) { more = false; } else { console.log("got " + word); }
     }
 
     const squares = Task.parallel(4, (i: i64): i64 => { return i * i; });
-    print("squares: " + string(squares[3]));
+    console.log("squares: " + string(squares[3]));
 }
 ```
 
@@ -857,7 +858,7 @@ squares: 9
 
 - `Task.spawn(f)` starts a task. `Task.join(t)` waits for it and gives its value; `try` sends a fault of the task to
   the `catch`.
-- `Task.channel<T>(capacity)` makes a bounded queue. `send` waits while the queue is full. `receive` gives `Option.none()` when the queue is closed and empty.
+- `Task.channel<T>(capacity)` makes a bounded queue. `send` waits while the queue is full. `receive` gives `undefined` when the queue is closed and empty.
 - `Task.parallel(n, body)` runs `body(i)` on the CPU threads and gives the results in index order. The body can only compute. It cannot do I/O or print.
 - A task cannot live longer than the task that started it.
 
@@ -873,11 +874,11 @@ function divide(a: i64, b: i64): i64 {
 function main(): void {
     const bad = Task.spawn(() => { return divide(1, 0); });
     try {
-        print("value: " + string(try Task.join(bad)));
+        console.log("value: " + string(try Task.join(bad)));
     } catch (f) {
-        print("task fault: " + string(f.code));
+        console.log("task fault: " + string(f.code));
     }
-    print("main continues");
+    console.log("main continues");
 }
 ```
 
@@ -906,14 +907,14 @@ function saveAndCount(dir: Dir, name: string): i64 throws IoError {
 
 function main(sys: System): void {
     const args = sys.arguments();
-    print("arguments: " + string(args.length));
+    console.log("arguments: " + string(args.length));
     try {
         const dir = try sys.files();
-        print("lines: " + string(saveAndCount(dir, "notes.txt")));
+        console.log("lines: " + string(saveAndCount(dir, "notes.txt")));
         const data = try dir.readFile("missing.txt");
-        print("read " + string(data.length));
+        console.log("read " + string(data.length));
     } catch (e) {
-        print("io error: " + e.message());
+        console.log("io error: " + e.message());
     }
 }
 ```
@@ -945,7 +946,7 @@ function ping(sys: System, port: i64): void {
         stream.write(utf8("ping"));
         stream.close();
     } catch (e) {
-        print("connect failed: " + e.message());
+        console.log("connect failed: " + e.message());
     }
 }
 
@@ -963,9 +964,9 @@ function serveOne(sys: System): string throws IoError {
 
 function main(sys: System): void {
     try {
-        print("server got: " + serveOne(sys));
+        console.log("server got: " + serveOne(sys));
     } catch (e) {
-        print("io error: " + e.message());
+        console.log("io error: " + e.message());
     }
 }
 ```
@@ -1004,7 +1005,7 @@ function main(): void {
         { id: 2, title: "Ship", done: false },
     ];
     const page = <TodoList title="Today"><ul><template each={t of todos}>{Row(t)}</template></ul></TodoList>;
-    print(page.text());
+    console.log(page.text());
 }
 ```
 
@@ -1037,13 +1038,13 @@ function main(): void {
     if (n > 2) {
         size = "big";
     }
-    print("n=" + string(n) + " is " + size);
+    console.log("n=" + string(n) + " is " + size);
 
     const first: Order = { id: "a1", qty: 1 };
     let second = first;
     bump(second);
-    print(string(first.qty) + " " + string(second.qty));
-    print(string(7 / 2) + " " + string(7.0 / 2.0));
+    console.log(string(first.qty) + " " + string(second.qty));
+    console.log(string(7 / 2) + " " + string(7.0 / 2.0));
 }
 ```
 
