@@ -17,8 +17,8 @@ import {System} from "gizlang:system";
 import * as Device from "gizhw:device";
 
 function main(sys: System): void {
-    print(Device.platform(sys));
-    for (const s of Device.sensors(sys).valueOr([])) { print(`${s.device} ${s.channel} ${s.value}`); }
+    console.log(Device.platform(sys));
+    for (const s of Device.sensors(sys).valueOr([])) { console.log(`${s.device} ${s.channel} ${s.value}`); }
 }
 ```
 

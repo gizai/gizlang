@@ -64,7 +64,7 @@ export function greeting(): string {
 }
 
 function main(): void {
-    print(greeting());
+    console.log(greeting());
 }
 ```
 

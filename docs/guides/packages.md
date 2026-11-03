@@ -34,7 +34,7 @@ export function area(side: i64): i64 { return side * side; }
 
 ```ts
 import {area} from "geo:shapes";
-function main(): void { print(string(area(3))); }
+function main(): void { console.log(string(area(3))); }
 ```
 
 `app/package.json`:
@@ -173,7 +173,7 @@ Make a package `app` that uses `geo`. `app/main.giz`:
 ```typescript gizlang error=E_MODULE
 import {Point, distance} from "geo:shapes";
 function main(): void {
-    print(string(distance(Point(6.0, 8.0))));
+    console.log(string(distance(Point(6.0, 8.0))));
 }
 ```
 

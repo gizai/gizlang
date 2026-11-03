@@ -62,7 +62,7 @@ function main(): void {
     const db = Sqlite.open("notes.db")!;
     db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)")!;
     const rows = db.query("SELECT id, title FROM notes WHERE title = $1", [Option.some("Milk")])!.rows;
-    print(`${rows.length} notes`);
+    console.log(`${rows.length} notes`);
 }
 ```
 
@@ -116,23 +116,23 @@ function main(sys: System): void {
         (input: bool): Result<Vec<Value>, DbError> => { return params(input); },
         (row: Vec<Value>): Result<Task, DbError> => { return task(row); }, "");
     const source = Access.native(c, "guide");
-    for (const task of open.fetch(source, false)!) { print(string(task.id) + " " + task.title + " r" + string(task.revision)); }
+    for (const task of open.fetch(source, false)!) { console.log(string(task.id) + " " + task.title + " r" + string(task.revision)); }
 
     // An update that expects the revision it read: exactly one row, or a conflict.
     const finish = Query.require(parse("UPDATE tasks SET done = true, revision = revision + 1 WHERE id = $1 AND revision = $2")![0], 1)!;
     c.write([finish], [Value.int(1), Value.int(0)])!;
     try {
         void try c.write([finish], [Value.int(1), Value.int(0)]);
-        print("stale write accepted");
+        console.log("stale write accepted");
     } catch (error) {
-        print("stale write: " + error.message);
+        console.log("stale write: " + error.message);
     }
 
     // A transaction has one owner. Its writes are visible to others only after commit.
     const tx = c.begin()!;
     tx.write([finish], [Value.int(2), Value.int(0)])!;
     tx.rollback()!;
-    print("open after rollback: " + string(open.fetch(source, false)!.length));
+    console.log("open after rollback: " + string(open.fetch(source, false)!.length));
 
     db.close()!;
     dir.close();
@@ -192,7 +192,7 @@ export function main(sys: System): void {
     db.query("INSERT INTO notes (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
         [Option.some("1"), Option.some("hello")])!;
     const result = db.query("SELECT body FROM notes WHERE id = $1", [Option.some("1")])!;
-    for (const row of result.rows) { print(row[0] ?? "NULL"); }
+    for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
     db.close();
 }
 ```
@@ -250,7 +250,7 @@ export function main(sys: System): void {
     // A typed read: the open tasks from id 1, Task records out.
     const open = Model.find<Task>().equal("done", Value.boolean(false)).atLeast("id", Value.int(1)).order("id");
     for (const task of Store.records(db, open)!) {
-        print(string(task.id) + " " + task.title + " done=" + string(task.done));
+        console.log(string(task.id) + " " + task.title + " done=" + string(task.done));
     }
     db.close();
 }
@@ -310,7 +310,7 @@ import * as Store from "gizdb:store";
 export function main(sys: System): void {
     let db = Store.open(sys, sys.environment("DATABASE_URL")!)!;
     const result = db.query("SELECT name FROM users WHERE id = $1", [Option.some("1")])!;
-    for (const row of result.rows) { print(row[0] ?? "NULL"); }
+    for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
     db.close();
 }
 ```
@@ -373,7 +373,7 @@ export function main(sys: System): void {
     const dsn = sys.environment("ODBC_DSN")!;
     const connection = Odbc.open(sys, dsn)!;
     const source = Source.odbc(connection, "items", Source.semantics("mysql")!)!;
-    print(source.identity);
+    console.log(source.identity);
     connection.close();
 }
 ```

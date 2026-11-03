@@ -39,7 +39,7 @@ function main(sys: System): void {
     const rows = Task.parallel(4, (band: i64): Vec<f64> => { return [f64(band)]; });
     const counted = Task.thread((own: System): i64 => { return countLines(own.files()!, "big.log"); });
     const many = counted.join();   // Result<i64, Task.Fault>
-    print(`${total.unwrap()} ${first ?? ""} ${rows.length} ${Task.join(b).unwrap()} ${many.unwrap()}`);
+    console.log(`${total!} ${first ?? ""} ${rows.length} ${Task.join(b)!} ${many!}`);
 }
 ```
 
@@ -554,7 +554,7 @@ function main(sys: System): void {
         const listener = own.listenShared("0.0.0.0", port)!;
         return Http.serve(listener, handlerOf(own));   // or your own loop over ready(), accept and wait
     });
-    print(`${ended.unwrap()} requests`);
+    console.log(`${ended!} requests`);
 }
 ```
 
@@ -640,7 +640,7 @@ export function runBoth(sys: System): i64 throws IoError {
     const defaults = spawnOptions();
     const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
     const child = try sys.spawn("cat", [], options);
-    print(string(output.stdout));
+    console.log(string(output.stdout));
     return (try child.wait()).exitCode();
 }
 ```

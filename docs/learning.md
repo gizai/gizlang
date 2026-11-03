@@ -105,7 +105,7 @@ function main(): void {
     const squares = Task.parallel(8, (i: i64): i64 => { return i * i; });
     let sum = 0;
     for (const s of squares) { sum += s; }
-    print(`${squares.map((s: i64): string => { return string(s); }).join(" ")} sum ${sum}`);
+    console.log(`${squares.map((s: i64): string => { return string(s); }).join(" ")} sum ${sum}`);
 }
 ```
 
@@ -132,7 +132,7 @@ function main(sys: System): void {
     db.query("INSERT INTO notes VALUES ($1, $2, $3)", ["1", "Buy milk", "2"]);
     db.query("INSERT INTO notes VALUES ($1, $2, $3)", ["2", "Write the tour", "5"]);
     for (const row of db.query("SELECT title, stars FROM notes WHERE stars > $1", ["3"]).rows) {
-        print(`${row[0] ?? ""} ${row[1] ?? ""}`);
+        console.log(`${row[0] ?? ""} ${row[1] ?? ""}`);
     }
     db.close();
 }
@@ -189,7 +189,7 @@ import * as TensorCore from "gizai:tensor/core";
 function main(): void {
     const a = TensorCore.tensor([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     const b = TensorCore.tensor([3, 2], [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-    print(a.matmul(b).text());
+    console.log(a.matmul(b).text());
 }
 ```
 
@@ -212,10 +212,10 @@ import * as Object from "gizfs:object";
 
 function main(sys: System): void {
     const folder = sys.temporaryDir()!;
-    const store = embedded(sys, folder.temporaryPath()!, "me").unwrap();
-    store.changeObject(Object.Command.bucket("me", "photos", false)).unwrap();
-    store.put("photos", "2026/hello.txt", utf8("Hello"), "text/plain").unwrap();
-    print(string(store.get("photos", "2026/hello.txt", 0).unwrap()));
+    const store = embedded(sys, folder.temporaryPath()!, "me")!;
+    store.changeObject(Object.Command.bucket("me", "photos", false))!;
+    store.put("photos", "2026/hello.txt", utf8("Hello"), "text/plain")!;
+    console.log(string(store.get("photos", "2026/hello.txt", 0)!));
     store.close();
 }
 ```
@@ -237,8 +237,8 @@ import {System} from "gizlang:system";
 import * as Device from "gizhw:device";
 
 function main(sys: System): void {
-    print(Device.platform(sys));
-    for (const s of Device.sensors(sys).valueOr([])) { print(`${s.device} ${s.channel} ${s.value}`); }
+    console.log(Device.platform(sys));
+    for (const s of Device.sensors(sys).valueOr([])) { console.log(`${s.device} ${s.channel} ${s.value}`); }
 }
 ```
 

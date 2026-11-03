@@ -116,7 +116,7 @@ import {site} from "./pages/.routes";
 
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(sys: System): i64 {
-    const theme = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), false).unwrap();
+    const theme = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), false)!;
     return Pages.app(sys, site).theme(theme).listen(8080);
 }
 ```
