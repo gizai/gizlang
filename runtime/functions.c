@@ -56,6 +56,8 @@ static int64_t static_entry(const char *hash) {
     return 0;
 }
 
+/* The units this process loaded, a cache of lookups: an entry the host has no memory for is not kept, and the next
+ * call looks its unit up again. The unit list and the compile queue skip in the same way, never abort. */
 typedef struct Loaded { struct Loaded *next; char hash[FUNCTION_HASH_BYTES]; int64_t entry; } Loaded;
 static Loaded *loaded;
 /* The ready calls that found no unit loaded: each caller ran on its interpreter instead (gizlang:functions missed). */
@@ -116,11 +118,11 @@ static void read_units(const char *folder) {
         if (unit_count == capacity) {
             capacity = capacity ? capacity * 2 : 4096;
             char **grown = realloc(unit_names, capacity * sizeof *grown);
-            if (!grown) abort();
+            if (!grown) break;
             unit_names = grown;
         }
         char *copy = strdup(name);
-        if (!copy) abort();
+        if (!copy) break;
         unit_names[unit_count++] = copy;
     }
     closedir(listing);
@@ -313,8 +315,7 @@ int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t has
     if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path);
     if (entry) {
         Loaded *made = malloc(sizeof *made);
-        if (!made) abort();
-        memcpy(made->hash, word, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made;
+        if (made) { memcpy(made->hash, word, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made; }
     }
     pthread_mutex_unlock(&loaded_lock);
     return entry;
@@ -335,8 +336,7 @@ static int compiling;
 
 static int64_t remember(const char *hash, int64_t entry) {
     Loaded *made = malloc(sizeof *made);
-    if (!made) abort();
-    memcpy(made->hash, hash, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made;
+    if (made) { memcpy(made->hash, hash, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made; }
     return entry;
 }
 static void *compile_jobs(void *argument) {
@@ -372,7 +372,7 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     Pending *mark = malloc(sizeof *mark);
     Job *job = malloc(sizeof *job);
     char *copy = malloc(source_length > 0 ? (size_t)source_length : 1);
-    if (!mark || !job || !copy) abort();
+    if (!mark || !job || !copy) { free(mark); free(job); free(copy); pthread_mutex_unlock(&loaded_lock); return 0; }
     memcpy(mark->hash, word, FUNCTION_HASH_BYTES); mark->next = pending; pending = mark;
     memcpy(job->hash, word, FUNCTION_HASH_BYTES); memcpy(copy, (const char *)(uintptr_t)source, (size_t)source_length);
     job->source = copy; job->length = (size_t)source_length; job->next = NULL;
