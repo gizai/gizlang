@@ -289,7 +289,7 @@ static void take_source_name(void) {
 static const char *fault_name(int32_t status) {
     switch(status){
     case 1:return "index out of bounds";case 2:return "division by zero";case 3:return "integer overflow or conversion";
-    case 4:return "assertion failed";case 5:return "shift out of range";case 6:return "console";case 7:return "ensures failed";
+    case 4:return "assertion failed";case 5:return "shift out of range";case 6:return "console";
     case 9:return "stack exhausted";case 10:return "no variant matched";case 11:return "memory limit";
     case 12:return "task cancelled";case 13:return "deadlock";case 14:return "used after it ended or closed";
     case 15:return "no library has the declared function";
