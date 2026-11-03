@@ -432,6 +432,8 @@ static const char *site_of(const Gizlang_Task *task) { return task->site ? task-
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
+    /* A root with no live task (a Task.thread worker blocking on its disk) holds a thread no other task can use. */
+    if (self == &scheduler->root && atomic_load_explicit(&scheduler->alive, memory_order_relaxed) == 0) return;
     int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
     if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
     fprintf(stderr, "gizlang: task %lld (%s) held its thread for %lld ms while other tasks waited: a loop in it must suspend "
