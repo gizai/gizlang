@@ -634,7 +634,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 ### Value semantics and memory
 
 - Strings, bytes and vectors are values. A change to one binding never changes another binding.
-- They are reference-counted and copied only when shared. Thus `v = push(v, x)` and
+- They are reference-counted and copied only when shared. Thus `v.push(x)` and
   `s = s + t` on a `let` local append in place, in amortized constant time.
 - Memory is released when its last owner goes away. Values need no collector. A `Ref<T>` (a class instance, a captured
   `let`) lives on its World's heap, and a tracing collector frees cycles of Refs ([MEMORY](../internals/memory.md)).
@@ -662,8 +662,8 @@ and `T | null` are `Option<T>`.
 | `x.length` | The elements of bytes, a Vec or a view. For a string, `s.length` is its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). Its bytes are `s.byteLength`. |
 | `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x, from)`, `s.byteLastIndexOf(x)` | A string's UTF-8 bytes: their count, byte i (a `u64`), the text of bytes a to b (R001 for a split character), the byte offset of x. |
 | `x.slice(start, end)` | A copy of the bytes or elements `start..end`, as TypeScript reads the range: a negative index counts from the end, and each is clamped to the length (`[1, 2].slice(1, 9)` is `[2]`). R001 for a split UTF-8 character. |
-| `push(v, x)` | `v` with `x` added at the end. For bytes, `x` is a `u64` byte (R003 above 255), or a SIMD value of at most 512 bits whose lanes go on as little-endian bytes in one step (`out.push(u8x8(u32x2([lo, hi])))`). |
-| `filled(n, x)` | A new Vec of `n` copies of a scalar `x` (R001 for `n < 0`), set as one block fill. Where `bytes` are expected, it gives `n` copies of the byte `x`: `let out: bytes = filled(n, 0u)`, then write by index, as C writes a buffer. A zero `x` costs only the pages that the program uses. |
+| `v.push(x)` | Adds `x` at the end of `v`. For bytes, `x` is a `u64` byte (R003 above 255), or a SIMD value of at most 512 bits whose lanes go on as little-endian bytes in one step (`out.push(u8x8(u32x2([lo, hi])))`). |
+| `new Array<T>(n).fill(x)` | A new Vec of `n` copies of a scalar `x` (a T; without `<T>`, of the type of `x`) (R001 for `n < 0`), set as one block fill. Where `bytes` are expected, it gives `n` copies of the byte `x`: `let out: bytes = new Array<u8>(n).fill(0)`, then write by index, as C writes a buffer. A zero `x` costs only the pages that the program uses. |
 | `Vec.withCapacity<T>(n)` | An empty Vec of T with room for `n` cells (R001 for `n < 0`): `n` pushes, or appends of `n` cells in all, never grow it. Where bytes are expected, `Vec.withCapacity<u8>(n)` gives bytes with room for `n`: `let out: bytes = Vec.withCapacity<u8>(n)`. |
 | `v.length = k` | `v` (a Vec or bytes) cut to its first `k` cells, as TypeScript shortens an array (R001 unless `0 <= k <= v.length`: a Vec has no holes). A local or a field that no one else shares keeps its buffer and capacity, so a bound reserved with `withCapacity` is shortened without a copy; a shared one gets a copy of the cells it keeps. |
 | `a + b`, `a += b` on Vecs | A Vec of the cells of `a` then of `b`, for a Vec whose cells hold no buffer (numbers, bools, records of them). One memcpy of `b`; `a += b` on a local or a field appends in place when no one shares `a`. A list literal on the right takes the type of `a`. |
