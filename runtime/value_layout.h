@@ -88,6 +88,7 @@ int32_t gizlang_value_trace_counted(const Gizlang_ValueLayout *,const void *,
 /* Whether a value of LAYOUT can reach a Ref (or a callable, whose captures
  * can): 0 means a trace of it never visits one. 1 when the layout is invalid. */
 int gizlang_value_may_hold_refs(const Gizlang_ValueLayout *);
+uint64_t gizlang_value_held(const Gizlang_ValueLayout *,const void *);
 /* A World boundary admits no actual Ref, including erased callable captures.
  * Descriptor faults and nonzero Refs return TASK before any value is shared. */
 int32_t gizlang_value_transfer(const Gizlang_ValueLayout *,const void *);

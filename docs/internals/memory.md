@@ -54,8 +54,10 @@ fails with fault 11 on the thread that asks (the table below).
   because generated code holds Refs in registers between root slots.
 - A Ref allocation collects when the heap has twice the objects or object bytes that the last
   collection left (at least 4,096 objects or 4 MiB), or when the budget is below a quarter of the
-  limit and has fallen by a sixteenth of the limit since the last collection. The budget shows
-  dead buffers that a heap object held: the heap does not count them itself.
+  limit and has fallen by a sixteenth of the limit since the last collection. An object's bytes
+  include the buffers its value owns itself (`gizlang_value_held`: its bytes and vectors, not
+  their elements' own), counted again at each store. So a dead Ref of a large buffer presses the
+  collector by that buffer, at any limit.
 - A buffer that came from another thread is shared, and the budget does not count it. So a Ref
   allocation also collects once each time the allocator finds the process past 3/4 of its limit
   and grown by 1/64 of the limit since the last such time (`gizlang_memory_pressed`). A process
