@@ -359,12 +359,19 @@ function main(): void {
 }
 ```
 
-`gizlang:target` provides distinct `PhysicalAddress` and `VirtualAddress` values and a bounded `Address<T>` view.
-`unsafeRegion<T>` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
+`gizlang:target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
+virtual address representation; the former untyped `VirtualAddress` and separate `Address<T>` are removed.
+`unsafeRegion<T>(rawAddress, byteCount)` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
 natural alignment. `project<T, U>` checks a byte projection; `element` and `slice` check element ranges before
 multiplication. Typed reads, writes and atomics reject a different pointee type. Narrow writes check their range
 instead of silently truncating. `PhysicalAddress` values have separate load/store methods for DMA pointer fields.
 These views do not own an allocation or establish borrow lifetimes; they do not prevent use after an owner frees it.
+
+`MmioRegion<Device>` is a separate register mapping. `unsafeMmio<Device>(rawAddress, byteCount)` establishes its
+checked bounds; the caller still establishes device ownership, mapping/cache attributes, register permissions and
+lifetime. `mmioRead8/16/32/64` and `mmioWrite8/16/32/64` check alignment, range and narrow write width and use the
+compiler's volatile target primitives. Normal memory reads, writes and atomics do not accept an MMIO region, and
+different device types do not implicitly convert. Device-specific barriers and side effects remain the driver's job.
 
 ## Statements and expressions
 
