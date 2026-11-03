@@ -103,9 +103,9 @@ import * as Task from "gizlang:task";
 
 function main(): void {
     const squares = Task.parallel(8, (i: i64): i64 => { return i * i; });
-    let sum = 0;
+    let sum: i64 = 0;
     for (const s of squares) { sum += s; }
-    console.log(`${squares.map((s: i64): string => { return string(s); }).join(" ")} sum ${sum}`);
+    console.log(`${squares.map((s: i64): string => { return `${s}`; }).join(" ")} sum ${sum}`);
 }
 ```
 
@@ -213,7 +213,7 @@ import * as Object from "gizfs:object";
 function main(sys: System): void {
     const folder = sys.temporaryDir()!;
     const store = embedded(sys, folder.temporaryPath()!, "me")!;
-    store.changeObject(Object.Command.bucket("me", "photos", false))!;
+    store.changeObject({ kind: "bucket", tenant: "me", name: "photos", remove: false })!;
     store.put("photos", "2026/hello.txt", utf8("Hello"), "text/plain")!;
     console.log(string(store.get("photos", "2026/hello.txt", 0)!));
     store.close();
