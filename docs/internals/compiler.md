@@ -408,6 +408,10 @@ the module whole: the unit split does not carry the metadata.
   actual types, argument counts, a missing case or field), the source line, a caret and a hint.
 - Lines count in the checked file. In a package, lines count in the module that contains the
   error, and the module path starts the line.
+- A check reports up to 20 errors. A function's statements go on after an error
+  (`checkBlockBody`), and a typed local that failed keeps its written type. An untyped local
+  that failed stops its function, and a function that names a failed declaration is not
+  checked: their errors would only repeat it. A tried check (`probeChecked`) keeps no error.
 - A check that passes prints its warnings, if any, on stdout:
   `{"warnings":[{code, stable_id, location, message}]}`. With `--explain`, the warnings are
   text lines with `warning` in place of `error`.
