@@ -1138,10 +1138,19 @@ struct Gizlang_ChildProcess {
     void *user;
     Gizlang_IOResult result;
     uint64_t started;           /* uv_hrtime at spawn, for the profile's child record */
-    char program[64];
+    char program[160];          /* its base name and the base names of its last three arguments (the input and output) */
 };
 /* runtime/profile.c: a reaped child in this process's profile (a no-op when it is not profiled). */
 void gizlang_profile_child(int64_t pid,const char *program,uint64_t start);
+/* The profile's name of a child: PROGRAM's base name and the base names of its last three ARGS, as `clang unit-e67.ll -o
+ * x.o.tmp`, so a long compile names its unit. */
+static void child_what(char *out,size_t size,const char *program,char **args){
+    const char *base=strrchr(program,'/');int at=snprintf(out,size,"%s",base?base+1:program);
+    int count=0;while(args&&args[count])count++;
+    for(int i=count>4?count-3:1;i<count&&at>=0&&(size_t)at<size;i++){
+        const char *word=strrchr(args[i],'/');at+=snprintf(out+at,size-at," %s",word?word+1:args[i]);
+    }
+}
 static void process_closed(uv_handle_t *handle) {
     Gizlang_ChildProcess *process=handle->data;
     process->runtime->pending--;process->runtime->handles--;
@@ -1237,7 +1246,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     }
     Gizlang_ChildProcess *process=calloc(1,sizeof(*process));if(!process)return UV_ENOMEM;
     process->runtime=runtime;process->world=world;process->callback=callback;process->user=user;
-    process->started=uv_hrtime();snprintf(process->program,sizeof process->program,"%s",program);
+    process->started=uv_hrtime();child_what(process->program,sizeof process->program,program,args);
     uv_process_options_t options={0};
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
 #ifdef _WIN32
