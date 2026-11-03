@@ -348,13 +348,17 @@ static void enqueue(Gizlang_Task *task) {
     if (scheduler->ready_tail) scheduler->ready_tail->next_ready = task; else scheduler->ready = task;
     scheduler->ready_tail = task;
 }
-/* A task handed a channel value runs next, so the value (a pooled connection) does not idle behind the ready queue. */
-static void enqueue_next(Gizlang_Task *task) {
+/* The task is the next to run: at the head of the ready queue, ahead of the others. */
+static void enqueue_first(Gizlang_Task *task) {
     Gizlang_Scheduler *scheduler = task->scheduler;
-    if (task->state != TASK_PARKED) return;
-    gizlang_replay_woke(task->id);
     task->state = TASK_READY; task->next_ready = scheduler->ready; scheduler->ready = task;
     if (!scheduler->ready_tail) scheduler->ready_tail = task;
+}
+/* A task handed a channel value runs next, so the value (a pooled connection) does not idle behind the ready queue. */
+static void enqueue_next(Gizlang_Task *task) {
+    if (task->state != TASK_PARKED) return;
+    gizlang_replay_woke(task->id);
+    enqueue_first(task);
 }
 static Gizlang_Task *dequeue(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *task = scheduler->ready;
@@ -775,8 +779,8 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     Gizlang_Task *parent = scheduler->current;
     task->parent = parent; task->sibling = parent->children; parent->children = task;
     if (task->sibling) task->sibling->previous_sibling = task;
-    enqueue(task);
     atomic_fetch_add_explicit(&scheduler->alive, 1, memory_order_relaxed); watch(scheduler);
+    enqueue(task);
     *box = task->box; *id = task->id;
     return 0;
 }
