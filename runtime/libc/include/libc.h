@@ -224,6 +224,12 @@ int isupper(int c);
 int isxdigit(int c);
 int tolower(int c);
 int toupper(int c);
+/* glibc's class bits in the tables of __ctype_b_loc (string.giz), which code built against glibc reads. */
+enum { _ISupper = 0x100, _ISlower = 0x200, _ISalpha = 0x400, _ISdigit = 0x800, _ISxdigit = 0x1000, _ISspace = 0x2000,
+    _ISprint = 0x4000, _ISgraph = 0x8000, _ISblank = 0x1, _IScntrl = 0x2, _ISpunct = 0x4, _ISalnum = 0x8 };
+const unsigned short **__ctype_b_loc(void);
+const int **__ctype_tolower_loc(void);
+const int **__ctype_toupper_loc(void);
 
 /* stdlib.h */
 #define EXIT_SUCCESS 0
@@ -252,7 +258,6 @@ void *bsearch(const void *key, const void *base, size_t count, size_t size, int 
 int abs(int value);
 long labs(long value);
 long long llabs(long long value);
-div_t div(int a, int b);
 int atoi(const char *s);
 long atol(const char *s);
 long long atoll(const char *s);
@@ -374,6 +379,7 @@ int fscanf(FILE *file, const char *format, ...);
 int sscanf(const char *s, const char *format, ...);
 int vfscanf(FILE *file, const char *format, va_list args);
 int vsscanf(const char *s, const char *format, va_list args);
+int vscanf(const char *format, va_list args);
 int remove(const char *path);
 int rename(const char *from, const char *to);
 int renameat(int from_dir, const char *from, int to_dir, const char *to);
@@ -1181,6 +1187,9 @@ int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attributes
 int pthread_cond_destroy(pthread_cond_t *cond);
 int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
 int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *deadline);
+int pthread_cond_clockwait(pthread_cond_t *cond, pthread_mutex_t *mutex, clockid_t clock, const struct timespec *deadline);
+/* sys/single_threaded.h: glibc's flag of a process with one thread. It stays 0, so libstdc++ keeps its atomics. */
+extern char __libc_single_threaded;
 int pthread_cond_signal(pthread_cond_t *cond);
 int pthread_cond_broadcast(pthread_cond_t *cond);
 int pthread_condattr_init(pthread_condattr_t *attributes);
@@ -2106,6 +2115,163 @@ float fmaf(float x, float y, float z);
 float copysignf(float x, float y);
 float ldexpf(float x, int exponent);
 float frexpf(float x, int *exponent);
+
+/* stdlib.h: division and multibyte text. The division functions are inline: the library defines none. */
+typedef struct { long long quot, rem; } lldiv_t;
+static inline div_t div(int a, int b) { div_t r; r.quot = a / b; r.rem = a % b; return r; }
+static inline ldiv_t ldiv(long a, long b) { ldiv_t r; r.quot = a / b; r.rem = a % b; return r; }
+static inline lldiv_t lldiv(long long a, long long b) { lldiv_t r; r.quot = a / b; r.rem = a % b; return r; }
+int mblen(const char *s, size_t n);
+int mbtowc(wchar_t *to, const char *s, size_t n);
+int wctomb(char *to, wchar_t c);
+size_t mbstowcs(wchar_t *to, const char *s, size_t n);
+size_t wcstombs(char *to, const wchar_t *s, size_t n);
+
+/* locale.h: one locale, C.UTF-8. A locale_t and struct lconv have glibc's layout (locale.giz). */
+struct lconv {
+    char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point,
+        *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign;
+    char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space, p_sign_posn,
+        n_sign_posn, int_p_cs_precedes, int_p_sep_by_space, int_n_cs_precedes, int_n_sep_by_space, int_p_sign_posn,
+        int_n_sign_posn;
+};
+typedef struct __locale_struct *__locale_t;
+typedef __locale_t locale_t;
+#define LC_CTYPE_MASK (1 << LC_CTYPE)
+#define LC_NUMERIC_MASK (1 << LC_NUMERIC)
+#define LC_TIME_MASK (1 << LC_TIME)
+#define LC_COLLATE_MASK (1 << LC_COLLATE)
+#define LC_MONETARY_MASK (1 << LC_MONETARY)
+#define LC_MESSAGES_MASK (1 << LC_MESSAGES)
+#define LC_ALL_MASK 0x1fbf
+#define LC_GLOBAL_LOCALE ((locale_t)-1L)
+struct lconv *localeconv(void);
+locale_t newlocale(int mask, const char *name, locale_t base);
+locale_t duplocale(locale_t given);
+void freelocale(locale_t given);
+locale_t uselocale(locale_t given);
+locale_t __newlocale(int mask, const char *name, locale_t base);
+locale_t __duplocale(locale_t given);
+void __freelocale(locale_t given);
+locale_t __uselocale(locale_t given);
+int strcoll_l(const char *a, const char *b, locale_t given);
+size_t strxfrm_l(char *to, const char *s, size_t n, locale_t given);
+double strtod_l(const char *s, char **end, locale_t given);
+float strtof_l(const char *s, char **end, locale_t given);
+typedef int nl_item;
+#define CODESET 14
+#define RADIXCHAR 0x10000
+#define THOUSEP 0x10001
+char *nl_langinfo(nl_item item);
+char *nl_langinfo_l(nl_item item, locale_t given);
+char *gettext(const char *text);
+char *dgettext(const char *domain, const char *text);
+char *dcgettext(const char *domain, const char *text, int category);
+char *ngettext(const char *one, const char *many, unsigned long n);
+char *textdomain(const char *domain);
+char *bindtextdomain(const char *domain, const char *folder);
+typedef void *iconv_t;
+iconv_t iconv_open(const char *to, const char *from);
+size_t iconv(iconv_t cd, char **in, size_t *inLeft, char **out, size_t *outLeft);
+int iconv_close(iconv_t cd);
+
+/* wchar.h and wctype.h: wide characters are UTF-32, multibyte text UTF-8. */
+typedef unsigned wint_t;
+typedef unsigned long wctype_t;
+typedef const int *wctrans_t;
+typedef struct { unsigned count; unsigned value; } mbstate_t;
+#define WEOF ((wint_t)0xffffffffu)
+size_t __ctype_get_mb_cur_max(void);
+size_t mbrtowc(wchar_t *to, const char *s, size_t n, mbstate_t *state);
+size_t mbrlen(const char *s, size_t n, mbstate_t *state);
+int mbsinit(const mbstate_t *state);
+size_t wcrtomb(char *to, wchar_t c, mbstate_t *state);
+wint_t btowc(int c);
+int wctob(wint_t c);
+size_t mbsrtowcs(wchar_t *to, const char **s, size_t n, mbstate_t *state);
+size_t mbsnrtowcs(wchar_t *to, const char **s, size_t count, size_t n, mbstate_t *state);
+size_t wcsrtombs(char *to, const wchar_t **s, size_t n, mbstate_t *state);
+size_t wcsnrtombs(char *to, const wchar_t **s, size_t count, size_t n, mbstate_t *state);
+size_t wcslen(const wchar_t *s);
+size_t wcsnlen(const wchar_t *s, size_t n);
+int wcscmp(const wchar_t *a, const wchar_t *b);
+int wcsncmp(const wchar_t *a, const wchar_t *b, size_t n);
+wchar_t *wcscpy(wchar_t *to, const wchar_t *s);
+wchar_t *wcsncpy(wchar_t *to, const wchar_t *s, size_t n);
+wchar_t *wcscat(wchar_t *to, const wchar_t *s);
+wchar_t *wcsncat(wchar_t *to, const wchar_t *s, size_t n);
+wchar_t *wcschr(const wchar_t *s, wchar_t c);
+wchar_t *wcsrchr(const wchar_t *s, wchar_t c);
+wchar_t *wcsdup(const wchar_t *s);
+int wcscoll(const wchar_t *a, const wchar_t *b);
+size_t wcsxfrm(wchar_t *to, const wchar_t *s, size_t n);
+int wcscoll_l(const wchar_t *a, const wchar_t *b, locale_t given);
+size_t wcsxfrm_l(wchar_t *to, const wchar_t *s, size_t n, locale_t given);
+wchar_t *wmemchr(const wchar_t *s, wchar_t c, size_t n);
+int wmemcmp(const wchar_t *a, const wchar_t *b, size_t n);
+wchar_t *wmemcpy(wchar_t *to, const wchar_t *s, size_t n);
+wchar_t *wmemmove(wchar_t *to, const wchar_t *s, size_t n);
+wchar_t *wmemset(wchar_t *to, wchar_t c, size_t n);
+size_t wcsftime(wchar_t *to, size_t n, const wchar_t *format, const struct tm *time);
+long wcstol(const wchar_t *s, wchar_t **end, int base);
+unsigned long wcstoul(const wchar_t *s, wchar_t **end, int base);
+double wcstod(const wchar_t *s, wchar_t **end);
+float wcstof(const wchar_t *s, wchar_t **end);
+wchar_t *wcstok(wchar_t *s, const wchar_t *separators, wchar_t **state);
+wint_t fputwc(wchar_t c, FILE *file);
+wint_t fgetwc(FILE *file);
+wint_t ungetwc(wint_t c, FILE *file);
+wint_t putwc(wchar_t c, FILE *file);
+wint_t getwc(FILE *file);
+/* Inline, as the library defines no wide character function of the standard streams. */
+static inline wint_t putwchar(wchar_t c) { return fputwc(c, stdout); }
+static inline wint_t getwchar(void) { return fgetwc(stdin); }
+int fputws(const wchar_t *s, FILE *file);
+wchar_t *fgetws(wchar_t *to, int n, FILE *file);
+int fwide(FILE *file, int mode);
+size_t wcsspn(const wchar_t *s, const wchar_t *set);
+size_t wcscspn(const wchar_t *s, const wchar_t *set);
+wchar_t *wcspbrk(const wchar_t *s, const wchar_t *set);
+wchar_t *wcsstr(const wchar_t *s, const wchar_t *part);
+long long wcstoll(const wchar_t *s, wchar_t **end, int base);
+unsigned long long wcstoull(const wchar_t *s, wchar_t **end, int base);
+/* Declared for C++'s <cwchar>: the library formats no wide text and has no long double, so a program that calls
+ * these does not link. */
+long double wcstold(const wchar_t *s, wchar_t **end);
+int fwprintf(FILE *file, const wchar_t *format, ...);
+int wprintf(const wchar_t *format, ...);
+int swprintf(wchar_t *to, size_t n, const wchar_t *format, ...);
+int vfwprintf(FILE *file, const wchar_t *format, va_list args);
+int vwprintf(const wchar_t *format, va_list args);
+int vswprintf(wchar_t *to, size_t n, const wchar_t *format, va_list args);
+int fwscanf(FILE *file, const wchar_t *format, ...);
+int wscanf(const wchar_t *format, ...);
+int swscanf(const wchar_t *s, const wchar_t *format, ...);
+int vfwscanf(FILE *file, const wchar_t *format, va_list args);
+int vwscanf(const wchar_t *format, va_list args);
+int vswscanf(const wchar_t *s, const wchar_t *format, va_list args);
+int iswalpha(wint_t c);
+int iswalnum(wint_t c);
+int iswdigit(wint_t c);
+int iswxdigit(wint_t c);
+int iswspace(wint_t c);
+int iswblank(wint_t c);
+int iswupper(wint_t c);
+int iswlower(wint_t c);
+int iswcntrl(wint_t c);
+int iswprint(wint_t c);
+int iswgraph(wint_t c);
+int iswpunct(wint_t c);
+wint_t towlower(wint_t c);
+wint_t towupper(wint_t c);
+wctype_t wctype(const char *name);
+int iswctype(wint_t c, wctype_t type);
+wint_t towlower_l(wint_t c, locale_t given);
+wint_t towupper_l(wint_t c, locale_t given);
+wctype_t wctype_l(const char *name, locale_t given);
+int iswctype_l(wint_t c, wctype_t type, locale_t given);
+wctrans_t wctrans(const char *name);
+wint_t towctrans(wint_t c, wctrans_t kind);
 
 #ifdef __cplusplus
 }
