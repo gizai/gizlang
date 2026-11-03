@@ -712,15 +712,9 @@ none
 house
 ```
 
-- A function that can fail says `throws E` after its result type. `throw e;` fails with `e`, and `return v;` gives the value.
-- A call of a function that throws passes its failure on. Its caller throws too, or catches the failure in `try { ... } catch (e) { ... }`.
-- `Option<T>` is a value or `undefined`. Import the type from `gizlang:core`.
-- Where code reads a call that throws as a value, it is a `Result<T, E>`, with the cases `ok` and `err`: `f().valueOr(fallback)` gives a default.
-- `try e` gives the value of `ok`, or the value of an `Option`. For any other case, `try` returns that case from the function, or goes to the `catch` of the `try` block around it.
-- `option ?? fallback` gives a default.
-- `x!` gives the value. When there is no value, it faults.
+The rules are in [Errors](../reference/language.md#errors) and [Optional values](../reference/language.md#optional-values). This example uses them together.
+
 - A `switch` case reads the fields of its kind. `IntegerParse` has an `offset` in its `invalid` case, so `case "invalid":` reads the byte position as `r.offset`.
-- `throw` and `try`-`catch` work with `throws`: `function f(): T throws E` returns a `Result` that its callers take as `T` (see [Step 4: Errors](#step-4-errors)). `finally` runs when the statement ends.
 
 ## Modules and imports
 
