@@ -1137,7 +1137,11 @@ struct Gizlang_ChildProcess {
     Gizlang_IOCallback callback;
     void *user;
     Gizlang_IOResult result;
+    uint64_t started;           /* uv_hrtime at spawn, for the profile's child record */
+    char program[64];
 };
+/* runtime/profile.c: a reaped child in this process's profile (a no-op when it is not profiled). */
+void gizlang_profile_child(int64_t pid,const char *program,uint64_t start);
 static void process_closed(uv_handle_t *handle) {
     Gizlang_ChildProcess *process=handle->data;
     process->runtime->pending--;process->runtime->handles--;
@@ -1146,6 +1150,7 @@ static void process_closed(uv_handle_t *handle) {
 }
 static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     Gizlang_ChildProcess *process=handle->data;
+    gizlang_profile_child(handle->pid,process->program,process->started);
     process->result=(Gizlang_IOResult){signal,0,code,process->world};
     uv_close((uv_handle_t *)handle,process_closed);
 }
@@ -1232,6 +1237,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     }
     Gizlang_ChildProcess *process=calloc(1,sizeof(*process));if(!process)return UV_ENOMEM;
     process->runtime=runtime;process->world=world;process->callback=callback;process->user=user;
+    process->started=uv_hrtime();snprintf(process->program,sizeof process->program,"%s",program);
     uv_process_options_t options={0};
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
 #ifdef _WIN32
