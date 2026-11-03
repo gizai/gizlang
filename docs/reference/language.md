@@ -128,6 +128,7 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
   without a value is one more than the member before (0 first, at most 255). A string enum (`Up = "UP"`) is a
   `string`. Members are literals, as module constants are; `const enum` is the same. Enums of one name in two
   modules are two namespaces; a use takes the one of its module, or of the module its import names.
+  `Color[6]` is the name of the member with that value, or `""` when no member has it.
 - A union of literals (`"a" | "b"`, `1 | 2`, `true | false`), which may start with `|`, is the type of its literals.
   Literals of two types in one union are `E_TYPE`.
 - `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are gizlang:core's `Tuple2` to `Tuple6`, records of
@@ -638,6 +639,22 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 - Memory is released when its last owner goes away. Values need no collector. A `Ref<T>` (a class instance, a captured
   `let`) lives on its World's heap, and a tracing collector frees cycles of Refs ([MEMORY](../internals/memory.md)).
 
+### Optional values
+
+Optional values are `Option<T>` of `gizlang:core`, with no import. `x?: T` (a field or parameter), `T | undefined`
+and `T | null` are `Option<T>`.
+- Where an Option is expected, `undefined` (or `null`) is none, and a `T` is some of it. So these work:
+  `return undefined;`, `{ name: "a" }` without an optional field, `Options("h", 5)` without the trailing optional
+  fields, and a call without an optional parameter.
+- `a?.b`, `a?.[i]` and `a?.m()` give the Option of the rest of the chain. `a` runs once, in its order in the
+  expression.
+- `x!` is `x.unwrap()`: a fault when there is none. Of a value that is never absent (not an Option or Result), `x!` is `x`, as in TypeScript (`v[0]!`).
+- `x === undefined` and `x !== undefined` test the case and narrow `x`, as `x.kind` tests do. Where `x` is some, `x`
+  reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option.
+- A parameter default is any expression: `function f(n: i64 = 1, tag?: string, items: Vec<i64> = make(n))`. A
+  literal, `[]` or `undefined` is filled in at the call; any other default is computed in the function when the call
+  leaves it out, and may read the parameters before it.
+
 ### Built-in functions
 
 | Built-in | Meaning |
@@ -658,6 +675,8 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 | `string(x)` | Valid UTF-8 bytes as a string (R003 otherwise), or a number or bool as text. An `f64` gives the text of JavaScript `String(x)`: the shortest digits that read back exactly (`0.1`, `1e+21`, `1e-7`, `NaN`, `Infinity`). |
 | `console.log(text)` | Writes `text` and a newline to the console. The effect is `console`. |
 | `console.error(text)` | As `console.log`, on standard error. `console.warn` writes there too. |
+
+`Math.f(x)` is the builtin `f(x)` unless a namespace named `Math` has the member.
 
 ### Conversions and equality
 
@@ -761,6 +780,32 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
   gives the value, or fault R004 that says the error as an uncaught throw does (a string, or an Error's message).
   `x ?? y` gives the value of the `Option` `x`, or `y`, which runs only when `x` is none.
 - `assert(false)` ends a path, as `return` does.
+
+#### Option and Result methods
+
+**Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
+value's fallback lazily. `Task.zip(first, second)` starts two independent tasks and joins both,
+returning a typed pair or Fault.
+
+**Map optional and successful results.** `option.map((value: T) => f(value))`
+returns `Option<U>` without unwrapping. `option.andThen(f)` chains a function
+that returns `Option<U>`; `result.map(f)` changes only the `ok` value and
+preserves `err`. The compiler dispatches `Vec.map` to its vector builtin and other `map` calls to their typed receiver
+methods.
+
+**Inferred callback results.** For `Option<T>` or `Result<T, E>`, `.map(x => f(x))`
+infers both the `x: T` input and the result type from `f(x)`. Generic callback
+parameters can use the same syntax after earlier call arguments establish their
+types. The compiler keeps effect checking and preserves absent/error branches.
+
+**Callback parameters.** A generic callback parameter bounded by a function type
+(`F extends (value: T) => bool`) gives a lambda its parameter types, and `F` stays the lambda's
+own closure type.
+
+**Composing fallible results.** `result.mapErr(e => message(e))` converts only
+an error. `result.andThen(x => next(x))` chains another `Result` with the same
+error type. `try parser(input).mapErr(e => explanation(e))` propagates a mapped
+error without a temporary default and a two-case `switch`.
 
 ### `gizlang:text`
 
@@ -1935,9 +1980,3 @@ large 1000 bytes 266240000 kept 0
 | R013 | Deadlock: a task waits for something that nothing can cause. |
 | R014 | A task or handle used after it ended or closed. |
 | R015 | No library a declaration names (`from "libNAME.so.0 libNAME.dylib"`) is on the system, or none has the function. |
-
-Imported `find` and `sumBy` on a `Vec<T>` also permit `v.find(x => ...)`
-and `v.sumBy(x => ...)`: the lambda parameter has type `T`. Receiver spelling
-is an ordinary SDK call, not another collection representation.
-
-`Math.f(x)` is the builtin `f(x)` unless a namespace named `Math` has the member.
