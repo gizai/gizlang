@@ -90,30 +90,30 @@ type Order = {
 function main(): void {
     // The Shape: read once from the declaration, its annotations included.
     const shape = Model.shape<Order>();
-    print(`${shape.name} is table ${shape.table!} with ${shape.fields.length} fields`);
+    console.log(`${shape.name} is table ${shape.table!} with ${shape.fields.length} fields`);
 
     // The table, for each SQL engine.
-    for (const statement of Model.ddl(shape, dialectOf("sqlite"))!) { print(statement); }
+    for (const statement of Model.ddl(shape, dialectOf("sqlite"))!) { console.log(statement); }
 
     // A form: every problem comes back in one rejection.
     const bad = Model.noFields().with("id", "1").with("state", "lost").with("cents", "-5");
     try {
         void try Model.read(shape, bad);
-        print("accepted");
+        console.log("accepted");
     } catch (rejection) {
-        for (const problem of rejection.problems) { print(problem.message); }
+        for (const problem of rejection.problems) { console.log(problem.message); }
     }
 
     // A record becomes a stored row and comes back; the JSON is made from the row.
     const order: Order = { id: 7, state: "paid", cents: 1250, note: "gift" };
     const row = Model.rowOf<Order>(shape, order);
-    print(string(Model.json(shape, row)));
+    console.log(string(Model.json(shape, row)));
     const back = Model.valueOf<Order>(shape, Model.valuesOf<Order>(shape, order));
-    print(`${back.state} ${back.cents}`);
+    console.log(`${back.state} ${back.cents}`);
 
     // Any record flattens to words and back, with no generated code.
     const again = Memory.unflatten<Order>(Memory.flatten(order));
-    print(string(again.id));
+    console.log(string(again.id));
 }
 ```
 
@@ -153,8 +153,8 @@ export function actions(): Vec<Model.Action<Session>> {
 function main(): void {
     const s: Session = { actor: "kim" };
     const out = Model.dispatch(actions(), s, "rename", true, Model.noFields().with("id", "3").with("name", "Bo"));
-    match (out) { Model.Outcome.done(json) => { print(string(json)); } Model.Outcome.rejected(r) => { print(r.message); } Model.Outcome.unknown() => { print("unknown"); } }
-    print(string(Model.handlers(actions()).length));
+    match (out) { Model.Outcome.done(json) => { console.log(string(json)); } Model.Outcome.rejected(r) => { console.log(r.message); } Model.Outcome.unknown() => { console.log("unknown"); } }
+    console.log(string(Model.handlers(actions()).length));
 }
 ```
 

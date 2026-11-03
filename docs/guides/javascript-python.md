@@ -98,14 +98,14 @@ import {Value} from "gizvm";
 
 function main(): void {
     // Typed TypeScript and Python functions use native Gizlang types directly:
-    print(`area: ${area(4.0)}`);
-    print(greet("TypeScript"));
-    print(`mean: ${mean([10.0, 20.0, 30.0])}`);
-    print(`double: ${double_it(21)}, factor: ${FACTOR}`);
+    console.log(`area: ${area(4.0)}`);
+    console.log(greet("TypeScript"));
+    console.log(`mean: ${mean([10.0, 20.0, 30.0])}`);
+    console.log(`double: ${double_it(21)}, factor: ${FACTOR}`);
 
     // Untyped JavaScript functions accept and return dynamic Value handles:
     const sum = add(Value.float(1.0), Value.float(2.0)).toFloat();
-    print(`sum: ${sum}, PI: ${PI}`);
+    console.log(`sum: ${sum}, PI: ${PI}`);
 }
 ```
 

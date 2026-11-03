@@ -585,7 +585,7 @@ function describe(n: i64): string {
   `try Task.join(t)` of a task whose value is a `Result<T, E>` is `T`, and the task's failure goes on to the caller.
   So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`switch (r.kind)`, `r.isOk()`), it is
   the join's, whose `err` is the `Fault`. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
-  whether the task ended without a fault, and `Task.join(t).unwrap()` is its value.
+  whether the task ended without a fault, and `Task.join(t)!` is its value.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
   thread, and a replay line). A `Fault` that nothing catches is reported with its message, as a thrown `Error` is. A

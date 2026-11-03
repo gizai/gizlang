@@ -73,7 +73,7 @@ function main(sys: System): void {
     const args = sys.arguments();
     let name = "world";
     if (args.length > 0) { name = args[0]; }
-    print(greeting(name));
+    console.log(greeting(name));
 }
 ```
 
@@ -153,7 +153,7 @@ A `.giz` file can start with `#!/usr/bin/env giz`. Make it executable, and run i
 `giz` must be on `PATH`.
 
 ```sh
-printf '#!/usr/bin/env giz\nfunction main(): void {\n    print("Hello from a script.");\n}\n' > script.giz
+printf '#!/usr/bin/env giz\nfunction main(): void {\n    console.log("Hello from a script.");\n}\n' > script.giz
 chmod +x script.giz
 ./script.giz
 ```
@@ -468,7 +468,7 @@ function message(): string {
 function main(): void {
     let i = 0;
     while (i < 40) {
-        print(message());
+        console.log(message());
         Task.sleep(500);
         i += 1;
     }
