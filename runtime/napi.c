@@ -20,6 +20,10 @@
 #include <sys/mman.h>
 
 #define NAPI_EXPORT __attribute__((visibility("default")))
+/* The bridge runs inside a program that has no fault to take from it: an allocation the host refuses ends the process
+ * with this line, not with a bare abort or a write through NULL. */
+static void exhausted(void) { fputs("gizlang: napi: the host has no memory left\n", stderr); abort(); }
+static void *must(void *p) { if (!p) exhausted(); return p; }
 
 typedef enum {
     napi_ok, napi_invalid_arg, napi_object_expected, napi_string_expected, napi_name_expected, napi_function_expected,
@@ -130,9 +134,9 @@ NAPI_EXPORT Request *giznapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t 
     Co *c = co_free;
     if (c) co_free = c->next_free;
     else {
-        c = calloc(1, sizeof(Co));
+        c = must(calloc(1, sizeof(Co)));
         c->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (!c || c->stack == MAP_FAILED) abort();
+        if (c->stack == MAP_FAILED) exhausted();
     }
     c->fn = fn; c->kind = kind; c->a = a; c->b = b;
     stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
@@ -207,7 +211,7 @@ NAPI_EXPORT napi_status napi_create_string_utf8(napi_env env, const char *s, siz
 NAPI_EXPORT napi_status napi_create_string_latin1(napi_env env, const char *s, size_t n, napi_value *r) {
     if (!s && n) return done(napi_invalid_arg);
     n = s ? text_length(s, n) : 0;
-    char *u = malloc(n * 2 + 1); size_t k = 0;
+    char *u = must(malloc(n * 2 + 1)); size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < 0x80) u[k++] = (char)c; else { u[k++] = (char)(0xC0 | (c >> 6)); u[k++] = (char)(0x80 | (c & 0x3F)); }
@@ -220,7 +224,7 @@ NAPI_EXPORT napi_status napi_create_string_utf16(napi_env env, const uint16_t *s
     if (!s && n) return done(napi_invalid_arg);
     if (s && n == NAPI_AUTO_LENGTH) { n = 0; while (s[n]) n++; }
     if (!s) n = 0;
-    char *u = malloc(n * 3 + 1); size_t k = 0;
+    char *u = must(malloc(n * 3 + 1)); size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         uint32_t c = s[i];
         if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
@@ -344,7 +348,7 @@ static napi_status utf8_of(napi_value v, char **text, size_t *n) {
     size_t length = 0;
     napi_status s = napi_get_value_string_utf8(env_of(), v, NULL, 0, &length);
     if (s != napi_ok) return s;
-    *text = malloc(length + 1);
+    *text = must(malloc(length + 1));
     s = napi_get_value_string_utf8(env_of(), v, *text, length + 1, n);
     if (s != napi_ok) free(*text);
     return s;
@@ -569,7 +573,7 @@ NAPI_EXPORT napi_status napi_create_async_work(
     napi_async_complete_callback complete, void *data, napi_async_work *r
 ) {
     if (!execute || !r) return done(napi_invalid_arg);
-    napi_async_work w = malloc(sizeof *w);
+    napi_async_work w = must(malloc(sizeof *w));
     w->execute = execute; w->complete = complete; w->data = data;
     *r = w;
     return done(napi_ok);

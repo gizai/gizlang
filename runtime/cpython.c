@@ -25,6 +25,11 @@
 #include <string.h>
 #include <sys/mman.h>
 
+/* The bridge runs inside CPython, which has no fault to take from it: an allocation the host refuses ends the process
+ * with this line, not with a bare abort. */
+static void exhausted(void) { fputs("gizlang: cpython: the host has no memory left\n", stderr); abort(); }
+static void *must(void *p) { if (!p) exhausted(); return p; }
+
 /* ---- the gizlang runtime's stack switch, bound by runtime/python.c */
 typedef void (*SwitchFn)(void **from, void *to);
 typedef void (*PrepareFn)(void **sp, void *stack, size_t size, void (*entry)(void));
@@ -36,7 +41,7 @@ typedef struct { const uint8_t *data; size_t length, at; } In;
 static void out_bytes(Out *o, const void *p, size_t n) {
     if (o->length + n > o->capacity) {
         size_t c = o->capacity ? o->capacity * 2 : 256; while (c < o->length + n) c *= 2;
-        o->data = realloc(o->data, c); if (!o->data) abort(); o->capacity = c;
+        o->data = must(realloc(o->data, c)); o->capacity = c;
     }
     memcpy(o->data + o->length, p, n); o->length += n;
 }
@@ -82,11 +87,11 @@ static Co *co_new(void) {
     Co *c = co_free;
     if (c) co_free = c->next_free;
     else {
-        c = calloc(1, sizeof(Co)); if (!c) abort();
+        c = must(calloc(1, sizeof(Co)));
         c->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (c->stack == MAP_FAILED) abort();
+        if (c->stack == MAP_FAILED) exhausted();
         mprotect(c->stack, 4096, PROT_NONE);
-        coroutines = realloc(coroutines, (co_count + 1) * sizeof(Co *)); c->id = co_count; coroutines[co_count++] = c;
+        coroutines = must(realloc(coroutines, (co_count + 1) * sizeof(Co *))); c->id = co_count; coroutines[co_count++] = c;
     }
     c->done = 0; c->out.length = 0;
     stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
@@ -107,7 +112,7 @@ static int64_t table_get(Table *t, int64_t key) {
 }
 static void table_grow(Table *t) {
     size_t size = t->slots ? (t->mask + 1) * 2 : 64;
-    Table n = { calloc(size, sizeof(Slot)), 0, size - 1 }; if (!n.slots) abort();
+    Table n = { must(calloc(size, sizeof(Slot))), 0, size - 1 };
     if (t->slots) { for (size_t i = 0; i <= t->mask; i++) if (t->slots[i].key && t->slots[i].value) table_put(&n, t->slots[i].key, t->slots[i].value); free(t->slots); }
     *t = n;
 }
@@ -126,7 +131,7 @@ static Table mirrored;   /* address of a CPython object with a mirror there (hel
 static int64_t handle_of(PyObject *o) { return table_get(&handles, ADDR(o)); }
 static void bind_handle(int64_t h, PyObject *o) { table_put(&proxies, h, ADDR(o)); table_put(&handles, ADDR(o), h); }
 static void release_handle(int64_t h) {
-    if (release_count == release_capacity) { release_capacity = release_capacity ? release_capacity * 2 : 64; releases = realloc(releases, release_capacity * 8); }
+    if (release_count == release_capacity) { release_capacity = release_capacity ? release_capacity * 2 : 64; releases = must(realloc(releases, release_capacity * 8)); }
     releases[release_count++] = h;
 }
 static PyObject *ABSENT;   /* 'X': no value (iteration ended, a deletion) */
@@ -135,7 +140,7 @@ static PyObject *ABSENT;   /* 'X': no value (iteration ended, a deletion) */
  * was given, which pydantic then edits in place. Each copy is held so its address stays its own. */
 static Table taken; static PyObject **held; static size_t held_count, held_capacity; static uint32_t live;
 static void take_mark(PyObject *v, uint32_t index) {
-    if (held_count == held_capacity) { held_capacity = held_capacity ? held_capacity * 2 : 64; held = realloc(held, held_capacity * sizeof *held); if (!held) abort(); }
+    if (held_count == held_capacity) { held_capacity = held_capacity ? held_capacity * 2 : 64; held = must(realloc(held, held_capacity * sizeof *held)); }
     held[held_count++] = Py_NewRef(v); table_put(&taken, ADDR(v), (int64_t)index + 1);
 }
 static void forget_marks(void) {
@@ -731,7 +736,7 @@ static void co_main(void) {
     for (;;) co_yield();
 }
 static void co_input(Co *c, const uint8_t *data, size_t length) {
-    uint8_t *copy = malloc(length ? length : 1); if (!copy) abort(); if (length) memcpy(copy, data, length);
+    uint8_t *copy = must(malloc(length ? length : 1)); if (length) memcpy(copy, data, length);
     free((void *)c->in.data); c->in.data = copy; c->in.length = length; c->in.at = 0;
 }
 /* Runs C until it finishes or asks; the reply is its id, the handles it let go, then its result or request. */
