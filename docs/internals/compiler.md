@@ -373,6 +373,11 @@ have full target authority. They lower the same way in a Linux program, which us
 memory operations. Atomic addresses require aligned normal RAM,
 never MMIO. Hosted CPU topology remains in `gizlang:machine`.
 
+`machine_svmEnter` switches an AMD SVM guest and host VMCB with VMSAVE, VMLOAD and VMRUN.
+It preserves the caller's ABI and exchanges guest general registers through the caller's buffer.
+GIF blocks physical interrupts around the transition; VMRUN admits host IRQ exits, and return leaves IF clear.
+The kernel owns SVM admission, VMCB storage, nested mappings, intercepts, FPU state and device policy.
+
 `machine_vector` gives the trap entry of a vector 0..255 and `machine_syscallEntry` the `syscall` entry. The backend
 normalizes frames with and without CPU error codes. GizOS resumes user page faults through it and verifies both
 frame shapes with invalid-opcode and unmapped-page injections.
