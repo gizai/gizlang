@@ -679,6 +679,13 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   program links PostgresML (the `gizdb` server; `Server.Options.pgml`). The program compiles against the
   interfaces it reaches, not all of each unit's. The CLI says each unit that it builds or waits for, and a live
   host shows that line in its heartbeat.
+- **A library unit compiles only its changed functions.** Its IR is cut into batches of up to 32 functions
+  (`split.giz` BATCH), and each function is known by the hash of its own unit. The next build of the same unit keeps
+  each earlier batch's unchanged functions that reach, in their batch, only unchanged ones (a batch's object may hold
+  them inlined), and compiles the rest in new batches. The join links the new batches first, so the first definition
+  of a symbol wins and the stale copies go (`--allow-multiple-definition --gc-sections`). A batch that keeps fewer
+  than half of its functions is compiled again. After three hours of compiler changes, db compiled 155 of 884
+  batches (41 % of the cold CPU time); the hashed units compiled 86 % of its IR again (2026-11-03).
 - **The runtime library is an archive of stored objects.** `bin/giz` `runtime_archive` makes the host's
   (a release target builds its own with `tools/native/payload.giz`). An unchanged runtime compiles nothing (0.15 s), and an
   edit to one file compiles that file (0.3 s). One serial build of all files took 645 s in a release (2026-10-13).
