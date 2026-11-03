@@ -113,7 +113,7 @@ function main(): void {
 
     // Any record flattens to words and back, with no generated code.
     const again = Memory.unflatten<Order>(Memory.flatten(order));
-    console.log(string(again.id));
+    console.log(`${again.id}`);
 }
 ```
 
