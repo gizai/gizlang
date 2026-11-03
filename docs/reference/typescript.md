@@ -55,16 +55,7 @@ An object spread can call a function. The call runs once. It must be the first
 expression that runs in the statement and must run unconditionally. The compiler
 rejects a call spread when holding it before the statement would change this order.
 
-**Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity.
-- The fields, and the `public x: T` parameters of a constructor, make the record. `new Point(1, 2)` runs the
-  constructor.
-- A method gets `this`, the instance, and changes it in place.
-- A getter `get area()` reads as `p.area`, and a setter `set area(v)` runs for `p.area = v`. Static members are reached as `Point.origin()`.
-- In the constructor, `this` exists from the statement where the last field with no initializer gets its value
-  (`this.x = x;`).
-- A generic class `class Box<T>` is generic in its record, constructor and methods: `new Box(3)` is a `Box<i64>`, and a
-  method can have type parameters of its own.
-- There is no `extends` (no inheritance). `implements` names interfaces that the methods implement.
+**Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
 ```typescript gizlang
 class Counter {
     constructor(private count: i64) {}
@@ -79,9 +70,7 @@ function main(): void {
     console.log(`${c.value}`);   // 3
 }
 ```
-**Enums** are numbers or strings. `enum Color { Red, Green = 5, Blue }` makes `Color.Blue` 6, and the type `Color` is an
-`i64`. `Color[6]` is "Blue": the name of the last member of that value, or "" when no member has it.
-`enum Dir { Up = "UP" }` makes a `string`. A **literal union** (`"a" | "b"`, `1 | 2`) is the type of its literals.
+**Enums** and literal unions work as in TypeScript; the rules are in [LANGUAGE: Enums, literal unions and tuples](language.md#enums-literal-unions-and-tuples). `Color[6]` is `"Blue"` for `enum Color { Red, Green = 5, Blue }`.
 
 An **untagged union** `A | B` (`string | number`, `string[] | boolean`) holds a value of one of its members. A value
 of a member's type is one where the union is expected. `typeof x === "string"` (or `!==`) narrows `x` to that member,
@@ -162,27 +151,12 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
   TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
   `a - b || c` of numbers gives a when it is not 0, else c.
 
-**Errors** work as in TypeScript, with the type in the signature.
-- `function f(): T throws E` returns a `Result<T, E>`. `throw e;` fails it. An arrow takes the same `(x: X): T throws E => ...`;
-  an arrow that declares `T` where a function returning `Result<T, E>` is expected throws E the same way.
-- Without `throws`, a function whose own `throw` no `try` block in it catches throws what it throws: X for
-  `throw new X(...)`, `string` for a string, else `Error`. A call of it propagates the same way only where the caller
-  throws too.
-- A call gives the `T`. A failure returns from the caller.
-- `try { ... } catch (e) { ... }` handles a failure. `finally` runs when the statement ends.
-- In a function that does not throw, a call that fails outside a `try` block faults (R004).
-- The standard `Error` (`name`, `message`, `cause`) needs no import: `throw new Error("bad input")` in a
-  `throws Error` function, and `e.message` in its catch.
-- A thrown Error or string that nothing catches is printed after the fault trace.
-
-See [LANGUAGE: Errors](language.md#errors).
+**Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). One difference: a call that fails in a function without `throws` is a fault (R004) unless a `try` block catches it. The failure does not go on to the caller, as it does in TypeScript.
 ```typescript gizlang
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
-A value that may be absent is an `Option<T>` from `gizlang:core`: the value itself, or `undefined`. A call that
-throws, read as a value, is a `Result<T, E>` (`ok` or `err`). `try e` unwraps `ok` or a value. It returns any other
-case from the function. The result type of the function must have that case.
+A value that may be absent is an `Option<T>`: the value itself, or `undefined`. `try e` is described in [LANGUAGE: Errors](language.md#errors).
 ```typescript gizlang
 import {Option} from "gizlang:core";
 
@@ -205,19 +179,7 @@ entries and a `Set` its values, in insertion order. A label (`outer: for (...)`)
 with a literal default and no type (`greeting = "hi"`) has the literal's type. `${x}` of an optional prints its value
 or `undefined`.
 
-**Optional values** are `Option<T>` of `gizlang:core`, with no import. `x?: T` (a field or parameter), `T | undefined`
-and `T | null` are `Option<T>`.
-- Where an Option is expected, `undefined` (or `null`) is none, and a `T` is some of it. So these work:
-  `return undefined;`, `{ name: "a" }` without an optional field, `Options("h", 5)` without the trailing optional
-  fields, and a call without an optional parameter.
-- `a?.b`, `a?.[i]` and `a?.m()` give the Option of the rest of the chain. `a` runs once, in its order in the
-  expression.
-- `x!` is `x.unwrap()`: a fault when there is none. Of a value that is never absent (not an Option or Result), `x!` is `x`, as in TypeScript (`v[0]!`).
-- `x === undefined` and `x !== undefined` test the case and narrow `x`, as `x.kind` tests do. Where `x` is some, `x`
-  reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option.
-- A parameter default is any expression: `function f(n: i64 = 1, tag?: string, items: Vec<i64> = make(n))`. A
-  literal, `[]` or `undefined` is filled in at the call; any other default is computed in the function when the call
-  leaves it out, and may read the parameters before it.
+**Optional values**: the rules are in [LANGUAGE: Types and values](language.md#optional-values). `x?: T` and `T | undefined` are `Option<T>` of `gizlang:core`, with no import.
 
 **Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`
 bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
@@ -321,31 +283,8 @@ declarations stay the module's, which its functions read. A file with `function 
 `main` returns is the exit status of the process; nothing prints it. Declare a method as
 `function Order.total(self: Order): i64` and call it as `o.total()`. The compiler infers effects.
 
-**Tests** are vitest's: `import {test, expect} from "vitest"` (or `"bun:test"`) is gizlang:test, `test("name", () =>
+**Tests** use gizlang:test, with the API of vitest: `import {test, expect} from "gizlang:test"`, `test("name", () =>
 { ... })` (or `it`, in `describe` groups, with hooks, `.each` rows and modifiers) at the top of a `*.test.giz` file
-declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions ([command line](../guides/command-line.md#test-a-program)).
+declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions. `vitest` and `bun:test` import the
+same module, so a test file written for them runs unchanged ([command line](../guides/command-line.md#test-a-program)).
 `giz test FILE` runs them.
-
-**Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
-value's fallback lazily. `Task.zip(first, second)` starts two independent tasks and joins both,
-returning a typed pair or Fault.
-
-**Map optional and successful results.** `option.map((value: T) => f(value))`
-returns `Option<U>` without unwrapping. `option.andThen(f)` chains a function
-that returns `Option<U>`; `result.map(f)` changes only the `ok` value and
-preserves `err`. The compiler dispatches `Vec.map` to its vector builtin and other `map` calls to their typed receiver
-methods.
-
-**Inferred callback results.** For `Option<T>` or `Result<T, E>`, `.map(x => f(x))`
-infers both the `x: T` input and the result type from `f(x)`. Generic callback
-parameters can use the same syntax after earlier call arguments establish their
-types. The compiler keeps effect checking and preserves absent/error branches.
-
-**Callback parameters.** A generic callback parameter bounded by a function type
-(`F extends (value: T) => bool`) gives a lambda its parameter types, and `F` stays the lambda's
-own closure type.
-
-**Composing fallible results.** `result.mapErr(e => message(e))` converts only
-an error. `result.andThen(x => next(x))` chains another `Result` with the same
-error type. `try parser(input).mapErr(e => explanation(e))` propagates a mapped
-error without a temporary default and a two-case `switch`.
