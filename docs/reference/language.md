@@ -292,9 +292,14 @@ plain comment.
 | `@throws TEXT` | The meaning of the `err` case of the Result. |
 | `@example` | An example. A ```` ``` ```` fence keeps `@` lines inside the example. Can repeat. |
 | `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `giz check` and the LSP. It never makes a build fail. |
+| `@mustUse REASON` | On a record or union type: dropping a value of this nominal type in an expression statement is `E_MUST_USE`. Bind, return or pass the value. Generic instances and calls through function values keep the contract. `void` does not bypass it. |
 | `@see NAME` | A related declaration. Can repeat. |
 | `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `db/typed.giz`) follow the rename. The field rename of `giz edit` writes it. |
 | `@was MODULE.NAME` | On a function (or `NAME` from the entry module): its location before a move. Under `giz live`, the calls of a running program reach it. The move of `giz edit` writes it. |
+
+`@mustUse` checks the type of an expression statement. It does not check whether a bound local is later used, make
+its type affine, propagate to enclosing records/containers or run a destructor. It is a result-use contract, not a
+resource lifetime guarantee. Classes, aliases and functions cannot carry this tag.
 
 These are the error `E_DOC`, so docs cannot drift from the code:
 
@@ -332,6 +337,34 @@ reads any record without generated code.
 ### Aliases
 
 `type Ids = Vec<i64>;` names a type. An alias cannot be generic. The two names are the same type.
+
+### Native layouts
+
+`sizeOf<T>()` and `alignOf<T>()` are integer constants from the compiler's native layout. T must be a numeric scalar
+or a fixed record of such fields. Narrow storage types keep their widths here: `sizeOf<u16>()` is 2 even though
+integer expressions compute in 64 bits. Nested records include their natural padding. Managed values, references,
+unions and SIMD register types are refused.
+
+`offsetOf<T>("field")` is a field's byte offset. `offsetOf<T, U>("field")` also checks its exact storage type U.
+The name must be a constant string and private fields keep their normal access rules. `assertLayout<T>(BYTES, ALIGN)`
+checks literal size and alignment contracts at compile time (`E_LAYOUT`, with the required and declared values).
+An accepted contract returns the integer 1 without a runtime check. These calls remain in projected source.
+Queries also fold in module constants without a World cache, so they can define freestanding hardware layouts.
+
+```typescript gizlang
+type Header = { magic: u16; count: u16; sequence: u32; };
+function main(): void {
+    assertLayout<Header>(8, 4);
+    assert(offsetOf<Header, u32>("sequence") === 4);
+}
+```
+
+`gizlang:target` provides distinct `PhysicalAddress` and `VirtualAddress` values and a bounded `Address<T>` view.
+`unsafeRegion<T>` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
+natural alignment. `project<T, U>` checks a byte projection; `element` and `slice` check element ranges before
+multiplication. Typed reads, writes and atomics reject a different pointee type. Narrow writes check their range
+instead of silently truncating. `PhysicalAddress` values have separate load/store methods for DMA pointer fields.
+These views do not own an allocation or establish borrow lifetimes; they do not prevent use after an owner frees it.
 
 ## Statements and expressions
 
@@ -1818,6 +1851,8 @@ to this table.
 | `E_DUPLICATE` | Declared twice. | Rename or remove one of the declarations. |
 | `E_SHADOW` | A local reuses a name already in scope. | Rename the inner local. |
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
+| `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
+| `E_MUST_USE` | An expression statement drops a record or union marked `@mustUse`. | Bind, return or pass the value to a consumer. |
 | `E_ESCAPE` | A closure captures a view or a mutable local it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
 | `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. |
 | `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
