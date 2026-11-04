@@ -238,7 +238,8 @@ method, with no annotation, and compiles to a direct call.
 - `Array.from(x)` makes a Vec of a Vec, a Set or a Map's values, and `Array.from({ length: n }, (_, i) => f(i))` makes
   `n` items.
 - A regex literal `/a+b/u` is a gizlang/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
-  import. A pattern that does not compile faults when it runs.
+  import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
+  for a group that took no part and `null` for no match; a literal keeps no `lastIndex`, so each search starts at 0.
 - `JSON.stringify(x)` writes any value whose type is known: a record as an object of its fields (an `undefined` field
   is left out), a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads

@@ -885,7 +885,8 @@ JavaScript regular expressions, in time linear in the text, as in RE2. There are
 backreferences and no lookaround.
 
 - `regex(pattern, flags)` gives a `Result<Regex, RegexError>`.
-- Then use `test`, `exec(text, from)`, `matchAll`, `count`, `replaceAll` (`$1`, `$&`, `$$`)
+- Then use `test`, `matchAt(text, from)` (the spans), `exec(text)` (the texts, as in TypeScript), `matchAll`,
+  `count`, `replaceAll` (`$1`, `$&`, `$$`)
   and `split`. Offsets are byte offsets. `m.group(i)` gives a group.
 - Flags: `i` (ASCII), `s`. `g` and `u` have no effect.
 - Literal prefixes and required substrings skip starts that cannot match. Small literal
