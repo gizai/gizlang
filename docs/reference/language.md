@@ -1370,8 +1370,9 @@ it runs:
 ### `gizlang/dbus`
 
 - The D-Bus wire protocol, little-endian: `Value`s made by `byte`, `boolean`, `int16`…`uint64`, `double`, `text`,
-  `objectPath`, `typeSignature`, `array(element, items)`, `struct`, `variant` and `dict`; `marshal` and
-  `unmarshalAll(data, at, signature)` align from the message's start; `lookup(dict, key)` reads an `a{sv}`.
+  `objectPath`, `typeSignature`, `array(element, items)`, `byteArray(data)`, `struct`, `variant` and `dict`; a byte
+  array (`ay`) keeps its bytes whole in `data`. `marshal` and `unmarshalAll(data, at, signature)` align from the
+  message's start; `lookup(dict, key)` reads an `a{sv}`.
 - `call`, `signal`, `reply` and `error` make a `Message`; `encode(message, serial)` and `decode(data)` are its bytes.
 - `connect(sys, address)` opens a `unix:path=` bus address, authenticates with EXTERNAL and says Hello (`bus.name` is
   the unique name). `bus.request(call)` waits for the call's return and throws an error reply as `NAME: TEXT`;
