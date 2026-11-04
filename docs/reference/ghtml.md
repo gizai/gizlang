@@ -322,10 +322,10 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
 `bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One copy of GizWeb serves it on each of them
 (`web/*.ts`); only `web/host.ts` knows which runtime it runs on. `giz app.ts` runs the same files as native code
-(below). [examples/todo-ts](../../examples/todo-ts) is such an app:
+(below). [examples/todo-ts](https://github.com/gizai/gizlang/tree/main/examples/todo-ts/) is such an app:
 
 ```
-app.ts          import { app } from "gizweb"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
+app.ts          import { app } from "gizweb"; app({}).listen(8080);
 model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
 package.json    { "type": "module", "dependencies": { "gizweb": "*" } }
 pages/          the site of §7: _layout.ghtml, index.ghtml, [slug].ghtml, about.md, 404.ghtml, api/[id].ts, …
@@ -341,17 +341,18 @@ script is TypeScript, and these forms differ from Gizlang's:
 | `let n = 0;` | `let n: number = 0;` (the type of a state is that of its value) |
 | `const todos = table<Todo>("id desc");` | `const todos = table(Todo, "id desc");`: `Todo` is the schema value of `model.ts` |
 | a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max })`, `flag()`, `number({ min, max })` |
-| `params.get("slug")` | `params.slug` |
 | `api/[id].giz`, `export function handle(props)` | `api/[id].ts`, `export function GET(props)` (or `POST`, …, or `handle`): a `Response` |
 | `_middleware.giz`, `before(props): Option<Http.Response>` | `_middleware.ts`, `before(props): Response \| undefined` |
 
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
-  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). An app makes its
-  tables when they are missing.
+  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). A page makes the
+  tables it shows when they are missing.
 - `tbl.where(row => cond, { order, limit })` and `tbl.count(row => cond)` test the rows of the table in memory: the
   page reads the whole table once for each request.
 - A rule of a field refuses a form with status 422 and the reason in the field's slot; a bound field that another tab
-  changed meanwhile is a 409 conflict. A change of a table renders the page again in every tab that shows it.
+  changed meanwhile is a 409 conflict. A handler refuses the same way with `throw rejected(new Map([["text", "Too
+  long."]]))` or `throw conflict("todos")`: an `Error` named `Rejected` or `Conflict` (`problems(error)` gives the
+  fields back). A change of a table renders the page again in every tab that shows it.
 - `<title>`, `<meta>` and `<link>` go to the head from any file; the innermost file's win. A scoped `<style>` puts its
   class only on the elements a rule of the file can match; a component's style comes with the first use of it.
 - `PORT` and `HOST` choose the address (8080 on 127.0.0.1). A page answers with `server-timing` (the render time, the
