@@ -17,3 +17,9 @@ for (const tag of ["ko-KR", "de-DE"]) {
   console.log(new Intl.DateTimeFormat(tag, { timeZone: "UTC" }).format(day), "|", new Intl.DateTimeFormat(tag, { dateStyle: "full", timeStyle: "short", timeZone: "UTC" }).format(day));
   console.log(new Intl.RelativeTimeFormat(tag).format(-3, "day"), "|", new Intl.ListFormat(tag).format(["a", "b", "c"]), "|", new Intl.NumberFormat(tag).resolvedOptions().locale);
 }
+// Date's toLocale*String and String's localeCompare are Intl's DateTimeFormat and Collator.
+const noon = new Date(Date.UTC(2024, 0, 15, 13, 5, 9));
+console.log(noon.toLocaleString("en-US", { timeZone: "UTC" }), "|", noon.toLocaleDateString("de-DE", { timeZone: "UTC" }), "|", noon.toLocaleTimeString("en-GB", { timeZone: "UTC" }));
+console.log(noon.toLocaleDateString("en-US", { dateStyle: "long", timeZone: "UTC" }), "|", noon.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "+09:00" }));
+console.log("a".localeCompare("B"), "a".localeCompare("A", "en", { sensitivity: "base" }), "ä".localeCompare("z", "de"), "10".localeCompare("9", undefined, { numeric: true }));
+try { noon.toLocaleString("en", { timeZone: "Nowhere/City" }); } catch (e) { console.log(e.constructor.name); }
