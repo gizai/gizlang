@@ -284,6 +284,7 @@ and comes before `listen`:
 | `.actions(list)` | The app's own actions (`Model.action`), beside the five tools of each table |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
+| `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
 
 `app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
 
