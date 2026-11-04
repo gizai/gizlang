@@ -223,7 +223,7 @@ Three hot, pure functions of real packages, in different styles:
 
 ### Method
 
-[b/run.mjs](b/run.mjs) runs the three engines alternately, with the order rotated each round, pinned to
+[b/run.giz](b/run.giz) runs the three engines alternately, with the order rotated each round, pinned to
 CPUs 30 and 31 (two physical cores) with `taskset`.
 
 - Warm: one process per workload, which runs it 1 s untimed and then 2 s timed. 7 rounds.
@@ -336,16 +336,16 @@ node report.mjs manifests.jsonl ~/runs ~/out              # the tables above
 # Experiment B
 npm install --prefix ~/b --ignore-scripts fast-deep-equal@3.1.3 ms@2.1.3 cookie@0.7.2
 node b/bench.mjs once ~/b                                 # checksums
-node b/run.mjs ~/bin/bench ~/tools/node/bin/node ~/tools/bun-linux-x64/bun ~/b 31 7 30,31 > b.json
-node b/table.mjs b.json
+~/bin/run ~/bin/bench ~/tools/node/bin/node ~/tools/bun-linux-x64/bun ~/b 31 7 30,31   # the tables above
 ```
 
-The Gizlang program is built from a gizlang checkout and copied to `~jsbench/bin/bench`:
+The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
 
 ```sh
 bin/giz build bench/compiler/js/b/bench.giz -o /tmp/js-bench
+bin/giz build bench/compiler/js/b/run.giz -o /tmp/js-run
 /tmp/js-bench check                                       # the fallback paths
 ```
 
-Raw outputs (`manifests.jsonl`, `runs/`, `out/`, `b.json`) are not kept in git. A rerun gets other
+Raw outputs (`manifests.jsonl`, `runs/`, `out/`) are not kept in git. A rerun gets other
 download counts and possibly newer releases.
