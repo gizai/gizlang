@@ -1,6 +1,6 @@
 # JavaScript acceptance benchmarks
 
-Six small programs that the JavaScript lane must run faster than Bun (ROADMAP §0).
+Six small programs that the JavaScript lane must run faster than Bun.
 Each is plain JavaScript: Node and Bun run the same file, and `bin/giz build` adds the script header itself.
 
 | File | Measures |

@@ -391,7 +391,7 @@ char *tmpnam(char *name);
 #define fopen64 fopen
 #define tmpfile64 tmpfile
 
-/* fcntl.h: the asm-generic open flags; runtime/linux.giz translates them for AArch64 and Xtensa. */
+/* fcntl.h: the asm-generic open flags; gizlang:linux openFlags (sdk/core/linux.giz) translates them for AArch64 and Xtensa. */
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2

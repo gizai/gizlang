@@ -1,7 +1,7 @@
 # Tasks at scale
 
 This benchmark measures the memory for each task and the switch time at many tasks, against the
-goroutines of Go (ROADMAP §3). Do this before anyone uses a task for each connection or each row.
+goroutines of Go. Do this before anyone uses a task for each connection or each row.
 
 - `main.giz` spawns N tasks. Each task pauses 10 times. Then it joins them.
 - `main.go` does the same with goroutines on one OS thread (`GOMAXPROCS(1)`), as a Gizlang World runs its tasks.

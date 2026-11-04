@@ -3,7 +3,7 @@
 
 /* CPython itself beside the VM: binary extension modules (a wheel's .so, such as pydantic-core) and CPython's C
  * standard modules (array, _decimal, unicodedata, ...) run in CPython's own object model, built from CPython's source
- * into libgizpython (tools/cli/common.giz pythonRuntime). The VM loads it on the first message (vm/pycapi.giz).
+ * into libgizpython (tools/cli/python.giz pythonRuntime). The VM loads it on the first message (vm/pycapi.giz).
  *
  * The two object worlds meet by one rule. A value (None, bool, int, float, complex, slice, str, bytes, bytearray, and tuple,
  * list, dict, set and frozenset of values) is copied. Every other object stands for itself by a handle: a gizlang
@@ -30,7 +30,7 @@
 static void exhausted(void) { fputs("gizlang: cpython: the host has no memory left\n", stderr); abort(); }
 static void *must(void *p) { if (!p) exhausted(); return p; }
 
-/* ---- the gizlang runtime's stack switch, bound by runtime/python.c */
+/* ---- the gizlang runtime's stack switch, given by the VM (vm/pycapi.giz gizpython_bind) */
 typedef void (*SwitchFn)(void **from, void *to);
 typedef void (*PrepareFn)(void **sp, void *stack, size_t size, void (*entry)(void));
 static SwitchFn switch_to; static PrepareFn stack_prepare;
@@ -776,7 +776,7 @@ static int initialize(void) {
     return f && PyDict_SetItemString(builtins, "__import__", f) == 0 ? 0 : -1;
 }
 
-/* ---- the library's entries (runtime/python.c) */
+/* ---- the library's entries (vm/pycapi.giz calls them) */
 __attribute__((visibility("default"))) void gizpython_bind(SwitchFn sw, PrepareFn prepare) { switch_to = sw; stack_prepare = prepare; }
 __attribute__((visibility("default"))) int gizpython_enter(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
     if (initialize() < 0) return -1;

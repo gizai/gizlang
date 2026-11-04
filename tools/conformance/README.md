@@ -1,7 +1,7 @@
 # Conformance runners
 
 These runners measure how much TypeScript and JavaScript the Gizlang compiler can compile and run. Each
-milestone of ROADMAP §0 runs them again. The numbers are in
+compiler milestone runs them again. The numbers are in
 [JavaScript and Python](../../docs/guides/javascript-python.md#conformance).
 
 ## Files
