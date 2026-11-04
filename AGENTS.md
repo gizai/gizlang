@@ -36,6 +36,7 @@ your change needs.
   ([tests/README](tests/README.md)).
 - At easily misread code, one comment line says the intent and what breaks if it changes.
 - A function that can fail declares `T throws E`, returns its value and `throw`s; it never returns `Result.ok`/`Result.err`.
+  The compiler's workspace is the one exception ([COMPILER](docs/internals/compiler.md#workspace-and-limits)).
 
 ## Where to read
 
