@@ -30,12 +30,15 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Or load a package (two passes, refer to [Packages](#packages)). | `package`, `integrity` (sha256) |
 | Add the SDK modules that a program imports. | `sdk/package.json` only: `sdk_sources` reads the names from the bundle |
 | Resolve modules, imports and exports. | `modules` |
-| Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries` |
+| Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries`, `types` (questions about a checked type or place, which the back end and the tools ask too) |
 | Lower markup (TSX) to `gizlang/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
 | Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
 | Remove the internal functions that nothing reaches. This step does not apply to live generations, whose units are keyed. | `prune` |
-| Or print source, inspect, or plan. | `projection`, `inspection` |
+| Or print source, inspect, or plan. | `projection`, `inspection`, `facts` (what the check recorded) and `factreply` (its reply) |
 | Entry, tool protocol, error names. | `main` |
+
+The modules import one way: none imports a module that imports it (`bin/giz structure`). A question that a lower
+module asks about checked code (a type, a field, a place) lives in `types`, not in the `checker` that answers it.
 
 `doc` validates `@mustUse` on nominal record/union declarations before function bodies check. The checker rejects
 expression statements of these types with `E_MUST_USE`; generic instances read the contract of their template.
