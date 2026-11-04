@@ -316,3 +316,58 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
   a catalog that is behind. A translation that drops an element or names a missing placeholder stops the build at its line.
 - `/ko/…` is the Korean address of a page, `?hl=ko` the person's choice, and a browser opens its own language;
   `<LanguagePicker {locale} {languages} path={request.path}/>` links the languages. A file with no catalog compiles as it did.
+
+## 10. On Node, Bun, Deno and giz
+
+An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
+`bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One copy of GizWeb serves it on each of them
+(`web/*.ts`); only `web/host.ts` knows which runtime it runs on. `giz app.ts` runs the same files as native code
+(below). [examples/todo-ts](../../examples/todo-ts) is such an app:
+
+```
+app.ts          import { app } from "gizweb"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
+model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
+package.json    { "type": "module", "dependencies": { "gizweb": "*" } }
+pages/          the site of §7: _layout.ghtml, index.ghtml, [slug].ghtml, about.md, 404.ghtml, api/[id].ts, …
+components/     Card.ghtml and the other components of the app
+```
+
+The markup, the directives, events, binding, slots, scoped style and the folder of pages are those of §3 to §7. The
+script is TypeScript, and these forms differ from Gizlang's:
+
+| Gizlang | TypeScript |
+| --- | --- |
+| `let q = "" @url;`, `@local`, `@cookie` | `let q: string = url("");`, `local("")`, `cookie("")` |
+| `let n = 0;` | `let n: number = 0;` (the type of a state is that of its value) |
+| `const todos = table<Todo>("id desc");` | `const todos = table(Todo, "id desc");`: `Todo` is the schema value of `model.ts` |
+| a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max })`, `flag()`, `number({ min, max })` |
+| `params.get("slug")` | `params.slug` |
+| `api/[id].giz`, `export function handle(props)` | `api/[id].ts`, `export function GET(props)` (or `POST`, …, or `handle`): a `Response` |
+| `_middleware.giz`, `before(props): Option<Http.Response>` | `_middleware.ts`, `before(props): Response \| undefined` |
+
+- The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
+  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). An app makes its
+  tables when they are missing.
+- `tbl.where(row => cond, { order, limit })` and `tbl.count(row => cond)` test the rows of the table in memory: the
+  page reads the whole table once for each request.
+- A rule of a field refuses a form with status 422 and the reason in the field's slot; a bound field that another tab
+  changed meanwhile is a 409 conflict. A change of a table renders the page again in every tab that shows it.
+- `<title>`, `<meta>` and `<link>` go to the head from any file; the innermost file's win. A scoped `<style>` puts its
+  class only on the elements a rule of the file can match; a component's style comes with the first use of it.
+- `PORT` and `HOST` choose the address (8080 on 127.0.0.1). A page answers with `server-timing` (the render time, the
+  reads and the writes).
+- With `NODE_ENV` other than `production`, a saved `.ghtml`, `.md` or `.html` file serves at once and the open tabs
+  render again in place, keeping their input, focus and scroll. A page that fails shows its error over every open tab,
+  at the line of its `.ghtml` file, until a save fixes it. A saved `.ts` file needs a new process
+  (`node --watch app.ts`). In production a page goes out compressed (brotli or gzip), and the kernel and the style
+  sheet at an address of their content, kept for a year.
+- The module of each `.ghtml` file is written beside it, to a hidden `.NAME.ghtml.HASH.mts`; an app's `.gitignore`
+  holds `.*.mts`.
+- These runtimes have no Gate, sign-in, admin screens, agent tools, Tailwind step or catalogs (§5, §6, §9).
+
+On giz, `giz app.ts` compiles the same files to native code, as a `.giz` program (`giz build --release app.ts` for a
+binary). The `.ts` files are Gizlang source ([TYPESCRIPT](typescript.md#typescript-files)); `gizweb`'s `app` and
+`schema` are `web/start.giz`, and the build gives `app` the site of the `pages/` folder beside it. The script forms
+of the table above compile to their Gizlang meaning. The database is GizDB: `data/db` beside the app, or a GizDB
+server that `DATABASE_URL` names (a SQLite file is refused). An option of `where` is a literal there
+(`{ order: "id desc" }`).

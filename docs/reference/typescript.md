@@ -8,7 +8,7 @@ features that are not on this page are compile errors. They never get a differen
 `giz check FILE` gives the line, the rule and usually the fix.
 
 This page is about Gizlang source: `.giz` files and the `.ts` files of a Gizlang project. Every form of both compiles to
-static native code. A `.ts` file also runs unchanged on Node and Bun, so it holds only the forms whose result is the
+static native code. A `.ts` file also runs unchanged on Node, Bun and Deno, so it holds only the forms whose result is the
 same there ([TypeScript files](#typescript-files)). Any other `.ts`, `.mts` or `.cts` file, npm's, keeps its TypeScript
 meaning on the JavaScript compatibility engine ([COMPILER: JavaScript entry](../internals/compiler.md#javascript-entry)).
 
@@ -296,8 +296,10 @@ same module, so a test file written for them runs unchanged ([command line](../g
 A `.ts` file is Gizlang source when the nearest `package.json` above it has a `gizlang` field or depends on `gizlang`,
 `gizweb` or `gizdb`, it is not below `node_modules`, and it imports no npm package of the project's `node_modules`. The
 compiler compiles it statically, as a `.giz` file; it never goes to the JavaScript engine. A form that cannot compile
-statically is a compile error. The same file runs on Node (`node app.ts`) and Bun (`bun app.ts`) with no build. A `.giz`
-file and a `.ts` file import each other. A `.ts` file that imports an npm package is a bridge to npm, which runs on the
+statically is a compile error. The same file runs on Node (`node app.ts`), Bun (`bun app.ts`) and Deno
+(`deno run -A app.ts`) with no build; `giz run --on node app.ts` (or `bun`, `deno`) does the same, and `giz app.ts` runs
+it as native code ([GHTML §10](ghtml.md#10-on-node-bun-deno-and-giz) for a GizWeb app). A `.giz` file and a
+`.ts` file import each other. A `.ts` file that imports an npm package is a bridge to npm, which runs on the
 JavaScript engine ([JavaScript and Python](../guides/javascript-python.md#using-npm-and-pip-packages)).
 
 A `.ts` file holds TypeScript syntax only, so a host strips its types and runs it. A form whose result on Node or Bun
