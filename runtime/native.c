@@ -54,13 +54,10 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
     if (name != small) free(name);
     return (int64_t)(uintptr_t)symbol;
 }
-/* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary), bound at its
- * first call: TEXT holds the library names, then the function's name, each ended by a zero byte. The first library
- * the system has that defines the name wins, and SLOT keeps it. Fault 15 when none does. */
-void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *) *slot, const char *text) {
-    (void)ctx;
-    void *bound = atomic_load_explicit(slot, memory_order_acquire);
-    if (bound) return bound;
+/* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
+ * libraries that defines it, which stays open; 0 when none does. TEXT holds the library names, then the function's
+ * name, each ended by a zero byte. An isolated live host calls it before it is confined (runtime/live.c preload). */
+void *gizlang_native_find(const char *text) {
     const char *name = text + strlen(text) + 1;
     for (const char *at = text; *at;) {
         size_t n = strcspn(at, " ");
@@ -69,12 +66,22 @@ void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *)
         if (n < sizeof(path)) {
             memcpy(path, at, n); path[n] = 0;
             void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-            if (library) bound = dlsym(library, name);
-            if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
+            void *bound = library ? dlsym(library, name) : NULL;
+            if (bound) return bound;
             if (library) dlclose(library);
         }
         at += n; while (*at == ' ') at++;
     }
+    return NULL;
+}
+/* The function TEXT names (gizlang_native_find), bound at its first call: SLOT keeps it. Fault 15 when no library
+ * defines it. */
+void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *) *slot, const char *text) {
+    (void)ctx;
+    void *bound = atomic_load_explicit(slot, memory_order_acquire);
+    if (bound) return bound;
+    bound = gizlang_native_find(text);
+    if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
     *status = GIZLANG_FAULT_LIBRARY;
     return NULL;
 }
