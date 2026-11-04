@@ -54,6 +54,9 @@ export function main(): i64 { return ANSWER + 2; }
   assignment changes it, but a changing method or an element assignment does, as in TypeScript.
 - What an initializer makes for a task (a `Task.cell`, a channel) belongs to the World, as the constant does, not to the
   task that read it first: a later request's task still uses it.
+- A constant may have the name of a type, as in TypeScript (`export type Note = {...}; export const Note = schema(...)`):
+  a type position reads the type, an expression the constant, and an import of the name takes both. Any other two
+  declarations of one name are `E_DUPLICATE`.
 
 ### Records
 
