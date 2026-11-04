@@ -110,13 +110,13 @@ the two cards side by side.
 import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
-import * as Tokens from "gizweb/tokens";
+import * as Tokens from "gizweb/tokens.ts";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(sys: System): i64 {
-    const theme = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), false)!;
+    const theme = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), false)!;
     return Pages.app(sys, site).theme(theme).listen(8080);
 }
 ```
@@ -224,11 +224,11 @@ the code colors) below 4.5:1 is an error that names the pair and the ratio. A co
 
 ```typescript gizlang title="theme.giz"
 import * as Web from "gizweb";
-import * as Tokens from "gizweb/tokens";
+import * as Tokens from "gizweb/tokens.ts";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {
-    return try Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand), Tokens.Theme("dark", brandDark)]), false);
+    return try Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }, { name: "dark", json: brandDark }]), false);
 }
 ```
 

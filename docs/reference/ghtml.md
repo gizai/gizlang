@@ -215,14 +215,14 @@ import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
 import * as Tailwind from "gizweb/tailwind";
-import * as Tokens from "gizweb/tokens";
+import * as Tokens from "gizweb/tokens.ts";
 
 /** The pages of the site. Each server thread makes its own. */
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
 
 /** Serves the site on port 8080, with the style sheet of the Tailwind classes that its files use. */
 export function serve(sys: System, brand: string): i64 {
-    const tokens = Tokens.css(Web.uiTheme().concat([Tokens.Theme("", brand)]), true)!;   // the default theme and the brand: @theme
+    const tokens = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), true)!;   // the default theme and the brand: @theme
     const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
     return Pages.app(sys, site).theme(css).listen(8080);
 }
