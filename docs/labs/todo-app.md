@@ -29,7 +29,7 @@ my-todo-app/
 `model.giz` declares one table:
 
 ```typescript gizlang file="examples/todo/model.giz"
-import * as Model from "gizdb:model";
+import * as Model from "gizdb/model";
 
 /** A thing to do. The key is made when the record is added and sorts by time. */
 @Model.Table("todos")
@@ -99,8 +99,8 @@ header, the filter, the empty state and its own layout. The [GizWeb guide](../gu
 // TLS_DOMAINS=todo.example.com set, it gets its certificate and serves HTTPS with HTTP/2 and HTTP/3.
 // The todos live in the GizDB database that this process serves, in the folder data/db: there is no server to start.
 // DATABASE_URL may name a gizdb or PostgreSQL server instead.
-import {System} from "gizlang:system";
-import * as Pages from "gizweb:pages";
+import {System} from "gizlang/system";
+import * as Pages from "gizweb/pages";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 

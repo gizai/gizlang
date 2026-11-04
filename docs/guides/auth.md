@@ -48,7 +48,7 @@ return app.signIn(Pages.People("Notes", origin, true, utf8(secret), owner!, mail
 - `app.signIn` serves `Auth.routes` at `/auth/…`, and each page asks as the person of the session. The Gate judges each
   read and write.
 - The example refuses mail delivery, so the email-link path does not pretend to send mail. `mail(served)` with
-  `gizlang:mail` sends it. Configure HTTPS, your public origin (`APP_ORIGIN`) and a mail sender before public deployment.
+  `gizlang/mail` sends it. Configure HTTPS, your public origin (`APP_ORIGIN`) and a mail sender before public deployment.
 
 The rest of this guide is the `Auth` module itself, for an app that writes its own routes.
 

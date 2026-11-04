@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* A process isolated from the machine: a process per tenant.
- * A program started with GIZLANG_ISOLATE=1 in its environment (gizlang:system
+ * A program started with GIZLANG_ISOLATE=1 in its environment (gizlang/system
  * SpawnOptions.isolated) confines itself before any of its code runs, while
  * it still has one thread (gizlang_run_main):
  *

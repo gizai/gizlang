@@ -23,7 +23,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 | Executed inline-cache sites that end monomorphic | 83.9% of sites; 67.6% weighted by execution count |
 | The same, when V8 string representations, maps with the same property names and objects under construction count as one shape | 90.2% of sites; 89.3% weighted |
 | Packages with types | 49 of 50: 28 bundle `.d.ts`, 21 have `@types/*`, 1 has none |
-| Warm, specialized Gizlang against Node / Bun | 1.3–13x faster than Node, 1.1–10x faster than Bun on three package functions; 19–25x slower than both when the regex runs on today's `gizlang:regex` |
+| Warm, specialized Gizlang against Node / Bun | 1.3–13x faster than Node, 1.1–10x faster than Bun on three package functions; 19–25x slower than both when the regex runs on today's `gizlang/regex` |
 | Cold | process start 2.1 ms against 17.7 ms (Node) and 6.9 ms (Bun); Gizlang's first call costs what a warm call costs (0.1–0.6 ms); Node's first calls take 1.4–6.5 ms and Bun's 1.3–4.8 ms, timed in-process |
 
 ## Experiment A: the premise
@@ -47,7 +47,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 
 - The steps ran as `premise.giz` (removed after the experiment; it is at gizlang 2d76479bb). The numbers here were taken with the Node scripts it replaced
   (acorn 8 for the static scan); on the same inputs it gives their output.
-- **Static** (`scan`, with the VM's parser `gizvm:jsparse`): each feature is charged to the innermost
+- **Static** (`scan`, with the VM's parser `gizvm/jsparse`): each feature is charged to the innermost
   function. The parser has no `with` statement, so a file with one counts as a parse error; no function of
   the 50 packages uses it. Features: direct `eval`, `Function(...)` and `new Function`, `with`, `Proxy`, prototype writes (`__proto__ =`,
   `Object.setPrototypeOf`, `Reflect.setPrototypeOf`), any `Reflect.*`, `arguments.callee`,
@@ -220,7 +220,7 @@ Three hot, pure functions of real packages, in different styles:
     shapes, a non-string or empty argument to `ms`, a custom `decode` and a non-string for cookie.
     `bench check` runs them.
   - The `ms` regex literal is compiled twice: by hand into the DFA an ahead-of-time regex compiler would
-    emit (`ms`), and with today's `gizlang:regex`, compiled once at start (`ms-libregex`).
+    emit (`ms`), and with today's `gizlang/regex`, compiled once at start (`ms-libregex`).
 - `fast-deep-equal-hand` is the same specialization written in JavaScript and run on Node and Bun. It
   separates what the specialization saves from what native code saves.
 
@@ -283,7 +283,7 @@ Process start: Gizlang 2.19, 2.09, 2.06 ms; Node 17.91, 17.89, 17.67 ms; Bun 7.1
   1.6x faster than Node and 1.3x faster than Bun. V8 does not reach it on its own: `equal` is one generic
   function whose `a[key]` and `Object.keys` sites see every type of the tree.
 - **ms, 1.3–1.7x,** with the regex compiled ahead of time. **V8 and Bun win 19–25x** when the regex runs on
-  `gizlang:regex`. That library builds its lazy DFA for each search and replays the program to find the
+  `gizlang/regex`. That library builds its lazy DFA for each search and replays the program to find the
   groups (its header says so). V8's Irregexp and Bun's JavaScriptCore compile the literal to native code
   once. A compiler of untyped JavaScript must compile regex literals ahead of time, as `ms` does here by
   hand, or it loses on regex-bound code.

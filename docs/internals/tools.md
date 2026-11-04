@@ -92,7 +92,7 @@ parse sources.
 
 | Command | Result |
 | --- | --- |
-| `giz doc NAME` | The docs of a module (`gizlang:json`), a declaration (`Json.get`) or a command (`check`), as text. |
+| `giz doc NAME` | The docs of a module (`gizlang/json`), a declaration (`Json.get`) or a command (`check`), as text. |
 | `giz doc --json` | The whole reference. |
 | `giz doc --json --package FILE` | The reference of one package (`package.json`) or file, not of the SDK. |
 | `giz doc --check` | Diagnostics `PATH:LINE: KIND: MESSAGE` for each problem, and exit status 1 if there is one. |
@@ -104,7 +104,7 @@ its doc comment. `giz doc` adds:
 - The signature, from the declared source span, without the body, `export` or the native binding.
   A record with a hidden field (`_name`) shows only its name. A `_` name is not in the reference.
 - `refs`: each `[Name]` in a doc text, and each `@see` name, resolved to a declaration id
-  (`gizlang:json#Json.get`). A Markdown link, a code span, a fenced block and an index
+  (`gizlang/json#Json.get`). A Markdown link, a code span, a fenced block and an index
   (`v[i]`) are not references.
 - The checks of `--check`:
 
@@ -197,7 +197,7 @@ the meaning of a file. `--check` lists the files that are not formatted and exit
 the records that they contain (`tools/codec/main.giz`).
 
 - For each named type: `encodeT(value): string` and `decodeT(text): Result<T, JsonError>`.
-- For all types: `writeT` and `readT`, on the writer and pull reader of `gizlang:json`.
+- For all types: `writeT` and `readT`, on the writer and pull reader of `gizlang/json`.
 
 Fields can be:
 

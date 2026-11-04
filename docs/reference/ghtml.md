@@ -159,7 +159,7 @@ table is empty and a write is refused.
 secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
-`gizlang:mail`, for example).
+`gizlang/mail`, for example).
 
 `app.mount(m)` answers beside the pages: `m(own, context)` makes a serving thread's `Pages.Mount`, whose `answer(request, owner)`
 gives a reply plan for a request it takes (none: the pages answer it) and whose `upload(request)` takes, from its head alone, a
@@ -211,11 +211,11 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
 ```typescript gizlang
-import {System} from "gizlang:system";
+import {System} from "gizlang/system";
 import * as Web from "gizweb";
-import * as Pages from "gizweb:pages";
-import * as Tailwind from "gizweb:tailwind";
-import * as Tokens from "gizweb:tokens";
+import * as Pages from "gizweb/pages";
+import * as Tailwind from "gizweb/tailwind";
+import * as Tokens from "gizweb/tokens";
 
 /** The pages of the site. Each server thread makes its own. */
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
@@ -263,8 +263,8 @@ The module `.tables` of a folder is written the same way: `tables()` is the Shap
 names no page and no table by hand:
 
 ```
-import {System} from "gizlang:system";
-import * as Pages from "gizweb:pages";
+import {System} from "gizlang/system";
+import * as Pages from "gizweb/pages";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
@@ -279,7 +279,7 @@ and comes before `listen`:
 | Step | What it adds |
 | --- | --- |
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
-| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizweb:admin`) |
+| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizweb/admin`) |
 | `.signIn(Pages.People(…))` | Many people, signed in by gizweb Auth (§5); `app.account(email, name, password)` makes the owner's account |
 | `.actions(list)` | The app's own actions (`Model.action`), beside the five tools of each table |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
@@ -307,7 +307,7 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 <p>Read the <a href="/terms">terms</a>, {user.name}.</p>   →   "Read the {#a}terms{/a}, {$name}."
 ```
 
-- A page has the ambient `locale` (the request's language, a `Locale` of `gizlang:locale`) and `languages` (the site's). A component
+- A page has the ambient `locale` (the request's language, a `Locale` of `gizlang/locale`) and `languages` (the site's). A component
   translates its text when it declares `prop locale: Locale;`, and a caller passes it: `<Card {locale}/>`.
 - `<template plural={n}>` with `<template case="one">`, `case="other"` and exact counts (`case="=0"`) is one message whose translation
   names the plural categories of its own language.

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* The runtime services behind gizlang:system (sdk/core/system.giz): files, TCP,
+/* The runtime services behind gizlang/system (sdk/core/system.giz): files, TCP,
  * UDP, DNS, arguments and environment for programs, as Gizlang-convention
  * functions (int32_t *status, Gizlang_Context *, flattened arguments; an owned
  * string or bytes result is written through the last pointer).
@@ -410,7 +410,7 @@ int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
     if (!stream) { if (!*status) *status = GIZLANG_FAULT_TASK; return 0; }
     return handle_of(stream);
 }
-/* The same root for TypeScript's globals (gizlang:node ambient): its own name, as the entry declares the root's. */
+/* The same root for TypeScript's globals (gizlang/node ambient): its own name, as the entry declares the root's. */
 int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) { return gizlang_system_root(status, context); }
 /* A directory, relative to the working directory or absolute, with read,
  * write, create and truncate rights: System holds the process's authority,
@@ -928,7 +928,7 @@ void gizlang_system_entries_read(int32_t *status, Gizlang_Context *context, int6
  * bytes ahead holds no buffer: a read lands in the thread's scratch, and only
  * the bytes it got are kept, so an idle keep-alive connection holds no read
  * buffer (16 KiB each made 2,000 idle connections hold 33 MB). */
-/* AHEAD_MOST holds a whole request at gizlang:http's limits. */
+/* AHEAD_MOST holds a whole request at gizlang/http's limits. */
 enum { AHEAD_FIRST = 16384, AHEAD_MOST = 1 << 25, AHEAD_ROOM = 4096, AHEAD_HAND = 65536 };
 /* A loop thread reads one connection at a time: give, then take. */
 static GIZLANG_TLS char ahead_scratch[AHEAD_FIRST];

@@ -1,4 +1,4 @@
-// Open addressing as in gizlang:collections, on integer and string keys.
+// Open addressing as in gizlang/collections, on integer and string keys.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

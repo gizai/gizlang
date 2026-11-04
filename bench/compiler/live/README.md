@@ -16,7 +16,7 @@ Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 - An edit to a type or constant still builds every unit again.
 - A signature edit builds again the units of the function and its callers. In that program this is
   2 of 64 units, but the one caller is a `main` of 12,500 lines, so it is still 4.9 s.
-- Named state (`gizlang:live`) survives generations, and migrates field by field when its type
+- Named state (`gizlang/live`) survives generations, and migrates field by field when its type
   changes. Cell keys include type and field names, so code in flight never receives a value of a changed type.
 - Publication under load is measured. `tests/tools/live/run.giz` publishes generations while `main`
   makes calls continuously. Every call runs in one generation, with no failures. Before, a call

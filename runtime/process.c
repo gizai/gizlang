@@ -515,7 +515,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     if(leaked){fflush(stdout);fprintf(stderr,"gizlang: %lld bytes not freed\n",(long long)leaked);return 70;}
     return gizlang_main_status(result,kind);
 }
-/* A test takes at most this long unless it sets its own limit (gizlang:test, vitest's `test(name, fn, ms)`):
+/* A test takes at most this long unless it sets its own limit (gizlang/test, vitest's `test(name, fn, ms)`):
  * tests/db/run.giz ran 33 minutes with no verdict. A slower one fails as `over`, and its worker stops: the worker's
  * later tests print no line, and the cli calls the verdict incomplete. */
 #define TEST_MOST_SECONDS 10
@@ -545,7 +545,7 @@ static void over(int signal_number) {
 #endif
 /* One test in its own World, its output (prints and a fault's trace) caught in CAUGHT and kept only for a failure. Its
  * line, a tab and its NAME last (a vitest test's name has spaces), then the caught output as `| ` lines, go to OUT:
- * `ok|fail FINGERPRINT MILLISECONDS [reason]`, or `skip|todo FINGERPRINT 0` for a test marked so (gizlang:test
+ * `ok|fail FINGERPRINT MILLISECONDS [reason]`, or `skip|todo FINGERPRINT 0` for a test marked so (gizlang/test
  * mark). A test marked to fail passes when it fails and fails when it passes. */
 static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
@@ -649,7 +649,7 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
 #endif
 }
 
-/* Process signals as a stream a task reads (gizlang:system System.signals),
+/* Process signals as a stream a task reads (gizlang/system System.signals),
  * not as handlers: a server waits for TERM in a task and checkpoints before it
  * exits. The first subscription to a signal installs one handler for it. The
  * handler only counts the signal and completes the operation each parked

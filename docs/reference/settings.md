@@ -68,7 +68,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZ_STORAGE_EC_AFTER_MS`, `GIZ_STORAGE_GC_EXCLUSIVE` | The age at which copies become erasure-coded stripes (negative: never), and `1` to run garbage collection only with exclusive access. | [Storage internals](../internals/storage.md) |
 | `GIZ_S3_ENDPOINT`, `GIZ_S3_REGION`, `GIZ_S3_ACCESS`, `GIZ_S3_SECRET` | For `giz storage s3`: the gateway, its region, and the access key and secret. | [Storage](../guides/storage.md) |
 | `GIZ_S3_ENDPOINT_HOST`, `GIZ_S3_TLS_CHAIN`, `GIZ_S3_TLS_KEY`, `GIZ_S3_NATIVE_CREDENTIAL`, `GIZ_S3_CAPABILITY_KEY`, `GIZ_S3_MEASURE` | For the S3 gateway: its host name, certificate chain and key, the credential that it uses on the range, the key of its signed capabilities, and `1` to log the bytes of each operation. | [Storage internals](../internals/storage.md) |
-| `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that `gizlang:webrtc` opens. The default is `libdatachannel.so.0.24`. | |
+| `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that `gizlang/webrtc` opens. The default is `libdatachannel.so.0.24`. | |
 | `GIZ_ADMIN` | The user who manages the thread of the comments example. | |
 
 ## Giz and GizStack accounts

@@ -1,6 +1,6 @@
 # Unicode tables
 
-`generate.giz` generates the tables of `sdk/core/unicode.giz` (`gizlang:unicode`) from the Unicode **17.0.0** UCD.
+`generate.giz` generates the tables of `sdk/core/unicode.giz` (`gizlang/unicode`) from the Unicode **17.0.0** UCD.
 The code before the first table is the SDK file's own, and the generator keeps it.
 
 > **Note:** Edit the code in `sdk/core/unicode.giz` and the tables only through `generate.giz`.

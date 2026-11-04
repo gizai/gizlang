@@ -1,4 +1,4 @@
-# re's positions, scanners and empty matches on gizlang:regex's Python mode: what CPython prints for each line.
+# re's positions, scanners and empty matches on gizlang/regex's Python mode: what CPython prints for each line.
 import re
 
 

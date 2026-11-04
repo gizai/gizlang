@@ -1,4 +1,4 @@
-# gizlang:compress benchmarks
+# gizlang/compress benchmarks
 
 ## CRC-32C (crc32c.giz)
 
