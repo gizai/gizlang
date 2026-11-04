@@ -206,6 +206,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
   a URL that is not http or https, or a failed request, throws an `Error`.
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
+- The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
+  `performance` and `Date` (`Date.now()`), as values with `new` and as types.
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
@@ -250,10 +252,12 @@ method, with no annotation, and compiles to a direct call.
   class instance is not written or read yet.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
   does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
-- An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type.
-- `Record<K, V>` is `Map<K, V>`, and `{}` where one is expected is an empty one. Over a record type, `Partial<T>` makes
-  each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">` keep those fields or the
-  others.
+- An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. A method
+  `{ reply(r: Request): Reply }` is a field of that function type. `Uint8Array` is `bytes`.
+- `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{}`
+  empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
+  type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
+  keep those fields or the others.
 - `new X(...)` calls the function `newX(...)`. `new ns.X(...)` calls the exported `newX` of the module that `ns` names.
   A `const` made by `new` changes in place as one made by a literal does.
 - A method with no other parameter also reads as a property: `m.size`.
