@@ -1,7 +1,7 @@
 // Node's path, url, fs, crypto and zlib modules give the same answers on giz as on Node and Bun.
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
@@ -24,3 +24,15 @@ console.log(createHash("sha1").update("abc").digest("base64"));
 const packed = gzipSync("hello hello hello");
 console.log(packed[0], packed[1], process.pid > 0);
 console.log(basename(process.argv[1]), process.argv.length >= 2);
+
+const watched = join(process.cwd(), ".node-modules-watch");
+rmSync(watched, { recursive: true, force: true });
+mkdirSync(watched);
+const heard: string[] = [];
+const watcher: FSWatcher = watch(watched, (_event, name) => { heard.push(String(name ?? "")); });
+writeFileSync(join(watched, "saved.txt"), "x");
+setTimeout(() => {
+    watcher.close();
+    rmSync(watched, { recursive: true });
+    console.log(heard.includes("saved.txt"));
+}, 300);
