@@ -1898,6 +1898,7 @@ to this table.
 | `E_SHADOW` | A local reuses a name already in scope. | Rename the inner local. |
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
 | `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
+| `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Gizlang has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.giz` ([TYPESCRIPT](typescript.md)). |
 | `E_MUST_USE` | An expression statement drops a record or union marked `@mustUse`. | Bind, return or pass the value to a consumer. |
 | `E_ESCAPE` | A closure captures a view or a `mut` parameter, which it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
 | `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. |
