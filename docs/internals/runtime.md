@@ -64,7 +64,9 @@ of that CPU (`--emit-freestanding-linux-package`). The C library reaches the ker
 the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>` takes the numbers from it too
 (`tools/cli/bare.giz` `callsHeader`). The process entry keeps the kernel's stack and calls `run()`; the link wraps
 `main` (`--wrap=main`), so the C library sets up the thread, the environment, the standard files and the constructors
-before the program's `main`. Clocks read the vDSO first. `dlopen` maps 64-bit shared objects itself (`libc/loader.giz`):
+before the program's `main`. Clocks read the vDSO first. Local time follows TZ as glibc's does: a zone file
+(`:PATH` or a name under `/usr/share/zoneinfo`, else `/etc/localtime`), whose footer rules hold past its last
+transition, or a POSIX TZ string such as `EST5EDT,M3.2.0,M11.1.0` (`libc/time.giz`). `dlopen` maps 64-bit shared objects itself (`libc/loader.giz`):
 the link exports the C library in the program's dynamic table, so an object built for the system C library binds
 `libc.so.6` and its kin to it. Names resolve through `/etc/ld.so.cache`, and symbol versions and SONAMEs match as
 glibc's loader does. A call to a function no object defines binds lazily: the call prints its name and aborts, and
