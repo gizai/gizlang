@@ -293,7 +293,7 @@ compiled for Windows. A program links `target.o` and the import library, and fin
 - Host and process facts (memory, CPUs, caches, NUMA nodes, environment, usage), terminals, users, priorities and network
   interfaces come from each OS's interface in the runtime (`memory.c`, `machine.c`, `system.c`), so the SDK reads no `/proc` or
   Linux record layouts. User and group ids are -1, and setting them is `UV_ENOSYS`, on Windows.
-- Open: before a Windows release ships the DLL, `licenses/third-party` needs its rows: libuv, winpthreads and the
+- Open: before a Windows release ships the DLL, `third-party` needs its rows: libuv, winpthreads and the
   mingw-w64 runtime.
 - Checked on a Windows 11 guest: hello, files,
   directories, rename, removal, refused escapes, temporary folders, sleep, tasks, child processes and TLS to a public host.
