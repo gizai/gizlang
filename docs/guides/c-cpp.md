@@ -82,8 +82,10 @@ Write a header of two lines in the program's folder. `#pragma comment(lib, "NAME
 of pkg-config when pkg-config knows NAME, else with `-lNAME`. `#include "..."` in quotes makes the functions of the
 library's header the exports of the module.
 
-`-lNAME` links shared objects (`libNAME.so` on Linux, `libNAME.dylib` on macOS) or static archives (`libNAME.a`). If the
-library is in a non-standard directory, provide its pkg-config `.pc` file or set `LIBRARY_PATH`.
+A Linux program links statically, so `-lNAME` links the static archive `libNAME.a`; on macOS it links `libNAME.dylib`
+or `libNAME.a`. If the library is in a non-standard directory, provide its pkg-config `.pc` file or set `LIBRARY_PATH`.
+On Linux a C file compiles on the Gizlang C library: its headers come first, and the machine's headers (such as
+`zlib.h`) after them.
 
 ```c
 #pragma comment(lib, "zlib")
@@ -100,7 +102,8 @@ console.log(crc32(0u, b"hello", 5u), zlibVersion());
 
 ## Use C++
 
-A C++ file (`.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`) is imported in the same way. It also links the C++ library.
+A C++ file (`.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`) is imported in the same way. It also links the C++ library: on Linux the machine's
+libstdc++ and GCC's unwinder, statically.
 
 ```c++ title="counter.cpp"
 #include <stdexcept>
