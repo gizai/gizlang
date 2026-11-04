@@ -45,13 +45,16 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 
 ### Method
 
-- **Static** ([scan.mjs](scan.mjs), acorn 8): each feature is charged to the innermost function. Features:
-  direct `eval`, `Function(...)` and `new Function`, `with`, `Proxy`, prototype writes (`__proto__ =`,
+- [premise.giz](premise.giz) runs each step. The numbers here were taken with the Node scripts it replaced
+  (acorn 8 for the static scan); on the same inputs it gives their output.
+- **Static** (`scan`, with the VM's parser `gizvm:jsparse`): each feature is charged to the innermost
+  function. The parser has no `with` statement, so a file with one counts as a parse error; no function of
+  the 50 packages uses it. Features: direct `eval`, `Function(...)` and `new Function`, `with`, `Proxy`, prototype writes (`__proto__ =`,
   `Object.setPrototypeOf`, `Reflect.setPrototypeOf`), any `Reflect.*`, `arguments.callee`,
   `Object.defineProperty(ies)` on a target that is not a literal, and computed writes `o[k] = v`, `o[k]++`
   with a non-constant key. A computed write whose key is a numeric loop counter, `x.length`, `n++` or
   arithmetic is counted apart as index-like (array stores).
-- **Dynamic** ([run.mjs](run.mjs), [ic.mjs](ic.mjs)): the package's own tests run once with
+- **Dynamic** (`run` and `ic`): the package's own tests run once with
   `--log-ic --log-maps --no-lazy-feedback-allocation` (every executed function gets a feedback vector) and
   `NODE_V8_COVERAGE`. The flags reach child processes through a `node` wrapper on `PATH` and a preload that
   adds them to `spawn(process.execPath, ...)` ([wrap/node](wrap/node), [icflags.cjs](icflags.cjs)).
@@ -63,7 +66,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 - Why a site is not monomorphic comes from the maps it saw: their instance types (`map-details`) and their
   property names, rebuilt from the `map` transition events (Transition and CopyAddDescriptor add a name;
   InitialMap starts empty; Deprecate, Normalize and generalizations keep the names).
-- **Types** ([select.mjs](select.mjs), run.mjs): bundled when the manifest has `types`/`typings` or the
+- **Types** (`select` and `run`): bundled when the manifest has `types`/`typings` or the
   pack has a `.d.ts`; else `@types/NAME` when the registry has it.
 
 ### Per package
@@ -325,13 +328,12 @@ Copy this folder to `/home/jsbench/bench` and run as `jsbench` there (`PATH=~/to
 
 ```sh
 # Experiment A
-node select.mjs candidates.txt > manifests.jsonl          # downloads and manifests of the day
-node fetch.mjs manifests.jsonl ~/pkgs > repos.jsonl       # clones at the released commits
-node run.mjs ~/pkgs ~/runs                                # installs (scripts off) and logged test runs
-mkdir -p ~/out/ic && ls ~/runs | xargs -P 16 -I{} sh -c 'node --max-old-space-size=8000 ic.mjs ~/runs/{} > ~/out/ic/{}.json'
-mkdir -p ~/scan && npm install --prefix ~/scan --ignore-scripts acorn@8 acorn-walk@8
-NODE_PATH=~/scan/node_modules node scan.mjs ~/runs > ~/out/scan.json
-node report.mjs manifests.jsonl ~/runs ~/out              # the tables above
+~/bin/premise select candidates.txt > manifests.jsonl   # downloads and manifests of the day
+~/bin/premise fetch manifests.jsonl ~/pkgs > repos.jsonl # clones at the released commits
+~/bin/premise run ~/tools/node/bin/node ~/pkgs ~/runs     # installs (scripts off) and logged test runs
+mkdir -p ~/out/ic && ls ~/runs | xargs -P 16 -I{} sh -c '~/bin/premise ic ~/runs/{} > ~/out/ic/{}.json'
+~/bin/premise scan ~/runs > ~/out/scan.json
+~/bin/premise report manifests.jsonl ~/runs ~/out     # the tables above
 
 # Experiment B
 npm install --prefix ~/b --ignore-scripts fast-deep-equal@3.1.3 ms@2.1.3 cookie@0.7.2
@@ -339,11 +341,13 @@ node b/bench.mjs once ~/b                                 # checksums
 ~/bin/run ~/bin/bench ~/tools/node/bin/node ~/tools/bun-linux-x64/bun ~/b 31 7 30,31   # the tables above
 ```
 
-The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
+The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench`, `~jsbench/bin/run` and
+`~jsbench/bin/premise`:
 
 ```sh
 bin/giz build bench/compiler/js/b/bench.giz -o /tmp/js-bench
 bin/giz build bench/compiler/js/b/run.giz -o /tmp/js-run
+bin/giz build bench/compiler/js/premise.giz -o /tmp/js-premise
 /tmp/js-bench check                                       # the fallback paths
 ```
 
