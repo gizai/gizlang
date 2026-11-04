@@ -14,3 +14,6 @@ function answer(request: Request): Response { return new Response(`path ${new UR
 const reply = answer(new Request("http://x/a/b"));
 console.log(`${reply.status}`);
 console.log(`${Number.isFinite(performance.now())} ${performance.now() >= 0} ${Date.now() > 0}`);
+let malformed = "";
+try { decodeURIComponent("100%"); } catch (error) { malformed = error.name; }
+console.log(`${decodeURIComponent("a%20b%C3%A9")} ${malformed}`);
