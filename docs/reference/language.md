@@ -1367,6 +1367,17 @@ it runs:
 - `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
 - An address that could carry another header (CR, LF, `,`, `<`) is refused before anything is sent.
 
+### `gizlang/dbus`
+
+- The D-Bus wire protocol, little-endian: `Value`s made by `byte`, `boolean`, `int16`…`uint64`, `double`, `text`,
+  `objectPath`, `typeSignature`, `array(element, items)`, `struct`, `variant` and `dict`; `marshal` and
+  `unmarshalAll(data, at, signature)` align from the message's start; `lookup(dict, key)` reads an `a{sv}`.
+- `call`, `signal`, `reply` and `error` make a `Message`; `encode(message, serial)` and `decode(data)` are its bytes.
+- `connect(sys, address)` opens a `unix:path=` bus address, authenticates with EXTERNAL and says Hello (`bus.name` is
+  the unique name). `bus.request(call)` waits for the call's return and throws an error reply as `NAME: TEXT`;
+  `bus.next()` is the next call or signal to serve; `bus.own(name)` owns a well-known name; `bus.listen(rule)` adds a
+  match rule; `bus.send(message)` sends without waiting.
+
 ### `gizai/onnx/*`
 
 - `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai/ml/*` model: linear models,
