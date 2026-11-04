@@ -368,6 +368,6 @@ script is TypeScript, and these forms differ from Gizlang's:
 On giz, `giz app.ts` compiles the same files to native code, as a `.giz` program (`giz build --release app.ts` for a
 binary). The `.ts` files are Gizlang source ([TYPESCRIPT](typescript.md#typescript-files)); `gizweb`'s `app` and
 `schema` are `web/start.giz`, and the build gives `app` the site of the `pages/` folder beside it. The script forms
-of the table above compile to their Gizlang meaning. The database is GizDB: `data/db` beside the app, or a GizDB
-server that `DATABASE_URL` names (a SQLite file is refused). An option of `where` is a literal there
-(`{ order: "id desc" }`).
+of the table above compile to their Gizlang meaning. The database is the same as on the JavaScript runtimes:
+`DATABASE_URL`, else the SQLite file `data/app.db`, so the app keeps its rows when it moves between runtimes. An
+option of `where` is a literal there (`{ order: "id desc" }`).
