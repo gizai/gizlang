@@ -1,8 +1,6 @@
 # Live edit benchmarks
 
-Edit-to-live time of `giz live` (`run.giz`). This README owns these results;
-ROADMAP §2 owns the order of work. Moved from ROADMAP §2 on
-2026-10-12.
+Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 
 ## Builds of one edit
 

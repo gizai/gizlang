@@ -456,7 +456,7 @@ it by that name, not by a relative path, as it imports a dependency (`package:mo
 
 | Import | File |
 | --- | --- |
-| `gizdb`, `gizweb`, `gizfs` | `db/main.giz`, `web/main.giz`, `fs/main.giz`: the public facade. |
+| `gizdb`, `gizweb`, `gizvm`, `gizdesk` | `db/main.giz`, `web/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
 | `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai:tensor/core` is `ai/tensor/core.giz`. |
 
 - `gizlang:NAME` is only the standard library (the SDK). A dependency cannot take a library's name.

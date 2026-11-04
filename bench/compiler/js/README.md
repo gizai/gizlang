@@ -1,6 +1,6 @@
 # Compiled untyped JavaScript: the premise, and a first speed check
 
-The measurements that ROADMAP item 0, "Compiled untyped JavaScript"
+The measurements that compiled untyped JavaScript
 asks for first. Experiment A measures the premise on the most downloaded npm packages: how often real
 code uses dynamic features, and how monomorphic its inline caches are when its own tests run.
 Experiment B asks whether code specialized ahead of time from that feedback beats V8 (Node) and Bun on

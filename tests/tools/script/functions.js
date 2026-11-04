@@ -4,6 +4,6 @@ console.log(add(2, 3), add.name, typeof add, add !== new Function("a", "b", "ret
 const g = new Function("return typeof require + ':' + typeof module + ':' + (this === globalThis)");
 console.log(g());
 globalThis.k = 7; console.log(new Function("x", "return x * k")(6));
-// eval gives its statements' completion value (compiler/script.giz completionTail), as esm's loader reads it.
+// eval gives its statements' completion value (vm/jseval.giz), as esm's loader reads it.
 console.log(eval("const q = 1; q + 2"), (0, eval)("var c = this; if (c) { 'y' } else { 'n' }"), eval(""));
 module.exports = {};

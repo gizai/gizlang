@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Linked into every program (tools/cli/common.giz targetRuntime, bin/giz TARGET_CHECK),
+/* Linked into every program (tools/cli/build.giz targetRuntime, bin/giz TARGET_CHECK),
  * so it runs on glibc 2.35 and later. glibc 2.38's headers
  * turn strtol, strtoll, strtoul, sscanf and fscanf into __isoc23_* symbols
  * whenever _GNU_SOURCE is defined, which the runtime and libuv need, and no

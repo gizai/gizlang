@@ -10,9 +10,8 @@ taskset -c 2 /tmp/langarena run.js compress::     # a filter: a lowercase substr
 ```
 
 - The output agrees with the runners of the suite: `Name: OK in 1.234s`, then `Summary`.
-- ROADMAP §0, item 11 has the status and the projected Runtime Score.
 
-## Results (moved from ROADMAP on 2026-10-12)
+## Results
 
 11. **LangArena** ([kostya/LangArena](https://kostya.github.io/LangArena/)):
 the top of its Runtime Score as a general-purpose language.

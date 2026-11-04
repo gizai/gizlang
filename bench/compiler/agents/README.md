@@ -175,7 +175,7 @@ and missed more requests (35 own-stage acceptance failures in 160 changes agains
 Gizlang run ended with a program that did not check. Gizlang changes again took more input
 tokens (median 228k against 162k). Agents know TypeScript and not Gizlang: a weak agent pays
 for that in mistakes and every agent in tokens, which is what the language has to reduce
-before its checks can show (ROADMAP §1).
+before its checks can show.
 
 ## Depot study, Gizlang toolchain changes, fixed before any run (2026-10-09)
 
@@ -246,7 +246,7 @@ programs (commit 109fd91), GPT-6.1-Sol (medium) and GPT-5.6-Luna (low), twenty r
 and language (80 sessions, 640 changes). Primary: Gizlang has fewer runs with a regression than
 TypeScript, one-sided Fisher p below 0.05 over both models (40 runs per language). Secondary:
 Gizlang's median input tokens per change relative to TypeScript's, per model. If the primary
-fails, the claim is not shown by ROADMAP §1's rule.
+fails, the claim is not shown.
 
 Result (`20261009-093339` Sol, `20261009-093342` Luna): the claim is not shown. Runs with a
 regression: Gizlang 3 of 40, TypeScript 2 of 40 (one-sided Fisher p = 0.82 for Gizlang fewer,
@@ -303,7 +303,7 @@ either arm (0 of 80 each); checks run 144 against 130. Adopted: the digest is
 reference it looks things up in. For scale, TypeScript's control in the H1 study (another day)
 took 179k: the gap that was 1.43x is about 1.1x with the digest.
 
-## Depot rerun, the current toolchain (ROADMAP aim 2, H2), fixed before any run (2026-10-10)
+## Depot rerun, the current toolchain, fixed before any run (2026-10-10)
 
 Since the confirmation study the toolchain removed every failure class its failed checks
 showed: spreading an element (`{ ...d.orders[i], ... }`, 17 failed checks) parses, code after
@@ -313,9 +313,9 @@ line and says it is a method. Function and interface values exist, and agents re
 depot, both languages at once, GPT-6.1-Sol (medium) and GPT-5.6-Luna (low), twenty runs per
 model and language (80 sessions, 640 changes), standard protocol.
 
-- Primary 1 (ROADMAP §1's claim): Gizlang has fewer runs with a regression than TypeScript,
+- Primary 1: Gizlang has fewer runs with a regression than TypeScript,
   one-sided Fisher p below 0.05 over both models (40 runs per language).
-- Primary 2 (aim 2, cheaper edits): for each model, Gizlang's median input tokens per change at
+- Primary 2 (cheaper edits): for each model, Gizlang's median input tokens per change at
   most 0.85 of TypeScript's in this run, with no more changes regressing or failing acceptance.
 - Secondary: cost as billed (uncached input plus a tenth of cached), failed checks per change
   and their codes (what item 13's TypeScript forms address next), commands per change.
@@ -393,8 +393,8 @@ Luna's 44 failed Gizlang checks are mostly TypeScript forms that Gizlang lacks:
 - missing `match` arms for a new union case (E_MATCH, 6), which is the check doing its job.
 
 Two conclusions follow. Neither the claim of fewer regressions nor that of cheaper edits is
-shown on this suite. The next lever is reading volume: the same program in fewer bytes (ROADMAP
-item 13's forms, admitted by this measurement), and an error that names the missing form
+shown on this suite. The next lever is reading volume: the same program in fewer bytes
+(shorter forms, admitted by this measurement), and an error that names the missing form
 instead of "type mismatch".
 
 ## One context read (RESEARCH.md H6), fixed before any run (2026-10-10)

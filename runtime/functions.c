@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* kernel units (gizlang:functions load, tools/cli/common.giz functionUnit): the entry of the compiled unit of one
+/* kernel units (gizlang:functions load, tools/cli/functions.giz functionUnit): the entry of the compiled unit of one
  * kernel source, found by its sha256. A unit is a shared object in GIZLANG_CACHE/functions/HASH-TOOLCHAIN.so
  * (HASH-TOOLCHAIN-v4.so when compiled for that x86-64 level); a cache hit is one dlopen. A miss runs
  * `$GIZLANG_CLI function HASH` with the source on its standard input, which compiles the unit
@@ -9,7 +9,7 @@
  * another toolchain fails to load (its guard symbol is not here), so a stale unit is compiled again once. Without
  * GIZLANG_CLI or a `giz` of this toolchain beside the program (find_sibling), or when the unit cannot compile, the entry
  * is 0. Each hash loads once per process. A release links the
- * units of the sources its warm-up recorded (tools/cli/common.giz staticUnits): their entries, by hash, are in
+ * units of the sources its warm-up recorded (tools/cli/functions.giz staticUnits): their entries, by hash, are in
  * gizlang_function_units, which is looked up first and is absent (weak, null) from any other program. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* SCHED_IDLE */
@@ -71,7 +71,7 @@ static int hex_hash(const char *hash, size_t length) {
     for (size_t i = 0; i < length; i++) if (!((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f'))) return 0;
     return 1;
 }
-/* The units' folder of the CLI's store (tools/cli/common.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang
+/* The units' folder of the CLI's store (tools/cli/files.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang
  * (LOCALAPPDATA/gizlang on Windows), else ~/.cache/gizlang. */
 static int units_folder(char *path) {
     const char *cache = getenv("GIZLANG_CACHE"); const char *home = getenv("HOME");
@@ -287,7 +287,7 @@ static int compile_unit_timed(char *path, const char *hash, const char *source, 
     char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
     return run_cli(cli, word, source, length, idle, path, FUNCTION_PATH_CAPACITY) && UNIT_ABSOLUTE(path);
 }
-/* Collect mode (`giz build --warmup`, tools/cli/common.giz collectFunctions): a kernel source the program does
+/* Collect mode (`giz build --warmup`, tools/cli/build.giz collectFunctions): a kernel source the program does
  * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
 static void collect_source(const char *hash, const char *source, size_t length, const char *ext) {
     const char *folder = getenv("GIZLANG_COLLECT");
