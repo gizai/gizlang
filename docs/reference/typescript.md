@@ -78,7 +78,9 @@ An **untagged union** `A | B` (`string | number`, `string[] | boolean`) holds a 
 of a member's type is one where the union is expected. `typeof x === "string"` (or `!==`) narrows `x` to that member,
 as `kind` narrows a union: inside the `if`, and after an `if` that returns, once one member is left. `typeof` names
 `"number"`, `"boolean"`, `"string"` or `"object"` (every other type), so two members of one name (`number | i64`, two
-records) are an error: use a union with `kind`. `typeof x` is only compared with a name.
+records) are an error: use a union with `kind`. `typeof x` is only compared with a name. In a `.ts` file
+`x instanceof T` is whether the type of `x` is `T`, which the compiler knows: a type has no subtypes, and the
+`catch (error)` of a function that throws `Error` holds one.
 
 A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of gizlang/core. `[a, b]` makes one where it is
 expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
@@ -153,7 +155,7 @@ A `while (true)` (or `for (;;)`) with no `break` does not end, so a function nee
   TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
   `a - b || c` of numbers gives a when it is not 0, else c.
 
-**Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). One difference: a call that fails in a function without `throws` is a fault (R004) unless a `try` block catches it. The failure does not go on to the caller, as it does in TypeScript.
+**Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). In a `.ts` file every failure is also an `Error`, as JavaScript sees each rejection: a function that throws `Error` may call one that fails with another type, whose `toError()` gives the Error (gizlang/core `Failure`; `SqlError` is one, named "SqlError"). One difference: a call that fails in a function without `throws` is a fault (R004) unless a `try` block catches it. The failure does not go on to the caller, as it does in TypeScript.
 ```typescript gizlang
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
@@ -207,7 +209,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
-  `performance` and `Date` (`Date.now()`), as values with `new` and as types.
+  `performance` and `Date` (`Date.now()`), as values with `new` and as types; `decodeURIComponent` (a URIError for
+  a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
@@ -253,8 +256,9 @@ method, with no annotation, and compiles to a direct call.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
   does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
 - An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. A method
-  `{ reply(r: Request): Reply }` is a field of that function type. `Uint8Array` is `bytes`.
-- `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{}`
+  `{ reply(r: Request): Reply }` is a field of that function type. `Uint8Array` is `bytes`. `View` and `MutableView`
+  are names as any other (the memory views are Gizlang's only).
+- `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
   empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
   type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
   keep those fields or the others.
