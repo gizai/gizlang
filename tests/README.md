@@ -36,6 +36,7 @@ shape. Thus you do not need to add a new test to a list.
 | `bin/giz test FOLDER` | The cases and suites under `tests/FOLDER`, for example `sdk/json` or `tools`. |
 | `bin/giz test FILE` | The tests of one file. |
 | `bin/giz test WORD` | The cases whose path contains `WORD`. |
+| `bin/giz test --cases AREA` | The cases and test files under `tests/AREA`, without its suites. The health run lists each affected area as `cases/AREA`. |
 
 ## Capabilities
 
