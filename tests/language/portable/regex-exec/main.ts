@@ -11,3 +11,6 @@ for (const term of ["done desc", " text ", "-x"]) {
 console.log(/<h1>(.*?)<\/h1>/.exec("<h1>Hi</h1>")?.[1] ?? "");
 console.log(/^\s*/.exec("  x")![0]!.length);
 console.log("a-b-c".replace(/-/, "+"), "a-b-c".replace(/-/g, "+"), "x1y2".replace(/(\d)/g, "<$1>"), "a.b".replaceAll(/\./g, "$&$&"));
+const codes: string[] = [];
+console.log("a `x` b `yz`".replace(/`([^`]+)`/g, (_all, code: string) => { codes.push(code); return `#${codes.length}`; }), codes.join(","));
+console.log("k=v; a=b".replace(/(\w)=(\w)/, (all, k: string, v: string) => `${v}=${k}(${all})`));

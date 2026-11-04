@@ -4,3 +4,10 @@ const parts: number = 2;
 console.log(total / parts);
 console.log(Math.trunc(total / parts));
 console.log(`${total * parts} items`);
+// A number's bit operators are 32-bit on every host.
+const word: number = 1;
+console.log(word << 40, (0x811c9dc5 ^ 97) >>> 0, -5 >> 1, -5 >>> 28, ~7, 6 & 3, 6 | 3);
+let h: number = 0x811c9dc5;
+h ^= 99;
+h = Math.imul(h, 0x01000193) >>> 0;
+console.log(h.toString(16));

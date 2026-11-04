@@ -135,6 +135,12 @@ Tests joined by `&&`, `||` and `!` narrow too. In `a.kind === "ok" && a.value > 
 
 A `while (true)` (or `for (;;)`) with no `break` does not end, so a function needs no `return` after it.
 
+**Numbers as JavaScript reads them**: `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~` of numbers work on their 32 bits, as
+in JavaScript (`(h ^ c) >>> 0`, `Math.imul(a, b)`). A number indexes an array or a string (`xs[n]`): one with a fraction
+faults. `Number(x)` of a number is that number.
+
+**Statements**: `do { … } while (c);` runs its block once before the first test.
+
 **TypeScript forms** that lower onto the forms above:
 - `` `n=${n}` `` is `"n=" + string(n)`. A hole takes what `string(x)` takes. The text may hold
   newlines; `` \` `` and `\$` are the characters.
@@ -246,6 +252,8 @@ method, with no annotation, and compiles to a direct call.
 - A regex literal `/a+b/u` is a gizlang/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
   import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
   for a group that took no part and `null` for no match; a literal keeps no `lastIndex`, so each search starts at 0.
+  `s.replace(re, (all, a, b) => …)` and `replaceAll` call the function with the match and up to three groups (`""` for
+  a group that took no part), `s.matchAll(re)` gives each match with its groups, and `s.split(re)` splits at each match.
 - `JSON.stringify(x)` writes any value whose type is known: a record as an object of its fields (an `undefined` field
   is left out), a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
@@ -256,7 +264,8 @@ method, with no annotation, and compiles to a direct call.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
   does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
 - An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. A method
-  `{ reply(r: Request): Reply }` is a field of that function type. `Uint8Array` is `bytes`. `View` and `MutableView`
+  `{ reply(r: Request): Reply }` is a field of that function type, and an object literal's method `{ find(n: string):
+  string { … } }` is a field of that function. `Uint8Array` is `bytes`. `View` and `MutableView`
   are names as any other (the memory views are Gizlang's only).
 - `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
   empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
