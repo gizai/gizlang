@@ -215,6 +215,11 @@ you read any other module.**
   fixed unmanaged fields and contracts, and direct lowering and module-constant folding share `layoutQuery`.
   Queries remain semantic calls in canonical source; projecting a program never removes a layout contract.
 - The compiler allocates nothing on the heap. It never recurses past fixed depth limits (`E_LIMIT`).
+- A compiler function that can fail declares no `throws`. It calls `fail(w, E_x)` (or `failAt`, `failLimit`): the
+  first error goes to `W_ERROR`, with `W_ERROR_TOKEN`, `W_FUNCTION` and the `W_DETAIL` slots, and the call returns 0.
+  The caller tests `w[W_ERROR]`. This is the one exception to the `throws` rule of the contributor guide: a check
+  goes on after an error to report up to 20 (`checkBlockBody`), which an unwinding throw cannot do, and an error is
+  words of the workspace, not an allocated value. The tools and the SDK use `throws`.
 - For this reason, the compiler has its own small text, JSON, hex and Base64 readers (`text`,
   `json`, `lexer.hexValue`). The SDK readers allocate and grow values, and the workspace does
   not permit this. Each reader exists one time in the compiler.
