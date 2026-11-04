@@ -342,8 +342,9 @@ script is TypeScript, and these forms differ from Gizlang's:
 | `let n = 0;` | `let n: number = 0;` (the type of a state is that of its value) |
 | `const todos = table<Todo>("id desc");` | `const todos = table(Todo, "id desc");`: `Todo` is the schema value of `model.ts` |
 | a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max })`, `flag()`, `number({ min, max })` |
-| `api/[id].giz`, `export function handle(props)` | `api/[id].ts`, `export function GET(props)` (or `POST`, …, or `handle`): a `Response` |
-| `_middleware.giz`, `before(props): Option<Http.Response>` | `_middleware.ts`, `before(props): Response \| undefined` |
+| `api/[id].giz`, `export function handle(props)` | `api/[id].ts`, `export async function GET(props)` (or `POST`, …, or `handle`): a `Promise<Response>` |
+| `_middleware.giz`, `before(props): Option<Http.Response>` | `_middleware.ts`, `async before(props): Promise<Response \| undefined>` |
+| `prop size: string = "m";` | the same; a prop needs a type or a literal default (`prop size = "m";`), and the file exports the props as `$Props` |
 
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
   `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). A page makes the
