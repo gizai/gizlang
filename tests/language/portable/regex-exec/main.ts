@@ -10,3 +10,4 @@ for (const term of ["done desc", " text ", "-x"]) {
 }
 console.log(/<h1>(.*?)<\/h1>/.exec("<h1>Hi</h1>")?.[1] ?? "");
 console.log(/^\s*/.exec("  x")![0]!.length);
+console.log("a-b-c".replace(/-/, "+"), "a-b-c".replace(/-/g, "+"), "x1y2".replace(/(\d)/g, "<$1>"), "a.b".replaceAll(/\./g, "$&$&"));
