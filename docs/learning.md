@@ -117,17 +117,20 @@ Next: [the standard library reference](https://gizstack.com/docs/reference/sdk).
 
 ## GizDB
 
-GizDB is a database in your program: a folder, SQL with parameters, transactions, and no server to run. The same
-engine is also a server that PostgreSQL clients use.
+GizDB is a database in your program: a folder that the program serves itself, SQL with parameters, and transactions,
+with no other server to run. Other programs reach the same folder as PostgreSQL clients.
 
 ```typescript gizlang file="examples/tour/data.giz"
-// GizDB in the program: a database in a folder, SQL with parameters, no server.
+// GizDB in the program: a database in a folder, served by this process, and SQL with parameters.
 import {System} from "gizlang/system";
 import * as Embedded from "gizdb/embedded";
+import * as Store from "gizdb/store";
 
 function main(sys: System): void {
     const folder = sys.temporaryDir();
-    const db = Embedded.open(sys, folder.temporaryPath());
+    const path = folder.temporaryPath();
+    const served = Embedded.serve(path, sys);
+    const db = Store.open(path, sys);
     db.exec("CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, stars INT)");
     db.query("INSERT INTO notes VALUES ($1, $2, $3)", ["1", "Buy milk", "2"]);
     db.query("INSERT INTO notes VALUES ($1, $2, $3)", ["2", "Write the tour", "5"]);
@@ -135,6 +138,7 @@ function main(sys: System): void {
         console.log(`${row[0] ?? ""} ${row[1] ?? ""}`);
     }
     db.close();
+    served.stop();
 }
 ```
 

@@ -175,36 +175,40 @@ Rules:
 
 ## Open an application Store
 
-The low-level `gizdb` tutorial above embeds an engine directly. `gizdb/embedded` opens a
-folder and serves it from the calling process when no server owns it. When another process serves it, the opener is
-that process's client. When that process ends, the opener's first use fails, the opener then serves the folder, and
-its next uses run there. `gizdb/store` is a client: it **cannot** start an unserved folder. It also accepts `.db` (SQLite), `:memory:`
-and `postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, sharing one SQL-oriented API.
+The low-level `gizdb` tutorial above embeds an engine directly. `Embedded.serve(folder)` (`gizdb/embedded`) serves a
+folder from the calling process until `stop()`, and gives its engine for typed records. A folder has one server: a
+second serve fails. Every connection, the serving process's too, is `Store.open(folder)` (`gizdb/store`): a
+`gizlang/sql` Database at the folder's unix socket. `Store.open` **cannot** start an unserved folder, and its
+connections fail once the server stops. It also accepts `.db` (SQLite), `:memory:` and
+`postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, with the same `Sql.Database` API.
 
 ```typescript gizlang title="app-data.giz"
 import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
 import * as Embedded from "gizdb/embedded";
+import * as Store from "gizdb/store";
 
 export function main(sys: System): void {
-    let db = Embedded.open(sys, "app-data")!;
+    const served = Embedded.serve("app-data", sys)!;
+    const db = Store.open("app-data", sys)!;
     db.exec("CREATE TABLE IF NOT EXISTS notes (id INT PRIMARY KEY, body TEXT)")!;
     db.query("INSERT INTO notes (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
         [Option.some("1"), Option.some("hello")])!;
     const result = db.query("SELECT body FROM notes WHERE id = $1", [Option.some("1")])!;
     for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
     db.close();
+    served.stop();
 }
 ```
 
 Run with `giz app-data.giz`; it prints `hello`, including on later runs. `query` binds the
 `$1`-style parameters and returns text-or-NULL rows plus an `affected` count for mutations;
 `exec` runs SQL without parameters or returned rows. `select` also returns column names;
-`transaction`, `tables`, `columns` and `close` are in `db/store.giz`.
+`transaction`, `tables`, `columns` and `close` are those of `gizlang/sql`.
 
-For a worker, import `gizdb/store` and call `Store.open(sys, "app-data")` *after* an owning
-server or embedded process is running. For an external PostgreSQL-protocol server, use
-`Store.open(sys, "postgres://...")`; the URL optionally takes `&pool=N`. The Gizlang PostgreSQL client supports certificate-checked TLS via `sslmode=require`,
+For a worker, import `gizdb/store` and call `Store.open("app-data")` *after* a gizdb server or a process that serves
+the folder is running. For an external PostgreSQL-protocol server, use
+`Store.open("postgres://...")`; the URL optionally takes `&pool=N`. The Gizlang PostgreSQL client supports certificate-checked TLS via `sslmode=require`,
 `verify-ca` or `verify-full`. See [PostgreSQL TLS](#postgresql-managed-postgresql-and-tls)
 and [server configuration](gizdb-server.md#enable-tls).
 
@@ -242,7 +246,8 @@ import * as Model from "gizdb/model";
 type Task = { @Model.Key id: i64; title: string; done: bool; };
 
 export function main(sys: System): void {
-    const db = Embedded.open(sys, "typed-data")!;
+    const served = Embedded.serve("typed-data", sys)!;
+    const db = Store.open("typed-data", sys)!;
     // Store.migrate creates or changes the table so that it agrees with the record type.
     Store.migrate(db, Model.shape<Task>())!;
     db.exec("INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false) ON CONFLICT (id) DO NOTHING")!;
@@ -253,6 +258,7 @@ export function main(sys: System): void {
         console.log(string(task.id) + " " + task.title + " done=" + string(task.done));
     }
     db.close();
+    served.stop();
 }
 ```
 
@@ -308,7 +314,7 @@ import {Option} from "gizlang/core";
 import * as Store from "gizdb/store";
 
 export function main(sys: System): void {
-    let db = Store.open(sys, sys.environment("DATABASE_URL")!)!;
+    const db = Store.open(sys.environment("DATABASE_URL")!, sys)!;
     const result = db.query("SELECT name FROM users WHERE id = $1", [Option.some("1")])!;
     for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
     db.close();
@@ -324,7 +330,7 @@ an explicit authority. This is stricter than libpq's usual `sslmode=require` beh
 The parsing and option round trips are tested in `tests/sdk/postgres/url.test.giz`.
 Test network trust and authentication against the actual target before deployment.
 
-For a typed Source instead of a `Store.Database`, use this inside a function with a
+For a typed Source instead of a `Sql.Database`, use this inside a function with a
 `System sys` parameter:
 
 ```typescript gizlang
@@ -346,8 +352,8 @@ for the complete typed-query execution path.
 ### SQLite, including an in-memory database
 
 For a standalone SQLite file, use `Sqlite.open("app.db")` or
-`Store.open(sys, "app.db")`; `Store.open(sys, ":memory:")` is also supported.
-Use `Sqlite.Database.transaction` or `Store.Database.transaction` to keep related
+`Store.open("app.db")`; `Store.open(":memory:")` is also supported.
+Use `Sqlite.Database.transaction` or `Sql.Database.transaction` to keep related
 writes atomic. `Store.query` binds `$1` parameters and returns optional text cells.
 SQLite uses SQLite's own types and concurrency semantics, not GizDB's.
 
@@ -412,7 +418,7 @@ connection releases its resources; an idle Access transaction can expire.
 
 For direct Store operations, `query(sql, params)` binds values and returns rows;
 `exec(sql)` runs SQL without bound parameters or a row result, and `select` includes
-column names. `Store.Database.transaction` keeps writes on one connection.
+column names. `Sql.Database.transaction` keeps writes on one connection.
 Never concatenate untrusted values or identifiers into SQL text.
 
 ## Scope data access to the caller
@@ -463,8 +469,8 @@ read [GizDB live SQL](data.md#follow-live-query-results) for offsets and `GZ001`
 
 ### Live from external PostgreSQL or SQLite
 
-`Data.connect(store, feed, name)` uses a `Relay` when its Store does not expose the
-native engine. Construct one with `Relay.relay(sys, store, keep)`, as
+`Data.connect(store, engine, feed, name)` uses a `Relay` when it is given no engine (`Embedded.serve` gives
+one to the process that serves a folder). Construct one with `Relay.relay(sys, store, keep)`, as
 `web/pages.giz` does. Relay creates `feed` and `feed_history` tables and writes
 change notices **in the same transaction** as the DAL data mutation. This works for
 writes performed through the DAL and for code which publishes the corresponding notice.
