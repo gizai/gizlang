@@ -285,6 +285,14 @@ static void take_source_name(void) {
     unsetenv("GIZLANG_SOURCE");
 #endif
 }
+/* The source file of a one-file program, or "" when the CLI named none (gizlang/system System.source). */
+void gizlang_source_named(int32_t *status,Gizlang_Context *context,Gizlang_OwnedSlice *out) {
+    out->address=0;out->length=0;
+    if(!source_name)return;
+    size_t length=strlen(source_name);
+    void *data=gizlang_buffer_allocate(context,(uint64_t)length);if(!data){*status=GIZLANG_FAULT_MEMORY;return;}
+    memcpy(data,source_name,length);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,(int64_t)length};
+}
 /* What each fault is, after its code on the report's first line (docs/reference/language.md). */
 static const char *fault_name(int32_t status) {
     switch(status){

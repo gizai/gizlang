@@ -23,3 +23,4 @@ console.log(createHash("sha256").update("ab").update("c").digest("hex"));
 console.log(createHash("sha1").update("abc").digest("base64"));
 const packed = gzipSync("hello hello hello");
 console.log(packed[0], packed[1], process.pid > 0);
+console.log(basename(process.argv[1]), process.argv.length >= 2);
