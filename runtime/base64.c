@@ -6,7 +6,7 @@
 #include "runtime.h"
 #include <string.h>
 
-/* Base64 (RFC 4648, padded) for gizlang:text base64Encode/base64Decode:
+/* Base64 (RFC 4648, padded) for gizlang/text base64Encode/base64Decode:
  * 24 bytes to 32 characters per step with AVX2 when the CPU has it
  * (W. Muła and D. Lemire, "Faster Base64 Encoding and Decoding Using AVX2
  * Instructions", 2018; the decoder's lookup tables are aklomp/base64's), else

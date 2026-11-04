@@ -1,4 +1,4 @@
-# re's constructs on gizlang:regex's Python mode: what CPython prints for each line.
+# re's constructs on gizlang/regex's Python mode: what CPython prints for each line.
 import re
 
 

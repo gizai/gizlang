@@ -22,7 +22,7 @@ the top of its Runtime Score as a general-purpose language.
 - All 50 tests are ported to `bench/compiler/langarena`, and pass the checksums of both configurations.
 - The port added these general mechanisms: `filled(n, x)`, compound assignment to a called
   index, scalar and disjoint-field arguments beside a `mut` one, `result` as an ordinary name,
-  push of an empty literal, `Text.fixed`, `parseF64`, `radix`, base64 and `gizlang:regex`.
+  push of an empty literal, `Text.fixed`, `parseF64`, `radix`, base64 and `gizlang/regex`.
 
 Results, projected onto the board of 2026-10-05:
 
@@ -30,7 +30,7 @@ Results, projected onto the board of 2026-10-05:
 | --- | --- | --- |
 | First full port | 67.3 | — |
 | Second | 76.2, 12th language (Rust 90.8, Zig 80.6, Go 76.0) | Shortest f64 digits in Gizlang (`Text.writeF64`, Schubfach; Json::Generate 16x faster), a `sort` that merges in place, inline ownership fast paths and no-fault calls (Calculator 4x), a paged allocator, hashes a word at a time and `Map.merge`, and `Task.parallel` on a thread pool (Matmul T16 7x) |
-| Third, measured fairly: each test alternates with Rust on the same machine | 89.3, 4th (Rust 90.7, C 90.1, C++ 89.4) | Overlapping union cases (Calculator 2.7x), records by pointer, borrowed pattern bindings, AVX2 base64 (faster than Rust), a JSON pull reader and `gizlang:csv` with eight-digit SWAR decimals (ParseMapping 1.7x, CSV even), natural merge sort, uniqueness hoisting at field places, page reuse and literal filters in `gizlang:regex` |
+| Third, measured fairly: each test alternates with Rust on the same machine | 89.3, 4th (Rust 90.7, C 90.1, C++ 89.4) | Overlapping union cases (Calculator 2.7x), records by pointer, borrowed pattern bindings, AVX2 base64 (faster than Rust), a JSON pull reader and `gizlang/csv` with eight-digit SWAR decimals (ParseMapping 1.7x, CSV even), natural merge sort, uniqueness hoisting at field places, page reuse and literal filters in `gizlang/regex` |
 | Fourth, measured the same way | 90.7, 1st (Rust 90.6, C 90.2) | Storage widths (item 12) with the i32 types of the Rust versions (Arena 3.1x -> 2.3x, AStar 1.9x -> 1.15x, BFS and DFS faster than Rust), and a merge sort over a run stack with bidirectional branchless merges (Sort::Self 3.4x -> 1.8x) |
 
 - Gaps against Rust after the second step: base64 (13x: SIMD codecs), ParseMapping (7x: typed

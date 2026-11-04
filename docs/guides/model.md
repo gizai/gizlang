@@ -16,16 +16,16 @@ For GizDB engine SQL and its server, use [GizDB](data.md).
 You need:
 
 - The Gizlang toolchain. Refer to the [installation guide](../quickstart.md).
-- Model annotations are in `gizdb:model`. For the DAL and drivers, see [Data access](data-access.md).
+- Model annotations are in `gizdb/model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model
 
-A model is a record type. Annotations from `gizdb:model` give its table, key, indexes,
+A model is a record type. Annotations from `gizdb/model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
 ```typescript gizlang
-import {Option} from "gizlang:core";
-import * as Model from "gizdb:model";
+import {Option} from "gizlang/core";
+import * as Model from "gizdb/model";
 import {Dec} from "gizdb";
 
 /** An order of a customer. */
@@ -71,9 +71,9 @@ It is `examples/cli/orders.giz`, and a test checks its output.
 // A model without a web app: one record type is the table, the form check, the stored row and the JSON.
 // The program reads the type while it runs (`Model.shape`, `Memory.describe`), so no file is generated.
 // Run: giz examples/cli/orders.giz
-import * as Model from "gizdb:model";
-import * as Memory from "gizlang:memory";
-import {dialectOf} from "gizdb:sql/types/dialect";
+import * as Model from "gizdb/model";
+import * as Memory from "gizlang/memory";
+import {dialectOf} from "gizdb/sql/types/dialect";
 
 /** An order of a customer. */
 @Model.Table("orders") @Model.Submit("Save")
@@ -127,7 +127,7 @@ paid 1250
 7
 ```
 
-The program reads the type while it runs. `Memory.describe<T>()` (`gizlang:memory`) gives the declaration of a type
+The program reads the type while it runs. `Memory.describe<T>()` (`gizlang/memory`) gives the declaration of a type
 with its docs and annotations, `Model.shape<T>()` builds the Shape from it, and `Memory.flatten` and
 `Memory.unflatten<T>` turn any record into words and back. Nothing is generated, so a change of the type is a
 change of the Shape on the next build.
@@ -138,7 +138,7 @@ An action is a function of the app's context and an input record. It gives a rec
 registry is a function in your code, and the web layer, the agent tools and the tests read the same list:
 
 ```typescript gizlang
-import * as Model from "gizdb:model";
+import * as Model from "gizdb/model";
 
 export type Session = { actor: string; };
 type Rename = { id: i64; name: string; };
@@ -181,7 +181,7 @@ A model change is a migration. Do these steps:
 2. Let the schema planner (`Schema.changes`, which `Store.migrate(db, shape)` runs) compare the new Shape
    with the table. It gives the schema statements: add a column, widen a type, add an index. It refuses a change that loses
    data, unless you give an explicit contract step.
-3. Put the steps in a `Migrate.Migration` (`gizdb:migrate`): schema steps, data steps
+3. Put the steps in a `Migrate.Migration` (`gizdb/migrate`): schema steps, data steps
    (`Backfill`, which moves rows in bounded batches) and contract steps.
 4. Run `Migrate.apply(connection, migration, limits)`. The migration runs online. Each batch is
    one transaction with its progress. `Migrate.status(connection, id)` shows the progress.
@@ -194,7 +194,7 @@ To copy data from StarRocks, use `gizdb migrate copy`, `verify` and `compare`. T
 
 ## Control access
 
-The Policy (`gizdb:policy`) keeps grants on records and the ancestry of records in two
+The Policy (`gizdb/policy`) keeps grants on records and the ancestry of records in two
 tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
@@ -254,11 +254,11 @@ for how the DAL delivers committed changes.
 
 | Module | Owns |
 | --- | --- |
-| `gizdb:model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
-| `gizdb:policy` | Grants, ancestry, roles and record-level access decisions |
-| `gizdb:gate` | Enforces row and field policy on scoped model operations |
-| `gizdb:schema` | Checked schema changes before migrations |
-| `gizdb:migrate` | Bounded and resumable migration steps for a Model |
+| `gizdb/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
+| `gizdb/policy` | Grants, ancestry, roles and record-level access decisions |
+| `gizdb/gate` | Enforces row and field policy on scoped model operations |
+| `gizdb/schema` | Checked schema changes before migrations |
+| `gizdb/migrate` | Bounded and resumable migration steps for a Model |
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,
 typed queries, external sources and change delivery.

@@ -66,7 +66,7 @@ Make a folder `hello` with these three files.
 `main.giz`:
 
 ```typescript gizlang title="main.giz"
-import {System} from "gizlang:system";
+import {System} from "gizlang/system";
 import {greeting} from "./greet.giz";
 
 function main(sys: System): void {
@@ -88,7 +88,7 @@ export function greeting(name: string): string {
 `greet.test.giz` (the tests of `greet.giz`):
 
 ```typescript gizlang title="greet.test.giz"
-import {expect, test} from "gizlang:test";
+import {expect, test} from "gizlang/test";
 import {greeting} from "./greet.giz";
 
 test("greeting", () => {
@@ -215,8 +215,8 @@ For JSON diagnostics without tests, use `giz check --json FILE`
 
 ## Test a program
 
-A test is `test("name", () => { ... })` of `gizlang:test`. It passes when it returns without a fault. A vitest or Bun
-test file runs as it is: its imports of `vitest` and `bun:test` are `gizlang:test`, which has `expect` and its matchers:
+A test is `test("name", () => { ... })` of `gizlang/test`. It passes when it returns without a fault. A vitest or Bun
+test file runs as it is: its imports of `vitest` and `bun:test` are `gizlang/test`, which has `expect` and its matchers:
 
 ```typescript gizlang title="math.test.giz"
 import {describe, expect, it, test} from "vitest";
@@ -260,7 +260,7 @@ describe("lists", () => {
   `toMatch`, `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
   `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeNaN`, `toBeUndefined`, `toBeNull`, `toBeDefined`, `toBeOneOf`,
   `toSatisfy`, `toThrow` and `toThrowError`, each also after `.not`. `fail(message)` fails the test. A failure says
-  why, as vitest does (`expected 3 to be 4`), with a diff of the two values (`gizlang:inspect` writes them).
+  why, as vitest does (`expected 3 to be 4`), with a diff of the two values (`gizlang/inspect` writes them).
 
 Run the tests of one file:
 
@@ -460,7 +460,7 @@ The live host keeps one builder worker resident. A warm edit reuses its package 
 `tick.giz`:
 
 ```typescript gizlang
-import * as Task from "gizlang:task";
+import * as Task from "gizlang/task";
 
 function message(): string {
     return "version 1";
@@ -828,7 +828,7 @@ giz codec types.giz Item
 ```
 
 ```text
-import {JsonReader, JsonError, reader, writeString, writeInteger, writeNumber} from "gizlang:json";
+import {JsonReader, JsonError, reader, writeString, writeInteger, writeNumber} from "gizlang/json";
 …
 export function encodeItem(value: Item): string { let out = b""; writeItem(out, value); return string(out); }
 export function decodeItem(text: string): _JsonCodecCore.Result<Item, JsonError> {

@@ -1,4 +1,4 @@
-// TLS on the VM (tls_wrap over gizlang:tls): an https server with a self-signed certificate, and clients that do not
+// TLS on the VM (tls_wrap over gizlang/tls): an https server with a self-signed certificate, and clients that do not
 // reject it, reject it, and trust it as their ca.
 const https = require('https');
 const tls = require('tls');

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* gizlang:machine (sdk/core/machine.giz): what this machine is, detected, never inferred from a model name.
+/* gizlang/machine (sdk/core/machine.giz): what this machine is, detected, never inferred from a model name.
  *
  * gizlang_machine_cpu gives the architecture, then the instruction-set features as LLVM names them, separated by
  * spaces. On x86-64 the features stop at the level that code runs at (runtime/levels.c, GIZLANG_CPU): a program

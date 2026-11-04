@@ -23,8 +23,8 @@ in [LANGUAGE](../reference/language.md).
 ## Tasks
 
 ```typescript gizlang
-import {System, Dir} from "gizlang:system";
-import * as Task from "gizlang:task";
+import {System, Dir} from "gizlang/system";
+import * as Task from "gizlang/task";
 
 function fib(n: i64): i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
 function countLines(dir: Dir, path: string): i64 { return string(dir.readFile(path)!).split("\n").length; }
@@ -45,7 +45,7 @@ function main(sys: System): void {
 
 ### Tasks on one thread
 
-`gizlang:task` runs closures as tasks on the thread of the program.
+`gizlang/task` runs closures as tasks on the thread of the program.
 
 | Function | Meaning |
 | --- | --- |
@@ -164,7 +164,7 @@ section (only the last gap counts). If not, it sleeps immediately.
 - `body(start)` gives the `chunk` items from `start`. The last chunk is the remainder. A
   different length is fault R001.
 - Each thread copies its chunk into place, so no serial copy joins the parts.
-- `gizai:tensor/*` fuses and multiplies through it: `relu(a*b+c)` over 4M floats went from
+- `gizai/tensor/*` fuses and multiplies through it: `relu(a*b+c)` over 4M floats went from
   3.1 ms to 0.45 ms.
 - Its items own nothing: numbers, bools and records of them.
 
@@ -203,7 +203,7 @@ event loop, tasks, handles and memory budget. `sys` is its own root `System`, as
 ## System
 
 The authority of a program over the outside world comes as one value: `main(sys: System)`
-from `gizlang:system`. All other authority comes from it, and the program passes it on
+from `gizlang/system`. All other authority comes from it, and the program passes it on
 explicitly. These types have private fields. Thus library code cannot forge them, and cannot
 reach anything that it was not given. A helper takes the narrowest value it needs, such as a
 `Dir` for files, not the whole `System`.
@@ -225,7 +225,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | `sys.exit(code)` | Ends the process. Refer to [Temporary directories and exit](#temporary-directories-and-exit). |
 
 ```typescript gizlang
-import {Dir, IoError} from "gizlang:system";
+import {Dir, IoError} from "gizlang/system";
 function count(dir: Dir): i64 throws IoError {
     const text = try dir.readFile("notes.txt");
     return text.length;
@@ -247,7 +247,7 @@ CPU microseconds, and physical disk bytes, from `getrusage` and `/proc`.
 
 ### Memory limit
 
-`gizlang:memory.limitBytes()` gives the configured World and shared memory limit of the allocator. It is not free RAM,
+`gizlang/memory.limitBytes()` gives the configured World and shared memory limit of the allocator. It is not free RAM,
 and it is not the remaining allocation credit. The DB resource policy gets the limit from this owner. It does not parse
 the environment and defaults again.
 
@@ -405,7 +405,7 @@ A `Stream` is a file or a connection.
 - Every handle belongs to the task that opened it, and closes when that task ends. A use of a
   closed handle is fault 14.
 - `stream.detach()` gives a TCP stream to no task, thus it stays open after its task ends. `stream.adopt()`
-  gives it to the calling task. The client `Pool` of `gizlang:http` keeps its idle connections in this way.
+  gives it to the calling task. The client `Pool` of `gizlang/http` keeps its idle connections in this way.
 - `stream.last()` gives a file or TCP stream to the root task of its thread: it stays open after its task ends
   and closes when the thread ends. The page cache of `fs/disk.giz` keeps the files that its read tasks open in this way.
 - I/O suspends only the calling task. When the task is cancelled, its pending operation is cancelled.
@@ -437,12 +437,12 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 ## TLS
 
-`gizlang:tls` secures a TCP `Stream` in place with the Gizlang TLS 1.3 and 1.2 engines of `sdk/net/tls.giz`, on every
+`gizlang/tls` secures a TCP `Stream` in place with the Gizlang TLS 1.3 and 1.2 engines of `sdk/net/tls.giz`, on every
 target ([RUNTIME](runtime.md#without-a-system-c-library)). The runtime links no OpenSSL.
 
 ```typescript gizlang
-import {System, Stream, IoError} from "gizlang:system";
-import * as Tls from "gizlang:tls";
+import {System, Stream, IoError} from "gizlang/system";
+import * as Tls from "gizlang/tls";
 
 /** A TLS stream to example.com. */
 export function secure(sys: System): Stream throws IoError {
@@ -455,7 +455,7 @@ export function secure(sys: System): Stream throws IoError {
 | `Tls.client(stream, host)` | Verifies the server against the trusted roots of the system, and checks that its certificate names `host`. |
 | `Tls.clientTrusting(stream, host, pem)` | Trusts only the given certificates. It refuses an empty explicit authority. |
 | `Tls.credentials(sys, chainPath, keyPath)` | Reads absolute PEM paths and validates the chain and private key. Returns shared `Credentials`. |
-| `Tls.credentialsOf(sys, chain, key)` | The same from PEM values, such as a certificate that `gizlang:acme` issued. `reload` has no files to read for them. |
+| `Tls.credentialsOf(sys, chain, key)` | The same from PEM values, such as a certificate that `gizlang/acme` issued. `reload` has no files to read for them. |
 | `credentials.replace(chain, key)` | Validates PEM bytes, then swaps the TLS context atomically. A failed replacement keeps the current context. |
 | `credentials.reload()` | Reads the configured files and replaces the context. |
 | `Tls.server(stream, credentials)` | Secures any accepted byte stream with the current credentials. |
@@ -499,7 +499,7 @@ export function secure(sys: System): Stream throws IoError {
 
 A server with many connections keeps them in a `Ready` set, not in a task for each
 connection, as nginx keeps them in epoll. One task, or a few, can serve thousands of
-connections in this way (`serve` of `gizlang:http`).
+connections in this way (`serve` of `gizlang/http`).
 
 1. `ready(idleMs)` makes a set. It grants nothing.
 2. `set.accept(listener)` accepts into the set.
@@ -541,9 +541,9 @@ threads of their own (`Task.thread`), each with its own `System`, `Ready` set an
 `listenShared`, and the kernel spreads the connections among them. This is the way for a server of any protocol, not only HTTP:
 
 ```typescript gizlang
-import {System, IoError, serveThreads} from "gizlang:system";
-import * as Task from "gizlang:task";
-import * as Http from "gizlang:http";
+import {System, IoError, serveThreads} from "gizlang/system";
+import * as Task from "gizlang/task";
+import * as Http from "gizlang/http";
 
 function handlerOf(own: System): (request: Http.Request) => Http.Response {
     return (request: Http.Request): Http.Response => { return Http.text(200, "hello"); };
@@ -564,7 +564,7 @@ function main(sys: System): void {
 - A listener handed to the process (`sys.handed`) is index 0's, so it must be made with `listenShared`: the other threads join its port.
 - `Web.listen` does this with `Serving.threads` (default `Task.cores()`).
 
-### Which servers are alive (`gizlang:mesh`)
+### Which servers are alive (`gizlang/mesh`)
 
 `Mesh.join(sys, id, host, port, meta, seeds, intervalMs, holdMs)` makes this process a node of a service. Each interval it exchanges
 its view with every node it knows (and the seeds) in one short TCP connection. A node not heard of for `holdMs` is dead.
@@ -633,7 +633,7 @@ can use either direction, whatever the standard name of the descriptor is. Thus 
 capability cannot export broader access.
 
 ```typescript gizlang
-import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang:system";
+import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang/system";
 
 export function runBoth(sys: System): i64 throws IoError {
     const output = try sys.run("printf", ["hello %s", "world"]);
@@ -668,7 +668,7 @@ both output pipes concurrently, closes them, and returns `Result<Output, IoError
 A program reads process signals as a stream in a task. It does not install handlers:
 
 ```typescript gizlang
-import {System, TERM, INT, HUP} from "gizlang:system";
+import {System, TERM, INT, HUP} from "gizlang/system";
 
 function main(sys: System): void {
     const signals = sys.signals([TERM, INT, HUP])!;
@@ -792,7 +792,7 @@ A program calls JavaScript, TypeScript and Python in its own process through the
 `gizvm` (`vm/main.giz`). The VM runs them ([VM](vm.md)). No other process starts.
 
 ```typescript
-import {System} from "gizlang:system";
+import {System} from "gizlang/system";
 import * as Vm from "gizvm";
 import {Value} from "gizvm";
 
@@ -822,7 +822,7 @@ function base(sys: System, path: string): string throws string {
 ### Import limits
 
 The `"imports"` field of a manifest entry limits what a module can reach to the modules that
-it lists (`"gizlang:core"`, or a file by its path in the package, `"./stack.giz"`).
+it lists (`"gizlang/core"`, or a file by its path in the package, `"./stack.giz"`).
 
 - The limit applies to imports, re-exports and qualified names (`_gizlang_sdk_text__join`,
   the import that the projection writes inline).
@@ -856,13 +856,13 @@ A ring belongs to one thread: its submitter and its reaper.
 
 ## Live state
 
-`Live.state(name, initial)` from `gizlang:live` returns the managed object (`Ref<T>`) bound to
+`Live.state(name, initial)` from `gizlang/live` returns the managed object (`Ref<T>`) bound to
 `name`. The first time, it creates the object from `initial`. Under `giz live`, every
 generation sees the same named state.
 
 ```typescript gizlang
-import * as Live from "gizlang:live";
-import * as Memory from "gizlang:memory";
+import * as Live from "gizlang/live";
+import * as Memory from "gizlang/memory";
 type Counter = { count: i64; label: string; };   // label added while running
 function step(): i64 {
     const state = Live.state("counter", Counter(0, "new"));
@@ -906,13 +906,13 @@ for the life of its thread serves each request with the newest generation. A lam
 (`*_no_context_takeover`), and sends a message of 128 bytes or more compressed (RSV1). `Http.openWebSocket` offers it when its
 headers carry `Sec-WebSocket-Extensions: permessage-deflate`; `send` and `receive` then compress and inflate on their own.
 
-### gRPC and protobuf (`gizlang:grpc`, `gizlang:protobuf`)
+### gRPC and protobuf (`gizlang/grpc`, `gizlang/protobuf`)
 
-`gizlang:protobuf` is the wire format: a message is a `Vec<Field>`; `encode` and `decode` convert it, `varintField`, `stringField`,
+`gizlang/protobuf` is the wire format: a message is a `Vec<Field>`; `encode` and `decode` convert it, `varintField`, `stringField`,
 `messageField`, `packedField`, `fixed32Field` and `fixed64Field` make fields, and `last`, `all` and `unpacked` read them. The schema
 stays in your code: you read the numbers you know and skip the rest.
 
-`gizlang:grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
+`gizlang/grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
 TLS that chose h2. A handler gets the request and its messages, sends replies with `replies.send` as it makes them, and returns a
 `Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A client is `Grpc.dial(sys, host, port)` (or `Grpc.use` on
 a TLS stream) and `channel.call(path, messages, metadata)`, which sends the request messages and returns all replies: unary,
@@ -922,18 +922,18 @@ supported. Messages are not compressed. `Http.openH2` is the HTTP/2 client under
 ### OCSP stapling
 
 `credentials.staple()` asks the OCSP responder named in the certificate (its AIA extension) for the certificate's status, checks the
-answer with `gizlang:crypto` `ocspSeconds` (signed by the issuer or a responder it signed for OCSP, good, current) and keeps it: a
+answer with `gizlang/crypto` `ocspSeconds` (signed by the issuer or a responder it signed for OCSP, good, current) and keeps it: a
 client that asks for the status gets the answer in the TLS handshake.
 The issuer must be the second certificate of the chain. It returns the seconds until the answer's next update; `Tls.keepStapled`
 asks again at half that time, in a task of its own. Replacing the credentials drops the answer, since the certificate changed.
 
 ### QUIC
 
-`gizlang:quic` is QUIC version 1 (RFC 9000) in Gizlang, on a UDP socket of `gizlang:system`. The TLS 1.3 engines of `gizlang:tls`
+`gizlang/quic` is QUIC version 1 (RFC 9000) in Gizlang, on a UDP socket of `gizlang/system`. The TLS 1.3 engines of `gizlang/tls`
 run in QUIC mode (`Tls.quicClient`, `Credentials.quicServer`, RFC 9001): they carry the transport parameters, send no record,
 session id or ChangeCipherSpec, and hand their handshake bytes and secrets to the connection per encryption level. Packets are
 protected with AES-128-GCM or ChaCha20-Poly1305 and their headers with AES or ChaCha20; a peer's key update is followed. Losses,
-probe timeouts and the congestion window (NewReno) follow RFC 9002 in `gizlang:recovery`, a record of plain numbers that any
+probe timeouts and the congestion window (NewReno) follow RFC 9002 in `gizlang/recovery`, a record of plain numbers that any
 transport can keep. `Quic.listen(sys, credentials, host, port, protocols)` gives an `Endpoint`: `accept()` returns each connection
 whose handshake is done, and `Connection.acceptStream()` each stream its peer opens. `Quic.connect(sys, host, port, name, roots,
 protocols)` returns a client connection once its handshake is done. A `Stream` reads with `read()` (empty at its end; it throws
@@ -946,7 +946,7 @@ reader; a connection idle for 30 s ends.
 
 ### HTTP/3
 
-`gizlang:http3` serves HTTP/3 (RFC 9114) over `gizlang:quic`. `Http3.open(sys, credentials, host, port)` listens on UDP (host `""`
+`gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`. `Http3.open(sys, credentials, host, port)` listens on UDP (host `""`
 is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(sys, reply, head)`
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.close()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
@@ -957,7 +957,7 @@ handshake offers it. `tests/runtime/system/http3.giz` runs a client and a server
 
 ### Gateway
 
-`gizlang:gateway` is a reverse proxy for a host: `giz tools/gateway/main.giz CONFIG.json`. The JSON file names the ports
+`gizlang/gateway` is a reverse proxy for a host: `giz tools/gateway/main.giz CONFIG.json`. The JSON file names the ports
 (`http`, `https`, `host`), a `metrics` address, an absolute `accessLog` path (JSON lines, reopened every 30 s), a `challenges` folder
 (HTTP-01 files for ACME, and every other plain-HTTP request is redirected to HTTPS when `https` is set), `headers` added to every answer,
 `certs` (`names`, `chain`, `key`, or `names` and `acme` (`folder`, `directory`, `contact`) for a certificate that the gateway issues and

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* kernel units (gizlang:functions load, tools/cli/functions.giz functionUnit): the entry of the compiled unit of one
+/* kernel units (gizlang/functions load, tools/cli/functions.giz functionUnit): the entry of the compiled unit of one
  * kernel source, found by its sha256. A unit is a shared object in GIZLANG_CACHE/functions/HASH-TOOLCHAIN.so
  * (HASH-TOOLCHAIN-v4.so when compiled for that x86-64 level); a cache hit is one dlopen. A miss runs
  * `$GIZLANG_CLI function HASH` with the source on its standard input, which compiles the unit
@@ -60,9 +60,9 @@ static int64_t static_entry(const char *hash) {
  * call looks its unit up again. The unit list and the compile queue skip in the same way, never abort. */
 typedef struct Loaded { struct Loaded *next; char hash[FUNCTION_HASH_BYTES]; int64_t entry; } Loaded;
 static Loaded *loaded;
-/* The ready calls that found no unit loaded: each caller ran on its interpreter instead (gizlang:functions missed). */
+/* The ready calls that found no unit loaded: each caller ran on its interpreter instead (gizlang/functions missed). */
 static int64_t ready_missed;
-/* The kernel runs (gizlang:functions ran): a test checks with it that a compiled kernel answered. */
+/* The kernel runs (gizlang/functions ran): a test checks with it that a compiled kernel answered. */
 static int64_t kernel_runs;
 static pthread_mutex_t loaded_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -321,7 +321,7 @@ int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t has
     return entry;
 }
 
-/* gizlang:functions ready: the entry of a unit this process loaded, links or finds in the cache, else 0 at once. On the
+/* gizlang/functions ready: the entry of a unit this process loaded, links or finds in the cache, else 0 at once. On the
  * first miss of a hash its unit joins a queue that one thread compiles in order, at the idle priority, and loads
  * (compile_unit, entry_of), so a later call finds it; a database statement runs without the unit meanwhile
  * (db/sql/exec/compiled.giz). A compile per miss, all at once at normal priority, took the cores of the queries that followed
@@ -388,7 +388,7 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     pthread_mutex_unlock(&loaded_lock);
     return 0;
 }
-/* gizlang:functions missed (WHICH 0), linked (1) and ran (2): the ready calls that found no unit loaded, the units the
+/* gizlang/functions missed (WHICH 0), linked (1) and ran (2): the ready calls that found no unit loaded, the units the
  * program links, and the kernel runs. */
 int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t which) {
     (void)status; (void)ctx;
@@ -396,7 +396,7 @@ int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t w
     if (which == 2) { return __atomic_load_n(&kernel_runs, __ATOMIC_RELAXED); }
     return &gizlang_function_unit_count ? gizlang_function_unit_count : 0;
 }
-/* gizlang:functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
+/* gizlang/functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
  * (status, context, the address of io) is this declaration's own after ENTRY, so the call forwards them unchanged. */
 void gizlang_function_kernel(int32_t *status, Gizlang_Context *ctx, int64_t entry, void *io) {
     __atomic_fetch_add(&kernel_runs, 1, __ATOMIC_RELAXED);

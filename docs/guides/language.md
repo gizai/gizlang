@@ -158,12 +158,12 @@ refused: over budget by 1
 
 ## Step 5: Tests
 
-A test is `test("name", () => { ... })` of `gizlang:test`, and `expect` checks a value, as in vitest.
+A test is `test("name", () => { ... })` of `gizlang/test`, and `expect` checks a value, as in vitest.
 
-1. Add the import of `gizlang:test` as line 1 of `cart.giz`, and two tests at the end. The file is now:
+1. Add the import of `gizlang/test` as line 1 of `cart.giz`, and two tests at the end. The file is now:
 
    ```gizlang
-   import {expect, test} from "gizlang:test";
+   import {expect, test} from "gizlang/test";
 
    type Item = { name: string; price: number; qty: number };
 
@@ -511,7 +511,7 @@ true
 ## Interfaces and generics
 
 ```typescript gizlang
-import * as Text from "gizlang:text";
+import * as Text from "gizlang/text";
 
 interface Named {
     label(self: Self): string;
@@ -558,7 +558,7 @@ boxed
 - A type implements an interface when it has those methods. You do not declare `implements`.
 - Use an interface as a bound (`<T extends Named>`) or as a type (`Vec<Named>`).
 - The compiler specializes generics for each type argument.
-- String methods such as `toUpperCase` come from `gizlang:text`, which every program has.
+- String methods such as `toUpperCase` come from `gizlang/text`, which every program has.
 
 ## Collections
 
@@ -598,7 +598,7 @@ the,cat,saw,dog
 
 - `Vec<T>` is a value. `v.map(f)`, `v.slice(start, end)`, `v.length` and `v.push(x)` are built in.
 - `filter`, `find`, `findIndex`, `some`, `every`, `reduce`, `includes`, `indexOf`, `at`, `concat`, `toSorted` and `count`
-  come from `gizlang:collections`, which every program has: call them as methods with no import.
+  come from `gizlang/collections`, which every program has: call them as methods with no import.
 - `findIndex` and `indexOf` give -1 when no element matches. `find` and `at` give an optional value.
 - `new Map<K, V>()` and `new Set<K>()` make a map and a set. They keep insertion order.
 - `m.get(k)` gives an optional value. `m.get(k) ?? fallback` reads it with a default.
@@ -657,8 +657,8 @@ steps: 111
 ## Errors: throws, try and Option
 
 ```typescript gizlang
-import {Option} from "gizlang:core";
-import {parseI64} from "gizlang:text";
+import {Option} from "gizlang/core";
+import {parseI64} from "gizlang/text";
 
 function parseAge(text: string): i64 throws string {
     const r = parseI64(text);
@@ -743,7 +743,7 @@ function abs(n: i64): i64 {
 
 ```typescript gizlang title="main.giz"
 import {Point, distance} from "./geometry.giz";
-import * as Text from "gizlang:text";
+import * as Text from "gizlang/text";
 
 function main(): void {
     const a: Point = { x: 0, y: 0 };
@@ -764,7 +764,7 @@ giz main.giz
 `geometry.test.giz`:
 
 ```typescript gizlang title="geometry.test.giz"
-import {expect, test} from "gizlang:test";
+import {expect, test} from "gizlang/test";
 import {Point, distance} from "./geometry.giz";
 
 test("distance", () => {
@@ -784,7 +784,7 @@ giz test geometry.test.giz
 ```
 
 - Import a file of your project by a relative path: `"./geometry.giz"`.
-- Import an SDK module by name: `"gizlang:text"`, `"gizlang:collections"`, `"gizlang:core"`.
+- Import an SDK module by name: `"gizlang/text"`, `"gizlang/collections"`, `"gizlang/core"`.
 - Named imports (`{a, b}`), namespace imports (`* as Text`) and aliases work as in TypeScript.
 - `abs` has no `export`. Other modules cannot import it.
 - Put the tests of `X.giz` in `X.test.giz` beside it. `giz check X.giz` also runs them.
@@ -802,8 +802,8 @@ An `async` function runs as a task: its call gives a Promise at once, and `await
 ([details](../reference/typescript.md)). Tasks are the general form. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
 
 ```typescript gizlang
-import * as Task from "gizlang:task";
-import {Option} from "gizlang:core";
+import * as Task from "gizlang/task";
+import {Option} from "gizlang/core";
 
 function fib(n: i64): i64 {
     if (n < 2) {
@@ -859,7 +859,7 @@ squares: 9
 A fault in a task stops only that task. The parent catches it:
 
 ```typescript gizlang
-import * as Task from "gizlang:task";
+import * as Task from "gizlang/task";
 
 function divide(a: i64, b: i64): i64 {
     return a / b;
@@ -889,7 +889,7 @@ A program gets access to the outside world through one value: `main(sys: System)
 A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
 
 ```typescript gizlang
-import {System, Dir, IoError} from "gizlang:system";
+import {System, Dir, IoError} from "gizlang/system";
 
 function saveAndCount(dir: Dir, name: string): i64 throws IoError {
     try dir.writeFile(name, utf8("line one\nline two\n"));
@@ -931,8 +931,8 @@ io error: no such file or directory
 A TCP server and a client in one program:
 
 ```typescript gizlang
-import {System, IoError} from "gizlang:system";
-import * as Task from "gizlang:task";
+import {System, IoError} from "gizlang/system";
+import * as Task from "gizlang/task";
 
 function ping(sys: System, port: i64): void {
     try {
@@ -972,14 +972,14 @@ server got: ping
 - `sys.listen(host, 0)` selects a free port. `listener.port()` gives it.
 - `sys.connect(host, port)` opens a TCP `Stream`.
 - `accept` and `readAll` suspend only the calling task.
-- For HTTP, use `gizlang:http`. For TLS, use `gizlang:tls`.
+- For HTTP, use `gizlang/http`. For TLS, use `gizlang/tls`.
 
 ## Markup
 
-Markup is TSX in ordinary `.giz` files. It compiles to an `Html` value from `gizlang:html`. Text in holes is escaped.
+Markup is TSX in ordinary `.giz` files. It compiles to an `Html` value from `gizlang/html`. Text in holes is escaped.
 
 ```typescript gizlang
-import {Html} from "gizlang:html";
+import {Html} from "gizlang/html";
 
 type Todo = { id: i64; title: string; done: bool; };
 
@@ -1012,7 +1012,7 @@ function main(): void {
 - Markup has no spread, `&&`, `? :` or `.map`. Use the directives `if={cond}` and `each={x of xs}`, and `raw(trustedText)`.
 - `page.text()` gives the HTML text.
 
-To serve pages, routes and static files, use Gizlang Web (`gizlang:http`). Refer to the [Gizlang Web guide](web.md).
+To serve pages, routes and static files, use Gizlang Web (`gizlang/http`). Refer to the [Gizlang Web guide](web.md).
 
 ## What differs from TypeScript
 

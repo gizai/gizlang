@@ -131,14 +131,14 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
   `Color[6]` is the name of the member with that value, or `""` when no member has it.
 - A union of literals (`"a" | "b"`, `1 | 2`, `true | false`), which may start with `|`, is the type of its literals.
   Literals of two types in one union are `E_TYPE`.
-- `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are gizlang:core's `Tuple2` to `Tuple6`, records of
+- `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are gizlang/core's `Tuple2` to `Tuple6`, records of
   `first`, `second`, ... `sixth`. `[a, b]` where a tuple is expected makes one; `t[i]` with a literal `i` reads item i;
   `const [a, , c] = e;` (or `let`) binds the items of a tuple or the cells of a Vec, a hole skipping one.
 
 ### Module state
 
 A module-level `let x: T = e;` is state of its module (parser parseModuleLet). Without an annotation, `e` is a
-literal and gives the type. A read of `x` in a function of the module is gizlang:core's `moduleGet`, and `x = v` (so
+literal and gives the type. A read of `x` in a function of the module is gizlang/core's `moduleGet`, and `x = v` (so
 `x += 1` and `x++`) is `moduleSet`: the state is bound to the name `module:x`, and `e` runs at its first use. An
 assignment, a changing method call (`names.push(n)`) or an element assignment changes it. Another
 module reaches it only through a function of its module (`E_MODULE`). The state lives as long as the World; under
@@ -146,7 +146,7 @@ module reaches it only through a function of its module (`E_MODULE`). The state 
 
 ### Async functions
 
-A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang:task's `Promise<T, never>` at once,
+A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang/task's `Promise<T, never>` at once,
 and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
 thrown ([TypeScript](typescript.md)).
 
@@ -206,7 +206,7 @@ The compiler applies these alias rules:
 - A call `x.m()` finds a receiver function only in the modules that the file imports, directly or
   through them. `import {} from "./more.giz";` imports a module only for its receiver functions,
   such as the methods that it adds to a type of another module.
-- `import ... from "gizlang:memory"` selects an SDK module.
+- `import ... from "gizlang/memory"` selects an SDK module.
 - A package may pin the sha256 of each own source in the `gizlang` section of `package.json`. A pinned
   source must match its pin (`E_PACKAGE_INTEGRITY`). An unpinned one is read as it is: its folder's owner
   (git, an editor) already owns its bytes. A dependency's sources are always pinned.
@@ -308,9 +308,9 @@ These are the error `E_DOC`, so docs cannot drift from the code:
 - An `@param` that names no parameter of the documented function.
 
 A program reads the fields of a record type, with their earlier names, as `fieldsOf<T>()`
-(`gizlang:memory`).
+(`gizlang/memory`).
 A program reads the whole declaration of a non-generic record or union type, with its docs, annotations,
-fields or cases and their types, as `Memory.describe<T>()` (`gizlang:memory`): the JSON that `giz outline --json`
+fields or cases and their types, as `Memory.describe<T>()` (`gizlang/memory`): the JSON that `giz outline --json`
 gives for that type, fixed at compile time, except that a type names no module path and an annotation argument that is not a string is a string of its source token (an integer keeps every digit).
 The description ends with `"types"`: the same description of every record and union that the type reaches through its fields, cases, vectors and references (each once, a generic type through its arguments), so a program reads a nested type without a second call.
 A program turns a value of a record or union type into words and back as `Memory.flatten(value)` and
@@ -359,7 +359,7 @@ function main(): void {
 }
 ```
 
-`gizlang:target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
+`gizlang/target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
 virtual address representation; the former untyped `VirtualAddress` and separate `Address<T>` are removed.
 `unsafeRegion<T>(rawAddress, byteCount)` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
 natural alignment. `project<T, U>` checks a byte projection; `element` and `slice` check element ranges before
@@ -460,10 +460,10 @@ Each `case` covers one kind, one time. A `switch` that covers every kind needs n
 
 ## Markup
 
-Markup (TSX) is an expression of type `Html` from `gizlang:html`. Write it as in React:
+Markup (TSX) is an expression of type `Html` from `gizlang/html`. Write it as in React:
 
 ```typescript gizlang
-import {Html} from "gizlang:html";
+import {Html} from "gizlang/html";
 
 type Todo = { id: string; title: string; done: bool; };
 
@@ -505,7 +505,7 @@ Markup takes the directives of [GHTML](ghtml.md#3-markup): `if={c}`, `else-if={c
 is the HTML element.
 
 ```typescript gizlang
-import {Html} from "gizlang:html";
+import {Html} from "gizlang/html";
 
 type Item = { name: string; done: bool; };
 
@@ -581,7 +581,7 @@ function describe(n: i64): string {
   through a function value or an interface method throws when its type declares `T throws E`
   (`take(self: Self, n: i64): i64 throws string;`); one that declares a `Result` returns it.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
-- A `Fault` (`gizlang:task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
+- A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
   `try Task.join(t)` of a task whose value is a `Result<T, E>` is `T`, and the task's failure goes on to the caller.
   So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`switch (r.kind)`, `r.isOk()`), it is
@@ -595,12 +595,12 @@ function describe(n: i64): string {
   it goes on to the caller, as in TypeScript. To ignore it, write `try { f(); } catch {}`:
   `try { sys.remove(path); } catch {}` ignores a file that is not there.
 
-A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gizlang:core`, is a value as any other.
+A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gizlang/core`, is a value as any other.
 `try e` unwraps that first case. Any other case of `e` returns from the function. It becomes the case with the same
 name in the declared result type. That case must have the same payload types.
 
 ```typescript gizlang
-import {Option} from "gizlang:core";
+import {Option} from "gizlang/core";
 
 function first(v: Vec<i64>): Option<i64> {
     if (v.length === 0) { return undefined; }
@@ -629,7 +629,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
 | `Vec<T>` (`T[]`) | An immutable vector value. `push` returns the longer vector. `map` allocates one time. `v.map<T>(callback)` selects the element storage explicitly: callback values widen as usual, then each write checks the integer range or rounds to `f32`. Without a type argument, the value type of the callback sets the elements. |
 | `View<T>`, `MutableView<T>` | Numeric borrows, for parameters only. They never escape. Mutable views cannot be aliases. A local `Vec<T>` lends its cells to one for a call; a `MutableView` takes a `let` local only. |
-| `Ref<T>` | Managed identity on the precise heap (`gizlang:memory`). The heap collects when allocation has doubled since the last collection. `collect()` collects immediately. |
+| `Ref<T>` | Managed identity on the precise heap (`gizlang/memory`). The heap collects when allocation has doubled since the last collection. `collect()` collects immediately. |
 
 ### Value semantics and memory
 
@@ -641,7 +641,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 ### Optional values
 
-Optional values are `Option<T>` of `gizlang:core`, with no import. `x?: T` (a field or parameter), `T | undefined`
+Optional values are `Option<T>` of `gizlang/core`, with no import. `x?: T` (a field or parameter), `T | undefined`
 and `T | null` are `Option<T>`.
 - Where an Option is expected, `undefined` (or `null`) is none, and a `T` is some of it. So these work:
   `return undefined;`, `{ name: "a" }` without an optional field, `Options("h", 5)` without the trailing optional
@@ -726,7 +726,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `shuffle(a, [k, ...])`, `shuffle(a, b, [k, ...])` | The lanes at constant indexes of `a`, then of `b`. The result has as many lanes as indexes. |
 | `lookup(table, i)` | For a table of any lanes of any type, its lane at each lane of `i` modulo its lane count, with as many lanes as `i`. One instruction: a `u8x16` table with any index `pshufb` or NEON `tbl`; a table that fills one register and is as wide as the index `vpermb` (`u8x64`, AVX-512 VBMI, else lane by lane, so prefer 32 lanes there), `vpermw` (`u16x32`), `vpermps` (`f32x16`, a 4-bit codebook) or `vpermd`. Two `u16x32` tables of f16 bits and a `select` make a 64-entry codebook. |
 | `reduceAdd`, `reduceMin`, `reduceMax` | One lane value. A float sum can add in any order. |
-| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang:machine` is true. |
+| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang/machine` is true. |
 | `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). It never faults, also past the end. True. |
@@ -747,7 +747,7 @@ function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
 
 ## Standard library
 
-Import an SDK module by name: `import {join} from "gizlang:text";`. The SDK modules are written
+Import an SDK module by name: `import {join} from "gizlang/text";`. The SDK modules are written
 in Gizlang, unless this section says otherwise. Tasks, files, the network, native libraries
 and live state are in [SYSTEM](../internals/system.md).
 
@@ -774,7 +774,7 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
 `gizai` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
 `gizlang:` is the SDK, and a library name is a toolchain library, which no dependency can take.
 
-### `gizlang:core`
+### `gizlang/core`
 
 - `Result`, `Option`, `valueOr` and `unwrap`. `r.valueOr(y)` gives the value of the `Result` `r`, or `y`. `unwrap`
   gives the value, or fault R004 that says the error as an uncaught throw does (a string, or an Error's message).
@@ -807,7 +807,7 @@ an error. `result.andThen(x => next(x))` chains another `Result` with the same
 error type. `try parser(input).mapErr(e => explanation(e))` propagates a mapped
 error without a temporary default and a two-case `switch`.
 
-### `gizlang:text`
+### `gizlang/text`
 
 String methods:
 
@@ -842,7 +842,7 @@ offsets and values larger than the declared bit width (1 to 64). They accept exi
 encodings that are not minimal but are in range. Offsets and `next` are byte positions. The
 readers do not allocate a slice and do not silently narrow a value.
 
-### `gizlang:path`
+### `gizlang/path`
 
 Pure POSIX string operations: `join(parts: Vec<string>)`, `normalize`, `dirname`, `basename`,
 `extension` and `isAbsolute`.
@@ -858,7 +858,7 @@ Pure POSIX string operations: `join(parts: Vec<string>)`, `normalize`, `dirname`
 - Backslashes are ordinary characters.
 - These functions do not access files. They do not relax the path restrictions of a `Dir`.
 
-### `gizlang:unicode`
+### `gizlang/unicode`
 
 Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 
@@ -874,9 +874,9 @@ Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 - `isEmoji(grapheme: string): bool`: true for exactly one RGI emoji. It accepts basic emoji
   and the listed keycap, flag, tag, modifier and ZWJ sequences.
 
-The case methods of `gizlang:text` stay ASCII, for protocol text.
+The case methods of `gizlang/text` stay ASCII, for protocol text.
 
-### `gizlang:regex`
+### `gizlang/regex`
 
 JavaScript regular expressions, in time linear in the text, as in RE2. There are no
 backreferences and no lookaround.
@@ -890,7 +890,7 @@ backreferences and no lookaround.
   directly. Other patterns use a bounded lazy DFA and capture replay, without an allocation
   for each character.
 
-### `gizlang:crypto`
+### `gizlang/crypto`
 
 SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 
@@ -934,7 +934,7 @@ does.
   derives the public point; `generateFromParams(key)` generates from a parameters-only key (DH).
 - `digests()`, `ciphers()`, `curves()` list what this libcrypto has. `lastError()` is its last error text.
 
-### `gizlang:acme`
+### `gizlang/acme`
 
 ACME v2 uses HTTPS, ES256 JWS, and HTTP-01 (RFC 8555). It uses the existing HTTP
 client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
@@ -958,25 +958,25 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - Each request has a 10-second limit. An operation has a 120-second limit. A response has
   a 65,536-byte limit. Polling stops after 30 responses. A bad nonce has at most three attempts.
 
-### `gizlang:math` and `gizlang:random`
+### `gizlang/math` and `gizlang/random`
 
-- `gizlang:math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`,
+- `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`,
   `atan2`, `hypot`, …), with `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
 - `scalbn(x, exponent: i32)` scales by a power of two through libm. It includes binary64
   subnormal rounding and signed zeros. It does not make an intermediate `pow(2, exponent)`.
 - The binary64 layout constants (`F64_EPSILON`, `F64_FRACTION_BITS`, ...) and `addCompensated`, a compensated sum that
   refuses a term that is not finite.
-- `gizlang:stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
+- `gizlang/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
-- `gizlang:random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
+- `gizlang/random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
   `r.float()`.
 
-### `gizlang:time`
+### `gizlang/time`
 
 - `utc`, `utcMs`, `iso` and `weekday` change milliseconds since 1970 into UTC dates and back,
   as the JavaScript `Date` does.
-- `zone(dir, "Asia/Seoul")` reads a TZif v1 to v3 file relative to a `gizlang:system` `Dir`
+- `zone(dir, "Asia/Seoul")` reads a TZif v1 to v3 file relative to a `gizlang/system` `Dir`
   at the root of the zoneinfo directory. It gives `Result<Zone, TimeError>`. An I/O error
   keeps its `code`.
 - `zone.offset(ms)` is the offset in seconds east of UTC. `zone.local(ms)` is a `DateTime`.
@@ -991,7 +991,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `parseIso(text)` gives `Result<i64, TimeError>` for extended ISO calendar date-times with
   `Z` or `±HH:MM[:SS]`, signed six-digit years, and a maximum of three fraction digits.
 
-### `gizlang:system` summary
+### `gizlang/system` summary
 
 A `System` value gives `time()` (the wall clock) and `entropy()` (an unpredictable seed). No
 other code reads either of them. It also gives:
@@ -1022,7 +1022,7 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
 `"../lib/x.giz"`). `gizlang FILE` builds them as one package. For more, refer to
 [SYSTEM](../internals/system.md#processes-and-standard-streams).
 
-### `gizlang:json`
+### `gizlang/json`
 
 - `Json` holds null, boolean, number, string, array and object (with ordered keys).
 - `parse(text)` gives a `Result` with a `JsonError` offset. `stringify(value)` gives text.
@@ -1060,7 +1060,7 @@ to bytes. Thus you can serialize a typed record field by field.
 `writeExactInteger(out, n)` writes `n` as a number when `|n| <= MAX_SAFE_INTEGER` (2^53 - 1), else
 as a string of its digits. Use it where a browser reads the JSON: a JavaScript number is a double.
 
-### `gizlang:metrics`
+### `gizlang/metrics`
 
 Counters, gauges and histograms that every task of a process changes without a lock, and their
 text in the Prometheus exposition format 0.0.4.
@@ -1074,7 +1074,7 @@ text in the Prometheus exposition format 0.0.4.
 - `text(metrics)` is the exposition text. `handler(metrics)` is the `GET /metrics` response.
 - Two declarations of the same series share one value (`Task.atomicGlobal`).
 
-### `gizlang:xlsx`
+### `gizlang/xlsx`
 
 Excel workbooks, written. `sheet(name, head)` starts a sheet whose head row is bold, frozen and filtered (a name loses `[]:*?/\` and
 keeps 31 characters). `sheet.row(cells)` adds a row of `Cell`s: `blank`, `number` (its decimal text), `text`, `boolean`, `date`
@@ -1087,7 +1087,7 @@ sorting stay free, and no password is set. `workbook(sheets)` gives the `.xlsx` 
 strings read as their text, a number as its decimal text, a cell with a date format as `YYYY-MM-DD` (with ` HH:MM:SS` when it has a
 time of day), a boolean as `true` or `false`, and a formula as the value the spreadsheet saved with it.
 
-### `gizlang:csv`
+### `gizlang/csv`
 
 An RFC 4180 `reader(data: bytes)`:
 
@@ -1110,7 +1110,7 @@ Before you read or write, `format(delimiter: u64, quote: u64): bool` selects dif
 that are not CR or LF. The defaults are comma and double quote. An invalid or late
 configuration stops the reader or writer. `error()` reports it.
 
-### `gizlang:erasure`
+### `gizlang/erasure`
 
 Erasure codes over GF(2^8) (polynomial 0x11D). A `Code` has `data` data pieces and a parity piece for each
 coefficient row of `parity`.
@@ -1126,9 +1126,9 @@ coefficient row of `parity`.
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
   AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `gizai:tensor/*`
+### `gizai/tensor/*`
 
-`gizai:tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
+`gizai/tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
 `mma` (matrix-core products) and `reduce` (GPU reductions) are the other modules of the folder.
 
 A `Tensor` holds an n-dimensional array. The data is row-major `f32` `data` on the host, or a
@@ -1161,14 +1161,14 @@ GPU buffer with empty `data`.
   multiply-adds, it runs in row blocks on every core.
 - `matmulT(a, transposeA, b, transposeB)` reads either side transposed in place, with no copy.
 - Rows and layout: `take` and `addRows`, `slice`, `concat` and `permute`, `batchMatmul`.
-- `gizai:netops/*` has the network operations on these tensors, in the same placement and order rules:
+- `gizai/netops/*` has the network operations on these tensors, in the same placement and order rules:
   `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyLoss` and `crossEntropyGrad`,
   keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
-  and INT8-row forms that gizai:parts/dit uses.
+  and INT8-row forms that gizai/parts/dit uses.
 
 GPU placement:
 
-- The same tensor runs on a GPU (`gizhw:gpu`). `t.on(gpu)` moves it. `host()` brings the
+- The same tensor runs on a GPU (`gizhw/gpu`). `t.on(gpu)` moves it. `host()` brings the
   `f32` values back. `gpu()` gives its placement and `dtype()` its storage type.
 - `cast(F16)` and `cast(BF16)` round GPU storage to nearest even. Host storage stays F32.
 - `lazy(t).eval()` dispatches to the GPU of the tensor and emits one kernel.
@@ -1178,7 +1178,7 @@ GPU placement:
   -O0 and -O2. F16 and BF16 `matmul` of one type runs on the matrix cores (AMD RDNA 3 and 4 WMMA, NVIDIA
   sm_80+ `mma.sync`): the products are exact in f32, but the sums are the hardware's, so each element is
   within the f32 error bound of its k-term sum and not the CPU's bits.
-- Placement is explicit, as in PyTorch: `t.on(gpu)` moves a tensor to the GPU of `gizhw:gpu`'s `open`,
+- Placement is explicit, as in PyTorch: `t.on(gpu)` moves a tensor to the GPU of `gizhw/gpu`'s `open`,
   `t.host()` moves it back, and each operation runs where its operands are.
 - Recovery tests pass on the CPU and on the local AMD gfx1151 GPU. A CPU fallback in the GPU
   test does not prove execution on the hardware.
@@ -1189,9 +1189,9 @@ Random tensors come from keys, not from a hidden state:
 - `uniform(k, shape, low, high)` and `normal(k, shape)` draw with Philox4x32-10. Word i comes
   from the key and i only, so a draw is the same on any core count.
 
-### `gizhw:gpu`
+### `gizhw/gpu`
 
-`gizhw:gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
+`gizhw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
 
 - `open(sys): Option<Gpu>` tries AMD first, then NVIDIA.
   - AMD: ROCm `libamdhip64`. Kernels are LLVM IR that `libamd_comgr` compiles in the process.
@@ -1207,8 +1207,8 @@ Random tensors come from keys, not from a hidden state:
 - `kernel(key, name, source)` compiles `source()` the first time that it sees `key`.
 - `launch(kernel, blocks, threads, arguments)` queues a launch. `sync()` waits. A driver
   failure is fault R004.
-- `compile(key, make)` compiles a `gizhw:kernel` program. `run` passes buffers, then scalars.
-- `gizhw:kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
+- `compile(key, make)` compiles a `gizhw/kernel` program. `run` passes buffers, then scalars.
+- `gizhw/kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
   tile of A by rows and `mmaLoadB` one of B by columns from workgroup memory (offsets and strides multiples of 8),
   `mma(a, b, c)` adds a b to an F32 accumulator (`mmaZero`), and `mmaGet(c, r)` is the lane's element r (0 to 7) at
   row `mmaRow(r)` and column `mmaCol(r)`. `llvm(arch)` emits AMD WMMA in the layout of the generation (gfx11
@@ -1223,16 +1223,16 @@ Random tensors come from keys, not from a hidden state:
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
 
-### `gizai:tile/*`
+### `gizai/tile/*`
 
 GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
 the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
 ```typescript gizlang
-import * as T from "gizai:tensor/core";
-import * as Tile from "gizai:tile/ir";
-import {run} from "gizai:tile/launch";
+import * as T from "gizai/tensor/core";
+import * as Tile from "gizai/tile/ir";
+import {run} from "gizai/tile/launch";
 
 /** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
 export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
@@ -1264,9 +1264,9 @@ export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i6
   kind, arch, warps, body)` returns the PTX or AMDGPU LLVM a launch would run, with no GPU.
 - Elementwise results equal the CPU's bit for bit. Reductions and `dot` add in an order that depends on the device.
 
-### `gizai:grad` and `gizai:nn`
+### `gizai/grad` and `gizai/nn`
 
-`gizai:grad` calculates derivatives. A `Graph` records each operation on its `Var` values as
+`gizai/grad` calculates derivatives. A `Graph` records each operation on its `Var` values as
 it runs:
 
 - `input`, and `constant` for data that does not need a gradient.
@@ -1286,7 +1286,7 @@ it runs:
 - `g.custom(inputs, value, backward)` adds an operation with its own gradient.
 - `g.checkpoint(inputs, f)` keeps only the result of `f`, and runs `f` again for its gradient.
 
-`gizai:nn` trains with `gizai:grad`:
+`gizai/nn` trains with `gizai/grad`:
 
 - `linearInit` (the starting values of PyTorch) and `linear`, `mse`, `oneHot` and `accuracy`. Label
   cross-entropy is `Graph.crossEntropy`.
@@ -1309,7 +1309,7 @@ it runs:
 - CPU tests verify a decrease of finite training loss, a learned counting sequence, and
   KV-cache logits that agree with the full pass within 1e-4. GPU GPT training is not verified.
 
-### `gizai:tokenizer`
+### `gizai/tokenizer`
 
 - `parse(json)` reads a HuggingFace `tokenizer.json` with a WordPiece model, the BERT normalizer and pre-tokenizer,
   a template, BERT or RoBERTa post-processor, added tokens and the truncation length. Another model type is an
@@ -1319,14 +1319,14 @@ it runs:
 - `splitter(kind)` gives the langchain text splitter `character`, `recursive_character`, `python`, `markdown` or
   `latex` (langchain defaults: size 4000, overlap 200). `Splitter.split(text)` gives the chunks.
 
-### `gizlang:hub`
+### `gizlang/hub`
 
 - `hub(sys, path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder(sys)` is the shared
   folder `$GIZLANG_CACHE/huggingface`.
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
   from huggingface.co (with `$HF_TOKEN`).
 
-### `gizlang:openai`
+### `gizlang/openai`
 
 - `modelApi(sys)` is the client of a model API: `$AI_URL` (OpenRouter when it is unset), `$AI_API_KEY`, `$AI_MODEL` and
   `$AI_API`, its wire. A `Wire` is `chat` (chat completions), `responses` (OpenAI's Responses API), `anthropic`
@@ -1341,38 +1341,38 @@ it runs:
   reads its events as `Chunk`s (text, reasoning, tool call fragments, usage, the cost in nano-USD). `pieces` and
   `complete` give the text. `send(pool, base, post, headers)` posts any `Post`; an answer other than 200 is its `Refusal`.
 - `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
-  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai:llm/*`, `gizai:agent`,
-  GizDesk's accounts and the OpenAI server of `gizai:serve` use these types, and GizStack's AI Gateway the wires.
+  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai/llm/*`, `gizai/agent`,
+  GizDesk's accounts and the OpenAI server of `gizai/serve` use these types, and GizStack's AI Gateway the wires.
 
-### `gizlang:signin`
+### `gizlang/signin`
 
 - The Giz sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
   `gizstackApi(sys, pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
   `signedIn(sys)` whether there is one.
 
-### `gizlang:mail`
+### `gizlang/mail`
 
 - One mailer is one URL: `smtp://USER:PASS@HOST[:587]?from=ADDR` (STARTTLS, required except to a local host),
   `smtps://USER:PASS@HOST[:465]?from=ADDR`, `ses://ACCESS:SECRET@REGION?from=ADDR[&configuration=SET]` (Amazon SES
   API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
 - `mailer(url)` checks and parses it (`NOT_CONFIGURED` is what a program says when it has none). Its SES requests are
-  signed by `gizlang:crypto`'s `sigV4Key`/`sigV4Sign`, the one SigV4 that `gizfs:s3` also uses.
+  signed by `gizlang/crypto`'s `sigV4Key`/`sigV4Sign`, the one SigV4 that `gizfs/s3` also uses.
 - `send(sys, mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
   id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
   (Resend's idempotency key).
 - `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
 - An address that could carry another header (CR, LF, `,`, `<`) is refused before anything is sent.
 
-### `gizai:onnx/*`
+### `gizai/onnx/*`
 
-- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai:ml/*` model: linear models,
+- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai/ml/*` model: linear models,
   summed or averaged tree ensembles, PCA and k-means. Other estimators are an error.
 - `decode(data)` is the model of an ONNX file with one ai.onnx.ml LinearRegressor, LinearClassifier,
   TreeEnsembleRegressor or TreeEnsembleClassifier. Its tree tests give the branch that ONNX Runtime gives after it
   rounds the input to f32.
 - `portsOf(model)` gives the graph's inputs and outputs (`Port`: name, element type, dimensions; -1 is the row count).
 
-### `gizlang:compress`
+### `gizlang/compress`
 
 - DEFLATE, `gzip(data)`, IEEE `crc32(data)` and Castagnoli `crc32c(data)`. The checksums use the CPU's CRC or
   carry-less multiply instructions when it has them, chosen at run time.
@@ -1438,7 +1438,7 @@ Decode speed of the 212 MB Silesia corpus (`bench/sdk/compress/run.giz 7 FILE...
 shared 16-CPU host). The reference is zstd 1.5.7, and zlib 1.3.2 in `zstd --format=gzip`.
 Values are MB/s of output, the median of 7 alternating rounds, with the range.
 
-| Input | gizlang:compress | Reference | Ratio |
+| Input | gizlang/compress | Reference | Ratio |
 | --- | --- | --- | --- |
 | zstd -3 | 585 (570–609) | 1442 (1367–1536) | 41% |
 | zstd -19 | 496 (421–533) | 1121 (726–1254) | 44% |
@@ -1454,7 +1454,7 @@ Zip archives:
   limit)` gives one entry's bytes and checks its CRC. Encrypted entries and methods other than stored and deflated
   are `UNSUPPORTED`.
 
-### `gizlang:image`
+### `gizlang/image`
 
 - `Image` is `width`, `height`, `channels` (3 is RGB, 4 is RGBA) and `pixels`, rows top to bottom.
 - `format(data)` is `"jpeg"`, `"png"` or `""`.
@@ -1468,7 +1468,7 @@ Zip archives:
   8-bit PNG with Paeth-filtered rows.
 - A 12-megapixel JPEG becomes a 480-pixel thumbnail in about 130 ms (-O0). A progressive one takes about 33 ms.
 
-### `gizlang:pdf`
+### `gizlang/pdf`
 
 - `text(data, most)` is the text of a PDF file, at most `most` bytes: its pages in order, an empty line between two
   pages. A line ends where the text moves to another line; a space comes where the text jumps right (by the font's
@@ -1484,9 +1484,9 @@ Zip archives:
   standard fonts hold no other glyphs.
 - A 210 KB design paper reads in about 20 ms (-O0). Its words are 99% of those of pdftotext (poppler).
 
-### `gizlang:http`
+### `gizlang/http`
 
-HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that `gizlang:tls` secures.
+HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that `gizlang/tls` secures.
 
 - `serve(listener, handler)` gives the handler a complete `Request`. The handler returns
   a `Response` or a value with `plan(): ReplyPlan`. A plan selects a buffered response or
@@ -1544,7 +1544,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   reads Huffman strings and the dynamic table (4,096 bytes); replies use no Huffman coding and no
   dynamic table. A connection has at most `H2_STREAMS` (100) open streams. There is no server push.
   `tests/sdk/http/h2/run.giz` checks the RFC 7541 C.4 requests, a body, flow control and PING.
-- `gizlang:http3` serves HTTP/3 (RFC 9114) over `gizlang:quic`, the QUIC of Gizlang, with the same handler and reply plans as HTTP/2;
+- `gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`, the QUIC of Gizlang, with the same handler and reply plans as HTTP/2;
   see [HTTP/3](../internals/system.md#http-3).
 - `webSocket(request, protocol, session)` answers a WebSocket opening (RFC 6455) on HTTP/1.1 with
   101 and runs `session(socket)`; any other request gets 426. `openWebSocket(sys, stream, host,
@@ -1557,7 +1557,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
 
 #### HTTP protocol policy
 
-`gizlang:http` does what a web server does, as functions that a handler calls. Thus a site is
+`gizlang/http` does what a web server does, as functions that a handler calls. Thus a site is
 one typed handler, not a configuration file.
 
 | Function | Meaning |
@@ -1613,7 +1613,7 @@ outermost. `gzip(request, next)` is one example. Thus routes and layers stay ord
 
 The design of the web stack is in [the web internals](../internals/web.md).
 
-### `gizlang:postgres`
+### `gizlang/postgres`
 
 PostgreSQL protocol v3 over a `System` `Stream`.
 
@@ -1636,13 +1636,13 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   a failed loan to `E`. It waits while all connections are lent. When the work leaves a
   connection closed, busy or in a transaction, the next loan opens it again.
   `pool.close()` waits for the connections and closes them.
-- Decode numbers with `parseI64` and `parseF64` of `gizlang:text`, and PostgreSQL `t`/`f`
+- Decode numbers with `parseI64` and `parseF64` of `gizlang/text`, and PostgreSQL `t`/`f`
   with `boolean(value)`.
 - There is no ORM, no COPY and no TLS.
 
-### `gizlang:sqlite`
+### `gizlang/sqlite`
 
-The same shape as `gizlang:postgres`, over the system SQLite library. The program does not link it: the first call
+The same shape as `gizlang/postgres`, over the system SQLite library. The program does not link it: the first call
 loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015 when the system has none.
 
 - `open(path)` creates the database when it is missing. Use `":memory:"` for a database in
@@ -1650,14 +1650,14 @@ loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015
 - `query(sql, params)` runs one statement with `?1`-style text parameters. It returns `Rows`
   of text options with `columns` and `affected`.
 - `exec(script)`, `transaction(work, failure)` and `close()`. `failure` converts the
-  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `gizlang:postgres`.
+  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `gizlang/postgres`.
 - A database keeps its first 64 statements prepared and uses them again by SQL text.
 - Errors are `SqliteError`, with the extended `code` and the `message` of SQLite.
 - Blob columns are refused. Calls block the thread of the task.
 
-### `gizlang:collections`
+### `gizlang/collections`
 
-Every program has `gizlang:core`, `gizlang:collections` and `gizlang:text` without an import: their
+Every program has `gizlang/core`, `gizlang/collections` and `gizlang/text` without an import: their
 receiver functions are methods of their receiver (`v.filter(f)`), as TypeScript's built-ins are. A
 callback parameter is bounded by its function type (`F extends (value: T) => bool`), so an arrow
 function needs no annotation and the call is direct.
@@ -1695,7 +1695,7 @@ with `hash` (interface `Key`).
 `PageDirectory<T>` stores indexed immutable versions behind a persistent 32-way radix directory:
 
 ```typescript gizlang
-import {newPageDirectory} from "gizlang:collections";
+import {newPageDirectory} from "gizlang/collections";
 
 function main(): void {
     let pages = newPageDirectory<Vec<i64>>();
@@ -1732,7 +1732,7 @@ node and entry identities, for a directory inside `Ref` state.
 
 ## Tests
 
-A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `gizlang:test`, at the top of a
+A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `gizlang/test`, at the top of a
 file or in a `describe` group ([command line](../guides/command-line.md#test-a-program)). A test passes when it returns
 without a fault and with every buffer freed. A test that needs files, the network or a clock takes the System of its
 World, as `main` does: `test("reads its file", (sys: System) => { ... })`.
@@ -1906,7 +1906,7 @@ to this table.
 | `E_MATCH` | A `switch` does not have exactly one `case` for each kind of its union. | Add the missing case, or remove the repeated one. |
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly. | Check the name and the receiver type: `export function Type.name(self: Type, ...)`. |
-| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang:http`). |
+| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang/http`). |
 | `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or pin problem. | Fix `package.json`, then run `giz pin` to write the pins again. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal. | Write the value as a number, bool, string or bytes literal, or compute it in a function. |
@@ -1942,7 +1942,7 @@ gizlang: R001 index out of bounds
 
 A closure shows as `f closure`. A receiver function shows as `Type.name`. The stack has a maximum of 16 frames, then
 a count. A one-file program's frames name the file as `giz` was given it. An SDK frame names its module only, as in
-`at Expectation.toBe (gizlang:test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
+`at Expectation.toBe (gizlang/test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
 the program's data, apart from each function's code, so a live edit does not compile again the functions below
 the lines it moves.
 

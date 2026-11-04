@@ -22,7 +22,7 @@ Gizlang than in TypeScript. This harness tests it.
 | [Depot, second setting](#depot-study-second-setting-fixed-before-any-run-2026-10-09) | The same, with clear wording | Not supported (5 against 2 of 20). |
 | [Toolchain changes](#depot-study-gizlang-toolchain-changes-fixed-before-any-run-2026-10-09) | Cheaper Gizlang edits? | Not shown (+1.8% tokens). |
 | [Spread and for-of](#depot-study-the-program-written-with-spread-and-for-of-fixed-before-any-run-2026-10-09) | Does a shorter program cost less? | Shown: -15.5% tokens. |
-| [gizlang:collections](#depot-study-the-program-written-with-gizlangcollections-fixed-before-any-run-2026-10-09) | The same, shorter again | Not shown (-1.4%, in the noise). |
+| [gizlang/collections](#depot-study-the-program-written-with-gizlangcollections-fixed-before-any-run-2026-10-09) | The same, shorter again | Not shown (-1.4%, in the noise). |
 | [Confirmation](#depot-confirmation-study-fixed-before-any-run-2026-10-09) | The claim, at 40 runs for each language | Not shown (3 against 2 of 40). |
 | [One-shot (H1)](#one-shot-protocol-researchmd-h1-fixed-before-any-run-2026-10-09) | Fewer tokens with whole-declaration edits? | Not shown by its own bar (-28%). Adopted by the judging rule. |
 | [Reference size (H3)](#reference-size-researchmd-h3-fixed-before-any-run-2026-10-10) | Does a short digest cost less? | Shown: -23%. The digest is now `docs/reference/typescript.md`. |
@@ -220,10 +220,10 @@ of 80 (Luna). A program 11% shorter costs 15% fewer tokens because the agent rer
 turn and needs fewer turns. Against TypeScript in the second depot study (171k Sol, 156k Luna)
 Gizlang's extra input per change falls from 77% to 32% (Sol) and from 35% to 25% (Luna).
 
-## Depot study, the program written with gizlang:collections, fixed before any run (2026-10-09)
+## Depot study, the program written with gizlang/collections, fixed before any run (2026-10-09)
 
 The rest of the Gizlang program's extra length was mostly loops TypeScript writes with
-`findIndex`, `filter` and `sort`. With `gizlang:collections` usable (13b4b79) and for-of over
+`findIndex`, `filter` and `sort`. With `gizlang/collections` usable (13b4b79) and for-of over
 any expression (f290e65), the six `find*` loops become `findIndex` and `stockReport` uses
 `sorted` and `filter`: 482 to 439 lines, 5,920 to 5,607 tokens (TypeScript: 394 lines, 5,260
 tokens). Reference solutions get the same rewrite and pass the unchanged tests. Setting as the

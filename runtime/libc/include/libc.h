@@ -4,7 +4,7 @@
 /* The C library of the runtime where the system has none it may link: static Linux programs and Wasm. Every standard
  * header of this folder includes this one file. The values are those of the asm-generic Linux ABI (x86-64, AArch64 and
  * RISC-V agree on all but a few open flags); the library (runtime/libc) translates them where a CPU numbers a flag or
- * an error otherwise, by the definitions of gizlang:linux. Records the kernel reads or writes keep its 64-bit layout;
+ * an error otherwise, by the definitions of gizlang/linux. Records the kernel reads or writes keep its 64-bit layout;
  * stat, dirent, sigaction and the time records are this library's own, and it converts them. */
 #ifndef GIZLANG_LIBC_H
 #define GIZLANG_LIBC_H
@@ -391,7 +391,7 @@ char *tmpnam(char *name);
 #define fopen64 fopen
 #define tmpfile64 tmpfile
 
-/* fcntl.h: the asm-generic open flags; gizlang:linux openFlags (sdk/core/linux.giz) translates them for AArch64 and Xtensa. */
+/* fcntl.h: the asm-generic open flags; gizlang/linux openFlags (sdk/core/linux.giz) translates them for AArch64 and Xtensa. */
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2

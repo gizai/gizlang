@@ -9,7 +9,7 @@ gets its language, and what that costs. The web stack is owned by [the web inter
 
 | Part | Owner |
 | --- | --- |
-| Locale data and formatting (CLDR 48.2.3: 445 locales, plurals, numbers, dates, lists, names) | `sdk/core/locale.giz` (`gizlang:locale`), tables from `tools/locale/generate.giz` |
+| Locale data and formatting (CLDR 48.2.3: 445 locales, plurals, numbers, dates, lists, names) | `sdk/core/locale.giz` (`gizlang/locale`), tables from `tools/locale/generate.giz` |
 | Messages: extraction, catalogs, compiled variants, checks | `tools/cli/ghtml.giz` (messages), `tools/cli/sources.giz` (catalogOf) |
 | The language of a request, addresses, headers, links | `web/i18n.giz`, used by `web/pages.giz` |
 | Catalog maintenance | `giz i18n` (`tools/cli/i18n.giz`) |
@@ -71,7 +71,7 @@ count wins over a category; `*` takes the rest and is required.
 | File | Locale |
 | --- | --- |
 | A page (route file) | `locale`, the request's (ambient, like `request`); `languages` lists the site's |
-| A component | the prop `locale: Locale` (`gizlang:locale` is imported for it); a caller passes `<Card {locale}/>` |
+| A component | the prop `locale: Locale` (`gizlang/locale` is imported for it); a caller passes `<Card {locale}/>` |
 | A file of functions | a function with a parameter `locale: Locale` |
 
 A component without a `locale` prop shows its source text. Numbers and dates are formatted with the same value:

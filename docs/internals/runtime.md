@@ -34,13 +34,13 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `isolate.c` | A process spawned `isolated` confines itself at start: namespaces, its folder as root, no capabilities, seccomp, no new machine code. |
 | `uring.c` | The C part of `System.ring`: one io_uring of 128-byte entries that carries `URING_CMD`, and the read-only map of a descriptor area (`System.mapShared`). It is the only io_uring of the runtime. Refer to [SYSTEM](system.md#rings). |
 | `levels.c` | `gizlang_cpu_level`: the x86-64 level (baseline, v3 or v4) that the vector functions of a program run at (`tools/cli/levels.giz` gives each one a copy for each level). It reads the CPU once, or the level that `GIZLANG_CPU` names, and stops a program with a wrong `GIZLANG_CPU` before `main`. |
-| `machine.c` | `gizlang:machine`, the one owner of the host's CPU facts: the instruction-set features, capped at the `levels.c` level (no AVX-512 under `GIZLANG_CPU=v3`), the CPUs of the process's affinity, each cache instance and the CPUs that share it, and the memory nodes. It reads them once a process (sysfs on Linux, sysctl on macOS). |
+| `machine.c` | `gizlang/machine`, the one owner of the host's CPU facts: the instruction-set features, capped at the `levels.c` level (no AVX-512 under `GIZLANG_CPU=v3`), the CPUs of the process's affinity, each cache instance and the CPUs that share it, and the memory nodes. It reads them once a process (sysfs on Linux, sysctl on macOS). |
 | `glibc235.c` | Linked into every program, so that it runs on glibc 2.35 and later. It gives the `__isoc23_*` functions that glibc 2.38 headers call under `_GNU_SOURCE`. It is compiled without `_GNU_SOURCE`, so it calls the older functions. `tests/tools/levels` checks that no symbol is newer than 2.35.  On Windows it holds the thread's marked bytes instead (a DLL cannot share a thread-local variable). |
 | `win32.c` | Windows only (empty elsewhere): the POSIX file, directory, descriptor and process calls that `win32.h` declares, on Win32 handles, so the other files keep one code path. Refer to [Windows](#windows). |
 | `format.c` | Value text, and UTF-8 validation of the C strings that native calls return. It uses memory only, so Wasm shares it. `string(bytes)` validation and byte search are Gizlang SIMD (`utf8Valid` in `sdk/core/runtime.giz`, `bytes.indexOf` and `indexOfAny` in `sdk/core/text.giz`). |
 | `task.c` | Structured tasks: stackful coroutines (x86-64 and AArch64 switch, guarded `MAP_NORESERVE` stacks, ASan fiber hooks), one ready queue, the `io.c` loop when nothing is ready, cancellation and deadlock faults, and bounded channels whose values are checked by layout key. |
-| `system.c` | The services behind `gizlang:system`: one handle table of directories, files, TCP and pipe streams, listeners, datagram sockets, `Ready` sets and child processes. The task that opened each one owns it. It operates over `fs.c` and `io.c`. |
-| `state.c` | Named live state (`gizlang:live`): objects held by World and name, migrated by exact schema keys. Process and thread teardown release only the bindings of that World. |
+| `system.c` | The services behind `gizlang/system`: one handle table of directories, files, TCP and pipe streams, listeners, datagram sockets, `Ready` sets and child processes. The task that opened each one owns it. It operates over `fs.c` and `io.c`. |
+| `state.c` | Named live state (`gizlang/live`): objects held by World and name, migrated by exact schema keys. Process and thread teardown release only the bindings of that World. |
 | `process.c` | Runs an entry. The process `main`, the test runners and the live host share the World, grants, memory limit and leak check. |
 | `live.c` | The `giz live` host. A builder builds generations when sources change. A forked host loads a complete immutable function table and publishes it through the execution owner. |
 | `profile.c` | `GIZLANG_PROFILE`: the sampling profiler of every Gizlang executable, programs and the compiler alike. SIGPROF at `GIZLANG_PROFILE_HZ` of the process CPU time appends the thread's stack to the file; `tools/perf/profile.giz` reads it. Refer to [Performance](performance.md#profile-by-owner). |
@@ -60,7 +60,7 @@ for that check.
 `giz build --target CPU-unknown-linux-none FILE` (CPU `x86_64`, `aarch64` or `riscv64`) links a static Linux program
 with no INTERP and no DT_NEEDED entry: the program, the native runtime and libuv, compiled against the headers of
 `libc/include`, and the C library `libc/`, a Gizlang package that the compiler builds as a freestanding Linux process
-of that CPU (`--emit-freestanding-linux-package`). The C library reaches the kernel by `gizlang:linux` operation, so
+of that CPU (`--emit-freestanding-linux-package`). The C library reaches the kernel by `gizlang/linux` operation, so
 the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>` takes the numbers from it too
 (`tools/cli/bare.giz` `callsHeader`). The process entry keeps the kernel's stack and calls `run()`; the link wraps
 `main` (`--wrap=main`), so the C library sets up the thread, the environment, the standard files and the constructors
@@ -79,12 +79,12 @@ one locale is C.UTF-8 (`libc/locale.giz`), with glibc's `locale_t` layout that l
 longest, and `regcomp` refuses back-references. Rounding stays to nearest, and `fetestexcept` reports no flag.
 program that loads kernel units also exports `gizlang_*` to them.
 Feature checks read CPUID (`format.c`
-`gizlang_cpu_supports`), so the link needs no compiler-rt. `gizlang:tls` runs the
+`gizlang_cpu_supports`), so the link needs no compiler-rt. `gizlang/tls` runs the
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
 ChaCha20-Poly1305). Both sides also speak TLS 1.2 to a peer without TLS 1.3 (ECDHE, AES-GCM and ChaCha20-Poly1305,
 the extended master secret), with the 1.2 state in a record of its own. The 1.3 key schedule (`handshakeTrafficSecrets`,
-`applicationTrafficSecrets`, `nextTrafficSecret`, `expandLabel`) holds no record state: `gizlang:quic` derives its packet
-keys from it. A client checks the chain with `gizlang:crypto` `verifyChain` against
+`applicationTrafficSecrets`, `nextTrafficSecret`, `expandLabel`) holds no record state: `gizlang/quic` derives its packet
+keys from it. A client checks the chain with `gizlang/crypto` `verifyChain` against
 `/etc/ssl/certs/ca-certificates.crt`; a server signs with a P-256, Ed25519 or RSA key. The engines refuse a message
 out of order, twice or across a key change, a duplicate extension, an empty record and a handshake message over 64 KiB;
 they wipe the handshake secrets once open and rotate a 1.3 AES-GCM write key before 2^24 records. A handshake ends
@@ -92,14 +92,14 @@ within 30 s (`HANDSHAKE_MS`, a deadline on the stream beside its timeout). A pee
 between records ends a read like a close; one that stops inside a record fails it. `runtime/tls.c` calls the
 entries by name: a top-level function named `gizlang_*` keeps that linker name. A server engine with server name
 aliases stops after the ClientHello until `runtime/tls.c` gives it the credentials of the name, and it staples the
-OCSP answer of `Credentials.staple` to its certificate. `gizlang:quic` runs the same engines in QUIC mode and reads the
+OCSP answer of `Credentials.staple` to its certificate. `gizlang/quic` runs the same engines in QUIC mode and reads the
 credentials of a name through `gizlang_tls_identity`.
 
 ### Wasm
 
 Besides a process `main`, the Wasm layer runs host calls. Each entry-module function
 `export function NAME(input: bytes): bytes` (the table that `compiler/entry.giz` emits) runs
-in one World that is kept between calls. Thus `gizlang:live` state persists. `wasm.mjs` is the
+in one World that is kept between calls. Thus `gizlang/live` state persists. `wasm.mjs` is the
 host for Node and browsers. It grants only console output.
 
 ## Contracts
@@ -300,7 +300,7 @@ compiled for Windows. A program links `target.o` and the import library, and fin
 
 ## Status
 
-- Source programs reach `heap.c`, `value_layout.c` and `refs.c` through `gizlang:memory`
+- Source programs reach `heap.c`, `value_layout.c` and `refs.c` through `gizlang/memory`
   (`tests/language/programs/program-memory*.giz`).
-- They reach `io.c` and `fs.c` through `gizlang:system`: files, directories, TCP, UDP,
+- They reach `io.c` and `fs.c` through `gizlang/system`: files, directories, TCP, UDP,
   `Ready`, timers, standard streams and child processes (`tests/runtime/system/`).

@@ -106,7 +106,7 @@ PostgreSQL 16.
 
 ## Agents
 
-The agent harness of Gizlang (`gizai:agent`) against Codex CLI, on the same model (gpt-6-luna), the same 89 tasks of
+The agent harness of Gizlang (`gizai/agent`) against Codex CLI, on the same model (gpt-6-luna), the same 89 tasks of
 Terminal-Bench 2.1 and the same containers and time limits. Each table gives the reasoning effort. The token counts
 are the ones the runs counted; the cost prices them at gpt-6-luna's list price. The rows are read from the results of
 those runs on a Docker host: `giz bench run agent/terminal` reads them and does not start them.

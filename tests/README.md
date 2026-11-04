@@ -66,6 +66,6 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
   tests beside it do not make it fail; one that waits (a hang) has six times that. A slower one fails as `over` and
   stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
   a tool or system end to end, not for many checks in one program.
-- The limit leaves out the time a test waits on a kernel compile (`gizlang:functions`, `runtime/functions.c`). A new
+- The limit leaves out the time a test waits on a kernel compile (`gizlang/functions`, `runtime/functions.c`). A new
   kernel source compiles once per host, which is the compiler's time and not the test's. In a test runner these compiles
   run at normal priority. `giz test` prints the time it left out for each test (`kernel compiles, outside the limit`).

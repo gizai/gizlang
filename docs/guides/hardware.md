@@ -13,8 +13,8 @@ This program reads the platform and hardware-monitor sensors exposed by the oper
 
 ```typescript gizlang file="examples/tour/devices.giz"
 // gizhw: the machine's devices and sensors, read from the operating system.
-import {System} from "gizlang:system";
-import * as Device from "gizhw:device";
+import {System} from "gizlang/system";
+import * as Device from "gizhw/device";
 
 function main(sys: System): void {
     console.log(Device.platform(sys));
@@ -29,12 +29,12 @@ An empty list is not a claim that the host has no devices.
 
 | Task | Owner | Next step |
 | --- | --- | --- |
-| CPU features, caches and memory nodes | `gizlang:machine` | [System internals](../internals/system.md) |
-| Discover devices, sensors and board readings | `gizhw:device` | [Hardware reference](https://gizstack.com/docs/reference/gizhw) |
-| Allocate device memory and execute compute kernels | `gizhw:gpu`, `gizhw:kernel` | [GPU tensors](compute.md#step-2-the-same-work-on-a-gpu) |
+| CPU features, caches and memory nodes | `gizlang/machine` | [System internals](../internals/system.md) |
+| Discover devices, sensors and board readings | `gizhw/device` | [Hardware reference](https://gizstack.com/docs/reference/gizhw) |
+| Allocate device memory and execute compute kernels | `gizhw/gpu`, `gizhw/kernel` | [GPU tensors](compute.md#step-2-the-same-work-on-a-gpu) |
 | Tensor math, gradients and model execution | `gizai` | [Compute and generative AI](compute.md) |
 | Cameras, audio, video codecs, input, TPM and RDMA | The corresponding `gizhw` module | [Hardware reference](https://gizstack.com/docs/reference/gizhw) |
-| File, socket or process I/O | `gizlang:system` | [Language guide](language.md#files-and-the-network) |
+| File, socket or process I/O | `gizlang/system` | [Language guide](language.md#files-and-the-network) |
 
 Device nodes and drivers have operating-system permissions. Pass the required `System` or opened device to the
 function that uses it. Grant access to the device you need rather than running an entire application as root.
@@ -55,13 +55,13 @@ Do not infer physical-device support from a code-generation test alone.
 The native compiler can also emit freestanding code for ARMv6, ARMv7, AArch64,
 RV32, RV64, Xtensa LX7 and AVR. This is cross-compilation from the supported development
 host; it does not mean the hosted SDK or every Gizlang application runs on each
-chip. Use `gizlang:machine` `firmwareTarget` for CPU toolchain facts and
-`gizlang:target` for machine operations. The compiler owns reset instructions and
+chip. Use `gizlang/machine` `firmwareTarget` for CPU toolchain facts and
+`gizlang/target` for machine operations. The compiler owns reset instructions and
 ABI; the image owns board addresses, memory placement and which CPUs to start.
 The [compiler contract](../internals/compiler.md#freestanding-and-kernel-images)
 is the source for reset requests, linker symbols and PSCI startup.
 
-`gizlang:linux` owns Linux LP64 wire identities, syscall-number decoding and
+`gizlang/linux` owns Linux LP64 wire identities, syscall-number decoding and
 record packing for x86-64, AArch64 and RV64. A kernel decodes a native number to
 a named operation before applying shared syscall policy. Seccomp still receives
 the original number and audit architecture; a restarted call keeps its original

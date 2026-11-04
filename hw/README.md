@@ -4,8 +4,8 @@ Hardware for Gizlang: the machine (CPU, caches, memory nodes), devices and their
 NPUs, cameras, audio, video codecs, V4L2, ALSA, DRM, TPM and RDMA.
 
 ```ts
-import * as Gpu from "gizhw:gpu";
-import * as Kernel from "gizhw:kernel";
+import * as Gpu from "gizhw/gpu";
+import * as Kernel from "gizhw/kernel";
 ```
 
 - `gizhw:NAME` is `hw/NAME.giz`. The library ships in the toolchain install.

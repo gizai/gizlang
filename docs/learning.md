@@ -38,7 +38,7 @@ The tour examples are deliberately small. Use these complete examples when you n
 | [`examples/todo`](https://github.com/gizai/gizlang/tree/main/examples/todo/) | The smallest live app: one table and one page (`giz init --template todo`) | [Todo lab](labs/todo-app.md) |
 | [`examples/web/pages`](https://github.com/gizai/gizlang/tree/main/examples/web/pages/) | A site from a folder of files: layouts, Markdown, parameters and a 404 page | [GHTML](reference/ghtml.md#7-pages-a-folder-of-files-is-a-site) |
 | [`examples/web/notes`](https://github.com/gizai/gizlang/tree/main/examples/web/notes/) | A complete app: a model, live pages with search, an admin, agent tools, sign-in and tests | [GizWeb guide](guides/web.md) |
-| [`examples/web/http`](https://github.com/gizai/gizlang/tree/main/examples/web/http/) | The layer below GizWeb: routes, markup components and a form on `gizlang:http` alone | [GizWeb guide](guides/web.md) |
+| [`examples/web/http`](https://github.com/gizai/gizlang/tree/main/examples/web/http/) | The layer below GizWeb: routes, markup components and a form on `gizlang/http` alone | [GizWeb guide](guides/web.md) |
 | [`examples/visits`](https://github.com/gizai/gizlang/tree/main/examples/visits/) | A small HTTP service over SQL (`giz init --template visits`) | [Data access guide](guides/data-access.md) |
 | [`examples/ml`](https://github.com/gizai/gizlang/tree/main/examples/ml/) | Datasets, experiments and standalone inference | [Machine learning guide](guides/ml.md) |
 | [`examples/tour`](https://github.com/gizai/gizlang/tree/main/examples/tour/) | One program per platform subsystem | [Platform tour](#platform-tour) |
@@ -99,7 +99,7 @@ also has threads, channels, timers and async I/O.
 
 ```typescript gizlang run file="examples/tour/tasks.giz"
 // Tasks: Task.parallel runs a body on every core and gives the results in order.
-import * as Task from "gizlang:task";
+import * as Task from "gizlang/task";
 
 function main(): void {
     const squares = Task.parallel(8, (i: i64): i64 => { return i * i; });
@@ -122,8 +122,8 @@ engine is also a server that PostgreSQL clients use.
 
 ```typescript gizlang file="examples/tour/data.giz"
 // GizDB in the program: a database in a folder, SQL with parameters, no server.
-import {System} from "gizlang:system";
-import * as Embedded from "gizdb:embedded";
+import {System} from "gizlang/system";
+import * as Embedded from "gizdb/embedded";
 
 function main(sys: System): void {
     const folder = sys.temporaryDir();
@@ -154,8 +154,8 @@ file is HTML with Gizlang in braces. This is `examples/web/pages`:
 ```typescript gizlang file="examples/web/pages/main.giz"
 // A site from files, like PHP or Next.js: every .ghtml, .md and .html file of pages/ is an address (docs/reference/ghtml.md).
 // Run: giz run main.giz, then open http://127.0.0.1:8080
-import {System} from "gizlang:system";
-import * as Pages from "gizweb:pages";
+import {System} from "gizlang/system";
+import * as Pages from "gizweb/pages";
 import {site} from "./pages/.routes";
 
 function main(sys: System): i64 {
@@ -184,7 +184,7 @@ one.
 
 ```typescript gizlang run file="examples/tour/tensors.giz"
 // gizai: tensors on the CPU, or on a GPU when the machine has one.
-import * as TensorCore from "gizai:tensor/core";
+import * as TensorCore from "gizai/tensor/core";
 
 function main(): void {
     const a = TensorCore.tensor([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
@@ -206,9 +206,9 @@ gizstack.com.
 
 ```typescript gizlang file="examples/tour/storage.giz"
 // gizfs: buckets and objects, here in an embedded store in a folder.
-import {System} from "gizlang:system";
-import {embedded} from "gizfs:node";
-import * as Object from "gizfs:object";
+import {System} from "gizlang/system";
+import {embedded} from "gizfs/node";
+import * as Object from "gizfs/object";
 
 function main(sys: System): void {
     const folder = sys.temporaryDir()!;
@@ -233,8 +233,8 @@ platform and each sensor that the operating system shows, so its output is that 
 
 ```typescript gizlang file="examples/tour/devices.giz"
 // gizhw: the machine's devices and sensors, read from the operating system.
-import {System} from "gizlang:system";
-import * as Device from "gizhw:device";
+import {System} from "gizlang/system";
+import * as Device from "gizhw/device";
 
 function main(sys: System): void {
     console.log(Device.platform(sys));
@@ -246,7 +246,7 @@ Next: [hardware and devices](guides/hardware.md), [compute on the GPU](guides/co
 
 ## AI models
 
-`gizai:ai` runs models by name on your machine: chat and embeddings; `gizai:tasks/image` and `gizai:tasks/video` make images and videos, `gizai:studio` holds an app's models, and `gizai:serve` is an OpenAI-compatible server. The
+`gizai/ai` runs models by name on your machine: chat and embeddings; `gizai/tasks/image` and `gizai/tasks/video` make images and videos, `gizai/studio` holds an app's models, and `gizai/serve` is an OpenAI-compatible server. The
 first use downloads the weights.
 
 ```sh

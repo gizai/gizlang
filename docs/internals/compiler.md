@@ -31,7 +31,7 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Add the SDK modules that a program imports. | `sdk/package.json` only: `sdk_sources` reads the names from the bundle |
 | Resolve modules, imports and exports. | `modules` |
 | Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries` |
-| Lower markup (TSX) to `gizlang:html` calls on a hidden buffer, when the checker gets to it. | `markup` |
+| Lower markup (TSX) to `gizlang/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
 | Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
 | Remove the internal functions that nothing reaches. This step does not apply to live generations, whose units are keyed. | `prune` |
 | Or print source, inspect, or plan. | `projection`, `inspection` |
@@ -55,7 +55,9 @@ The contract stays in projected documentation and does not change storage, copyi
 
 ### JavaScript entry
 
-A JavaScript or TypeScript program is not compiled: it runs on the VM ([VM](vm.md), `vm/`), as a Python program does.
+A JavaScript program, and a TypeScript program outside a Gizlang project, is not compiled: it runs on the VM
+([VM](vm.md), `vm/`), as a Python program does. A `.ts` file of a Gizlang project is Gizlang source and compiles
+statically ([TYPESCRIPT: TypeScript files](../reference/typescript.md#typescript-files)).
 `giz FILE.js` (`.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, an npm bin, or a folder with a package `main`) builds the
 VM and runs the script; `giz build FILE.js -o app` writes the VM with the files of the script's project. Node's
 own `lib/` runs on the VM over the bindings in `vm/node/`. The speed plan is in JS server ecosystem and
@@ -95,7 +97,7 @@ not source, so one front end covers all of them. It uses the same pipeline as th
 | --- | --- | --- |
 | GraalVM Native Image | Closed-world AOT; heap snapshot at build time; instant start and a small footprint | Reflection, JNI, proxy and resource configuration by hand or by a tracing agent; long builds; lower peak than HotSpot without PGO; dynamic class loading refused. We take the profile from the project's own tests automatically, keep generic bodies for what the profile missed, and load new classes as live units. |
 | HotSpot C2 | Speculative specialization (class hierarchy analysis, inline caches, escape analysis) gives top peak | Warm-up, JIT memory, deoptimization machinery. We specialize ahead of time under guards and tier up by live swap. |
-| Project Leyden, CRaC, OpenJ9 AOT cache | Shift work to build time; keep the trained state | They stay on the JVM, and CRaC needs checkpoint discipline. We compile to native once and keep the state through `gizlang:live`. |
+| Project Leyden, CRaC, OpenJ9 AOT cache | Shift work to build time; keep the trained state | They stay on the JVM, and CRaC needs checkpoint discipline. We compile to native once and keep the state through `gizlang/live`. |
 | TeaVM, J2ObjC, Kotlin/Native | Bytecode or source to another target works | Partial class libraries and different semantics. We compile OpenJDK's own class library from bytecode, so the semantics are the JDK's. |
 
 **Design.**
@@ -119,7 +121,7 @@ not source, so one front end covers all of them. It uses the same pipeline as th
   - Virtual threads lower onto Gizlang tasks; platform threads onto system threads.
   - The collector keeps weak, soft and phantom references and `Cleaner` with Java semantics; `finalize` is
     supported where code uses it.
-- **Native code.** JNI and the FFM API (`java.lang.foreign`) call through `gizlang:native`.
+- **Native code.** JNI and the FFM API (`java.lang.foreign`) call through `gizlang/native`.
 - **Cache and prebuilt.** Keyed by artifact hash, the dependency lock (Gradle or Maven), compiler, target and profile.
   gizstack.com serves prebuilt units for Maven Central artifacts that are licensed for it, as for npm.
 
@@ -298,7 +300,7 @@ emits its `main` bridge. The AArch64 secondary entry is a separate section: use
 `--gc-sections` to discard it on single-core boards. A PSCI HVC board can call
 `machine_startSecondaryAarch64(cpu)` and supply `__secondary_stack_top` and
 `secondary(): void`; check its returned status. Board selection and which CPUs to
-start are image policy. `gizlang:machine` `firmwareTarget` owns the matching LLVM
+start are image policy. `gizlang/machine` `firmwareTarget` owns the matching LLVM
 triple, ISA/ABI flags and linker emulation; CPU model and memory remain board facts.
 These reset contracts do not establish interrupts, MMU isolation or a full OS port.
 
@@ -311,7 +313,7 @@ zero to return its a0 value to the kernel caller. This boundary does not install
 PMP protection or an address space. The image owns memory and exception policy.
 
 `machine_syscallRiscv32` emits RV32 Linux's `ecall` register convention and
-sign-extends the 32-bit result. `gizlang:linux` owns the RV32 ELF class, wire
+sign-extends the 32-bit result. `gizlang/linux` owns the RV32 ELF class, wire
 identity and reviewed scalar syscall decoding; it does not substitute LP64
 structure or time layouts. Adding a board that uses this CPU boundary needs no
 copy of these instruction bodies or ABI tables.
@@ -330,14 +332,14 @@ The vectors spill and restore 4/8/12-register windows using the ABI stack areas.
 to the Call0 kernel caller. This is a flat execution boundary without isolation.
 `machine_syscallXtensa` uses a2 for the wire number/result and a6/a3/a4/a5/a8/a9
 for arguments, sign-extending the result. Linux wire identity and scalar decoding
-remain in `gizlang:linux`; FDPIC relocation and OS services are image responsibilities.
+remain in `gizlang/linux`; FDPIC relocation and OS services are image responsibilities.
 
 Xtensa codegen needs Espressif Clang and a CPU-specific GNU linker; generic
 LLD has no `elf32xtensa` emulation. The compiler suite accepts
 `GIZLANG_XTENSA_CLANG` for that vendor compiler.
 
 `--emit-freestanding-linux CPU FILE -o OUT.ll` (and `-package`) adds the Linux process entry for CPU: `x86_64`,
-`aarch64`, `riscv64`, `riscv32` or `xtensa` (the `gizlang:linux` ABIs). `machine_syscall` takes that CPU's register
+`aarch64`, `riscv64`, `riscv32` or `xtensa` (the `gizlang/linux` ABIs). `machine_syscall` takes that CPU's register
 convention, `machine_linuxAbi()` is its ABI and `machine_setThreadPointer` sets its thread pointer. `_start` keeps the
 kernel's stack in word 0 of the process words (`machine_process`; words 1-15 are the program's, 16-21 the linker's
 bounds of the preinit, init and fini arrays), calls
@@ -362,16 +364,16 @@ The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only these 
 
 `machine_secondary` gives the secondary-CPU entry: 16-bit code that the kernel copies below 1 MiB and starts the
 other CPUs at with INIT and SIPI. Each CPU takes a ticket, goes from real mode to long mode in one step and calls
-`secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`gizlang:target` lists the words the kernel
+`secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`gizlang/target` lists the words the kernel
 fills). `machine_loadGs64` and `machine_storeGs64` read and write the running CPU's record at the GS base.
 
-`gizlang:target` owns raw machine declarations; `freestanding.giz` owns their
+`gizlang/target` owns raw machine declarations; `freestanding.giz` owns their
 instruction selection: volatile memory, block copy and fill, aligned 64-bit acquire/release/CAS,
 x86 port I/O, IRQ controls, descriptor-table loads, control registers, MSRs, CPUID, XSAVE state and
 plain-function callbacks. Callback status is stack-local, without host TLS. Machine operations
 have full target authority. They lower the same way in a Linux program, which uses the system call, cycle and
 memory operations. Atomic addresses require aligned normal RAM,
-never MMIO. Hosted CPU topology remains in `gizlang:machine`.
+never MMIO. Hosted CPU topology remains in `gizlang/machine`.
 
 `machine_svmEnter` switches an AMD SVM guest and host VMCB with VMSAVE, VMLOAD and VMRUN.
 It preserves the caller's ABI and exchanges guest general registers through the caller's buffer.
@@ -457,7 +459,7 @@ it by that name, not by a relative path, as it imports a dependency (`package:mo
 | Import | File |
 | --- | --- |
 | `gizdb`, `gizweb`, `gizvm`, `gizdesk` | `db/main.giz`, `web/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
-| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai:tensor/core` is `ai/tensor/core.giz`. |
+| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`. |
 
 - `gizlang:NAME` is only the standard library (the SDK). A dependency cannot take a library's name.
 
@@ -467,7 +469,7 @@ it by that name, not by a relative path, as it imports a dependency (`package:mo
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
   `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file. A library reaches another library only by its name (`gizfs:disk` in `db/`, `gizdb:data` in `web/`),
+  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizdb/data` in `web/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.
@@ -822,8 +824,8 @@ and OUT lists what the type of `p` offers:
 
 - The fields of a record come first, then the methods of its type that are visible there.
 - A Vec also has `length`, its builtins `map`, `push` and `slice`, and the exported functions of
-  `gizlang:collections` that take a Vec first (`v.filter(f)`). A string has `length` and the functions of
-  `gizlang:text` that take a string first.
+  `gizlang/collections` that take a Vec first (`v.filter(f)`). A string has `length` and the functions of
+  `gizlang/text` that take a string first.
 - `detail` is the type of a field or the result of a function. A function also has `parameters`
   (`[{"name":"by","type":"i64"}]`), without the receiver; signature help reads them.
 - When the check stops before the member, there are no items.

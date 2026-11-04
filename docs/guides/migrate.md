@@ -16,9 +16,9 @@ working where GizStack speaks their protocol: PostgreSQL, Redis, S3 and Kafka.
 | Prettier | `giz fmt` |
 | `node --watch`, nodemon | `giz live main.giz`, which also keeps state |
 | `throw` and `try` | `Result` and `try`. A failure is a value. |
-| `async`, promises | Tasks and channels (`gizlang:task`) |
-| `http.createServer`, `Bun.serve` | `Http.serve` (`gizlang:http`) |
-| `fetch` | `gizlang:http` and `gizlang:tls` |
+| `async`, promises | Tasks and channels (`gizlang/task`) |
+| `http.createServer`, `Bun.serve` | `Http.serve` (`gizlang/http`) |
+| `fetch` | `gizlang/http` and `gizlang/tls` |
 | A bundler and a runtime | `giz build main.giz -o app`: one native executable |
 
 To keep JavaScript or TypeScript source, run it on the [compatibility VM](javascript-python.md).
@@ -46,7 +46,7 @@ against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../operations/benc
 :::
 
 GizDB speaks the PostgreSQL wire protocol. `psql`, pgbench and client drivers
-(node-postgres, psycopg, JDBC, `gizlang:postgres`) connect, but not every PostgreSQL
+(node-postgres, psycopg, JDBC, `gizlang/postgres`) connect, but not every PostgreSQL
 function, catalog or ORM migration is compatible. In particular, **`pg_dump` is not a
 supported backup tool for GizDB**; use the [GizDB server backup](gizdb-server.md#back-up-and-restore-to-a-point-in-time).
 

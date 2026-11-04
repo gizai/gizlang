@@ -97,7 +97,7 @@ int gizlang_live_held(void *publication) {
 /* The table a task, thread or parallel frame starts with, held until gizlang_live_unpin. Inside a live call it is
  * that call's table. Outside one it is the newest publication, tagged in bit 0 as an unscoped pin: dispatched calls
  * keep it, so the work sees one table across its suspensions, but a request boundary (gizlang_live_scope) replaces it
- * with the newest. A long-lived worker spawned at startup (gizlang:http's) then serves each request on the current
+ * with the newest. A long-lived worker spawned at startup (gizlang/http's) then serves each request on the current
  * table; untagged, it served the first publication forever (GZS-2, 2026-10-13). */
 void *gizlang_live_pin(void) {
     void *pinned = gizlang_live_generation;
@@ -1420,7 +1420,7 @@ int32_t gizlang_channel_send(Gizlang_Context *context, int64_t id, const char *k
     if (replaced) { drop(context, replaced); free(replaced); }   /* the channel may be reused by now */
     return 0;
 }
-/* gizlang:task lasting: channel ID is released when its thread's root task ends, not the task that made it. A stored
+/* gizlang/task lasting: channel ID is released when its thread's root task ends, not the task that made it. A stored
  * statement runs in a task of its own; a cold segment's cells it made there faulted (R014) once it ended. */
 int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t id) {
     (void)status;

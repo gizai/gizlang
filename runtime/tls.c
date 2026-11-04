@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* TLS over a TCP stream of gizlang:system, behind gizlang:tls (sdk/net/tls.giz).
+/* TLS over a TCP stream of gizlang/system, behind gizlang/tls (sdk/net/tls.giz).
  *
  * The Gizlang TLS engines of sdk/net/tls.giz are the one TLS of every target. This file reaches them by name
  * (compiler/native_module.giz runtimeEntry) and runs their records through the stream's own transport
@@ -11,7 +11,7 @@
  * system's own trust decision (SecTrust) on the server's chain.
  *
  * Failures are IoError codes: GIZLANG_TLS_VERIFY - (X509 verify result) when the peer's certificate is rejected,
- * GIZLANG_TLS_PROTOCOL - (TLS alert) otherwise. gizlang:quic runs the same engines over UDP and reads the credentials
+ * GIZLANG_TLS_PROTOCOL - (TLS alert) otherwise. gizlang/quic runs the same engines over UDP and reads the credentials
  * here (gizlang_tls_identity). */
 #include "stream.h"
 #include "runtime.h"
@@ -85,7 +85,7 @@ OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef trust, Boolean allowFetch);
 bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error);
 #endif
 /* The engine entries of sdk/net/tls.giz. They are weak: the shared runtime holds this file, and a program that does
- * not import gizlang:tls defines none of them (it never calls them either). */
+ * not import gizlang/tls defines none of them (it never calls them either). */
 #ifdef _WIN32
 #define ENGINE_ENTRY
 #else
@@ -606,7 +606,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
 }
 /* The PEM bytes that answer a client asking for the name at NAME: an alias's, none (0 bytes) when no alias answers, and
  * the credentials' own for an empty name. The lengths of the chain and the key (8 bytes each, the host's order), then
- * the chain, the key and the OCSP answer: the QUIC server of gizlang:quic reads them (sdk/net/tls.giz identity). */
+ * the chain, the key and the OCSP answer: the QUIC server of gizlang/quic reads them (sdk/net/tls.giz identity). */
 void gizlang_tls_identity(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t name_address,
                           int64_t name_length, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
