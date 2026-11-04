@@ -17,6 +17,7 @@
 #include "runtime.h"
 #ifdef _WIN32
 #include "win32.h"
+#include <stdatomic.h>
 #include <wincrypt.h>
 #else
 #include <arpa/inet.h>
@@ -110,6 +111,36 @@ ENGINE_ENTRY int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, i
 ENGINE_ENTRY int64_t gizlang_tls_eof(int32_t *, Gizlang_Context *, int64_t id);
 ENGINE_ENTRY int64_t gizlang_tls_peer(int32_t *, Gizlang_Context *, int64_t id, int64_t index, int64_t into, int64_t limit);
 ENGINE_ENTRY int64_t gizlang_tls_verdict(int32_t *, Gizlang_Context *, int64_t id, int64_t verify);
+#ifdef _WIN32
+/* A PE runtime DLL can leave no symbol for the program to define, so each call finds its entry once in the program's
+ * exports (a Windows program links with --export-all-symbols, tools/cli/build.giz). A direct call here fails the
+ * link of libgizlang_runtime.dll. */
+typedef void (*EngineEntry)(void);
+static EngineEntry engine_entry(EngineEntry _Atomic *slot, const char *name) {
+    EngineEntry found = atomic_load_explicit(slot, memory_order_acquire);
+    if (!found) {
+        found = (EngineEntry)GetProcAddress(GetModuleHandleW(NULL), name);
+        if (!found) { fprintf(stderr, "gizlang: the program exports no %s (sdk/net/tls.giz)\n", name); abort(); }
+        atomic_store_explicit(slot, found, memory_order_release);
+    }
+    return found;
+}
+#define ENGINE_CALL(name) (*({ static EngineEntry _Atomic slot; (__typeof__(name) *)engine_entry(&slot, #name); }))
+#define gizlang_tls_begin ENGINE_CALL(gizlang_tls_begin)
+#define gizlang_tls_accept ENGINE_CALL(gizlang_tls_accept)
+#define gizlang_tls_name ENGINE_CALL(gizlang_tls_name)
+#define gizlang_tls_choose ENGINE_CALL(gizlang_tls_choose)
+#define gizlang_tls_check ENGINE_CALL(gizlang_tls_check)
+#define gizlang_tls_output ENGINE_CALL(gizlang_tls_output)
+#define gizlang_tls_feed ENGINE_CALL(gizlang_tls_feed)
+#define gizlang_tls_plain ENGINE_CALL(gizlang_tls_plain)
+#define gizlang_tls_describe ENGINE_CALL(gizlang_tls_describe)
+#define gizlang_tls_send ENGINE_CALL(gizlang_tls_send)
+#define gizlang_tls_end ENGINE_CALL(gizlang_tls_end)
+#define gizlang_tls_eof ENGINE_CALL(gizlang_tls_eof)
+#define gizlang_tls_peer ENGINE_CALL(gizlang_tls_peer)
+#define gizlang_tls_verdict ENGINE_CALL(gizlang_tls_verdict)
+#endif
 /* A handshake ends within HANDSHAKE_MS whatever each wait's timeout: a peer that sends a byte at a time holds no
  * engine longer. */
 enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536,
