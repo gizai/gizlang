@@ -195,6 +195,7 @@ int strncmp(const char *a, const char *b, size_t n);
 int strcasecmp(const char *a, const char *b);
 int strncasecmp(const char *a, const char *b, size_t n);
 int strcoll(const char *a, const char *b);
+int strverscmp(const char *a, const char *b);
 char *strchr(const char *s, int c);
 char *strrchr(const char *s, int c);
 char *strchrnul(const char *s, int c);
@@ -615,6 +616,7 @@ void seekdir(DIR *dir, long at);
 int scandir(const char *path, struct dirent ***out, int (*keep)(const struct dirent *),
     int (*compare)(const struct dirent **, const struct dirent **));
 int alphasort(const struct dirent **a, const struct dirent **b);
+int versionsort(const struct dirent **a, const struct dirent **b);
 #define readdir64 readdir
 #define scandir64 scandir
 
@@ -1922,7 +1924,7 @@ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int fd
 int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
 int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *actions, int fd);
 
-/* dlfcn.h: a static program loads no shared object; dlopen fails and says so. */
+/* dlfcn.h: the loader of a static program (runtime/libc/loader.giz) maps shared objects built for the system C library. */
 #define RTLD_LAZY 1
 #define RTLD_NOW 2
 #define RTLD_NOLOAD 4
@@ -1937,6 +1939,9 @@ void *dlsym(void *library, const char *name);
 int dlclose(void *library);
 char *dlerror(void);
 int dladdr(const void *address, Dl_info *info);
+#define RTLD_DL_SYMENT 1
+#define RTLD_DL_LINKMAP 2
+int dladdr1(const void *address, Dl_info *info, void **extra, int flags);
 
 /* execinfo.h, sys/auxv.h, setjmp.h, assert.h, locale.h, sys/random.h, inttypes.h helpers */
 int backtrace(void **frames, int size);
