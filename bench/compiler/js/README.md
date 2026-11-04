@@ -45,7 +45,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 
 ### Method
 
-- [premise.giz](premise.giz) runs each step. The numbers here were taken with the Node scripts it replaced
+- The steps ran as `premise.giz` (removed after the experiment; it is at gizlang 2d76479bb). The numbers here were taken with the Node scripts it replaced
   (acorn 8 for the static scan); on the same inputs it gives their output.
 - **Static** (`scan`, with the VM's parser `gizvm:jsparse`): each feature is charged to the innermost
   function. The parser has no `with` statement, so a file with one counts as a parse error; no function of
@@ -57,7 +57,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 - **Dynamic** (`run` and `ic`): the package's own tests run once with
   `--log-ic --log-maps --no-lazy-feedback-allocation` (every executed function gets a feedback vector) and
   `NODE_V8_COVERAGE`. The flags reach child processes through a `node` wrapper on `PATH` and a preload that
-  adds them to `spawn(process.execPath, ...)` ([wrap/node](wrap/node), [icflags.cjs](icflags.cjs)).
+  adds them to `spawn(process.execPath, ...)`.
 - An IC event is mapped from its code address to its script through the `code-creation` and `code-move`
   events. A site is (file, line, column, IC kind) in a published file. Its state is the last state in each
   isolate (1 and ^ monomorphic, P polymorphic, N megamorphic), the worst over the isolates.
@@ -327,27 +327,17 @@ sudo -u jsbench -H bash -c 'mkdir -p ~/tools && cd ~/tools &&
 Copy this folder to `/home/jsbench/bench` and run as `jsbench` there (`PATH=~/tools/node/bin:$PATH`):
 
 ```sh
-# Experiment A
-~/bin/premise select candidates.txt > manifests.jsonl   # downloads and manifests of the day
-~/bin/premise fetch manifests.jsonl ~/pkgs > repos.jsonl # clones at the released commits
-~/bin/premise run ~/tools/node/bin/node ~/pkgs ~/runs     # installs (scripts off) and logged test runs
-mkdir -p ~/out/ic && ls ~/runs | xargs -P 16 -I{} sh -c '~/bin/premise ic ~/runs/{} > ~/out/ic/{}.json'
-~/bin/premise scan ~/runs > ~/out/scan.json
-~/bin/premise report manifests.jsonl ~/runs ~/out     # the tables above
-
 # Experiment B
 npm install --prefix ~/b --ignore-scripts fast-deep-equal@3.1.3 ms@2.1.3 cookie@0.7.2
 node b/bench.mjs once ~/b                                 # checksums
 ~/bin/run ~/bin/bench ~/tools/node/bin/node ~/tools/bun-linux-x64/bun ~/b 31 7 30,31   # the tables above
 ```
 
-The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench`, `~jsbench/bin/run` and
-`~jsbench/bin/premise`:
+The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
 
 ```sh
 bin/giz build bench/compiler/js/b/bench.giz -o /tmp/js-bench
 bin/giz build bench/compiler/js/b/run.giz -o /tmp/js-run
-bin/giz build bench/compiler/js/premise.giz -o /tmp/js-premise
 /tmp/js-bench check                                       # the fallback paths
 ```
 
