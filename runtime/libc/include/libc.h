@@ -1240,6 +1240,9 @@ ssize_t preadv2(int fd, const struct iovec *vector, int count, off_t offset, int
 ssize_t pwritev2(int fd, const struct iovec *vector, int count, off_t offset, int flags);
 ssize_t process_vm_readv(pid_t pid, const struct iovec *local, unsigned long local_count, const struct iovec *remote,
     unsigned long remote_count, unsigned long flags);
+ssize_t process_vm_writev(pid_t pid, const struct iovec *local, unsigned long local_count, const struct iovec *remote,
+    unsigned long remote_count, unsigned long flags);
+long ptrace(int request, ...);
 #define AF_UNSPEC 0
 #define AF_UNIX 1
 #define AF_LOCAL AF_UNIX
@@ -2009,7 +2012,7 @@ ssize_t getrandom(void *to, size_t length, unsigned flags);
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define howmany(x, y) (((x) + ((y) - 1)) / (y))
 
-/* sys/ipc.h, sys/sem.h: libuv names them only; System V IPC is not provided. */
+/* sys/ipc.h, sys/sem.h, sys/msg.h, sys/shm.h: the kernel's System V IPC calls; their records stay opaque. */
 #define IPC_PRIVATE ((key_t)0)
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
@@ -2023,6 +2026,16 @@ struct sembuf { unsigned short sem_num; short sem_op; short sem_flg; };
 int semget(key_t key, int count, int flags);
 int semop(int id, struct sembuf *operations, size_t count);
 int semctl(int id, int number, int command, ...);
+struct msqid_ds;
+struct shmid_ds;
+int msgget(key_t key, int flags);
+int msgsnd(int id, const void *message, size_t size, int flags);
+ssize_t msgrcv(int id, void *message, size_t size, long kind, int flags);
+int msgctl(int id, int command, struct msqid_ds *data);
+int shmget(key_t key, size_t size, int flags);
+void *shmat(int id, const void *address, int flags);
+int shmdt(const void *address);
+int shmctl(int id, int command, struct shmid_ds *data);
 
 /* math.h: the functions compiled programs call (libm). */
 #define HUGE_VAL __builtin_huge_val()
