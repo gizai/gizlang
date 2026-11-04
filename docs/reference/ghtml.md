@@ -347,8 +347,9 @@ script is TypeScript, and these forms differ from Gizlang's:
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
   `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). A page makes the
   tables it shows when they are missing.
-- `tbl.where(row => cond, { order, limit })` and `tbl.count(row => cond)` test the rows of the table in memory: the
-  page reads the whole table once for each request.
+- `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)` and `tbl.removeWhere(row => cond)` are queries,
+  as on giz: the compiler makes the condition SQL, and the database filters, orders and limits, so a page reads only
+  the rows it shows. The order may be any text of the page; `row.field.matches(value)` is `includes`.
 - A rule of a field refuses a form with status 422 and the reason in the field's slot; a bound field that another tab
   changed meanwhile is a 409 conflict. A handler refuses the same way with `throw rejected(new Map([["text", "Too
   long."]]))` or `throw conflict("todos")`: an `Error` named `Rejected` or `Conflict` (`problems(error)` gives the
@@ -356,7 +357,7 @@ script is TypeScript, and these forms differ from Gizlang's:
 - `<title>`, `<meta>` and `<link>` go to the head from any file; the innermost file's win. A scoped `<style>` puts its
   class only on the elements a rule of the file can match; a component's style comes with the first use of it.
 - `PORT` and `HOST` choose the address (8080 on 127.0.0.1). A page answers with `server-timing` (the render time, the
-  reads and the writes).
+  reads, the rows read and the writes).
 - With `NODE_ENV` other than `production`, a saved `.ghtml`, `.md` or `.html` file serves at once and the open tabs
   render again in place, keeping their input, focus and scroll. A page that fails shows its error over every open tab,
   at the line of its `.ghtml` file, until a save fixes it. A saved `.ts` file needs a new process
