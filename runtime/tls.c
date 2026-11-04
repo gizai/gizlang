@@ -111,6 +111,7 @@ ENGINE_ENTRY int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, i
 ENGINE_ENTRY int64_t gizlang_tls_eof(int32_t *, Gizlang_Context *, int64_t id);
 ENGINE_ENTRY int64_t gizlang_tls_peer(int32_t *, Gizlang_Context *, int64_t id, int64_t index, int64_t into, int64_t limit);
 ENGINE_ENTRY int64_t gizlang_tls_verdict(int32_t *, Gizlang_Context *, int64_t id, int64_t verify);
+ENGINE_ENTRY int64_t gizlang_tls_mark(int32_t *, Gizlang_Context *);
 #ifdef _WIN32
 /* A PE runtime DLL can leave no symbol for the program to define, so each call finds its entry once in the program's
  * exports (a Windows program links with --export-all-symbols, tools/cli/build.giz). A direct call here fails the
@@ -140,6 +141,7 @@ static EngineEntry engine_entry(EngineEntry _Atomic *slot, const char *name) {
 #define gizlang_tls_eof ENGINE_CALL(gizlang_tls_eof)
 #define gizlang_tls_peer ENGINE_CALL(gizlang_tls_peer)
 #define gizlang_tls_verdict ENGINE_CALL(gizlang_tls_verdict)
+#define gizlang_tls_mark ENGINE_CALL(gizlang_tls_mark)
 #endif
 /* A handshake ends within HANDSHAKE_MS whatever each wait's timeout: a peer that sends a byte at a time holds no
  * engine longer. */
@@ -147,7 +149,7 @@ enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_
        MOST_AUTHORITY_BYTES = 65536, HANDSHAKE_MS = 30000, UNTRUSTED = 27 };
 typedef struct Engine {
     int64_t id;
-    struct Gizlang_WorldServices *world;  /* the World whose table holds the engine */
+    int64_t world;                        /* the mark of the World whose table holds the engine (gizlang_tls_mark) */
     uint8_t *plain; int64_t start, end, capacity;
     int64_t ended;                        /* ENGINE_ENDED or a failure code once the engine stopped */
     int64_t credentials;                  /* a server's, whose aliases answer the name its client asks for */
@@ -331,13 +333,16 @@ static const Gizlang_StreamLayer engine_layer = {
     engine_read, engine_write, engine_finish, engine_release, engine_describe, GIZLANG_TLS_PROTOCOL, GIZLANG_TLS_LAST,
     engine_pending,
 };
-/* Frees the slots of this World's ended engines. */
+/* Frees the slots of this World's ended engines. The mark tells the Worlds apart: they share one services pointer, and
+ * an id ended in another World would free a slot of the wrong table. */
 static void engines_drain(int32_t *status, Gizlang_Context *context) {
+    int64_t here = gizlang_tls_mark(status, context);
+    if (*status || here == 0) return;
     pthread_mutex_lock(&engines_lock);
     Engine **link = &released, *mine = NULL;
     while (*link) {
         Engine *at = *link;
-        if (at->world == context->world_services) { *link = at->next; at->next = mine; mine = at; } else link = &at->next;
+        if (at->world == here) { *link = at->next; at->next = mine; mine = at; } else link = &at->next;
     }
     pthread_mutex_unlock(&engines_lock);
     while (mine) {
@@ -431,7 +436,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     if (error) return error;
     Engine *engine = calloc(1, sizeof *engine);
     if (!engine) return UV_ENOMEM;
-    engine->world = context->world_services; engine->unchecked = unchecked;
+    engine->unchecked = unchecked;
     int64_t judged = unchecked;
 #ifdef __APPLE__
     // Without an authority, SecTrust judges the server once the handshake is done; the engine checks all but its chain.
@@ -442,6 +447,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
                                    (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
+    engine->world = gizlang_tls_mark(status, context);
     return engine_start(status, context, handle, engine, 0);
 }
 int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
@@ -623,7 +629,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     int error = getentropy(random, sizeof random) ? -errno : 0;
     Engine *engine = error ? NULL : calloc(1, sizeof *engine);
     if (engine) {
-        engine->world = context->world_services; engine->credentials = credentials;
+        engine->credentials = credentials;
         engine->id = gizlang_tls_accept(status, context, (int64_t)(uintptr_t)pem->data, pem->chain_length,
                                         (int64_t)(uintptr_t)(pem->data + pem->chain_length), pem->key_length,
                                         (int64_t)(uintptr_t)pem_staple(pem), pem->staple_length, (int64_t)(uintptr_t)random,
@@ -633,6 +639,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     if (error) return error;
     if (!engine) return UV_ENOMEM;
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : UV_EINVAL; }
+    engine->world = gizlang_tls_mark(status, context);
     return engine_start(status, context, handle, engine, lazy);
 }
 /* The PEM bytes that answer a client asking for the name at NAME: an alias's, none (0 bytes) when no alias answers, and
