@@ -13,4 +13,4 @@ console.log(`${data.length}`);
 function answer(request: Request): Response { return new Response(`path ${new URL(request.url).pathname}`, { status: 201 }); }
 const reply = answer(new Request("http://x/a/b"));
 console.log(`${reply.status}`);
-console.log(`${Number.isFinite(performance.now())} ${Date.now() > 0}`);
+console.log(`${Number.isFinite(performance.now())} ${performance.now() >= 0} ${Date.now() > 0}`);
