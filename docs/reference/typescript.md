@@ -207,7 +207,13 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
-  `writeFile` from `"node:fs/promises"`, read and write text files. A failure throws an `Error` that names the path.
+  `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
+  `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
+  entries. A failure throws an `Error` that names the path.
+- `node:path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `relative`, `isAbsolute`, `sep`), `node:url`
+  (`fileURLToPath`, `pathToFileURL`), `node:crypto` (`createHash` of sha1, sha256, sha384, sha512 and md5 with
+  `update` and `digest("hex" | "base64")`, `randomBytes`) and `node:zlib` (`gzipSync`, `brotliCompressSync`) are
+  gizlang/node's too; `process.pid` is the process's number.
 - `Math.random()` gives a number in [0, 1).
 
 They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets
