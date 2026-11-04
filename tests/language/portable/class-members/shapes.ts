@@ -40,3 +40,11 @@ export class Shape {
         return (await this.side(least)) * 2;
     }
 }
+
+/** An instance whose field holds a function, and an optional field that empties again. */
+export class Tab {
+    send: (text: string) => string;
+    next: number | undefined = 1;
+    constructor(send: (text: string) => string) { this.send = send; }
+    said(text: string): string { const out = this.send(text); this.next = undefined; return out; }
+}
