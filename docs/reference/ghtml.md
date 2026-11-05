@@ -369,9 +369,9 @@ script is TypeScript, and these forms differ from Gizlang's:
   holds `.*.mts`.
 - These runtimes have no Gate, sign-in, admin screens, agent tools, Tailwind step or catalogs (§5, §6, §9).
 
-On giz, `giz app.ts` compiles the same files to native code, as a `.giz` program (`giz build --release app.ts` for a
-binary). The `.ts` files are Gizlang source ([TYPESCRIPT](typescript.md#typescript-files)); `gizweb`'s `app` and
-`schema` are `web/start.giz`, and the build gives `app` the site of the `pages/` folder beside it. The script forms
-of the table above compile to their Gizlang meaning. The database is the same as on the JavaScript runtimes:
-`DATABASE_URL`, else the SQLite file `data/app.db`, so the app keeps its rows when it moves between runtimes. An
-option of `where` is a literal there (`{ order: "id desc" }`).
+On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizWeb is
+one code on every host: giz compiles `web/*.ts` as Gizlang source ([TYPESCRIPT](typescript.md#typescript-files)),
+and only `web/host.ts` is `web/host.giz` there (the `#host` import of `web/package.json`). The same `web/markup.ts`
+compiles each `.ghtml` file to its module, and the build gives `app` the modules of the `pages/` folder beside it, so
+a saved page serves after the next build. The database is the same as on the JavaScript runtimes: `DATABASE_URL`,
+else the SQLite file `data/app.db`, so the app keeps its rows when it moves between runtimes.
