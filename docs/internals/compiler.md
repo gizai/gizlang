@@ -34,10 +34,13 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Lower markup (TSX) to `gizlang/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
 | Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
 | Remove the internal functions that nothing reaches. This step does not apply to live generations, whose units are keyed. | `prune` |
-| Or print source, inspect, or plan. | `projection`, `inspection`, `facts` (what the check recorded) and `factreply` (its reply) |
-| Entry, tool protocol, error names. | `main` |
+| Or print source, or plan. | `projection`, `facts` (what the check recorded) and `factreply` (its reply) |
+| Answer a request: entry, tool protocol, edits, the resident check, error names and text, inspection. | `driver/`: `main`, `transaction`, `resident`, `explain`, `inspection` |
 
-The modules import one way: none imports a module that imports it (`bin/giz structure`). A question that a lower
+The modules import one way: none imports a module that imports it (`bin/giz structure`). The core (`compiler/`) holds
+the stages. The driver (`compiler/driver/`, package `compiler-driver`) answers requests on the core, and no core module
+imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `emit`, then `heaptype` and `places`,
+then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
 module asks about checked code (a type, a field, a place) lives in `types`, not in the `checker` that answers it.
 
 `doc` validates `@mustUse` on nominal record/union declarations before function bodies check. The checker rejects
@@ -541,7 +544,7 @@ Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the outp
 INCREMENTAL is 1 when the kept program took the edit.
 
 An edit is a delta after the kept text: the new text of the file. The compiler scans and parses it behind the old tokens
-(`compiler/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
+(`compiler/driver/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
 one only in the bodies of functions, those functions take the new bodies and are checked again (`recheckBody`); nothing
 else is checked. A function added to the file (with its doc) joins the program too: it goes among the roots after the
 declaration before it, as a fresh check has it, its signature resolves and it is checked (`checkAdded`) before the edited
@@ -793,7 +796,7 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 
 ## Edits
 
-Agents and tools change a program by declaration, not by text offsets (`compiler/transaction.giz`).
+Agents and tools change a program by declaration, not by text offsets (`compiler/driver/transaction.giz`).
 
 ### Outline
 
