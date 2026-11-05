@@ -13,6 +13,8 @@ import os from "node:os";
 import net from "node:net";
 // The channels of the JavaScript runtime: the one queue that channels have (Lang's runtime.js). Not a copy here.
 import * as runtime from "../runtime.js";
+// The handle table and the kinds of every Node leaf (handles.js): one table, so a handle reads the same way in each leaf.
+import { handles, openHandle, handleOf, SYSTEM, STANDARD, DIRECTORY, FILE, ENTRIES, LISTENER, TCP, READY, CHANNEL } from "./handles.js";
 
 export const TIME_OMIT = 1073741822;
 export const DIRENT_UNKNOWN = 0;
@@ -24,17 +26,6 @@ export const DIRENT_SOCKET = 5;
 export const DIRENT_CHAR = 6;
 export const DIRENT_BLOCK = 7;
 
-// The handle kinds: a standard descriptor (0..2), a granted directory, a file, and a directory listing.
-const SYSTEM = 1;
-const STANDARD = 2;
-const DIRECTORY = 3;
-const FILE = 4;
-const ENTRIES = 5;
-const LISTENER = 6;
-const TCP = 7;
-const READY = 8;
-const CHANNEL = 9;
-const KIND = ["", "system", "standard", "directory", "file", "entries", "listener", "connection", "ready", "channel"];
 // The bytes a connection reads ahead of its caller; past this its socket pauses until a read takes some.
 const READ_AHEAD_MAX = 1 << 20;
 // The host name limit of runtime/system.c (DNS_HOST_CAPACITY): a name of 256 bytes or more is refused.
@@ -62,23 +53,7 @@ const FILE_MODE = 0o600;
 const EBADF = -os.constants.errno.EBADF;
 const EINVAL = -os.constants.errno.EINVAL;
 
-const handles = new Map();
-let nextHandle = 1;
 let rootHandle = 0;
-
-function openHandle(kind, data) {
-    const id = nextHandle++;
-    handles.set(id, { kind, id, error: 0, ...data });
-    return id;
-}
-// A handle that is closed, or of a kind the call does not take, is a fault (14), never a code the program could mistake.
-function handleOf(handle, ...kinds) {
-    const entry = handles.get(handle);
-    if (entry === undefined || !kinds.includes(entry.kind)) {
-        throw new Error(`fault 14: handle ${handle} is closed or not a ${kinds.map((k) => KIND[k]).join(" or ")}`);
-    }
-    return entry;
-}
 // A failure carrying its errno, as Node reports one (err.errno is negative).
 function coded(name) {
     const error = new Error(name);
@@ -461,32 +436,62 @@ function errnoOf(error) {
     return typeof error.errno === "number" ? error.errno : -os.constants.errno.EIO;
 }
 // A connection handle. Its bytes are read ahead as they arrive; past READ_AHEAD_MAX the socket pauses until a read takes some.
+// upgrade(make) replaces the socket with the layer make(raw) builds around it (a TLS layer, sdk/node/sys/tls.js): the handle keeps
+// its id, its listeners move to the new socket, and the bytes read ahead go back to the raw socket first, so the layer reads them.
 function openConnection(socket) {
     const id = openHandle(TCP, {
         socket, chunks: [], bytes: 0, ended: false, wake: null, active: Date.now(), timeoutMs: 0, readTimer: null,
-        set: null, armed: false, queued: false, timer: null,
+        set: null, armed: false, queued: false, timer: null, listeners: null, upgrade: null,
     });
     const entry = handles.get(id);
-    socket.on("data", (chunk) => {
-        entry.chunks.push(chunk);
-        entry.bytes += chunk.length;
-        entry.active = Date.now();
-        if (entry.bytes >= READ_AHEAD_MAX) { socket.pause(); }
-        if (entry.wake) { entry.wake(); }
-        pushReady(entry);
-    });
-    socket.on("end", () => {
-        entry.ended = true;
-        if (entry.wake) { entry.wake(); }
-        pushReady(entry);
-    });
-    socket.on("error", (error) => {
-        entry.error = errnoOf(error);
-        entry.ended = true;
-        if (entry.wake) { entry.wake(); }
-        pushReady(entry);
-    });
+    attachConnection(entry, socket);
+    entry.upgrade = (make) => {
+        const raw = entry.socket;
+        detachConnection(entry);
+        raw.pause();
+        if (entry.chunks.length > 0) { raw.unshift(Buffer.concat(entry.chunks)); }
+        entry.chunks = [];
+        entry.bytes = 0;
+        const next = make(raw);
+        attachConnection(entry, next);
+        return next;
+    };
     return id;
+}
+function attachConnection(entry, socket) {
+    entry.socket = socket;
+    entry.listeners = {
+        data: (chunk) => {
+            entry.chunks.push(chunk);
+            entry.bytes += chunk.length;
+            entry.active = Date.now();
+            if (entry.bytes >= READ_AHEAD_MAX) { socket.pause(); }
+            if (entry.wake) { entry.wake(); }
+            pushReady(entry);
+        },
+        end: () => {
+            entry.ended = true;
+            if (entry.wake) { entry.wake(); }
+            pushReady(entry);
+        },
+        error: (error) => {
+            entry.error = errnoOf(error);
+            entry.ended = true;
+            if (entry.wake) { entry.wake(); }
+            pushReady(entry);
+        },
+    };
+    socket.on("data", entry.listeners.data);
+    socket.on("end", entry.listeners.end);
+    socket.on("error", entry.listeners.error);
+}
+function detachConnection(entry) {
+    const { socket, listeners } = entry;
+    socket.removeListener("data", listeners.data);
+    socket.removeListener("end", listeners.end);
+    socket.removeListener("error", listeners.error);
+    // The layer built around the socket owns its errors now; an error with no listener would end the process.
+    socket.on("error", () => {});
 }
 // The bytes ahead, up to LIMIT, from the connection's chunks. Resumes a paused socket once the reads have taken enough.
 function takeAhead(entry, limit) {
@@ -543,6 +548,24 @@ function parkRead(entry, limit) {
     });
 }
 // A listener. Connections that arrive before accept are queued; a failed listener fails its waiting accepts with the errno.
+// A TCP connection to HOST:PORT, by the system resolver. A refused or unreachable peer answers its errno.
+export async function gizlang_system_connect(system, host, port) {
+    handleOf(system, SYSTEM);
+    if (port < 0 || port > 65535) { return EINVAL; }
+    if (host === "" || host.includes("\0") || Buffer.byteLength(host) >= DNS_HOST_CAPACITY) { return EINVAL; }
+    return new Promise((resolve) => {
+        const socket = net.connect({ host, port });
+        const fail = (error) => {
+            socket.destroy();
+            resolve(errnoOf(error));
+        };
+        socket.once("error", fail);
+        socket.once("connect", () => {
+            socket.removeListener("error", fail);
+            resolve(openConnection(socket));
+        });
+    });
+}
 export async function gizlang_system_listen(system, host, port, shared) {
     handleOf(system, SYSTEM);
     if (port < 0 || port > 65535) { return EINVAL; }
@@ -939,7 +962,6 @@ export function gizlang_system_try_write(stream, data) { throw new Error("not ye
 export function gizlang_system_write_queued(stream, data) { throw new Error("not yet on node: gizlang_system_write_queued"); }
 export function gizlang_system_unsent(stream) { throw new Error("not yet on node: gizlang_system_unsent"); }
 export function gizlang_system_read_many(file, parts) { throw new Error("not yet on node: gizlang_system_read_many"); }
-export function gizlang_system_connect(system, host, port) { throw new Error("not yet on node: gizlang_system_connect"); }
 export function gizlang_system_listen_unix(system, path) { throw new Error("not yet on node: gizlang_system_listen_unix"); }
 export function gizlang_system_connect_unix(system, path) { throw new Error("not yet on node: gizlang_system_connect_unix"); }
 export function gizlang_system_backlog(listener, capacity) { throw new Error("not yet on node: gizlang_system_backlog"); }
