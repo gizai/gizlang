@@ -141,16 +141,16 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `web/app` | Next.js 16 | Node.js; `npm ci && npx next build` in `bench/web/app/next` |
 | `web/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
 | `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
-| `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](../../bench/web/httparena/README.md)); network namespaces |
+| `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
 | `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/giz bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
 | `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
 | `db/reliability` | — | `GIZDB` (a built server) and `CRASH_DIR` (a folder on a real disk) |
 | `db/kv` | Redis, Valkey | `redis-server`, `valkey-server`, `redis-benchmark` |
 | `runtime/tasks` | Go | `go` |
-| `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](../../bench/compiler/js/README.md)) |
-| `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](../../bench/compiler/langarena/README.md)) |
+| `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/js/README.md)) |
+| `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/langarena/README.md)) |
 | `ai/llm`, `ai/serving`, `ai/diffusion` | vLLM, MAX, ComfyUI, WanGP | a GPU and the model files that each README names |
-| `agent/terminal` | Codex CLI | a Docker host and Terminal-Bench 2.1 runs ([README](../../bench/agent/terminal/README.md)) |
+| `agent/terminal` | Codex CLI | a Docker host and Terminal-Bench 2.1 runs ([README](https://github.com/gizai/gizlang/blob/main/bench/agent/terminal/README.md)) |
 
 The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it once:
 
@@ -158,7 +158,7 @@ The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it
 bin/giz bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, ClickBench 10M, into ~/gizdb-bench
 ```
 
-`GIZDB_BENCH_DATA` moves the folder. [bench/db/README.md](../../bench/db/README.md) lists every setting.
+`GIZDB_BENCH_DATA` moves the folder. [bench/db/README.md](https://github.com/gizai/gizlang/blob/main/bench/db/README.md) lists every setting.
 
 ### 3. Run
 
@@ -185,7 +185,7 @@ bin/giz bench run tools/firstrun --size quick
 A suite is `bench/AREA/NAME/suite.giz`, a program that ends in `Bench.main` (`gizlang/bench`). It names its items,
 its subjects, its groups (one table each, with its method) and its goals. A document shows a published number only
 through `:::bench{suite=...}`, `:::stats{items="SUITE/ITEM ..."}`, `:::goals{suites=...}` or
-`{{bench.SUITE.ITEM.SUBJECT}}` (`/` in a suite id becomes `-`). `tests/stack/site/bench.test.giz` fails when a page
+a double-braced `bench.SUITE.ITEM.SUBJECT` (`/` in a suite id becomes `-`). `tests/stack/site/bench.test.giz` fails when a page
 writes a published value by hand. A release ships every suite that imports only `gizlang/` modules and its own
 folder, under `share/gizlang/bench`.
 
