@@ -566,6 +566,9 @@ function describe(n: i64): string {
   or the handler, on `return`, `break` and `continue` that leave the statement, and before a failure goes on to the
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
   (a function that does not throw, with no `try` block around), it is a fault (R004).
+- `using x = e;` in a block is `const x = e;` with the rest of the block in `try { ... } finally { x.dispose(); }`, as
+  TypeScript 5.2 runs it: `x` is disposed at every exit of the block, and two of them in reverse order. A class names
+  the method `[Symbol.dispose]()`, which is its method `dispose`.
 - `return v;` in a function that throws returns `v` as the `ok` case of its `Result`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
