@@ -155,7 +155,7 @@ cannot be told (the notice was lost, or a read failed) is fetched again.
 GizDB is the default store; `Pages.hosted(sys, db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
-`Pages.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
+`Local.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
 secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
@@ -214,6 +214,7 @@ the files, the tokens and the version, so an unchanged site never starts the com
 import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
+import * as Local from "gizweb/local";
 import * as Tailwind from "gizweb/tailwind";
 import * as Tokens from "gizweb/tokens.ts";
 
@@ -224,7 +225,7 @@ function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")],
 export function serve(sys: System, brand: string): i64 {
     const tokens = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), true)!;   // the default theme and the brand: @theme
     const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
-    return Pages.app(sys, site).theme(css).listen(8080);
+    return Local.app(sys, site).theme(css).listen(8080);
 }
 ```
 
@@ -265,15 +266,16 @@ names no page and no table by hand:
 ```
 import {System} from "gizlang/system";
 import * as Pages from "gizweb/pages";
+import * as Local from "gizweb/local";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
 function main(sys: System): i64 {
-    return Pages.app(sys, site, tables()).listen(8080);
+    return Local.app(sys, site, tables()).listen(8080);
 }
 ```
 
-`Pages.app(sys, site, shapes = [], folder = "data")` keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
+`Local.app(sys, site, shapes = [], folder = "data")` keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
 
 | Step | What it adds |

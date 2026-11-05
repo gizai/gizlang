@@ -28,7 +28,7 @@ the highest level that does the job, and go down for one query, not for the whol
 | 5. Driver | One embedded SQLite file and no layer at all | `Sqlite.open(path)` and `db.query(sql, params)` |
 
 Level 1 keeps its records in the GizDB database that the app's own process serves: a folder, `data/db` for a
-`Pages.app`, with no separate server to start. With DATABASE_URL set to a SQLite file or to a gizdb or PostgreSQL server,
+`Local.app` (`gizweb/local`), with no separate server to start. With DATABASE_URL set to a SQLite file or to a gizdb or PostgreSQL server,
 the same records live there: the app reads and writes them by SQL, its pages follow their changes through a Relay, and
 it serves on one thread. An app in TypeScript keeps them in the SQLite file `data/app.db` unless DATABASE_URL names
 another database, on giz as on Node and Bun. Levels 2 to 5 reach the other engines.
@@ -175,7 +175,7 @@ Rules:
 
 ## Open an application Store
 
-The low-level `gizdb` tutorial above embeds an engine directly. `Embedded.serve(folder)` (`gizdb/embedded`) serves a
+The low-level `gizdb` tutorial above embeds an engine directly. `Embedded.serve(folder)` (`gizdb/local`) serves a
 folder from the calling process until `stop()`, and gives its engine for typed records. A folder has one server: a
 second serve fails. Every connection, the serving process's too, is `Store.open(folder)` (`gizdb/store`): a
 `gizlang/sql` Database at the folder's unix socket. `Store.open` **cannot** start an unserved folder, and its
@@ -185,7 +185,7 @@ connections fail once the server stops. It also accepts `.db` (SQLite), `:memory
 ```typescript gizlang title="app-data.giz"
 import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
-import * as Embedded from "gizdb/embedded";
+import * as Embedded from "gizdb/local";
 import * as Store from "gizdb/store";
 
 export function main(sys: System): void {
@@ -237,7 +237,7 @@ Make `typed.giz`:
 ```typescript gizlang title="typed.giz"
 import {System} from "gizlang/system";
 import {Value} from "gizdb/value";
-import * as Embedded from "gizdb/embedded";
+import * as Embedded from "gizdb/local";
 import * as Store from "gizdb/store";
 import * as Model from "gizdb/model";
 
@@ -285,7 +285,7 @@ A `Source` does not turn every external database into the `DATABASE_URL` store o
 
 | Provider | Connection | App Store | Typed Source | Native change log in Source |
 | --- | --- | --- | --- | --- |
-| Embedded GizDB | `gizdb/embedded` or `gizdb/access` | Yes | `Access.native` | Yes, native watches |
+| Embedded GizDB | `gizdb/local` or `gizdb/access` | Yes | `Access.native` | Yes, native watches |
 | GizDB server | PostgreSQL protocol | Yes | `Source.postgres` | No, when reached through `Source.postgres` |
 | PostgreSQL | `gizlang/postgres` | Yes | `Source.postgres` | No |
 | SQLite | `gizlang/sqlite`, `.db`, `:memory:` | Yes | `gizdb/ingest/sqlitesource` | No |
@@ -361,7 +361,7 @@ For `Source` queries, open `gizlang/sqlite`, then adapt it with
 `sqlite(database, "table")` from `gizdb/ingest/sqlitesource`.
 The separate adapter keeps applications without SQLite from linking its native library.
 
-**GizWeb `Pages.app` rejects a `.db`-file `DATABASE_URL`** because its people and
+**GizWeb `Local.app` rejects a `.db`-file `DATABASE_URL`** because its people and
 access records require schemas unsupported by that app path. Direct DAL or standalone
 Store usage is a different case and can use SQLite.
 
@@ -590,7 +590,7 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 
 | Symptom | Check | Correct response |
 | --- | --- | --- |
-| `Store.open` cannot reach a folder | Is another process serving that GizDB folder? | Use `gizdb/embedded` to start it or `gizdb serve` on a dedicated service. |
+| `Store.open` cannot reach a folder | Is another process serving that GizDB folder? | Use `gizdb/local` to start it or `gizdb serve` on a dedicated service. |
 | PostgreSQL TLS negotiation fails | URL's `sslmode`, host and trusted CA | Set `sslrootcert` and use a certificate for the actual host. |
 | MySQL/ODBC does not connect | System driver manager, installed driver, DSN and credentials | Test `Odbc.open` directly before the typed Source. |
 | `Source` rejects a query | Provider capability, result slots and SQL semantics | Simplify pushdown or run the operation in an engine supporting it. |
@@ -607,7 +607,7 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 | `gizdb/data` | Model CRUD, scopes, transactions, live follows and change delivery |
 | `gizdb/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
 | `gizdb/store` | Client API for served GizDB folders, PostgreSQL URLs and SQLite files |
-| `gizdb/embedded` | Serve a local GizDB folder if unserved; otherwise connect as client |
+| `gizdb/local` | Serve a local GizDB folder if unserved; otherwise connect as client |
 | `gizdb/access` | Native GizDB actor connection, transaction and watch |
 | `gizdb/typed` | Parameter and result slots, codecs, typed contracts |
 | `gizdb/query` | Prepared queries, bounded multi-source fan-out, SQL AST, keyset pages, relations, revision guards |

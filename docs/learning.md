@@ -123,7 +123,7 @@ with no other server to run. Other programs reach the same folder as PostgreSQL 
 ```typescript gizlang file="examples/tour/data.giz"
 // GizDB in the program: a database in a folder, served by this process, and SQL with parameters.
 import {System} from "gizlang/system";
-import * as Embedded from "gizdb/embedded";
+import * as Embedded from "gizdb/local";
 import * as Store from "gizdb/store";
 
 function main(sys: System): void {
@@ -160,10 +160,11 @@ file is HTML with Gizlang in braces. This is `examples/web/pages`:
 // Run: giz run main.giz, then open http://127.0.0.1:8080
 import {System} from "gizlang/system";
 import * as Pages from "gizweb/pages";
+import * as Local from "gizweb/local";
 import {site} from "./pages/.routes";
 
 function main(sys: System): i64 {
-    return Pages.app(sys, site).listen(8080);
+    return Local.app(sys, site).listen(8080);
 }
 ```
 
