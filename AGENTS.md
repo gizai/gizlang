@@ -74,6 +74,8 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   in the background and keep working meanwhile.
 - A slow command is profiled before it is tuned: measure with `tools/perf/profile.giz`, fix the largest owner, compare
   with `--baseline`. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
+- An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
+  `--warmup` for a database's kernels ([PERFORMANCE](docs/internals/performance.md#a-release-build-for-an-ab)).
 - After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
   (minutes): start it detached and poll its log; `GIZLANG_LOCAL=1` builds here instead of on a remote slot.
 - `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. A new SDK module is an entry in `sdk/package.json`:
