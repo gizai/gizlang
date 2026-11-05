@@ -77,7 +77,9 @@ function main(): void {
 **Enums** and literal unions work as in TypeScript; the rules are in [LANGUAGE: Enums, literal unions and tuples](language.md#enums-literal-unions-and-tuples). `Color[6]` is `"Blue"` for `enum Color { Red, Green = 5, Blue }`.
 
 An **untagged union** `A | B` (`string | number`, `string[] | boolean`) holds a value of one of its members. A value
-of a member's type is one where the union is expected. `typeof x === "string"` (or `!==`) narrows `x` to that member,
+of a member's type is one where the union is expected, an integer is a `number` there, and a `T | undefined` of a
+member is one where `A | B | undefined` is expected. `${x}` and `String(x)` of a union are the text of its member.
+`typeof x === "string"` (or `!==`) narrows `x` to that member,
 as `kind` narrows a union: inside the `if`, and after an `if` that returns, once one member is left. `typeof` names
 `"number"`, `"boolean"`, `"string"` or `"object"` (every other type), so two members of one name (`number | i64`, two
 records) are an error: use a union with `kind`. `typeof x` is only compared with a name. In a `.ts` file
@@ -134,6 +136,9 @@ export function paid(status: Status): i64 {
 Tests joined by `&&`, `||` and `!` narrow too. In `a.kind === "ok" && a.value > 0`, the right side sees `a` ok. After
 `if (a.kind === "err" || a.value < 0) { return ...; }`, `a` is ok. Inside one expression (`?:`, `&&`, `||`, `?.`) a
 `let` narrows too, because no assignment can run there. An `if` block narrows only a `const` or parameter.
+
+In a `.ts` file, `p.f !== undefined` narrows the optional field `p.f` (or `p.f.g`) to its value: in the `if` block and in
+the tests after it in `&&`, unless the block assigns the field or a part of its path.
 
 A `while (true)` (or `for (;;)`) with no `break` does not end, so a function needs no `return` after it.
 
@@ -217,8 +222,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
-  `performance` and `Date` (`Date.now()`), as values with `new` and as types; `decodeURIComponent` (a URIError for
-  a malformed escape).
+  `performance` and `Date` (`Date.now()`), as values with `new` and as types; `Response.json(data, init)` (a JSON
+  answer); `decodeURIComponent` (a URIError for a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
