@@ -261,9 +261,9 @@ The server implements the
   query, in any case.
 - code actions: the quick fix of each error whose diagnostic has a `fix`
   ([COMPILER](compiler.md#diagnostics-and-warnings)), such as `let` for a `const` that is assigned;
-- inlay hints: the type of each local whose type is not written, after its name
-  ([COMPILER](compiler.md#hints)). A local of a generic function gets none, because its type differs by
-  instance.
+- inlay hints: the type of each local whose type is not written, after its name, and `(shared cell)` after a
+  `let` that a lambda names ([COMPILER](compiler.md#hints)). A local of a generic function gets none, because its
+  type differs by instance.
 
 Behavior:
 
