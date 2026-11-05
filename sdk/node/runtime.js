@@ -491,7 +491,7 @@ export async function _task_take(id) { const task = tasks.get(id); tasks.delete(
 export async function _task_cancel(id) { const task = tasks.get(id); if (task === undefined) { return false; } task.cancelled = true; return true; }
 export async function _task_sleep(ms) { await new Promise((done) => setTimeout(done, ms)); return true; }
 export async function _task_yield() { await new Promise((done) => setImmediate(done)); return true; }
-export async function _task_now() { return Date.now(); }
+export function _task_now() { return Date.now(); }
 export { _task_spawn as _thread_spawn, _task_join as _thread_join, _task_take as _thread_take };
 // Sync: a parallel body only computes (gizlang/task parallel), so its call is not awaited.
 export function _parallel(count, chunk, body = undefined) {
