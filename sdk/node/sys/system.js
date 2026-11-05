@@ -452,6 +452,8 @@ function errnoOf(error) {
 // upgrade(make) replaces the socket with the layer make(raw) builds around it (a TLS layer, sdk/node/sys/tls.js): the handle keeps
 // its id, its listeners move to the new socket, and the bytes read ahead go back to the raw socket first, so the layer reads them.
 function openConnection(socket) {
+    // As the native runtime (io.c): a reply is sent at once, not held for the peer's delayed ACK (Nagle, about 40 ms).
+    socket.setNoDelay(true);
     const id = openHandle(TCP, {
         socket, chunks: [], bytes: 0, ended: false, wake: null, active: Date.now(), timeoutMs: 0, readTimer: null,
         set: null, armed: false, queued: false, timer: null, listeners: null, upgrade: null,
