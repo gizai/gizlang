@@ -232,7 +232,9 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `node:path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `relative`, `isAbsolute`, `sep`), `node:url`
   (`fileURLToPath`, `pathToFileURL`), `node:crypto` (`createHash` of sha1, sha256, sha384, sha512 and md5 with
   `update` and `digest("hex" | "base64")`, `randomBytes`) and `node:zlib` (`gzipSync`, `brotliCompressSync`) are
-  gizlang/node's too; `process.pid` is the process's number.
+  gizlang/node's too; `process.pid` is the process's number. `gizlang/crypto`, `gizlang/security` and `gizlang/text` have
+  the same names on giz and on these hosts: their primitives are `node:crypto` and WebCrypto (sdk/js/crypto.ts,
+  security.ts, text.ts), and argon2id and bcrypt are the one TypeScript form of their algorithms.
 - `Math.random()` gives a number in [0, 1).
 
 They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets
