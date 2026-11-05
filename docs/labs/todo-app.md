@@ -101,11 +101,12 @@ header, the filter, the empty state and its own layout. The [GizWeb guide](../gu
 // DATABASE_URL may name a gizdb or PostgreSQL server instead.
 import {System} from "gizlang/system";
 import * as Pages from "gizweb/pages";
+import * as Local from "gizweb/local";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
 function main(sys: System): i64 {
-    return Pages.app(sys, site, tables()).listen(8080);
+    return Local.app(sys, site, tables()).listen(8080);
 }
 ```
 

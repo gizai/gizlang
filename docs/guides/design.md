@@ -110,6 +110,7 @@ the two cards side by side.
 import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
+import * as Local from "gizweb/local";
 import * as Tokens from "gizweb/tokens.ts";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
@@ -117,7 +118,7 @@ import {site} from "./pages/.routes";
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(sys: System): i64 {
     const theme = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), false)!;
-    return Pages.app(sys, site).theme(theme).listen(8080);
+    return Local.app(sys, site).theme(theme).listen(8080);
 }
 ```
 
