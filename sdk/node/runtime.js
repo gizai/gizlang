@@ -74,6 +74,8 @@ export function unwrapResult(result) { if (result.kind === "err") { throw result
 export function tryCase(x, kind, field) { if (x.kind !== kind) { throw new Early(x); } return field === "" ? undefined : x[field]; }
 export function absent(e) { if (e === ABSENT) { return undefined; } throw e; }
 export function early(e) { if (e instanceof Early) { return e.result; } return errorOf(e); }
+/** E as a Gizlang catch takes it: a fault (a JavaScript Error), an early return and an absent value go on. */
+export function caught(e) { if (e instanceof Error || e instanceof Early || e === ABSENT) { throw e; } return e; }
 
 // Integers. An i64 is a number: its operators that JavaScript computes on 32 bits or as a float are these. A result
 // past 2^53 is not exact as a number, and a checked one faults R003.
@@ -546,6 +548,9 @@ export function onSend(id, fn) {
     return true;
 }
 
+// A generic whose one JavaScript body cannot be right for every type (projection.giz refusedBody): WHAT names the
+// operation and its line.
+export function portable(what) { throw new Error(`not on node: ${what}`); }
 // Schemas are the native heap's layout: they have no meaning on Node.
 export function _schema() { throw new Error("not on node: _schema"); }
 export function _describe() { throw new Error("not on node: _describe"); }
