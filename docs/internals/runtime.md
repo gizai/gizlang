@@ -173,7 +173,7 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - When a task ends, it cancels and waits for its unfinished children. The process root does
   this before the leak check.
 - A channel or `Task.cell` is released when the task that made it ends. A `Task.lasting` cell is released when its
-  thread's root task ends, or by `Cell.close`: a cold segment's cells, made by a statement's own task, outlive it.
+  thread's root task ends, or by `Cell.dispose`: a cold segment's cells, made by a statement's own task, outlive it.
 - Each send to a channel adds one to its version: a cell's stores (`Cell.version`). `Cell.wait(seen, ms)` parks the task
   on the cell's waiter list with a timer, until the version is not `seen`, the cell closes or the time passes (no limit when negative). A store
   from any thread wakes it, so a loop that waits for another task's progress does not poll.

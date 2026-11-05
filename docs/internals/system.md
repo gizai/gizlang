@@ -104,7 +104,7 @@ function main(sys: System): void {
 `cell<T>(initial)` is one value that every thread reads. It has the role of `ArcSwap` in Rust.
 
 - `c.load()` gives the latest stored value. `c.store(v)` replaces it.
-- `c.close()` drops the value at once, not when the task that made the cell ends. A load or store after it is a
+- `c.dispose()` drops the value at once, not when the task that made the cell ends. A load or store after it is a
   fault. A long task that makes cells for data it later retires closes them to give the memory back.
 - Neither operation waits. A reader keeps what it loaded.
 - Its values are marked shared and cannot hold `Ref` values, as on a crossing channel. A cell
@@ -848,7 +848,7 @@ filter refuses io_uring.
 | `ring.command(fd, op, userData, w0, w1, w2, w3)` | Queues command `op` on descriptor `fd` with `userData` (0 to 2^31 - 1) and 32 bytes of command data in four little-endian words. False when the ring is full. |
 | `ring.enter(wait)` | Submits the queued commands and waits until `wait` completions are ready (0: no wait). Gives the number submitted. An interrupted wait fails with errno 4 (`EINTR`); call it again. |
 | `ring.next()` | The oldest completion, consumed: `{userData, result}` (`result` below 0 is -errno), or none. |
-| `ring.close()` | Closes the ring. |
+| `ring.dispose()` | Closes the ring. |
 | `sys.mapShared(fd, offset, length, writable = false, alignment = 1)` | `length` bytes of `fd` from `offset`, mapped shared and read-only unless `writable`, at an address that is a multiple of `alignment` (a power of two; 1 for any). Gives the address, which `Native.readInto` reads. `sys.unmap(address, length)` unmaps it. |
 | `sys.pageSize()`, `sys.processId()` | The page size in bytes, and the id of this process. |
 
@@ -949,7 +949,7 @@ reader; a connection idle for 30 s ends.
 `gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`. `Http3.open(sys, credentials, host, port)` listens on UDP (host `""`
 is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(sys, reply, head)`
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
-`server.close()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
+`server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
 0). `Web.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
 `alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next

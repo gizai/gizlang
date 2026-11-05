@@ -938,7 +938,7 @@ function ping(sys: System, port: i64): void {
     try {
         const stream = try sys.connect("127.0.0.1", port);
         stream.write(utf8("ping"));
-        stream.close();
+        stream.dispose();
     } catch (e) {
         console.log("connect failed: " + e.message());
     }
@@ -950,8 +950,8 @@ function serveOne(sys: System): string throws IoError {
     const client = Task.spawn(() => { ping(sys, port); return 0; });
     const conn = try listener.accept();
     const data = try conn.readAll();
-    conn.close();
-    listener.close();
+    conn.dispose();
+    listener.dispose();
     Task.join(client);
     return string(data);
 }

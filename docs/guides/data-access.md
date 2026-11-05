@@ -134,8 +134,8 @@ function main(sys: System): void {
     tx.rollback()!;
     console.log("open after rollback: " + string(open.fetch(source, false)!.length));
 
-    db.close()!;
-    dir.close();
+    db.dispose()!;
+    dir.dispose();
 }
 ```
 
@@ -196,7 +196,7 @@ export function main(sys: System): void {
         [Option.some("1"), Option.some("hello")])!;
     const result = db.query("SELECT body FROM notes WHERE id = $1", [Option.some("1")])!;
     for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
-    db.close();
+    db.dispose();
     served.stop();
 }
 ```
@@ -257,7 +257,7 @@ export function main(sys: System): void {
     for (const task of Store.records(db, open)!) {
         console.log(string(task.id) + " " + task.title + " done=" + string(task.done));
     }
-    db.close();
+    db.dispose();
     served.stop();
 }
 ```
@@ -317,7 +317,7 @@ export function main(sys: System): void {
     const db = Store.open(sys.environment("DATABASE_URL")!, sys)!;
     const result = db.query("SELECT name FROM users WHERE id = $1", [Option.some("1")])!;
     for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
-    db.close();
+    db.dispose();
 }
 ```
 
@@ -342,7 +342,7 @@ function customers(sys: System): void {
     const connection = Pg.connect(sys, Pg.optionsOf(sys.environment("DATABASE_URL")!));
     const source = Source.postgres(connection, "customers");
     // Run a Query.Prepared on source. Close connection when the work is done.
-    connection.close();
+    connection.dispose();
 }
 ```
 
@@ -380,7 +380,7 @@ export function main(sys: System): void {
     const connection = Odbc.open(sys, dsn)!;
     const source = Source.odbc(connection, "items", Source.semantics("mysql")!)!;
     console.log(source.identity);
-    connection.close();
+    connection.dispose();
 }
 ```
 
@@ -444,7 +444,7 @@ serve its subscription route; see [GizWeb live updates](web.md#live-updates).
    authorization before computing patches.
 4. Render changed keys with a keyed `Html.Patch`. A lost watch or a `whole` invalidation
    requires re-reading the page or result set, not replaying an old patch.
-5. Call `Data.unfollow`, or `Watch.close`, when the subscriber leaves.
+5. Call `Data.unfollow`, or `Watch.dispose`, when the subscriber leaves.
 
 The browser kernel maintains a page subscription channel at `/_s` (WebSocket when used);
 server-side `Web.subscribed` also exposes a long-poll subscription route. Keyed patches
@@ -456,7 +456,7 @@ update only changed DOM elements and keep unrelated inputs and focus. See the wo
 ### GizDB native watches
 
 `Access.observe`/`Data.follow` track committed GizDB changes. `Data.watch` exposes a
-`Watch.wait` and `Watch.close` wrapper; a lost subscription is followed again and the
+`Watch.wait` and `Watch.dispose` wrapper; a lost subscription is followed again and the
 caller must re-read the selection. A watched select does not include `ORDER BY`.
 The internal web contract caps active watches per database and expires idle
 watch leases; the documented defaults are 64 watches and 60 seconds without a poll.
