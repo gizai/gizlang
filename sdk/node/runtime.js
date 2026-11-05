@@ -16,6 +16,12 @@ export class Fault extends RangeError {
     constructor(code, message) { super(`${code}: ${message}`); this.code = code; }
 }
 function fault(code, message) { throw new Fault(code, message); }
+/** The fault number of E, as a task reports it (runtime/process.c fault_name): a Fault's own, 9 for an exhausted stack
+ * (V8's RangeError), and 4 for any other value thrown out (R004). */
+function faultCode(e) {
+    if (e instanceof Fault) { return Number(e.code.slice(1)); }
+    return e instanceof RangeError && e.message.includes("call stack") ? 9 : 4;
+}
 
 // Option: a value is itself, and undefined is none. A value that is itself an Option's none or a boxed one is boxed, so
 // Option<Option<T>> keeps both levels.
@@ -277,7 +283,7 @@ export async function run(main) {
     let status;
     try { status = await (main.length > 0 ? main(await (await import("gizlang/system")).ambient()) : main()); } catch (e) {
         console.error(`gizlang: ${e instanceof Error ? e.message : string(e)}`);
-        console.log(`runtime ${e instanceof Fault ? e.code : "R004"}`); process.exitCode = 1; return;
+        console.log(`runtime R${String(faultCode(e)).padStart(3, "0")}`); process.exitCode = 1; return;
     }
     if (typeof status === "number") { process.exitCode = status; }
 }
@@ -449,7 +455,7 @@ export async function _task_spawn(work) {
     const id = nextTask++; const task = { value: undefined, fault: 0, cancelled: false };
     task.done = Promise.resolve().then(work).then(
         (v) => { task.value = v; },
-        (e) => { task.fault = e instanceof Fault ? 1 : 2; task.error = e; },
+        (e) => { task.fault = faultCode(e); task.error = e; },
     );
     tasks.set(id, task); return id;
 }
