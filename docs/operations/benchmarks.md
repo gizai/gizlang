@@ -51,11 +51,15 @@ session token and data are the same.
 ## GizDB: analytics
 
 GizDB is also a transactional PostgreSQL-protocol server, a Redis server and an embedded engine. On hot runs, the
-geometric mean of GizDB's time over DuckDB's is 0.764 on TPC-H SF10 (DuckDB 1.5.6) and 0.56 on ClickBench (10M
-rows). Some single queries are still slower than DuckDB, and each table lists them. The TPC-H SF1 rows also run
-PostgreSQL 16.
+geometric mean of GizDB's time over DuckDB's (self-measured, DuckDB 1.5.6) is {{bench.db-clickbench.10m-geomean.gizdb}} on
+ClickBench (10M rows), {{bench.db-ssb.sf10-geomean.gizdb}} on SSB SF10 and {{bench.db-tpch.sf10-geomean.gizdb}} on TPC-H SF10. Each
+geometric mean's note gives a second run on the same host. Some single queries are still slower than DuckDB, and each
+table lists them. The TPC-H SF1 rows also run PostgreSQL 16. `bench/db/README.md` says how to run them again.
 
 :::bench{suite="db/clickbench"}
+:::
+
+:::bench{suite="db/ssb"}
 :::
 
 :::bench{suite="db/tpch"}
