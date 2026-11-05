@@ -45,7 +45,7 @@ Each lab is a complete walkthrough that you can run.
 | System and tools | [System](internals/system.md), [tools](internals/tools.md), [memory](internals/memory.md) |
 | Web and database | [Web](internals/web.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
 | Storage and compute | [Storage](internals/storage.md), [compute](internals/compute.md) |
-| Measurement | [Performance rules](internals/performance.md) |
+| Measurement | [Benchmarks and performance rules](operations/benchmarks.md) |
 
 ## Operations
 
