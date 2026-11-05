@@ -224,10 +224,23 @@ export function accessor(type, name, which, fn) {
 }
 
 // Strings: `.length`, indexes and slices count UTF-16 code units in both languages; the byte members count UTF-8 bytes.
-// On an ASCII string they are the code-unit operations; on another, its UTF-8 (the last one is kept).
-let heldText = ""; let heldBytes = new Uint8Array(0);
-function utf8Of(s) { if (s !== heldText) { heldText = s; heldBytes = encoder.encode(s); } return heldBytes; }
-function ascii(s) { for (let i = 0; i < s.length; i++) { if (s.charCodeAt(i) > 127) { return false; } } return true; }
+// On an ASCII string they are the code-unit operations; on another, its UTF-8. The answers for the last long text are
+// kept: a lexer asks byteAt of each byte of one text, between questions about short ones. Short texts are not kept, so
+// they never push the long one out: one slot for all made minifying the kernel quadratic (seconds before the first
+// request).
+const SHORT = 256;
+let heldText = ""; let heldBytes = new Uint8Array(0); let askedText = ""; let askedAscii = true;
+function utf8Of(s) {
+    if (s.length < SHORT) { return encoder.encode(s); }
+    if (s !== heldText) { heldText = s; heldBytes = encoder.encode(s); }
+    return heldBytes;
+}
+function ascii(s) {
+    if (s.length >= SHORT && s === askedText) { return askedAscii; }
+    let plain = true; for (let i = 0; i < s.length; i++) { if (s.charCodeAt(i) > 127) { plain = false; break; } }
+    if (s.length >= SHORT) { askedText = s; askedAscii = plain; }
+    return plain;
+}
 export function byteLength(s) { return ascii(s) ? s.length : utf8Of(s).length; }
 export function byteAt(s, i) {
     if (ascii(s)) { if (i < 0 || i >= s.length) { fault("R001", "index out of range"); } return s.charCodeAt(i); }
@@ -464,7 +477,14 @@ export async function _task_spawn(work) {
     );
     tasks.set(id, task); return id;
 }
-export async function _task_join(id) { const task = tasks.get(id); await task.done; return task.fault; }
+// The report of the fault the last join returned: what the thrown value says, and where (gizlang_task_fault_report).
+let joinedReport = "";
+export function faultReport() { return joinedReport; }
+export async function _task_join(id) {
+    const task = tasks.get(id); await task.done;
+    joinedReport = task.fault === 0 ? "" : String(task.error?.stack ?? task.error);
+    return task.fault;
+}
 export async function _task_take(id) { const task = tasks.get(id); tasks.delete(id); return task.value; }
 export async function _task_cancel(id) { const task = tasks.get(id); if (task === undefined) { return false; } task.cancelled = true; return true; }
 export async function _task_sleep(ms) { await new Promise((done) => setTimeout(done, ms)); return true; }
