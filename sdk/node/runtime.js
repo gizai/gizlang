@@ -460,9 +460,11 @@ export async function _task_sleep(ms) { await new Promise((done) => setTimeout(d
 export async function _task_yield() { await new Promise((done) => setImmediate(done)); return true; }
 export async function _task_now() { return Date.now(); }
 export { _task_spawn as _thread_spawn, _task_join as _thread_join, _task_take as _thread_take };
-export async function _parallel(count, chunk, body = undefined) {
-    if (body === undefined) { const out = []; for (let i = 0; i < count; i++) { out.push(await chunk(i)); } return out; }
-    let made; for (let at = 0; at < count; at += chunk) { made = await body(at, Math.min(count, at + chunk)); } return made;
+// Sync: a parallel body only computes (gizlang/task parallel), so its call is not awaited.
+export function _parallel(count, chunk, body = undefined) {
+    if (body === undefined) { const out = []; for (let i = 0; i < count; i++) { out.push(chunk(i)); } return out; }
+    // fill(total, chunk, body): body(start) makes the items from start, in order.
+    const out = []; for (let at = 0; at < count; at += chunk) { out.push(...body(at)); } return out;
 }
 
 // Channels: a queue each of at most its capacity (runtime/task.c gizlang_channel_create). A wait is a Promise resolved by
