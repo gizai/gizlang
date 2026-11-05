@@ -1,0 +1,693 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// One typed data-source contract. An adapter reports its actual abilities and
+// returns owned column pages. It never manufactures global snapshot/CDC semantics.
+import * as Memory from "gizlang/memory";
+import {sha256} from "gizlang/crypto";
+import {base64Encode} from "gizlang/text";
+import * as Json from "gizlang/json";
+import * as Sql from "gizlang/sql";
+import {Value, Type, valueWireSize} from "./value.giz";
+import {Column, Builder, builder} from "./core/column.giz";
+import {FinitePoll} from "./sql/batch.giz";
+import {DbError, dbError, contextual} from "./error.giz";
+import {mutation, bound} from "./sql/render.giz";
+import {textParameter} from "./sql/types/types.giz";
+import {dialectOf, Dialect} from "./sql/types/dialect.giz";
+import {Select, Statement, From, Expr, Window} from "./sql/ast.giz";
+import * as Typed from "./typed.giz";
+
+/** What a source can do itself: the parts of a query that it runs, and whether it gives snapshots, a change log, writes
+ * and transactions. */
+export type Capabilities = {
+    schema: bool;
+    projection: bool;
+    filter: bool;
+    group: bool;
+    join: bool;
+    snapshot: bool;
+    changeLog: bool;
+    write: bool;
+    transaction: bool;
+    cancel: bool;
+    compute: bool;
+    order: bool;
+    limit: bool;
+    window: bool;
+    set: bool;
+};
+/** How a source compares and shows values: its SQL dialect, collation, time zone and null order. */
+export type Semantics = {dialect: string; collation: string; timezone: string; nulls: string;};
+/** Revisions remain per source; "snapshot=false" is never upgraded by a federation. */
+export type Version = {source: string; revision: string; snapshot: bool;};
+/** A query for a source: its tree, parameters and their values, outputs, and the most rows and bytes to read. */
+export type Request = {
+    tree: Select;
+    parameters: Vec<Typed.Slot>;
+    values: Vec<Value>;
+    outputs: Vec<Typed.Slot>;
+    rows: i64;
+    bytes: i64;
+    sql: string;
+};
+/** The open result of a query: its columns, the versions of the sources that it reads, and how to poll and close it. */
+export type Cursor = {
+    slots: Vec<Typed.Slot>;
+    versions: Vec<Version>;
+    poll: (rows: i64, bytes: i64) => Result<FinitePoll, DbError>;
+    dispose: () => Result<bool, DbError>;
+};
+/** A data source that a query reads: its identity, semantics and capabilities, and how to prepare queries and run
+ * changes. */
+export type Source = {
+    identity: string;
+    semantics: Semantics;
+    capabilities: Capabilities;
+    prepare: (request: Request) => Result<Cursor, DbError>;
+    change: (commands: Vec<Statement>) => Result<i64, DbError>;
+    read: Option<NativeRead>;
+};
+/** A read in the source's own SQL dialect, typed by the columns the source names. Its meaning is the source's, not
+ * GizDB's, so only a person or agent who writes that dialect uses it (Giz Data); federation and typed queries use
+ * `prepare`. The source still enforces its own permissions; a caller that must not write opens it read-only. */
+type NativeRead = (sql: string, rows: i64, bytes: i64) => Result<Cursor, DbError>;
+/** What a caller needs of a source. */
+export type Requirement = {snapshot: bool; changeLog: bool; write: bool; transaction: bool;};
+/** This is the adapter contract revision, not a fabricated data revision.
+ * Actual data cuts remain Cursor.versions and are scoped to each source. */
+export type Descriptor = {
+    version: string;
+    identity: string;
+    revision: bytes;
+    semantics: Semantics;
+    capabilities: Capabilities;
+    maxRows: i64;
+    maxBytes: i64;
+};
+/** The most rows and bytes a page of a source's cursor holds (Descriptor.maxRows, maxBytes). */
+const PAGE_ROWS: i64 = 65536;
+const PAGE_BYTES: i64 = 67108864;
+/** The descriptor of the source: its contract version, identity, semantics, capabilities and limits. */
+export function Source.describe(self: Source): Descriptor {
+    const c = self.capabilities;
+    const s = self.semantics;
+    const revision = sha256(
+        [
+            "gizlang.source.v1",
+            self.identity,
+            s.dialect,
+            s.collation,
+            s.timezone,
+            s.nulls,
+            `${c.schema}`,
+            `${c.projection}`,
+            `${c.filter}`,
+            `${c.group}`,
+            `${c.join}`,
+            `${c.snapshot}`,
+            `${c.changeLog}`,
+            `${c.write}`,
+            `${c.transaction}`,
+            `${c.cancel}`,
+            `${c.compute}`,
+            `${c.order}`,
+            `${c.limit}`,
+            `${c.window}`,
+            `${c.set}`,
+            `${PAGE_ROWS}`,
+            `${PAGE_BYTES}`
+        ].frameStrings()
+    );
+    return {
+        version: "gizlang.source.v1",
+        identity: self.identity,
+        revision,
+        semantics: s,
+        capabilities: c,
+        maxRows: PAGE_ROWS,
+        maxBytes: PAGE_BYTES
+    };
+}
+/** Admit an exact typed request under a pinned adapter contract. The provider's
+ * prepare/binder remains the final authority for its actual operator support. */
+export function Source.admit(
+    self: Source, request: Request, need: Requirement, revision: bytes
+): bool throws DbError {
+    if (revision !== self.describe().revision) {
+        throw dbError({ kind: "conflict" }, "source capability/semantic contract changed; prepare again");
+    }
+    return self.request(request, need);
+}
+/** Source.admit of a request to this source itself, whose contract is the one in hand: no revision to compare. Each
+ * Data.find hashed the descriptor twice to compare it with itself (a sixth of a one-row read, 2026-10-31). */
+export function Source.request(self: Source, request: Request, need: Requirement): bool throws DbError {
+    if (
+        self.identity === ""
+            || request.rows < 1
+            || request.rows > PAGE_ROWS
+            || request.bytes < 1
+            || request.bytes > PAGE_BYTES
+    ) {
+        throw dbError({ kind: "limit" }, "invalid source identity or page credit");
+    }
+    self.require(need);
+    let admission: Admission = { nodes: 0 };
+    admitQueryIn(request.tree, self.capabilities, 0, admission);
+    Typed.checkValues(request.parameters, request.values);
+    return true;
+}
+/** Fails with an error that names the first capability of NEED that the source does not have. */
+export function Source.require(self: Source, need: Requirement): bool throws DbError {
+    const c = self.capabilities;
+    if (
+        (need.snapshot && !c.snapshot)
+            || (need.changeLog && !c.changeLog)
+            || (need.write && !c.write)
+            || (need.transaction && !c.transaction)
+    ) {
+        throw dbError({ kind: "unsupported" }, `source ${self.identity} lacks a required capability`);
+    }
+    return true;
+}
+/** Runs COMMANDS as one transaction of the source; RESULT when they all succeed. */
+export function Source.transaction<T>(self: Source, commands: Vec<Statement>, result: T): T throws DbError {
+    try self.require(Requirement(false, false, true, true));
+    try self.change(commands);
+    return result;
+}
+function sameSemantics(a: Semantics, b: Semantics): bool {
+    return a.dialect === b.dialect && a.collation === b.collation && a.timezone === b.timezone && a.nulls === b.nulls;
+}
+type Admission = {nodes: i64;};
+function admitted(admission: mut Admission, depth: i64): bool throws DbError {
+    admission.nodes += 1;
+    if (depth > 64 || admission.nodes > 4096) {
+        throw dbError({ kind: "limit" }, "source calculation exceeds node/depth admission");
+    }
+    return true;
+}
+function missingCapability(name: string): DbError {
+    return contextual(
+        dbError({ kind: "unsupported" }, `source cannot execute requested ${name}`),
+        {
+            stage: "admit",
+            declaration: "",
+            field: "",
+            expected: "supported capability",
+            actual: "unavailable",
+            capability: name,
+            permission: ""
+        }
+    );
+}
+function admitWindow(window: Window, caps: Capabilities, depth: i64, admission: mut Admission): bool throws DbError {
+    if (!caps.window) { throw missingCapability("window"); }
+    for (const value of window.partition) { admitExpression(value, caps, depth + 1, admission); }
+    for (const order of window.order) { admitExpression(order.expr, caps, depth + 1, admission); }
+    for (const value of window.start) { admitExpression(value, caps, depth + 1, admission); }
+    for (const value of window.end) { admitExpression(value, caps, depth + 1, admission); }
+    return true;
+}
+function admitExpression(value: Expr, caps: Capabilities, depth: i64, admission: mut Admission): bool throws DbError {
+    admitted(admission, depth);
+    if (value.op !== "column" && value.op !== "star" && !caps.compute) {
+        throw missingCapability("expression");
+    }
+    if (value.op === "call" && !caps.group) {
+        const name = value.name.toLowerCase();
+        if (name === "sum" || name === "count" || name === "avg" || name === "min" || name === "max") {
+            throw missingCapability("aggregation");
+        }
+    }
+    for (const child of value.args) { admitExpression(child, caps, depth + 1, admission); }
+    for (const filter of value.filter) {
+        if (!caps.filter) { throw missingCapability("aggregate filter"); }
+        admitExpression(filter, caps, depth + 1, admission);
+    }
+    for (const window of value.window) { admitWindow(window, caps, depth + 1, admission); }
+    for (const query of value.query) { admitQueryIn(query, caps, depth + 1, admission); }
+    return true;
+}
+function admitSource(source: From, caps: Capabilities, depth: i64, admission: mut Admission): bool throws DbError {
+    admitted(admission, depth);
+    if ((source.kind === "join" || source.lateral) && !caps.join) { throw missingCapability("join"); }
+    if (source.kind !== "table" && source.kind !== "join" && source.kind !== "query" && !caps.compute) {
+        throw missingCapability("computed source");
+    }
+    for (const child of source.left) { admitSource(child, caps, depth + 1, admission); }
+    for (const child of source.right) { admitSource(child, caps, depth + 1, admission); }
+    for (const query of source.query) { admitQueryIn(query, caps, depth + 1, admission); }
+    for (const value of source.args) { admitExpression(value, caps, depth + 1, admission); }
+    for (const value of source.on) { admitExpression(value, caps, depth + 1, admission); }
+    return true;
+}
+function admitQueryIn(tree: Select, caps: Capabilities, depth: i64, admission: mut Admission): bool throws DbError {
+    admitted(admission, depth);
+    if (!caps.projection) { throw missingCapability("projection"); }
+    if (tree.where.length > 0 && !caps.filter) { throw missingCapability("filter"); }
+    if (
+        (tree.groupBy.length > 0 || tree.having.length > 0 || tree.distinct || tree.distinctOn.length > 0)
+            && !caps.group
+    ) {
+        throw missingCapability("group");
+    }
+    if (tree.orderBy.length > 0 && !caps.order) { throw missingCapability("order"); }
+    if ((tree.limit.length > 0 || tree.offset.length > 0) && !caps.limit) {
+        throw missingCapability("limit");
+    }
+    if ((tree.right.length > 0 || tree.setOp !== "" || tree.with.length > 0) && !caps.set) {
+        throw missingCapability("set or common table expression");
+    }
+    for (const item of tree.items) { admitExpression(item.expr, caps, depth + 1, admission); }
+    for (const source of tree.from) { admitSource(source, caps, depth + 1, admission); }
+    for (const values of [tree.where, tree.groupBy, tree.having, tree.distinctOn, tree.limit, tree.offset]) {
+        for (const value of values) { admitExpression(value, caps, depth + 1, admission); }
+    }
+    for (const order of tree.orderBy) { admitExpression(order.expr, caps, depth + 1, admission); }
+    for (const window of tree.windows) { admitWindow(window, caps, depth + 1, admission); }
+    for (const cte of tree.with) { admitQueryIn(cte.query, caps, depth + 1, admission); }
+    for (const child of tree.right) { admitQueryIn(child, caps, depth + 1, admission); }
+    for (const row of tree.values) {
+        for (const value of row) { admitExpression(value, caps, depth + 1, admission); }
+    }
+    return true;
+}
+/** A cursor of TREE with PARAMETERS and VALUES, after the source admits each part of it, reading at most ROWS rows and
+ * BYTES bytes. */
+export function Source.discover(
+    self: Source, tree: Select, parameters: Vec<Typed.Slot>, values: Vec<Value>, rows: i64, bytes: i64
+): Cursor throws DbError {
+    if (!self.capabilities.schema) {
+        throw dbError({ kind: "unsupported" }, "source cannot describe its schema");
+    }
+    const request: Request = { tree, parameters, values, outputs: [], rows, bytes, sql: "" };
+    self.request(request, { snapshot: false, changeLog: false, write: false, transaction: false });
+    return self.prepare(request);
+}
+/** Database-first callers pin observed result schemas rather than guessing a row type. */
+export function pinSchema(expected: bytes, slots: Vec<Typed.Slot>): bool throws DbError {
+    if (expected !== Typed.slotsDigest(slots)) {
+        throw dbError({ kind: "conflict" }, "source schema differs from its pinned definition");
+    }
+    return true;
+}
+/** A federation requires identical semantics for a moved calculation and keeps
+ * source frontiers distinct. Atomic distributed writes are never implied. */
+export function federated(sources: Vec<Source>, atomic: bool, live: bool): Vec<Version> throws DbError {
+    if (sources.length === 0 || sources.length > 256) {
+        throw dbError({ kind: "limit" }, "invalid federation source count");
+    }
+    if (atomic && sources.length > 1) {
+        throw dbError({ kind: "unsupported" }, "distributed atomic transactions need an explicit coordinator");
+    }
+    let versions: Vec<Version> = [];
+    for (const source of sources) {
+        if (!sameSemantics(source.semantics, sources[0].semantics)) {
+            throw dbError(
+                { kind: "unsupported" },
+                "federation sources differ in dialect, collation, time zone or NULL semantics"
+            );
+        }
+        source.require({ snapshot: atomic, changeLog: live, write: false, transaction: atomic });
+        for (const prior of versions) {
+            if (prior.source === source.identity) {
+                throw dbError({ kind: "invalid" }, "duplicate federation source identity");
+            }
+        }
+        versions.push({ source: source.identity, revision: "", snapshot: source.capabilities.snapshot });
+    }
+    return versions;
+}
+type DocumentCursor = {reader: Json.JsonReader; done: bool; closed: bool;};
+/** Arrays of records are the shared JSON/API/SaaS/spreadsheet export boundary.
+ * Nested fields are explicit text/extension codecs; no DOM f64 round-trip occurs. */
+export function document(identity: string, slots: Vec<Typed.Slot>, text: string): Source throws DbError {
+    if (text.byteLength > 16777216 || slots.length === 0 || slots.length > 4096) {
+        throw dbError({ kind: "limit" }, "document exceeds declared source allowance");
+    }
+    let probe = Json.reader(text);
+    if (!probe.array()) { throw dbError({ kind: "format" }, "record source must be a JSON array"); }
+    const revision = base64Encode(sha256(utf8(text)));
+    const prepare = (request: Request): Result<Cursor, DbError> => {
+        const tree = request.tree;
+        if (tree.items.length === 0 || !projection(request, identity)) {
+            return Result.err(
+                dbError(
+                    { kind: "unsupported" }, "document adapter has no SQL pushdown; plan this calculation in Executor"
+                )
+            );
+        }
+        let selected: Vec<i64> = []; let output: Vec<Typed.Slot> = [];
+        for (const item of request.tree.items) {
+            if (item.expr.op !== "column" || item.expr.table !== "" && item.expr.table !== identity) {
+                return Result.err(dbError({ kind: "unsupported" }, "document projection needs declared fields"));
+            }
+            let found: i64 = -1;
+            for (const at of range(0, slots.length)) { if (slots[at].name === item.expr.name) { found = at; } }
+            if (found < 0) {
+                return Result.err(dbError({ kind: "missing_column" }, "document projection field is absent"));
+            }
+            selected.push(found);
+            let slot = slots[found];
+            if (item.alias !== "") { slot.name = item.alias; }
+            output.push(slot);
+        }
+        let reader = Json.reader(text);
+        reader.array();
+        const pointer = Memory.create(({ reader, done: false, closed: false } satisfies DocumentCursor));
+        const outputSlots = output;
+        const projection = selected;
+        const poll = (rows: i64, bytes: i64): Result<FinitePoll, DbError> => {
+            if (rows < 1 || rows > request.rows || bytes < 1 || bytes > request.bytes) {
+                return Result.err(dbError({ kind: "limit" }, "document page exceeds prepared credit"));
+            }
+            let current = Memory.load(pointer);
+            if (current.closed) { return Result.err(dbError({ kind: "stopped" }, "document cursor is closed")); }
+            if (current.done) { return Result.ok({ kind: "done" }); }
+            let columns: Vec<Builder> = [];
+            let types: Vec<Type> = [];
+            for (const slot of outputSlots) { columns.push(builder(slot.ty)); types.push(slot.ty); }
+            let count: i64 = 0;
+            let used = 64 + 64 * columns.length;
+            while (count < rows) {
+                // Reserve one record before consuming its token, then retain any remainder.
+                if (bytes - used < 128 + 128 * outputSlots.length) { break; }
+                const before = current;
+                if (!current.reader.item()) { current.done = true; break; }
+                const span = current.reader.span();
+                if (span === undefined) {
+                    Memory.store(pointer, current);
+                    return Result.err(dbError({ kind: "format" }, "invalid JSON record token"));
+                }
+                const record = span; const working = 128 + 128 * slots.length + 4 * (record.end - record.start);
+                if (working > bytes - used) {
+                    current = before;
+                    if (count === 0) {
+                        Memory.store(pointer, current);
+                        return Result.ok({ kind: "blocked", rows: 1, bytes: used + working });
+                    }
+                    break;
+                }
+                const raw = text.byteSlice(record.start, record.end);
+                const patch = try Typed.jsonPatch(slots, raw, true);
+                let values: Vec<Value> = [];
+                let cost = working;
+                for (const index of projection) {
+                    let found: i64 = -1;
+                    for (const at of range(0, patch.names.length)) {
+                        if (patch.names[at] === slots[index].name) { found = at; }
+                    }
+                    if (found < 0) {
+                        return Result.err(
+                            dbError({ kind: "missing_column" }, "document record omits a declared field")
+                        );
+                    }
+                    const value = patch.values[found];
+                    values.push(value);
+                    const size = valueWireSize(value, 16777216);
+                    if (size === undefined) {
+                        return Result.err(dbError({ kind: "limit" }, "document cell exceeds storage credit"));
+                    }
+                    cost += size;
+                }
+                if (cost > bytes - used) {
+                    current = before;
+                    if (count === 0) {
+                        Memory.store(pointer, current);
+                        return Result.ok({ kind: "blocked", rows: 1, bytes: cost });
+                    }
+                    break;
+                }
+                used += cost;
+                for (const at of range(0, values.length)) {
+                    let column = columns[at];
+                    column.add(values[at]);
+                    columns[at] = column;
+                }
+                count += 1;
+            }
+            if (current.reader.error() !== undefined) {
+                return Result.err(dbError({ kind: "format" }, current.reader.error()!.message));
+            }
+            Memory.store(pointer, current);
+            if (count === 0) {
+                if (current.done) { return Result.ok({ kind: "done" }); }
+                return Result.ok({ kind: "blocked", rows: 1, bytes: 128 + 128 * outputSlots.length });
+            }
+            let finished: Vec<Column> = [];
+            for (const column of columns) { finished.push(column.finish(false)); }
+            return Result.ok({ kind: "batch", batch: { cols: finished, types, n: count, base: 0, ids: [] } });
+        };
+        const dispose = (): Result<bool, DbError> => {
+            let current = Memory.load(pointer);
+            current.closed = true;
+            Memory.store(pointer, current);
+            return Result.ok(true);
+        };
+        return Result.ok({ slots: output, versions: [{ source: identity, revision, snapshot: true }], poll, dispose });
+    };
+    const change = (commands: Vec<Statement>): Result<i64, DbError> => {
+        return Result.err(dbError({ kind: "unsupported" }, "record documents are read-only snapshots"));
+    };
+    return {
+        identity,
+        semantics: { dialect: "document", collation: "binary", timezone: "declared", nulls: "explicit" },
+        capabilities: {
+            schema: true,
+            projection: true,
+            filter: false,
+            group: false,
+            join: false,
+            snapshot: true,
+            changeLog: false,
+            write: false,
+            transaction: false,
+            cancel: true,
+            compute: false,
+            order: false,
+            limit: false,
+            window: false,
+            set: false
+        },
+        prepare,
+        change,
+        read: undefined
+    };
+}
+/** The semantics of a SQL engine that an external source runs: its dialect, the collation of
+ * its text, its time zone and how it types NULL. A federation requires equal semantics. */
+export function semantics(dialect: string): Semantics throws DbError {
+    const n = dialect.toLowerCase();
+    if (n === "postgres" || n === "postgresql") {
+        return { dialect: "postgres", collation: "binary", timezone: "UTC", nulls: "typed" };
+    }
+    // SQLite compares text by bytes, has no time zone type, and types a value, not its column.
+    if (n === "sqlite") { return { dialect: "sqlite", collation: "binary", timezone: "UTC", nulls: "affinity" }; }
+    // MySQL's default collation ignores case and accents; its time zone is the session's.
+    if (n === "mysql") {
+        return { dialect: "mysql", collation: "utf8mb4_0900_ai_ci", timezone: "session", nulls: "typed" };
+    }
+    // The warehouses compare text by bytes and type each column; BigQuery keeps time in UTC, the others in the session's zone.
+    // SQL Server's default collation ignores case; Oracle compares by bytes. Both keep the session's zone.
+    if (n === "mssql") {
+        return { dialect: "mssql", collation: "SQL_Latin1_General_CP1_CI_AS", timezone: "session", nulls: "typed" };
+    }
+    if (n === "oracle") { return { dialect: "oracle", collation: "binary", timezone: "session", nulls: "typed" }; }
+    if (n === "duckdb" || n === "clickhouse" || n === "snowflake") {
+        return { dialect: n, collation: "binary", timezone: "session", nulls: "typed" };
+    }
+    if (n === "bigquery") { return { dialect: n, collation: "binary", timezone: "UTC", nulls: "typed" }; }
+    throw dbError({ kind: "unsupported" }, `no semantics for dialect ${dialect}`);
+}
+/** A text client's answer: the column names the database gives and the text cells (none for NULL). */
+export type TextRows = {columns: Vec<string>; rows: Vec<Vec<Option<string>>>;};
+/** A database client that runs SQL text with text parameters and gives text cells
+ * (gizlang/sql/sqlite, gizlang/sql/postgres). `atomic` runs statements in one transaction. */
+export type TextClient = {
+    query: (sql: string, parameters: Vec<Option<string>>) => Result<TextRows, DbError>;
+    atomic: (statements: Vec<string>) => Result<i64, DbError>;
+    numbered: bool;
+};
+/** A text client has no cursor: one result holds at most this many rows. */
+const TEXT_ROWS: i64 = 65536;
+/** The cursor over a text client's `answer`: `slots` type its cells when declared, else each column the database names
+ * is nullable text. */
+function textCursor(
+    identity: string, answer: TextRows, slots: Vec<Typed.Slot>, rowCredit: i64, byteCredit: i64
+): Cursor throws DbError {
+    const cells = answer.rows;
+    if (cells.length > TEXT_ROWS) {
+        throw dbError({ kind: "limit" }, `text source result exceeds ${TEXT_ROWS} rows; narrow the query`);
+    }
+    let named = slots;
+    if (named.length === 0) {
+        for (const name of answer.columns) { named.push({ name, ty: { kind: "text" }, nullable: true }); }
+    }
+    const outputs = named;
+    let typed: Vec<Vec<Value>> = [];
+    for (const cellsOf of cells) {
+        if (cellsOf.length !== outputs.length) { throw Typed.mismatch(); }
+        let row: Vec<Value> = [];
+        for (const at of range(0, cellsOf.length)) { row.push(Typed.textValue(outputs[at], cellsOf[at])); }
+        typed.push(row);
+    }
+    const rows = typed;
+    const read = Memory.create(0);
+    let declared: Vec<Type> = [];
+    for (const output of outputs) { declared.push(output.ty); }
+    const types = declared;
+    const poll = (limit: i64, bytes: i64): Result<FinitePoll, DbError> => {
+        if (limit < 1 || limit > rowCredit || bytes < 1 || bytes > byteCredit) {
+            return Result.err(dbError({ kind: "limit" }, "page exceeds prepared source credit"));
+        }
+        let at = Memory.load(read); if (at >= rows.length) { return Result.ok({ kind: "done" }); }
+        let columns: Vec<Builder> = [];
+        for (const output of outputs) { columns.push(builder(output.ty)); }
+        let used: i64 = 0;
+        let n: i64 = 0;
+        while (at < rows.length && n < limit) {
+            let size: i64 = 0;
+            for (const value of rows[at]) {
+                const wire = valueWireSize(value, bytes);
+                if (wire !== undefined) { size += wire; } else { size = bytes + 1; }
+            }
+            if (used + size > bytes) { break; }
+            for (const c of range(0, columns.length)) { columns[c].add(rows[at][c]); }
+            used += size;
+            n += 1;
+            at += 1;
+        }
+        if (n === 0) { return Result.err(dbError({ kind: "limit" }, "a source row exceeds the page byte credit")); }
+        Memory.store(read, at);
+        let finished: Vec<Column> = [];
+        for (const column of columns) { finished.push(column.finish(false)); }
+        return Result.ok({ kind: "batch", batch: { cols: finished, types, n, base: 0, ids: [] } });
+    };
+    const dispose = (): Result<bool, DbError> => { Memory.store(read, rows.length); return Result.ok(true); };
+    return {
+        slots: outputs,
+        versions: [{ source: identity, revision: base64Encode(Typed.slotsDigest(outputs)), snapshot: false }],
+        poll,
+        dispose
+    };
+}
+/** A source on a text client. A query's declared output slots type the text cells; a query that declares none
+ * (discover) gets the columns the database names, each cell kept as nullable text.
+ * It has no snapshot or change log, so a watch is refused as a missing capability. */
+export function text(client: TextClient, identity: string, semantics: Semantics): Source {
+    const dialect = dialectOf(semantics.dialect);
+    const prepare = (request: Request): Result<Cursor, DbError> => {
+        try Typed.checkValues(request.parameters, request.values);
+        // SQL text written by a typed layer runs as it is, numbered $1.. in the order of the values.
+        if (request.sql !== "") {
+            let given: Vec<Option<string>> = [];
+            for (const at of range(0, request.values.length)) {
+                given.push(try textual(request.values[at], request.parameters[at].ty, dialect));
+            }
+            return textCursor(
+                identity, try client.query(request.sql, given), request.outputs, request.rows, request.bytes
+            );
+        }
+        // The values are bound, never written into the text.
+        const b = try bound(request.tree, semantics.dialect, request.values, client.numbered);
+        let parameters: Vec<Option<string>> = [];
+        for (const v of b.values) { parameters.push(try textual(v, v.declared(), dialect)); }
+        return textCursor(identity, try client.query(b.sql, parameters), request.outputs, request.rows, request.bytes);
+    };
+    const change = (commands: Vec<Statement>): Result<i64, DbError> => {
+        return client.atomic(try mutations(commands, semantics.dialect));
+    };
+    return { identity, semantics, capabilities: {
+        schema: true,
+        projection: true,
+        filter: true,
+        group: true,
+        join: true,
+        snapshot: false,
+        changeLog: false,
+        write: true,
+        transaction: true,
+        cancel: false,
+        compute: true,
+        order: true,
+        limit: true,
+        window: false,
+        set: false
+    }, prepare, change, read: Option.some((sql, rows, bytes) => {
+        return textCursor(identity, try client.query(sql, []), [], rows, bytes);
+    }) };
+}
+/** The SQL of an external source's batch of COMMANDS in DIALECT, each with its literals written in: at most 1024. */
+export function mutations(commands: Vec<Statement>, dialect: string): Vec<string> throws DbError {
+    if (commands.length === 0 || commands.length > 1024) {
+        throw dbError({ kind: "limit" }, "external mutation statement credit exceeded");
+    }
+    let statements: Vec<string> = [];
+    for (const command of commands) {
+        const printed = mutation(command, dialect);
+        if (printed.parameters.length > 0) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                "external typed mutations require bound literal codecs"
+            );
+        }
+        statements.push(printed.sql);
+    }
+    return statements;
+}
+/** Whether REQUEST only projects table IDENTITY: no filter, grouping, order, bound, join or parameter, which a source that
+ * pushes nothing down would answer wrong. */
+export function projection(request: Request, identity: string): bool {
+    const tree = request.tree;
+    return tree.from.length === 1
+        && tree.from[0].kind === "table"
+        && tree.from[0].name === identity
+        && tree.where.length === 0
+        && tree.groupBy.length === 0
+        && tree.having.length === 0
+        && tree.orderBy.length === 0
+        && tree.right.length === 0
+        && tree.with.length === 0
+        && tree.windows.length === 0
+        && tree.values.length === 0
+        && tree.limit.length === 0
+        && tree.offset.length === 0
+        && !tree.distinct
+        && tree.distinctOn.length === 0
+        && tree.lock === ""
+        && tree.setOp === ""
+        && request.values.length === 0;
+}
+/** A value as the text parameter of a text source: bytes are not carried. */
+function textual(value: Value, ty: Type, dialect: Dialect): Option<string> throws DbError {
+    try {
+        const text = textParameter(value, ty, dialect);
+        return text;
+    } catch (message) {
+        throw dbError({ kind: "unsupported" }, message);
+    }
+}
+/** A database's failure as a DbError: its SQLSTATE (HY000 when it has none) and its native code. */
+export function sqlFault(e: Sql.SqlError): DbError {
+    const state = e.sqlstate ?? "HY000";
+    let out = dbError({ kind: "sqlstate", state }, e.message); out.nativeCode = e.code; return out;
+}
+/** A source on a database of gizlang/sql (SQLite, PostgreSQL or a GizDB server, MySQL, an ODBC data source): its SQL
+ * text runs as written, and the declared output slots type the text cells. The one adapter of every SQL database. */
+export function database(store: Sql.Database, identity: string): Source {
+    const query = (line: string, params: Vec<Option<string>>): Result<TextRows, DbError> => {
+        match (store.query(line, params)) {
+            Result.ok(r) => { return Result.ok(TextRows(r.columns, r.rows)); }
+            Result.err(e) => { return Result.err(sqlFault(e)); }
+        }
+    };
+    const atomic = (statements: Vec<string>): Result<i64, DbError> => {
+        match (store.transaction((tx: Sql.Database): Result<Sql.Rows, Sql.SqlError> => {
+            let affected: i64 = 0;
+            for (const one of statements) { affected += (try tx.query(one, [])).affected; }
+            return Result.ok({ columns: [], rows: [], affected });
+        })) { Result.ok(r) => { return Result.ok(r.affected); } Result.err(e) => { return Result.err(sqlFault(e)); } }
+    };
+    return text(TextClient(query, atomic, true), identity, semantics(store.dialect()));
+}

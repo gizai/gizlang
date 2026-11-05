@@ -110,7 +110,7 @@ the two cards side by side.
 import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
-import * as Local from "gizweb/local";
+import * as Local from "gizdb/app";
 import * as Tokens from "gizweb/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";

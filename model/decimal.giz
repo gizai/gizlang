@@ -1,0 +1,1435 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Exact decimals, as PostgreSQL's NUMERIC: a value is C × 10^-s with a scale s of 0..16383 and at most 131072
+// digits before the point. A coefficient that fits an i64 (most values) is the `narrow` case: `c` and `s`, so columns
+// and SIMD kernels work on `c` alone and a Dec stays 24 bytes (a wider Value made the decimal and integer sums 10-14%
+// slower). A wider coefficient is the `wide` case: m[0] = s << 1 | sign, then |C| in base-10^9 limbs with the least
+// significant first and no zero limb on top. Read a Dec through decScale, decCoef, decNegative and the limb helpers
+// here. A value has one form at a scale, so `===` compares values of one scale. Every operation is exact, or rounds
+// half away from zero at a scale it names, or reports overflow (none): nothing goes through binary floating point.
+// ln, log, exp and power are correctly rounded at the scales PostgreSQL picks. Oracle's NUMBER keeps 40 digits by
+// its own rule (`numberArith`, `decNumber`).
+import {parseF64, signed, unsigned, asciiDigit} from "gizlang/text";
+import {log, log10, abs, round, max, min, maxI64, minI64} from "gizlang/math";
+import {trim} from "gizlang/natural";
+import * as Json from "gizlang/json";
+
+/** An exact decimal: a 64-bit coefficient with its scale, or a wide sign-magnitude form for larger values. */
+export type Dec = | { kind: "narrow"; c: i64; s: i32; } | { kind: "wide"; m: Vec<u64>; };
+/** The largest scale (PostgreSQL's NUMERIC_DSCALE_MAX). */
+export const DEC_MAX_SCALE: i64 = 16383;
+/** The most digits before the point: (NUMERIC_WEIGHT_MAX + 1) base-10000 digits. */
+export const DEC_MAX_WHOLE: i64 = 131072;
+/** The largest scale a computed result picks (PostgreSQL's NUMERIC_MAX_DISPLAY_SCALE). */
+const RESULT_SCALE: i64 = 1000;
+const MAX: i64 = 9223372036854775807;
+const ALL = 18446744073709551615u;
+const B = 1000000000u;
+const E18 = 1000000000000000000u;
+
+/** 10^n for 0 <= n <= 18. */
+export function pow10(n: i64): i64 { let p: i64 = 1; for (const i of range(0, n)) { p = p * 10; } return p; }
+function upow10(n: i64): u64 { let p = 1u; for (const i of range(0, n)) { p = p * 10u; } return p; }
+function mag(c: i64): u64 {
+    if (c < 0) { if (c === -MAX - 1) { return 9223372036854775808u; } return unsigned(-c, 64); }
+    return unsigned(c, 64);
+}
+/** The decimal digits of `u` (1 for 0). */
+function digitsOfU(u: u64): i64 { let n: i64 = 1; let x = u; while (x >= 10u) { x = x / 10u; n += 1; } return n; }
+
+// ---- naturals in base-10^9 limbs, least significant first, no zero limb on top ([] is 0) -----------------------
+
+function lOfU(u: u64): Vec<u64> {
+    if (u === 0u) { return []; }
+    if (u < B) { return [u]; }
+    const q = u / B;
+    if (q < B) { return [u % B, q]; }
+    return [u % B, q % B, q / B];
+}
+/** 10^k. */
+function lPow10(k: i64): Vec<u64> { return lMulPow10([1u], k); }
+/** The value as an u64, or none past it. */
+function lU64(a: Vec<u64>): Option<u64> {
+    if (a.length === 0) { return 0u; }
+    if (a.length === 1) { return a[0]; }
+    if (a.length === 2) { return a[1] * B + a[0]; }
+    if (a.length > 3 || a[2] > 18u) { return undefined; }
+    const top = a[2] * 1000000000000000000u;
+    const rest = a[1] * B + a[0];
+    if (top > ALL - rest) { return undefined; }
+    return top + rest;
+}
+function lDigits(a: Vec<u64>): i64 {
+    if (a.length === 0) { return 0; }
+    return (a.length - 1) * 9 + digitsOfU(a[a.length - 1]);
+}
+function lCmp(a: Vec<u64>, b: Vec<u64>): i64 {
+    if (a.length !== b.length) { if (a.length < b.length) { return -1; } return 1; }
+    let i = a.length - 1;
+    while (i >= 0) {
+        if (a[i] !== b[i]) { if (a[i] < b[i]) { return -1; } return 1; }
+        i -= 1;
+    }
+    return 0;
+}
+function lAdd(a: Vec<u64>, b: Vec<u64>): Vec<u64> {
+    let x = a; let y = b;
+    if (y.length > x.length) { x = b; y = a; }
+    let out: Vec<u64> = [];
+    let carry = 0u;
+    for (const i of range(0, x.length)) {
+        let t = x[i] + carry;
+        if (i < y.length) { t += y[i]; }
+        if (t >= B) { out.push(t - B); carry = 1u; } else { out.push(t); carry = 0u; }
+    }
+    if (carry > 0u) { out.push(carry); }
+    return out;
+}
+/** a - b for a >= b. */
+function lSub(a: Vec<u64>, b: Vec<u64>): Vec<u64> {
+    let out: Vec<u64> = [];
+    let borrow = 0u;
+    for (const i of range(0, a.length)) {
+        let y = borrow;
+        if (i < b.length) { y += b[i]; }
+        if (a[i] >= y) { out.push(a[i] - y); borrow = 0u; } else { out.push(a[i] + B - y); borrow = 1u; }
+    }
+    return trim(out);
+}
+/** a × k + add, for k <= 2^32 and add below 2^63. */
+function lMulSmall(a: Vec<u64>, k: u64, add: u64): Vec<u64> {
+    let out: Vec<u64> = [];
+    let carry = add;
+    for (const x of a) { const t = x * k + carry; out.push(t % B); carry = t / B; }
+    while (carry > 0u) { out.push(carry % B); carry = carry / B; }
+    return trim(out);
+}
+function lMul(a: Vec<u64>, b: Vec<u64>): Vec<u64> {
+    if (a.length === 0 || b.length === 0) { return []; }
+    if (a.length === 1) { return lMulSmall(b, a[0], 0u); }
+    if (b.length === 1) { return lMulSmall(a, b[0], 0u); }
+    if (a.length >= KARATSUBA_LIMBS && b.length >= KARATSUBA_LIMBS) { return lKaratsuba(a, b); }
+    // Products add up without carries, as PostgreSQL's mul_var: 18 rows of them stay below 2^64 over a limb, so
+    // the carries run once every 18 rows, not on each product.
+    let out: Vec<u64> = new Array(a.length + b.length).fill(0u);
+    let rows: i64 = 0;
+    for (const i of range(0, a.length)) {
+        const x = a[i];
+        if (x === 0u) { continue; }
+        for (const j of range(0, b.length)) { out[i + j] += x * b[j]; }
+        rows += 1;
+        if (rows === 18) { carryAll(out); rows = 0; }
+    }
+    carryAll(out);
+    return trim(out);
+}
+/** Operands of at least this many limbs each multiply by three half products (lKaratsuba): variance of two 131072-digit
+ * values took 17 s, most of it rows of limb products in turning the square's binary words into limbs (decOfWords). */
+const KARATSUBA_LIMBS: i64 = 48;
+/** a × b as (a1·X + a0)(b1·X + b0) with X = 10^(9h): a1·b1·X² + ((a1 + a0)(b1 + b0) − a1·b1 − a0·b0)·X + a0·b0. */
+function lKaratsuba(a: Vec<u64>, b: Vec<u64>): Vec<u64> {
+    const h = maxI64(a.length, b.length) / 2;
+    const a0 = trim(a.slice(0, minI64(h, a.length)));
+    let a1: Vec<u64> = [];
+    if (a.length > h) { a1 = a.slice(h, a.length); }
+    const b0 = trim(b.slice(0, minI64(h, b.length)));
+    let b1: Vec<u64> = [];
+    if (b.length > h) { b1 = b.slice(h, b.length); }
+    const low = lMul(a0, b0); const high = lMul(a1, b1);
+    const mid = lSub(lSub(lMul(lAdd(a0, a1), lAdd(b0, b1)), high), low);
+    return lAdd(lAdd(low, lMulPow10(mid, 9 * h)), lMulPow10(high, 18 * h));
+}
+/** Each limb of m below 10^9, its excess carried up; the top limb has room for it. */
+function carryAll(m: mut Vec<u64>): void {
+    let carry = 0u;
+    for (const j of range(0, m.length)) { const t = m[j] + carry; m[j] = t % B; carry = t / B; }
+}
+type LQr = { q: Vec<u64>; r: u64; };
+/** a / d and its remainder, for 0 < d <= 2^32. */
+function lDivSmall(a: Vec<u64>, d: u64): LQr {
+    let q: Vec<u64> = new Array(a.length).fill(0u);
+    let r = 0u;
+    let i = a.length - 1;
+    while (i >= 0) { const t = r * B + a[i]; q[i] = t / d; r = t % d; i -= 1; }
+    return { q: trim(q), r: r };
+}
+type LDiv = { q: Vec<u64>; r: Vec<u64>; };
+/** a / b and its remainder, for b > 0 (Knuth's algorithm D). */
+function lDivide(a: Vec<u64>, b: Vec<u64>): LDiv {
+    if (lCmp(a, b) < 0) { return { q: [], r: a }; }
+    if (b.length === 1) { const d = lDivSmall(a, b[0]); return { q: d.q, r: lOfU(d.r) }; }
+    // Scale both so the divisor's top limb is at least B / 2.
+    const f = B / (b[b.length - 1] + 1u);
+    let u = lMulSmall(a, f, 0u);
+    const v = lMulSmall(b, f, 0u);
+    while (u.length < a.length + 1) { u.push(0u); }
+    const n = v.length;
+    const m = a.length - n;
+    let q: Vec<u64> = new Array(m + 1).fill(0u);
+    const vt = v[n - 1];
+    const vs = v[n - 2];
+    let j = m;
+    while (j >= 0) {
+        const num = u[j + n] * B + u[j + n - 1];
+        let qhat = num / vt;
+        let rhat = num % vt;
+        while (qhat >= B || qhat * vs > rhat * B + u[j + n - 2]) {
+            qhat -= 1u;
+            rhat += vt;
+            if (rhat >= B) { break; }
+        }
+        let borrow: i64 = 0;
+        let carry = 0u;
+        for (const i of range(0, n)) {
+            const p = qhat * v[i] + carry;
+            carry = p / B;
+            let t = i64(u[i + j]) - i64(p % B) - borrow;
+            if (t < 0) { t += 1000000000; borrow = 1; } else { borrow = 0; }
+            u[i + j] = unsigned(t, 64);
+        }
+        let top = i64(u[j + n]) - i64(carry) - borrow;
+        while (top < 0) {
+            qhat -= 1u;
+            let c = 0u;
+            for (const i of range(0, n)) {
+                const t = u[i + j] + v[i] + c;
+                if (t >= B) { u[i + j] = t - B; c = 1u; } else { u[i + j] = t; c = 0u; }
+            }
+            top += i64(c);
+        }
+        u[j + n] = unsigned(top, 64);
+        q[j] = qhat;
+        j -= 1;
+    }
+    return { q: trim(q), r: lDivSmall(trim(u.slice(0, n)), f).q };
+}
+function lMulPow10(a: Vec<u64>, k: i64): Vec<u64> {
+    if (a.length === 0 || k <= 0) { return a; }
+    let x = a;
+    if (k % 9 > 0) { x = lMulSmall(a, upow10(k % 9), 0u); }
+    if (k / 9 === 0) { return x; }
+    const zeros: Vec<u64> = new Array(k / 9).fill(0u);
+    return zeros.concat(x);
+}
+/** a = q × 10^k + r. */
+type LSplit = { q: Vec<u64>; r: Vec<u64>; };
+function lSplit(a: Vec<u64>, k: i64): LSplit {
+    if (k <= 0) { return { q: a, r: [] }; }
+    const w = k / 9;
+    const e = k % 9;
+    if (w >= a.length) { return { q: [], r: a }; }
+    let low = a.slice(0, w);
+    const high = a.slice(w, a.length);
+    if (e === 0) { return { q: high, r: trim(low) }; }
+    const d = lDivSmall(high, upow10(e));
+    low.push(d.r);
+    return { q: d.q, r: trim(low) };
+}
+/** a / 10^k rounded half away from zero. */
+function lRound(a: Vec<u64>, k: i64): Vec<u64> {
+    if (k <= 0) { return a; }
+    const p = lSplit(a, k);
+    // The dropped part is a half or more when its digit k - 1 is 5 or more.
+    const d = lSplit(p.r, k - 1).q;
+    if (d.length > 0 && d[0] >= 5u) { return lAdd(p.q, [1u]); }
+    return p.q;
+}
+function lTrailingZeros(a: Vec<u64>): i64 {
+    let n: i64 = 0;
+    for (const x of a) {
+        if (x === 0u) { n += 9; continue; }
+        let y = x;
+        while (y % 10u === 0u) { y = y / 10u; n += 1; }
+        return n;
+    }
+    return n;
+}
+function lText(a: Vec<u64>): string {
+    if (a.length === 0) { return "0"; }
+    let parts: Vec<string> = [`${a[a.length - 1]}`];
+    let i = a.length - 2;
+    while (i >= 0) { parts.push(`${a[i]}`.padStart(9, "0")); i -= 1; }
+    return parts.join("");
+}
+/** The first k <= 18 digits of a nonzero natural, with zeros past its last digit. */
+function leadDigits(m: Vec<u64>, k: i64): i64 {
+    if (m.length === 0) { return 0; }
+    let u = m[m.length - 1];
+    let du = digitsOfU(u);
+    if (m.length >= 2) { u = u * B + m[m.length - 2]; du += 9; }
+    if (du >= k) { return i64(u / upow10(du - k)); }
+    return i64(u * upow10(k - du));
+}
+/** The integer square root, by Newton's steps down from a power of ten above it. */
+function lIsqrt(n: Vec<u64>): Vec<u64> {
+    if (n.length === 0) { return n; }
+    let x = lPow10((lDigits(n) + 1) / 2);
+    while (true) {
+        const y = lDivSmall(lAdd(x, lDivide(n, x).q), 2u).q;
+        if (lCmp(y, x) >= 0) { return x; }
+        x = y;
+    }
+}
+function lShl(a: Vec<u64>, k: i64): Vec<u64> {
+    let x = a;
+    let left = k;
+    while (left > 0) { const c = minI64(left, 29); x = lMulSmall(x, 1u << unsigned(c, 64), 0u); left -= c; }
+    return x;
+}
+/** a >> k, and whether a one bit was shifted out. */
+type LShift = { q: Vec<u64>; sticky: bool; };
+function lShr(a: Vec<u64>, k: i64): LShift {
+    let x = a;
+    let left = k;
+    let sticky = false;
+    while (left > 0 && x.length > 0) {
+        const c = minI64(left, 29);
+        const d = lDivSmall(x, 1u << unsigned(c, 64));
+        if (d.r !== 0u) { sticky = true; }
+        x = d.q;
+        left -= c;
+    }
+    return { q: x, sticky: sticky };
+}
+
+// ---- values ------------------------------------------------------------------------------------------------------
+
+/** A coefficient that fits an i64 at scale `s`. */
+export function decOf(c: i64, s: i64): Dec { return { kind: "narrow", c, s }; }
+/** The decimal of the integer X. */
+export function decOfInt(x: i64): Dec { return decOf(x, 0); }
+/** Whether the coefficient is `c` alone. */
+export function narrow(d: Dec): bool { return d.kind === "narrow"; }
+/** Whether D is below zero. */
+export function decNegative(d: Dec): bool { if (d.kind === "narrow") { return d.c < 0; } return (d.m[0] & 1u) === 1u; }
+/** Whether D is zero. */
+export function decZero(d: Dec): bool { return d.kind === "narrow" && d.c === 0; }
+/** The scale. */
+export function decScale(d: Dec): i64 { if (d.kind === "narrow") { return d.s; } return signed(d.m[0], 64) >> 1; }
+/** The coefficient of a narrow value; the sign (1 or -1) of a wide one. */
+export function decCoef(d: Dec): i64 {
+    if (d.kind === "narrow") { return d.c; }
+    if ((d.m[0] & 1u) === 1u) { return -1; }
+    return 1;
+}
+/** The same coefficient at scale `s`: d × 10^(scale - s). */
+export function decShift(d: Dec, s: i64): Dec {
+    if (d.kind === "narrow") { return decOf(d.c, s); }
+    return decRaw(decNegative(d), limbsOf(d), s);
+}
+/** |C| of a wide value. */
+function limbsOf(d: Dec): Vec<u64> { if (d.kind === "wide") { return d.m.slice(1, d.m.length); } return []; }
+/** |C|. */
+function magL(d: Dec): Vec<u64> { if (d.kind === "narrow") { return lOfU(mag(d.c)); } return d.m.slice(1, d.m.length); }
+/** A sign and magnitude at scale `s`, past the limits too (what `cut` may reach). */
+function decRaw(neg: bool, m0: Vec<u64>, s: i64): Dec {
+    const m = trim(m0);
+    if (m.length <= 3) {
+        const u = lU64(m);
+        if (u !== undefined) {
+            if (u <= 9223372036854775807u) { let c = u.signed(64); if (neg) { c = -c; } return decOf(c, s); }
+            if (neg && u === 9223372036854775808u) { return decOf(-MAX - 1, s); }
+        }
+    }
+    // A wide value: its scale and sign in the first word (2s + 1 when negative), then |C|.
+    let head = unsigned(s, 64) << 1u;
+    if (neg) { head = head | 1u; }
+    let words: Vec<u64> = [head];
+    words += m;
+    return { kind: "wide", m: words };
+}
+/** Whether a value is within NUMERIC's limits: scale 16383 and 131072 digits before the point. */
+export function decWithin(d: Dec): bool {
+    const s = decScale(d);
+    return s <= DEC_MAX_SCALE && (narrow(d) || lDigits(limbsOf(d)) - s <= DEC_MAX_WHOLE);
+}
+/** A sign and magnitude at scale `s`, or none past the limits (decWithin). */
+function decOfL(neg: bool, m: Vec<u64>, s: i64): Option<Dec> {
+    if (s < 0 || s > DEC_MAX_SCALE) { return undefined; }
+    const d = decRaw(neg, m, s);
+    if (!decWithin(d)) { return undefined; }
+    return d;
+}
+function decOfU(neg: bool, u: u64, s: i64): Dec { return decRaw(neg, lOfU(u), s); }
+/** Significant digits of the coefficient: what DECIMAL(p, s) checks against p. */
+export function precisionOf(d: Dec): i64 {
+    if (narrow(d)) { return digitsOfU(mag(decCoef(d))); }
+    return lDigits(limbsOf(d));
+}
+/** The power of ten of the leading digit of a nonzero value. */
+function exponentOf(d: Dec): i64 { return precisionOf(d) - 1 - decScale(d); }
+
+/** The coefficient as 64-bit two's complement words, the least significant first: one word when it fits an i64. */
+export function decWords(d: Dec): Vec<i64> {
+    if (narrow(d)) { return [decCoef(d)]; }
+    // |C| in 64-bit words: the words so far times 10^18 plus the next two limbs, in place (a 131072-digit value took
+    // seconds with a new vector for each 32-bit piece).
+    const m = limbsOf(d);
+    let words: Vec<u64> = new Array(m.length * 30 / 64 + 3).fill(0u);
+    let used: i64 = 0;
+    let at = m.length - 1;
+    if (m.length % 2 === 1) { words[0] = m[at]; used = 1; at -= 1; }
+    while (at >= 1) {
+        let carry = m[at] * B + m[at - 1];
+        for (const j of range(0, used)) {
+            const lo = words[j].wrappingMul(E18);
+            const t = lo.wrappingAdd(carry);
+            carry = words[j].mulHigh(E18);
+            if (t < lo) { carry += 1u; }
+            words[j] = t;
+        }
+        if (carry > 0u) { words[used] = carry; used += 1; }
+        at -= 2;
+    }
+    if (words[used - 1] >= 9223372036854775808u) { used += 1; }
+    words = words.slice(0, used);
+    if (decNegative(d)) {
+        let carry = 1u;
+        for (const i of range(0, words.length)) {
+            const t = (words[i] ^ ALL).wrappingAdd(carry);
+            if (carry === 1u && t !== 0u) { carry = 0u; }
+            words[i] = t;
+        }
+    }
+    // Drop a top word that only repeats the sign of the word below it.
+    let n = words.length;
+    while (n > 1) {
+        const top = words[n - 1];
+        const below = words[n - 2] >> 63u;
+        if ((top === 0u && below === 0u) || (top === ALL && below === 1u)) { n -= 1; } else { break; }
+    }
+    let out: Vec<i64> = [];
+    for (const i of range(0, n)) { out.push(signed(words[i], 64)); }
+    return out;
+}
+/** The value of two's complement words (decWords) at scale `s`. */
+export function decOfWords(w: Vec<i64>, s: i64): Dec {
+    if (w.length === 1) { return decOf(w[0], s); }
+    const neg = w[w.length - 1] < 0;
+    let words: Vec<u64> = [];
+    for (const x of w) { words.push(unsigned(x, 64)); }
+    if (neg) {
+        let carry = 1u;
+        for (const i of range(0, words.length)) {
+            const t = (words[i] ^ ALL).wrappingAdd(carry);
+            if (carry === 1u && t !== 0u) { carry = 0u; }
+            words[i] = t;
+        }
+    }
+    // 2^(64 · 2^i) in limbs, for the halves of wordLimbs.
+    let powers: Vec<Vec<u64>> = [[709551616u, 446744073u, 18u]];
+    while (powers.length < 64 && (1 << powers.length) < words.length) {
+        const p = powers[powers.length - 1];
+        powers.push(lMul(p, p));
+    }
+    return decRaw(neg, wordLimbs(words, 0, words.length, powers), s);
+}
+/** Words lo..hi in base-10^9 limbs: the top part times 2^(64·k) plus the low part of k = 2^i words, so the work is
+ * the multiplies (lMul), not one quotient by 10^9 per limb and 32 bits (half a second at 131072 digits). */
+function wordLimbs(words: Vec<u64>, lo: i64, hi: i64, powers: Vec<Vec<u64>>): Vec<u64> {
+    if (hi - lo <= 32) {
+        let m: Vec<u64> = new Array((hi - lo) * 64 / 29 + 3).fill(0u);
+        let used: i64 = 0;
+        let at = hi - 1;
+        while (at >= lo) {
+            used = shiftIn(m, used, words[at] >> 32u);
+            used = shiftIn(m, used, words[at] & 4294967295u);
+            at -= 1;
+        }
+        return trim(m.slice(0, used));
+    }
+    let i: i64 = 0;
+    while ((2 << i) < hi - lo) { i += 1; }
+    const mid = lo + (1 << i);
+    return lAdd(lMul(wordLimbs(words, mid, hi, powers), powers[i]), wordLimbs(words, lo, mid, powers));
+}
+/** The first `used` limbs of m times 2^32 plus `bits`, in place; the limbs then used. A quotient by 10^9 is a
+ * multiply by its reciprocal, low by at most 1, and one correction: a division per limb made a 131072-digit value
+ * take most of a second. */
+function shiftIn(m: mut Vec<u64>, used: i64, bits: u64): i64 {
+    let carry = bits;
+    let n = used;
+    for (const j of range(0, used)) {
+        const t = m[j] * 4294967296u + carry;
+        let q = t.mulHigh(4951760157141521099u) >> 28u;
+        let r = t - q * B;
+        if (r >= B) { q += 1u; r -= B; }
+        m[j] = r; carry = q;
+    }
+    while (carry > 0u) { m[n] = carry % B; carry = carry / B; n += 1; }
+    return n;
+}
+
+// ---- text --------------------------------------------------------------------------------------------------------
+
+/** What a text spells as a decimal: a value, not a number, or a number past the limits. */
+export type DecRead = | { kind: "ok"; value: Dec; } | { kind: "invalid"; } | { kind: "overflow"; };
+/** The decimal a text spells, as PostgreSQL's numeric_in: [+-]digits[.digits][e[+-]digits], surrounding spaces
+ * allowed. Every digit stays; the scale is the digits after the point less the exponent, at least 0. */
+export function readDecimal(text: string): DecRead {
+    const d = utf8(text.trim());
+    let i: i64 = 0;
+    let neg = false;
+    if (i < d.length && (d[i] === 45u || d[i] === 43u)) { neg = d[i] === 45u; i += 1; }
+    let digits: Vec<u64> = [];
+    let m = 0u;
+    let frac: i64 = 0;
+    let any = false;
+    let point = false;
+    while (i < d.length) {
+        const ch = d[i];
+        if (ch === 46u && !point) { point = true; i += 1; continue; }
+        if (ch < 48u || ch > 57u) { break; }
+        any = true;
+        if (point) { frac += 1; }
+        const v = ch - 48u;
+        if (digits.length > 0 || v !== 0u) {
+            digits.push(v);
+            if (digits.length <= 18) { m = m * 10u + v; }
+        }
+        i += 1;
+    }
+    if (!any) { return { kind: "invalid" }; }
+    let e: i64 = 0;
+    if (i < d.length && (d[i] === 101u || d[i] === 69u)) {
+        i += 1;
+        let eneg = false;
+        if (i < d.length && (d[i] === 45u || d[i] === 43u)) { eneg = d[i] === 45u; i += 1; }
+        if (i >= d.length || d[i] < 48u || d[i] > 57u) { return { kind: "invalid" }; }
+        while (i < d.length && asciiDigit(d[i])) {
+            e = e * 10 + i64(d[i] - 48u);
+            if (e > 1073741823) { return { kind: "overflow" }; }
+            i += 1;
+        }
+        if (eneg) { e = -e; }
+    }
+    if (i !== d.length) { return { kind: "invalid" }; }
+    let s = frac - e;
+    if (digits.length === 0) {
+        if (s < 0) { s = 0; }
+        if (s > DEC_MAX_SCALE) { return { kind: "overflow" }; }
+        return { kind: "ok", value: decOf(0, s) };
+    }
+    if (s > DEC_MAX_SCALE || digits.length - s > DEC_MAX_WHOLE) { return { kind: "overflow" }; }
+    if (digits.length <= 18 && s >= 0) {
+        let c = signed(m, 64);
+        if (neg) { c = -c; }
+        return { kind: "ok", value: decOf(c, s) };
+    }
+    // Nine digits a limb, from the last one.
+    let limbs: Vec<u64> = [];
+    let end = digits.length;
+    while (end > 0) {
+        const start = maxI64(end - 9, 0);
+        let v = 0u;
+        for (const k of range(start, end)) { v = v * 10u + digits[k]; }
+        limbs.push(v);
+        end = start;
+    }
+    if (s < 0) { return { kind: "ok", value: decRaw(neg, lMulPow10(trim(limbs), -s), 0) }; }
+    return { kind: "ok", value: decRaw(neg, limbs, s) };
+}
+/** readDecimal's value, or none for a text that is not a number or a number past the limits. */
+export function parseDecimal(text: string): Option<Dec> {
+    const matched = readDecimal(text);
+    switch (matched.kind) {
+        case "ok": { const v = matched.value; return v; }
+        case "invalid": { return undefined; }
+        case "overflow": { return undefined; }
+    }
+}
+/** The decimal of a float at its shortest exact digits, then rounded to `scale` (-1: as many as those digits have);
+ * none for NaN, infinities and what does not fit. */
+export function decOfFloat(f: f64, scale: i64): Option<Dec> {
+    if (f !== f || f === 1.0 / 0.0 || f === -1.0 / 0.0) { return undefined; }
+    // The fewest fractional digits K whose decimal rounds back to F is the shortest text of F, when 10^-K is wider
+    // than F's step: a bound amount (12.34) needs no text.
+    let u = 1.0;
+    for (const k of range(0, 7)) {
+        const m = round(f * u);
+        if (abs(m) < 1000000000000000.0 && m / u === f) {
+            const d = decOf(i64(m), k);
+            if (scale < 0) { return trimmed(d); }
+            return rescale(d, scale);
+        }
+        u = u * 10.0;
+    }
+    const d = parseDecimal(`${f}`);
+    if (d !== undefined) { if (scale < 0) { return trimmed(d); } return rescale(d, scale); } else { return undefined; }
+}
+/** The decimal as text at its scale: -12.340, 0.05, 7. */
+export function decText(d: Dec): string {
+    let digits = "";
+    if (narrow(d)) { digits = `${mag(decCoef(d))}`; } else { digits = lText(limbsOf(d)); }
+    if (decScale(d) > 0) {
+        if (digits.byteLength <= decScale(d)) { digits = digits.padStart(decScale(d) + 1, "0"); }
+        digits = `${digits.byteSlice(0, digits.byteLength - decScale(d))}.${digits.byteSlice(digits.byteLength - decScale(d), digits.byteLength)}`;
+    }
+    if (decNegative(d)) { return `-${digits}`; }
+    return digits;
+}
+/** Writes the decimal as a JSON string of its exact text (decText), as typed.giz writeJsonValue does: a browser's
+ * JSON.parse never rounds it. */
+export function Dec.writeJson(self: Dec, out: mut bytes): void { Json.writeString(out, decText(self)); }
+/** Reads a decimal from a JSON string of its text, or from a JSON number. */
+export function Dec.readJson(self: mut Dec, json: Json.Json): void throws Json.JsonError {
+    let text = "";
+    switch (json.kind) {
+        case "string": { const s = json.value; text = s; break; }
+        case "number": { const n = json.value; text = `${n}`; break; }
+        case "null": { break; }
+        case "boolean": { break; }
+        case "array": { break; }
+        case "object": { break; }
+    }
+    const d = parseDecimal(text);
+    if (d === undefined) { throw { offset: 0, message: "expected a decimal" }; }
+    self = d;
+}
+/** The same value without trailing fractional zeros (2.50 → 2.5, 3.00 → 3). */
+export function trimmed(d: Dec): Dec {
+    if (narrow(d)) {
+        let c = decCoef(d);
+        let s = decScale(d);
+        while (s > 0 && c % 10 === 0) { c = c / 10; s -= 1; }
+        return decOf(c, s);
+    }
+    const k = minI64(lTrailingZeros(limbsOf(d)), decScale(d));
+    if (k === 0) { return d; }
+    return decRaw(decNegative(d), lSplit(limbsOf(d), k).q, decScale(d) - k);
+}
+/** The nearest f64 (correctly rounded, through the digits); ±infinity past the f64 range. */
+export function decFloat(d: Dec): f64 {
+    if (narrow(d)) {
+        if (decScale(d) === 0) { return f64(decCoef(d)); }
+        // Both are exact f64s, and one division rounds once.
+        if (decScale(d) <= 22 && mag(decCoef(d)) <= 9007199254740992u) { return f64(decCoef(d)) / unitOf(decScale(d)); }
+        if (decZero(d)) { return 0.0; }
+    }
+    if (exponentOf(d) > 309) { if (decNegative(d)) { return -1.0 / 0.0; } return 1.0 / 0.0; }
+    let digits = "";
+    if (narrow(d)) { digits = `${mag(decCoef(d))}`; } else { digits = lText(limbsOf(d)); }
+    let t = `${digits}e-${decScale(d)}`;
+    if (decNegative(d)) { t = `-${t}`; }
+    return parseF64(t) ?? 0.0;
+}
+/** A float estimate of log10 |d| for d nonzero, from its leading digits: any size. */
+function log10Of(d: Dec): f64 {
+    const m = magL(d);
+    const k = minI64(lDigits(m), 18);
+    return log10(f64(leadDigits(m, k))) + f64(lDigits(m) - k - decScale(d));
+}
+
+// ---- scale -------------------------------------------------------------------------------------------------------
+
+/** The value at scale `s` (0..16383): more digits are exact, fewer round half away from zero; none on overflow. */
+export function rescale(d: Dec, s: i64): Option<Dec> {
+    if (s === decScale(d)) { return d; }
+    if (s < 0 || s > DEC_MAX_SCALE) { return undefined; }
+    if (decZero(d)) { return decOf(0, s); }
+    if (narrow(d)) {
+        if (s > decScale(d) && s - decScale(d) <= 18) {
+            const p = pow10(s - decScale(d));
+            if (mag(decCoef(d)) <= unsigned(MAX / p, 64)) { return decOf(decCoef(d) * p, s); }
+        }
+        if (s < decScale(d) && decScale(d) - s <= 18) {
+            const p = pow10(decScale(d) - s);
+            let q = decCoef(d) / p;
+            const r = decCoef(d) % p;
+            if (r >= 0 && 2 * r >= p) { q += 1; }
+            if (r < 0 && -2 * r >= p) { q -= 1; }
+            return decOf(q, s);
+        }
+    }
+    const neg = decNegative(d);
+    if (s > decScale(d)) { return decOfL(neg, lMulPow10(magL(d), s - decScale(d)), s); }
+    return decOfL(neg, lRound(magL(d), decScale(d) - s), s);
+}
+/** Toward zero at scale `s` (s <= decScale(d)), or toward -∞ (`floor`) or +∞ (`ceil`). */
+export function cut(d: Dec, s: i64, mode: string): Dec {
+    if (s >= decScale(d)) { return d; }
+    if (narrow(d) && decScale(d) - s <= 18) {
+        const p = pow10(decScale(d) - s);
+        let q = decCoef(d) / p;
+        const r = decCoef(d) % p;
+        if (r !== 0 && mode === "floor" && decCoef(d) < 0) { q -= 1; }
+        if (r !== 0 && mode === "ceil" && decCoef(d) > 0) { q += 1; }
+        return decOf(q, s);
+    }
+    const neg = decNegative(d);
+    const x = lSplit(magL(d), decScale(d) - s);
+    let q = x.q;
+    if (x.r.length > 0 && ((mode === "floor" && neg) || (mode === "ceil" && !neg))) { q = lAdd(q, [1u]); }
+    return decRaw(neg, q, s);
+}
+/** PostgreSQL's round(d, scale): half away from zero at `scale`; a negative scale rounds to a multiple of 10^-scale
+ * at scale 0. None on overflow. */
+export function decRound(d: Dec, scale: i64): Option<Dec> {
+    const sc = minI64(maxI64(scale, -DEC_MAX_WHOLE - 1), DEC_MAX_SCALE);
+    if (sc >= 0) { return rescale(d, sc); }
+    const q = lRound(magL(d), decScale(d) - sc);
+    if (q.length === 0) { return decOf(0, 0); }
+    return decOfL(decNegative(d), lMulPow10(q, -sc), 0);
+}
+/** PostgreSQL's trunc(d, scale): toward zero at `scale`; a negative scale truncates to a multiple of 10^-scale at
+ * scale 0. */
+export function decTrunc(d: Dec, scale: i64): Option<Dec> {
+    const sc = minI64(maxI64(scale, -DEC_MAX_WHOLE), DEC_MAX_SCALE);
+    if (sc >= decScale(d)) { return rescale(d, sc); }
+    if (sc >= 0) { return cut(d, sc, "trunc"); }
+    const q = lSplit(magL(d), decScale(d) - sc).q;
+    if (q.length === 0) { return decOf(0, 0); }
+    return decOfL(decNegative(d), lMulPow10(q, -sc), 0);
+}
+/** Whether the value is in DECIMAL(p, s) once at scale s: at most p - s integer digits. */
+export function fitsPrecision(d: Dec, p: i64): bool { return decZero(d) || precisionOf(d) <= p; }
+
+// ---- arithmetic --------------------------------------------------------------------------------------------------
+
+/** c × 10^k when it fits an i64 (k <= 18). */
+function upI64(c: i64, k: i64): Option<i64> {
+    if (k === 0) { return c; }
+    const p = pow10(k);
+    if (c > MAX / p || c < -(MAX / p)) { return undefined; }
+    return c * p;
+}
+/** Both magnitudes at the larger scale, exactly. */
+type Pair = { a: Vec<u64>; b: Vec<u64>; s: i64; };
+function aligned(x: Dec, y: Dec): Pair {
+    const s = maxI64(decScale(x), decScale(y));
+    return { a: lMulPow10(magL(x), s - decScale(x)), b: lMulPow10(magL(y), s - decScale(y)), s: s };
+}
+function rawSum(nx: bool, a: Vec<u64>, ny: bool, b: Vec<u64>, s: i64): Dec {
+    if (nx === ny) { return decRaw(nx, lAdd(a, b), s); }
+    if (lCmp(a, b) >= 0) { return decRaw(nx, lSub(a, b), s); }
+    return decRaw(ny, lSub(b, a), s);
+}
+function signedSum(nx: bool, a: Vec<u64>, ny: bool, b: Vec<u64>, s: i64): Option<Dec> {
+    const d = rawSum(nx, a, ny, b, s);
+    if (!decWithin(d)) { return undefined; }
+    return d;
+}
+/** The exact sum past the limits too: a running total that PostgreSQL checks only at its end (decWithin). */
+export function decSum(x: Dec, y: Dec): Dec {
+    if (narrow(x) && narrow(y)) { const r = decAdd(x, y);
+        if (r !== undefined) { return r; } }
+    const p = aligned(x, y);
+    return rawSum(decNegative(x), p.a, decNegative(y), p.b, p.s);
+}
+/** x - y, exact past the limits too (decSum). */
+export function decDifference(x: Dec, y: Dec): Dec {
+    const p = aligned(x, y);
+    return rawSum(decNegative(x), p.a, !decNegative(y), p.b, p.s);
+}
+/** The exact sum; none past the limits. */
+export function decAdd(x: Dec, y: Dec): Option<Dec> {
+    if (narrow(x) && narrow(y)) {
+        let a = decCoef(x);
+        let b = decCoef(y);
+        let s = decScale(x);
+        let fits = true;
+        if (decScale(x) < decScale(y) && decScale(y) - decScale(x) <= 18) {
+            const v2 = upI64(a, decScale(y) - decScale(x));
+            if (v2 !== undefined) { a = v2; s = decScale(y); } else { fits = false; }
+        } else if (decScale(y) < decScale(x) && decScale(x) - decScale(y) <= 18) {
+            const v3 = upI64(b, decScale(x) - decScale(y));
+            if (v3 !== undefined) { b = v3; } else { fits = false; }
+        } else if (decScale(x) !== decScale(y)) { fits = false; }
+        if (fits && !((b > 0 && a > MAX - b) || (b < 0 && a < -MAX - 1 - b))) { return decOf(a + b, s); }
+    }
+    const p = aligned(x, y);
+    return signedSum(decNegative(x), p.a, decNegative(y), p.b, p.s);
+}
+/** -X, or none when it does not fit. */
+export function decNeg(x: Dec): Option<Dec> {
+    if (narrow(x) && decCoef(x) !== -MAX - 1) { return decOf(-decCoef(x), decScale(x)); }
+    return decOfL(!decNegative(x), magL(x), decScale(x));
+}
+/** X - Y, or none when it does not fit. */
+export function decSub(x: Dec, y: Dec): Option<Dec> {
+    if (narrow(y) && decCoef(y) !== -MAX - 1) { return decAdd(x, decOf(-decCoef(y), decScale(y))); }
+    const p = aligned(x, y);
+    return signedSum(decNegative(x), p.a, !decNegative(y), p.b, p.s);
+}
+/** The exact product at scale decScale(x) + decScale(y), rounded half away at scale 16383 past it (as PostgreSQL's numeric_mul);
+ * none past the limits. */
+export function decMul(x: Dec, y: Dec): Option<Dec> {
+    const p = decProduct(x, y);
+    const s = decScale(p);
+    if (s > DEC_MAX_SCALE) { return decOfL(decNegative(p), lRound(magL(p), s - DEC_MAX_SCALE), DEC_MAX_SCALE); }
+    if (!decWithin(p)) { return undefined; }
+    return p;
+}
+/** The exact product at scale decScale(x) + decScale(y), past the limits too: a square inside variance, which
+ * PostgreSQL keeps whole (decSum). */
+export function decProduct(x: Dec, y: Dec): Dec {
+    const neg = decNegative(x) !== decNegative(y);
+    const s = decScale(x) + decScale(y);
+    if (narrow(x) && narrow(y)) {
+        const a = mag(decCoef(x));
+        const b = mag(decCoef(y));
+        const hi = a.mulHigh(b);
+        const lo = a.wrappingMul(b);
+        if (hi === 0u && lo <= 9223372036854775807u) {
+            let c = signed(lo, 64);
+            if (neg) { c = -c; }
+            return decOf(c, s);
+        }
+    }
+    return decRaw(neg, lMul(magL(x), magL(y)), s);
+}
+/** The base-10000 weight and first digit group of a value (0 and 0 for zero), as PostgreSQL's NUMERIC stores it. */
+function weightOf(d: Dec): i64 { if (decZero(d)) { return 0; } return floorDiv4(exponentOf(d)); }
+function floorDiv4(e: i64): i64 { if (e >= 0) { return e / 4; } return -((-e + 3) / 4); }
+/** The first k base-10000 digit groups (at most 4) of a nonzero value and the power of ten of the last one's units,
+ * k limited to the groups the value has: what PostgreSQL's estimates read. */
+type Groups = { lead: i64; p: i64; };
+function groupsOf(d: Dec, k: i64): Groups {
+    const m = magL(d);
+    const e = exponentOf(d);
+    const w = floorDiv4(e);
+    // The lowest nonzero digit's power of ten, and its group.
+    const low = lTrailingZeros(m) - decScale(d);
+    const n = minI64(k, w - floorDiv4(low) + 1);
+    const lead = e - 4 * w + 1 + 4 * (n - 1);
+    return { lead: leadDigits(m, lead), p: (w - n + 1) * 4 };
+}
+/** PostgreSQL's select_div_scale: 16 significant digits for the quotient, at least both scales, at most 1000. */
+function divScale(x: Dec, y: Dec): i64 {
+    let qweight = weightOf(x) - weightOf(y);
+    let fx: i64 = 0;
+    if (!decZero(x)) { fx = groupsOf(x, 1).lead; }
+    let fy: i64 = 0;
+    if (!decZero(y)) { fy = groupsOf(y, 1).lead; }
+    if (fx <= fy) { qweight -= 1; }
+    return resultScale(16 - qweight * 4, maxI64(decScale(x), decScale(y)));
+}
+/** A result scale: `rs`, at least `least` and 0, at most 1000. */
+function resultScale(rs: i64, least: i64): i64 { return minI64(maxI64(maxI64(rs, least), 0), RESULT_SCALE); }
+/** x / y rounded half away at scale `rs`; none on overflow. y is not zero. */
+function divAt(x: Dec, y: Dec, rs: i64): Option<Dec> {
+    const neg = decNegative(x) !== decNegative(y);
+    const k = rs - decScale(x) + decScale(y);
+    if (narrow(x) && narrow(y) && k >= 0 && k <= 19) {
+        // Within 128 bits by a 64-bit divisor, with a quotient below 2^64.
+        const n = mul128(mag(decCoef(x)), upow10(k));
+        const dv = mag(decCoef(y));
+        if (n.hi < dv) {
+            const r = div128(n, dv);
+            let q = r.q.lo;
+            if (r.r >= dv - r.r) {
+                if (q === ALL) { return decOfL(neg, lAdd(lOfU(q), [1u]), rs); }
+                q += 1u;
+            }
+            return decOfU(neg, q, rs);
+        }
+    }
+    const num = lMulPow10(magL(x), maxI64(k, 0));
+    const den = lMulPow10(magL(y), maxI64(-k, 0));
+    const r = lDivide(num, den);
+    let q = r.q;
+    if (lCmp(lMulSmall(r.r, 2u, 0u), den) >= 0) { q = lAdd(q, [1u]); }
+    return decOfL(neg, q, rs);
+}
+/** x / y as PostgreSQL's numeric division: at its select_div_scale, rounded half away. None for a zero divisor (the
+ * caller reports it) and on overflow. */
+export function decDiv(x: Dec, y: Dec): Option<Dec> {
+    if (decZero(y)) { return undefined; }
+    const rs = divScale(x, y);
+    if (decZero(x)) { return decOf(0, rs); }
+    return divAt(x, y, rs);
+}
+/** trunc(x / y) exactly, at scale 0 (PostgreSQL's div). None for a zero divisor and on overflow. */
+export function decDivTrunc(x: Dec, y: Dec): Option<Dec> {
+    if (decZero(y)) { return undefined; }
+    const q = lDivide(lMulPow10(magL(x), decScale(y)), lMulPow10(magL(y), decScale(x))).q;
+    return decOfL(decNegative(x) !== decNegative(y), q, 0);
+}
+/** x - y × trunc(x / y): the sign of x, as SQL's % and MOD, at the larger scale. None for a zero divisor. */
+export function decMod(x: Dec, y: Dec): Option<Dec> {
+    if (decZero(y)) { return undefined; }
+    if (decScale(x) === decScale(y) && narrow(x) && narrow(y) && decCoef(y) !== -1) {
+        return decOf(decCoef(x) % decCoef(y), decScale(x));
+    }
+    const p = aligned(x, y);
+    return decOfL(decNegative(x), lDivide(p.a, p.b).r, p.s);
+}
+
+// ---- 128-bit helpers for the narrow paths ----------------------------------------------------------------------
+
+type U128 = { hi: u64; lo: u64; };
+function mul128(a: u64, b: u64): U128 { return { hi: a.mulHigh(b), lo: a.wrappingMul(b) }; }
+function shl1(x: u64): u64 { return x.wrappingMul(2u); }
+type QR = { q: U128; r: u64; };
+/** (hi, lo) / d with its remainder; d > 0. */
+function div128(n: U128, d: u64): QR {
+    const qhi = n.hi / d;
+    let r = n.hi % d;
+    let lo = n.lo;
+    let q = 0u;
+    for (const i of range(0, 64)) {
+        const carry = r >> 63u;
+        r = shl1(r) | (lo >> 63u);
+        lo = shl1(lo);
+        q = shl1(q);
+        if (carry === 1u || r >= d) { r = r.wrappingSub(d); q = q | 1u; }
+    }
+    return { q: { hi: qhi, lo: q }, r: r };
+}
+/** A natural below 2^128 as 128 bits. */
+function lU128(a: Vec<u64>): U128 {
+    let hi = 0u;
+    let lo = 0u;
+    let i = a.length - 1;
+    while (i >= 0) {
+        const low = lo.wrappingMul(B);
+        hi = hi.wrappingMul(B).wrappingAdd(lo.mulHigh(B));
+        lo = low.wrappingAdd(a[i]);
+        if (lo < low) { hi = hi.wrappingAdd(1u); }
+        i -= 1;
+    }
+    return { hi: hi, lo: lo };
+}
+
+// ---- Oracle's NUMBER ---------------------------------------------------------------------------------------------
+
+/** The digits and the scale Oracle's NUMBER holds at most: a dialect rule, not a property of Dec. */
+const NUMBER_DIGITS: i64 = 40;
+const NUMBER_SCALE: i64 = 130;
+/** An exact result as Oracle's NUMBER holds it: 20 base-100 digits from its first nonzero one, rounded half away
+ * from zero, with no trailing zeros (1/3 is 0.33…3 with 40 threes, 2/3 × 100 is 66.66…67 with 38 fraction digits);
+ * past scale 130 or 40 digits it gives up fractional digits; none past 40 integer digits. */
+function numberFit(neg: bool, m0: Vec<u64>, s0: i64): Option<Dec> {
+    let x = trim(m0);
+    let s = s0;
+    if (x.length === 0) { return decOf(0, 0); }
+    // The first digit is at 10^w, in base-100 digit g = floor(w / 2); digits g down to g - 19 stay: scale 38 - 2g.
+    const w = lDigits(x) - 1 - s;
+    let g = w / 2;
+    if (w < 0) { g = -((1 - w) / 2); }
+    const keep = 38 - 2 * g;
+    if (s > keep) { x = lRound(x, s - keep); s = keep; }
+    if (s < 0) { x = lMulPow10(x, -s); s = 0; }
+    const tz = minI64(lTrailingZeros(x), s);
+    x = lSplit(x, tz).q;
+    s -= tz;
+    if (s > NUMBER_SCALE) { x = lRound(x, s - NUMBER_SCALE); s = NUMBER_SCALE; }
+    let digits = lDigits(x);
+    while (digits > NUMBER_DIGITS) {
+        if (s === 0) { return undefined; }
+        const k = minI64(digits - NUMBER_DIGITS, s);
+        x = lRound(x, k);
+        s -= k;
+        digits = lDigits(x);
+    }
+    return decOfL(neg, x, s);
+}
+/** A value as Oracle's NUMBER holds it (a literal or an input): numberFit. */
+function decNumber(d: Dec): Option<Dec> {
+    if (narrow(d) && decScale(d) <= NUMBER_SCALE) { return trimmed(d); }
+    return numberFit(decNegative(d), magL(d), decScale(d));
+}
+/** x op y (+ - * / %) as Oracle's NUMBER computes it: the exact result, or a quotient of 41 significant digits (one
+ * past what NUMBER keeps, so its rounding is the exact quotient's), then numberFit. None for a zero divisor and on
+ * overflow. */
+export function numberArith(op: string, x: Dec, y: Dec): Option<Dec> {
+    if (op === "/") {
+        if (decZero(y)) { return undefined; }
+        if (decZero(x)) { return decOf(0, 0); }
+        const mx = magL(x);
+        const my = magL(y);
+        const k = maxI64(41 - lDigits(mx) + lDigits(my), 0);
+        return numberFit(
+            decNegative(x) !== decNegative(y), lDivide(lMulPow10(mx, k), my).q, decScale(x) - decScale(y) + k
+        );
+    }
+    let r: Option<Dec> = undefined;
+    if (op === "+") { r = decAdd(x, y); }
+    else if (op === "-") { r = decSub(x, y); }
+    else if (op === "*") { r = decMul(x, y); }
+    else if (op === "%") { r = decMod(x, y); }
+    const d = r;
+    if (d !== undefined) { return decNumber(d); } else { return undefined; }
+}
+
+// ---- comparison --------------------------------------------------------------------------------------------------
+
+/** The sign of |x| - |y| from their leading digits' powers of ten, or 0 when those are equal. */
+function exponentOrder(x: Dec, y: Dec): i64 {
+    if (decZero(x) || decZero(y)) {
+        if (decZero(x) && decZero(y)) { return 0; }
+        if (decZero(x)) { return -1; }
+        return 1;
+    }
+    const ex = exponentOf(x);
+    const ey = exponentOf(y);
+    if (ex < ey) { return -1; }
+    if (ex > ey) { return 1; }
+    return 0;
+}
+/** Compare x with base + offset without rounding the boundary. */
+export function decCompareSum(x: Dec, base: Dec, offset: Dec): i64 {
+    const sum2 = decAdd(base, offset);
+    if (sum2 !== undefined) { return decCompare(x, sum2); }
+    // Past the limits: the exact sum as a magnitude.
+    const s = maxI64(maxI64(decScale(x), decScale(base)), decScale(offset));
+    const a = lMulPow10(magL(base), s - decScale(base));
+    const b = lMulPow10(magL(offset), s - decScale(offset));
+    let negative = decNegative(base);
+    let sum: Vec<u64> = [];
+    if (negative === decNegative(offset)) { sum = lAdd(a, b); }
+    else if (lCmp(a, b) >= 0) { sum = lSub(a, b); }
+    else { negative = decNegative(offset); sum = lSub(b, a); }
+    if (sum.length === 0) { negative = false; }
+    const nx = decNegative(x);
+    if (nx !== negative) { if (nx) { return -1; } return 1; }
+    let compared = lCmp(lMulPow10(magL(x), s - decScale(x)), sum);
+    if (nx) { compared = -compared; }
+    return compared;
+}
+/** -1, 0 or 1, exactly. */
+export function decCompare(x: Dec, y: Dec): i64 {
+    const nx = decNegative(x);
+    if (nx !== decNegative(y)) { if (nx) { return -1; } return 1; }
+    const s = maxI64(decScale(x), decScale(y));
+    let c: i64 = 0;
+    if (narrow(x) && narrow(y) && s - decScale(x) <= 19 && s - decScale(y) <= 19) {
+        const a = mul128(mag(decCoef(x)), upow10(s - decScale(x)));
+        const b = mul128(mag(decCoef(y)), upow10(s - decScale(y)));
+        if (a.hi !== b.hi) { if (a.hi < b.hi) { c = -1; } else { c = 1; } }
+        else if (a.lo !== b.lo) { if (a.lo < b.lo) { c = -1; } else { c = 1; } }
+    } else {
+        c = exponentOrder(x, y);
+        if (c === 0) { const p = aligned(x, y); c = lCmp(p.a, p.b); }
+    }
+    if (nx) { return -c; }
+    return c;
+}
+/** A finite number split as floor(v), 128-bit two's complement (`wh` its high word, `wl` its low bits), and its
+ * fraction in 10^-38 units (`f1` the first 19 digits, `f2` the next 19), with `sticky` when digits remain below
+ * those: what orders and compares integers, floats and decimals exactly together. A decimal's digits past those
+ * are `more`, 19 a word with no zero word last (a float's are not kept: it orders before a decimal of the same first
+ * 38 fraction digits). A floor from 2^127 on passes every float the parts compare with: it saturates. */
+export type Parts = { wh: i64; wl: u64; f1: u64; f2: u64; sticky: bool; more: Vec<u64>; };
+const E19 = 10000000000000000000u;
+/** 2^127. */
+function lTwo127(): Vec<u64> { return [884105728u, 687303715u, 469231731u, 141183460u, 170u]; }
+/** The parts of a sign, an integer magnitude and a fraction below one in 10^-38 units. */
+function partsOf(neg: bool, whole: Vec<u64>, frac: Vec<u64>, sticky0: bool): Parts {
+    let w = whole;
+    let f = frac;
+    const sticky = sticky0;
+    if (neg && (f.length > 0 || sticky)) {
+        // -(w + f) = -(w + 1) + (1 - f).
+        w = lAdd(w, [1u]);
+        f = lSub(lPow10(38), f);
+        if (sticky) { f = lSub(f, [1u]); }
+    }
+    return packed(neg, w, f, sticky, []);
+}
+/** The parts of a floor's magnitude `w` and a fraction `f` in 10^-38 units, both already of the sign's side. */
+function packed(neg: bool, w: Vec<u64>, f: Vec<u64>, sticky: bool, more: Vec<u64>): Parts {
+    if (lCmp(w, lTwo127()) >= 0) {
+        if (neg) { return { wh: -MAX - 1, wl: 0u, f1: 0u, f2: 0u, sticky: false, more: [] }; }
+        return { wh: MAX, wl: ALL, f1: E19 - 1u, f2: E19 - 1u, sticky: true, more: [] };
+    }
+    const u = lU128(w);
+    let hi = u.hi;
+    let lo = u.lo;
+    if (neg && w.length > 0) { hi = hi ^ ALL; if (lo === 0u) { hi = hi + 1u; } lo = (0u).wrappingSub(lo); }
+    const split = div128(lU128(f), E19);
+    return { wh: signed(hi, 64), wl: lo, f1: split.q.lo, f2: split.r, sticky: sticky, more: more };
+}
+/** D as a 128-bit whole part and two 19-digit fraction words, for a fast comparison (compareParts). */
+export function decParts(d: Dec): Parts {
+    if (narrow(d) && decScale(d) <= 18) {
+        const p = pow10(decScale(d));
+        let w = decCoef(d) / p;
+        let r = decCoef(d) % p;
+        if (r < 0) { w -= 1; r += p; }
+        let wh: i64 = 0;
+        if (w < 0) { wh = -1; }
+        return {
+            wh: wh, wl: unsigned(w, 64), f1: unsigned(r, 64) * upow10(19 - decScale(d)), f2: 0u, sticky: false, more: []
+        };
+    }
+    const neg = decNegative(d);
+    const q = lSplit(magL(d), decScale(d));
+    if (decScale(d) <= 38) { return partsOf(neg, q.q, lMulPow10(q.r, 38 - decScale(d)), false); }
+    // Past 38 fraction digits: all of them in 10^-e units, e = 38 + 19k, the sign's side taken exactly.
+    const e = 38 + 19 * ((decScale(d) - 38 + 18) / 19);
+    let w = q.q;
+    let f = lMulPow10(q.r, e - decScale(d));
+    if (neg && f.length > 0) { w = lAdd(w, [1u]); f = lSub(lPow10(e), f); }
+    const head = lSplit(f, e - 38);
+    let rest = head.r;
+    let more: Vec<u64> = new Array((e - 38) / 19).fill(0u);
+    let i = more.length - 1;
+    while (i >= 0) {
+        const g = lSplit(rest, 19);
+        more[i] = lU64(g.r) ?? 0u;
+        rest = g.q;
+        i -= 1;
+    }
+    let n = more.length;
+    while (n > 0 && more[n - 1] === 0u) { n -= 1; }
+    return packed(neg, w, head.q, n > 0, more.slice(0, n));
+}
+/** The parts of a float with |f| < 2^127, exactly (from its bits, not its arithmetic). */
+export function floatParts(f: f64): Parts {
+    const bits = f64Bits(f);
+    const exp = i64((bits >> 52u) & 2047u);
+    let m = bits & 4503599627370495u;
+    let e = exp - 1075;
+    if (exp === 0) { e = -1074; } else { m = m | 4503599627370496u; }
+    const neg = (bits >> 63u) === 1u;
+    if (m === 0u) { return { wh: 0, wl: 0u, f1: 0u, f2: 0u, sticky: false, more: [] }; }
+    if (e >= 0 && e <= 10) {
+        let w = signed(m, 64);
+        for (const i of range(0, e)) { w = w * 2; }
+        if (neg) { w = -w; }
+        let wh: i64 = 0;
+        if (w < 0) { wh = -1; }
+        return { wh: wh, wl: unsigned(w, 64), f1: 0u, f2: 0u, sticky: false, more: [] };
+    }
+    if (e > 10) { return partsOf(neg, lShl(lOfU(m), e), [], false); }
+    const k = -e;
+    // Integer part and the fraction's bits; fraction × 10^38 = fracBits × 10^38 / 2^k.
+    let whole = 0u;
+    let fracBits = m;
+    if (k < 64) { whole = m >> unsigned(k, 64); fracBits = m & ((1u << unsigned(k, 64)) - 1u); }
+    if (fracBits === 0u) { return partsOf(neg, lOfU(whole), [], false); }
+    const sh = lShr(lMul(lOfU(fracBits), lPow10(38)), k);
+    return partsOf(neg, lOfU(whole), sh.q, sh.sticky);
+}
+/** -1, 0 or 1 as A is less than, equal to or greater than B. */
+export function compareParts(a: Parts, b: Parts): i64 {
+    if (a.wh !== b.wh) { if (a.wh < b.wh) { return -1; } return 1; }
+    if (a.wl !== b.wl) { if (a.wl < b.wl) { return -1; } return 1; }
+    if (a.f1 !== b.f1) { if (a.f1 < b.f1) { return -1; } return 1; }
+    if (a.f2 !== b.f2) { if (a.f2 < b.f2) { return -1; } return 1; }
+    if (a.sticky !== b.sticky) { if (a.sticky) { return 1; } return -1; }
+    for (const i of range(0, a.more.length)) {
+        if (i >= b.more.length) { return 1; }
+        if (a.more[i] !== b.more[i]) { if (a.more[i] < b.more[i]) { return -1; } return 1; }
+    }
+    if (a.more.length < b.more.length) { return -1; }
+    return 0;
+}
+/** A decimal against a finite float, exactly. */
+export function decCompareFloat(d: Dec, y: f64): i64 {
+    if (y > -170141183460469231731687303715884105728.0 && y < 170141183460469231731687303715884105728.0) {
+        return compareParts(decParts(d), floatParts(y));
+    }
+    // From 2^127 on a float is the whole number m × 2^e.
+    const bits = f64Bits(y);
+    const e = i64((bits >> 52u) & 2047u) - 1075;
+    const w = lShl(lOfU((bits & 4503599627370495u) | 4503599627370496u), e);
+    return decCompare(d, decRaw(y < 0.0, w, 0));
+}
+/** The value as an i64 when it is whole and fits one. */
+export function intOf(d: Dec): Option<i64> {
+    const t = trimmed(d);
+    if (decScale(t) === 0 && narrow(t)) { return decCoef(t); }
+    return undefined;
+}
+/** Toward zero as an i64, saturating (SQLite's CAST of a huge number). */
+export function truncInt(d: Dec): i64 {
+    const t = cut(d, 0, "trunc");
+    if (narrow(t)) { return decCoef(t); }
+    if (decNegative(t)) { return -MAX - 1; }
+    return MAX;
+}
+/** 10^s as a float: what a coefficient at scale s is divided by. */
+export function unitOf(s: i64): f64 { let u = 1.0; for (const i of range(0, s)) { u = u * 10.0; } return u; }
+
+// ---- square root -------------------------------------------------------------------------------------------------
+
+/** PostgreSQL's sqrt scale for x: 16 significant digits from its base-10000 weight, at least its scale, at most
+ * 1000. */
+export function sqrtScale(x: Dec): i64 { return resultScale(16 - (weightOf(x) * 2 + 1), decScale(x)); }
+/** The square root of x rounded half away at `scale`, as PostgreSQL's sqrt_var. None for a negative x. */
+export function decSqrt(x: Dec, scale: i64): Option<Dec> {
+    if (decNegative(x)) { return undefined; }
+    if (decZero(x)) { return decOf(0, scale); }
+    // The root truncated at one digit past the scale, then rounded on that digit.
+    const k = 2 * (scale + 1) - decScale(x);
+    let n = magL(x);
+    if (k >= 0) { n = lMulPow10(n, k); } else { n = lSplit(n, -k).q; }
+    const t = lDivSmall(lIsqrt(n), 10u);
+    let q = t.q;
+    if (t.r >= 5u) { q = lAdd(q, [1u]); }
+    return decOfL(false, q, scale);
+}
+
+// ---- ln, log, exp and power (correctly rounded at PostgreSQL's scales) ---------------------------------------
+
+/** A signed fixed-point number: n × 10^-s (s may be negative). */
+type Fx = { neg: bool; n: Vec<u64>; s: i64; };
+function fxOf(d: Dec): Fx { return { neg: decNegative(d), n: magL(d), s: decScale(d) }; }
+function fxOne(s: i64): Fx { return { neg: false, n: lPow10(s), s: s }; }
+/** The value at scale s: half away from zero when it drops digits. */
+function fxAt(a: Fx, s: i64): Fx {
+    if (s === a.s) { return a; }
+    if (s > a.s) { return { neg: a.neg, n: lMulPow10(a.n, s - a.s), s: s }; }
+    return { neg: a.neg, n: lRound(a.n, a.s - s), s: s };
+}
+function fxAdd(a: Fx, b: Fx): Fx {
+    const s = maxI64(a.s, b.s);
+    const x = fxAt(a, s).n;
+    const y = fxAt(b, s).n;
+    if (a.neg === b.neg) { return { neg: a.neg, n: lAdd(x, y), s: s }; }
+    if (lCmp(x, y) >= 0) { return { neg: a.neg, n: lSub(x, y), s: s }; }
+    return { neg: b.neg, n: lSub(y, x), s: s };
+}
+function fxSub(a: Fx, b: Fx): Fx { return fxAdd(a, { neg: !b.neg, n: b.n, s: b.s }); }
+function fxMul(a: Fx, b: Fx, s: i64): Fx { return fxAt({ neg: a.neg !== b.neg, n: lMul(a.n, b.n), s: a.s + b.s }, s); }
+/** a / b toward zero at scale s. */
+function fxDiv(a: Fx, b: Fx, s: i64): Fx {
+    const k = s - a.s + b.s;
+    let num = a.n;
+    if (k >= 0) { num = lMulPow10(num, k); } else { num = lSplit(num, -k).q; }
+    return { neg: a.neg !== b.neg, n: lDivide(num, b.n).q, s: s };
+}
+function fxDivSmall(a: Fx, d: u64): Fx { return { neg: a.neg, n: lDivSmall(a.n, d).q, s: a.s }; }
+function fxMulSmall(a: Fx, k: u64): Fx { return { neg: a.neg, n: lMulSmall(a.n, k, 0u), s: a.s }; }
+/** The square root toward zero at scale s. */
+function fxSqrt(a: Fx, s: i64): Fx {
+    const k = 2 * s - a.s;
+    let n = a.n;
+    if (k >= 0) { n = lMulPow10(n, k); } else { n = lSplit(n, -k).q; }
+    return { neg: false, n: lIsqrt(n), s: s };
+}
+/** A float estimate, from the leading digits. */
+function fxFloat(a: Fx): f64 {
+    if (a.n.length === 0) { return 0.0; }
+    const d = lDigits(a.n);
+    const k = minI64(d, 18);
+    let t = `${leadDigits(a.n, k)}e${d - k - a.s}`;
+    if (a.neg) { t = `-${t}`; }
+    return parseF64(t) ?? 0.0;
+}
+/** atanh(1 / k) at scale w, by its series: the sum of 1 / ((2i + 1) k^(2i + 1)). */
+function atanhInv(k: u64, w: i64): Vec<u64> {
+    const k2 = k * k;
+    let p = lDivSmall(lPow10(w), k).q;
+    let sum = p;
+    let i = 1u;
+    while (p.length > 0) {
+        p = lDivSmall(p, k2).q;
+        i += 2u;
+        sum = lAdd(sum, lDivSmall(p, i).q);
+    }
+    return sum;
+}
+/** ln 10 = 6 atanh(1/3) + 2 atanh(1/9) (10 = 2^3 × 5/4), at scale w. */
+function ln10At(w: i64): Fx {
+    const g = w + 4;
+    const n = lAdd(lMulSmall(atanhInv(3u, g), 6u, 0u), lMulSmall(atanhInv(9u, g), 2u, 0u));
+    return fxAt({ neg: false, n: n, s: g }, w);
+}
+/** ln(x) for x > 0 at scale w, within a few units: x = a × 10^e with 1 <= a < 10; square roots bring a below
+ * 1.01, then ln a = 2^(n+1) atanh((a - 1) / (a + 1)). */
+function lnAt(x: Dec, w: i64): Fx {
+    const m = magL(x);
+    const e = exponentOf(x);
+    const ws = w + 8;
+    let b = fxAt({ neg: false, n: m, s: lDigits(m) - 1 }, ws);
+    let n: i64 = 0;
+    const near = lMulSmall(lPow10(ws - 2), 101u, 0u);
+    while (lCmp(b.n, near) > 0) { b = fxSqrt(b, ws); n += 1; }
+    const one = fxOne(ws);
+    const t = fxDiv(fxSub(b, one), fxAdd(b, one), ws);
+    const t2 = fxMul(t, t, ws);
+    let term = t;
+    let sum = t;
+    let k = 1u;
+    while (term.n.length > 0) {
+        term = fxMul(term, t2, ws);
+        k += 2u;
+        sum = fxAdd(sum, fxDivSmall(term, k));
+    }
+    let r = fxMulSmall(sum, 1u << unsigned(n + 1, 64));
+    if (e !== 0) {
+        let tens = fxMulSmall(ln10At(ws + digitsOfU(mag(e))), mag(e));
+        tens.neg = e < 0;
+        r = fxAdd(r, tens);
+    }
+    return fxAt(r, w);
+}
+/** e^x at scale w, within a few units: x = p ln 10 + r, then e^r = (e^(r / 2^n))^(2^n) by its Taylor series. */
+function expAt(x: Fx, w: i64): Fx {
+    const p = i64(fxFloat(x) / 2.302585092994046);
+    const ap = mag(p);
+    const wr = maxI64(w + p, 0) + 10;
+    let r = fxAt(x, wr + 2);
+    if (p !== 0) {
+        let tens = fxMulSmall(ln10At(wr + 2 + digitsOfU(ap)), ap);
+        tens.neg = p > 0;
+        r = fxAt(fxAdd(r, tens), wr + 2);
+    }
+    let n: i64 = 0;
+    let f = abs(fxFloat(r));
+    while (f > 0.01) { f = f / 2.0; n += 1; }
+    const ws = wr + 4 + n;
+    const h = fxDivSmall(fxAt(r, ws), 1u << unsigned(n, 64));
+    let term = fxOne(ws);
+    let sum = term;
+    let k = 1u;
+    while (term.n.length > 0) {
+        term = fxDivSmall(fxMul(term, h, ws), k);
+        sum = fxAdd(sum, term);
+        k += 1u;
+    }
+    for (const i of range(0, n)) { sum = fxMul(sum, sum, ws); }
+    // e^x = sum × 10^p.
+    return fxAt({ neg: false, n: sum.n, s: sum.s - p }, w);
+}
+/** A result rounded half away at scale rs from approximations `f(rs + g)` at rs + g digits, each within a few
+ * units: more guard digits while they sit near a half. None past the limits. */
+function settled(f: (w: i64) => Fx effects {fail}, rs: i64): Option<Dec> {
+    let g: i64 = 12;
+    for (const attempt of range(0, 4)) {
+        const a = fxAt(f(rs + g), rs + g);
+        const sp = lSplit(a.n, g);
+        const half = lMulSmall(lPow10(g - 1), 5u, 0u);
+        const up = lCmp(sp.r, half) >= 0;
+        let gap: Vec<u64> = [];
+        if (up) { gap = lSub(sp.r, half); } else { gap = lSub(half, sp.r); }
+        if (lCmp(gap, [100u]) > 0 || attempt === 3) {
+            let q = sp.q;
+            if (up) { q = lAdd(q, [1u]); }
+            return decOfL(a.neg && q.length > 0, q, rs);
+        }
+        g = g * 2 + 8;
+    }
+    return undefined;
+}
+/** PostgreSQL's estimate_ln_dweight: the decimal weight of ln(x). */
+function lnWeight(x: Dec): i64 {
+    if (decNegative(x) || decZero(x)) { return 0; }
+    if (decCompare(x, decOf(9, 1)) >= 0 && decCompare(x, decOf(11, 1)) <= 0) {
+        const t = decSub(x, decOf(1, 0));
+        if (t !== undefined) { if (decZero(t)) { return 0; } return exponentOf(t); } else { return 0; }
+    }
+    const g = groupsOf(x, 2);
+    const ln = log(f64(g.lead)) + f64(g.p) * 2.302585092994046;
+    return i64(log10(abs(ln)));
+}
+/** A result scale: 16 significant digits for a result of decimal weight w, at least `least`, at most 1000. */
+function sigScale(w: i64, least: i64): i64 { return resultScale(16 - w, least); }
+/** ln(x) for x > 0 at PostgreSQL's scale. */
+export function decLn(x: Dec): Option<Dec> {
+    return settled(w => { return lnAt(x, w); }, sigScale(lnWeight(x), decScale(x)));
+}
+/** The logarithm of x to base b, both > 0 and b not 1, at PostgreSQL's scale. */
+export function decLog(b: Dec, x: Dec): Option<Dec> {
+    if (decCompare(b, decOf(1, 0)) === 0) { return undefined; }
+    const wb = lnWeight(b);
+    const qd = lnWeight(x) - wb;
+    return settled(
+        w => {
+            const lx = lnAt(x, maxI64(w - wb + 4, 4));
+            const lb = lnAt(b, maxI64(w + qd - wb + 4, 4));
+            return fxDiv(lx, lb, w);
+        },
+        sigScale(qd, maxI64(decScale(b), decScale(x)))
+    );
+}
+/** e^x at PostgreSQL's scale; none when it overflows. */
+export function decExp(x: Dec): Option<Dec> {
+    const f = decFloat(x);
+    const v = minI64(maxI64(i64(max(-2000.0, min(2000.0, f * 0.434294481903252))), -2000), 2000);
+    const rs = sigScale(v, decScale(x));
+    // PostgreSQL's exp_var: from |x| >= 6000 the result overflows, or is zero.
+    if (f >= 6000.0) { return undefined; }
+    if (f <= -6000.0) { return decOf(0, rs); }
+    return settled(w => { return expAt(fxOf(x), w); }, rs);
+}
+/** x^y for finite x and y, where x is not negative or y is whole, and a zero x has y >= 0 (the caller reports the
+ * other cases), at PostgreSQL's scale (power_var); none when it overflows. */
+export function decPow(x: Dec, y: Dec): Option<Dec> {
+    const yt = trimmed(y);
+    if (decScale(yt) === 0 && narrow(yt) && decCoef(yt) >= -2147483648 && decCoef(yt) <= 2147483647) {
+        return powInt(x, decCoef(yt), decScale(y));
+    }
+    if (decZero(x)) { return decOf(0, 16); }
+    // A negative base has a whole exponent here, past 32 bits: odd ones give a negative result.
+    let odd = false;
+    if (decScale(yt) === 0) {
+        if (narrow(yt)) { odd = decCoef(yt) % 2 !== 0; } else { odd = limbsOf(yt)[0] % 2u === 1u; }
+    }
+    const neg = decNegative(x) && odd;
+    const base = decRaw(false, magL(x), decScale(x));
+    let lb = log10Of(base) * 2.302585092994046;
+    // Near 1 the leading digits round to 1 in an f64; ln(1 + t) is t there, as estimate_ln_dweight.
+    const t = decFloat(decSub(base, decOf(1, 0))!);
+    if (abs(t) < 0.000001) { lb = t; }
+    let val = 0.0;
+    if (lb !== 0.0) { val = decFloat(y) * lb; }
+    if (val > 18060.0) { return undefined; }
+    if (val < -18060.0) { return decOf(0, RESULT_SCALE); }
+    const d = i64(val * 0.434294481903252);
+    const rs = resultScale(16 - d, maxI64(decScale(x), decScale(y)));
+    if (val >= 6000.0) { return undefined; }
+    if (val <= -6000.0) { return decOf(0, rs); }
+    const yd = maxI64(precisionOf(y) - decScale(y), 0);
+    const r = settled(
+        w => {
+            const wz = maxI64(w + d + 1, 0) + 4;
+            const z = fxMul(lnAt(base, wz + yd + 2), fxOf(y), wz);
+            return expAt(z, w);
+        },
+        rs
+    );
+    if (neg) { const v = r;
+        if (v !== undefined) { return decNeg(v); } else { return undefined; } }
+    return r;
+}
+/** x^n for a whole n of 32 bits, as PostgreSQL's power_var_int. */
+function powInt(x: Dec, n: i64, ys: i64): Option<Dec> {
+    let f = 0.0;
+    if (!decZero(x)) { const g = groupsOf(x, 4); f = f64(n) * (log10(f64(g.lead)) + f64(g.p)); }
+    if (f > 131072.0) { return undefined; }
+    if (f + 1.0 < -1000.0) { return decOf(0, RESULT_SCALE); }
+    const fi = i64(f);
+    const rs = resultScale(16 - fi, maxI64(decScale(x), ys));
+    if (n === 0) { return rescale(decOf(1, 0), rs); }
+    if (n === 1) { return rescale(x, rs); }
+    if (decZero(x)) { if (n < 0) { return undefined; } return decOf(0, rs); }
+    if (n === -1) { return divAt(decOf(1, 0), x, rs); }
+    if (n === 2) {
+        const v2 = decMul(x, x);
+        if (v2 !== undefined) { return rescale(v2, rs); } else { return undefined; }
+    }
+    const an = mag(n);
+    const neg = decNegative(x) && an % 2u === 1u;
+    const base = fxOf(decRaw(false, magL(x), decScale(x)));
+    const r = settled(
+        (w): Fx => {
+            // Significant digits kept in each product: the result's, and the error that the products add.
+            const keep = maxI64(w + fi + 2, 2) + digitsOfU(an) + 4;
+            let acc = fxOne(0);
+            let sq = base;
+            let e = an;
+            while (e > 0u) {
+                if (e % 2u === 1u) { acc = kept({ neg: false, n: lMul(acc.n, sq.n), s: acc.s + sq.s }, keep); }
+                e = e / 2u;
+                if (e > 0u) { sq = kept({ neg: false, n: lMul(sq.n, sq.n), s: 2 * sq.s }, keep); }
+            }
+            if (n > 0) { return fxAt(acc, w); }
+            return fxDiv(fxOne(0), acc, w);
+        },
+        rs
+    );
+    if (neg) { const v3 = r;
+        if (v3 !== undefined) { return decNeg(v3); } else { return undefined; } }
+    return r;
+}
+/** The value with at most `digits` significant digits, toward zero. */
+function kept(a: Fx, digits: i64): Fx {
+    const k = lDigits(a.n) - digits;
+    if (k <= 0) { return a; }
+    return { neg: a.neg, n: lSplit(a.n, k).q, s: a.s - k };
+}

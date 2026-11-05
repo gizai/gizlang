@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of gizlang/sys/task (sdk/core/sys/task.giz), export for export. One thread runs here: Task.thread and parallel
+// Node leaf of gizlang/sys/task (sdk/sys/task.giz), export for export. One thread runs here: Task.thread and parallel
 // are Promises on it (runtime.js _thread_spawn, _parallel), so an atomic and shared words are plain memory.
 
 import os from "node:os";

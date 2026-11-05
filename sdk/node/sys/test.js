@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of sdk/core/sys/test.giz: the test natives of gizlang/test on node:test. A test fails by its thrown error,
+// Node leaf of sdk/sys/test.giz: the test natives of gizlang/test on node:test. A test fails by its thrown error,
 // as node:test reports it; a soft failure is said and ends the process failed.
 
 import { strict as assert } from "node:assert";

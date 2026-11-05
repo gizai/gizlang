@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Node leaf of the compress sys module (sdk/core/sys/compress.giz) on node:zlib. The CRC-32 register is the runtime's: not
+// The Node leaf of the compress sys module (sdk/sys/compress.giz) on node:zlib. The CRC-32 register is the runtime's: not
 // inverted, the digest inverts it. zlib.crc32 takes and returns the finished value, so each call converts both ways. CRC-32C
 // has no node:* API and no hand-written copy is kept here, so the leaf does not export it: leaf-gen2 stubs it "not yet on node".
 import zlib from "node:zlib";

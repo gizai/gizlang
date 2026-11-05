@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// model/relay.giz: realtime as a position in a log the database keeps. Every
+// committed change appends its topic and key (not its value: the store is the
+// state, so a subscriber reads the rows a change names); a subscriber asks for
+// a topic's changes after the position it holds and waits (a long poll) until
+// there are some or its wait ends. Positions belong to the database, not to a
+// process, so every worker process of the application (GIZLANG_WORKERS) and
+// every later run answers the same position the same way. A position older
+// than what the log keeps, or from another database, gets a snapshot answer:
+// the caller renders the topic again. So a reconnect, a missed message, a
+// restart and a request served by another worker are one path.
+import * as JournalPosition from "gizlang/journal";
+import * as Memory from "gizlang/memory";
+import * as Task from "gizlang/task";
+import * as Text from "gizlang/text";
+import {System} from "gizlang/system";
+import {I64_MAX} from "gizlang/math";
+import * as Model from "./model.giz";
+import {migrate} from "./store.giz";
+import {Database, SqlError, Rows, sqlError, flag, integer} from "gizlang/sql";
+
+/** A row of the log: a change at its position, which the database numbers. */
+@Model.Table("feed")
+type Logged = {
+    @Model.Identity
+    position: i64;
+    topic: string;
+    key: string;
+    gone: bool;
+};
+/** A change to the row `key` of `topic`: written, or gone. */
+export type Notice = { topic: string; key: string; gone: bool; };
+/** What a subscriber gets: the topic's changes and the position after them, or
+ * a snapshot to render at that position. */
+export type Delta = | {
+    kind: "changes";
+    changes: Vec<Notice>;
+    position: string;
+} | {
+    kind: "snapshot";
+    position: string;
+};
+type Waiter = { id: i64; wake: Task.Channel<i64>; };
+/** The log's ends as this process last read them, when (Task.now), the next
+ * waiter id and how many changes the log keeps. */
+type Head = { first: i64; last: i64; checked: i64; next: i64; keep: i64; };
+/** The database and this process's view of it: its waiters are woken by its
+ * own commits at once and by other processes' within POLL_MS. */
+/** `_store` is held by reference: a feed travels in an app context (a record of fixed size). */
+export type Relay = { _history: string; _store: Ref<Database>; _head: Ref<Head>; _waiters: Ref<Vec<Waiter>>; };
+
+/** How stale a process's view of the log may be: a change another worker
+ * committed reaches this one's subscribers within this many milliseconds, and
+ * the log is read at most once per interval however many subscribers wait. */
+const POLL_MS: i64 = 25;
+const HISTORY_BYTES: i64 = 32;
+const WAKE_CAPACITY: i64 = 2;
+
+/** The feed of `store`, keeping the last `keep` changes (its table is created
+ * when missing). */
+export function relay(sys: System, store: Database, keep: i64): Relay throws SqlError {
+    if (keep <= 0 || keep > I64_MAX / 2) {
+        throw sqlError("feed retention is outside its valid range");
+    }
+    let entropy = b"";
+    match (sys.randomBytes(HISTORY_BYTES)) {
+        Result.ok(value) => { entropy = value; }
+        Result.err(error) => { throw sqlError(`feed history entropy failed: ${error.code}`); }
+    }
+    const proposed = Text.hexEncode(entropy);
+    migrate(store, Model.shape<Logged>());
+    const identity = try store.transaction((tx: Database): Result<Rows, SqlError> => {
+        try tx.lock("feed");
+        try tx.exec("CREATE TABLE IF NOT EXISTS feed_history (id TEXT PRIMARY KEY, history TEXT NOT NULL)");
+        // One frontier per ordered external CDC stream, not an unbounded event-id table.
+        try tx.exec("CREATE TABLE IF NOT EXISTS feed_external (source TEXT PRIMARY KEY, position BIGINT NOT NULL)");
+        try tx.query(
+            "INSERT INTO feed_history (id, history) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING", ["feed", proposed]
+        );
+        return tx.query("SELECT history FROM feed_history WHERE id = $1", ["feed"]);
+    });
+    if (
+        identity.rows.length !== 1
+            || identity.rows[0].length !== 1
+            || identity.rows[0][0] === undefined
+            || identity.rows[0][0]!.byteLength === 0
+    ) {
+        throw sqlError("feed history is unavailable");
+    }
+    const waiters: Vec<Waiter> = [];
+    let f: Relay = {
+        _history: identity.rows[0][0]!,
+        _store: Memory.create(store),
+        _head: Memory.create(({ first: 1, last: 0, checked: -POLL_MS, next: 0, keep } satisfies Head)),
+        _waiters: Memory.create(waiters)
+    };
+    f.read();
+    return f;
+}
+/** The log's ends from the database. */
+function Relay.read(self: Relay): Head throws SqlError {
+    const r = Memory.load(
+        self._store
+    ).query(
+        "SELECT coalesce(min(position), 1), coalesce(max(position), 0) FROM feed", []
+    );
+    let h = Memory.load(self._head);
+    h.first = integer(r.rows[0][0]); h.last = integer(r.rows[0][1]); h.checked = Task.now();
+    Memory.store(self._head, h);
+    return h;
+}
+/** The log's ends, read again when this process's view is older than POLL_MS. */
+function Relay.head(self: Relay): Head throws SqlError {
+    const h = Memory.load(self._head);
+    if (Task.now() - h.checked < POLL_MS) { return h; }
+    return self.read();
+}
+/** The current position, for the first render of a topic. */
+export function Relay.position(self: Relay): string throws SqlError {
+    return self.cursor((self.read()).last);
+}
+function Relay.cursor(self: Relay, sequence: i64): string {
+    return JournalPosition.cursor(JournalPosition.boundary(self._history, sequence));
+}
+/** Runs `work` (as Database.transaction does) and, once it committed, wakes this
+ * process's subscribers. Work writes its rows and publishes each change. */
+export function Relay.transaction<F>(self: Relay, work: F): Rows throws SqlError {
+    const rows = try Memory.load(self._store).transaction(work);
+    const h = self.read();
+    const waiters = Memory.load(self._waiters);
+    const none: Vec<Waiter> = [];
+    Memory.store(self._waiters, none);
+    // Each waiter has room for its notification, so publishing never waits.
+    for (const w of waiters) { Task.send(w.wake, h.last); }
+    return rows;
+}
+/** Inside Relay.transaction: append a change. Publishers take the feed's lock
+ * until they commit, so positions commit in order and a subscriber that read
+ * up to one never later finds an earlier one appear (PostgreSQL hands out
+ * identities to transactions that may commit in another order). */
+export function Relay.publish(self: Relay, tx: Database, change: Notice): bool throws SqlError {
+    tx.lock("feed");
+    let gone = "FALSE";
+    if (change.gone) { gone = "TRUE"; }
+    const r = tx.query("INSERT INTO feed (topic, key, gone) VALUES ($1, $2, " + gone + ") RETURNING position",
+        [change.topic, change.key]);
+    const position = integer(r.rows[0][0]);
+    // Trim in steps of `keep`, so the delete runs once per `keep` changes.
+    const h = Memory.load(self._head);
+    if (position - h.first >= 2 * h.keep) {
+        tx.query("DELETE FROM feed WHERE position <= $1", [`${position - h.keep}`]);
+    }
+    return true;
+}
+/** Runs `write` and publishes `change` in one Relay.transaction; a write that throws publishes nothing. */
+export function Relay.changed(
+    self: Relay, change: Notice, write: (tx: Database) => void throws SqlError
+): void throws SqlError {
+    self.transaction((tx: Database): Result<Rows, SqlError> => {
+        try write(tx);
+        try self.publish(tx, change);
+        return Result.ok({ columns: [], rows: [], affected: 0 });
+    });
+}
+/** Publishes `change` alone, in a Relay.transaction of its own. */
+export function Relay.notify(self: Relay, change: Notice): Rows throws SqlError {
+    return self.transaction((tx: Database): Result<Rows, SqlError> => {
+        try self.publish(tx, change);
+        return Result.ok({ columns: [], rows: [], affected: 0 });
+    });
+}
+/** Publish an externally committed CDC batch and its durable per-stream offset.
+ * A commit may change many rows with the same source position: publish them together.
+ * Sources deliver increasing positive positions per partition; replayed or older
+ * batches are ignored. This store commits the offset and notices atomically.
+ * An empty batch advances the durable source checkpoint without a view invalidation. */
+export function Relay.ingest(
+    self: Relay, source: string, position: i64, changes: Vec<Notice>
+): bool throws SqlError {
+    if (source === "" || source.byteLength > 256 || position <= 0
+        || changes.length > 4096) {
+            throw sqlError("external change needs a source, positive position and at most 4096 notices");
+        }
+    for (const change of changes) {
+        if (change.topic === "") { throw sqlError("external notice needs a topic"); }
+    }
+    const result = self.transaction((tx: Database): Result<Rows, SqlError> => {
+        try tx.lock("feed");
+        const updated = try tx.query(
+            "INSERT INTO feed_external (source, position) VALUES ($1, $2) " +
+                "ON CONFLICT (source) DO UPDATE SET position = excluded.position " +
+                "WHERE feed_external.position < excluded.position RETURNING position",
+            [source, `${position}`]
+        );
+        if (updated.rows.length === 0) { return Result.ok({ columns: [], rows: [], affected: 0 }); }
+        for (const change of changes) { try self.publish(tx, change); }
+        return Result.ok({ columns: [], rows: [], affected: 1 });
+    });
+    return result.affected === 1;
+}
+/** The changes to `topic` after `position`, waiting up to `waitMs` for one. */
+export function Relay.since(
+    self: Relay, topic: string, position: string, waitMs: i64, related: Vec<string> = []
+): Delta throws SqlError {
+    let h = self.head();
+    let coordinate = JournalPosition.boundary("", 0);
+    try {
+        const parsed = JournalPosition.readCursor(position);
+        coordinate = parsed;
+    } catch {
+        return { kind: "snapshot", position: self.cursor(h.last) };
+    }
+    if (coordinate.sequence > h.last) { h = self.read(); }
+    if (!JournalPosition.retained(coordinate, self._history, h.first, h.last)) {
+        return { kind: "snapshot", position: self.cursor(h.last) };
+    }
+    const after = coordinate.sequence; const started = Task.now();
+    if (waitMs > I64_MAX - started) { throw sqlError("feed wait exceeds its valid range"); }
+    const until = started + waitMs;
+    let found = self.collect(topic, related, after, h.last);
+    if (found.length > 0 || waitMs <= 0) { return { kind: "changes", changes: found, position: self.cursor(h.last) }; }
+    let mine = Memory.load(self._head);
+    if (mine.next === I64_MAX) { throw sqlError("feed waiter identity is exhausted"); }
+    const id = mine.next;
+    mine.next += 1;
+    Memory.store(self._head, mine);
+    const wake = Task.channel<i64>(WAKE_CAPACITY);
+    let waiters = Memory.load(self._waiters);
+    waiters.push({ id, wake });
+    Memory.store(self._waiters, waiters);
+    let failed: SqlError | undefined = undefined;
+    while (found.length === 0 && Task.now() < until && after >= h.first - 1) {
+        let left = until - Task.now(); if (left > POLL_MS) { left = POLL_MS; } if (left <= 0) { break; }
+        try { Task.within(left, (): Option<i64> => { return Task.receive(wake); }); } catch {}
+        match (self.head()) { Result.ok(head) => { h = head; } Result.err(error) => { failed = error; break; } }
+        if (h.last > after && after >= h.first - 1) {
+            match (self.collect(topic, related, after, h.last)) {
+                Result.ok(changes) => { found = changes; }
+                Result.err(error) => { failed = error; break; }
+            }
+        }
+    }
+    Task.close(wake);
+    let kept: Vec<Waiter> = [];
+    for (const w of Memory.load(self._waiters)) { if (w.id !== id) { kept.push(w); } }
+    Memory.store(self._waiters, kept);
+    if (failed !== undefined) { throw failed; }
+    if (after < h.first - 1) { return { kind: "snapshot", position: self.cursor(h.last) }; }
+    // Nothing for this topic yet: the position still moves past other topics' changes.
+    return { kind: "changes", changes: found, position: self.cursor(h.last) };
+}
+/** The topic's changes after `after`, up to `last`. */
+function Relay.collect(
+    self: Relay, topic: string, related: Vec<string>, after: i64, last: i64
+): Vec<Notice> throws SqlError {
+    let out: Vec<Notice> = [];
+    if (last <= after) { return out; }
+    let topics = [topic]; for (const name of related) { if (!topics.includes(name)) { topics.push(name); } }
+    let params: Vec<Option<string>> = [`${after}`, `${last}`]; let marks: Vec<string> = [];
+    for (const name of topics) { params.push(name); marks.push(`$${params.length}`); }
+    const r = Memory.load(
+        self._store
+    ).query(`SELECT topic, key, gone FROM feed WHERE position > $1 AND position <= $2 AND topic IN (${marks.join(",")}) ORDER BY position`,
+        params);
+    for (const row of r.rows) {
+        out.push({ topic: row[0]!, key: row[1]!, gone: flag(row[2]!) });
+    }
+    return out;
+}
+/** The position a delta brings its subscriber to. */
+export function Delta.position(self: Delta): string {
+    switch (self.kind) {
+        case "changes": { const position = self.position; return position; }
+        case "snapshot": { const position = self.position; return position; }
+    }
+}

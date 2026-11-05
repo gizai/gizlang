@@ -1,4 +1,4 @@
-// The Node leaf of the crypto sys module (sdk/core/sys/crypto.giz) on node:crypto. Every export is the libcrypto operation of
+// The Node leaf of the crypto sys module (sdk/sys/crypto.giz) on node:crypto. Every export is the libcrypto operation of
 // the same name and arity; no algorithm is written here. A handle is an entry of the shared table (handles.js): a release deletes
 // the entry (a table that only grows would leak in a server). Failures the Gizlang side catches are
 // thrown as strings with the reason the libcrypto path gives (lastErrorText reads the last one).

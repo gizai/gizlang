@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of the System primitive (sdk/core/sys/system.giz). It replaces that module export for export: every export has
+// Node leaf of the System primitive (sdk/sys/system.giz). It replaces that module export for export: every export has
 // the same name and arity. A handle is a number in this file's table (the root is 1), the C handle of the giz runtime.
 // A failure is a negative errno, as Node's err.errno. A closed handle, or one of another kind, throws (fault 14), as the
 // runtime does. Natives not yet ported throw "not yet on node: NAME"; io_uring and pageSize throw "not on node: NAME".

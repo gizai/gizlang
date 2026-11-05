@@ -1,0 +1,1282 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Columns: the one in-memory layout of data, shared by segments, the delta's scans and the
+// executor's batches. Text is always a dictionary (codes into distinct strings), so equality,
+// grouping and joins on text compare integers; a segment's dictionary is sorted, so its codes
+// also order. Booleans are int columns of 0 and 1. Decimals are their coefficients as 64-bit two's complement words
+// (`values` the low word, `highs` the words above it, `highWidth` a row: none while every coefficient fits an i64),
+// at one scale (`scale`, the coefficients then order) or at each row's own (`scale` -1, `scales` one byte a row, or
+// two little-endian bytes a row when a scale passes 255: `scaleAt`). `nulls` is empty when no value is null,
+// else one byte per row, 1 for null.
+import {I64_MAX, maxI64} from "gizlang/math";
+import {Value, Type, typeUnit, ZONED, valueWireSize} from "../value.giz";
+import {BLOB_LENGTH_BYTES} from "gizfs/codec";
+import {
+    Dec, decOf, narrow, decCoef, decScale, decWords, decOfWords, DEC_MAX_SCALE, rescale, decCompare
+} from "../decimal.giz";
+import {unsigned, varintSize} from "gizlang/text";
+import * as Task from "gizlang/task";
+
+export type Column =
+    | { kind: "int"; values: Vec<i64>; nulls: bytes; }
+    | { kind: "float"; values: Vec<f64>; nulls: bytes; }
+    | { kind: "text"; codes: Vec<u32>; dict: Texts; sorted: bool; nulls: bytes; }
+    | { kind: "blob"; offsets: Vec<i64>; values: bytes; nulls: bytes; }
+    | { kind: "vector"; dim: i64; values: Vec<f32>; nulls: bytes; }
+    | { kind: "decimal"; values: Vec<i64>; highs: Vec<i64>; scale: i64; scales: bytes; nulls: bytes; }
+    | { kind: "mixed"; values: Vec<Value>; };
+
+/** A text column's dictionary: the bytes of its strings back to back (`chars`, valid UTF-8) and where each starts (`at`,
+ * one more than the strings: string k is chars[at[k] .. at[k + 1]]; at[0] is past 0 in a block read in place, Texts.owned). One buffer, not a string object a string: a cold URL
+ * column's 27M strings took 40 bytes each besides their text, so ClickBench's 100M rows did not stay in the cells at
+ * 10 GiB, and each query decoded them again, an allocation, a copy and a free a string (Data Studio's filter count). */
+export type Texts = { chars: bytes; at: Vec<i64>; };
+/** A dictionary of no string. */
+export function noTexts(): Texts { return { chars: b"", at: [0] }; }
+/** The dictionary of STRINGS, in their order. */
+export function textsOf(strings: Vec<string>): Texts {
+    let size: i64 = 0; for (const s of strings) { size += s.byteLength; }
+    let chars: bytes = new Array(size).fill(0u); let at: Vec<i64> = new Array(strings.length + 1).fill(0); let w: i64 = 0;
+    for (const k of range(0, strings.length)) {
+        const s = utf8(strings[k]); chars.copyFrom(w, s, 0, s.length); w += s.length; at[k + 1] = w;
+    }
+    return { chars: chars, at: at };
+}
+/** The strings of the dictionary. */
+export function Texts.size(self: Texts): i64 { return self.at.length - 1; }
+/** The bytes of this dictionary: its characters and a word a string. */
+export function Texts.bytes(self: Texts): i64 { return self.chars.length + 8 * self.at.length; }
+/** The dictionary in a buffer of only its strings: one read in place (segment.giz blockColumn) holds its whole block, which
+ * a column the cells keep must not (ColdHome.keep). */
+export function Texts.owned(self: Texts): Texts {
+    const lo = self.at[0]; const hi = self.at[self.size()];
+    if (lo === 0 && hi === self.chars.length) { return self; }
+    let at: Vec<i64> = new Array(self.at.length).fill(0); for (const k of range(0, self.at.length)) { at[k] = self.at[k] - lo; }
+    return { chars: self.chars.slice(lo, hi), at: at };
+}
+/** String K. */
+export function Texts.get(self: Texts, k: i64): string { return string(self.chars.slice(self.at[k], self.at[k + 1])); }
+/** Each string, a copy each: for a path that is not a scan's (a file format, a test). */
+export function Texts.strings(self: Texts): Vec<string> {
+    let out: Vec<string> = []; for (const k of range(0, self.size())) { out.push(self.get(k)); }
+    return out;
+}
+/** The bytes of string K. */
+export function Texts.width(self: Texts, k: i64): i64 { return self.at[k + 1] - self.at[k]; }
+/** Whether string K is TEXT, without a copy. */
+export function Texts.equals(self: Texts, k: i64, text: string): bool {
+    return self.at[k + 1] - self.at[k] === text.byteLength && self.chars.startsWith(utf8(text), self.at[k]);
+}
+/** String K against string J of OTHER in byte (code point) order: below 0, 0 or above 0, without a copy. */
+export function Texts.compare(self: Texts, k: i64, other: Texts, j: i64): i64 {
+    return compareBytes(self.chars, self.at[k], self.at[k + 1], other.chars, other.at[j], other.at[j + 1]);
+}
+/** String K against TEXT in byte order. */
+export function Texts.compareText(self: Texts, k: i64, text: string): i64 {
+    const t = utf8(text);
+    return compareBytes(self.chars, self.at[k], self.at[k + 1], t, 0, t.length);
+}
+/** The dictionary of the strings KEEP names, in that order. */
+export function Texts.pick(self: Texts, keep: Vec<i64>): Texts { return textsOfRefs([self], keep); }
+/** The dictionary of string K of FROM[D] for each reference D << 32 | K of REFS, in that order: the bytes copied once, and
+ * no string made (Texts.get makes one and checks it as UTF-8 again, a fifth of ClickBench Q40's groups). */
+export function textsOfRefs(from: Vec<Texts>, refs: Vec<i64>): Texts {
+    let size: i64 = 0; for (const r of refs) { size += from[r >> 32].width(r & 4294967295); }
+    let chars: bytes = new Array(size).fill(0u); let at: Vec<i64> = new Array(refs.length + 1).fill(0); let w: i64 = 0;
+    for (const i of range(0, refs.length)) {
+        const d = from[refs[i] >> 32]; const k = refs[i] & 4294967295; const n = d.width(k);
+        chars.copyFrom(w, d.chars, d.at[k], n); w += n; at[i + 1] = w;
+    }
+    return { chars: chars, at: at };
+}
+/** A[a0 .. a1] against B[b0 .. b1] in byte order: 32 bytes a compare to the first difference. */
+function compareBytes(a: bytes, a0: i64, a1: i64, b: bytes, b0: i64, b1: i64): i64 {
+    const n = a1 - a0 < b1 - b0 ? a1 - a0 : b1 - b0;
+    let i: i64 = 0;
+    while (i + 32 <= n) {
+        const diff = bitmask(u8x32(a, a0 + i) !== u8x32(b, b0 + i));
+        if (diff !== 0u) { const d = i + i64(diff.trailingZeros()); return i64(a[a0 + d]) - i64(b[b0 + d]); }
+        i += 32;
+    }
+    while (i < n) { if (a[a0 + i] !== b[b0 + i]) { return i64(a[a0 + i]) - i64(b[b0 + i]); } i += 1; }
+    return (a1 - a0) - (b1 - b0);
+}
+export function Column.count(self: Column): i64 {
+    switch (self.kind) {
+        case "int": { const values = self.values; return values.length; }
+        case "float": { const values = self.values; return values.length; }
+        case "text": { const codes = self.codes; return codes.length; }
+        case "vector": {
+            const dim = self.dim;
+            const values = self.values;
+            if (dim === 0) { return 0; }
+            return values.length / dim;
+            break;
+        }
+        case "decimal": { const values = self.values; return values.length; }
+        case "blob": { const blobOffsets = self.offsets; return blobOffsets.length - 1; }
+        case "mixed": { const values = self.values; return values.length; }
+    }
+}
+/** Shared physical-shape validation before storage decoding or page publication. */
+export function Column.validLayout(self: Column, rows: i64): bool {
+    if (rows < 0 || self.count() !== rows) { return false; }
+    const mask = self.nullsOf();
+    if (mask.length !== 0 && mask.length !== rows) { return false; }
+    for (const flag of mask) { if (flag > 1u) { return false; } }
+    switch (self.kind) {
+        case "int": { break; } case "float": { break; }
+        case "text": { const codes = self.codes; const dict = self.dict;
+            for (const row of range(0, rows)) {
+                const code = i64(codes[row]);
+                if (code >= dict.size() && !(code === 0 && dict.size() === 0 && mask.length > 0 && mask[row] === 1u)) {
+                    return false;
+                }
+            } break;
+        }
+        case "vector": { const dim = self.dim; const values = self.values;
+            if (dim < 0 || (dim === 0 && values.length !== 0) || (dim > 0 && values.length % dim !== 0)) {
+                return false;
+            } break;
+        }
+        case "decimal": { const highs = self.highs; const scale = self.scale; const scales = self.scales;
+            if (
+                scale < -1
+                    || scale > DEC_MAX_SCALE
+                    || (highs.length !== 0 && (rows === 0 || highs.length % rows !== 0))
+                    || (scale < 0 && scales.length !== rows && scales.length !== 2 * rows)
+                    || (scale >= 0 && scales.length !== 0)
+            ) {
+                return false;
+            }
+            if (scale < 0) {
+                for (const r of range(0, rows)) { if (scaleAt(scales, rows, r) > DEC_MAX_SCALE) { return false; } }
+            } break;
+        }
+        case "blob": { const offsets = self.offsets; const values = self.values;
+            if (
+                rows === I64_MAX
+                    || offsets.length !== rows + 1
+                    || offsets.length === 0
+                    || offsets[0] !== 0
+                    || offsets[offsets.length - 1] !== values.length
+            ) {
+                return false;
+            }
+            for (const row of range(0, rows)) {
+                if (
+                    offsets[row] < 0
+                        || offsets[row] > offsets[row + 1]
+                        || offsets[row + 1] > values.length
+                        || (mask.length > 0 && mask[row] === 1u && offsets[row] !== offsets[row + 1])
+                ) {
+                    return false;
+                }
+            } break;
+        }
+        case "mixed": { break; }
+    } return true;
+}
+export function Column.nullsOf(self: Column): bytes {
+    switch (self.kind) {
+        case "int": { const nulls = self.nulls; return nulls; }
+        case "float": { const nulls = self.nulls; return nulls; }
+        case "text": { const nulls = self.nulls; return nulls; }
+        case "vector": { const nulls = self.nulls; return nulls; }
+        case "decimal": { const nulls = self.nulls; return nulls; }
+        case "blob": { const blobNulls = self.nulls; return blobNulls; } case "mixed": { const values = self.values;
+            let nulls = b""; let any = false;
+            for (const v of values) { if (v.isNull()) { nulls.push(1u); any = true; } else { nulls.push(0u); } }
+            if (any) { return nulls; } return b"";
+        }
+    }
+}
+/** Whether a row of the column is NULL. */
+export function Column.hasNull(self: Column): bool {
+    for (const b of self.nullsOf()) { if (b === 1u) { return true; } }
+    return false;
+}
+/** Adds the wire size of each row's value (valueWireSize) to SIZES, a row each, read from the column's storage for the
+ * usual kinds: a load sized its chunks by a Value made for every cell (Conn.bulkChunks). */
+export function Column.addWireSizes(self: Column, ty: Type, sizes: mut Vec<i64>): void {
+    const nulls = self.nullsOf(); const n = sizes.length;
+    switch (self.kind) {
+        case "int": { const values = self.values;
+            if (
+                ty.kind === "int"
+                    || ty.kind === "boolean"
+                    || (ty.kind === "temporal" && ty.unit >= 0 && ty.unit < ZONED)
+            ) {
+                for (const i of range(0, n)) {
+                    if ((nulls.length > 0 && nulls[i] === 1u) || ty.kind === "boolean") { sizes[i] += 1; }
+                    else if (ty.kind === "int") { sizes[i] += 1 + varintSize(values[i]); }
+                    else { sizes[i] += 2 + varintSize(values[i]); }
+                }
+                return;
+            } break;
+        }
+        case "float": {
+            for (const i of range(0, n)) {
+                if (nulls.length > 0 && nulls[i] === 1u) { sizes[i] += 1; } else { sizes[i] += 9; }
+            }
+            return;
+        }
+        case "text": { const codes = self.codes; const dict = self.dict;
+            for (const i of range(0, n)) {
+                if (nulls.length > 0 && nulls[i] === 1u) { sizes[i] += 1; }
+                else { sizes[i] += 1 + BLOB_LENGTH_BYTES + dict.width(i64(codes[i])); }
+            }
+            return;
+        }
+        case "decimal": { break; } case "blob": { break; }
+        case "vector": { break; } case "mixed": { break; }
+    }
+    for (const i of range(0, n)) { sizes[i] += valueWireSize(self.value(i, ty), I64_MAX) ?? 0; }
+}
+export function Column.isNull(self: Column, row: i64): bool {
+    if (self.kind === "mixed") { const values = self.values; return values[row].isNull(); }
+    const nulls = self.nullsOf();
+    return nulls.length > 0 && nulls[row] === 1u;
+}
+/** The value at `row`, typed by the column's schema type (booleans are int columns). */
+export function Column.value(self: Column, row: i64, ty: Type): Value {
+    if (self.isNull(row)) { return { kind: "null" }; }
+    switch (self.kind) {
+        case "int": { const values = self.values;
+            if (ty.kind === "boolean") {
+                return { kind: "boolean", v: values[row] !== 0 };
+            } else if (ty.kind === "temporal") {
+                const u = ty.unit;
+                return { kind: "temporal", v: values[row], unit: u };
+            }
+            return { kind: "int", v: values[row] };
+        }
+        case "float": { const values = self.values; return { kind: "float", v: values[row] }; }
+        case "decimal": {
+            const values = self.values;
+            const highs = self.highs;
+            const scale = self.scale;
+            const scales = self.scales;
+            let s = scale;
+            if (scale < 0) { s = scaleAt(scales, values.length, row); }
+            return decimalAt(values, highs, row, s);
+        }
+        case "text": {
+            const codes = self.codes;
+            const dict = self.dict;
+            return { kind: "text", v: dict.get(i64(codes[row])) };
+        }
+        case "vector": { const dim = self.dim; const values = self.values;
+            let v: Vec<f32> = [];
+            for (const i of range(row * dim, row * dim + dim)) { v.push(values[i]); }
+            return { kind: "vector", v };
+        }
+        case "blob": { const blobOffsets = self.offsets; const blobValues = self.values;
+            return { kind: "blob", v: blobValues.slice(blobOffsets[row], blobOffsets[row + 1]) };
+        }
+        case "mixed": { const values = self.values; return values[row]; }
+    }
+}
+/** An empty column for a type. */
+export function emptyColumn(ty: Type): Column {
+    switch (ty.kind) {
+        case "int": { return { kind: "int", values: [], nulls: b"" }; }
+        case "boolean": { return { kind: "int", values: [], nulls: b"" }; }
+        case "blob": { return { kind: "blob", offsets: [0], values: b"", nulls: b"" }; }
+        case "temporal": { return { kind: "int", values: [], nulls: b"" }; }
+        case "float": { return { kind: "float", values: [], nulls: b"" }; }
+        case "text": { return { kind: "text", codes: [], dict: noTexts(), sorted: true, nulls: b"" }; }
+        case "vector": { const dim = ty.dim; return { kind: "vector", dim, values: [], nulls: b"" }; }
+        case "decimal": {
+            const scale = ty.scale;
+            return { kind: "decimal", values: [], highs: [], scale, scales: b"", nulls: b"" };
+        }
+    }
+}
+
+/** Builds a column from values one at a time, interning text. */
+export type Builder = {
+    ty: Type;
+    ints: Vec<i64>;
+    floats: Vec<f64>;
+    codes: Vec<u32>;
+    dict: Vec<string>;
+    // The payload bytes of dict, kept as it grows: retainedBytes is asked per COPY row, and summing the dictionary
+    // there made it quadratic (14% of a COPY of 50k rows).
+    dictBytes: i64;
+    // A text's code by its hash (bytes.hashAt), so a field is found by its bytes without a string; a text whose hash an
+    // earlier one has is in `clashes`.
+    lookup: Map<u64, i64>;
+    clashes: Map<string, i64>;
+    vectors: Vec<f32>;
+    blobOffsets: Vec<i64>;
+    blobValues: bytes;
+    scales: bytes;
+    // A decimal column's high words, from the first coefficient past 64 bits on.
+    highs: Vec<i64>;
+    nulls: bytes;
+    hasNull: bool;
+    count: i64;
+};
+export function builder(ty: Type): Builder {
+    return {
+        ty: ty,
+        ints: [],
+        floats: [],
+        codes: [],
+        dict: [],
+        dictBytes: 0,
+        lookup: new Map<u64, i64>(),
+        clashes: new Map<string, i64>(),
+        vectors: [],
+        blobOffsets: [0],
+        blobValues: b"",
+        scales: b"",
+        highs: [],
+        nulls: b"",
+        hasNull: false,
+        count: 0
+    };
+}
+/** Retained column content, not wire size or allocator capacity. Text dictionary
+ * and clashing keys share their string payload; count that payload once. */
+export function Builder.retainedBytes(self: Builder): i64 {
+    let size = (self.ints.length + self.floats.length + self.highs.length + self.blobOffsets.length) * 8;
+    size += (
+        self.codes.length + self.vectors.length
+    ) * 4 + self.scales.length + self.nulls.length + self.blobValues.length;
+    return size + self.dict.length * 16 + self.lookup.retainedBytes(8, 8) + self.clashes.retainedBytes(16, 8)
+        +self.dictBytes;
+}
+/** Appends a value already of the column's type (`coerce` first): a mismatch is a fault,
+ * never a silent conversion. */
+export function Builder.add(self: mut Builder, value: Value): void {
+    let isNull = false;
+    switch (value.kind) {
+        case "null": {
+            isNull = true;
+            const matched = self.ty;
+            switch (matched.kind) {
+                case "int": { self.ints.push(0); break; }
+                case "boolean": { self.ints.push(0); break; }
+                case "blob": { self.blobOffsets.push(self.blobValues.length); break; }
+                case "temporal": { self.ints.push(0); break; }
+                case "float": { self.floats.push(0.0); break; }
+                case "text": { self.codes.push(0u); break; }
+                case "vector": {
+                    const dim = matched.dim;
+                    for (const i of range(0, dim)) { self.vectors.push(0.0); }
+                    break;
+                }
+                case "decimal": {
+                    const scale = matched.scale;
+                    if (scale < 0) { self.addScale(0); }
+                    self.addWords([0], 0);
+                    break;
+                }
+            } break;
+        }
+        case "int": { const v = value.v;
+            assert(self.ty.kind === "int");
+            self.ints.push(v); break;
+        }
+        case "blob": { const blobValue = value.v;
+            assert(self.ty.kind === "blob");
+            self.blobValues += blobValue;
+            self.blobOffsets.push(self.blobValues.length); break;
+        }
+        case "temporal": { const v = value.v; const u = value.unit;
+            const ty = self.ty;
+            if (ty.kind === "temporal") {
+                assert(typeUnit(u) === ty.unit); self.ints.push(v);
+            } else {
+                assert(ty.kind === "blob");
+            } break;
+        }
+        case "decimal": { const x = value.d;
+            const ty = self.ty;
+            if (ty.kind === "decimal") {
+                const scale = ty.scale;
+                if (scale >= 0) { assert(decScale(x) === scale); } else { self.addScale(decScale(x)); }
+                self.addDecimal(x);
+            } else {
+                assert(false);
+            } break;
+        }
+        case "float": { const v = value.v;
+            const ty = self.ty;
+            if (ty.kind === "float") {
+                self.floats.push(v);
+            } else if (ty.kind === "decimal") {
+                assert(v !== v || v * 0.0 !== 0.0);
+                if (ty.scale < 0) { self.addScale(0); }
+                self.addNonFinite(v);
+            } else {
+                assert(false);
+            } break;
+        }
+        case "boolean": { const v = value.v;
+            assert(self.ty.kind === "boolean");
+            if (v) { self.ints.push(1); } else { self.ints.push(0); } break;
+        }
+        case "text": { const v = value.v;
+            assert(self.ty.kind === "text");
+            self.addText(v); break;
+        }
+        case "vector": { const v = value.v;
+            const ty = self.ty;
+            if (ty.kind === "vector") {
+                const dim = ty.dim;
+                assert(v.length === dim); for (const x of v) { self.vectors.push(x); }
+            } else {
+                assert(false);
+            } break;
+        }
+    }
+    if (isNull && !self.hasNull) {
+        self.hasNull = true;
+        for (const i of range(0, self.count)) { self.nulls.push(0u); }
+    }
+    if (self.hasNull) { if (isNull) { self.nulls.push(1u); } else { self.nulls.push(0u); } }
+    self.count += 1;
+}
+/** Builder.add of a value not NULL of an integer column, with no Value to match (a COPY's fields, Conn.bulkChunks). */
+export function Builder.addInt(self: mut Builder, v: i64): void {
+    self.ints.push(v);
+    if (self.hasNull) { self.nulls.push(0u); }
+    self.count += 1;
+}
+/** Builder.addInt of each of VALUES: a column of them at once (Conn.bulkChunks). */
+export function Builder.addInts(self: mut Builder, values: Vec<i64>): void {
+    if (self.count === 0) { self.ints = values; } else { for (const v of values) { self.ints.push(v); } }
+    if (self.hasNull) { for (const v of values) { self.nulls.push(0u); } }
+    self.count += values.length;
+}
+/** Builder.add of a double not NULL of a double column. */
+export function Builder.addFloat(self: mut Builder, v: f64): void {
+    self.floats.push(v);
+    if (self.hasNull) { self.nulls.push(0u); }
+    self.count += 1;
+}
+/** Builder.add of the text not NULL of a text column whose code is CODE (Builder.textCodeAt). */
+export function Builder.addCode(self: mut Builder, code: i64): void {
+    self.codes.push(u64(code));
+    if (self.hasNull) { self.nulls.push(0u); }
+    self.count += 1;
+}
+function Builder.addText(self: mut Builder, text: string): void { self.codes.push(u64(self.textCode(text))); }
+/** The dictionary code of TEXT, a new one when the dictionary has not got it. */
+export function Builder.textCode(self: mut Builder, text: string): i64 {
+    const h = text.hash();
+    const found = self.lookup.get(h) ?? -1;
+    if (found >= 0) {
+        if (self.dict[found] === text) { return found; }
+        const clash = self.clashes.get(text) ?? -1;
+        if (clash >= 0) { return clash; }
+    }
+    // The dictionary keeps its own exact copy: a text that a parser grew by appends kept its growth (720 bytes for a
+    // 330-byte JSON value, 3 KB for a row's in a StarRocks copy), a row each in a delta of 524,288 rows.
+    return self.added(h, found, text.byteSlice(0, text.byteLength));
+}
+/** Builder.textCode of the text D[FROM, TO) spells: a string is made only for a text the dictionary has not got. A string
+ * a field and a lookup by it were a sixth of a COPY's CPU (ClickBench's hits). */
+export function Builder.textCodeAt(self: mut Builder, d: bytes, from: i64, to: i64): i64 {
+    const h = d.hashAt(from, to);
+    const found = self.lookup.get(h) ?? -1;
+    if (found >= 0) {
+        const known = utf8(self.dict[found]);
+        if (compareBytes(known, 0, known.length, d, from, to) === 0) { return found; }
+        const clash = self.clashes.get(string(d.slice(from, to))) ?? -1;
+        if (clash >= 0) { return clash; }
+    }
+    return self.added(h, found, string(d.slice(from, to)));
+}
+/** KEPT as the next code, under its hash H unless code FOUND has it. */
+function Builder.added(self: mut Builder, h: u64, found: i64, kept: string): i64 {
+    const code = self.dict.length; self.dict.push(kept); self.dictBytes += kept.byteLength;
+    if (found >= 0) { self.clashes.set(kept, code); } else { self.lookup.set(h, code); }
+    return code;
+}
+/** The built column; text gets a sorted dictionary when `sortDictionary`. */
+export function Builder.finish(self: Builder, sortDictionary: bool): Column {
+    const matched = self.ty;
+    switch (matched.kind) {
+        case "int": { return { kind: "int", values: self.ints, nulls: self.nulls }; }
+        case "boolean": { return { kind: "int", values: self.ints, nulls: self.nulls }; }
+        case "blob": { return { kind: "blob", offsets: self.blobOffsets, values: self.blobValues, nulls: self.nulls }; }
+        case "temporal": { return { kind: "int", values: self.ints, nulls: self.nulls }; }
+        case "float": { return { kind: "float", values: self.floats, nulls: self.nulls }; }
+        case "vector": {
+            const dim = matched.dim;
+            return { kind: "vector", dim, values: self.vectors, nulls: self.nulls };
+        }
+        case "decimal": {
+            const scale = matched.scale;
+            return {
+                kind: "decimal", values: self.ints, highs: self.highs, scale, scales: self.scales, nulls: self.nulls
+            };
+        }
+        case "text": {
+            if (!sortDictionary) {
+                return { kind: "text", codes: self.codes, dict: textsOf(self.dict), sorted: false, nulls: self.nulls };
+            }
+            return sortedText(self.codes, textsOf(self.dict), self.nulls);
+        }
+    }
+}
+/** The same text column with its dictionary sorted and codes renumbered. A null row keeps
+ * code 0, which names no string when every row is null. */
+export function sortedText(codes: Vec<u32>, dict: Texts, nulls: bytes): Column {
+    const order = textOrder(dict);
+    let renumber: Vec<u32> = new Array(dict.size()).fill(0u);
+    for (const i of range(0, order.length)) { renumber[order[i]] = u64(i); }
+    const sortedDict = dict.pick(order);
+    let out: Vec<u32> = [];
+    for (const i of range(0, codes.length)) {
+        if (nulls.length > 0 && nulls[i] === 1u) { out.push(0u); } else { out.push(renumber[i64(codes[i])]); }
+    }
+    return { kind: "text", codes: out, dict: sortedDict, sorted: true, nulls };
+}
+/** Positions of `dict` in the order of the strings they name. */
+export function textOrder(dict: Texts): Vec<i64> {
+    const n = dict.size();
+    // A large dictionary sorts on every core: a COPY chunk's URL dictionary, sorted on one core, was the last column each
+    // stage waited for (sortedConcat, 2M ClickBench rows).
+    if (n >= TEXT_SORT_PARALLEL) {
+        return orderParallel(n, TEXT_SORT_PARTS, (a: i64, b: i64): bool => { return dict.compare(a, dict, b) < 0; });
+    }
+    let order: Vec<i64> = [];
+    for (const i of range(0, n)) { order.push(i); }
+    order.sort((a, b) => { return dict.compare(a, dict, b) < 0; });
+    return order;
+}
+/** The least strings textOrder sorts on every core, and the runs it sorts them in: a fixed count, as Task.cores() is a read
+ * that a parallel body (Column.gather) may not make. */
+const TEXT_SORT_PARALLEL: i64 = 16384;
+const TEXT_SORT_PARTS: i64 = 16;
+/** Positions 0 to N-1 in the order LESS gives, ties in either order unless LESS breaks them: PARTS runs each sorted on a
+ * core, then merged in pairs (a run before its neighbour on ties), each pair in PARTS / pairs pieces cut where the
+ * merged order puts them (coRank), so every level runs on every core. Merged whole, the last pair took one core for all
+ * the rows: 4M sort keys of ld.sh. */
+export function orderParallel<F>(n: i64, parts: i64, less: F): Vec<i64> {
+    let k0 = parts; if (k0 > n) { k0 = n; } if (k0 < 1) { k0 = 1; }
+    const k = k0;
+    let runs = Task.parallel(k, (i: i64): Vec<i64> => {
+        const lo = n * i / k; const hi = n * (i + 1) / k;
+        let rows: Vec<i64> = new Array(hi - lo).fill(0); for (const j of range(lo, hi)) { rows[j - lo] = j; }
+        rows.sort(less);
+        return rows;
+    });
+    while (runs.length > 1) {
+        const prev = runs;
+        const pairs = (prev.length + 1) / 2;
+        let cut = k / pairs; if (cut < 1) { cut = 1; }
+        const pieces = cut;
+        const merged = Task.parallel(pairs * pieces, (task: i64): Vec<i64> => {
+            const i = task / pieces; const piece = task % pieces;
+            if (2 * i + 1 >= prev.length) {
+                if (piece === 0) { return prev[2 * i]; }
+                let none: Vec<i64> = []; return none;
+            }
+            const a = prev[2 * i]; const b = prev[2 * i + 1]; const total = a.length + b.length;
+            const from = total * piece / pieces; const to = total * (piece + 1) / pieces;
+            let x = coRank(a, b, from, less); let y = from - x;
+            const xEnd = coRank(a, b, to, less); const yEnd = to - xEnd;
+            let out: Vec<i64> = new Array(to - from).fill(0); let o: i64 = 0;
+            while (x < xEnd && y < yEnd) {
+                if (less(b[y], a[x])) { out[o] = b[y]; y += 1; } else { out[o] = a[x]; x += 1; }
+                o += 1;
+            }
+            while (x < xEnd) { out[o] = a[x]; x += 1; o += 1; }
+            while (y < yEnd) { out[o] = b[y]; y += 1; o += 1; }
+            return out;
+        });
+        let next: Vec<Vec<i64>> = [];
+        for (const i of range(0, pairs)) {
+            if (pieces === 1) { next.push(merged[i]); continue; }
+            let whole: Vec<i64> = [];
+            for (const piece of range(0, pieces)) { for (const row of merged[i * pieces + piece]) { whole.push(row); } }
+            next.push(whole);
+        }
+        runs = next;
+    }
+    if (runs.length === 0) { let none: Vec<i64> = []; return none; }
+    return runs[0];
+}
+/** How many of A's rows the first T rows of A and B merged (orderParallel) take: the least X at which B's row T - X - 1
+ * comes before A's row X, as the merge decides it. */
+function coRank<F>(a: Vec<i64>, b: Vec<i64>, t: i64, less: F): i64 {
+    let lo = t - b.length; if (lo < 0) { lo = 0; }
+    let hi = t; if (hi > a.length) { hi = a.length; }
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (less(b[t - mid - 1], a[mid])) { hi = mid; } else { lo = mid + 1; }
+    }
+    return lo;
+}
+
+/** `values` at `rows`: map, which does not zero its buffer first as filled(n, 0) does (a fourth of a gather's time). */
+function gatherInts(values: Vec<i64>, rows: Vec<u32>): Vec<i64> {
+    let out: Vec<i64> = new Array(rows.length).fill(0); const n = rows.length;
+    for (const k of range(0, n)) {
+        // A sparse gather misses the cache at each row; the read 16 rows ahead overlaps the misses (TPC-H Q11: the 4%
+        // of partsupp a supplier join keeps were 18% of its time).
+        if (k + 16 < n) { prefetch(values, i64(rows[k + 16])); }
+        out[k] = values[i64(rows[k])];
+    }
+    return out;
+}
+/** The rows `rows` of a column, in that order. */
+export function Column.gather(self: Column, rows: Vec<u32>): Column {
+    const nulls = self.nullsOf();
+    let outNulls = b"";
+    if (nulls.length > 0) { for (const r of rows) { outNulls.push(nulls[i64(r)]); } }
+    switch (self.kind) {
+        case "int": {
+            const values = self.values;
+            return { kind: "int", values: gatherInts(values, rows), nulls: outNulls };
+        }
+        case "float": {
+            const values = self.values;
+            return { kind: "float", values: rows.map((r) => values[i64(r)]), nulls: outNulls };
+        }
+        case "text": { const codes = self.codes; const dict = self.dict; const sorted = self.sorted;
+            let out: Vec<u32> = new Array(rows.length).fill(0u);
+            let k: i64 = 0;
+            for (const r of rows) { out[k] = codes[i64(r)]; k += 1; }
+            return { kind: "text", codes: out, dict, sorted, nulls: outNulls };
+        }
+        case "vector": { const dim = self.dim; const values = self.values;
+            let out: Vec<f32> = [];
+            for (const r of rows) {
+                const base = i64(r) * dim;
+                for (const i of range(base, base + dim)) { out.push(values[i]); }
+            }
+            return { kind: "vector", dim, values: out, nulls: outNulls };
+        }
+        case "decimal": {
+            const values = self.values;
+            const highs = self.highs;
+            const scale = self.scale;
+            const scales = self.scales;
+            const out = gatherInts(values, rows);
+            let hs: Vec<i64> = [];
+            const w = highWidth(values, highs);
+            if (w === 1) { hs = gatherInts(highs, rows); }
+            if (w > 1) { for (const r of rows) { for (const k of range(0, w)) { hs.push(highs[w * i64(r) + k]); } } }
+            let ss = b"";
+            if (scale < 0) {
+                const sw = scaleWidth(scales, values.length);
+                for (const r of rows) { for (const k of range(0, sw)) { ss.push(scales[sw * i64(r) + k]); } }
+            }
+            return { kind: "decimal", values: out, highs: hs, scale, scales: ss, nulls: outNulls };
+        }
+        case "blob": {
+            let b = builder({ kind: "blob" });
+            for (const r of rows) { b.add(self.value(i64(r), { kind: "blob" })); }
+            return b.finish(false);
+        }
+        case "mixed": { const values = self.values;
+            let out: Vec<Value> = [];
+            for (const r of rows) { out.push(values[i64(r)]); }
+            return { kind: "mixed", values: out };
+        }
+    }
+}
+/** Rows `start..end` of a column. */
+export function Column.range(self: Column, start: i64, end: i64): Column {
+    const nulls = self.nullsOf();
+    let outNulls = b"";
+    if (nulls.length > 0) { outNulls = nulls.slice(start, end); }
+    switch (self.kind) {
+        case "int": {
+            const values = self.values;
+            return { kind: "int", values: values.slice(start, end), nulls: outNulls };
+        }
+        case "float": {
+            const values = self.values;
+            return { kind: "float", values: values.slice(start, end), nulls: outNulls };
+        }
+        case "text": {
+            const codes = self.codes;
+            const dict = self.dict;
+            const sorted = self.sorted;
+            return { kind: "text", codes: codes.slice(start, end), dict, sorted, nulls: outNulls };
+        }
+        case "vector": {
+            const dim = self.dim;
+            const values = self.values;
+            return { kind: "vector", dim, values: values.slice(start * dim, end * dim), nulls: outNulls };
+        }
+        case "decimal": {
+            const values = self.values;
+            const highs = self.highs;
+            const scale = self.scale;
+            const scales = self.scales;
+            let ss = b"";
+            if (scale < 0) { const sw = scaleWidth(scales, values.length); ss = scales.slice(start * sw, end * sw); }
+            const w = highWidth(values, highs);
+            let hs: Vec<i64> = [];
+            if (w > 0) { hs = highs.slice(start * w, end * w); }
+            return { kind: "decimal", values: values.slice(start, end), highs: hs, scale, scales: ss, nulls: outNulls };
+            break;
+        }
+        case "blob": { const blobOffsets = self.offsets; const blobValues = self.values; const blobNulls = self.nulls;
+            let offsets: Vec<i64> = [];
+            const base = blobOffsets[start];
+            for (const i of range(start, end + 1)) { offsets.push(blobOffsets[i] - base); }
+            let n = b"";
+            if (blobNulls.length > 0) { n = blobNulls.slice(start, end); }
+            return { kind: "blob", offsets, values: blobValues.slice(base, blobOffsets[end]), nulls: n };
+        }
+        case "mixed": { const values = self.values; return { kind: "mixed", values: values.slice(start, end) }; }
+    }
+}
+/** The first code whose text is not below `text` in a sorted dictionary. */
+export function lowerBound(dict: Texts, text: string): i64 {
+    let lo: i64 = 0;
+    let hi = dict.size();
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (dict.compareText(mid, text) < 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+/** Rows ROWS (numbers over all the pieces laid end to end, PIECE_STARTS their first rows and one past the last) of text
+ * columns PIECES, as one column whose dictionary holds the strings of those rows once each. A hash join's build keeps
+ * the text it carries as its batches' columns: laid together they merged and sorted every string of the build (1.5M
+ * names, TPC-H Q18), where the few rows a probe takes need only theirs. */
+export function gatherPieces(pieces: Vec<Column>, pieceStarts: Vec<i64>, rows: Vec<u32>): Column {
+    let cs: Vec<Vec<u32>> = []; let ds: Vec<Texts> = []; let ns: Vec<bytes> = [];
+    for (const p of pieces) {
+        if (p.kind === "text") {
+            cs.push(p.codes); ds.push(p.dict); ns.push(p.nulls);
+        } else {
+            assert(false);
+        }
+    }
+    let merged = builder({ kind: "text" });
+    let codes: Vec<u32> = new Array(rows.length).fill(0u); let nulls: bytes = new Array(rows.length).fill(0u); let anyNull = false;
+    let at: i64 = 0;
+    for (const k of range(0, rows.length)) {
+        const r = i64(rows[k]);
+        if (r < pieceStarts[at] || r >= pieceStarts[at + 1]) {
+            // The last piece that starts at or before r.
+            let lo: i64 = 0; let hi = pieces.length;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (pieceStarts[mid + 1] <= r) { lo = mid + 1; } else { hi = mid; }
+            }
+            at = lo;
+        }
+        const local = r - pieceStarts[at];
+        if (ns[at].length > 0 && ns[at][local] === 1u) { nulls[k] = 1u; anyNull = true; continue; }
+        const d = ds[at];
+        const code = i64(cs[at][local]);
+        codes[k] = u64(merged.textCodeAt(d.chars, d.at[code], d.at[code + 1]));
+    }
+    if (!anyNull) { nulls = b""; }
+    return { kind: "text", codes, dict: textsOf(merged.dict), sorted: false, nulls };
+}
+/** A text column whose dictionary holds only the strings its rows use, in the same order, when it
+ * holds more strings than rows. A column gathered from a segment keeps the segment's whole
+ * dictionary, so anything computed per string (LIKE, a comparison, join and group keys, a concat's
+ * merge) would cost each batch the whole segment: TPC-H's LIKE on o_comment ran on every comment
+ * for every morsel. Other columns are returned as they are. */
+export function compactText(c: Column): Column {
+    if (c.kind === "text") {
+        const codes = c.codes; const dict = c.dict; const sorted = c.sorted; const nulls = c.nulls;
+        if (dict.size() <= codes.length) { return c; }
+        // One bit a string marks the codes the rows use, and the ones before a code give its new code, in dictionary order: no
+        // hash, no sort and no slot a string (a map of the codes cost each morsel of ClickBench's URL a probe a row, and a slot
+        // a string cost each morsel of TPC-H's o_comment its whole segment's 4M comments).
+        const words = (dict.size() + 63) / 64;
+        let bits: Vec<u64> = new Array(words).fill(0u);
+        const hasNulls = nulls.length > 0;
+        for (const i of range(0, codes.length)) {
+            if (!(hasNulls && nulls[i] === 1u)) {
+                const k = i64(codes[i]);
+                bits[k >> 6] = bits[k >> 6] | (1u << unsigned(k & 63, 64));
+            }
+        }
+        let ranks: Vec<i64> = new Array(words).fill(0); let used: i64 = 0;
+        for (const w of range(0, words)) { ranks[w] = used; used += i64(bits[w].countOnes()); }
+        let keep: Vec<i64> = [];
+        for (const w of range(0, words)) {
+            let word = bits[w];
+            while (word !== 0u) { keep.push(w * 64 + i64(word.trailingZeros())); word = word & (word - 1u); }
+        }
+        const d = dict.pick(keep);
+        let out: Vec<u32> = new Array(codes.length).fill(0u);
+        for (const i of range(0, codes.length)) {
+            if (hasNulls && nulls[i] === 1u) { continue; }
+            const k = i64(codes[i]);
+            out[i] = u64(ranks[k >> 6] + i64((bits[k >> 6] & ((1u << unsigned(k & 63, 64)) - 1u)).countOnes()));
+        }
+        return { kind: "text", codes: out, dict: d, sorted, nulls };
+    }
+    return c;
+}
+/** The values of VS in order: one allocation of the total and a memcpy a part, and none for a single part. */
+function appendAll<T>(vs: Vec<Vec<T>>): Vec<T> {
+    let total: i64 = 0; let seed: i64 = -1; let parts: i64 = 0;
+    for (const j of range(0, vs.length)) {
+        if (vs[j].length > 0) { total += vs[j].length; parts += 1; if (seed < 0) { seed = j; } }
+    }
+    if (parts === 0) { return []; }
+    if (parts === 1) { return vs[seed]; }
+    let out: Vec<T> = Vec.withCapacity<T>(total);
+    for (const v of vs) { out += v; }
+    return out;
+}
+/** Columns of one type joined end to end; text dictionaries merge into one sorted one. */
+export function concat(parts: Vec<Column>, ty: Type): Column {
+    if (ty.kind === "blob") {
+        let mixed = false;
+        for (const p of parts) { if (p.kind !== "blob") { mixed = true; } }
+        if (mixed) {
+            let values: Vec<Value> = [];
+            for (const p of parts) { for (const r of range(0, p.count())) { values.push(p.value(r, ty)); } }
+            return { kind: "mixed", values };
+        }
+        // One append per part, not per row: a row-by-row append to a field reallocated every row (quadratic).
+        let offsets: Vec<i64> = [0];
+        let values = b"";
+        let anyNull = false;
+        for (const p of parts) { if (p.nullsOf().length > 0) { anyNull = true; } }
+        let nulls = b"";
+        for (const p of parts) {
+            if (p.kind === "blob") {
+                const base = values.length - p.offsets[0];
+                values += p.values.slice(p.offsets[0], p.offsets[p.offsets.length - 1]);
+                for (const i of range(1, p.offsets.length)) { offsets.push(base + p.offsets[i]); }
+                if (anyNull) {
+                    if (p.nulls.length > 0) {
+                        nulls += p.nulls;
+                    } else {
+                        for (const i of range(1, p.offsets.length)) { nulls.push(0u); }
+                    }
+                }
+            } else {
+                assert(false);
+            }
+        }
+        return { kind: "blob", offsets, values, nulls };}
+    // Expression batches can cross numeric kinds or contain heterogeneous SQLite cells.
+    // Preserve the cells instead of forcing a schema cast or text spelling during concat.
+    let mixed = false; const expected = emptyColumn(ty);
+    for (const p of parts) { switch (expected.kind) {
+        case "int": { if (p.kind !== "int") { mixed = true; } break; }
+        case "float": { if (p.kind !== "float") { mixed = true; } break; }
+        case "text": { if (p.kind !== "text") { mixed = true; } break; }
+        case "vector": { if (p.kind !== "vector") { mixed = true; } break; }
+        case "decimal": { if (p.kind !== "decimal") { mixed = true; } break; }
+        case "blob": { break; } case "mixed": { mixed = true; break; }
+    } }
+    if (mixed) {
+        let out: Vec<Value> = [];
+        for (const p of parts) { for (const i of range(0, p.count())) { out.push(p.value(i, ty)); } }
+        return { kind: "mixed", values: out };
+    }
+    let anyNull = false;
+    for (const p of parts) { if (p.nullsOf().length > 0) { anyNull = true; } }
+    let nulls = b"";
+    if (anyNull) {
+        for (const p of parts) {
+            const n = p.nullsOf();
+            if (n.length > 0) { nulls += n; } else { for (const i of range(0, p.count())) { nulls.push(0u); } }
+        }
+    }
+    const matched = emptyColumn(ty);
+    switch (matched.kind) {
+        case "int": {
+            let vs: Vec<Vec<i64>> = [];
+            for (const p of parts) {
+                if (p.kind === "int") {
+                    vs.push(p.values);
+                } else {
+                    assert(false);
+                }
+            }
+            return { kind: "int", values: appendAll(vs), nulls };
+        }
+        case "float": {
+            let vs: Vec<Vec<f64>> = [];
+            for (const p of parts) {
+                if (p.kind === "float") {
+                    vs.push(p.values);
+                } else {
+                    assert(false);
+                }
+            }
+            return { kind: "float", values: appendAll(vs), nulls };
+        }
+        case "vector": { const dim = matched.dim;
+            let vs: Vec<Vec<f32>> = [];
+            for (const p of parts) {
+                if (p.kind === "vector") {
+                    vs.push(p.values);
+                } else {
+                    assert(false);
+                }
+            }
+            return { kind: "vector", dim, values: appendAll(vs), nulls };
+        }
+        case "decimal": { const scale = matched.scale;
+            let vs: Vec<Vec<i64>> = []; let scales = b"";
+            // The widest part's high words and scale bytes for all.
+            let wide: i64 = 0;
+            let wideScales = false;
+            for (const p of parts) {
+                if (p.kind === "decimal") {
+                    const v = p.values; const hs = p.highs; const ss = p.scales;
+                    const w = highWidth(v, hs);
+                    if (w > wide) { wide = w; }
+                    if (scaleWidth(ss, v.length) === 2) { wideScales = true; }
+                } else {
+                    assert(p.kind !== "blob" && p.kind !== "mixed");
+                }
+            }
+            let highs: Vec<i64> = [];
+            for (const p of parts) {
+                if (p.kind === "decimal") {
+                    vs.push(p.values);
+                    if (wide > 0) { for (const h of widened(p.values, p.highs, wide)) { highs.push(h); } }
+                    if (scale < 0) {
+                        if (wideScales) {
+                            scales += widenedScales(p.scales, p.values.length);
+                        } else {
+                            scales += p.scales;
+                        }
+                    }
+                } else {
+                    assert(false);
+                }
+            }
+            return { kind: "decimal", values: appendAll(vs), highs, scale, scales, nulls };
+        }
+        case "text": {
+            // Parts that hold one dictionary (rows gathered from a segment keep its whole dictionary) are their codes laid end
+            // to end: no string is merged or sorted again (a hash join's build of 1.5M names, TPC-H Q18's customer, spent 700 ms in
+            // that merge and sort).
+            let one = noTexts();
+            let oneSorted = false;
+            let first = true;
+            let same = true;
+            let cs: Vec<Vec<u32>> = [];
+            for (const p of parts) {
+                if (p.kind === "text") {
+                    const c = p.codes; const d = p.dict; const s = p.sorted;
+                    if (first) {
+                        one = d;
+                        oneSorted = s;
+                        first = false;
+                    } else if (s !== oneSorted || !(d === one)) {
+                        same = false;
+                    }
+                    cs.push(c);
+                }
+            }
+            if (same && !first) { return { kind: "text", codes: appendAll(cs), dict: one, sorted: oneSorted, nulls }; }
+            // Strings are found by their bytes (Builder.textCodeAt): a string made and a map probe by it for each distinct string
+            // of each part took 0.8 s of the workers' time to join the sort input of ld.sh's 4M rows (a dictionary a scan batch).
+            let merged = builder({ kind: "text" });
+            let total: i64 = 0; for (const p of parts) { total += p.count(); }
+            let codes: Vec<u32> = new Array(total).fill(0u); let w: i64 = 0;
+            for (const p of parts) {
+                switch (p.kind) {
+                    case "text": { const c = p.codes; const d = p.dict; const n = p.nulls;
+                        // Only the strings the rows use are merged, each once a part. A part gathered from a segment keeps
+                        // its whole dictionary: compacting each part read it whole, and a hash join's build of 1.5M names
+                        // (TPC-H Q18's customer at SF10) read it once a morsel, 19% of the query.
+                        if (d.size() <= 2 * c.length) {
+                            let remap: Vec<i64> = new Array(d.size()).fill(-1);
+                            for (const i of range(0, c.length)) {
+                                if (n.length > 0 && n[i] === 1u) { w += 1; continue; }
+                                const k = i64(c[i]);
+                                if (remap[k] < 0) { remap[k] = merged.textCodeAt(d.chars, d.at[k], d.at[k + 1]); }
+                                codes[w] = u64(remap[k]); w += 1;
+                            }
+                        } else {
+                            let remap = new Map<i64, i64>();
+                            for (const i of range(0, c.length)) {
+                                if (n.length > 0 && n[i] === 1u) { w += 1; continue; }
+                                const k = i64(c[i]); let to: i64 = -1;
+                                const m = remap.get(k);
+                                if (m !== undefined) {
+                                    to = m;
+                                } else {
+                                    to = merged.textCodeAt(d.chars, d.at[k], d.at[k + 1]);
+                                    remap.set(k, to);
+                                }
+                                codes[w] = u64(to); w += 1;
+                            }
+                        } break;
+                    }
+                    case "int": { assert(false); break; }
+                    case "float": { assert(false); break; }
+                    case "vector": { assert(false); break; }
+                    case "decimal": { assert(false); break; }
+                    case "blob": { assert(false); break; }
+                    case "mixed": { assert(false); break; } }
+            }
+            // The strings in the order the parts met them: a segment sorts its dictionary when it is built (Table
+            // sortedDictionary), and sorting here took most of a GROUP BY's join of spread rows (ClickBench Q12).
+            return { kind: "text", codes, dict: textsOf(merged.dict), sorted: false, nulls };
+        }
+        case "blob": { assert(false); break; }
+        case "mixed": { assert(false); break; } }
+}
+/** PARTS joined end to end as concat joins them, a text column with a sorted dictionary. Parts of mostly distinct strings
+ * (as many as half their rows) are sorted at once, each string kept once: a map of every string (concat's merge), then a
+ * sort of the merged dictionary, put the map in a fifth of a load of unique texts and the sort in 3%. Parts of few
+ * strings, which repeat from part to part, are merged by the map, then sorted. */
+export function sortedConcat(parts: Vec<Column>, ty: Type): Column {
+    let text = ty.kind === "text" && parts.length > 0;
+    for (const p of parts) { if (p.kind !== "text") { text = false; } }
+    if (!text) { return concat(parts, ty); }
+    let dicts: Vec<Texts> = []; let partCodes: Vec<Vec<u32>> = []; let partNulls: Vec<bytes> = [];
+    let size: i64 = 0; let count: i64 = 0; let rows: i64 = 0; let anyNull = false;
+    for (const p of parts) {
+        // A part gathered from a segment keeps the segment's whole dictionary: only the strings its rows use are sorted.
+        const c = compactText(p);
+        if (c.kind === "text") {
+            const codes = c.codes; const d = c.dict; const n = c.nulls;
+            dicts.push(d); partCodes.push(codes); partNulls.push(n);
+            size += d.at[d.size()] - d.at[0]; count += d.size(); rows += codes.length;
+            if (n.length > 0) { anyNull = true; }
+        }
+    }
+    if (count * 2 < rows) {
+        const matched = concat(parts, ty);
+        switch (matched.kind) {
+            case "text": {
+                const c = matched.codes;
+                const d = matched.dict;
+                const s = matched.sorted;
+                const n = matched.nulls;
+                return s ? { kind: "text", codes: c, dict: d, sorted: s, nulls: n } : sortedText(c, d, n);
+            }
+            case "int": { break; } case "float": { break; } case "vector": { break; }
+            case "decimal": { break; } case "blob": { break; } case "mixed": { break; }
+        }
+    }
+    let chars: bytes = new Array(size).fill(0u); let at: Vec<i64> = Vec.withCapacity<i64>(count + 1); at.push(0); let w: i64 = 0;
+    for (const d of dicts) {
+        const lo = d.at[0]; chars.copyFrom(w, d.chars, lo, d.at[d.size()] - lo);
+        for (const k of range(1, d.at.length)) { at.push(w + d.at[k] - lo); }
+        w += d.at[d.size()] - lo;
+    }
+    const joined: Texts = {chars: chars, at: at};
+    const order = textOrder(joined);
+    let renumber: Vec<u32> = new Array(count).fill(0u); let keep: Vec<i64> = [];
+    for (const i of order) {
+        if (keep.length === 0 || joined.compare(i, joined, keep[keep.length - 1]) !== 0) { keep.push(i); }
+        renumber[i] = u64(keep.length - 1);
+    }
+    let codes: Vec<u32> = new Array(rows).fill(0u); let nulls: bytes = b""; if (anyNull) { nulls = new Array(rows).fill(0u); }
+    let r: i64 = 0; let base: i64 = 0;
+    for (const q of range(0, dicts.length)) {
+        const c = partCodes[q]; const n = partNulls[q];
+        for (const i of range(0, c.length)) {
+            if (n.length > 0 && n[i] === 1u) { nulls[r] = 1u; } else { codes[r] = renumber[base + i64(c[i])]; }
+            r += 1;
+        }
+        base += dicts[q].size();
+    }
+    return { kind: "text", codes, dict: joined.pick(keep), sorted: true, nulls };
+}
+/** The high words a row of a decimal column has: 0 while every coefficient fits an i64. */
+export function highWidth(values: Vec<i64>, highs: Vec<i64>): i64 {
+    if (values.length === 0) { return 0; }
+    return highs.length / values.length;
+}
+/** The bytes a row's scale takes in a decimal column at scale -1: 1, or 2 when a scale passes 255. */
+function scaleWidth(scales: bytes, rows: i64): i64 {
+    if (rows > 0 && scales.length === 2 * rows) { return 2; }
+    return 1;
+}
+/** A row's scale in a decimal column at scale -1. */
+export function scaleAt(scales: bytes, rows: i64, row: i64): i64 {
+    if (scaleWidth(scales, rows) === 1) { return i64(scales[row]); }
+    return i64(scales[2 * row]) + 256 * i64(scales[2 * row + 1]);
+}
+/** The scales of `rows` rows all at scale `s`, for a decimal column at scale -1. */
+export function sameScales(rows: i64, s: i64): bytes {
+    let out = b"";
+    for (const r of range(0, rows)) {
+        if (s <= 255) {
+            out.push(unsigned(s, 64));
+        } else {
+            out.push(unsigned(s % 256, 64));
+            out.push(unsigned(s / 256, 64));
+        }
+    }
+    return out;
+}
+/** Scales of one byte a row at two bytes a row. */
+function widenedScales(scales: bytes, rows: i64): bytes {
+    if (scaleWidth(scales, rows) === 2) { return scales; }
+    let out = b"";
+    for (const s of scales) { out.push(s); out.push(0u); }
+    return out;
+}
+function Builder.addScale(self: mut Builder, s: i64): void {
+    const rows = self.ints.length;
+    if (s > 255 && scaleWidth(self.scales, rows) === 1) { self.scales = widenedScales(self.scales, rows); }
+    if (scaleWidth(self.scales, rows) === 2 || (rows === 0 && s > 255)) {
+        self.scales.push(unsigned(s % 256, 64));
+        self.scales.push(unsigned(s / 256, 64));
+    } else {
+        self.scales.push(unsigned(s, 64));
+    }
+}
+/** NaN and the infinities in a decimal column: high words that no coefficient has at that width (the builder widens
+ * one that has them), the first -2^63 + 1 and the rest 2^63 - 1; the coefficient is 0 (NaN), 1 or -1. */
+const NON_FINITE_HI: i64 = -9223372036854775807;
+const NON_FINITE_REST: i64 = 9223372036854775807;
+/** Whether row `row`'s high words (w a row) are the non-finite marker. */
+function nonFinite(highs: Vec<i64>, w: i64, row: i64): bool {
+    if (highs[row * w] !== NON_FINITE_HI) { return false; }
+    for (const k of range(1, w)) { if (highs[row * w + k] !== NON_FINITE_REST) { return false; } }
+    return true;
+}
+/** The value at `row` of a decimal column's coefficients at scale `s`: NaN and the infinities come back as floats, as `coerce` makes them. */
+export function decimalAt(values: Vec<i64>, highs: Vec<i64>, row: i64, s: i64): Value {
+    const w = highWidth(values, highs);
+    if (w === 0) { return { kind: "decimal", d: decOf(values[row], s) }; }
+    if (nonFinite(highs, w, row)) {
+        if (values[row] === 0) { return { kind: "float", v: 0.0 / 0.0 }; }
+        return { kind: "float", v: f64(values[row]) / 0.0 };
+    }
+    let words: Vec<i64> = [values[row]];
+    for (const k of range(0, w)) { words.push(highs[row * w + k]); }
+    return { kind: "decimal", d: decOfWords(words, s) };
+}
+/** The high words of `values` (with `highs` at fewer words a row) at `to` words a row: sign words above a value, the
+ * marker's words above a non-finite one. */
+function widened(values: Vec<i64>, highs: Vec<i64>, to: i64): Vec<i64> {
+    const from = highWidth(values, highs);
+    if (from === to) { return highs; }
+    let out: Vec<i64> = [];
+    for (const i of range(0, values.length)) {
+        if (from > 0 && nonFinite(highs, from, i)) {
+            out.push(NON_FINITE_HI);
+            for (const k of range(1, to)) { out.push(NON_FINITE_REST); }
+            continue;
+        }
+        let top = values[i];
+        for (const k of range(0, from)) { top = highs[i * from + k]; out.push(top); }
+        const sign = top >> 63;
+        for (const k of range(from, to)) { out.push(sign); }
+    }
+    return out;
+}
+/** Appends a coefficient's words (the low one first), at least `need` high words a row from it on. */
+function Builder.addWords(self: mut Builder, words: Vec<i64>, need: i64): void {
+    let w = highWidth(self.ints, self.highs);
+    if (need > w) { self.highs = widened(self.ints, self.highs, need); w = need; }
+    if (w > 0) {
+        const sign = words[words.length - 1] >> 63;
+        for (const k of range(1, w + 1)) {
+            if (k < words.length) { self.highs.push(words[k]); } else { self.highs.push(sign); }
+        }
+    }
+    self.ints.push(words[0]);
+}
+function Builder.addDecimal(self: mut Builder, d: Dec): void {
+    if (narrow(d) && self.highs.length === 0) { self.ints.push(decCoef(d)); return; }
+    const words = decWords(d);
+    let need = maxI64(words.length - 1, highWidth(self.ints, self.highs));
+    // A coefficient whose high words are the marker's takes one more, a sign word.
+    if (need > 0 && marked(words, need)) { need += 1; }
+    self.addWords(words, need);
+}
+/** Whether a coefficient's high words at `w` a row (sign words above its own) are the non-finite marker. */
+function marked(words: Vec<i64>, w: i64): bool {
+    const sign = words[words.length - 1] >> 63;
+    for (const k of range(1, w + 1)) {
+        let word = sign;
+        if (k < words.length) { word = words[k]; }
+        let want = NON_FINITE_REST;
+        if (k === 1) { want = NON_FINITE_HI; }
+        if (word !== want) { return false; }
+    }
+    return true;
+}
+function Builder.addNonFinite(self: mut Builder, x: f64): void {
+    let c: i64 = 0; if (x === x) { if (x > 0.0) { c = 1; } else { c = -1; } }
+    const w = maxI64(highWidth(self.ints, self.highs), 1);
+    let words: Vec<i64> = [c, NON_FINITE_HI];
+    for (const k of range(1, w)) { words.push(NON_FINITE_REST); }
+    self.addWords(words, w);
+}
+
+/** The bytes the column's values take in memory (an estimate: 8 per number, a dictionary's text
+ * once, 16 per mixed value), for the size of a table that has no files. */
+export function Column.footprint(self: Column): i64 {
+    switch (self.kind) {
+        case "int": { const values = self.values; const nulls = self.nulls; return 8 * values.length + nulls.length; }
+        case "float": { const values = self.values; const nulls = self.nulls; return 8 * values.length + nulls.length; }
+        case "text": { const codes = self.codes; const dict = self.dict; const nulls = self.nulls;
+            return 4 * codes.length + nulls.length + dict.at[dict.size()] - dict.at[0] + 8 * dict.at.length;
+        }
+        case "vector": {
+            const values = self.values;
+            const nulls = self.nulls;
+            return 4 * values.length + nulls.length;
+        }
+        case "decimal": {
+            const values = self.values;
+            const highs = self.highs;
+            const scales = self.scales;
+            const nulls = self.nulls;
+            return 8 * values.length + 8 * highs.length + scales.length + nulls.length;
+        }
+        case "blob": { const blobOffsets = self.offsets; const blobValues = self.values; const blobNulls = self.nulls;
+            return 8 * blobOffsets.length + blobValues.length + blobNulls.length;
+        }
+        case "mixed": { const values = self.values; return 16 * values.length; }
+    }
+}
+/** The rows of a column that equal a number, read as words: each row's integer word (VALUES, NULLS) is WANT. NEVER: no
+ * row holds the number (a fraction past the column's scale). */
+export type WordMatch = {values: Vec<i64>; nulls: bytes; want: i64; never: bool;};
+/** WordMatch of V, an integer or a decimal, for an int column or a decimal one at one scale whose coefficients each fit
+ * a word; none for other columns. A walk that checks a condition on each row read a Value of it (Column.value). */
+export function Column.wordMatch(self: Column, v: Value): Option<WordMatch> {
+    let d = decOf(0, 0);
+    if (v.kind === "int") { const x = v.v; d = decOf(x, 0); } else if (v.kind === "decimal") { const x = v.d; d = x; }
+    else { return undefined; }
+    switch (self.kind) {
+        case "int": { const values = self.values; const nulls = self.nulls;
+            const r = rescale(d, 0);
+            if (r === undefined || decCompare(r, d) !== 0) {
+                return {values: values, nulls: nulls, want: 0, never: true};
+            }
+            return {values: values, nulls: nulls, want: decCoef(r), never: false};
+        }
+        case "decimal": {
+            const values = self.values;
+            const highs = self.highs;
+            const scale = self.scale;
+            const nulls = self.nulls;
+            if (scale < 0 || highs.length > 0) { return undefined; }
+            const r = rescale(d, scale);
+            if (r === undefined || !narrow(r) || decCompare(r, d) !== 0) {
+                return {values: values, nulls: nulls, want: 0, never: true};
+            }
+            return {values: values, nulls: nulls, want: decCoef(r), never: false};
+        }
+        case "float": { return undefined; }
+        case "text": { return undefined; }
+        case "blob": { return undefined; }
+        case "vector": { return undefined; }
+        case "mixed": { return undefined; }
+    }
+}
+/** Whether row ROW holds the number of M. */
+export function WordMatch.holds(self: WordMatch, row: i64): bool {
+    return !self.never && self.values[row] === self.want && (self.nulls.length === 0 || self.nulls[row] === 0u);
+}

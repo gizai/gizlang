@@ -507,7 +507,7 @@ it by that name, not by a relative path, as it imports a dependency (`package:mo
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
   `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizdb/data` in `web/`),
+  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizmodel/data` in `web/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.

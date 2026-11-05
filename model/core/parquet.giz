@@ -1,0 +1,1674 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Apache Parquet files read as GizDB columns (model/source.giz reads them as a table): the footer's
+// schema and row groups, and each row group's column chunks decoded into column.giz columns, a
+// dictionary-encoded text chunk keeping its dictionary as the column's. Flat schemas, and a list of
+// floats or doubles as a vector; the codecs UNCOMPRESSED, SNAPPY, GZIP, ZSTD and LZ4_RAW, every encoding the format defines for them
+// (PLAIN, the dictionary ones, RLE booleans, the three DELTA ones, BYTE_STREAM_SPLIT), data pages v1
+// and v2, and the logical types GizDB has: strings, integers, floats, booleans, decimals (up to 38
+// digits), dates, times and timestamps (MILLIS, MICROS, NANOS, INT96). Malformed input is an error,
+// never a fault: every read is bounded by the bytes it has. The writer at the end of the file writes the
+// same format back (see "the writer").
+import {I64_MAX} from "gizlang/math";
+import {
+    signed,
+    unsigned,
+    unzigzag,
+    readUVarintWithin,
+    MAX_VARINT_BYTES,
+    writeUVarint,
+    writeVarint,
+    writeU32LE,
+    writeU64LE,
+    writeU64BE,
+    writeF32LE,
+    writeF64LE,
+    unpackI64s,
+    unpackF64s,
+    unpackU32s,
+    unpackF32s
+}
+from "gizlang/text";
+import {Type, Value, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, DAY_US} from "../value.giz";
+import {Column, Texts, noTexts, textsOf} from "./column.giz";
+import {Dec, rescale, decText, decWords} from "../decimal.giz";
+import {gunzip, unsnappy, unzstd, unlz4, gzip, lz4, DecodeError} from "gizlang/compress";
+
+// ---- Thrift's compact protocol ---------------------------------------------------------------
+
+/** A decoded Thrift value: `k` its type (compact protocol ids: 1 true, 2 false, 3-6 integers, 7
+ * double, 8 binary, 9 list, 10 set, 11 map, 12 struct); a struct holds field `ids` and `kids`. */
+export type T = { k: i64; i: i64; d: f64; b: bytes; ids: Vec<i64>; kids: Vec<T>; };
+/** Allocation geometry of the same compact grammar used by metadata/page readers.
+ * Measuring retains no decoded tree and does not tighten the reader's wire semantics. */
+export type CompactLayout = {values: i64; fields: i64; binaryBytes: i64; depth: i64;};
+/** The deepest nesting of compact-protocol structs and lists that a reader accepts. */
+export const COMPACT_MAX_DEPTH: i64 = 64;
+function emptyCompactLayout(): CompactLayout { return {values: 0, fields: 0, binaryBytes: 0, depth: 0}; }
+function tOf(k: i64): T { return { k: k, i: 0, d: 0.0, b: b"", ids: [], kids: [] }; }
+/** A cursor over bytes: reads past the end set `bad` and give zeros. */
+type Cur = { data: bytes; at: i64; end: i64; bad: bool; };
+function cur(data: bytes, at: i64, end: i64): Cur { return { data: data, at: at, end: end, bad: false }; }
+function Cur.byte(self: mut Cur): u64 {
+    if (self.at >= self.end) { self.bad = true; return 0u; }
+    const b = self.data[self.at];
+    self.at += 1;
+    return b;
+}
+function Cur.uvarint(self: mut Cur): u64 {
+    if (self.bad) { if (self.at < self.end) { self.at += 1; } return 0u; }
+    const start = self.at;
+    try {
+        const value = readUVarintWithin(self.data, start, self.end, 64);
+        self.at = value.next;
+        return value.value;
+    } catch (error) {
+        self.at = error.next;
+        // The compact cursor consumed one extra available byte after a continued word.
+        // Preserve its failure coordinate without owning another LEB128 decoder.
+        if (error.continuation && self.at - start === MAX_VARINT_BYTES && self.at < self.end) { self.at += 1; }
+        self.bad = true; return 0u; }
+}
+function Cur.zvarint(self: mut Cur): i64 { return unzigzag(self.uvarint()); }
+/** Sizes are nonnegative i64s; malformed unsigned lengths return an error, never a cast fault. */
+function Cur.count(self: mut Cur): i64 {
+    const n = self.uvarint();
+    if (n > 9223372036854775807u) { self.bad = true; return 0; }
+    return i64(n);
+}
+function Cur.take(self: mut Cur, n: i64): bytes {
+    if (n < 0 || n > self.end - self.at) { self.bad = true; return b""; }
+    const out = self.data.slice(self.at, self.at + n);
+    self.at += n;
+    return out;
+}
+/** One value of compact type `k`. Nesting deeper than 64 is malformed. */
+function Cur.value(self: mut Cur, k: i64, depth: i64): T {
+    let layout = emptyCompactLayout(); return self.valueIn(k, depth, true, layout);
+}
+function Cur.valueIn(self: mut Cur, k: i64, depth: i64, keep: bool, layout: mut CompactLayout): T {
+    let t = tOf(k);
+    if (depth > COMPACT_MAX_DEPTH) { self.bad = true; return t; }
+    if (layout.values === I64_MAX) { self.bad = true; return t; }
+    layout.values += 1;
+    if (depth > layout.depth) { layout.depth = depth; }
+    if (k === 1 || k === 2) { t.i = 2 - k; return t; }
+    if (k >= 3 && k <= 6) { if (k === 3) { t.i = signed(self.byte(), 8); } else { t.i = self.zvarint(); } return t; }
+    if (k === 7) {
+        let w = 0u;
+        for (const s of range(0, 8)) { w = w | (self.byte() << u64(s * 8)); }
+        t.d = f64FromBits(w);
+        return t;
+    }
+    if (k === 8) {
+        const n = self.count();
+        if (n > self.end - self.at || n > I64_MAX - layout.binaryBytes) { self.bad = true; return t; }
+        layout.binaryBytes += n;
+        if (keep) { t.b = self.take(n); } else { self.at += n; }
+        return t;
+    }
+    if (k === 9 || k === 10) {
+        const h = self.byte();
+        let n = i64(h >> 4u); const et = i64(h & 15u);
+        if (n === 15) { n = self.count(); }
+        if (n > self.end - self.at) { self.bad = true; return t; }
+        for (const i of range(0, n)) {
+            if (et === 1 || et === 2) {
+                let e = tOf(1);
+                e.i = 0;
+                if (self.byte() === 1u) { e.i = 1; }
+                if (layout.values === I64_MAX) { self.bad = true; return t; }
+                layout.values += 1;
+                if (depth + 1 > layout.depth) { layout.depth = depth + 1; }
+                if (keep) { t.kids.push(e); }
+            }
+            else { const e = self.valueIn(et, depth + 1, keep, layout); if (keep) { t.kids.push(e); } }
+            if (self.bad) { return t; }
+        }
+        return t;
+    }
+    if (k === 11) {
+        const n = self.count();
+        if (n === 0) { return t; }
+        if (n > self.end - self.at) { self.bad = true; return t; }
+        const kv = self.byte();
+        for (const i of range(0, n)) {
+            const key = self.valueIn(i64(kv >> 4u), depth + 1, keep, layout);
+            const value = self.valueIn(i64(kv & 15u), depth + 1, keep, layout);
+            if (keep) { t.kids.push(key); t.kids.push(value); }
+            if (self.bad) { return t; }
+        }
+        return t;
+    }
+    if (k === 12) {
+        let last: i64 = 0;
+        while (true) {
+            const h = self.byte();
+            if (self.bad) { return t; }
+            if (h === 0u) { return t; }
+            const ft = i64(h & 15u);
+            const delta = i64(h >> 4u); let id = last;
+            if (delta === 0) { id = self.zvarint(); }
+            else { if (last > I64_MAX - delta) { self.bad = true; return t; } id = last + delta; }
+            last = id;
+            if (layout.fields === I64_MAX) { self.bad = true; return t; } layout.fields += 1;
+            const value = self.valueIn(ft, depth + 1, keep, layout); if (keep) { t.ids.push(id); t.kids.push(value); }
+            if (self.bad) { return t; }
+        }
+    }
+    self.bad = true;
+    return t;
+}
+/** Measure one footer struct using the canonical parser, before allocating its tree. */
+export function compactLayout(foot: bytes): CompactLayout throws string {
+    let c = cur(foot, 0, foot.length); let layout = emptyCompactLayout(); c.valueIn(12, 0, false, layout);
+    if (c.bad) { throw "Parquet footer malformed"; } return layout;
+}
+/** Field `id` of struct `t`, or an absent value (k 0). */
+export function T.at(self: T, id: i64): T {
+    for (const i of range(0, self.ids.length)) { if (self.ids[i] === id) { return self.kids[i]; } }
+    return tOf(0);
+}
+/** Whether the struct has the field ID. */
+export function T.has(self: T, id: i64): bool { return self.ids.includes(id); }
+function T.int(self: T, id: i64, otherwise: i64): i64 { if (!self.has(id)) { return otherwise; } return self.at(id).i; }
+
+// ---- the file's metadata ---------------------------------------------------------------------
+
+/** A column of the file: its name, the type GizDB reads it as, its physical type (0 BOOLEAN, 1
+ * INT32, 2 INT64, 3 INT96, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY, 7 FIXED_LEN_BYTE_ARRAY) and width, whether
+ * it may hold NULLs, the decimal scale (-1: no decimal) and the time unit it is stored in (1 ms, 2
+ * µs, 3 ns, 0 none; values are read as µs, days for a DATE). */
+export type Field = {
+    name: string;
+    ty: Type;
+    physical: i64;
+    width: i64;
+    optional: bool;
+    scale: i64;
+    unit: i64;
+    list: i64;
+};
+/** A column chunk of a row group: where its pages lie, their codec, value count and statistics
+ * (`min`/`max` plain-encoded, empty when the writer gave none). */
+export type Chunk = { start: i64; size: i64; codec: i64; values: i64; min: bytes; max: bytes; nulls: i64; };
+/** A row group: its row count and one chunk per leaf column. */
+export type RowGroup = { rows: i64; chunks: Vec<Chunk>; };
+/** The file metadata: its leaf fields, its row count and its row groups. */
+export type Meta = { fields: Vec<Field>; rows: i64; groups: Vec<RowGroup>; };
+
+/** The length of the footer of a file of `size` bytes whose last 8 bytes are `tail`. */
+export function footerLength(tail: bytes, size: i64): i64 throws string {
+    if (size < 12 || tail.length !== 8 || tail.slice(4, 8) !== b"PAR1") {
+        throw "not a Parquet file (no PAR1 footer)";
+    }
+    const n = i64(tail.readU32LE(0));
+    if (n <= 0 || n > size - 12) { throw "Parquet footer length out of range"; }
+    return n;
+}
+/** The metadata in a file's footer (the `footerLength` bytes before its last 8). */
+export function meta(foot: bytes): Meta throws string {
+    let c = cur(foot, 0, foot.length);
+    const fm = c.value(12, 0);
+    if (c.bad) { throw "Parquet footer malformed"; }
+    return metaOf(fm);
+}
+function metaOf(fm: T): Meta throws string {
+    const schema = fm.at(2).kids;
+    if (schema.length < 1) { throw "Parquet schema empty"; }
+    // The root, then each column: a leaf, or a list of floats (a vector, listOf).
+    const count = schema[0].int(5, 0);
+    let fields: Vec<Field> = [];
+    let i: i64 = 1;
+    while (i < schema.length) {
+        const s = schema[i];
+        if (s.int(5, 0) > 0 || s.int(3, 0) === 2) {
+            const f = listOf(schema, i);
+            fields.push(f.field);
+            i = f.next;
+            continue;
+        }
+        fields.push(fieldOf(s, s.int(3, 0) === 1));
+        i += 1;
+    }
+    if (fields.length !== count || i !== schema.length) {
+        throw "nested Parquet columns are not supported";
+    }
+    let groups: Vec<RowGroup> = [];
+    for (const g of fm.at(4).kids) {
+        let chunks: Vec<Chunk> = [];
+        for (const cc of g.at(1).kids) {
+            if (cc.at(1).b.length > 0) { throw "Parquet column chunks in other files are not supported"; }
+            const md = cc.at(3);
+            const data = md.int(9, 0);
+            let start = data;
+            if (md.has(11) && md.at(11).i > 0 && md.at(11).i < data) { start = md.at(11).i; }
+            const st = md.at(12);
+            let mn = st.at(6).b; let mx = st.at(5).b;
+            if (!st.has(6)) { mn = st.at(2).b; mx = st.at(1).b; }
+            chunks.push(
+                {
+                    start: start,
+                    size: md.int(7, 0),
+                    codec: md.int(4, 0),
+                    values: md.int(5, 0),
+                    min: mn,
+                    max: mx,
+                    nulls: st.int(3, -1)
+                }
+            );
+        }
+        if (chunks.length !== fields.length) {
+            throw `Parquet row group has ${chunks.length} columns, the schema ${fields.length}`;
+        }
+        groups.push({ rows: g.int(3, 0), chunks: chunks });
+    }
+    return { fields: fields, rows: fm.int(3, 0), groups: groups };
+}
+/** A list column and the schema element after it. */
+type Listed = { field: Field; next: i64; };
+/** The list of floats or doubles at schema[at] as a vector column (GizDB writes vectors so; so do the ANN data sets):
+ * a group of one repeated group of one leaf (LIST's three levels), a group of one repeated leaf (its two-level form), or
+ * a repeated leaf. Its `list` is the largest definition level, the one of a present element. Any other nesting is an error. */
+function listOf(schema: Vec<T>, at: i64): Listed throws string {
+    const nested = Result.err<Listed, string>("nested Parquet columns are not supported");
+    const top = schema[at];
+    let depth: i64 = 0; let i = at; let name = string(top.at(4).b);
+    // Each level adds one definition level when it is optional or repeated.
+    while (i < schema.length) {
+        const s = schema[i]; const rep = s.int(3, 0); const kids = s.int(5, 0);
+        if (rep !== 0) { depth += 1; }
+        if (kids === 0) { break; }
+        if (kids !== 1 || i - at >= 2) { return nested; }
+        i += 1;
+    }
+    if (i >= schema.length) { return nested; }
+    // Exactly one repeated level on the way down.
+    let repeated: i64 = 0; for (const k of range(at, i + 1)) { if (schema[k].int(3, 0) === 2) { repeated += 1; } }
+    const leaf = schema[i]; const p = leaf.int(1, -1);
+    if (repeated !== 1 || (p !== 4 && p !== 5)) { return nested; }
+    const f: Field = {
+        name: name,
+        ty: { kind: "vector", dim: 0 },
+        physical: p,
+        width: 0,
+        optional: true,
+        scale: -1,
+        unit: 0,
+        list: depth
+    };
+    return { field: f, next: i + 1 };
+}
+/** The GizDB type of a leaf by its logical type (field 10), else its converted type (6), else its
+ * physical type. */
+function fieldOf(s: T, optional: bool): Field throws string {
+    const named = s.at(4).b;
+    if (!named.isUtf8(0, named.length)) { throw "Parquet column name is not UTF-8"; }
+    const name = string(named);
+    const p = s.int(1, -1);
+    let f: Field = {
+        name: name,
+        ty: { kind: "text" },
+        physical: p,
+        width: s.int(2, 0),
+        optional: optional,
+        scale: -1,
+        unit: 0,
+        list: 0
+    };
+    const lt = s.at(10);
+    const ct = s.int(6, -1);
+    if (p === 0) { f.ty = { kind: "boolean" }; return f; }
+    if (p === 4 || p === 5) { f.ty = { kind: "float" }; return f; }
+    if (p === 3) { f.ty = { kind: "temporal", unit: TIMESTAMP }; f.unit = 2; return f; }
+    // DECIMAL: logical 5 {scale 1, precision 2}, or converted 5 with the element's scale (7).
+    if (lt.has(5) || ct === 5) {
+        let scale = s.int(7, 0); let precision = s.int(8, 0);
+        if (lt.has(5)) { scale = lt.at(5).int(1, 0); precision = lt.at(5).int(2, 0); }
+        if (precision > 38 || scale > 38 || scale < 0) {
+            throw `Parquet decimal ${name} wider than 38 digits`;
+        }
+        if (p === 6 || p === 7 && f.width > 16) {
+            throw `Parquet decimal ${name} stored in more than 16 bytes`;
+        }
+        f.ty = { kind: "decimal", scale }; f.scale = scale;
+        return f;
+    }
+    if (lt.has(6) || ct === 6) { f.ty = { kind: "temporal", unit: DATE }; return f; }
+    if (lt.has(8) || ct === 9 || ct === 10) {
+        let unit: i64 = 2; let utc = true;
+        if (lt.has(8)) {
+            const u = lt.at(8).at(2);
+            if (u.has(1)) { unit = 1; } else if (u.has(3)) { unit = 3; }
+            utc = lt.at(8).int(1, 1) === 1;
+        }
+        else if (ct === 9) { unit = 1; }
+        f.unit = unit;
+        f.ty = { kind: "temporal", unit: TIMESTAMP }; if (utc) { f.ty = { kind: "temporal", unit: TIMESTAMPTZ }; }
+        return f;
+    }
+    if (lt.has(7) || ct === 7 || ct === 8) {
+        let unit: i64 = 2;
+        if (lt.has(7)) {
+            const u = lt.at(7).at(2);
+            if (u.has(1)) { unit = 1; } else if (u.has(3)) { unit = 3; }
+        } else if (ct === 7) {
+            unit = 1;
+        }
+        f.unit = unit; f.ty = { kind: "temporal", unit: TIME };
+        return f;
+    }
+    if (p === 1 || p === 2) { f.ty = { kind: "int" }; return f; }
+    // Only declared string semantics require UTF-8; unannotated binary remains opaque bytes.
+    if (p === 6 || p === 7) {
+        f.ty = { kind: "blob" };
+        if (lt.has(1) || lt.has(4) || lt.has(12) || ct === 0 || ct === 4 || ct === 19) { f.ty = { kind: "text" }; }
+        return f;
+    }
+    throw `Parquet column ${name} has unknown physical type ${p}`;
+}
+
+// ---- pages -----------------------------------------------------------------------------------
+
+/** Column `f`'s chunk of `rows` rows, from its bytes (`data`, the chunk's `size` bytes from its
+ * start), as a column of `rows` values. */
+export function decodeChunk(f: Field, ch: Chunk, data: bytes, rows: i64): Column throws string {
+    let st = new State(f, rows);
+    let at: i64 = 0;
+    while (at < data.length && st.rows < rows) {
+        let c = cur(data, at, data.length);
+        const h = c.value(12, 0);
+        if (c.bad) { throw `Parquet page header of ${f.name} malformed`; }
+        const csize = h.int(3, 0);
+        if (csize < 0 || c.at + csize > data.length) {
+            throw `Parquet page of ${f.name} runs past its chunk`;
+        }
+        const body = data.slice(c.at, c.at + csize);
+        at = c.at + csize;
+        st.applyPage(ch, h, body);
+    }
+    if (st.rows !== rows) { throw `Parquet column ${f.name} has ${st.rows} values for ${rows} rows`; }
+    return st.finish();
+}
+
+function State.applyPage(self: mut State, ch: Chunk, h: T, body: bytes): bool throws string {
+    const kind = h.int(1, -1); const usize = h.int(2, 0); const f = self.f;
+    if (kind === 2) {
+        const dh = h.at(7);
+        const plain = decompress(ch.codec, body, usize);
+        self.dictionary(plain, dh.int(1, 0));
+    } else if (kind === 0) {
+        const dh = h.at(5);
+        const plain = decompress(ch.codec, body, usize);
+        self.page(plain, 0, dh.int(1, 0), dh.int(2, 0), -1, -1);
+    } else if (kind === 3) {
+        const dh = h.at(8);
+        // v2: the levels come first, never compressed; the values after them are when is_compressed.
+        const dl = dh.int(5, 0); const rl = dh.int(6, 0);
+        if (dl < 0 || rl < 0 || rl + dl > body.length) {
+            throw `Parquet v2 page of ${f.name} has bad level lengths`;
+        }
+        if (rl > 0 && self.f.list === 0) { throw "repeated Parquet columns are not supported"; }
+        let rest = body.slice(rl + dl, body.length);
+        if (dh.int(7, 1) === 1) { rest = decompress(ch.codec, rest, usize - rl - dl); }
+        let page = body.slice(0, rl + dl);
+        page += rest;
+        self.page(page, rl, dh.int(1, 0), dh.int(4, 0), dl, rl);
+    }
+    // An index page (1) carries nothing a scan needs.
+    return true;
+}
+
+/** A bounded header parsed by the same Compact Thrift owner as resident chunks.
+ * The caller must admit the header window before parsing, then the body/decode credit. */
+export type PageHeader = {value: T; bytes: i64; compressed: i64; plain: i64; kind: i64; rows: i64; encoding: i64;};
+/** The page header at the start of DATA, refused when DATA is longer than MAXPAGEBYTES or the page has more than MAXPAGEROWS rows. */
+export function pageHeader(data: bytes, maxPageBytes: i64, maxPageRows: i64): PageHeader throws string {
+    if (maxPageBytes <= 0 || maxPageRows <= 0 || data.length > maxPageBytes) {
+        throw "invalid Parquet page header allowance";
+    }
+    let c = cur(data, 0, data.length); const h = c.value(12, 0);
+    if (c.bad) { throw "Parquet page header malformed or exceeds its admitted window"; }
+    return pageShape(h, c.at, maxPageBytes, maxPageRows);
+}
+/** The page header at AT of a chunk's bytes DATA, with no copy of them: its page ends within DATA. */
+export function pageHeaderAt(data: bytes, at: i64): PageHeader throws string {
+    if (at < 0 || at >= data.length) { throw "Parquet page header outside its chunk"; }
+    let c = cur(data, at, data.length); const h = c.value(12, 0);
+    if (c.bad) { throw "Parquet page header malformed"; }
+    const page = pageShape(h, c.at - at, I64_MAX, I64_MAX);
+    if (page.compressed > data.length - c.at) { throw "Parquet page runs past its chunk"; }
+    return page;
+}
+function pageShape(h: T, headerBytes: i64, maxPageBytes: i64, maxPageRows: i64): PageHeader throws string {
+    const kind = h.int(1, -1); const size = h.int(3, -1); const plain = h.int(2, -1);
+    let n: i64 = 0; let encoding: i64 = 0;
+    if (kind === 0) { const d = h.at(5); n = d.int(1, -1); encoding = d.int(2, -1); }
+    else if (kind === 2) { const d = h.at(7); n = d.int(1, -1); encoding = d.int(2, -1); }
+    else if (kind === 3) { const d = h.at(8); n = d.int(1, -1); encoding = d.int(4, -1); }
+    else if (kind !== 1) { throw "unsupported Parquet page kind"; }
+    if (size < 0 || plain < 0 || size > maxPageBytes || plain > maxPageBytes || n < 0 || n > maxPageRows) {
+        throw "Parquet page exceeds byte/row allowance";
+    }
+    if (headerBytes <= 0 || headerBytes > maxPageBytes) { throw "Parquet header exceeds window"; }
+    return {value: h, bytes: headerBytes, compressed: size, plain: plain, kind, rows: n, encoding};
+}
+function checkedPageHeader(h: PageHeader): bool throws string {
+    const actual = pageShape(h.value, h.bytes, I64_MAX, I64_MAX);
+    if (
+        actual.compressed !== h.compressed
+            || actual.plain !== h.plain
+            || actual.kind !== h.kind
+            || actual.rows !== h.rows
+            || actual.encoding !== h.encoding
+    ) {
+        throw "Parquet page shape differs from canonical header";
+    }
+    return true;
+}
+
+/** The dictionary alone survives page boundaries; plain data pages do not retain
+ * all earlier output dictionaries/rows. Source owns encoded offsets and page leases. */
+export type PageDecoder = {
+    dictionary: State;
+    rows: i64;
+    expected: i64;
+    dictionaryBytes: i64;
+    /** A text dictionary built once for the pages of its codes alone, and the strings it holds (-1 none). */
+    texts: Texts;
+    textsSize: i64;
+};
+/** A decoder of the pages of one chunk of F, which holds ROWS rows. */
+export function pageDecoder(f: Field, rows: i64): PageDecoder throws string {
+    if (rows < 0) { throw "negative Parquet chunk population"; }
+    return {dictionary: new State(f, 0), rows: 0, expected: rows, dictionaryBytes: 0, texts: noTexts(), textsSize: -1};
+}
+/** Conservative logical overlap, including expanding delta prefixes and repeated
+ * binary dictionary values. This is admission credit, not allocator/RSS bytes. */
+export function pageDecodeCredit(decoder: PageDecoder, h: PageHeader, allowance: i64): i64 throws string {
+    checkedPageHeader(h);
+    if (allowance < 0 || h.rows < 0 || h.plain < 0 || h.compressed < 0) {
+        throw "invalid Parquet decode allowance";
+    }
+    let credit: i64 = 4096; const factors = [h.compressed, h.plain, h.bytes, decoder.dictionaryBytes];
+    for (const bytes of factors) {
+        if (bytes > (allowance - credit) / 16) { throw "Parquet page decode exceeds allowance"; }
+        credit += 16 * bytes;
+    }
+    if (h.rows > (allowance - credit) / 512) { throw "Parquet page rows exceed decode allowance"; }
+    credit += 512 * h.rows;
+    let expansion: i64 = 0;
+    if (h.encoding === 7) { expansion = h.plain; }
+    if ((h.encoding === 2 || h.encoding === 8) && decoder.dictionary.f.ty.kind === "blob") {
+        expansion = decoder.dictionaryBytes;
+    }
+    if (expansion > 0) {
+        if (h.rows > (allowance - credit) / expansion / 4) {
+            throw "Parquet expanding values exceed decode allowance";
+        }
+        credit += 4 * h.rows * expansion;
+    }
+    return credit;
+}
+/** The column of one page of the chunk CH with header H and body BODY; none for a dictionary or index page. */
+export function PageDecoder.decode(
+    self: mut PageDecoder, ch: Chunk, h: PageHeader, body: bytes
+): Option<Column> throws string {
+    checkedPageHeader(h);
+    if (body.length !== h.compressed) { throw "Parquet page body length differs from header"; }
+    if (h.kind === 2) {
+        let dictionary = new State(self.dictionary.f, 0); dictionary.applyPage(ch, h.value, body);
+        self.dictionary = dictionary; self.dictionaryBytes = h.plain; return undefined;
+    }
+    if (h.kind === 1) { return undefined; }
+    // A list page's header counts its elements, not its rows.
+    const list = self.dictionary.f.list > 0;
+    if (!list && h.rows > self.expected - self.rows) { throw "Parquet page population exceeds chunk"; }
+    let page = self.dictionary; page.applyPage(ch, h.value, body);
+    if (!list && page.rows !== h.rows) { throw "Parquet decoded page population differs from header"; }
+    if (page.rows > self.expected - self.rows) { throw "Parquet page population exceeds chunk"; }
+    self.rows += page.rows;
+    // The pages of a dictionary's codes share one built dictionary: built a page, a window of a row group's pages held it
+    // once a page, and gathering them merged the copies.
+    if (page.text() && page.dict.length === self.dictionary.dict.length) {
+        if (self.textsSize !== page.dict.length) { self.texts = textsOf(page.dict); self.textsSize = page.dict.length; }
+        let nulls = b""; if (page.anyNull) { nulls = page.nulls; }
+        return Column.text(page.codes, self.texts, false, nulls);
+    }
+    return page.finish();
+}
+/** True once the decoded pages hold as many rows as the chunk; an error otherwise. */
+export function PageDecoder.finish(self: PageDecoder): bool throws string {
+    if (self.rows !== self.expected) { throw "Parquet column population differs from chunk"; }
+    return true;
+}
+
+/** A chunk being decoded: the values so far by kind, NULL flags, and the dictionary. */
+type State = {
+    f: Field;
+    rows: i64;
+    ints: Vec<i64>;
+    highs: Vec<i64>;
+    floats: Vec<f64>;
+    codes: Vec<u32>;
+    nulls: bytes;
+    anyNull: bool;
+    /** Text: the column's dictionary and its index; other kinds: the dictionary page's values. */
+    dict: Vec<string>;
+    index: Map<string, u32>;
+    dints: Vec<i64>;
+    dhighs: Vec<i64>;
+    dfloats: Vec<f64>;
+    dbytes: Vec<bytes>;
+    offsets: Vec<i64>;
+    binary: bytes;
+    /** A list column: the elements of its non-NULL rows, and their one length. */
+    vecs: Vec<f32>;
+    dim: i64;
+};
+function newState(f: Field, rows: i64): State {
+    return {
+        f: f,
+        rows: 0,
+        ints: [],
+        highs: [],
+        floats: [],
+        codes: [],
+        nulls: b"",
+        anyNull: false,
+        dict: [],
+        index: new Map<string, u32>(),
+        dints: [],
+        dhighs: [],
+        dfloats: [],
+        dbytes: [],
+        offsets: [0],
+        binary: b"",
+        vecs: [],
+        dim: 0
+    };
+}
+function State.text(self: State): bool {
+    const ty = self.f.ty;
+    if (ty.kind === "text") { return true; }
+    return false;
+}
+function State.float(self: State): bool {
+    const ty = self.f.ty;
+    if (ty.kind === "float") { return true; }
+    return false;
+}
+
+/** Decoded values of one page or dictionary, before NULLs are placed. */
+type Vals = { ints: Vec<i64>; highs: Vec<i64>; floats: Vec<f64>; texts: Vec<bytes>; codes: Vec<i64>; };
+function noVals(): Vals { return { ints: [], highs: [], floats: [], texts: [], codes: [] }; }
+
+function State.dictionary(self: mut State, data: bytes, n: i64): bool throws string {
+    const v = plainValues(self.f, data, 0, n);
+    if (self.f.ty.kind === "blob") { self.dbytes = v.texts; return true; }
+    if (self.text()) {
+        // A dictionary page restarts the codes: the chunk's dictionary keeps every value it had.
+        self.dints = [];
+        for (const t of v.texts) {
+            if (!t.isUtf8(0, t.length)) { throw `Parquet text of ${self.f.name} is not UTF-8`; }
+            const s = string(t);
+            const next = u64(self.dict.length);
+            const code = self.index.merge(s, next, (old, fresh) => { return old; });
+            if (code === next) { self.dict.push(s); }
+            self.dints.push(i64(code));
+        }
+        return true;
+    }
+    self.dints = v.ints; self.dhighs = v.highs; self.dfloats = v.floats;
+    return true;
+}
+
+/** A data page of `n` values (NULLs included), its values in `encoding`. `levels` -1: v1, the
+ * definition levels prefixed by their 4-byte length; else v2, `levels` bytes of them first. A list
+ * column's repetition levels come before them: `reps` bytes from 0 (v2), or prefixed by their length (v1, -1). */
+function State.page(
+    self: mut State, data: bytes, at0: i64, n: i64, encoding: i64, levels: i64, reps: i64
+): bool throws string {
+    let at = at0;
+    let defs: Vec<i64> = [];
+    let live = n;
+    if (self.f.list > 0) {
+        let rs: Vec<i64> = [];
+        if (reps < 0) {
+            if (at + 4 > data.length) { throw "Parquet page truncated"; }
+            const len = i64(data.readU32LE(at)); at += 4;
+            if (len < 0 || at + len > data.length) { throw "Parquet repetition levels truncated"; }
+            rs = hybrid(data, at, at + len, 1, n); at += len;
+        } else { rs = hybrid(data, 0, reps, 1, n); }
+        let len = levels;
+        if (levels < 0) {
+            if (at + 4 > data.length) { throw "Parquet page truncated"; }
+            len = i64(data.readU32LE(at));
+            at += 4;
+        }
+        if (len < 0 || at + len > data.length) { throw "Parquet definition levels truncated"; }
+        defs = hybrid(data, at, at + len, bitsOf(self.f.list), n);
+        at += len;
+        live = 0; for (const d of defs) { if (d === self.f.list) { live += 1; } }
+        const v = self.values(data, at, live, encoding);
+        return self.placeLists(v, rs, defs, live);
+    }
+    if (self.f.optional) {
+        let len = levels;
+        if (levels < 0) {
+            if (at + 4 > data.length) { throw "Parquet page truncated"; }
+            len = i64(data.readU32LE(at));
+            at += 4;
+        }
+        if (len < 0 || at + len > data.length) { throw "Parquet definition levels truncated"; }
+        defs = hybrid(data, at, at + len, 1, n);
+        at += len;
+        live = 0; for (const d of defs) { live += d; }
+    } else if (levels > 0) { at += levels; }
+    const v = self.values(data, at, live, encoding);
+    self.place(v, defs, n, live);
+    return true;
+}
+/** The page's `live` values from `at`, in `encoding`. */
+function State.values(self: State, data: bytes, at: i64, live: i64, encoding: i64): Vals throws string {
+    let v = noVals();
+    if (encoding === 2 || encoding === 8) {
+        if (at >= data.length) { if (live > 0) { throw "Parquet dictionary indices truncated"; } }
+        else {
+            const bw = i64(data[at]);
+            if (bw > 32) { throw `Parquet dictionary index width ${bw}`; }
+            v.codes = hybrid(data, at + 1, data.length, bw, live);
+        }
+    }
+    else if (encoding === 0) { v = plainValues(self.f, data, at, live); }
+    else if (encoding === 3 && self.f.physical === 0) {
+        if (at + 4 > data.length) { throw "Parquet page truncated"; }
+        const len = i64(data.readU32LE(at));
+        v.ints = hybrid(data, at + 4, at + 4 + len, 1, live);
+    }
+    else if (encoding === 5) {
+        if (self.f.physical !== 1 && self.f.physical !== 2) {
+            throw "DELTA_BINARY_PACKED on a non-integer column";
+        }
+        let c = cur(data, at, data.length);
+        v.ints = deltas(c, live);
+        if (self.f.physical === 1) { v.ints = int32s(v.ints); }
+    }
+    else if (encoding === 6) { let c = cur(data, at, data.length); v.texts = deltaLengths(c, live); }
+    else if (encoding === 7) {
+        let c = cur(data, at, data.length);
+        const prefixes = deltas(c, live);
+        const suffixes = deltaLengths(c, live);
+        let prev = b"";
+        for (const i of range(0, live)) {
+            if (prefixes[i] < 0 || prefixes[i] > prev.length) {
+                throw "Parquet DELTA_BYTE_ARRAY prefix out of range";
+            }
+            let x = prev.slice(0, prefixes[i]); x += suffixes[i];
+            v.texts.push(x); prev = x;
+        }
+    }
+    else if (encoding === 9) { v = streamSplit(self.f, data, at, live); }
+    else { throw `Parquet encoding ${encoding} is not supported`; }
+    if (v.texts.length > 0 && self.f.physical !== 6 && self.f.physical !== 7) {
+        throw "Parquet byte arrays in a non-binary column";
+    }
+    if (v.texts.length > 0 && (self.f.physical === 6 || self.f.physical === 7) && self.f.scale >= 0) {
+        v = fixedDecimals(v.texts);
+    }
+    return v;
+}
+/** Appends a list page's rows: a row starts at repetition level 0, and each entry at the largest definition
+ * level is one element. A row of no elements (a NULL or an empty list) is a NULL vector; every other row has the
+ * column's one length, its dimension. A missing element inside a list is an error. */
+function State.placeLists(self: mut State, v: Vals, rs: Vec<i64>, defs: Vec<i64>, live: i64): bool throws string {
+    const dict = v.codes.length > 0;
+    if (v.floats.length < live && v.codes.length < live) {
+        throw `Parquet page of ${self.f.name} holds too few values`;
+    }
+    if (rs.length > 0 && rs[0] !== 0) { throw `Parquet page of ${self.f.name} starts inside a list`; }
+    let k: i64 = 0; let i: i64 = 0;
+    while (i < rs.length) {
+        let end = i + 1; while (end < rs.length && rs[end] !== 0) { end += 1; }
+        if (defs[i] < self.f.list) {
+            if (end > i + 1) { throw `Parquet list of ${self.f.name} has a NULL element`; }
+            if (!self.anyNull) { self.nulls = new Array(self.rows).fill(0u); self.anyNull = true; }
+            self.nulls.push(1u);
+        } else {
+            if (self.dim === 0) { self.dim = end - i; }
+            if (end - i !== self.dim) {
+                throw `Parquet vectors of ${self.f.name} have lengths ${self.dim} and ${end - i}`;
+            }
+            if (self.anyNull) { self.nulls.push(0u); }
+            for (const j of range(i, end)) {
+                if (defs[j] !== self.f.list) { throw `Parquet list of ${self.f.name} has a NULL element`; }
+                if (dict) {
+                    const c = v.codes[k];
+                    if (c < 0 || c >= self.dfloats.length) {
+                        throw "Parquet dictionary index out of range";
+                    }
+                    self.vecs.push(self.dfloats[c]);
+                }
+                else { self.vecs.push(v.floats[k]); }
+                k += 1;
+            }
+        }
+        self.rows += 1;
+        i = end;
+    }
+    return true;
+}
+/** The bits of a level of at most `x`. */
+function bitsOf(x: i64): i64 { let b: i64 = 0; while ((1 << b) <= x) { b += 1; } return b; }
+/** Appends a page's `live` values at the rows `defs` marks defined (all when empty). */
+function State.place(self: mut State, v: Vals, defs: Vec<i64>, n: i64, live: i64): bool throws string {
+    const dict = v.codes.length > 0;
+    let have = v.ints.length;
+    if (v.floats.length > have) { have = v.floats.length; }
+    if (v.texts.length > have) { have = v.texts.length; }
+    if (v.codes.length > have) { have = v.codes.length; }
+    if (have < live) { throw `Parquet page of ${self.f.name} holds ${have} values, ${live} expected`; }
+    const text = self.text(); const fl = self.float();
+    let k: i64 = 0;
+    for (const i of range(0, n)) {
+        const defined = defs.length === 0 || defs[i] === 1;
+        if (!defined) {
+            if (!self.anyNull) { self.nulls = new Array(self.rows).fill(0u); self.anyNull = true; }
+            self.nulls.push(1u);
+            if (self.f.ty.kind === "blob") {
+                self.offsets.push(self.binary.length);
+            } else if (text) {
+                self.codes.push(0u);
+            } else if (fl) {
+                self.floats.push(0.0);
+            } else {
+                self.ints.push(0);
+                if (self.highs.length > 0) { self.highs.push(0); }
+            }
+            self.rows += 1;
+            continue;
+        }
+        if (self.anyNull) { self.nulls.push(0u); }
+        if (self.f.ty.kind === "blob") {
+            if (dict) {
+                const code = v.codes[k];
+                if (code < 0 || code >= self.dbytes.length) {
+                    throw "Parquet binary dictionary index out of range";
+                }
+                self.binary += self.dbytes[code];
+            }
+            else { self.binary += v.texts[k]; }
+            self.offsets.push(self.binary.length);
+        } else if (text) {
+            if (dict) {
+                const c = v.codes[k];
+                if (c < 0 || c >= self.dints.length) { throw "Parquet dictionary index out of range"; }
+                self.codes.push(u64(self.dints[c]));
+            }
+            else {
+                const textBytes = v.texts[k];
+                if (!textBytes.isUtf8(0, textBytes.length)) {
+                    throw `Parquet text of ${self.f.name} is not UTF-8`;
+                }
+                const s = string(textBytes);
+                const next = u64(self.dict.length);
+                const code = self.index.merge(s, next, (old, fresh) => { return old; });
+                if (code === next) { self.dict.push(s); }
+                self.codes.push(code);
+            }
+        } else if (fl) {
+            if (dict) {
+                const c = v.codes[k];
+                if (c < 0 || c >= self.dfloats.length) { throw "Parquet dictionary index out of range"; }
+                self.floats.push(self.dfloats[c]);
+            }
+            else { self.floats.push(v.floats[k]); }
+        } else {
+            let x: i64 = 0; let hi: i64 = 0; let wide = false;
+            if (dict) {
+                const c = v.codes[k];
+                if (c < 0 || c >= self.dints.length) { throw "Parquet dictionary index out of range"; }
+                x = self.dints[c]; if (self.dhighs.length > 0) { hi = self.dhighs[c]; wide = true; }
+            } else { x = v.ints[k]; if (v.highs.length > 0) { hi = v.highs[k]; wide = true; } }
+            // The first wide value must retain its high word even at row zero; later narrow values extend their sign.
+            let high = self.highs.length > 0;
+            if (wide && !high && hi !== x >> 63) {
+                for (const y of self.ints) { self.highs.push(y >> 63); }
+                high = true;
+            }
+            self.ints.push(x);
+            if (high) { if (!wide) { hi = x >> 63; } self.highs.push(hi); }
+        }
+        k += 1;
+        self.rows += 1;
+    }
+    return true;
+}
+function State.finish(self: State): Column {
+    let nulls = b""; if (self.anyNull) { nulls = self.nulls; }
+    if (self.f.list > 0) {
+        // A NULL row holds zeros; rows of only NULLs have no dimension yet.
+        if (self.dim === 0) {
+            let none: Vec<Value> = [];
+            for (const i of range(0, self.rows)) { none.push({ kind: "null" }); }
+            return { kind: "mixed", values: none };
+        }
+        if (!self.anyNull) { return { kind: "vector", dim: self.dim, values: self.vecs, nulls }; }
+        let out: Vec<f32> = []; let k: i64 = 0;
+        for (const i of range(0, self.rows)) {
+            if (nulls[i] === 1u) { for (const j of range(0, self.dim)) { out.push(0.0); } }
+            else { for (const j of range(0, self.dim)) { out.push(self.vecs[k]); k += 1; } }
+        }
+        return { kind: "vector", dim: self.dim, values: out, nulls };
+    }
+    if (self.f.ty.kind === "blob") { return { kind: "blob", offsets: self.offsets, values: self.binary, nulls }; }
+    if (self.text()) { return { kind: "text", codes: self.codes, dict: textsOf(self.dict), sorted: false, nulls }; }
+    if (self.float()) { return { kind: "float", values: self.floats, nulls }; }
+    if (self.f.scale >= 0) {
+        return { kind: "decimal", values: self.ints, highs: self.highs, scale: self.f.scale, scales: b"", nulls };
+    }
+    // Times in µs (DATE in days as stored).
+    let ints = self.ints;
+    if (self.f.unit === 1) { for (const i of range(0, ints.length)) { ints[i] = ints[i] * 1000; } }
+    else if (self.f.unit === 3) { for (const i of range(0, ints.length)) { ints[i] = floorDiv1000(ints[i]); } }
+    return { kind: "int", values: ints, nulls };
+}
+function floorDiv1000(x: i64): i64 { let q = x / 1000; if (x % 1000 !== 0 && x < 0) { q -= 1; } return q; }
+
+/** `n` PLAIN values of `f` from `at`. */
+function plainValues(f: Field, data: bytes, at: i64, n: i64): Vals throws string {
+    let v = noVals();
+    const p = f.physical;
+    if (p === 0) {
+        if (at + (n + 7) / 8 > data.length) { throw "Parquet booleans truncated"; }
+        for (const i of range(0, n)) { v.ints.push(i64((data[at + i / 8] >> u64(i % 8)) & 1u)); }
+        return v;
+    }
+    if (p === 1) {
+        if (at + n * 4 > data.length) { throw "Parquet INT32 values truncated"; }
+        for (const x of unpackU32s(data, at, n)) { v.ints.push(signed(x, 32)); }
+        return v;
+    }
+    if (p === 2) {
+        if (at + n * 8 > data.length) { throw "Parquet INT64 values truncated"; }
+        v.ints = unpackI64s(data, at, n);
+        return v;
+    }
+    if (p === 3) {
+        // INT96: nanoseconds of the day (8 bytes), then the Julian day (4); read as µs since 1970.
+        if (at + n * 12 > data.length) { throw "Parquet INT96 values truncated"; }
+        for (const i of range(0, n)) {
+            const o = at + i * 12;
+            const ns = signed(data.readU64LE(o), 64); const jd = i64(data.readU32LE(o + 8));
+            v.ints.push((jd - 2440588) * DAY_US + floorDiv1000(ns));
+        }
+        // Stored in µs already: unit 2 leaves them.
+        return v;
+    }
+    if (p === 4) {
+        if (at + n * 4 > data.length) { throw "Parquet FLOAT values truncated"; }
+        for (const x of unpackF32s(data, at, n)) { v.floats.push(f64(x)); }
+        return v;
+    }
+    if (p === 5) {
+        if (at + n * 8 > data.length) { throw "Parquet DOUBLE values truncated"; }
+        v.floats = unpackF64s(data, at, n);
+        return v;
+    }
+    if (p === 6) {
+        let o = at;
+        for (const i of range(0, n)) {
+            if (o + 4 > data.length) { throw "Parquet byte array truncated"; }
+            const len = i64(data.readU32LE(o)); o += 4;
+            if (o + len > data.length) { throw "Parquet byte array truncated"; }
+            v.texts.push(data.slice(o, o + len)); o += len;
+        }
+        if (f.scale >= 0) { return fixedDecimals(v.texts); }
+        return v;
+    }
+    if (p === 7) {
+        const w = f.width;
+        if (w <= 0 || at + n * w > data.length) { throw "Parquet fixed-length values truncated"; }
+        for (const i of range(0, n)) { v.texts.push(data.slice(at + i * w, at + i * w + w)); }
+        if (f.scale >= 0) { return fixedDecimals(v.texts); }
+        return v;
+    }
+    throw `Parquet physical type ${p}`;
+}
+/** Big-endian two's complement coefficients of up to 16 bytes as 128-bit (low, high) words. */
+function fixedDecimals(texts: Vec<bytes>): Vals throws string {
+    let v = noVals();
+    let wide = false;
+    for (const t of texts) {
+        if (t.length > 16) { throw "Parquet decimal wider than 16 bytes"; }
+        let lo = 0u; let hi = 0u;
+        const neg = t.length > 0 && t[0] >= 128u;
+        if (neg) { lo = 18446744073709551615u; hi = 18446744073709551615u; }
+        for (const b of t) { hi = (hi << 8u) | (lo >> 56u); lo = (lo << 8u) | b; }
+        const l = signed(lo, 64); const h = signed(hi, 64);
+        v.ints.push(l); v.highs.push(h);
+        if (h !== l >> 63) { wide = true; }
+    }
+    if (!wide) { v.highs = []; }
+    return v;
+}
+/** BYTE_STREAM_SPLIT: byte k of value i at data[at + k * n + i]. */
+function streamSplit(f: Field, data: bytes, at: i64, n: i64): Vals throws string {
+    let w: i64 = 0;
+    if (f.physical === 4 || f.physical === 1) {
+        w = 4;
+    } else if (f.physical === 5 || f.physical === 2) {
+        w = 8;
+    } else if (f.physical === 7) {
+        w = f.width;
+    }
+    if (w === 0 || at + n * w > data.length) { throw "Parquet BYTE_STREAM_SPLIT values truncated"; }
+    let joined = b"";
+    for (const i of range(0, n)) { for (const k of range(0, w)) { joined.push(data[at + k * n + i]); } }
+    if (f.physical === 7) {
+        let v = noVals();
+        for (const i of range(0, n)) { v.texts.push(joined.slice(i * w, i * w + w)); }
+        if (f.scale >= 0) { return fixedDecimals(v.texts); }
+        return v;
+    }
+    let g = f; g.physical = f.physical;
+    return plainValues(g, joined, 0, n);
+}
+/** `n` values of the RLE/bit-packed hybrid of width `bw` in data[at, end). */
+function hybrid(data: bytes, at: i64, end: i64, bw: i64, n: i64): Vec<i64> throws string {
+    let out: Vec<i64> = [];
+    let c = cur(data, at, end);
+    const bytesPer = (bw + 7) / 8;
+    while (out.length < n) {
+        const h = c.uvarint();
+        if (c.bad) { throw "Parquet RLE run truncated"; }
+        if ((h & 1u) === 0u) {
+            const count = i64(h >> 1u);
+            let x = 0u;
+            for (const i of range(0, bytesPer)) { x = x | (c.byte() << u64(8 * i)); }
+            if (c.bad) { throw "Parquet RLE run truncated"; }
+            let k = count; if (out.length + k > n) { k = n - out.length; }
+            for (const i of range(0, k)) { out.push(i64(x)); }
+        } else {
+            const groups = i64(h >> 1u);
+            const total = groups * 8;
+            const nbytes = groups * bw;
+            if (c.at + nbytes > end) { throw "Parquet bit-packed run truncated"; }
+            unpackBits(data, c.at, bw, total, n, out);
+            c.at += nbytes;
+        }
+    }
+    return out;
+}
+/** The `bw` bits from bit `bit` of data[at] on, least significant first. */
+function bitsAt(data: bytes, at: i64, bit: i64, bw: i64): u64 {
+    let x = 0u; let got: i64 = 0;
+    while (got < bw) {
+        const byte = data[at + (bit + got) / 8];
+        const off = (bit + got) % 8;
+        let take = 8 - off; if (take > bw - got) { take = bw - got; }
+        x = x | (((byte >> u64(off)) & ((1u << u64(take)) - 1u)) << u64(got));
+        got += take;
+    }
+    return x;
+}
+/** `count` values of `bw` bits each, least significant first, from data[at]; at most up to `n` in `out`. */
+function unpackBits(data: bytes, at: i64, bw: i64, count: i64, n: i64, out: mut Vec<i64>): void {
+    if (bw === 0) { for (const i of range(0, count)) { if (out.length < n) { out.push(0); } } return; }
+    const mask = (1u << u64(bw)) - 1u;
+    let bit: i64 = 0;
+    for (const i of range(0, count)) {
+        if (out.length >= n) { return; }
+        out.push(i64(bitsAt(data, at, bit, bw) & mask));
+
+        bit += bw;
+    }
+}
+/** DELTA_BINARY_PACKED: `n` integers (fewer is an error). */
+function deltas(c: mut Cur, n: i64): Vec<i64> throws string {
+    const block = c.count(); const minis = c.count(); const total = c.count();
+    let prev = c.zvarint();
+    if (c.bad || block <= 0 || minis <= 0 || block % minis !== 0 || (block / minis) % 8 !== 0) {
+        throw "Parquet DELTA_BINARY_PACKED header malformed";
+    }
+    const per = block / minis;
+    let out: Vec<i64> = [];
+    if (total > 0) { out.push(prev); }
+    while (out.length < total) {
+        const minDelta = c.zvarint();
+        let widths: Vec<i64> = [];
+        for (const i of range(0, minis)) { widths.push(i64(c.byte())); }
+        if (c.bad) { throw "Parquet DELTA_BINARY_PACKED block truncated"; }
+        for (const m of range(0, minis)) {
+            if (out.length >= total) { break; }
+            const bw = widths[m];
+            if (bw > 64) { throw `Parquet delta width ${bw}`; }
+            const nbytes = per * bw / 8;
+            if (c.at + nbytes > c.end) { throw "Parquet DELTA_BINARY_PACKED miniblock truncated"; }
+            let ds: Vec<i64> = [];
+            unpackWide(c.data, c.at, bw, per, ds);
+            c.at += nbytes;
+            for (const d of ds) {
+                if (out.length >= total) { break; }
+                prev = prev.wrappingAdd(minDelta).wrappingAdd(d);
+                out.push(prev);
+            }
+        }
+    }
+    if (out.length < n) { throw `Parquet DELTA_BINARY_PACKED holds ${out.length} values, ${n} expected`; }
+    return out;
+}
+/** unpackBits for widths up to 64 (a delta may need them all). */
+function unpackWide(data: bytes, at: i64, bw: i64, count: i64, out: mut Vec<i64>): void {
+    if (bw <= 56) { unpackBits(data, at, bw, count, count, out); return; }
+    let bit: i64 = 0;
+    for (const i of range(0, count)) {
+        out.push(signed(bitsAt(data, at, bit, bw), 64));
+        bit += bw;
+    }
+}
+/** DELTA_LENGTH_BYTE_ARRAY: the lengths delta-packed, then the bytes one after another. */
+function deltaLengths(c: mut Cur, n: i64): Vec<bytes> throws string {
+    const lens = deltas(c, n);
+    let out: Vec<bytes> = [];
+    for (const i of range(0, n)) {
+        const len = lens[i];
+        if (len < 0 || c.at + len > c.end) { throw "Parquet DELTA_LENGTH_BYTE_ARRAY value truncated"; }
+        out.push(c.data.slice(c.at, c.at + len)); c.at += len;
+    }
+    return out;
+}
+/** INT32 values decoded as 64-bit deltas wrap: their low 32 bits, signed. */
+function int32s(xs: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const x of xs) { out.push(signed(unsigned(x, 64) & 4294967295u, 32)); }
+    return out;
+}
+
+// ---- codecs ----------------------------------------------------------------------------------
+
+/** A page's bytes uncompressed by `codec` (0 UNCOMPRESSED, 1 SNAPPY), `size` bytes long. */
+function decompress(codec: i64, data: bytes, size: i64): bytes throws string {
+    if (codec === 0) { return data; }
+    // The page header gives the plain size: no page decodes to more.
+    if (codec === 1 || codec === 2 || codec === 6 || codec === 7) {
+        let plain: Result<bytes, DecodeError> = Result.err<bytes, DecodeError>({ code: 0, offset: 0, message: "" });
+        if (codec === 1) {
+            plain = unsnappy(data, size);
+        } else if (codec === 2) {
+            plain = gunzip(data, size);
+        } else if (codec === 6) {
+            plain = unzstd(data, size);
+        } else {
+            plain = unlz4(data, size);
+        }
+        switch (plain.kind) {
+            case "ok": { const out = plain.value;
+                if (out.length !== size) {
+                    throw `Parquet page decompressed to ${out.length} bytes, ${size} expected`;
+                }
+                return out;
+            }
+            case "err": { const e = plain.error; throw `Parquet page does not decompress: ${e.message}`; }
+        }
+    }
+    let names = ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"];
+    let name = `${codec}`; if (codec >= 0 && codec < names.length) { name = names[codec]; }
+    throw `Parquet codec ${name} is not supported (UNCOMPRESSED, SNAPPY, GZIP, ZSTD and LZ4_RAW are)`;
+}
+
+// ---- statistics ------------------------------------------------------------------------------
+
+/** A chunk's minimum or maximum as an integer on the column's own scale (µs for times, days for
+ * dates, coefficients for decimals), when its statistics give one in 8 bytes or fewer. */
+export function statInt(f: Field, b: bytes): Option<i64> {
+    if (b.length === 0) { return undefined; }
+    if (f.physical === 1 && b.length === 4) { return scaleTime(f, signed(b.readU32LE(0), 32)); }
+    if (f.physical === 2 && b.length === 8) { return scaleTime(f, signed(b.readU64LE(0), 64)); }
+    return undefined;
+}
+/** The statistic B of F as a float, when F is a float or double column. */
+export function statFloat(f: Field, b: bytes): Option<f64> {
+    if (f.physical === 5 && b.length === 8) { return f64FromBits(b.readU64LE(0)); }
+    if (f.physical === 4 && b.length === 4) { return f64(f32FromBits(b.readU32LE(0))); }
+    return undefined;
+}
+function scaleTime(f: Field, x: i64): i64 {
+    if (f.unit === 1) { return x * 1000; }
+    if (f.unit === 3) { return floorDiv1000(x); }
+    return x;
+}
+
+// ---- the writer ------------------------------------------------------------------------------
+// The same format, written. One Writer takes rows in batches and returns the file's bytes as row
+// groups fill, so a table of any size streams through memory of one row group (`maxRows` rows or
+// about `maxBytes` bytes of values). Every column is OPTIONAL. Types: INT64, DOUBLE, BOOLEAN, STRING
+// (text), BINARY (blob), DECIMAL(38, s) in 16 bytes (a NUMERIC without a scale has none to write: its
+// exact text, as a STRING), DATE, TIME and TIMESTAMP in micros (TIMESTAMPTZ adjusted to UTC), and a
+// vector as LIST<FLOAT>. Text and binary columns whose values repeat are dictionary-encoded; the pages
+// are UNCOMPRESSED data pages v1 with min/max/null-count statistics for the numeric columns.
+
+/** The Parquet shape of a GizDB column type: its physical type (see Field), the width of a fixed
+ * byte array and the decimal scale (-1: none). */
+type Spec = { name: string; ty: Type; physical: i64; width: i64; scale: i64; listed: bool; };
+function specOf(name: string, ty: Type): Spec {
+    let s: Spec = { name: name, ty: ty, physical: 6, width: 0, scale: -1, listed: false };
+    switch (ty.kind) {
+        case "int": { s.physical = 2; break; }
+        case "float": { s.physical = 5; break; }
+        case "text": { break; }
+        case "blob": { break; }
+        case "boolean": { s.physical = 0; break; }
+        case "vector": { s.physical = 4; s.listed = true; break; }
+        case "decimal": {
+            const scale = ty.scale;
+            if (scale >= 0) { s.physical = 7; s.width = 16; s.scale = scale; }
+            break;
+        }
+        case "temporal": { const u = ty.unit; s.physical = 2; if (u === DATE) { s.physical = 1; } break; }
+    }
+    return s;
+}
+
+/** Thrift's compact protocol, written: fields are in increasing id order inside `begin`..`end`. */
+type Tw = { out: bytes; last: i64; saved: Vec<i64>; };
+function Tw.field(self: mut Tw, id: i64, k: i64): void {
+    const delta = id - self.last;
+    if (delta > 0 && delta <= 15) {
+        self.out.push((u64(delta) << 4u) | u64(k));
+    } else {
+        self.out.push(u64(k));
+        writeVarint(self.out, id);
+    }
+    self.last = id;
+}
+function Tw.begin(self: mut Tw): void { self.saved.push(self.last); self.last = 0; }
+function Tw.end(self: mut Tw): void {
+    self.out.push(0u);
+    const n = self.saved.length;
+    self.last = self.saved[n - 1];
+    self.saved = self.saved.slice(0, n - 1);
+}
+function Tw.int(self: mut Tw, id: i64, k: i64, v: i64): void { self.field(id, k); writeVarint(self.out, v); }
+function Tw.bin(self: mut Tw, id: i64, b: bytes): void {
+    self.field(id, 8);
+    writeUVarint(self.out, u64(b.length));
+    self.out += b;
+}
+function Tw.flag(self: mut Tw, id: i64, v: bool): void { if (v) { self.field(id, 1); } else { self.field(id, 2); } }
+function Tw.list(self: mut Tw, id: i64, element: i64, n: i64): void {
+    self.field(id, 9);
+    if (n < 15) {
+        self.out.push((u64(n) << 4u) | u64(element));
+    } else {
+        self.out.push(240u | u64(element));
+        writeUVarint(self.out, u64(n));
+    }
+}
+/** A struct field holding only the empty struct `inner` at id `key` (a logical-type union arm). */
+function Tw.arm(self: mut Tw, id: i64, key: i64): void {
+    self.field(id, 12);
+    self.begin();
+    self.field(key, 12);
+    self.begin();
+    self.end();
+    self.end();
+}
+/** TimeUnit MICROS inside a TIMESTAMP or TIME logical type `key`. */
+function Tw.timed(self: mut Tw, id: i64, key: i64, utc: bool): void {
+    self.field(id, 12); self.begin();
+    self.field(key, 12); self.begin(); self.flag(1, utc);
+    self.field(2, 12); self.begin(); self.field(2, 12); self.begin(); self.end(); self.end();
+    self.end(); self.end();
+}
+
+/** One SchemaElement of a leaf (`repetition` 0 required, 1 optional, 2 repeated). */
+function leafElement(t: mut Tw, s: Spec, name: string, repetition: i64): void {
+    t.begin();
+    t.int(1, 5, s.physical);
+    if (s.width > 0) { t.int(2, 5, s.width); }
+    t.int(3, 5, repetition);
+    t.bin(4, utf8(name));
+    const matched = s.ty;
+    switch (matched.kind) {
+        case "text": { t.int(6, 5, 0); t.arm(10, 1); break; }
+        case "int": {
+            t.int(6, 5, 2);
+            t.field(10, 12);
+            t.begin();
+            t.field(10, 12);
+            t.begin();
+            t.field(1, 3);
+            t.out.push(64u);
+            t.flag(2, true);
+            t.end();
+            t.end(); break;
+        }
+        case "decimal": { const scale = matched.scale;
+            if (s.scale >= 0) {
+                t.int(6, 5, 5);
+                t.int(7, 5, scale);
+                t.int(8, 5, 38);
+                t.field(10, 12);
+                t.begin();
+                t.field(5, 12);
+                t.begin();
+                t.int(1, 5, scale);
+                t.int(2, 5, 38);
+                t.end();
+                t.end();
+            }
+            else { t.int(6, 5, 0); t.arm(10, 1); } break;
+        }
+        case "temporal": { const u = matched.unit;
+            if (u === DATE) { t.int(6, 5, 6); t.arm(10, 6); }
+            else if (u === TIME) { t.int(6, 5, 8); t.timed(10, 7, false); }
+            else { t.int(6, 5, 10); t.timed(10, 8, u === TIMESTAMPTZ); } break;
+        }
+        case "float": { break; } case "blob": { break; } case "boolean": { break; } case "vector": { break; }
+    }
+    t.end();
+}
+/** The schema list: the root, then each column (a vector as the three elements of a LIST). */
+function schemaElements(t: mut Tw, specs: Vec<Spec>): void {
+    let n: i64 = 1;
+    for (const s of specs) { if (s.listed) { n += 3; } else { n += 1; } }
+    t.list(2, 12, n);
+    t.begin(); t.bin(4, b"schema"); t.int(5, 5, specs.length); t.end();
+    for (const s of specs) {
+        if (!s.listed) { leafElement(t, s, s.name, 1); continue; }
+        t.begin(); t.int(3, 5, 1); t.bin(4, utf8(s.name)); t.int(5, 5, 1); t.int(6, 5, 3); t.arm(10, 3); t.end();
+        t.begin(); t.int(3, 5, 2); t.bin(4, b"list"); t.int(5, 5, 1); t.end();
+        leafElement(t, s, "element", 0);
+    }
+}
+
+/** RLE/bit-packing hybrid of `vals` at `bw` bits: runs of 8 or more equal values as RLE, the rest
+ * in bit-packed groups of 8 (the last padded with zeros, which the value count hides). */
+function hybridEncode(vals: Vec<i64>, bw: i64): bytes {
+    let out = b"";
+    const n = vals.length;
+    const width = (bw + 7) / 8;
+    let i: i64 = 0;
+    while (i < n) {
+        let j = i + 1;
+        while (j < n && vals[j] === vals[i]) { j += 1; }
+        if (j - i >= 8) {
+            writeUVarint(out, u64(j - i) << 1u);
+            for (const k of range(0, width)) { out.push((u64(vals[i]) >> u64(8 * k)) & 255u); }
+            i = j;
+            continue;
+        }
+        // A packed span runs to the next run of 8, rounded up to whole groups (the run gives the rest).
+        let p = j;
+        while (p < n) {
+            let q = p + 1;
+            while (q < n && vals[q] === vals[p]) { q += 1; }
+            if (q - p >= 8) { break; }
+            p = q;
+        }
+        let e = i + ((p - i + 7) / 8) * 8;
+        if (e > n) { e = n; }
+        const groups = (e - i + 7) / 8;
+        writeUVarint(out, u64(groups * 2 + 1));
+        let buffer = 0u; let held: i64 = 0;
+        for (const k of range(0, groups * 8)) {
+            if (i + k < e) { buffer = buffer | (u64(vals[i + k]) << u64(held)); }
+            held += bw;
+            while (held >= 8) { out.push(buffer & 255u); buffer = buffer >> 8u; held -= 8; }
+        }
+        i = e;
+    }
+    return out;
+}
+function bitsFor(maxValue: i64): i64 { let bw: i64 = 1; while ((1 << bw) <= maxValue) { bw += 1; } return bw; }
+/** A level run prefixed by its length, as a v1 data page holds it. */
+function levelRun(vals: Vec<i64>, bw: i64): bytes {
+    const h = hybridEncode(vals, bw);
+    let out = b"";
+    writeU32LE(out, u64(h.length));
+    out += h;
+    return out;
+}
+
+type Plain = {
+    out: bytes;
+    items: Vec<bytes>;
+    bits: Vec<i64>;
+    defs: Vec<i64>;
+    reps: Vec<i64>;
+    nulls: i64;
+    present: i64;
+    min: i64;
+    max: i64;
+    fmin: f64;
+    fmax: f64;
+    hasNan: bool;
+};
+function wrongValue(s: Spec): bool throws string {
+    throw `value does not fit the Parquet column ${s.name} of type ${s.ty.name()}`;
+}
+/** The 16 bytes of a decimal's coefficient at `scale`, big-endian two's complement. */
+function decimalBytes(out: mut bytes, d: Dec, scale: i64): bool throws string {
+    const r = rescale(d, scale);
+    if (r === undefined) { throw `decimal does not fit scale ${scale}`; }
+    const w = decWords(r);
+    if (w.length > 2) { throw "decimal wider than the 16 bytes of a Parquet decimal"; }
+    let hi = w[0] >> 63;
+    if (w.length === 2) { hi = w[1]; }
+    writeU64BE(out, unsigned(hi, 64)); writeU64BE(out, unsigned(w[0], 64));
+    return true;
+}
+function Plain.number(self: mut Plain, x: i64): void {
+    if (self.present === 0 || x < self.min) { self.min = x; }
+    if (self.present === 0 || x > self.max) { self.max = x; }
+}
+/** Values of column `c` of `rows` as levels and plain-encoded values. */
+function collect(s: Spec, rows: Vec<Vec<Value>>, c: i64): Plain throws string {
+    let p: Plain = {
+        out: b"",
+        items: [],
+        bits: [],
+        defs: [],
+        reps: [],
+        nulls: 0,
+        present: 0,
+        min: 0,
+        max: 0,
+        fmin: 0.0,
+        fmax: 0.0,
+        hasNan: false
+    };
+    for (const row of rows) {
+        const v = row[c];
+        if (v.isNull()) {
+            p.defs.push(0); p.nulls += 1;
+            if (s.listed) { p.reps.push(0); }
+            continue;
+        }
+        switch (v.kind) {
+            case "int": { const x = v.v;
+                if (s.physical !== 2) { wrongValue(s); }
+                writeU64LE(p.out, unsigned(x, 64));
+                p.number(x); break;
+            }
+            case "float": { const x = v.v;
+                if (s.physical !== 5) { wrongValue(s); }
+                writeF64LE(p.out, x);
+                if (x !== x) { p.hasNan = true; } else {
+                    if (p.present === 0 || x < p.fmin) { p.fmin = x; }
+                    if (p.present === 0 || x > p.fmax) { p.fmax = x; }
+                } break;
+            }
+            case "boolean": { const x = v.v;
+                if (s.physical !== 0) { wrongValue(s); }
+                if (x) { p.bits.push(1); } else { p.bits.push(0); } break;
+            }
+            case "text": { const x = v.v; if (s.physical !== 6) { wrongValue(s); } p.items.push(utf8(x)); break; }
+            case "blob": { const x = v.v; if (s.physical !== 6) { wrongValue(s); } p.items.push(x); break; }
+            case "decimal": { const d = v.d;
+                if (s.scale < 0) { if (s.physical !== 6) { wrongValue(s); } p.items.push(utf8(decText(d))); }
+                else { if (s.physical !== 7) { wrongValue(s); } decimalBytes(p.out, d, s.scale); } break;
+            }
+            case "temporal": { const x = v.v;
+                if (s.physical === 1) {
+                    writeU32LE(p.out, unsigned(x, 64) & 4294967295u);
+                } else if (s.physical === 2) {
+                    writeU64LE(p.out, unsigned(x, 64));
+                } else {
+                    wrongValue(s);
+                }
+                p.number(x); break;
+            }
+            case "vector": { const xs = v.v;
+                if (!s.listed) { wrongValue(s); }
+                if (xs.length === 0) { p.defs.push(1); p.reps.push(0); }
+                for (const k of range(0, xs.length)) {
+                    p.defs.push(2);
+                    if (k === 0) { p.reps.push(0); } else { p.reps.push(1); }
+                    writeF32LE(p.out, f64(xs[k]));
+                }
+                p.present += xs.length;
+                continue;
+            }
+            case "null": { break; }
+        }
+        p.defs.push(1); p.present += 1;
+    }
+    return p;
+}
+function newTw(): Tw { return { out: b"", last: 0, saved: [] }; }
+/** A page of `kind` with its header: `body` compressed by `codec` (0 UNCOMPRESSED, 2 GZIP, 7 LZ4_RAW). */
+function paged(kind: i64, body: bytes, entries: i64, encoding: i64, codec: i64): bytes {
+    let packed = body; if (codec === 2) { packed = gzip(body); } else if (codec === 7) { packed = lz4(body); }
+    return pageHead(kind, body.length, packed.length, entries, encoding) + packed;
+}
+function pageHead(kind: i64, plain: i64, size: i64, entries: i64, encoding: i64): bytes {
+    let t = new Tw();
+    t.begin(); t.int(1, 5, kind); t.int(2, 5, plain); t.int(3, 5, size);
+    if (kind === 0) {
+        t.field(5, 12);
+        t.begin();
+        t.int(1, 5, entries);
+        t.int(2, 5, encoding);
+        t.int(3, 5, 3);
+        t.int(4, 5, 3);
+        t.end();
+    }
+    else { t.field(7, 12); t.begin(); t.int(1, 5, entries); t.int(2, 5, encoding); t.end(); }
+    t.end();
+    return t.out;
+}
+/** The bytes of a numeric chunk's min or max statistic, empty for other columns. */
+function statBytes(s: Spec, p: Plain, high: bool): bytes {
+    let out = b"";
+    if (s.listed || p.present === 0) { return out; }
+    if (s.physical === 1) {
+        if (high) {
+            writeU32LE(out, unsigned(p.max, 64) & 4294967295u);
+        } else {
+            writeU32LE(out, unsigned(p.min, 64) & 4294967295u);
+        }
+    }
+    else if (s.physical === 2) {
+        if (high) { writeU64LE(out, unsigned(p.max, 64)); } else { writeU64LE(out, unsigned(p.min, 64)); }
+    }
+    else if (s.physical === 5 && !p.hasNan) { if (high) { writeF64LE(out, p.fmax); } else { writeF64LE(out, p.fmin); } }
+    return out;
+}
+/** One column chunk: its pages (a dictionary page first when the values repeat) and its ColumnChunk
+ * struct, for a chunk that starts at file offset `start`. */
+type Chunked = { data: bytes; meta: bytes; };
+function writeChunk(s: Spec, rows: Vec<Vec<Value>>, c: i64, start: i64, codec: i64): Chunked throws string {
+    const p = collect(s, rows, c);
+    let body = p.out;
+    let encodings: Vec<i64> = [0, 3];
+    let dictPage = b"";
+    let dictionary = false;
+    // The chunk's size as if no page were compressed.
+    let plainBytes: i64 = 0;
+    if (s.physical === 0) {
+        body = b"";
+        for (const i of range(0, (p.bits.length + 7) / 8)) {
+            let byte = 0u;
+            for (const k of range(0, 8)) {
+                if (i * 8 + k < p.bits.length && p.bits[i * 8 + k] === 1) { byte = byte | (1u << u64(k)); }
+            }
+            body.push(byte);
+        }
+    }
+    if (s.physical === 6) {
+        // Distinct values, while they are fewer than half of the rows and stay small.
+        let seen = new Map<bytes, i64>();
+        let distinct: Vec<bytes> = [];
+        let indices: Vec<i64> = [];
+        let size: i64 = 0;
+        for (const item of p.items) {
+            const known = seen.get(item);
+            if (known !== undefined) { indices.push(known); continue; }
+            if (distinct.length >= p.items.length / 2 || distinct.length >= 65536 || size > 1048576) {
+                indices = [];
+                break;
+            }
+            seen.set(item, distinct.length);
+            indices.push(distinct.length);
+            distinct.push(item);
+            size += item.length + 4;
+        }
+        dictionary = p.items.length > 0 && indices.length === p.items.length;
+        body = b"";
+        if (dictionary) {
+            let values = b"";
+            for (const d of distinct) { writeU32LE(values, u64(d.length)); values += d; }
+            plainBytes += pageHead(2, values.length, values.length, distinct.length, 0).length + values.length;
+            dictPage = paged(2, values, distinct.length, 0, codec);
+            const bw = bitsFor(distinct.length - 1);
+            body.push(u64(bw)); body += hybridEncode(indices, bw);
+            encodings = [0, 3, 8];
+        } else {
+            for (const item of p.items) { writeU32LE(body, u64(item.length)); body += item; }
+        }
+    }
+    // Data page v1: repetition levels (lists), definition levels, then the values.
+    let levels = levelRun(p.defs, 1);
+    if (s.listed) { levels = levelRun(p.reps, 1) + levelRun(p.defs, 2); }
+    const page = levels + body;
+    let encoding: i64 = 0; if (dictionary) { encoding = 8; }
+    const pages = dictPage + paged(0, page, p.defs.length, encoding, codec);
+    plainBytes += pageHead(0, page.length, page.length, p.defs.length, encoding).length + page.length;
+    const maxValue = statBytes(s, p, true);
+    let t = new Tw();
+    t.begin();
+    t.int(2, 6, start);
+    t.field(3, 12); t.begin();
+    t.int(1, 5, s.physical);
+    t.list(2, 5, encodings.length); for (const e of encodings) { writeVarint(t.out, e); }
+    if (s.listed) {
+        t.list(3, 8, 3);
+        for (const part of [utf8(s.name), b"list", b"element"]) {
+            writeUVarint(t.out, u64(part.length));
+            t.out += part;
+        }
+    } else { t.list(3, 8, 1); const name = utf8(s.name); writeUVarint(t.out, u64(name.length)); t.out += name; }
+    t.int(4, 5, codec);
+    t.int(5, 6, p.defs.length);
+    t.int(6, 6, plainBytes); t.int(7, 6, pages.length);
+    t.int(9, 6, start + dictPage.length);
+    if (dictionary) { t.int(11, 6, start); }
+    t.field(12, 12); t.begin();
+    t.int(3, 6, p.nulls);
+    if (maxValue.length > 0) { t.bin(5, maxValue); t.bin(6, statBytes(s, p, false)); }
+    t.end();
+    t.end(); t.end();
+    return { data: pages, meta: t.out };
+}
+
+/** A Parquet file being written. `rows` are the rows of the open row group; `started` says that
+ * the leading magic is out; `groups` hold each finished RowGroup struct; `codec` compresses the pages (0 none, the
+ * default; 2 GZIP; 7 LZ4_RAW). */
+export type Writer = {
+    codec: i64;
+    specs: Vec<Spec>;
+    rows: Vec<Vec<Value>>;
+    held: i64;
+    maxRows: i64;
+    maxBytes: i64;
+    offset: i64;
+    started: bool;
+    groups: Vec<bytes>;
+    total: i64;
+};
+/** A writer for columns `names` of `types`: a row group closes at `maxRows` rows or about `maxBytes`
+ * bytes of values, whichever comes first. */
+export function writer(names: Vec<string>, types: Vec<Type>, maxRows: i64, maxBytes: i64): Writer throws string {
+    if (names.length !== types.length || names.length === 0) {
+        throw "a Parquet file needs one name for each column, and a column";
+    }
+    if (maxRows <= 0 || maxBytes <= 0) { throw "invalid Parquet row group bound"; }
+    let specs: Vec<Spec> = [];
+    for (const i of range(0, names.length)) { specs.push(specOf(names[i], types[i])); }
+    return {
+        codec: 0,
+        specs: specs,
+        rows: [],
+        held: 0,
+        maxRows: maxRows,
+        maxBytes: maxBytes,
+        offset: 0,
+        started: false,
+        groups: [],
+        total: 0
+    };
+}
+function valueBytes(v: Value): i64 {
+    if (v.kind === "text") {
+        const x = v.v;
+        return x.byteLength + 16;
+    } else if (v.kind === "blob") {
+        const x = v.v;
+        return x.length + 16;
+    } else if (v.kind === "vector") {
+        const x = v.v;
+        return 4 * x.length + 16;
+    }
+    return 16;
+}
+function Writer.magic(self: mut Writer): bytes {
+    if (self.started) { return b""; }
+    self.started = true; self.offset = 4;
+    return b"PAR1";
+}
+/** Closes the open row group: its column chunks as bytes. */
+function Writer.dispose(self: mut Writer): bytes throws string {
+    if (self.rows.length === 0) { return b""; }
+    let out = b"";
+    let metas: Vec<bytes> = [];
+    let size: i64 = 0;
+    for (const c of range(0, self.specs.length)) {
+        const chunk = writeChunk(self.specs[c], self.rows, c, self.offset + out.length, self.codec);
+        out += chunk.data; metas.push(chunk.meta); size += chunk.data.length;
+    }
+    let t = new Tw();
+    t.begin();
+    t.list(1, 12, metas.length); for (const m of metas) { t.out += m; }
+    t.int(2, 6, size); t.int(3, 6, self.rows.length);
+    t.int(5, 6, self.offset); t.int(6, 6, size);
+    t.end();
+    self.groups.push(t.out);
+    self.total += self.rows.length;
+    self.offset += out.length;
+    self.rows = []; self.held = 0;
+    return out;
+}
+/** Takes `batch` rows (one value for each column); returns the bytes of the file that are ready (the
+ * leading magic, then each row group that closed), possibly none. */
+export function Writer.add(self: mut Writer, batch: Vec<Vec<Value>>): bytes throws string {
+    let out = self.magic();
+    for (const row of batch) {
+        if (row.length !== self.specs.length) {
+            throw `row has ${row.length} values for ${self.specs.length} Parquet columns`;
+        }
+        for (const v of row) { self.held += valueBytes(v); }
+        self.rows.push(row);
+        if (self.rows.length >= self.maxRows || self.held >= self.maxBytes) { out += self.dispose(); }
+    }
+    return out;
+}
+/** Closes the last row group and returns the rest of the file: the footer and the trailing magic. */
+export function Writer.finish(self: mut Writer): bytes throws string {
+    let out = self.magic();
+    out += self.dispose();
+    let t = new Tw();
+    t.begin();
+    t.int(1, 5, 1);
+    schemaElements(t, self.specs);
+    t.int(3, 6, self.total);
+    t.list(4, 12, self.groups.length); for (const g of self.groups) { t.out += g; }
+    t.bin(6, b"gizdb");
+    t.end();
+    out += t.out;
+    writeU32LE(out, u64(t.out.length));
+    out += b"PAR1";
+    return out;
+}

@@ -297,7 +297,7 @@ plain comment.
 | `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `giz check` and the LSP. It never makes a build fail. |
 | `@mustUse REASON` | On a record or union type: dropping a value of this nominal type in an expression statement is `E_MUST_USE`. Bind, return or pass the value. Generic instances and calls through function values keep the contract. `void` does not bypass it. |
 | `@see NAME` | A related declaration. Can repeat. |
-| `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `db/typed.giz`) follow the rename. The field rename of `giz edit` writes it. |
+| `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `model/typed.giz`) follow the rename. The field rename of `giz edit` writes it. |
 | `@was MODULE.NAME` | On a function (or `NAME` from the entry module): its location before a move. Under `giz live`, the calls of a running program reach it. The move of `giz edit` writes it. |
 
 `@mustUse` checks the type of an expression statement. It does not check whether a bound local is later used, make
@@ -765,7 +765,7 @@ packages of `PACKAGES`, and a module imports only its own layer and those below 
 | `sdk/core/` | Language values, text, collections, system, tasks, time, JSON, crypto, compression, regex, locale |
 | `sdk/format/` | CSV, HTML, PDF, images, protobuf, journal, erasure codes |
 | `sdk/net/` | HTTP 1-3, TLS, gRPC, mesh, gateway, ACME, metrics, the model hub client, workers |
-| `sdk/data/` | PostgreSQL, SQLite and ODBC clients |
+| `sdk/sql/` | PostgreSQL, SQLite and ODBC clients |
 
 A package outside the SDK names the layers it imports in its `depends`.
 
@@ -1636,7 +1636,7 @@ outermost. `gzip(request, next)` is one example. Thus routes and layers stay ord
 
 The design of the web stack is in [the web internals](../internals/web.md).
 
-### `gizlang/postgres`
+### `gizlang/sql/postgres`
 
 PostgreSQL protocol v3 over a `System` `Stream`.
 
@@ -1663,9 +1663,9 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   with `boolean(value)`.
 - There is no ORM, no COPY and no TLS.
 
-### `gizlang/sqlite`
+### `gizlang/sql/sqlite`
 
-The same shape as `gizlang/postgres`, over the system SQLite library. The program does not link it: the first call
+The same shape as `gizlang/sql/postgres`, over the system SQLite library. The program does not link it: the first call
 loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015 when the system has none.
 
 - `open(path)` creates the database when it is missing. Use `":memory:"` for a database in
@@ -1673,7 +1673,7 @@ loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015
 - `query(sql, params)` runs one statement with `?1`-style text parameters. It returns `Rows`
   of text options with `columns` and `affected`.
 - `exec(script)`, `transaction(work, failure)` and `close()`. `failure` converts the
-  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `gizlang/postgres`.
+  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `gizlang/sql/postgres`.
 - A database keeps its first 64 statements prepared and uses them again by SQL text.
 - Errors are `SqliteError`, with the extended `code` and the `message` of SQLite.
 - Blob columns are refused. Calls block the thread of the task.
