@@ -215,6 +215,24 @@ export function send(value, name, ...args) {
     for (const word of builtinWords(value)) { const fn = builtins[word]?.[name]; if (fn !== undefined) { return fn(value, ...args); } }
     throw new TypeError(`no method ${name} on ${typeof value}`);
 }
+/** The method table of a type argument whose caller passed none (a host's call of a generic, which has no types): each
+ * method is found at run time by its receiver's value (send). A generic body calls `(T$ ?? $.dynamic).name(value, ...)`
+ * (projection.giz dispatchCallee); its compiled callers pass the table of the type's own methods. */
+/** `await P` of gizlang/task: OWN(P) for its Promise (a record that holds its `_task`), else P, which the host awaited. A
+ * host's fetch Response (a .ts handler's `Response.json(...)`) becomes gizlang/node's Response, whose body is read. */
+export function awaited(p, own) {
+    if (p !== null && typeof p === "object" && "_task" in p) { return own(p); }
+    if (typeof globalThis.Response === "function" && p instanceof globalThis.Response) { return hostResponse(p); }
+    return p;
+}
+async function hostResponse(r) {
+    const N = await import("../node.js");
+    const pairs = []; for (const [name, value] of r.headers) { pairs.push({ first: name, second: value }); }
+    return new N.Response(r.status, r.ok, r.statusText, new N.Headers(pairs), new Uint8Array(await r.arrayBuffer()));
+}
+export const dynamic = new Proxy({}, { get: (_, name) => (value, ...args) => send(value, name, ...args) });
+/** As dynamic, for a method with a `mut` receiver: it takes the box `{ v }` of the receiver. */
+export const dynamicBoxed = new Proxy({}, { get: (_, name) => (box, ...args) => send(box.v, name, ...args) });
 /** Method NAME of VALUE as a function value, bound to VALUE (projection.giz storedValue: an interface method's value). */
 export function bound(value, name) { return (...args) => send(value, name, ...args); }
 /** Accessor NAME (`get` or `set`) of class TYPE: FN of its receiver. */
@@ -336,9 +354,13 @@ export function copy(v) {
 export function withCapacity(n) { return []; }
 /** bytes of capacity N: a buffer of N bytes, of which none is used yet, so `+=` and push fill it in place (grown). */
 export function withCapacityBytes(n) { const memory = new ArrayBuffer(Math.max(n, 1)); memory.$used = 0; return new Uint8Array(memory, 0, 0); }
-export function filled(n, x) { return Array.from({ length: n }, () => x); }
+export function filled(n, x) { const out = new Array(n); for (let i = 0; i < n; i++) { out[i] = x; } return out; }
 export function filledBytes(n, x) { return new Uint8Array(n).fill(byte(x)); }
 export function push(v, x) {
+    // A SIMD value of bytes (`out.push(u8x16(...))`) appends its lanes.
+    if (v instanceof Uint8Array && Array.isArray(x)) {
+        const out = grown(v, x.length); for (let i = 0; i < x.length; i++) { out[v.length + i] = byte(x[i]); } return out;
+    }
     if (v instanceof Uint8Array) { const out = grown(v, 1); out[v.length] = byte(x); return out; }
     v.push(x); return v;
 }
@@ -378,43 +400,110 @@ export function f32_from_bits(u) {
     bits.setUint32(0, Number(u), true); return bits.getFloat32(0, true);
 }
 export { f64_bits as f64Bits, f64_from_bits as f64FromBits, f32_bits as f32Bits, f32_from_bits as f32FromBits };
-export function trailingZeros(u) { u = BigInt(u); if (u === 0n) { return 64; } let n = 0; while ((u & 1n) === 0n) { u >>= 1n; n++; } return n; }
-export function leadingZeros(u) { u = BigInt(u); let n = 64; while (u > 0n) { u >>= 1n; n--; } return n; }
-export function countOnes(u) { u = BigInt(u); let n = 0; while (u > 0n) { n += Number(u & 1n); u >>= 1n; } return n; }
+// A u64 up to 2^53 - 1 is a number: its two 32-bit halves are counted with Math.clz32, a bigint bit by bit.
+const TWO32 = 4294967296;
+function ones32(x) { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24; }
+export function trailingZeros(u) {
+    if (typeof u === "number") {
+        if (u === 0) { return 64; }
+        const low = u % TWO32; if (low !== 0) { return 31 - Math.clz32(low & -low); }
+        const high = Math.floor(u / TWO32); return 63 - Math.clz32(high & -high);
+    }
+    u = BigInt(u); if (u === 0n) { return 64; } let n = 0; while ((u & 1n) === 0n) { u >>= 1n; n++; } return n;
+}
+export function leadingZeros(u) {
+    if (typeof u === "number") { const high = Math.floor(u / TWO32); return high !== 0 ? Math.clz32(high) : 32 + Math.clz32(u % TWO32); }
+    u = BigInt(u); let n = 64; while (u > 0n) { u >>= 1n; n--; } return n;
+}
+export function countOnes(u) {
+    if (typeof u === "number") { return ones32(u % TWO32) + ones32(Math.floor(u / TWO32)); }
+    u = BigInt(u); let n = 0; while (u > 0n) { n += Number(u & 1n); u >>= 1n; } return n;
+}
 
 // SIMD: a value is an Array of its lanes, and each operation a loop over them.
 /** A SIMD value of LANES lanes: one value in every lane, a load of LANES elements of bytes or a Vec from an offset
  * (`u8x32(b, i)`), or the values given. */
+/** The bits of SIMD value V, whose lanes are FROM_WIDTH bytes of FROM_KIND, as LANES lanes of WIDTH bytes of KIND
+ * (1 signed, 2 unsigned, 3 float), little-endian: `u8x16(u64x2([k, w]))`. */
+export function simdBits(lanes, width, kind, fromWidth, fromKind, v) {
+    const view = new DataView(new ArrayBuffer(lanes * width));
+    for (let i = 0; i < v.length; i++) {
+        const at = i * fromWidth; const x = v[i];
+        if (fromKind === 3) { if (fromWidth === 8) { view.setFloat64(at, Number(x), true); } else { view.setFloat32(at, Number(x), true); } }
+        else if (fromWidth === 8) { view.setBigUint64(at, BigInt.asUintN(64, BigInt(x)), true); }
+        else if (fromWidth === 4) { view.setUint32(at, Number(BigInt.asUintN(32, BigInt(x))), true); }
+        else if (fromWidth === 2) { view.setUint16(at, Number(BigInt.asUintN(16, BigInt(x))), true); }
+        else { view.setUint8(at, Number(BigInt.asUintN(8, BigInt(x)))); }
+    }
+    const out = [];
+    for (let i = 0; i < lanes; i++) {
+        const at = i * width;
+        if (kind === 3) { out.push(width === 8 ? view.getFloat64(at, true) : view.getFloat32(at, true)); }
+        else if (width === 8) { out.push(kind === 1 ? i64(view.getBigInt64(at, true)) : u64(view.getBigUint64(at, true))); }
+        else if (width === 4) { out.push(kind === 1 ? view.getInt32(at, true) : view.getUint32(at, true)); }
+        else if (width === 2) { out.push(kind === 1 ? view.getInt16(at, true) : view.getUint16(at, true)); }
+        else { out.push(kind === 1 ? view.getInt8(at) : view.getUint8(at)); }
+    }
+    return out;
+}
 export function simd(lanes, ...values) {
     // One Array is the lanes themselves (`u8x16([1u, 2u, ...])`); one scalar fills every lane.
     if (values.length === 1) { return Array.isArray(values[0]) ? values[0].slice() : filled(lanes, values[0]); }
     const from = values[0];
     if (values.length === 2 && (from instanceof Uint8Array || Array.isArray(from))) {
         const at = Number(values[1]); if (at < 0 || at + lanes > from.length) { fault("R001", "index out of range"); }
-        return Array.from(from.subarray ? from.subarray(at, at + lanes) : from.slice(at, at + lanes));
+        const out = new Array(lanes); for (let i = 0; i < lanes; i++) { out[i] = from[at + i]; } return out;
     }
     return values;
 }
 function lanes1(x, f) { return Array.isArray(x) ? x.map(f) : f(x); }
-function lanes2(a, b, f) { return Array.isArray(a) ? a.map((x, i) => f(x, Array.isArray(b) ? b[i] : b)) : f(a, b); }
+function lanes2(a, b, f) {
+    if (!Array.isArray(a)) { return f(a, b); }
+    const n = a.length; const out = new Array(n);
+    if (Array.isArray(b)) { for (let i = 0; i < n; i++) { out[i] = f(a[i], b[i]); } }
+    else { for (let i = 0; i < n; i++) { out[i] = f(a[i], b); } }
+    return out;
+}
 /** Operator OPERATOR of SIMD values A and B, lane by lane; a comparison gives a mask of bools. */
-export function lanewise(operator, a, b) {
-    const f = {
+const LANEWISE = {
         "+": (x, y) => x + y, "-": (x, y) => x - y, "*": (x, y) => x * y, "/": (x, y) => x / y,
         // A comparison's lane is a bool, all ones as a lane: `&` with it keeps the other lane, `|` gives it.
         "&": (x, y) => (x === true ? y : y === true ? x : x & y), "|": (x, y) => (x === true || y === true ? true : x | y),
         "^": (x, y) => x ^ y, "<<": (x, y) => x << y, ">>": (x, y) => x >> y,
         "===": (x, y) => x === y, "!==": (x, y) => x !== y, "<": (x, y) => x < y, "<=": (x, y) => x <= y,
         ">": (x, y) => x > y, ">=": (x, y) => x >= y, "&&": (x, y) => x && y, "||": (x, y) => x || y,
-    }[operator];
-    return lanes2(a, b, f);
+};
+export function lanewise(operator, a, b) {
+    // The two that byte scans use most (a compare, then `|` of the masks) run as plain loops.
+    if (Array.isArray(a)) {
+        const n = a.length; const out = new Array(n);
+        if (operator === "===") {
+            if (Array.isArray(b)) { for (let i = 0; i < n; i++) { out[i] = a[i] === b[i]; } } else { for (let i = 0; i < n; i++) { out[i] = a[i] === b; } }
+            return out;
+        }
+        if (operator === "|" && Array.isArray(b) && typeof a[0] === "boolean" && typeof b[0] === "boolean") {
+            for (let i = 0; i < n; i++) { out[i] = a[i] || b[i]; } return out;
+        }
+    }
+    return lanes2(a, b, LANEWISE[operator]);
 }
 export function select(mask, a, b) { return mask.map((m, i) => (m ? a[i] : b[i])); }
 export function any(mask) { return mask.some((m) => m); }
 export function all(mask) { return mask.every((m) => m); }
 /** The top bit of each lane of MASK, BITS wide (a comparison's lane is a bool): lane 0 lowest. */
 export function bitmask(mask, bits = 64) {
-    const top = 2 ** (bits - 1); let u = 0n;
+    const top = 2 ** (bits - 1);
+    // Up to 53 lanes the mask is a number (unsigned), summed exactly; more take a bigint.
+    if (mask.length <= 53) {
+        let u = 0; let bit = 1;
+        for (let i = 0; i < mask.length; i++) {
+            const m = mask[i];
+            if (m === true || (typeof m !== "boolean" && (m < 0 || Number(m) >= top))) { u += bit; }
+            bit *= 2;
+        }
+        return u;
+    }
+    let u = 0n;
     mask.forEach((m, i) => { if (m === true || (typeof m !== "boolean" && (m < 0 || Number(m) >= top))) { u |= 1n << BigInt(i); } });
     return unsigned(u);
 }
@@ -554,8 +643,13 @@ export function portable(what) { throw new Error(`not on node: ${what}`); }
 // Schemas are the native heap's layout: they have no meaning on Node.
 export function _schema() { throw new Error("not on node: _schema"); }
 export function _describe() { throw new Error("not on node: _describe"); }
-export function _flatten() { throw new Error("not on node: _flatten"); }
-export function _unflatten() { throw new Error("not on node: _unflatten"); }
+/** A value's flat form here is the value itself, held (gizlang/memory flat is false): no words lay it out, so only the
+ * JSON forms of sdk/node/sys/memory.js read it, and unflatten gives it back. */
+class Flat { constructor(object) { this.object = object; } }
+export function flatForm(object) { return new Flat(object); }
+export function objectOf(flat) { if (!(flat instanceof Flat)) { throw new Error("not on node: words of a flat value"); } return flat.object; }
+export function _flatten(value) { return new Flat(value); }
+export function _unflatten(flat) { return objectOf(flat); }
 export function aesRound() { throw new Error("not on node: aesRound"); }
 export function aesRoundLast() { throw new Error("not on node: aesRoundLast"); }
 export function clmul() { throw new Error("not on node: clmul"); }

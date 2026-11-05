@@ -18,6 +18,16 @@ export function gizlang_memory_limit_bytes() { throw new Error("not on node: giz
 export function gizlang_memory_resident_bytes() { return process.memoryUsage.rss(); }
 export function gizlang_memory_room_bytes() { throw new Error("not on node: gizlang_memory_room_bytes"); }
 export function gizlang_memory_set_essential(on) { throw new Error("not on node: gizlang_memory_set_essential"); }
+/** A value is its object here, not words (gizlang/memory flat). */
+export function gizlang_memory_flat() { return 0; }
+/** The object of JSON text TEXT as the flat form that the runtime's _unflatten gives back (runtime.js flatForm). */
+export function gizlang_memory_object(text) { return flatForm(JSON.parse(text)); }
+/** The JSON text of the object whose flat form is FLAT; an integer past 2^53 (a bigint) is its digits. */
+export function gizlang_memory_json(flat) {
+    return JSON.stringify(objectOf(flat), (key, value) => (typeof value === "bigint" ? value.toString() : value));
+}
+
+import { flatForm, objectOf } from "../runtime.js";
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 

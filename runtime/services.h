@@ -100,6 +100,9 @@ int32_t gizlang_services_ref_store(Gizlang_Context *,Gizlang_Ref,const Gizlang_H
  * zero after Memory.update's take). */
 int64_t gizlang_memory_region_end(int32_t *status,Gizlang_Context *);
 int64_t gizlang_memory_minor_collections(int32_t *status,Gizlang_Context *);
+int64_t gizlang_memory_flat(int32_t *status,Gizlang_Context *);
+void gizlang_memory_object(int32_t *status,Gizlang_Context *,int64_t address,int64_t length,Gizlang_OwnedSlice *out);
+void gizlang_memory_json(int32_t *status,Gizlang_Context *,int64_t address,int64_t length,Gizlang_OwnedSlice *out);
 int32_t gizlang_services_ref_put(Gizlang_Context *,const Gizlang_HeapType *,const void *value,Gizlang_Ref *out);
 int32_t gizlang_services_ref_copy(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
 int32_t gizlang_services_ref_swap(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,const void *value,void *old);
