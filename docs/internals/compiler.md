@@ -545,9 +545,10 @@ stays the one original: nothing generated is kept in git.
 - SIMD values are lane arrays.
 - Every module imports `gizlang/node/runtime.js`, the runtime of generated code (`sdk/node/runtime.js`); the SDK has a
   module `gizlang/runtime` of its own.
-- A `declare function` has no JavaScript form. It may stand only in a sys module (a file `AREA.giz` in a `sys/`
-  folder), whose JavaScript takes each native from its Node leaf (`node/sys/AREA.js`). Elsewhere, and for the memory,
-  code-call and layout builtins, the generator fails with `E_PORTABLE`.
+- A `declare function` has no JavaScript form, and the generator fails with `E_PORTABLE` on it, as on the memory,
+  code-call and layout builtins. What differs by host is a sys module (a file `AREA.giz` in a `sys/` folder): on a
+  JavaScript host its Node leaf (`sdk/node/sys/AREA.js`) is its functions and constants, so only its record classes
+  are written. `giz publish --npm` adds `export * from` the leaf to them.
 
 The module is named as in `--emit-llvm-module-package`; `*` writes every module that is a file of the package (not
 an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `giz publish
