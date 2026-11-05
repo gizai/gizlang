@@ -105,3 +105,4 @@ These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
 | `GIZLANG_BROWSER` | The Chromium that browser tests drive. The default is the newest headless shell in `~/.cache/ms-playwright`. |
 | `GIZLANG_BENCH_SUITES`, `GIZLANG_BENCH_RESULTS`, `GIZLANG_BENCH_RECORD`, `GIZLANG_BENCH_BUILD`, `GIZLANG_CLI` | Benchmarks: the suites folder, the results folder, a folder to record raw runs, the build being measured, and the `giz` command to run. |
 | `GIZLANG_BENCH_MACHINE` | Benchmarks: the machine a row names, for runs recorded on another machine. Without it, a row names this machine. |
+| `GIZLANG_BENCH_TREE`, `GIZLANG_BENCH_LINES`, `GIZLANG_BENCH_REPORTED` | Benchmarks: `clean` or `changed` for the checkout measured; the lines file a measure writes (a head, then its `bench` lines); the lines file a `record` merges, written on another machine. A record refuses a file whose commit is not on origin/main or whose tree had changes. |
