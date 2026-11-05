@@ -141,8 +141,29 @@ export function enumOf(members) {
 /** Method NAME of class TYPE: the generated free function FN of its receiver; a `mut` receiver (BOXED) is a box `{ v }`
  * of it, as a `mut` parameter is. */
 export function method(type, name, fn, boxed = false) {
+    // A builtin type (by its word, "string") has no class of its own: its methods are this table's, for send.
+    if (typeof type === "string") { (builtins[type] ??= {})[name] = boxed ? (self, ...rest) => fn({ v: self }, ...rest) : fn; return; }
     const value = boxed ? function (...rest) { return fn({ v: this }, ...rest); } : function (...rest) { return fn(this, ...rest); };
     Object.defineProperty(type.prototype, name, { value, writable: true, configurable: true });
+}
+const builtins = {};
+/** The words of VALUE's builtin type, most specific first: a number is an i64 when it is whole, else an f64. */
+function builtinWords(value) {
+    switch (typeof value) {
+        case "string": return ["string"];
+        case "boolean": return ["bool"];
+        case "bigint": return ["u64"];
+        case "number": return Number.isInteger(value) ? ["i64", "f64", "u64"] : ["f64"];
+    }
+    return value instanceof Uint8Array ? ["bytes"] : Array.isArray(value) ? ["Vec"] : [];
+}
+/** Method NAME of VALUE with ARGS, found at run time: a generic body's call, which one body makes for every type. */
+export function send(value, name, ...args) {
+    if (value !== null && typeof value === "object" && typeof value[name] === "function" && !(value instanceof Uint8Array) && !Array.isArray(value)) {
+        return value[name](...args);
+    }
+    for (const word of builtinWords(value)) { const fn = builtins[word]?.[name]; if (fn !== undefined) { return fn(value, ...args); } }
+    throw new TypeError(`no method ${name} on ${typeof value}`);
 }
 /** Accessor NAME (`get` or `set`) of class TYPE: FN of its receiver. */
 export function accessor(type, name, which, fn) {
