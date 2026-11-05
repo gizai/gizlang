@@ -955,7 +955,16 @@ export function gizlang_system_executable_path(system) { throw new Error("not ye
 export function gizlang_source_named() { throw new Error("not yet on node: gizlang_source_named"); }
 export function gizlang_system_argument_count(system) { throw new Error("not yet on node: gizlang_system_argument_count"); }
 export function gizlang_system_argument(system, index) { throw new Error("not yet on node: gizlang_system_argument"); }
-export function gizlang_system_open_path(system, path, mode) { throw new Error("not yet on node: gizlang_system_open_path"); }
+// A path by the ambient System (System.open): the modes and refusals of a granted directory's open, with no root.
+export function gizlang_system_open_path(system, path, mode) {
+    handleOf(system, SYSTEM);
+    if (mode <= 0 || mode > OPEN_MASK) { return FS_PATH; }
+    if (path === "") { return EINVAL; }
+    if (!openValid(mode)) { return RESOURCE_ARGUMENT; }
+    try {
+        return openHandle(FILE, { fd: fs.openSync(path, openFlags(mode), FILE_MODE), offset: 0, permissions: mode & PERMISSION_MASK });
+    } catch (error) { return failed(error); }
+}
 export function gizlang_system_peer_closed(descriptor) { throw new Error("not yet on node: gizlang_system_peer_closed"); }
 export function gizlang_system_descriptor(stream) { throw new Error("not yet on node: gizlang_system_descriptor"); }
 export function gizlang_system_try_write(stream, data) { throw new Error("not yet on node: gizlang_system_try_write"); }

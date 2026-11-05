@@ -167,8 +167,13 @@ export function cut(v, k) {
 }
 /** `b[i]` of bytes: a u64, so a number. */
 export function byteOf(b, i) { if (i < 0 || i >= b.length) { fault("R001", "index out of range"); } return b[i]; }
-/** `b[i] = x` of bytes. */
-export function setByte(b, i, x) { if (i < 0 || i >= b.length) { fault("R001", "index out of range"); } b[i] = byte(x); }
+/** `b[i] = x` of bytes. A SIMD value (an Array of lanes) stores each lane from I on, as a vector store does. */
+export function setByte(b, i, x) {
+    const n = Array.isArray(x) ? x.length : 1;
+    if (i < 0 || i + n > b.length) { fault("R001", "index out of range"); }
+    if (n === 1 && !Array.isArray(x)) { b[i] = byte(x); return; }
+    for (let k = 0; k < n; k++) { b[i + k] = byte(x[k]); }
+}
 /** `v[i]` of a Vec or a SIMD value: an index past the end faults R001, as on the native target. */
 export function at(v, i) { if (!(i >= 0 && i < v.length)) { fault("R001", "index out of range"); } return v[i]; }
 /** `v[i] = x` of a Vec or a SIMD value: it writes a cell there is, never grows V. */
