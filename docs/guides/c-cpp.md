@@ -134,7 +134,7 @@ import * as Demo from "./counter.cpp";
 const c = new Demo.Counter(5);
 c.add(2);
 console.log(Demo.greet("C++"), c.value());
-c.close();
+c.dispose();
 try {
     Demo.divide(1, 0);
 } catch (e) {

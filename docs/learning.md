@@ -137,7 +137,7 @@ function main(sys: System): void {
     for (const row of db.query("SELECT title, stars FROM notes WHERE stars > $1", ["3"]).rows) {
         console.log(`${row[0] ?? ""} ${row[1] ?? ""}`);
     }
-    db.close();
+    db.dispose();
     served.stop();
 }
 ```
@@ -220,7 +220,7 @@ function main(sys: System): void {
     store.changeObject({ kind: "bucket", tenant: "me", name: "photos", remove: false })!;
     store.put("photos", "2026/hello.txt", utf8("Hello"), "text/plain")!;
     console.log(string(store.get("photos", "2026/hello.txt", 0)!));
-    store.close();
+    store.dispose();
 }
 ```
 

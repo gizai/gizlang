@@ -1524,7 +1524,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   keeps its TLS session, thus it does no new handshake.
 - `pool.open(origin, request)` and `pool.fetch(origin, request)` send a request on an idle
   connection of the origin, or on a new one. When the body of the response is read to its
-  end, the connection goes back to the pool. `pool.close()` closes the idle connections and
+  end, the connection goes back to the pool. `pool.dispose()` closes the idle connections and
   refuses new requests. `Url.origin()` gives the origin of a URL.
   `origin.authority()` is its Host field: the host (an IPv6 literal in brackets) and `:port`
   unless the port is the default of the scheme. Every client request sends it.
@@ -1651,7 +1651,7 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   lends one connection to work that returns `Result<T, E>`. `failure` converts the `PgError` of
   a failed loan to `E`. It waits while all connections are lent. When the work leaves a
   connection closed, busy or in a transaction, the next loan opens it again.
-  `pool.close()` waits for the connections and closes them.
+  `pool.dispose()` waits for the connections and closes them.
 - Decode numbers with `parseI64` and `parseF64` of `gizlang/text`, and PostgreSQL `t`/`f`
   with `boolean(value)`.
 - There is no ORM, no COPY and no TLS.
