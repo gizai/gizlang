@@ -58,6 +58,8 @@ expression that runs in the statement and must run unconditionally. The compiler
 rejects a call spread when holding it before the statement would change this order.
 
 **Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
+
+**`using x = e;`** disposes `x` at every exit of its block, as in TypeScript 5.2. `[Symbol.dispose]()` is the method `dispose`, and every resource of the SDK ends with `dispose()` (a `Stream`, a `Database`, a `Cell`), so `using` takes any of them. `await using` and `Symbol.asyncDispose` are refused, and the value is never `null`.
 ```typescript gizlang
 class Counter {
     constructor(private count: i64) {}
