@@ -449,7 +449,7 @@ serve its subscription route; see [GizWeb live updates](web.md#live-updates).
 The browser kernel maintains a page subscription channel at `/_s` (WebSocket when used);
 server-side `Web.subscribed` also exposes a long-poll subscription route. Keyed patches
 update only changed DOM elements and keep unrelated inputs and focus. See the working
-[comments application](https://github.com/gizai/gizlang/tree/main/web/comments):
+[comments application](https://github.com/gizai/gizlang/tree/main/examples/comments):
 `main.giz` installs the subscription route, `store.giz` opens follows, and
 `view.ghtml` writes keyed patches.
 

@@ -155,17 +155,12 @@ Next: [use GizDB](guides/data.md), [model your data](guides/model.md),
 A GizWeb site can be a folder of pages: each `.ghtml`, `.md` and `.html` file under `pages/` is an address. A `.ghtml`
 file is HTML with Gizlang in braces. This is `examples/web/pages`:
 
-```typescript gizlang file="examples/web/pages/main.giz"
+```typescript file="examples/web/pages/app.ts"
 // A site from files, like PHP or Next.js: every .ghtml, .md and .html file of pages/ is an address (docs/reference/ghtml.md).
-// Run: giz run main.giz, then open http://127.0.0.1:8080
-import {System} from "gizlang/system";
-import * as Pages from "gizweb/pages";
-import * as Local from "gizweb/local";
-import {site} from "./pages/.routes";
+// Run it with no build: `node app.ts`, `bun app.ts` or `giz app.ts`, then open http://127.0.0.1:8080
+import { app } from "gizweb";
 
-function main(sys: System): i64 {
-    return Local.app(sys, site).listen(8080);
-}
+app({}).listen(8080);
 ```
 
 ```html file="examples/web/pages/pages/blog/[slug].ghtml"

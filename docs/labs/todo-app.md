@@ -14,37 +14,32 @@ giz init my-todo-app --template todo
 cd my-todo-app
 ```
 
-The template makes three files:
+The template makes these files:
 
 ```text
 my-todo-app/
-├── model.giz          # The data model and its rules
+├── model.ts           # The table and its rules
 ├── pages/
 │   └── index.ghtml    # The page
-└── main.giz           # The entry point and the HTTP listener
+├── app.ts             # The entry point and the HTTP listener
+└── package.json       # The app for Node, Bun and Deno
 ```
 
 ## Declare the model
 
-`model.giz` declares one table:
+`model.ts` declares one table, as a type and its schema value:
 
-```typescript gizlang file="examples/todo/model.giz"
-import * as Model from "gizdb/model";
+```typescript file="examples/todo/model.ts"
+import { schema, key, text, flag } from "gizweb";
 
-/** A thing to do. The key is made when the record is added and sorts by time. */
-@Model.Table("todos")
-export type Todo = {
-    @Model.Key
-    id: string;
-    @Model.Min(1) @Model.Max(80)
-    text: string;
-    done: boolean;
-};
+/** A thing to do. The key is made when the row is added and sorts by time. */
+export type Todo = { id: string; text: string; done: boolean };
+export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
 ```
 
-- `@Model.Table("todos")` declares the table in the GizDB database of the process.
-- `@Model.Key` makes a unique key when a record is added. The keys sort by time.
-- `@Model.Min(1) @Model.Max(80)` limits the length of the text. The form and every write check it.
+- `schema<Todo>("todos", ...)` names the table, which the app makes on its first start.
+- `key()` makes a unique key when a row is added. The keys sort by time.
+- `text({ min: 1, max: 80 })` limits the length of the text. The form and every write check it.
 
 ## Bind the page to the table
 
@@ -53,15 +48,15 @@ The script of `pages/index.ghtml` declares the state of the page:
 ```html
 <script>
 import {Field, Check, Chip, controlId, describedBy} from "gizweb";
-import {Todo} from "../model.giz";
+import {Todo} from "../model.ts";
 
-let filter = "all" @url;
-const todos = table<Todo>("id desc");
+let filter: string = url("all");
+const todos = table(Todo, "id desc");
 </script>
 ```
 
-- `table<Todo>("id desc")` is a live view of the table, newest first. A commit from any tab updates it.
-- `let filter = "all" @url` keeps the filter in the address, so a reload or a shared link keeps it.
+- `table(Todo, "id desc")` is a live view of the table, newest first. A commit from any tab updates it.
+- `url("all")` keeps the filter in the address, so a reload or a shared link keeps it.
 
 The markup reads and writes that state:
 
@@ -91,29 +86,23 @@ header, the filter, the empty state and its own layout. The [GizWeb guide](../gu
 
 ## Serve it
 
-`main.giz` starts the application:
+`app.ts` starts the application:
 
-```typescript gizlang file="examples/todo/main.giz"
-// A live todo app over a typed table: the page reads and writes Todo records, the form checks the model's rules, and
-// every open tab shows a change by itself. Run: giz run main.giz, then open http://127.0.0.1:8080. With
-// TLS_DOMAINS=todo.example.com set, it gets its certificate and serves HTTPS with HTTP/2 and HTTP/3.
-// The todos live in the GizDB database that this process serves, in the folder data/db: there is no server to start.
-// DATABASE_URL may name a gizdb or PostgreSQL server instead.
-import {System} from "gizlang/system";
-import * as Pages from "gizweb/pages";
-import * as Local from "gizweb/local";
-import {site} from "./pages/.routes";
-import {tables} from "./.tables";
+```typescript file="examples/todo/app.ts"
+// A live todo app over a typed table: the page reads and writes Todo rows, the form checks the table's rules, and every
+// open tab shows a change by itself. Run it with no build: `node app.ts` or `bun app.ts`, then open
+// http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names
+// another database.
+import { app } from "gizweb";
+import { Todo } from "./model.ts";
 
-function main(sys: System): i64 {
-    return Local.app(sys, site, tables()).listen(8080);
-}
+app({ tables: [Todo] }).listen(8080);
 ```
 
 ## Run it in two tabs
 
 ```sh
-giz run main.giz
+giz run app.ts
 ```
 
 Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
@@ -125,7 +114,8 @@ Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
 
 ![Two tabs that show the same tasks](../images/guidebook/todo-app-active.png)
 
-The database, the WebSocket channel and the page renderer all run in this one native process.
+The database file `data/app.db` (SQLite), the WebSocket channel and the page renderer all run in this one native
+process. `node app.ts` or `bun app.ts` runs the same files on Node or Bun.
 
 ## An agent uses the table tools
 

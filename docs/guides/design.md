@@ -111,7 +111,7 @@ import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
 import * as Local from "gizweb/local";
-import * as Tokens from "gizweb/tokens.ts";
+import * as Tokens from "gizweb/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
@@ -225,7 +225,7 @@ the code colors) below 4.5:1 is an error that names the pair and the ratio. A co
 
 ```typescript gizlang title="theme.giz"
 import * as Web from "gizweb";
-import * as Tokens from "gizweb/tokens.ts";
+import * as Tokens from "gizweb/tokens";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {
