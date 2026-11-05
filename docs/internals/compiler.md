@@ -11,14 +11,15 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 ## Contents
 
 1. [Pipeline](#pipeline)
-2. [Workspace and limits](#workspace-and-limits)
-3. [Driver](#driver)
-4. [Stable names](#stable-names)
-5. [Native and live units](#native-and-live-units)
-6. [Edits](#edits)
-7. [Bootstrap](#bootstrap)
-8. [Tests](#tests)
-9. [Canonical graph](#canonical-graph)
+2. [Generated code](#generated-code)
+3. [Workspace and limits](#workspace-and-limits)
+4. [Driver](#driver)
+5. [Stable names](#stable-names)
+6. [Native and live units](#native-and-live-units)
+7. [Edits](#edits)
+8. [Bootstrap](#bootstrap)
+9. [Tests](#tests)
+10. [Canonical graph](#canonical-graph)
 
 ## Pipeline
 
@@ -188,6 +189,30 @@ js2c places them (tools/cli/bundle.giz `nodeLibrary`).
 3. Node's `test/parallel` for those modules, then the top npm packages' own suites.
 4. The remaining adapters: `tcp_wrap`, `tls_wrap`, `http_parser`, `cares_wrap`, `fs_event_wrap`, and `worker`.
 5. CPython's C modules and OpenJDK's natives over the same SDK calls.
+
+## Generated code
+
+The emitted IR states what the language guarantees, so LLVM can drop checks that cannot fail:
+
+- **Status.** The failure status is clear on entry, and no other pointer reaches it (`llvm.assume`, `noalias`), so a
+  status check on a path with no call folds away. A call to a function that cannot fail (no `fail`, `io` or `console`
+  effect, outside every call cycle) has no status check after it. Failure branches carry `llvm.expect`, so code after
+  several checks keeps its frequency and its small calls are still inlined.
+- **Stack.** A function outside every call cycle does not check the stack: recursion always passes through a function
+  that does. A function on a cycle compares its frame address with the stack floor.
+- **Arithmetic.** After its overflow check, an operation is `add nsw` (`nuw` for unsigned), so value ranges flow
+  through it and a contract's bound removes the index checks it implies. A length is non-negative.
+- **Aliasing.** A `mut` parameter is `noalias`, so its fields stay in registers across stores.
+- **Ownership.** A read takes no reference; a binding of a place borrows when nothing writes the place while it
+  lives; only a consumer (a stored field, an element, a returned value) takes one. The release on a drop and the
+  uniqueness check before an element write are inline (count 1: nothing to do); freeing a last reference and copying a
+  shared buffer are out-of-line calls. In a loop, `p.f[i] = x` checks the uniqueness of `p.f` once before the loop
+  when nothing in the loop can share it.
+- **Layout.** The cases of a union share storage, and dup and drop look only at the active case. A record of more
+  than six words passes by pointer; a local or an element passes where it is.
+- **Constants.** A Vec literal of constants is an immortal global, like a string literal.
+- **Inlining.** A program is one module whose functions are internal. A runtime operation is split into a small inline
+  common case and an out-of-line rest (`concat`, `push`).
 
 ## Workspace and limits
 

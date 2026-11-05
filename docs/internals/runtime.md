@@ -253,6 +253,31 @@ Verification:
 - It never drains, cancels or rolls back implicitly.
 - Nothing undoes completed external effects (files written, bytes sent).
 
+## Hot paths
+
+What the runtime and the SDK do on paths that move data:
+
+- **One copy.** Data goes from the kernel into the program's bytes once. Parsers work in place and keep positions;
+  they cut a string only for a value the caller receives. HTTP header names are lowered in the read buffer.
+- **Writes.** A write goes to the socket at once (`uv_try_write`); only a remainder is queued. A response is built in
+  one buffer. A connection reuses its read buffer.
+- **Event loop.** A socket stays registered between reads, `TCP_NODELAY` is set, workers share a port with
+  `SO_REUSEPORT` (`GIZLANG_WORKERS`), and the backlog is `SOMAXCONN`.
+- **Allocation.** Buffers come from per-thread size classes ([MEMORY](memory.md)), and a buffer's capacity is its
+  whole class. Blocks of up to 1 KiB come from 64 KiB pages of one class, each with its own free list. A page whose
+  blocks are all free starts again at its beginning. A thread returns its memory before it waits
+  (`gizlang_memory_idle`).
+- **Scans.** A set of bytes is found in one scan (`bytes.indexOfAny`); byte scans compare 16 bytes at a time and never
+  read past the end. Decimal digits convert 8 at a time, and the end of a JSON string is found 8 bytes at a time.
+- **Hashing.** Strings and bytes hash 8 bytes per multiplication (wyhash's folded product). `Map.merge` updates or
+  inserts in one probe; growth rebuilds only the slot array.
+- **Serialization.** JSON writers append each field of a typed record (`writeString`, `writeNumber`); no generic tree
+  is built per request.
+- **Sizing.** A table made for one call is as large as its input needs, not the format's maximum (DEFLATE's hash
+  tables).
+- **Sorting.** Sorts keep existing runs (natural merge sort) and merge without branches.
+- **Threads.** `Task.parallel` runs on one pool thread per CPU ([Pure parallel frames](#pure-parallel-frames)).
+
 ## Limits
 
 | Limit | Value | Fault |
