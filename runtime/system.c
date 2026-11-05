@@ -2101,20 +2101,11 @@ static int64_t native_error(int64_t code) {
     return code;
 }
 #endif
-void gizlang_system_describe(int32_t *status, Gizlang_Context *context, int64_t code, Gizlang_OwnedSlice *out) {
+/* The text a stream layer gives its code (the last layer installed), or "" when none does. The other texts are the Gizlang
+ * table of IoError.message (sdk/core/system.giz), the same on giz and on Node. */
+void gizlang_system_layer_describe(int32_t *status, Gizlang_Context *context, int64_t code, Gizlang_OwnedSlice *out) {
     const char *layered = described && code >= described->last && code <= described->first ? described->describe(code) : NULL;
-    const char *text = layered ? layered
-                     : code == GIZLANG_FS_DENIED ? "access outside the granted directory"
-                     : code == GIZLANG_FS_PATH ? "invalid path"
-                     : code < 0 && code > -SYSTEM_ERROR_BOUND ? uv_strerror((int)native_error(code)) : "unknown error";
-    /* libuv names only the errors it maps; another (EDQUOT: "disk quota exceeded") takes the C library's text, in
-     * libuv's lower case, or a full disk quota reads as "Unknown system error -122". */
-    char named[128];
-    if (!layered && code < 0 && code > -SYSTEM_ERROR_BOUND && strncmp(text, "Unknown system error", 20) == 0) {
-        snprintf(named, sizeof named, "%s", strerror((int)-native_error(code)));
-        if (strncmp(named, "Unknown error", 13) != 0) { text = named; }
-        if (named[0] >= 'A' && named[0] <= 'Z' && !(named[1] >= 'A' && named[1] <= 'Z')) { named[0] = (char)(named[0] - 'A' + 'a'); }
-    }
+    const char *text = layered ? layered : "";
     owned(context, status, text, (int64_t)strlen(text), out);
 }
 
