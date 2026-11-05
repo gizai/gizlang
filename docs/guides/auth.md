@@ -20,35 +20,38 @@ pages, and it passes the words and the actions to the components.
 
 After [installing the toolchain](../quickstart.md), copy the
 [notes example](https://github.com/gizai/gizlang/tree/main/examples/web/notes) into an empty project folder. Its
-`main.giz` turns sign-in on when a password and a stable session secret are set:
+`app.ts` turns sign-in on when a password and a stable session secret are set:
 
 ```sh
 export APP_PASSWORD='choose-a-local-password'
 export APP_SESSION_SECRET='choose-a-stable-secret-of-at-least-32-characters'
-giz run main.giz
+giz app.ts
 ```
 
 1. Open `http://127.0.0.1:8080/`. A visitor sees the link **Sign in** and no note.
 2. Sign in as `owner@example.com` with `APP_PASSWORD`. The notes and the admin appear.
-3. Restart the app with the same settings: the account remains in `data/db`.
+3. Restart the app with the same settings: the account remains in `data/app.db`.
 
-The part of `main.giz` that does it:
+The part of `app.ts` that does it:
 
 ```ts
-const owner = app.account("owner@example.com", "Owner", password);
-if (!owner.isOk()) { sys.printError(owner.unwrapErr()); return 1; }
-// This example sends no mail: a person signs in with the password.
-const mail = (served: Pages.Served): Pages.Mailing => Pages.Mailing((to: string, link: string): bool => false);
-const origin = sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080";
-return app.signIn(Pages.People("Notes", origin, true, utf8(secret), owner!, mail)).listen(8080);
+const owner = password === "" ? undefined : {
+  email: "owner@example.com",
+  name: "Owner",
+  password,
+  secret: process.env.APP_SESSION_SECRET ?? "",
+  title: "Notes",
+  origin: process.env.APP_ORIGIN ?? "http://127.0.0.1:8080",
+};
+app({ tables: [Note], admin: "/admin", owner }).listen(8080);
 ```
 
-- `app.account` makes the owner's account on the first run and signs it in after that. An account that exists with
-  another password is refused, never overwritten: changing `APP_PASSWORD` does not change the stored password.
-- `app.signIn` serves `Auth.routes` at `/auth/…`, and each page asks as the person of the session. The Gate judges each
-  read and write.
-- The example refuses mail delivery, so the email-link path does not pretend to send mail. `mail(served)` with
-  `gizlang/mail` sends it. Configure HTTPS, your public origin (`APP_ORIGIN`) and a mail sender before public deployment.
+- `owner` makes the owner's account on the first run and signs it in after that. An account that exists with another
+  password is refused, never overwritten: changing `APP_PASSWORD` does not change the stored password.
+- With an owner, the app serves `Auth.routes` at `/auth/…`, and each page asks as the person of the session. The Gate
+  judges each read and write.
+- The owner signs in with the password; no sign-in link is mailed. Configure HTTPS and your public origin
+  (`APP_ORIGIN`) before public deployment.
 
 The rest of this guide is the `Auth` module itself, for an app that writes its own routes.
 

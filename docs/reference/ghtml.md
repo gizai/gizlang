@@ -14,12 +14,12 @@ what each control changes, and which condition is a database query. There are no
 
 ```html
 <script>
-  import { Todo } from "./model.giz";
+  import { Todo } from "./model.ts";
 
-  let filter = "all";                       // let is state
-  const todos = table<Todo>("id desc");     // a table of the page: its type and its order
+  let filter: string = "all";               // let is state
+  const todos = table(Todo, "id desc");     // a table of the page: its schema and its order
 
-  function clear(done: bool) { for (const t of todos.where(t => t.done === done)) { todos.remove(t); } }
+  function clear(done: boolean) { for (const t of todos.where(t => t.done === done)) { todos.remove(t); } }
 </script>
 
 <h1>Todos ({todos.count(t => !t.done)} open)</h1>
@@ -47,7 +47,7 @@ what each control changes, and which condition is a database query. There are no
 ```
 
 `create={todos}` adds a row whose fields are the named inputs. `value={filter}` is two-way, and `checked={t.done}` writes the row.
-The model is a normal `@Model.Table` type (examples/todo/model.giz). Its `@Model.MaxLength` and `@Model.Min` are the rules of the
+The model is a schema value (examples/todo/model.ts). Its `text({ min: 1, max: 80 })` holds the rules of the
 form: a refusal is answered with status 422 and the reason in `<output role="alert">`.
 
 ## 2. Three kinds of file
@@ -191,7 +191,7 @@ A refused write keeps its own status: 422 for what the model refuses, 409 for a 
 that the database failed is not an empty list: the request answers 500 with the table and the reason. `server-timing` on each page answer
 gives the time to render and the reads and writes it made, for the network panel of the browser. The live channel of a page tells a person of the
 changes of rows that the person may read and of the removal of rows, and of nothing else (a row that the person may not read is never sent); it needs the tables of the host
-(the `shapes` of `Pages.app` or `Pages.hosted`).
+(the `shapes` of `Local.app` or `Pages.hosted`).
 
 **Tools for an agent.** The tables of the host are also actions: `GET /_tools` lists `list_T`, `get_T`, `add_T`, `update_T` and `remove_T` for each
 table `T`, each with a JSON Schema of its input from the same Shape (so a limit of a field is the same limit), and `POST /_a/NAME` with a JSON
@@ -216,7 +216,7 @@ import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
 import * as Local from "gizweb/local";
 import * as Tailwind from "gizweb/tailwind";
-import * as Tokens from "gizweb/tokens.ts";
+import * as Tokens from "gizweb/tokens";
 
 /** The pages of the site. Each server thread makes its own. */
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
@@ -275,7 +275,7 @@ function main(sys: System): i64 {
 }
 ```
 
-`Local.app(sys, site, shapes = [], folder = "data")` keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
+`Local.app(sys, site, shapes = [], folder = "data")` (gizweb/local) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
 
 | Step | What it adds |
@@ -323,12 +323,12 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 ## 10. On Node, Bun, Deno and giz
 
 An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
-`bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One copy of GizWeb serves it on each of them
-(`web/*.ts`); only `web/host.ts` knows which runtime it runs on. `giz app.ts` runs the same files as native code
-(below). [examples/todo-ts](https://github.com/gizai/gizlang/tree/main/examples/todo-ts/) is such an app:
+`bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One source of GizWeb serves it on each of them:
+the `.giz` framework, which `giz publish --npm` generates as ES modules. `giz app.ts` runs the same files as native code
+(below). [examples/todo](https://github.com/gizai/gizlang/tree/main/examples/todo/) is such an app:
 
 ```
-app.ts          import { app } from "gizweb"; app({}).listen(8080);
+app.ts          import { app } from "gizweb"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
 model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
 package.json    { "type": "module", "dependencies": { "gizweb": "*" } }
 pages/          the site of §7: _layout.ghtml, index.ghtml, [slug].ghtml, about.md, 404.ghtml, api/[id].ts, …
@@ -343,13 +343,13 @@ script is TypeScript, and these forms differ from Gizlang's:
 | `let q = "" @url;`, `@local`, `@cookie` | `let q: string = url("");`, `local("")`, `cookie("")` |
 | `let n = 0;` | `let n: number = 0;` (the type of a state is that of its value) |
 | `const todos = table<Todo>("id desc");` | `const todos = table(Todo, "id desc");`: `Todo` is the schema value of `model.ts` |
-| a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max })`, `flag()`, `number({ min, max })` |
+| a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max, label, trim, search, multiline })`, `flag(label)`, `number({ min, max })` |
 | `api/[id].giz`, `export function handle(props)` | `api/[id].ts`, `export async function GET(props)` (or `POST`, …, or `handle`): a `Promise<Response>` |
 | `_middleware.giz`, `before(props): Option<Http.Response>` | `_middleware.ts`, `async before(props): Promise<Response \| undefined>` |
 | `prop size: string = "m";` | the same; a prop needs a type or a literal default (`prop size = "m";`), and the file exports the props as `$Props` |
 
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
-  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`, `sdk/js/sql.ts`). A page makes the
+  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`). A page makes the
   tables it shows when they are missing.
 - `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)` and `tbl.removeWhere(row => cond)` are queries,
   as on giz: the compiler makes the condition SQL, and the database filters, orders and limits, so a page reads only
@@ -360,6 +360,7 @@ script is TypeScript, and these forms differ from Gizlang's:
   fields back). A change of a table renders the page again in every tab that shows it.
 - `<title>`, `<meta>` and `<link>` go to the head from any file; the innermost file's win. A scoped `<style>` puts its
   class only on the elements a rule of the file can match; a component's style comes with the first use of it.
+- A file of the app (`pages/`, `public/`, `data/`) is read through a granted directory: a `..`, an absolute path or a symlink on the way is refused (ELOOP, FS_PATH). Limit: unlike openat2 RESOLVE_BENEATH, a local writer can race a rename between this walk and the open; giz stays the confined host.
 - `PORT` and `HOST` choose the address (8080 on 127.0.0.1). A page answers with `server-timing` (the render time, the
   reads, the rows read and the writes).
 - With `NODE_ENV` other than `production`, a saved `.ghtml`, `.md` or `.html` file serves at once and the open tabs
@@ -369,11 +370,13 @@ script is TypeScript, and these forms differ from Gizlang's:
   sheet at an address of their content, kept for a year.
 - The module of each `.ghtml` file is written beside it, to a hidden `.NAME.ghtml.HASH.mts`; an app's `.gitignore`
   holds `.*.mts`.
-- These runtimes have no Gate, sign-in, admin screens, agent tools, Tailwind step or catalogs (§5, §6, §9).
+- `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
+  password (`examples/web/notes`). The Gate, the agent tools and the catalogs are the same on every runtime: the
+  framework is one source.
 
 On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizWeb is
-one code on every host: giz compiles `web/*.ts` as Gizlang source ([TYPESCRIPT](typescript.md#typescript-files)),
-and only `web/host.ts` is `web/host.giz` there (the `#host` import of `web/package.json`). The same `web/markup.ts`
-compiles each `.ghtml` file to its module, and the build gives `app` the modules of the `pages/` folder beside it, so
-a saved page serves after the next build. The database is the same as on the JavaScript runtimes: `DATABASE_URL`,
-else the SQLite file `data/app.db`, so the app keeps its rows when it moves between runtimes.
+one source on every host: the `.giz` framework is native code on giz and generated JavaScript on the other runtimes.
+The GHTML compiler (`tools/cli/ghtml.giz`) compiles each `.ghtml` file to its module, and the build gives `app` the
+modules of the `pages/` folder beside it, so a saved page serves after the next build. The database is the same as on
+the JavaScript runtimes: `DATABASE_URL`, else the SQLite file `data/app.db`,
+so the app keeps its rows when it moves between runtimes.

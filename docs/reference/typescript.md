@@ -222,8 +222,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
-  `performance` and `Date` (`Date.now()`), as values with `new` and as types; `Response.json(data, init)` (a JSON
-  answer); `decodeURIComponent` (a URIError for a malformed escape).
+  `Uint8Array`, `performance` and `Date` (`Date.now()`), as values with `new` and as types (`new Uint8Array(n)` is n
+  zero bytes); `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
@@ -233,8 +233,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
   (`fileURLToPath`, `pathToFileURL`), `node:crypto` (`createHash` of sha1, sha256, sha384, sha512 and md5 with
   `update` and `digest("hex" | "base64")`, `randomBytes`) and `node:zlib` (`gzipSync`, `brotliCompressSync`) are
   gizlang/node's too; `process.pid` is the process's number. `gizlang/crypto`, `gizlang/security` and `gizlang/text` have
-  the same names on giz and on these hosts: their primitives are `node:crypto` and WebCrypto (sdk/js/crypto.ts,
-  security.ts, text.ts), and argon2id and bcrypt are the one TypeScript form of their algorithms.
+  the same names on giz and on these hosts: their primitives are `node:crypto` and WebCrypto (the Node leaves of
+  `sdk/node/`), and argon2id and bcrypt are generated from their one `.giz` form.
 - `Math.random()` gives a number in [0, 1).
 
 They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets
@@ -359,6 +359,6 @@ A type-only import is `import type {T} from "..."` or `import {type T, f} from "
 name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `gizweb`,
 `gizdb/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
 `"imports"`: giz takes its `"gizlang"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
-differs by host and the rest is one source (`"#host": { "gizlang": "./host.giz", "default": "./host.ts" }`).
+differs by host and the rest is one source (`"#leaf": { "gizlang": "./leaf.giz", "default": "./leaf.js" }`).
 `export { f } from "./lib.ts"` and `export type { T } from "./lib.ts"` re-export, and `match`, `mut` and `effects` are
 names in a `.ts` file.
