@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of the memory sys module (sdk/core/sys/memory.giz). Not on node: the process heap census, the collector and the
+// Node leaf of the memory sys module (sdk/sys/memory.giz). Not on node: the process heap census, the collector and the
 // memory limits belong to the giz runtime and the embedded engine, and node:* has no equivalent. Each throws, so no caller takes a value.
 // The resident set is the process's own (process.memoryUsage).
 

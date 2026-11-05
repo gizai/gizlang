@@ -214,7 +214,7 @@ the files, the tokens and the version, so an unchanged site never starts the com
 import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
-import * as Local from "gizweb/local";
+import * as Local from "gizdb/app";
 import * as Tailwind from "gizweb/tailwind";
 import * as Tokens from "gizweb/tokens";
 
@@ -266,7 +266,7 @@ names no page and no table by hand:
 ```
 import {System} from "gizlang/system";
 import * as Pages from "gizweb/pages";
-import * as Local from "gizweb/local";
+import * as Local from "gizdb/app";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
@@ -275,7 +275,7 @@ function main(sys: System): i64 {
 }
 ```
 
-`Local.app(sys, site, shapes = [], folder = "data")` (gizweb/local) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
+`Local.app(sys, site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
 
 | Step | What it adds |

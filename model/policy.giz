@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The DAL's Policy. Grants on records live in one table,
+// `grants`; record ancestry lives in one closure table, `ancestry`, which the
+// writing transaction keeps with the record. Security.decide judges an actor
+// over the grants on a target and its ancestors, read at one snapshot. A
+// record that has no ancestry row has no access (default deny). Only Policy
+// Operations write `grants`; they check the granting actor with `decide` first.
+// A group is a record of type `group`: a grant on it makes its grantee a member,
+// and a grant to Principal.group reaches every member.
+// Every statement and condition here is a syntax tree: GizDB runs it, and render.giz prints it for a SQL store.
+import * as Security from "gizlang/security";
+import {DbError, dbError, ErrorKind} from "./error.giz";
+import {Value} from "./value.giz";
+import {Statement, Expr, Select, From, Item} from "./sql/ast.giz";
+import {expr, exprOf, lit, columnRef, paramRef, select, statement} from "./sql/ast.giz";
+import * as Typed from "./typed.giz";
+import * as Query from "./query.giz";
+import {Source} from "./source.giz";
+import * as Model from "./model.giz";
+
+/** The most levels a record inherits grants through (its own row is level 0). */
+export const DEPTH: i64 = 32;
+/** The most groups that one person is a member of. */
+const MAX_GROUPS: i64 = 64;
+
+/** The grants of Roles on records. */
+@Model.Table("grants")
+type GrantRow = {
+    @Model.Key principal: string;
+    @Model.Key target: string;
+    role: string;
+    expires: i64;
+    granted: i64;
+    @Model.Column("granted_by") grantedBy: string;
+};
+/** The ancestry of a placed record: each ancestor and the depth below it. */
+@Model.Table("ancestry")
+type AncestryRow = { @Model.Key descendant: string; @Model.Key ancestor: string; depth: i64; };
+/** The two tables, made once with the database (Data.install). */
+export function shapes(): Vec<Model.Shape> { return [Model.shape<GrantRow>(), Model.shape<AncestryRow>()]; }
+/** The ancestry rows of REF and of every record placed under it (`descendant`, `ancestor`, `depth`): a read to select
+ * the records of a subtree with, as `Model.Find.within(name, descendants(ref), "descendant")`. */
+export function descendants(ref: Security.ResourceRef): Model.Find<Vec<Value>> {
+    return Model.findRows(Model.shape<AncestryRow>()).equal("ancestor", { kind: "text", v: ref.text() });
+}
+/** Tables whose committed writes can change a record's access without changing that record. */
+export function tables(): Vec<string> {
+    return [(Model.shape<GrantRow>().table)!, (Model.shape<AncestryRow>().table)!];
+}
+function principalOf(text: string): Security.Principal throws DbError {
+    try { const p = Security.parsePrincipal(text); return p; } catch { throw corrupt("grant principal"); }
+}
+function roleOf(text: string): Security.Role throws DbError {
+    try { const role = Security.parseRole(text); if (Security.rank(role) > 0) { return role; } } catch {}
+    throw corrupt("grant role");
+}
+
+// ---- The trees of Policy's statements and conditions.
+
+function column(table: string, name: string): Expr { return columnRef(table, name); }
+function both(a: Expr, b: Expr): Expr { return exprOf("and", [a, b]); }
+function equal(a: Expr, b: Expr): Expr { return exprOf("=", [a, b]); }
+/** The table NAME, as ALIAS when not "". */
+function table(name: string, alias: string): From {
+    let f = new From("table");
+    f.name = name;
+    f.alias = alias;
+    return f;
+}
+function item(value: Expr): Item { return { expr: value, alias: "", text: "", quoted: false }; }
+/** SELECT ITEMS FROM FROM WHERE WHERE. */
+function query(items: Vec<Expr>, from: From, where: Expr): Select {
+    let q = select();
+    for (const x of items) { q.items.push(item(x)); }
+    q.from = [from];
+    q.where = [where];
+    return q;
+}
+/** VALUE IN (QUERY), or NOT IN when NEGATED. */
+function within(value: Expr, q: Select, negated: bool): Expr {
+    let e = expr("insub");
+    e.args = [value];
+    e.query = [q];
+    e.negated = negated;
+    return e;
+}
+/** VALUE IN (LIST). */
+function among(value: Expr, list: Vec<Expr>): Expr {
+    let args = [value];
+    for (const x of list) { args.push(x); }
+    return exprOf("in", args);
+}
+/** The descendants of the record $N: itself and everything placed under it. */
+function under(n: i64): Select {
+    return query([column("", "descendant")], table("ancestry", ""), equal(column("", "ancestor"), paramRef(n)));
+}
+/** INSERT INTO TABLE (COLUMNS) of the rows ROWS or of the query Q. */
+function insert(name: string, columns: Vec<string>, rows: Vec<Vec<Expr>>, q: Vec<Select>): Statement {
+    let s = statement("insert");
+    s.table = name;
+    s.columns = columns;
+    s.rows = rows;
+    s.query = q;
+    return s;
+}
+const ANCESTRY = ["descendant", "ancestor", "depth"];
+
+/** The statements that place new records (at least one) under `parent` (none for a root). Run them in the transaction
+ * that inserts the records. A parent that has no ancestry row passes nothing on. */
+export function place(nodes: Vec<Security.ResourceRef>, parent: Option<Security.ResourceRef>): Write throws DbError {
+    if (nodes.length === 0) { throw dbError({ kind: "invalid" }, "place at least one record"); }
+    let own: Vec<Vec<Expr>> = [];
+    let marks: Vec<Expr> = [];
+    for (const at of range(1, nodes.length + 1)) {
+        own.push([paramRef(at), paramRef(at), lit({ kind: "int", v: 0 })]);
+        marks.push(paramRef(at));
+    }
+    let commands = [insert("ancestry", ANCESTRY, own, [])];
+    let refs = nodes;
+    const p = parent;
+    if (p !== undefined) {
+        refs.push(p);
+        // Below each new record (its own row of depth 0 is in by now), every ancestor of the parent one level deeper:
+        // SELECT n.descendant, a.ancestor, a.depth + 1 FROM ancestry a CROSS JOIN ancestry n
+        //   WHERE a.descendant = PARENT AND a.depth < DEPTH AND n.depth = 0 AND n.descendant IN (NODES)
+        let pair = new From("join");
+        pair.join = "cross";
+        pair.left = [table("ancestry", "a")];
+        pair.right = [table("ancestry", "n")];
+        const above = both(
+            equal(column("a", "descendant"), paramRef(refs.length)),
+            exprOf("<", [column("a", "depth"), lit({ kind: "int", v: DEPTH })])
+        );
+        const placed = both(
+            equal(column("n", "depth"), lit({ kind: "int", v: 0 })), among(column("n", "descendant"), marks)
+        );
+        const inherited = query(
+            [
+                column("n", "descendant"),
+                column("a", "ancestor"),
+                exprOf("+", [column("a", "depth"), lit({ kind: "int", v: 1 })])
+            ],
+            pair,
+            both(above, placed)
+        );
+        commands.push(insert("ancestry", ANCESTRY, [], [inherited]));
+    }
+    return refWrite(commands, refs, undefined);
+}
+/** The statement that places the record REF as a root, again or not: a provisioned table (Gate.provision). Placed again,
+ * it writes nothing (a record's own row has depth 0), so an app starts on a store that takes no writes (one at its quota). */
+export function root(ref: Security.ResourceRef): Write {
+    let s = insert("ancestry", ANCESTRY, [[paramRef(1), paramRef(1), lit({ kind: "int", v: 0 })]], []);
+    s.conflict = [
+        { columns: ["descendant", "ancestor"], action: "nothing", sets: [], where: [], predicate: "", text: "" }
+    ];
+    return refWrite([s], [ref], undefined);
+}
+/** Statements that move a placed record, with everything under it, to `parent`.
+ * A move under the record itself, or of a record that is not placed, rolls
+ * the transaction back (ErrorKind.conflict). */
+export function move(node: Security.ResourceRef, parent: Security.ResourceRef): Write throws DbError {
+    // The guard: the record's own row, when the new parent is not under it.
+    let guard = statement("update");
+    guard.table = "ancestry";
+    guard.sets = [{ columns: ["depth"], value: lit({ kind: "int", v: 0 }) }];
+    let below = expr("exists");
+    below.negated = true;
+    below.query = [
+        query(
+            [lit({ kind: "int", v: 1 })],
+            table("ancestry", ""),
+            both(equal(column("", "descendant"), paramRef(2)), equal(column("", "ancestor"), paramRef(1)))
+        )
+    ];
+    guard.where = [
+        both(both(equal(column("", "descendant"), paramRef(1)), equal(column("", "ancestor"), paramRef(1))), below)
+    ];
+    // The links of everything under the record to the ancestors above it go.
+    let cut = statement("delete");
+    cut.table = "ancestry";
+    cut.where = [
+        both(within(column("", "descendant"), under(1), false), within(column("", "ancestor"), under(1), true))
+    ];
+    // Each new ancestor above the parent, at its depth, for each record under the moved one.
+    let pair = new From("join");
+    pair.join = "cross";
+    pair.left = [table("ancestry", "above")];
+    pair.right = [table("ancestry", "below")];
+    const depth = exprOf("+", [column("above", "depth"), column("below", "depth")]);
+    const links = query(
+        [column("below", "descendant"), column("above", "ancestor"), exprOf("+", [depth, lit({ kind: "int", v: 1 })])],
+        pair,
+        both(
+            both(equal(column("above", "descendant"), paramRef(2)), equal(column("below", "ancestor"), paramRef(1))),
+            exprOf("<", [depth, lit({ kind: "int", v: DEPTH })])
+        )
+    );
+    return refWrite([guard, cut, insert("ancestry", ANCESTRY, [], [links])], [node, parent], 1);
+}
+/** Statements that remove a record and everything under it from Policy: their
+ * grants and their ancestry. Run them with the record's delete. */
+export function remove(node: Security.ResourceRef): Write throws DbError {
+    let grants = statement("delete");
+    grants.table = "grants";
+    grants.where = [within(column("", "target"), under(1), false)];
+    let ancestry = statement("delete");
+    ancestry.table = "ancestry";
+    ancestry.where = [within(column("", "descendant"), under(1), false)];
+    return refWrite([grants, ancestry], [node], undefined);
+}
+/** A grant of `role` on `target` until `expires` (0: no end), replacing an
+ * earlier grant to the same principal. */
+export function grant(
+    principal: Security.Principal,
+    target: Security.ResourceRef,
+    role: Security.Role,
+    expires: i64,
+    now: i64,
+    by: Security.Principal
+): Write throws DbError {
+    if (Security.rank(role) === 0 || expires < 0) {
+        throw dbError({ kind: "invalid" }, "a grant needs a role and an expiry of 0 or more");
+    }
+    switch (principal.kind) {
+        case "group": {
+            if (target.type === "group") {
+                throw dbError({ kind: "invalid" }, "a group is not a member of a group");
+            } break;
+        }
+        case "person": { break; }
+        case "agent": { break; }
+        case "link": { break; }
+        case "public": { break; }
+    }
+    const values = [
+        ({ kind: "text", v: Security.principalText(principal) } satisfies Value),
+        { kind: "text", v: target.text() },
+        { kind: "text", v: Security.roleText(role) },
+        { kind: "int", v: expires },
+        { kind: "int", v: now },
+        { kind: "text", v: Security.principalText(by) }
+    ];
+    const names = ["principal", "target", "role", "expires", "granted", "granted_by"];
+    let s = insert(
+        "grants", names, [[paramRef(1), paramRef(2), paramRef(3), paramRef(4), paramRef(5), paramRef(6)]], []
+    );
+    let sets: Vec<Query.Assign> = [];
+    for (const at of range(2, names.length)) { sets.push({ columns: [names[at]], value: paramRef(at + 1) }); }
+    // A grant held already with this role and expiry writes nothing: each start of an app grants its tables again.
+    const changed = exprOf(
+        "or",
+        [
+            exprOf("<>", [column("grants", "role"), paramRef(3)]),
+            exprOf("<>", [column("grants", "expires"), paramRef(4)])
+        ]
+    );
+    s.conflict = [
+        { columns: ["principal", "target"], action: "update", sets, where: [changed], predicate: "", text: "" }
+    ];
+    return { commands: [s], params: values, rows: undefined, touched: [] };
+}
+/** The write that removes the grant of PRINCIPAL on TARGET. */
+export function revoke(principal: Security.Principal, target: Security.ResourceRef): Write throws DbError {
+    let s = statement("delete");
+    s.table = "grants";
+    s.where = [both(equal(column("", "principal"), paramRef(1)), equal(column("", "target"), paramRef(2)))];
+    return {
+        commands: [s],
+        params: [{ kind: "text", v: Security.principalText(principal) }, { kind: "text", v: target.text() }],
+        rows: undefined,
+        touched: []
+    };
+}
+/** Statements (syntax trees, as Query and Model build them) and the parameters $1.. they share. When `rows` is set, the
+ * first statement must change exactly that many rows, else the transaction is a conflict. Data.write runs a Write. */
+export type Write = { commands: Vec<Statement>; params: Vec<Value>; rows: Option<i64>; touched: Vec<Touch>; };
+/** A row a Write changes (`key` "": any row of the table), for the live views of a store that has no change log of its own. */
+export type Touch = { table: string; key: string; };
+
+/** The groups that `person` is a member of: its grants on group references, with
+ * their expiry. More than MAX_GROUPS is refused (ErrorKind.limit). */
+function memberships(source: Source, person: Security.Principal): Vec<Security.Grant> throws DbError {
+    // SELECT target, role, expires FROM grants WHERE principal = P AND target LIKE '%/group/%' LIMIT MAX_GROUPS + 1
+    let q = query(
+        [column("", "target"), column("", "role"), column("", "expires")],
+        table("grants", ""),
+        both(
+            equal(column("", "principal"), lit({ kind: "text", v: Security.principalText(person) })),
+            exprOf("like", [column("", "target"), lit({ kind: "text", v: "%/group/%" })])
+        )
+    );
+    q.limit = [lit({ kind: "int", v: MAX_GROUPS + 1 })];
+    const text: Typed.Slot = { name: "", ty: { kind: "text" }, nullable: false };
+    let out: Vec<Security.Grant> = [];
+    for (
+        const row of Query.rows(q, [text, text, { name: "", ty: { kind: "int" }, nullable: false }]).fetch(source, true)
+    ) {
+        const team = try Typed.refCodec().decode(row[0]);
+        if (team.type === "group") {
+            out.push(
+                {
+                    principal: person,
+                    target: team,
+                    role: roleOf(try Typed.textCodec().decode(row[1])),
+                    expires: try Typed.integerCodec().decode(row[2])
+                }
+            );
+        }
+    }
+    if (out.length > MAX_GROUPS) {
+        throw dbError({ kind: "limit" }, `a person is a member of more than ${MAX_GROUPS} groups`);
+    }
+    return out;
+}
+/** The texts as literals. */
+function texts(values: Vec<string>): Vec<Expr> {
+    let out: Vec<Expr> = [];
+    for (const v of values) { out.push(lit({ kind: "text", v })); }
+    return out;
+}
+/** The actor's decision on `target` for the `needed` role at `now`: the target's
+ * ancestry and the grants of the actor, of an agent's person and of their groups
+ * on it, in one snapshot. */
+export function decide(
+    source: Source, actor: Security.Principal, target: Security.ResourceRef, needed: Security.Role, now: i64
+): Security.Decision throws DbError {
+    let person: Option<Security.Principal> = undefined;
+    switch (actor.kind) {
+        case "person": { person = actor; break; }
+        case "agent": { const onBehalf = actor.onBehalf; person = Security.Principal.person(onBehalf); break; }
+        case "group": { break; } case "link": { break; } case "public": { break; }
+    }
+    let principals = [Security.principalText(actor)];
+    let grants: Vec<Security.Grant> = [];
+    const p = person;
+    if (p !== undefined) {
+        if (p !== actor) { principals.push(Security.principalText(p)); }
+        const held = memberships(source, p);
+        for (const membership of held) { grants.push(membership); }
+        for (const g of groupPrincipals(held, now)) { principals.push(g); }
+    }
+    // SELECT a.ancestor, g.principal, g.role, g.expires FROM ancestry a LEFT JOIN grants g
+    //   ON g.target = a.ancestor AND g.principal IN (PRINCIPALS) WHERE a.descendant = TARGET AND a.depth <= DEPTH
+    let joined = new From("join");
+    joined.join = "left";
+    joined.left = [table("ancestry", "a")];
+    joined.right = [table("grants", "g")];
+    joined.on = [
+        both(equal(column("g", "target"), column("a", "ancestor")), among(column("g", "principal"), texts(principals)))
+    ];
+    const q = query(
+        [column("a", "ancestor"), column("g", "principal"), column("g", "role"), column("g", "expires")],
+        joined,
+        both(
+            equal(column("a", "descendant"), lit({ kind: "text", v: target.text() })),
+            exprOf("<=", [column("a", "depth"), lit({ kind: "int", v: DEPTH })])
+        )
+    );
+    const text: Typed.Slot = { name: "", ty: { kind: "text" }, nullable: false };
+    const optional: Typed.Slot = { name: "", ty: { kind: "text" }, nullable: true };
+    let ancestry: Vec<Security.ResourceRef> = [];
+    for (
+        const row of Query.rows(
+            q, [text, optional, optional, { name: "", ty: { kind: "int" }, nullable: true }]
+        ).fetch(source, true)
+    ) {
+        const ancestor = try Typed.refCodec().decode(row[0]);
+        let seen = false; for (const a of ancestry) { if (a === ancestor) { seen = true; } }
+        if (!seen) { ancestry.push(ancestor); }
+        const value = row[1];
+        if (value.kind === "text") {
+            const grantee = value.v;
+            const role = roleOf(try Typed.textCodec().decode(row[2]));
+            grants.push(
+                {
+                    principal: principalOf(grantee),
+                    target: ancestor,
+                    role,
+                    expires: try Typed.integerCodec().decode(row[3])
+                }
+            );
+        }
+    }
+    return Security.decide(actor, ancestry, grants, needed, now);
+}
+
+/** COMMANDS on the record references REFS, as their parameters $1.. */
+function refWrite(commands: Vec<Statement>, refs: Vec<Security.ResourceRef>, rows: Option<i64>): Write {
+    let params: Vec<Value> = []; for (const r of refs) { params.push({ kind: "text", v: r.text() }); }
+    return { commands, params, rows, touched: [] };
+}
+/** The statements of `w` as the GizDB engine runs them (Connection.write, Transaction.write): the first one guarded when `rows` is set. */
+export function commands(w: Write): Vec<Statement> throws DbError { return guarded(w, w.commands); }
+/** OUT with its first statement guarded when `w.rows` is set. */
+function guarded(w: Write, out: Vec<Statement>): Vec<Statement> throws DbError {
+    let all = out;
+    if (w.rows !== undefined) { all[0] = Query.require(all[0], w.rows!); }
+    return all;
+}
+/** The statements of W, each placed in SCHEMA ("" leaves them as they are): a write there is one INSERT, UPDATE or
+ * DELETE of one table of it, so it reaches nothing outside the schema unseen. */
+export function commandsIn(w: Write, schema: string): Vec<Statement> throws DbError {
+    // The guard wraps the statement, so a write is checked and placed before it (a guarded DELETE was refused).
+    if (schema === "") { return guarded(w, w.commands); }
+    let out = w.commands;
+    for (const at of range(0, out.length)) {
+        let s = out[at];
+        oneTable(s, schema);
+        s.table = `${schema}.${s.table}`;
+        out[at] = s;
+    }
+    return guarded(w, out);
+}
+/** Whether the write S names one table only and no schema of its own (no FROM, USING, INSERT ... SELECT or
+ * subquery): the writes a records schema takes. */
+export function oneTable(s: Statement, schema: string): bool throws DbError {
+    let exprs: Vec<Expr> = [...s.where];
+    for (const row of s.rows) { for (const e of row) { exprs.push(e); } }
+    for (const a of s.sets) { exprs.push(a.value); }
+    for (const i of s.returning) { exprs.push(i.expr); }
+    for (const c of s.conflict) {
+        for (const a of c.sets) { exprs.push(a.value); }
+        for (const e of c.where) { exprs.push(e); }
+    }
+    const verb = s.op === "insert" || s.op === "update" || s.op === "delete";
+    // The parser keeps `public.items` as `items` (the default schema), so here it means SCHEMA's own items; were it kept
+    // qualified, it would be refused below, and a write to public would then need its own Db.
+    if (
+        !verb
+            || s.table.includes(".")
+            || s.from.length > 0
+            || s.query.length > 0
+            || s.inner.length > 0
+            || queried(exprs)
+    ) {
+        throw dbError(
+            { kind: "schema" }, `a write in schema ${schema} is one INSERT, UPDATE or DELETE of one of its tables`
+        );
+    }
+    return true;
+}
+/** Whether any of EXPRS holds a subquery. */
+function queried(exprs: Vec<Expr>): bool {
+    for (const e of exprs) { if (e.query.length > 0 || queried(e.args) || queried(e.filter)) { return true; } }
+    return false;
+}
+function corrupt(what: string): DbError { return dbError({ kind: "format" }, `stored ${what} is not valid`); }
+
+/** The groups that PERSON is a member of at NOW: its unexpired grants on group references (a role of an app is its group). */
+export function groups(source: Source, person: Security.Principal, now: i64): Vec<Security.ResourceRef> throws DbError {
+    return current(memberships(source, person), now);
+}
+function current(memberships: Vec<Security.Grant>, now: i64): Vec<Security.ResourceRef> {
+    let out: Vec<Security.ResourceRef> = [];
+    for (const m of memberships) { if (m.expires === 0 || m.expires > now) { out.push(m.target); } }
+    return out;
+}
+/** The principals of the groups that a person acts as: its unexpired memberships. */
+function groupPrincipals(memberships: Vec<Security.Grant>, now: i64): Vec<string> {
+    return current(memberships, now).map(g => Security.principalText({ kind: "group", team: g }));
+}
+/** The condition that a grant of at least `needed` reaches the record that the text expression `row` (a SPACE/TYPE/KEY
+ * reference) names, on the record or on an ancestor: `decide` for many rows at once, so a query selects only what the
+ * actor may read. An agent needs its own grant and its person's grant, under its ceiling; a group does not act. */
+export function reaches(
+    source: Source, actor: Security.Principal, needed: Security.Role, now: i64, row: Expr
+): Query.Expression<bool> throws DbError {
+    const none: Query.Expression<bool> = { tree: lit({ kind: "boolean", v: false }), codec: Typed.booleanCodec() };
+    if (Security.rank(needed) === 0) { return none; }
+    let sets: Vec<Vec<string>> = [];
+    match (actor) {
+        Security.Principal.person(id) => {
+            let names = [Security.principalText(actor)];
+            for (const g of groupPrincipals(memberships(source, actor), now)) { names.push(g); }
+            sets.push(names);
+        }
+        Security.Principal.agent(id, ceiling, onBehalf) => {
+            if (Security.rank(ceiling) < Security.rank(needed)) { return none; }
+            const person: Security.Principal = { kind: "person", id: onBehalf };
+            let names = [Security.principalText(person)];
+            for (const g of groupPrincipals(memberships(source, person), now)) { names.push(g); }
+            sets.push([Security.principalText(actor)]);
+            sets.push(names);
+        }
+        Security.Principal.link(digest) => { sets.push([Security.principalText(actor)]); }
+        Security.Principal.public() => { sets.push([Security.principalText(actor)]); }
+        Security.Principal.group(team) => { return none; }
+    }
+    let roles: Vec<string> = [];
+    for (
+        const r of [
+            ({ kind: "viewer" } satisfies Security.Role),
+            { kind: "commenter" },
+            { kind: "editor" },
+            { kind: "manager" },
+            { kind: "owner" }
+        ]
+    ) {
+        if (Security.rank(r) >= Security.rank(needed)) { roles.push(Security.roleText(r)); }
+    }
+    // EXISTS (SELECT 1 FROM ancestry a JOIN grants g ON g.target = a.ancestor WHERE a.descendant = ROW
+    //   AND g.principal IN (NAMES) AND g.role IN (ROLES) AND (g.expires = 0 OR g.expires > NOW)), for each set.
+    let all: Option<Expr> = undefined;
+    for (const names of sets) {
+        let joined = new From("join");
+        joined.join = "inner";
+        joined.left = [table("ancestry", "a")];
+        joined.right = [table("grants", "g")];
+        joined.on = [equal(column("g", "target"), column("a", "ancestor"))];
+        const current = exprOf(
+            "or",
+            [
+                equal(column("g", "expires"), lit({ kind: "int", v: 0 })),
+                exprOf(">", [column("g", "expires"), lit({ kind: "int", v: now })])
+            ]
+        );
+        const where = both(
+            both(
+                both(equal(column("a", "descendant"), row), among(column("g", "principal"), texts(names))),
+                among(column("g", "role"), texts(roles))
+            ),
+            current
+        );
+        let found = expr("exists");
+        found.query = [query([lit({ kind: "int", v: 1 })], joined, where)];
+        const before = all;
+        all = before === undefined ? found : both(before, found);
+    }
+    return { tree: all ?? lit({ kind: "boolean", v: false }), codec: Typed.booleanCodec() };
+}

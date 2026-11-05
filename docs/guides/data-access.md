@@ -23,12 +23,12 @@ the highest level that does the job, and go down for one query, not for the whol
 | --- | --- | --- |
 | 1. Model (`Data`) | An app that owns its data and wants the table, forms, checks, JSON and tools from one type | A record type, then `Data.find`, `Data.one`, `Data.insert`, `Data.write` and `Data.follow` |
 | 2. Typed query (DAL) | Joins, aggregates, keyset pages, expected revisions, transactions | A Shape's read, `Model.find<T>()` with its conditions, order and limit; `Query.Prepared`, `Query.page`, `Query.require` and the `Query` trees ([typed queries](#open-a-database-and-query-it-with-types)) |
-| 3. Connector (`Source`) | The same typed query on another engine | `Access.native` (GizDB), `sqlite` (`gizdb/ingest/sqlitesource`), `Source.postgres`, `Source.odbc` |
+| 3. Connector (`Source`) | The same typed query on another engine | `Access.native` (GizDB), `Source.database(Sql.open(location), id)` (SQLite, PostgreSQL, ODBC) |
 | 4. SQL text | A script, a SQL console, a tool's DDL: never app code, whose reads and writes the DAL prints | `Query.statements(text)`, `Query.sql(text, …)` |
 | 5. Driver | One embedded SQLite file and no layer at all | `Sqlite.open(path)` and `db.query(sql, params)` |
 
 Level 1 keeps its records in the GizDB database that the app's own process serves: a folder, `data/db` for a
-`Local.app` (`gizweb/local`), with no separate server to start. With DATABASE_URL set to a SQLite file or to a gizdb or PostgreSQL server,
+`Local.app` (`gizdb/app`), with no separate server to start. With DATABASE_URL set to a SQLite file or to a gizdb or PostgreSQL server,
 the same records live there: the app reads and writes them by SQL, its pages follow their changes through a Relay, and
 it serves on one thread. An app in TypeScript keeps them in the SQLite file `data/app.db` unless DATABASE_URL names
 another database, on giz as on Node and Bun. Levels 2 to 5 reach the other engines.
@@ -37,9 +37,9 @@ At level 1, the records of a Shape are read with a typed condition. The DAL prin
 values; the app writes no SQL text.
 
 ```typescript gizlang
-import * as Model from "gizdb/model";
-import * as Data from "gizdb/data";
-import {Value} from "gizdb/value";
+import * as Model from "gizmodel/model";
+import * as Data from "gizmodel/data";
+import {Value} from "gizmodel/value";
 
 /** A saved note. */
 @Model.Table("notes")
@@ -56,7 +56,7 @@ values (`$1`), never put them into the SQL text:
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
-import * as Sqlite from "gizlang/sqlite";
+import * as Sqlite from "gizlang/sql/sqlite";
 
 function main(): void {
     const db = Sqlite.open("notes.db")!;
@@ -73,7 +73,7 @@ function main(): void {
 engine opens a folder at a time: a second opener, in this or another process, fails until the
 first closes. The threads of one process (`Task.thread`) share the engine: each thread calls
 `Access.connect(local.endpoint, local.identity, local.secret)` for its own Connection. Other
-processes reach the data through a gizdb server, with `Source.postgres`.
+processes reach the data through a gizdb server, with `Source.database(Sql.open(url), id)`.
 
 This program makes a table, queries it with a typed query, updates a row with an expected
 revision and rolls a transaction back.
@@ -82,8 +82,8 @@ revision and rolls a transaction back.
 import {System} from "gizlang/system";
 import {Result} from "gizlang/core";
 import * as Access from "gizdb/access";
-import * as Typed from "gizdb/typed";
-import * as Query from "gizdb/query";
+import * as Typed from "gizmodel/typed";
+import * as Query from "gizmodel/query";
 import {Value, Type, DbError, parse} from "gizdb";
 
 type Task = { id: i64; title: string; revision: i64; };
@@ -163,10 +163,9 @@ Rules:
   and delete them with `Store.update(db, find, sets)` and `Store.remove(db, find)`, and read them with
   `Store.records`, `Store.record`, `Store.one`, `Store.count` and `Store.sum(db, find, field)` of a `Model.find<T>()`.
   A set is `Model.set(name, value)`, or `Model.increase(name, by)` that adds in the UPDATE itself; a record whose key
-  is there is refused, kept, replaced or added to (`Model.Existing.add()`: each numeric field adds the new value) (db/store.giz also has
-  `migrate`). `Model.prepared(find, [])` is the same read as a `Query.Prepared`, which runs on each Source: `Access.native(connection, id)` (GizDB), `sqlite(database, id)` (db/ingest/sqlitesource.giz, so a program
-  without SQLite does not link it),
-  `Source.postgres(connection, id)` and `Source.odbc(connection, id, semantics)` (SQLite and MySQL
+  is there is refused, kept, replaced or added to (`Model.Existing.add()`: each numeric field adds the new value) (model/store.giz also has
+  `migrate`). `Model.prepared(find, [])` is the same read as a `Query.Prepared`, which runs on each Source: `Access.native(connection, id)` (GizDB) and
+  `Source.database(database, id)` for any `Sql.Database` of `gizlang/sql`: SQLite, PostgreSQL, and on giz ODBC (SQLite and MySQL
   drivers are tested). `Source.semantics(dialect)` gives the
   collation, time zone and NULL typing of `postgres`, `sqlite` and `mysql`.
 - A watch needs a change log. GizDB gives one (`source.watch`). A SQLite or PostgreSQL client
@@ -177,7 +176,7 @@ Rules:
 
 The low-level `gizdb` tutorial above embeds an engine directly. `Embedded.serve(folder)` (`gizdb/local`) serves a
 folder from the calling process until `stop()`, and gives its engine for typed records. A folder has one server: a
-second serve fails. Every connection, the serving process's too, is `Store.open(folder)` (`gizdb/store`): a
+second serve fails. Every connection, the serving process's too, is `Store.open(folder)` (`gizmodel/store`): a
 `gizlang/sql` Database at the folder's unix socket. `Store.open` **cannot** start an unserved folder, and its
 connections fail once the server stops. It also accepts `.db` (SQLite), `:memory:` and
 `postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, with the same `Sql.Database` API.
@@ -186,7 +185,7 @@ connections fail once the server stops. It also accepts `.db` (SQLite), `:memory
 import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
 import * as Embedded from "gizdb/local";
-import * as Store from "gizdb/store";
+import * as Store from "gizmodel/store";
 
 export function main(sys: System): void {
     const served = Embedded.serve("app-data", sys)!;
@@ -206,14 +205,14 @@ Run with `giz app-data.giz`; it prints `hello`, including on later runs. `query`
 `exec` runs SQL without parameters or returned rows. `select` also returns column names;
 `transaction`, `tables`, `columns` and `close` are those of `gizlang/sql`.
 
-For a worker, import `gizdb/store` and call `Store.open("app-data")` *after* a gizdb server or a process that serves
+For a worker, import `gizmodel/store` and call `Store.open("app-data")` *after* a gizdb server or a process that serves
 the folder is running. For an external PostgreSQL-protocol server, use
 `Store.open("postgres://...")`; the URL optionally takes `&pool=N`. The Gizlang PostgreSQL client supports certificate-checked TLS via `sslmode=require`,
 `verify-ca` or `verify-full`. See [PostgreSQL TLS](#postgresql-managed-postgresql-and-tls)
 and [server configuration](gizdb-server.md#enable-tls).
 
-Use [typed queries](#run-typed-queries-from-gizlang) with `gizdb/typed` codecs and
-`gizdb/model` for record contracts and schema migrations.
+Use [typed queries](#run-typed-queries-from-gizlang) with `gizmodel/typed` codecs and
+`gizmodel/model` for record contracts and schema migrations.
 
 
 ## Run typed queries from Gizlang
@@ -221,7 +220,7 @@ Use [typed queries](#run-typed-queries-from-gizlang) with `gizdb/typed` codecs a
 :::status{of="dal"}
 :::
 
-`gizdb/query` connects Gizlang record types to tables. `gizdb/typed` holds the value
+`gizmodel/query` connects Gizlang record types to tables. `gizmodel/typed` holds the value
 contracts (`Slot`, the codecs). It does not import the SQL engine, so a web model or an
 application that only checks and converts values does not link the database:
 
@@ -229,17 +228,17 @@ application that only checks and converts values does not link the database:
   `T`: it creates the table, renames the columns of `@was` names and adds the missing ones.
 - `Store.records(db, find)` runs the typed query of a `Model.find<T>()`: its conditions, order and limit are a tree
   with their values, and `T` is the type of one result row.
-- The codecs of `gizdb/typed` (`integerCodec`, `textCodec`, `booleanCodec`, `floatCodec`, `decimalCodec`,
+- The codecs of `gizmodel/typed` (`integerCodec`, `textCodec`, `booleanCodec`, `floatCodec`, `decimalCodec`,
   `optionalCodec` and others) convert between Gizlang values and database values.
 
 Make `typed.giz`:
 
 ```typescript gizlang title="typed.giz"
 import {System} from "gizlang/system";
-import {Value} from "gizdb/value";
+import {Value} from "gizmodel/value";
 import * as Embedded from "gizdb/local";
-import * as Store from "gizdb/store";
-import * as Model from "gizdb/model";
+import * as Store from "gizmodel/store";
+import * as Model from "gizmodel/model";
 
 /** The record type is the table definition. */
 @Model.Table("task")
@@ -279,28 +278,28 @@ giz typed.giz
 
 ## Connect external databases
 
-Choose `gizdb/store` to give app code one database API. Choose `gizdb/source`
+Choose `gizmodel/store` to give app code one database API. Choose `gizmodel/source`
 when a typed query must run on a different provider, with an explicit capability contract.
 A `Source` does not turn every external database into the `DATABASE_URL` store of GizWeb.
 
 | Provider | Connection | App Store | Typed Source | Native change log in Source |
 | --- | --- | --- | --- | --- |
 | Embedded GizDB | `gizdb/local` or `gizdb/access` | Yes | `Access.native` | Yes, native watches |
-| GizDB server | PostgreSQL protocol | Yes | `Source.postgres` | No, when reached through `Source.postgres` |
-| PostgreSQL | `gizlang/postgres` | Yes | `Source.postgres` | No |
-| SQLite | `gizlang/sqlite`, `.db`, `:memory:` | Yes | `gizdb/ingest/sqlitesource` | No |
-| MySQL / MariaDB | `gizlang/odbc` | Not via `DATABASE_URL` | `Source.odbc` | No |
-| Other ODBC providers | Installed ODBC driver | Not via `DATABASE_URL` | `Source.odbc` if capabilities match | No |
+| GizDB server | PostgreSQL protocol | Yes | `Source.database` | No, when reached through `Source.database` |
+| PostgreSQL | `gizlang/sql`, `postgres://` | Yes | `Source.database` | No |
+| SQLite | `gizlang/sql`, `.db`, `:memory:` | Yes | `Source.database` | No |
+| MySQL / MariaDB | `gizlang/sql`, `mysql://` (giz only) | Not via `DATABASE_URL` | `Source.database` | No |
+| Other ODBC providers | `gizlang/sql`, `odbc:Dialect=NAME;...` (giz only) | Not via `DATABASE_URL` | `Source.database` | No |
 | JSON / HTTP JSON | `Source.document`, `Source.httpJson` | No | Read-only | No |
-| CSV / Parquet files | `Source.files` | No | Read-only | No |
+| CSV / Parquet files | `fileSource` (`gizdb/sql/source`) | No | Read-only | No |
 
-`Source.postgres` uses the PostgreSQL wire protocol for GizDB or a PostgreSQL server;
+`Source.database` on a `postgres://` database uses the PostgreSQL wire protocol for GizDB or a PostgreSQL server;
 it is **not** the same as GizDB's `Access.native` watch-enabled source. ODBC support
 means a generic driver boundary, not certified SQL Server or Oracle behavior.
 
 ### PostgreSQL, managed PostgreSQL and TLS
 
-Set the URL outside your program. `Store.open` uses `gizlang/postgres` and supports
+Set the URL outside your program. `Store.open` uses `gizlang/sql/postgres` and supports
 connection pooling. The URL parser expects an explicit port and does not accept general
 URL percent-escaping; do not assume it supports every libpq URI extension.
 
@@ -311,7 +310,7 @@ export DATABASE_URL='postgres://app:secret@db.example.com:5432/app?sslmode=verif
 ```typescript gizlang title="external-postgres.giz"
 import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
-import * as Store from "gizdb/store";
+import * as Store from "gizmodel/store";
 
 export function main(sys: System): void {
     const db = Store.open(sys.environment("DATABASE_URL")!, sys)!;
@@ -322,7 +321,7 @@ export function main(sys: System): void {
 ```
 
 The Store URL also accepts `&pool=N` after its first query parameter. Never embed passwords in
-source files or logs. `gizlang/postgres` **does support TLS** in the current SDK:
+source files or logs. `gizlang/sql/postgres` **does support TLS** in the current SDK:
 `sslmode=require`, `verify-ca` and `verify-full` negotiate TLS and check the server
 certificate and host name. Supply `sslrootcert=FILE` when your certificate chain needs
 an explicit authority. This is stricter than libpq's usual `sslmode=require` behavior.
@@ -330,19 +329,18 @@ an explicit authority. This is stricter than libpq's usual `sslmode=require` beh
 The parsing and option round trips are tested in `tests/sdk/postgres/url.test.giz`.
 Test network trust and authentication against the actual target before deployment.
 
-For a typed Source instead of a `Sql.Database`, use this inside a function with a
-`System sys` parameter:
+For a typed Source on the same database:
 
 ```typescript gizlang
-import * as Pg from "gizlang/postgres";
-import * as Source from "gizdb/source";
+import * as Sql from "gizlang/sql";
+import * as Source from "gizmodel/source";
 import {System} from "gizlang/system";
 
 function customers(sys: System): void {
-    const connection = Pg.connect(sys, Pg.optionsOf(sys.environment("DATABASE_URL")!));
-    const source = Source.postgres(connection, "customers");
-    // Run a Query.Prepared on source. Close connection when the work is done.
-    connection.dispose();
+    const database = Sql.open(sys.environment("DATABASE_URL")!, sys)!;
+    const source = Source.database(database, "customers");
+    // Run a Query.Prepared on source. Close the database when the work is done.
+    database.dispose();
 }
 ```
 
@@ -357,9 +355,8 @@ Use `Sqlite.Database.transaction` or `Sql.Database.transaction` to keep related
 writes atomic. `Store.query` binds `$1` parameters and returns optional text cells.
 SQLite uses SQLite's own types and concurrency semantics, not GizDB's.
 
-For `Source` queries, open `gizlang/sqlite`, then adapt it with
-`sqlite(database, "table")` from `gizdb/ingest/sqlitesource`.
-The separate adapter keeps applications without SQLite from linking its native library.
+For `Source` queries, open the file with `Sql.open("app.db")` and adapt it with
+`Source.database(database, "table")`.
 
 **GizWeb `Local.app` rejects a `.db`-file `DATABASE_URL`** because its people and
 access records require schemas unsupported by that app path. Direct DAL or standalone
@@ -367,20 +364,20 @@ Store usage is a different case and can use SQLite.
 
 ### MySQL, MariaDB and other ODBC drivers
 
-`gizlang/odbc` uses the system ODBC driver manager (`libodbc.so.2` on Linux) plus an
-installed database-specific driver. A MySQL/MariaDB example:
+`Sql.open` reaches an ODBC data source on giz through the system ODBC driver manager (`libodbc.so.2` on Linux) and an
+installed database-specific driver. `mysql://USER:PASSWORD@HOST:PORT/DATABASE` uses the MariaDB driver; `odbc:` takes
+`Dialect=NAME;` and then the driver's own connection string. ODBC is not on Node. A MySQL/MariaDB example:
 
 ```typescript gizlang
 import {System} from "gizlang/system";
-import * as Odbc from "gizlang/odbc";
-import * as Source from "gizdb/source";
+import * as Sql from "gizlang/sql";
+import * as Source from "gizmodel/source";
 
 export function main(sys: System): void {
-    const dsn = sys.environment("ODBC_DSN")!;
-    const connection = Odbc.open(sys, dsn)!;
-    const source = Source.odbc(connection, "items", Source.semantics("mysql")!)!;
+    const database = Sql.open(`odbc:Dialect=mysql;${sys.environment("ODBC_DSN")!}`, sys)!;
+    const source = Source.database(database, "items");
     console.log(source.identity);
-    connection.dispose();
+    database.dispose();
 }
 ```
 
@@ -396,7 +393,7 @@ provides a separate Oracle TNS client, not a general `DATABASE_URL=oracle://` ad
 `Source.document(identity, slots, json)` exposes a JSON array as typed rows.
 `Source.httpJson(sys, host, port, request, identity, slots, bodyBytes)` reads a JSON
 response and applies a bounded body limit (at most 16 MiB); it does not follow redirects.
-`Source.files` reads supported file formats through a directory, pattern, format and
+`fileSource` (`gizdb/sql/source`) reads supported file formats through a directory, pattern, format and
 resource budget. These adapters do not provide SQL transactions or native change logs.
 File and document readers mainly push down projections; they do not claim full SQL
 join, filter or aggregate pushdown. The executor or caller must handle those operations.
@@ -426,7 +423,7 @@ Never concatenate untrusted values or identifiers into SQL text.
 `Data.Db` without a scope is a trusted application connection. At an untrusted page,
 API or agent boundary, use `Data.as(db, space, principal, now)` to obtain a
 `Data.Scoped` context. `Data.rows`, `Data.create`, `Data.update`, `Data.patch` and
-`Data.remove` enforce the `gizdb/gate` and `gizdb/policy` rules. Model annotations
+`Data.remove` enforce the `gizmodel/gate` and `gizmodel/policy` rules. Model annotations
 for row and field access are in [Model your data](model.md#judge-rows-and-fields-with-the-model).
 A direct `Store.query` or `Source` SQL call does not automatically enforce that scope.
 Database roles and RLS are a separate defense when the provider supports them.
@@ -488,7 +485,7 @@ all notices **atomically in the Relay store**. A replay,
 duplicate or older position returns `false`; a new event returns `true`.
 
 ```typescript gizlang
-import * as Relay from "gizdb/relay";
+import * as Relay from "gizmodel/relay";
 
 // Call after the external transaction commits.
 function publish(feed: Relay.Relay): bool {
@@ -508,7 +505,7 @@ with a full resnapshot when a source log or Relay cursor has expired.
 
 This is the **CDC receiving boundary**, not a built-in PostgreSQL logical decoder,
 MySQL binlog reader or ODBC change-capture driver. Those provider-specific consumers
-must still be supplied; `Source.postgres` and `Source.odbc` declare `changeLog=false`.
+must still be supplied; `Source.database` declares `changeLog=false`.
 
 Relay cursors can be trimmed when retention is exceeded; on loss, resnapshot and
 resubscribe. Do not treat a notification as a current authorized row image: query the
@@ -534,8 +531,8 @@ silent truncation. The underlying `fetchBounded` path closes the cursor even whe
 an oversized result or a decoding error aborts the read.
 
 ```typescript gizlang
-import * as Query from "gizdb/query";
-import {Source} from "gizdb/source";
+import * as Query from "gizmodel/query";
+import {Source} from "gizmodel/source";
 
 function across<P, R>(query: Query.Prepared<P, R>, primary: Source, archive: Source, parameters: P): Vec<R> {
     return query.fetchAcross([primary, archive], parameters, 10000);
@@ -567,7 +564,7 @@ planner, cross-database ACID or automatic cross-engine CDC.
 | Multi-table writes within one database | `Source.transaction` / `Data.within` | One transactional owner |
 | Atomic writes across independent databases | Not supplied | `Source.federated(..., true, ...)` rejects multiple sources; a verified distributed coordinator is required |
 | Live from DAL-controlled writes | `Data.follow` / `Relay` | Changes must be published transactionally |
-| Live from externally committed changes | `Relay.ingest` | Needs an upstream source-specific CDC reader and retained offsets; `Source.postgres` / ODBC do not automatically supply one |
+| Live from externally committed changes | `Relay.ingest` | Needs an upstream source-specific CDC reader and retained offsets; `Source.database` does not supply one |
 | ML without SQL | `gizai/ml/*` | Native CPU estimator algorithms; GPU/NPU tensor programming is a separate [Compute](compute.md) capability |
 
 Do not rely on a best-effort dual-write or a sequential SQL fan-out as if either
@@ -592,7 +589,7 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 | --- | --- | --- |
 | `Store.open` cannot reach a folder | Is another process serving that GizDB folder? | Use `gizdb/local` to start it or `gizdb serve` on a dedicated service. |
 | PostgreSQL TLS negotiation fails | URL's `sslmode`, host and trusted CA | Set `sslrootcert` and use a certificate for the actual host. |
-| MySQL/ODBC does not connect | System driver manager, installed driver, DSN and credentials | Test `Odbc.open` directly before the typed Source. |
+| MySQL/ODBC does not connect | System driver manager, installed driver, DSN and credentials | Test `Sql.open` and one query before the typed Source. |
 | `Source` rejects a query | Provider capability, result slots and SQL semantics | Simplify pushdown or run the operation in an engine supporting it. |
 | Typed decoding fails | `Typed.Slot` and real column type/nullability | Correct schema or codec; avoid untyped coercion. |
 | A revision write affects zero rows | Stale revision or missing row | Re-read, reauthorize and retry as a new transaction if appropriate. |
@@ -604,19 +601,19 @@ PostgreSQL, SQLite and MySQL remain the owner's responsibility.
 
 | Module | Responsibility |
 | --- | --- |
-| `gizdb/data` | Model CRUD, scopes, transactions, live follows and change delivery |
-| `gizdb/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
-| `gizdb/store` | Client API for served GizDB folders, PostgreSQL URLs and SQLite files |
+| `gizmodel/data` | Model CRUD, scopes, transactions, live follows and change delivery |
+| `gizmodel/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
+| `gizmodel/store` | Client API for served GizDB folders, PostgreSQL URLs and SQLite files |
 | `gizdb/local` | Serve a local GizDB folder if unserved; otherwise connect as client |
 | `gizdb/access` | Native GizDB actor connection, transaction and watch |
-| `gizdb/typed` | Parameter and result slots, codecs, typed contracts |
-| `gizdb/query` | Prepared queries, bounded multi-source fan-out, SQL AST, keyset pages, relations, revision guards |
-| `gizdb/source` | Native, PostgreSQL, ODBC, file, JSON and HTTP adapters and capabilities |
-| `gizdb/ingest/sqlitesource` | SQLite-to-Source adapter |
-| `gizdb/relay` | Transactional notice feed and ordered external CDC intake (`Relay.ingest`) |
-| `gizlang/postgres` | PostgreSQL wire client, prepared statements, pooling, TLS |
-| `gizlang/sqlite` | Embedded SQLite database, queries and transactions |
-| `gizlang/odbc` | Generic ODBC connection through the system driver manager |
+| `gizmodel/typed` | Parameter and result slots, codecs, typed contracts |
+| `gizmodel/query` | Prepared queries, bounded multi-source fan-out, SQL AST, keyset pages, relations, revision guards |
+| `gizmodel/source` | The Source contract and capabilities; the `gizlang/sql` (SQLite, PostgreSQL, ODBC), JSON and HTTP adapters |
+| `gizdb/sql/source` | The file adapter (`fileSource`) |
+| `gizmodel/relay` | Transactional notice feed and ordered external CDC intake (`Relay.ingest`) |
+| `gizlang/sql` | One SQL database by its location: SQLite, PostgreSQL, and on giz ODBC (`mysql://`, `odbc:`) |
+| `gizlang/sql/postgres` | PostgreSQL wire client, prepared statements, pooling, TLS |
+| `gizlang/sql/sqlite` | Embedded SQLite database, queries and transactions |
 | `gizweb` | HTTP, actions, forms, page rendering and browser live subscriptions |
 
 For complete application code see [GizWeb](web.md), and for concrete integration

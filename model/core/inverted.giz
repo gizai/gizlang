@@ -1,0 +1,1681 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The inverted index of a text column and BM25 top-k search over it.
+//
+// One byte layout is the index, in memory and in a segment's file (segment.giz), read in pages of PAGE bytes: a resident
+// index holds every page, a cold one the pages its queries read. Its sections: a head; the first term of each group of
+// GROUP terms (resident, so a lookup reads one group); a table of ENTRY bytes a term (its document count, its text, its
+// postings, and from version 2 its positions); the terms' texts; the postings; the length of each row; from version 2
+// each term's positions. A term's postings are blocks of 128 rows (the last
+// one fewer): a skip list of each block's last row, then each block's record with the (frequency, length) pairs that
+// bound its BM25 contribution and its row gaps and frequencies packed at the widths the block needs (kernels.giz
+// packBlock). Search skips the blocks whose best possible score cannot enter the current top k: one term alone by its
+// blocks, an OR of words by block-max MaxScore over windows of rows, every word by leapfrog. A block is decoded only
+// when a search reads its rows. A phrase is decided by the positions of its words in a row, read at the rows that hold
+// them all. A typeahead query expands each word over the sorted dictionaries of every part first
+// (prefix, typos, Hangul initials), and a row scores each query word once, at its best term.
+import * as Collections from "gizlang/collections";
+import {log} from "gizlang/math";
+import {parseF64, signed, writeU16LE, writeU32LE, writeU64LE, writeUVarint} from "gizlang/text";
+import {codePoints, fromCodePoints} from "gizlang/unicode";
+import {tokens, words, groups, formPrefix, Word, Operators} from "./analyzer.giz";
+import {Texts, textOrder, textsOf} from "./column.giz";
+import {blockBytes, packBlock, unpackBlock, unpackGaps} from "./kernels.giz";
+
+/** Postings per block. A block keeps its largest term frequency: a search skips a block that cannot reach top k. */
+export const BLOCK: i64 = 128;
+const K1 = 1.2;
+const B = 0.75;
+/** The weight of a text index: the `weight` storage parameter (`WITH (weight = 3)`), 1 by default. A search over several
+ * columns adds each column's score times its weight. */
+export function textWeight(options: string): f64 {
+    for (const word of options.split(" ")) {
+        if (!word.startsWith("{") || word.byteLength < 2) { continue; }
+        for (const item of word.byteSlice(1, word.byteLength - 1).split(",")) {
+            if (item.startsWith("weight=")) { return parseF64(item.byteSlice(7, item.byteLength)) ?? 1.0; }
+        }
+    }
+    return 1.0;
+}
+
+/** Postings being built (the delta's, or a segment's during its build). */
+export type PostingsBuilder = {
+    lookup: Map<string, i64>;
+    terms: Vec<string>;
+    docs: Vec<Vec<u32>>;
+    tfs: Vec<Vec<u32>>;
+    /** Each term's positions in its rows, a posting's after the one before it. */
+    poss: Vec<Vec<u32>>;
+    lengths: Vec<u32>;
+    totalLength: i64;
+    documents: i64;
+    /** Whether the term ids are kept by their bytes: ORDER, and FRESH, the newer ids (at most FRESH_TERMS), merged into it
+     * once they are that many. A delta page keeps them, so a search of the page sorts at most FRESH_TERMS terms
+     * (PostingsBuilder.ordered). A new term put in place in ORDER moved the ids after it: the delta's index build was 37%
+     * of a load of 200,000 documents. */
+    sorted: bool;
+    order: Vec<i64>;
+    fresh: Vec<i64>;
+};
+const FRESH_TERMS: i64 = 256;
+/** An empty builder. */
+export function postingsBuilder(): PostingsBuilder {
+    return {
+        lookup: new Map<string, i64>(),
+        terms: [],
+        docs: [],
+        tfs: [],
+        poss: [],
+        lengths: [],
+        totalLength: 0,
+        documents: 0,
+        sorted: false, order: [], fresh: []
+    };
+}
+/** An empty builder that keeps its terms in order (PostingsBuilder.order). */
+export function sortedBuilder(): PostingsBuilder {
+    let builder = postingsBuilder(); builder.sorted = true; return builder;
+}
+/** Adds row `row` (rows arrive in increasing order) with its tokens; none for a null. */
+export function PostingsBuilder.add(self: mut PostingsBuilder, row: i64, words: Vec<string>, present: bool): void {
+    while (self.lengths.length < row) { self.lengths.push(0u); }
+    self.lengths.push(u64(words.length));
+    if (!present) { return; }
+    self.documents += 1;
+    self.totalLength += words.length;
+    // Rows arrive in increasing order, so a word met again in this row is the last posting of its term: one lookup of
+    // each word, where a map of the row's words hashed each one twice more.
+    const at = u64(row);
+    for (const k of range(0, words.length)) {
+        const w = words[k];
+        const next = self.terms.length;
+        const id = self.lookup.merge(w, next, (old, fresh) => { return old; });
+        if (id === next) {
+            self.terms.push(w); self.docs.push([]); self.tfs.push([]); self.poss.push([]);
+            if (self.sorted) {
+                self.fresh.push(id);
+                if (self.fresh.length >= FRESH_TERMS) { self.order = self.ordered(); self.fresh = []; }
+            }
+        }
+        const n = self.docs[id].length;
+        if (n > 0 && self.docs[id][n - 1] === at) { self.tfs[id][n - 1] += 1u; }
+        else { self.docs[id].push(at); self.tfs[id].push(1u); }
+        self.poss[id].push(u64(k));
+    }
+}
+
+/** Bytes of a page of the layout. No record crosses one, so a cold index reads whole records from the pages it holds. */
+export const PAGE: i64 = 65536;
+/** Terms of a group of the dictionary. */
+const GROUP: i64 = 64;
+/** The head: a magic, then a word of each field below, by its offset. */
+const HEAD: i64 = 120;
+const TERMS: i64 = 8;
+const ROWS: i64 = 16;
+const TOTAL: i64 = 24;
+const DOCUMENTS: i64 = 32;
+const TABLE: i64 = 40;
+const TEXTS: i64 = 48;
+const TEXTS_END: i64 = 56;
+const POSTINGS: i64 = 64;
+const POSTINGS_END: i64 = 72;
+const NORMS: i64 = 80;
+const WIDTH: i64 = 88;
+const HEAD_END: i64 = 96;
+const SIZE: i64 = 104;
+/** A term's entry in the table: its document count (u32), where its text is from the texts (u32), where its postings
+ * are (u64), and where its positions are (u64), and 8 bytes of padding: an entry never crosses a page. */
+const ENTRY: i64 = 32;
+function textMagic(): bytes { return b"GIZTXT02"; }
+/** Where the positions end. */
+const POSITIONS_END: i64 = 112;
+
+/** A finished, immutable index of one segment's text column: a view over its layout. */
+export type TextIndex = {
+    /** The layout in pages of PAGE bytes. A cold index's pages that no query read yet are empty. */
+    pages: Vec<bytes>;
+    terms: i64;
+    rows: i64;
+    totalLength: i64;
+    documents: i64;
+    /** Where the term table, the texts, the postings and the rows' lengths are, and the lengths' bytes each. */
+    table: i64;
+    texts: i64;
+    textsEnd: i64;
+    postings: i64;
+    postingsEnd: i64;
+    norms: i64;
+    width: i64;
+    /** The first term of each group and where its texts start: a lookup's search of the groups reads no page. */
+    firsts: Vec<string>;
+    starts: Vec<i64>;
+    /** The layout's bytes, and its head's (the head and the groups' first terms: what a cold open reads). */
+    size: i64;
+    headBytes: i64;
+    /** A term's entry's bytes, and where its positions end (0: the index has none). */
+    entry: i64;
+    positionsEnd: i64;
+};
+/** An index of no documents. */
+export function emptyIndex(): TextIndex {
+    return {
+        pages: [], terms: 0, rows: 0, totalLength: 0, documents: 0, table: 0, texts: 0, textsEnd: 0, postings: 0,
+        postingsEnd: 0, norms: 0, width: 1, firsts: [], starts: [], size: 0, headBytes: 0, entry: ENTRY, positionsEnd: 0
+    };
+}
+/** A sorted builder's term ids by their bytes: ORDER merged with FRESH, sorted. */
+function PostingsBuilder.ordered(self: PostingsBuilder): Vec<i64> {
+    if (self.fresh.length === 0) { return self.order; }
+    const terms = self.terms;
+    const fresh = self.fresh.toSorted((a, b) => { return byteBefore(terms[a], terms[b]); });
+    let out: Vec<i64> = []; let k: i64 = 0;
+    for (const id of self.order) {
+        while (k < fresh.length && byteBefore(terms[fresh[k]], terms[id])) { out.push(fresh[k]); k += 1; }
+        out.push(id);
+    }
+    while (k < fresh.length) { out.push(fresh[k]); k += 1; }
+    return out;
+}
+/** The index of a built set of postings over `rows` rows, terms sorted. */
+export function PostingsBuilder.finish(self: PostingsBuilder, rows: i64): TextIndex {
+    const order = self.sorted ? self.ordered() : textOrder(textsOf(self.terms));
+    return view(
+        written(
+            self.terms,
+            self.docs,
+            self.tfs,
+            self.poss,
+            order,
+            self.lengths,
+            rows,
+            self.totalLength,
+            self.documents,
+            true
+        )
+    );
+}
+/** The dictionary of a sorted builder: its terms in order with their document counts, and no postings. A query is
+ * resolved over it (resolve), then reads PostingsBuilder.only. */
+export function PostingsBuilder.dictionary(self: PostingsBuilder): TextIndex {
+    return view(
+        written(
+            self.terms, self.docs, self.tfs, [], self.ordered(), self.lengths, self.lengths.length, self.totalLength,
+            self.documents, false
+        )
+    );
+}
+/** The index over ROWS rows of a builder's TERMS alone: a search of a delta page copies only the postings it reads. */
+export function PostingsBuilder.only(self: PostingsBuilder, rows: i64, terms: Vec<string>): TextIndex {
+    let ids: Vec<i64> = [];
+    for (const term of terms) {
+        const id = self.lookup.get(term);
+        if (id !== undefined && !ids.includes(id)) { ids.push(id); }
+    }
+    ids = ids.toSorted((a, b) => { return byteBefore(self.terms[a], self.terms[b]); });
+    return view(
+        written(
+            self.terms, self.docs, self.tfs, self.poss, ids, self.lengths, rows, self.totalLength, self.documents, true
+        )
+    );
+}
+/** The index of rows ROWS made of the rows of INDEXES: row MAPS[i][r] of it (-1: none) is row r of INDEXES[i], and
+ * DOCUMENTS of its rows hold a value. The dictionaries are merged in order and the postings copied: no text is read again
+ * (compaction, table.giz). */
+export function merged(indexes: Vec<TextIndex>, maps: Vec<Vec<i64>>, rows: i64, documents: i64): TextIndex {
+    let lengths: Vec<u32> = new Array(rows).fill(0u); let total: i64 = 0;
+    for (const i of range(0, indexes.length)) {
+        for (const r of range(0, indexes[i].rows)) {
+            const to = maps[i][r];
+            if (to >= 0) { const l = indexes[i].lengthOf(r); lengths[to] = u64(l); total += l; }
+        }
+    }
+    let at: Vec<i64> = new Array(indexes.length).fill(0); let heads: Vec<string> = [];
+    for (const index of indexes) { heads.push(index.terms > 0 ? index.term(0) : ""); }
+    let terms: Vec<string> = []; let docs: Vec<Vec<u32>> = []; let tfs: Vec<Vec<u32>> = []; let ids: Vec<i64> = [];
+    let sourceRows: Vec<u32> = []; let sourceTfs: Vec<u32> = [];
+    // The positions are kept when every part has them, each posting's list beside its row.
+    const placed = indexes.every(index => { return index.positionsEnd > 0 || index.terms === 0; });
+    let poss: Vec<Vec<u32>> = [];
+    while (true) {
+        let least: i64 = -1;
+        for (const i of range(0, indexes.length)) {
+            if (at[i] < indexes[i].terms && (least < 0 || byteBefore(heads[i], heads[least]))) { least = i; }
+        }
+        if (least < 0) { break; }
+        const term = heads[least];
+        let pairs: Vec<i64> = []; let ordered = true; let last: i64 = -1; let lists: Vec<Vec<u32>> = [];
+        for (const i of range(0, indexes.length)) {
+            if (at[i] >= indexes[i].terms || heads[i] !== term) { continue; }
+            sourceRows = []; sourceTfs = [];
+            indexes[i].postingsOf(at[i], sourceRows, sourceTfs);
+            let held: Vec<Vec<u32>> = []; if (placed) { held = indexes[i].positionLists(at[i], sourceTfs); }
+            for (const k of range(0, sourceRows.length)) {
+                const to = maps[i][i64(sourceRows[k])];
+                if (to < 0) { continue; }
+                if (to < last) { ordered = false; }
+                last = to; pairs.push(to); pairs.push(i64(sourceTfs[k]));
+                if (placed) { lists.push(held[k]); }
+            }
+            at[i] += 1;
+            heads[i] = at[i] < indexes[i].terms ? indexes[i].term(at[i]) : "";
+        }
+        if (pairs.length === 0) { continue; }
+        let order: Vec<i64> = []; for (const k of range(0, pairs.length / 2)) { order.push(k); }
+        // An ordered compaction puts the rows in key order: a term's rows from its parts then come out of order.
+        if (!ordered) { const held = pairs; order = order.toSorted((a, b) => { return held[2 * a] < held[2 * b]; }); }
+        let d: Vec<u32> = []; let f: Vec<u32> = []; let p: Vec<u32> = [];
+        for (const k of order) {
+            d.push(u64(pairs[2 * k])); f.push(u64(pairs[2 * k + 1]));
+            if (placed) { for (const x of lists[k]) { p.push(x); } }
+        }
+        ids.push(terms.length); terms.push(term); docs.push(d); tfs.push(f); poss.push(p);
+    }
+    if (!placed) { poss = []; }
+    return view(written(terms, docs, tfs, poss, ids, lengths, rows, total, documents, true));
+}
+/** Builds a segment's index from a text column's dictionary and codes, tokenizing each
+ * distinct text once. */
+export function indexColumn(codes: Vec<u32>, dict: Texts, nulls: bytes): TextIndex {
+    let byCode: Vec<Vec<string>> = [];
+    for (const k of range(0, dict.size())) { byCode.push(tokens(dict.get(k))); }
+    let builder = postingsBuilder();
+    for (const row of range(0, codes.length)) {
+        const present = nulls.length === 0 || nulls[row] === 0u;
+        if (present) { builder.add(row, byCode[i64(codes[row])], true); } else { builder.add(row, [], false); }
+    }
+    return builder.finish(codes.length);
+}
+
+/** The layout of the terms IDS name, in order (each sorts before the next): term i is TERMS[IDS[i]], held by the rows
+ * DOCS[IDS[i]] (ascending) TFS[IDS[i]] times each, over ROWS rows of LENGTHS (the rows past them 0). Without POSTED (a
+ * dictionary, PostingsBuilder.dictionary) only the document counts. */
+function written(
+    terms: Vec<string>,
+    docs: Vec<Vec<u32>>,
+    tfs: Vec<Vec<u32>>,
+    poss: Vec<Vec<u32>>,
+    ids: Vec<i64>,
+    lengths: Vec<u32>,
+    rows: i64,
+    totalLength: i64,
+    documents: i64,
+    posted: bool
+): bytes {
+    const n = ids.length;
+    let out = textMagic(); let head: bytes = new Array(HEAD - 8).fill(0u); out += head;
+    // Each group's first term, after where its texts start (set once they are written).
+    let groupAt: Vec<i64> = [];
+    for (const g of range(0, (n + GROUP - 1) / GROUP)) {
+        groupAt.push(out.length); writeU64LE(out, 0u);
+        const first = utf8(terms[ids[g * GROUP]]); writeU16LE(out, u64(first.length)); out += first;
+    }
+    const headEnd = out.length;
+    align(out, ENTRY);
+    const table = out.length; let blank: bytes = new Array(ENTRY * n).fill(0u); out += blank;
+    const texts = out.length;
+    let previous = "";
+    for (const i of range(0, n)) {
+        const term = terms[ids[i]]; const text = utf8(term);
+        fit(out, 3 + text.length);
+        if (i % GROUP === 0) { out.setU64LE(groupAt[i / GROUP], u64(out.length)); }
+        out.setU32LE(table + ENTRY * i, u64(docs[ids[i]].length));
+        out.setU32LE(table + ENTRY * i + 4, u64(out.length - texts));
+        out.push(u64(i === 0 ? 0 : commonBytes(previous, term))); writeU16LE(out, u64(text.length)); out += text;
+        previous = term;
+    }
+    const textsEnd = out.length;
+    align(out, 8);
+    const postings = out.length;
+    if (posted) {
+        for (const i of range(0, n)) {
+            // A skip list's entries are 8 bytes from a multiple of 8, so none crosses a page.
+            align(out, 8);
+            out.setU64LE(table + ENTRY * i + 8, u64(out.length));
+            posting(out, docs[ids[i]], tfs[ids[i]], lengths);
+        }
+    }
+    const postingsEnd = out.length;
+    let longest = 0u; for (const l of lengths) { if (l > longest) { longest = l; } }
+    let width: i64 = 4; if (longest < 256u) { width = 1; } else if (longest < 65536u) { width = 2; }
+    // The width divides PAGE, so no length crosses a page.
+    align(out, width);
+    const norms = out.length;
+    for (const row of range(0, rows)) {
+        const l = row < lengths.length ? u64(lengths[row]) : 0u;
+        if (width === 1) { out.push(l); } else if (width === 2) { writeU16LE(out, l); } else { writeU32LE(out, l); }
+    }
+    // Each term's positions, when given: a skip offset of each block of its postings (from where its positions start),
+    // then each posting's positions in its row, the first and then the gaps, as varints.
+    let positionsEnd: i64 = 0;
+    if (posted && poss.length > 0) {
+        for (const i of range(0, n)) {
+            align(out, 4);
+            const record = out.length; out.setU64LE(table + ENTRY * i + 16, u64(record));
+            const counts = tfs[ids[i]]; const list = poss[ids[i]]; const df = counts.length;
+            let skips: bytes = new Array(4 * ((df + BLOCK - 1) / BLOCK)).fill(0u); out += skips;
+            let k: i64 = 0;
+            for (const j of range(0, df)) {
+                if (j % BLOCK === 0) { out.setU32LE(record + 4 * (j / BLOCK), u64(out.length - record)); }
+                let before = 0u;
+                for (const m of range(0, i64(counts[j]))) {
+                    writeUVarint(out, list[k] - before);
+                    before = list[k];
+                    k += 1;
+                }
+            }
+        }
+        positionsEnd = out.length;
+    }
+    for (
+        const field of [
+            [TERMS, n], [ROWS, rows], [TOTAL, totalLength], [DOCUMENTS, documents], [TABLE, table], [TEXTS, texts],
+            [TEXTS_END, textsEnd], [POSTINGS, postings], [POSTINGS_END, postingsEnd], [NORMS, norms], [WIDTH, width],
+            [HEAD_END, headEnd], [SIZE, out.length], [POSITIONS_END, positionsEnd]
+        ]
+    ) {
+        out.setU64LE(field[0], u64(field[1]));
+    }
+    return out;
+}
+/** Appends one term's postings: its skip list (each block's last row and where its record is from the list's start),
+ * then each block's record: the widths of its gaps and frequencies, its impact count, its impacts, then its gaps less one
+ * and its frequencies less one, packed. */
+function posting(out: mut bytes, docs: Vec<u32>, tfs: Vec<u32>, lengths: Vec<u32>): void {
+    const df = docs.length; const blocks = (df + BLOCK - 1) / BLOCK; const start = out.length;
+    let skip: bytes = new Array(8 * blocks).fill(0u); out += skip;
+    let gaps: Vec<u32> = new Array(BLOCK).fill(0u); let counts: Vec<u32> = new Array(BLOCK).fill(0u);
+    let previous: i64 = -1;
+    for (const b of range(0, blocks)) {
+        const p = b * BLOCK; let q = p + BLOCK; if (q > df) { q = df; }
+        let gapMost = 0u; let countMost = 0u;
+        for (const k of range(p, q)) {
+            const row = i64(docs[k]);
+            const gap = u64(row - previous - 1); previous = row;
+            gaps[k - p] = gap; counts[k - p] = tfs[k] - 1u;
+            if (gap > gapMost) { gapMost = gap; }
+            if (tfs[k] - 1u > countMost) { countMost = tfs[k] - 1u; }
+        }
+        const dw = widthOf(gapMost); const tw = widthOf(countMost);
+        const bound = impacts(docs, tfs, p, q, lengths);
+        let record = b"";
+        record.push(u64(dw));
+        record.push(u64(tw));
+        record.push(u64(bound.length / 2));
+        record.push(0u);
+        for (const x of bound) { writeU32LE(record, x); }
+        if (q - p === BLOCK) { packBlock(record, gaps, 0, dw); packBlock(record, counts, 0, tw); }
+        else { packTail(record, gaps, q - p, dw); packTail(record, counts, q - p, tw); }
+        fit(out, record.length);
+        out.setU32LE(start + 8 * b, u64(docs[q - 1])); out.setU32LE(start + 8 * b + 4, u64(out.length - start));
+        out += record;
+    }
+}
+/** The (tf, length) pairs of postings [P, Q) that no other posting beats with a higher tf and a shorter length, by
+ * falling tf: the block's best score is that of one of them. Past MOST_IMPACTS, its highest tf at its shortest length
+ * alone, looser and never too low. */
+function impacts(docs: Vec<u32>, tfs: Vec<u32>, p: i64, q: i64, lengths: Vec<u32>): Vec<u64> {
+    let seenTfs: Vec<u32> = []; let shortest: Vec<u32> = [];
+    for (const k of range(p, q)) {
+        const row = i64(docs[k]); const l = row < lengths.length ? lengths[row] : 0u;
+        const at = seenTfs.indexOf(tfs[k]);
+        if (at < 0) { seenTfs.push(tfs[k]); shortest.push(l); } else if (l < shortest[at]) { shortest[at] = l; }
+    }
+    let order: Vec<i64> = []; for (const i of range(0, seenTfs.length)) { order.push(i); }
+    const held = seenTfs; order = order.toSorted((a, b) => { return held[a] > held[b]; });
+    let pairs: Vec<i64> = []; let least = 0xffffffffu;
+    for (const i of order) { if (shortest[i] < least) { least = shortest[i]; pairs.push(i); } }
+    let out: Vec<u64> = [];
+    if (pairs.length > MOST_IMPACTS) { out.push(u64(seenTfs[order[0]])); out.push(least); }
+    else { for (const i of pairs) { out.push(u64(seenTfs[i])); out.push(u64(shortest[i])); } }
+    return out;
+}
+/** Appends the N values V[0, N) at WIDTH bits each, value j from bit j * WIDTH: a block of fewer than 128. */
+function packTail(out: mut bytes, v: Vec<u32>, n: i64, width: i64): void {
+    if (width === 0) { return; }
+    let word = 0u; let fill: i64 = 0;
+    for (const j of range(0, n)) {
+        word = word | (u64(v[j]) << u64(fill)); fill += width;
+        while (fill >= 8) { out.push(word & 255u); word = word >> 8u; fill -= 8; }
+    }
+    if (fill > 0) { out.push(word & 255u); }
+}
+/** The N values packTail wrote at AT of DATA into OUT from TO: with GAPS rows after LAST, else frequencies (each one
+ * more than its value). */
+function unpackTail(data: bytes, at: i64, n: i64, width: i64, last: u64, gaps: bool, out: mut Vec<u32>, to: i64): void {
+    const mask = (1u << u64(width)) - 1u;
+    let row = last;
+    for (const j of range(0, n)) {
+        let v = 0u;
+        if (width > 0) {
+            const bit = j * width; const byte = at + (bit >> 3);
+            let x = 0u;
+            if (byte + 8 <= data.length) { x = data.readU64LE(byte); }
+            else { for (const k of range(0, data.length - byte)) { x = x | (data[byte + k] << u64(8 * k)); } }
+            v = (x >> u64(bit & 7)) & mask;
+        }
+        if (gaps) { row = (row + v + 1u) & 0xffffffffu; out[to + j] = row; } else { out[to + j] = v + 1u; }
+    }
+}
+function widthOf(x: u64): i64 { let w: i64 = 0; let v = x; while (v > 0u) { w += 1; v = v >> 1u; } return w; }
+/** Pads OUT to a multiple of K bytes. */
+function align(out: mut bytes, k: i64): void { while (out.length % k !== 0) { out.push(0u); } }
+/** Pads OUT to the next page when a record of N bytes would cross the page it ends in. */
+function fit(out: mut bytes, n: i64): void {
+    const room = PAGE - out.length % PAGE;
+    if (n > room) { let pad: bytes = new Array(room).fill(0u); out += pad; }
+}
+/** The index whose layout starts with HEAD, at least its head (TextIndex.headBytes), its pages unread: a cold
+ * segment's (segment.giz); undefined when HEAD is not one. */
+export function headOf(head: bytes): Option<TextIndex> {
+    const headSize = HEAD; const entry = ENTRY;
+    if (head.length < HEAD || head.slice(0, 8) !== textMagic()) { return undefined; }
+    const field = (at: i64): i64 => { return signed(head.readU64LE(at), 64); };
+    const positionsEnd = field(POSITIONS_END);
+    const n = field(TERMS); const end = field(HEAD_END); const size = field(SIZE); const rows = field(ROWS);
+    const width = field(WIDTH);
+    if (
+        n < 0 || n > 4294967295 || rows < 0 || rows > 4294967295 || end < headSize || end > head.length || size < end
+            || (width !== 1 && width !== 2 && width !== 4) || field(TABLE) < end || field(TABLE) + entry * n > size
+            || positionsEnd < 0 || positionsEnd > size
+            || field(TEXTS_END) > size || field(POSTINGS_END) > size || field(NORMS) < 0
+            || field(NORMS) + width * rows > size
+    ) {
+        return undefined;
+    }
+    let firsts: Vec<string> = []; let starts: Vec<i64> = []; let p = headSize;
+    for (const g of range(0, (n + GROUP - 1) / GROUP)) {
+        if (p + 10 > end) { return undefined; }
+        starts.push(signed(head.readU64LE(p), 64)); const length = i64(head.readU16LE(p + 8)); p += 10;
+        if (p + length > end) { return undefined; }
+        firsts.push(string(head.slice(p, p + length))); p += length;
+    }
+    let pages: Vec<bytes> = []; for (const k of range(0, (size + PAGE - 1) / PAGE)) { pages.push(b""); }
+    return {
+        pages: pages,
+        terms: n,
+        rows: rows,
+        totalLength: field(TOTAL),
+        documents: field(DOCUMENTS),
+        table: field(TABLE),
+        texts: field(TEXTS),
+        textsEnd: field(TEXTS_END),
+        postings: field(POSTINGS),
+        postingsEnd: field(POSTINGS_END),
+        norms: field(NORMS),
+        width: width,
+        firsts: firsts,
+        starts: starts,
+        size: size,
+        headBytes: end,
+        entry: entry,
+        positionsEnd: positionsEnd
+    };
+}
+/** The resident index of the layout DATA, undefined when DATA is not one (segment.giz reads it from a file). */
+export function layoutIndex(data: bytes): Option<TextIndex> {
+    const head = headOf(data);
+    if (head === undefined) { return undefined; } else {
+        if (head.size !== data.length) { return undefined; }
+        let index = head;
+        for (const k of range(0, index.pages.length)) {
+            let end = (k + 1) * PAGE; if (end > data.length) { end = data.length; }
+            index.pages[k] = data.slice(k * PAGE, end);
+        }
+        return index;
+    }
+}
+function view(data: bytes): TextIndex { return layoutIndex(data)!; }
+/** The pages of AT that this index has not read. */
+export function TextIndex.missing(self: TextIndex, at: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const p of at) { if (p >= 0 && p < self.pages.length && self.pages[p].length === 0) { out.push(p); } }
+    return out;
+}
+
+function TextIndex.byteAt(self: TextIndex, at: i64): i64 { return i64(self.pages[at >> 16][at & 65535]); }
+function TextIndex.u16At(self: TextIndex, at: i64): i64 { return i64(self.pages[at >> 16].readU16LE(at & 65535)); }
+function TextIndex.u32At(self: TextIndex, at: i64): i64 { return i64(self.pages[at >> 16].readU32LE(at & 65535)); }
+function TextIndex.u64At(self: TextIndex, at: i64): i64 {
+    return signed(self.pages[at >> 16].readU64LE(at & 65535), 64);
+}
+/** How many rows hold term T. */
+export function TextIndex.df(self: TextIndex, t: i64): i64 { return self.u32At(self.table + self.entry * t); }
+function TextIndex.textAt(self: TextIndex, t: i64): i64 {
+    return self.texts + self.u32At(self.table + self.entry * t + 4);
+}
+/** Term T's text. */
+export function TextIndex.term(self: TextIndex, t: i64): string {
+    const at = self.textAt(t); const n = self.u16At(at + 1); const o = (at & 65535) + 3;
+    return string(self.pages[at >> 16].slice(o, o + n));
+}
+/** How many leading bytes term T shares with the term before it, at most 255: a skip past a prefix reads these bytes in a
+ * row, not the terms. */
+function TextIndex.shared(self: TextIndex, t: i64): i64 { return self.byteAt(self.textAt(t)); }
+function TextIndex.postingsAt(self: TextIndex, t: i64): i64 { return self.u64At(self.table + self.entry * t + 8); }
+function TextIndex.endOf(self: TextIndex, t: i64): i64 {
+    return t + 1 < self.terms ? self.postingsAt(t + 1) : self.postingsEnd;
+}
+/** Where term T's positions are, and where they end (positionsEnd > 0). */
+function TextIndex.positionsAt(self: TextIndex, t: i64): i64 { return self.u64At(self.table + ENTRY * t + 16); }
+function TextIndex.positionsEndOf(self: TextIndex, t: i64): i64 {
+    return t + 1 < self.terms ? self.positionsAt(t + 1) : self.positionsEnd;
+}
+/** The varint at AT[0] of the layout; AT[0] moves past it. */
+function TextIndex.varint(self: TextIndex, at: mut Vec<i64>): u64 {
+    let v = 0u; let shift = 0u;
+    while (true) {
+        const b = u64(self.byteAt(at[0])); at[0] += 1;
+        v = v | ((b & 127u) << shift);
+        if (b < 128u) { return v; }
+        shift += 7u;
+    }
+}
+/** The positions of each of term T's postings, in row order, whose frequencies are TFS: a merge copies them. */
+function TextIndex.positionLists(self: TextIndex, t: i64, tfs: Vec<u32>): Vec<Vec<u32>> {
+    const record = self.positionsAt(t);
+    let at = [record + 4 * ((tfs.length + BLOCK - 1) / BLOCK)];
+    let out: Vec<Vec<u32>> = [];
+    for (const tf of tfs) {
+        let list: Vec<u32> = []; let p = 0u;
+        for (const m of range(0, i64(tf))) { p = p + self.varint(at); list.push(p); }
+        out.push(list);
+    }
+    return out;
+}
+/** The length of row ROW, in tokens. */
+export function TextIndex.lengthOf(self: TextIndex, row: i64): i64 {
+    // Kept this small so the scorers' loops inline it: with every width here it stayed a call a scored row.
+    if (self.width === 1) { const at = self.norms + row; return i64(self.pages[at >> 16][at & 65535]); }
+    return self.wideLength(row);
+}
+function TextIndex.wideLength(self: TextIndex, row: i64): i64 {
+    return self.width === 2 ? self.u16At(self.norms + 2 * row) : self.u32At(self.norms + 4 * row);
+}
+/** The lengths of rows D.docs[LANE, LANE + N) into D.lengths there: one width test a block, where lengthOf a row was a
+ * call a row in the scorers' loops. */
+function TextIndex.loadLengths(self: TextIndex, d: mut Decoded, lane: i64, n: i64): void {
+    const w = self.width; const norms = self.norms;
+    for (const j of range(lane, lane + n)) {
+        const at = norms + w * i64(d.docs[j]); const page = self.pages[at >> 16]; const o = at & 65535;
+        d.lengths[j] = w === 1 ? u64(page[o]) : w === 2 ? u64(page.readU16LE(o)) : u64(page.readU32LE(o));
+    }
+}
+/** Whether term T sorts before KEY by their bytes, read in place. */
+function TextIndex.before(self: TextIndex, t: i64, key: string): bool {
+    const at = self.textAt(t);
+    const n = self.u16At(at + 1);
+    const page = self.pages[at >> 16];
+    const o = (at & 65535) + 3;
+    let m = n; if (key.byteLength < m) { m = key.byteLength; }
+    for (const i of range(0, m)) { const x = page[o + i]; const y = key.byteAt(i); if (x !== y) { return x < y; } }
+    return n < key.byteLength;
+}
+function TextIndex.equals(self: TextIndex, t: i64, key: string): bool {
+    const at = self.textAt(t); const n = self.u16At(at + 1);
+    if (n !== key.byteLength) { return false; }
+    const page = self.pages[at >> 16]; const o = (at & 65535) + 3;
+    for (const i of range(0, n)) { if (page[o + i] !== key.byteAt(i)) { return false; } }
+    return true;
+}
+/** The group whose terms KEY falls among: the last whose first term is at most KEY, else the first. */
+function TextIndex.groupOf(self: TextIndex, key: string): i64 {
+    let lo: i64 = 0; let hi = self.firsts.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (byteBefore(key, self.firsts[mid])) { hi = mid; } else { lo = mid + 1; }
+    }
+    return lo > 0 ? lo - 1 : 0;
+}
+/** The first term at or after KEY in byte order (the dictionary's, textOrder); the term count when none is. */
+function TextIndex.lowerBound(self: TextIndex, key: string): i64 {
+    if (self.terms === 0) { return 0; }
+    const g = self.groupOf(key);
+    let lo = g * GROUP; let hi = lo + GROUP; if (hi > self.terms) { hi = self.terms; }
+    while (lo < hi) { const mid = (lo + hi) / 2; if (self.before(mid, key)) { lo = mid + 1; } else { hi = mid; } }
+    return lo;
+}
+/** Term WORD's number, or -1 when the index does not hold it. */
+export function TextIndex.find(self: TextIndex, word: string): i64 {
+    const t = self.lowerBound(word);
+    if (t < self.terms && self.equals(t, word)) { return t; }
+    return -1;
+}
+/** The pages a query of WORDS reads in this dictionary (resolve), and a lookup of each of TERMS (its phrases' and excluded
+ * words): the groups their spans reach. A cold index reads them before the query is resolved. */
+export function TextIndex.dictionaryPages(self: TextIndex, words: Vec<Word>, terms: Vec<string>): Vec<i64> {
+    let keys: Vec<string> = [];
+    for (const word of words) {
+        keys.push(word.text); keys.push(word.text);
+        for (const k of formKeys(word)) { keys.push(k); }
+        if (word.loose) { for (const k of reachKeys(word)) { keys.push(k); } }
+    }
+    for (const term of terms) { keys.push(term); keys.push(term); }
+    let pages: Vec<i64> = [];
+    for (const s of range(0, keys.length / 2)) {
+        // A key past a group's last term finds the next group's first.
+        let g = self.groupOf(keys[2 * s]); const last = self.groupOf(keys[2 * s + 1]) + 1;
+        while (g <= last && g < self.firsts.length) {
+            const from = g * GROUP; let to = from + GROUP; if (to > self.terms) { to = self.terms; }
+            spanPages(self.table + self.entry * from, self.table + self.entry * to, pages);
+            spanPages(self.starts[g], g + 1 < self.starts.length ? self.starts[g + 1] : self.textsEnd, pages);
+            g += 1;
+        }
+    }
+    return union([pages]);
+}
+/** The pages a search of TERMS reads here once their dictionary pages are held: their postings, the positions of the
+ * words PLACED (a phrase's or an excluded sequence's), and with LENGTHS the rows' lengths when the terms likely need every
+ * page of them (lengthPages). A count (matching) scores no row: it reads no length page. */
+export function TextIndex.postingPages(
+    self: TextIndex, terms: Vec<string>, lengths: bool, placed: Vec<string>
+): Vec<i64> {
+    let pages: Vec<i64> = [];
+    for (const term of terms) {
+        const t = self.find(term);
+        if (t >= 0) { spanPages(self.postingsAt(t), self.endOf(t), pages); }
+    }
+    if (self.positionsEnd > 0) {
+        for (const term of placed) {
+            const t = self.find(term);
+            if (t >= 0) { spanPages(self.positionsAt(t), self.positionsEndOf(t), pages); }
+        }
+    }
+    if (lengths && self.lengthsWhole(terms)) { spanPages(self.norms, self.norms + self.width * self.rows, pages); }
+    return union([pages]);
+}
+/** Whether the rows that hold TERMS outnumber the pages of the rows' lengths: then they likely touch every page. */
+function TextIndex.lengthsWhole(self: TextIndex, terms: Vec<string>): bool {
+    let df: i64 = 0;
+    for (const term of terms) { const t = self.find(term); if (t >= 0) { df += self.df(t); } }
+    return df > (self.width * self.rows + PAGE - 1) / PAGE;
+}
+/** The pages of the lengths of the rows that hold TERMS, once their postings' pages are held (postingPages): a rare
+ * term reads the pages of its own rows, where every page was read for each cold search; terms that likely touch every
+ * page (lengthsWhole) read them all with no posting decoded. */
+export function TextIndex.lengthPages(self: TextIndex, terms: Vec<string>): Vec<i64> {
+    let pages: Vec<i64> = [];
+    if (self.lengthsWhole(terms)) { spanPages(self.norms, self.norms + self.width * self.rows, pages); return pages; }
+    for (const term of terms) {
+        const t = self.find(term);
+        if (t < 0) { continue; }
+        for (const row of self.rowsOf(t)) {
+            spanPages(self.norms + self.width * row, self.norms + self.width * (row + 1), pages);
+        }
+    }
+    return union([pages]);
+}
+function spanPages(from: i64, to: i64, out: mut Vec<i64>): void {
+    if (to <= from) { return; }
+    for (const p of range(from / PAGE, (to - 1) / PAGE + 1)) { out.push(p); }
+}
+
+/** Corpus statistics summed over every part searched, so scores do not depend on how the
+ * data is split into segments. */
+export type Stats = { documents: i64; totalLength: i64; frequencies: Vec<i64>; };
+/** How many documents hold TERM (its document frequency); 0 for a term it does not have. */
+export function TextIndex.frequency(self: TextIndex, term: string): i64 {
+    const t = self.find(term);
+    return t < 0 ? 0 : self.df(t);
+}
+/** The rows of a part a search keeps, in rising order: the rows of LIST, or with EXCEPT every row but those. An empty
+ * LIST with EXCEPT is every row. A search reads it in row order (Keeper), so it costs the rows it lists: a mask of one
+ * byte a row cost an allocation and a pass over every row of the part for each query. */
+export type Kept = { list: Vec<u32>; except: bool; };
+/** Every row. */
+export function everyRow(): Kept { return { list: [], except: true }; }
+/** The rows of LIST, rising. */
+export function onlyRows(list: Vec<u32>): Kept { return { list: list, except: false }; }
+/** Every row but those of LIST, rising. */
+export function exceptRows(list: Vec<u32>): Kept { return { list: list, except: true }; }
+/** Whether it keeps every row. */
+export function Kept.every(self: Kept): bool { return self.except && self.list.length === 0; }
+/** A reader of a Kept that is asked its rows in rising order. A scorer tests Kept.every once, outside its row loop:
+ * a call a row was 1.3% of disjoined's time. */
+export type Keeper = { list: Vec<u32>; except: bool; at: i64; };
+/** A Keeper of KEPT at its first row. */
+export function keeper(kept: Kept): Keeper { return { list: kept.list, except: kept.except, at: 0 }; }
+/** Whether it keeps ROW, at or past every row asked before. A scorer asks for few rows of a long list, so the cursor
+ * moves by doubling steps, then halves the last step. */
+export function Keeper.has(self: mut Keeper, row: i64): bool {
+    const n = self.list.length;
+    if (n === 0) { return self.except; }
+    let lo = self.at;
+    if (lo < n && i64(self.list[lo]) < row) {
+        let step: i64 = 1;
+        while (lo + step < n && i64(self.list[lo + step]) < row) { lo += step; step *= 2; }
+        // list[lo] < row, and the first entry at or past ROW is in (lo, hi].
+        let hi = lo + step < n ? lo + step : n; lo += 1;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (i64(self.list[mid]) < row) { lo = mid + 1; } else { hi = mid; }
+        }
+    }
+    self.at = lo;
+    return (lo < n && i64(self.list[lo]) === row) !== self.except;
+}
+/** Snapshot statistics count the documents of the rows SEEN keeps, before application filters; NULLS is a byte a row, 1
+ * for a row with no value (empty: none). Every row is the index's own counts, with no row read; otherwise only the rows
+ * SEEN lists and each term's postings are read. */
+export function TextIndex.statistics(self: TextIndex, q: Query, seen: Kept, nulls: bytes): Stats {
+    if (seen.every()) {
+        return { documents: self.documents, totalLength: self.totalLength, frequencies: q.terms.map(t => {
+            return self.frequency(t);
+        }) };
+    }
+    let stats: Stats = { documents: 0, totalLength: 0, frequencies: new Array(q.terms.length).fill(0) };
+    // A row SEEN drops comes off the index's counts; a row it lists adds to none. A null row's length is 0.
+    const sign = seen.except ? -1 : 1;
+    if (seen.except) {
+        stats = { documents: self.documents, totalLength: self.totalLength, frequencies: q.terms.map(t => {
+            return self.frequency(t);
+        }) };
+    }
+    for (const at of seen.list) {
+        const row = i64(at);
+        if (nulls.length === 0 || nulls[row] === 0u) { stats.documents += sign; }
+        stats.totalLength += sign * self.lengthOf(row);
+    }
+    for (const at of range(0, q.terms.length)) {
+        const term = self.find(q.terms[at]);
+        if (term < 0) { continue; }
+        let keep = keeper(onlyRows(seen.list));
+        for (const row of self.rowsOf(term)) { if (keep.has(row)) { stats.frequencies[at] += sign; } }
+    }
+    return stats;
+}
+/** One part a search reads: the index of each searched column (one row numbering) and the null rows of each (a byte a
+ * row, read only when the part does not see every row; empty: none), the rows it sees, the rows the caller's conditions
+ * keep of them, the number of its first row in the search, and its rows. */
+export type Searched = {
+    fields: Vec<TextIndex>;
+    nulls: Vec<bytes>;
+    visible: Kept;
+    kept: Kept;
+    base: i64;
+    rows: i64;
+};
+/** The best KEEP rows of PARTS for Q under the operators OPS, the columns weighted by WEIGHTS: BM25F with the statistics
+ * of each column summed over every part, so a score does not depend on how the rows are split into parts. A phrase holds
+ * in one column and an excluded word in none. The one search path: SQL MATCH and in-memory indexes. */
+export function best(q: Query, ops: Operators, weights: Vec<f64>, parts: Vec<Searched>, keep: i64): TopK {
+    let stats: Vec<Stats> = [];
+    for (const f of range(0, weights.length)) {
+        let sum: Stats = { documents: 0, totalLength: 0, frequencies: new Array(q.terms.length).fill(0) };
+        for (const part of parts) {
+            const local = part.fields[f].statistics(q, part.visible, part.nulls[f]);
+            sum.documents += local.documents;
+            sum.totalLength += local.totalLength;
+            for (const k of range(0, q.terms.length)) { sum.frequencies[k] += local.frequencies[k]; }
+        }
+        stats.push(sum);
+    }
+    let heap = topK(keep);
+    if (q.size === 0) { return heap; }
+    for (const part of parts) {
+        let admit = admission(part.fields, ops, q);
+        searchFields(part.fields, weights, q, stats, part.kept, part.base, heap, admit);
+    }
+    return heap;
+}
+/** How many rows of PARTS `best` would find for Q and OPS, at most KEEP, from the postings alone: a row that holds a term
+ * of each group when the query needs every group, else of any group. A count scores no row, and its cursors walk the
+ * postings once in row order and stop at KEEP: a mask and a count of every row of each part cost more than the search. */
+export function matching(q: Query, ops: Operators, parts: Vec<Searched>, keep: i64): i64 {
+    if (q.size === 0) { return 0; }
+    const every = q.every && q.size > 1;
+    let count: i64 = 0;
+    for (const part of parts) {
+        if (count >= keep) { break; }
+        let admit = admission(part.fields, ops, q);
+        // Each group's cursors: the postings of its terms in every column.
+        let groups: Vec<Vec<i64>> = []; for (const g of range(0, q.size)) { groups.push([]); }
+        let cursors: Vec<Cursor> = [];
+        for (const f of range(0, part.fields.length)) {
+            for (const i of range(0, q.terms.length)) {
+                const t = part.fields[f].find(q.terms[i]);
+                if (t < 0) { continue; }
+                groups[q.groups[i]].push(cursors.length);
+                cursors.push(part.fields[f].cursor(t, f, q.groups[i], 0.0, BLOCK * cursors.length));
+            }
+        }
+        if (cursors.length === 0) { continue; }
+        let d = decoded(cursors.length); opened(part.fields, cursors, d);
+        let kept = keeper(part.kept); const all = part.kept.every();
+        let target: i64 = 0;
+        while (count < keep) {
+            // The first row at or past TARGET each group reaches; with EVERY, a row all groups reach.
+            let low = END; let high: i64 = -1; let ended = false;
+            for (const g of groups) {
+                if (!every && g.length === 0) { continue; }
+                let doc = END;
+                for (const k of g) {
+                    const f = cursors[k].field; part.fields[f].seek(cursors[k], d, target);
+                    if (cursors[k].doc < doc) { doc = cursors[k].doc; }
+                }
+                if (doc === END && every) { ended = true; break; }
+                if (doc < low) { low = doc; }
+                if (doc > high) { high = doc; }
+            }
+            if (ended || low === END) { break; }
+            if (every && low !== high) { target = high; continue; }
+            if ((all || kept.has(low)) && admit.admits(part.fields, low)) { count += 1; }
+            target = low + 1;
+        }
+    }
+    return count < keep ? count : keep;
+}
+/** The phrases and excluded words of a query, decided at each row a scorer would offer, in rising row order, by the
+ * words' positions (`hold`: whether the row must hold its walk's sequence). A scorer asks only for the rows that
+ * would enter its top k, so a phrase of two frequent words reads few positions, and no list or mask of the rows is made.
+ * `required`: whether each word of the query is a phrase's, so the scorer walks only the rows that hold them all.
+ * `active`: there are operators. */
+type Admission = { walks: Vec<SequenceWalk>; hold: Vec<bool>; required: Vec<bool>; active: bool; };
+function noAdmission(): Admission { return { walks: [], hold: [], required: [], active: false }; }
+function admission(fields: Vec<TextIndex>, ops: Operators, q: Query): Admission {
+    let out = noAdmission();
+    if (ops.phrases.length === 0 && ops.excluded.length === 0) { return out; }
+    out.active = true;
+    out.required = new Array(q.size).fill(false);
+    for (const i of range(0, q.terms.length)) {
+        if (ops.phrases.some(p => p.includes(q.terms[i]))) { out.required[q.groups[i]] = true; }
+    }
+    for (const phrase of ops.phrases) { out.walks.push(sequenceWalk(fields, phrase)); out.hold.push(true); }
+    for (const excluded of ops.excluded) { out.walks.push(sequenceWalk(fields, excluded)); out.hold.push(false); }
+    return out;
+}
+/** Whether row ROW meets the operators; each call's row is past the one before. */
+function Admission.admits(self: mut Admission, fields: Vec<TextIndex>, row: i64): bool {
+    for (const i of range(0, self.walks.length)) {
+        if (self.walks[i].holds(fields, row) !== self.hold[i]) { return false; }
+    }
+    return true;
+}
+/** A cursor of each word of a sequence in each column that holds every word (`columns`), WIDTH a column, moved forward
+ * over ascending rows. Each cursor's positions are read on from where its last row's ended (`posting`, `byte`), so a
+ * walk reads a block's positions once, into `held` (reused, `counts` of them valid). */
+type SequenceWalk = {
+    columns: Vec<i64>;
+    cursors: Vec<Cursor>;
+    d: Decoded;
+    width: i64;
+    posting: Vec<i64>;
+    byte: Vec<i64>;
+    held: Vec<Vec<i64>>;
+    counts: Vec<i64>;
+};
+function sequenceWalk(fields: Vec<TextIndex>, words: Vec<string>): SequenceWalk {
+    let columns: Vec<i64> = []; let cursors: Vec<Cursor> = [];
+    for (const f of range(0, fields.length)) {
+        let terms: Vec<i64> = [];
+        for (const w of words) { const t = fields[f].find(w); if (t < 0) { break; } terms.push(t); }
+        if (terms.length < words.length) { continue; }
+        columns.push(f);
+        for (const t of terms) { cursors.push(fields[f].cursor(t, f, 0, 0.0, BLOCK * cursors.length)); }
+    }
+    let d = decoded(cursors.length);
+    for (const i of range(0, cursors.length)) { const f = cursors[i].field; fields[f].open(cursors[i], d); }
+    let held: Vec<Vec<i64>> = []; for (const i of range(0, cursors.length)) { held.push([]); }
+    return {
+        columns: columns, cursors: cursors, d: d, width: words.length, posting: new Array(cursors.length).fill(-1),
+        byte: new Array(cursors.length).fill(0), held: held, counts: new Array(cursors.length).fill(0)
+    };
+}
+/** Whether row ROW holds the sequence at consecutive positions of one column. */
+function SequenceWalk.holds(self: mut SequenceWalk, fields: Vec<TextIndex>, row: i64): bool {
+    for (const g of range(0, self.columns.length)) {
+        const index = fields[self.columns[g]]; const first = g * self.width;
+        let all = true;
+        for (const k of range(first, first + self.width)) {
+            index.seek(self.cursors[k], self.d, row);
+            if (self.cursors[k].doc !== row) { all = false; }
+        }
+        if (!all) { continue; }
+        if (self.width === 1) { return true; }
+        for (const k of range(first, first + self.width)) { self.positions(index, k); }
+        if (self.consecutive(first)) { return true; }
+    }
+    return false;
+}
+/** Reads cursor K's positions at its row into held[K]. */
+function SequenceWalk.positions(self: mut SequenceWalk, index: TextIndex, k: i64): void {
+    if (self.cursors[k].heldTfs !== self.cursors[k].block) { index.loadTfs(self.cursors[k], self.d); }
+    const block = self.cursors[k].block; const target = self.cursors[k].at;
+    const base = self.cursors[k].lane - block * BLOCK;
+    // A cursor that left the block of its last read starts at its block's skip offset.
+    if (self.posting[k] < block * BLOCK || self.posting[k] > target) {
+        const record = index.positionsAt(self.cursors[k].term);
+        self.byte[k] = record + index.u32At(record + 4 * block); self.posting[k] = block * BLOCK;
+    }
+    let at = self.byte[k];
+    // The varints of the postings passed end at the bytes under 128.
+    let left: i64 = 0; for (const j of range(self.posting[k], target)) { left += i64(self.d.tfs[base + j]); }
+    while (left > 0) { if (index.byteAt(at) < 128) { left -= 1; } at += 1; }
+    const n = i64(self.d.tfs[base + target]); let p: i64 = 0;
+    for (const m of range(0, n)) {
+        let v: i64 = 0; let shift: i64 = 0;
+        while (true) {
+            const b = index.byteAt(at); at += 1; v = v | ((b & 127) << shift);
+            if (b < 128) { break; }
+            shift += 7;
+        }
+        p += v;
+        if (m < self.held[k].length) { self.held[k][m] = p; } else { self.held[k].push(p); }
+    }
+    self.counts[k] = n; self.byte[k] = at; self.posting[k] = target + 1;
+}
+/** Whether the held positions of the column's cursors FIRST.. hold P, P + 1, ... in turn for some P of the first. */
+function SequenceWalk.consecutive(self: SequenceWalk, first: i64): bool {
+    let next: Vec<i64> = new Array(self.width).fill(0);
+    for (const i of range(0, self.counts[first])) {
+        const p = self.held[first][i]; let all = true;
+        for (const k of range(1, self.width)) {
+            const list = first + k; let j = next[k];
+            while (j < self.counts[list] && self.held[list][j] < p + k) { j += 1; }
+            next[k] = j;
+            if (j === self.counts[list] || self.held[list][j] !== p + k) { all = false; break; }
+        }
+        if (all) { return true; }
+    }
+    return false;
+}
+/** The rows, ascending, that hold any one of TERMS. */
+function TextIndex.holding(self: TextIndex, terms: Vec<string>): Vec<i64> {
+    let lists: Vec<Vec<i64>> = [];
+    for (const word of terms) {
+        const term = self.find(word);
+        if (term >= 0) { lists.push(self.rowsOf(term)); }
+    }
+    return union(lists);
+}
+/** The rows of any of LISTS, ascending, each once. */
+export function union(lists: Vec<Vec<i64>>): Vec<i64> {
+    let all: Vec<i64> = []; for (const list of lists) { for (const row of list) { all.push(row); } }
+    const sorted = all.toSorted((a, b) => { return a < b; });
+    let out: Vec<i64> = [];
+    for (const row of sorted) { if (out.length === 0 || out[out.length - 1] !== row) { out.push(row); } }
+    return out;
+}
+/** The rows, ascending, that hold a term of Q: only they need the application's conditions or their values read. */
+export function TextIndex.candidates(self: TextIndex, q: Query): Vec<i64> { return self.holding(q.terms); }
+/** Term T's rows, ascending. */
+function TextIndex.rowsOf(self: TextIndex, t: i64): Vec<i64> {
+    let d = decoded(1); let c = self.cursor(t, 0, 0, 0.0, 0);
+    let out: Vec<i64> = [];
+    for (const b of range(0, c.blocks)) {
+        c.block = b; self.load(c, d);
+        for (const j of range(0, sizeOf(c, b))) { out.push(i64(d.docs[j])); }
+    }
+    return out;
+}
+/** Appends term T's rows (ascending) to ROWS and their frequencies to TFS, a block at a time. */
+function TextIndex.postingsOf(self: TextIndex, t: i64, rows: mut Vec<u32>, tfs: mut Vec<u32>): void {
+    let d = decoded(1); let c = self.cursor(t, 0, 0, 0.0, 0);
+    for (const b of range(0, c.blocks)) {
+        c.block = b; self.load(c, d); self.loadTfs(c, d);
+        for (const j of range(0, sizeOf(c, b))) { rows.push(d.docs[j]); tfs.push(d.tfs[j]); }
+    }
+}
+/** How many documents built so far hold TERM; 0 for a term it does not have. */
+export function PostingsBuilder.frequency(self: PostingsBuilder, term: string): i64 {
+    const t = self.lookup.get(term);
+    if (t !== undefined) { return self.docs[t].length; } else { return 0; }
+}
+function idf(stats: Stats, df: i64): f64 { return bm25Idf(stats.documents, df); }
+/** BM25's inverse document frequency of a term DF of DOCUMENTS hold (Lucene's, never negative). */
+export function bm25Idf(documents: i64, df: i64): f64 {
+    return log(1.0 + (f64(documents) - f64(df) + 0.5) / (f64(df) + 0.5));
+}
+function averageLength(stats: Stats): f64 {
+    if (stats.documents === 0) { return 1.0; }
+    return f64(stats.totalLength) / f64(stats.documents);
+}
+
+/** One scored row. */
+export type Hit = { row: i64; score: f64; };
+
+/** A hit is less than another when it scores lower, or the same with a higher row: of equal scores the lower row wins. */
+export function Hit.less(self: Hit, other: Hit): bool {
+    if (self.score !== other.score) { return self.score < other.score; }
+    return self.row > other.row;
+}
+/** The k best rows. `floor`: a score below which no hit can matter, known before any is kept. */
+export type TopK = { kept: Collections.TopK<Hit>; floor: f64; };
+/** An empty TopK that keeps the K best hits. */
+export function topK(k: i64): TopK { return { kept: new Collections.TopK<Hit>(k), floor: 0.0 }; }
+/** The score a hit must beat to enter: the worst kept score once K hits are kept, and at least the floor. */
+export function TopK.threshold(self: TopK): f64 {
+    const kept = self.kept.full() && self.kept.size() > 0 ? self.kept.least()!.score : 0.0;
+    return kept > self.floor ? kept : self.floor;
+}
+/** Keeps HIT when it is among the K best so far; the worst kept hit then leaves. */
+export function TopK.offer(self: mut TopK, hit: Hit): void { try { self.kept.offer(hit); } catch {} }
+/** The hits, best first. */
+export function TopK.sorted(self: TopK): Vec<Hit> { return self.kept.sorted(); }
+
+/** A term's postings as a search reads them. */
+type Cursor = {
+    field: i64;
+    slot: i64;
+    term: i64;
+    weight: f64;
+    /** Where the term's skip list starts, its postings and its blocks. */
+    start: i64;
+    df: i64;
+    blocks: i64;
+    /** The posting it is at (df past the last), that posting's block, and its row (END past the last). */
+    at: i64;
+    block: i64;
+    doc: i64;
+    /** Its 128 places in Decoded, and the blocks whose rows and frequencies they hold (-1: none). */
+    lane: i64;
+    held: i64;
+    heldTfs: i64;
+};
+/** The rows and frequencies of each cursor's block, decoded, 128 places a cursor. */
+type Decoded = { docs: Vec<u32>; tfs: Vec<u32>; lengths: Vec<u32>; };
+function decoded(cursors: i64): Decoded {
+    return {
+        docs: new Array(BLOCK * cursors).fill(0u), tfs: new Array(BLOCK * cursors).fill(0u), lengths: new Array(BLOCK * cursors).fill(0u)
+    };
+}
+/** The most impacts a block keeps. */
+const MOST_IMPACTS: i64 = 4;
+const END: i64 = 9223372036854775807;
+/** A cursor of term T at places LANE of a Decoded, not yet open (TextIndex.open). */
+function TextIndex.cursor(self: TextIndex, t: i64, field: i64, slot: i64, weight: f64, lane: i64): Cursor {
+    const df = self.df(t);
+    return {
+        field: field, slot: slot, term: t, weight: weight, start: self.postingsAt(t), df: df,
+        blocks: (df + BLOCK - 1) / BLOCK, at: 0, block: 0, doc: END, lane: lane, held: -1, heldTfs: -1
+    };
+}
+/** Puts cursor C at its first row. */
+function TextIndex.open(self: TextIndex, c: mut Cursor, d: mut Decoded): void {
+    if (c.df === 0) { c.doc = END; return; }
+    self.load(c, d); c.doc = i64(d.docs[c.lane]);
+}
+/** Where cursor C's block B record is, and how many postings the block holds. */
+function TextIndex.recordOf(self: TextIndex, c: Cursor, b: i64): i64 {
+    return c.start + self.u32At(c.start + 8 * b + 4);
+}
+function sizeOf(c: Cursor, b: i64): i64 { const n = c.df - b * BLOCK; return n < BLOCK ? n : BLOCK; }
+/** The last row of cursor C's block B, read from its skip list: no block is decoded. */
+function TextIndex.lastOf(self: TextIndex, c: Cursor, b: i64): i64 { return self.u32At(c.start + 8 * b); }
+/** Decodes the rows of cursor C's block into its places in D. */
+function TextIndex.load(self: TextIndex, c: mut Cursor, d: mut Decoded): void {
+    const record = self.recordOf(c, c.block); const page = self.pages[record >> 16]; const o = record & 65535;
+    const width = i64(page[o]); const at = o + 4 + 8 * i64(page[o + 2]);
+    const last = c.block === 0 ? 0xffffffffu : u64(self.lastOf(c, c.block - 1));
+    const n = sizeOf(c, c.block);
+    if (n === BLOCK) { unpackGaps(page, at, width, last, d.docs, c.lane); }
+    else { unpackTail(page, at, n, width, last, true, d.docs, c.lane); }
+    c.held = c.block;
+}
+/** Decodes the frequencies of cursor C's block into its places in D. */
+function TextIndex.loadTfs(self: TextIndex, c: mut Cursor, d: mut Decoded): void {
+    const record = self.recordOf(c, c.block); const page = self.pages[record >> 16]; const o = record & 65535;
+    const rowWidth = i64(page[o]); const width = i64(page[o + 1]); const n = sizeOf(c, c.block);
+    const at = o + 4 + 8 * i64(page[o + 2]) + (n === BLOCK ? blockBytes(rowWidth) : (n * rowWidth + 7) / 8);
+    if (n === BLOCK) { unpackBlock(page, at, width, 1u, d.tfs, c.lane); }
+    else { unpackTail(page, at, n, width, 0u, false, d.tfs, c.lane); }
+    c.heldTfs = c.block;
+}
+/** Cursor C's frequency at its row. */
+function TextIndex.tf(self: TextIndex, c: mut Cursor, d: mut Decoded): i64 {
+    if (c.heldTfs !== c.block) { self.loadTfs(c, d); }
+    return i64(d.tfs[c.lane + c.at - c.block * BLOCK]);
+}
+/** Moves cursor C to its next posting. */
+function TextIndex.next(self: TextIndex, c: mut Cursor, d: mut Decoded): void {
+    c.at += 1;
+    if (c.at >= c.df) { c.at = c.df; c.doc = END; return; }
+    if (c.at === (c.block + 1) * BLOCK) { c.block += 1; self.load(c, d); }
+    c.doc = i64(d.docs[c.lane + c.at - c.block * BLOCK]);
+}
+/** Moves cursor C to its first row at or after TARGET: past whole blocks by their last rows, none of them decoded, then
+ * a few rows one by one (a frequent word's cursor, moved to each candidate row, is mostly a few rows short), then by
+ * binary search. */
+function TextIndex.seek(self: TextIndex, c: mut Cursor, d: mut Decoded, target: i64): void {
+    if (c.doc >= target) { return; }
+    let b = c.block;
+    // The decoded block's last row answers most seeks of a frequent word, which move a few rows at a time.
+    if (c.held !== b || i64(d.docs[c.lane + sizeOf(c, b) - 1]) < target) {
+        while (b + 1 < c.blocks && self.lastOf(c, b) < target) { b += 1; }
+    }
+    if (b !== c.block) { c.block = b; c.at = b * BLOCK; }
+    if (c.held !== b) { self.load(c, d); }
+    const first = b * BLOCK; const end = first + sizeOf(c, b); const base = c.lane - first;
+    let lo = c.at; let hi = end;
+    const near = lo + 8 < hi ? lo + 8 : hi;
+    while (lo < near && i64(d.docs[base + lo]) < target) { lo += 1; }
+    if (lo === near) {
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (i64(d.docs[base + mid]) < target) { lo = mid + 1; } else { hi = mid; }
+        }
+    }
+    // Only the last block can end before TARGET: the blocks before it were passed by their last rows.
+    if (lo === end) { c.at = c.df; c.doc = END; return; }
+    c.at = lo; c.doc = i64(d.docs[base + lo]);
+}
+/** The best score a row of cursor C's block B can have. */
+function TextIndex.bound(self: TextIndex, c: Cursor, b: i64, avg: f64): f64 {
+    const record = self.recordOf(c, b); const page = self.pages[record >> 16]; const o = record & 65535;
+    let best = 0.0;
+    for (const k of range(0, i64(page[o + 2]))) {
+        const at = o + 4 + 8 * k;
+        const s = c.weight * saturate(f64(page.readU32LE(at)), f64(page.readU32LE(at + 4)), avg);
+        if (s > best) { best = s; }
+    }
+    return best;
+}
+
+/** The query's terms as they index the corpus. Term i comes from query word `groups[i]` and scores with `weights[i]`
+ * (the word's repeats times how near it is); a row counts each of the `size` words once, at its best term. With `every`
+ * (a typeahead query) a row holds each word, so each word a person types narrows the rows; else any word finds a row,
+ * and the rows that hold more rank first. */
+export type Query = { terms: Vec<string>; weights: Vec<f64>; groups: Vec<i64>; size: i64; every: bool; };
+/** The most terms a typeahead word expands to, its commonest: as Lucene's max_expansions bounds a prefix query. */
+const MOST_TERMS: i64 = 50;
+/** The exact query of TEXT. */
+export function query(text: string): Query { return resolve(words(text, false), []); }
+/** The query of WORDS over the dictionaries of INDEXES (every part searched, so each part scores the same terms with the
+ * same statistics): an exact word is its term, a typeahead word also each term it accepts in any of them. */
+export function resolve(words: Vec<Word>, indexes: Vec<TextIndex>): Query {
+    let q: Query = { terms: [], weights: [], groups: [], size: groups(words), every: words.some(w => w.loose) };
+    for (const word of words) {
+        const g = word.group;
+        // Each reached term once, by its slot: its best weight, and its document count summed over the dictionaries as
+        // they are read (a term's spans depend on its text alone, so every dictionary that holds it reads it).
+        let slots = new Map<string, i64>();
+        let found: Vec<string> = []; let weights: Vec<f64> = []; let counts: Vec<i64> = [];
+        // Every word reaches its other English forms; a typeahead word reaches its prefixes, typos and initials too.
+        // The forms span is its own: a typo skip may pass a form (studying for studies).
+        let typing = word.typing();
+        for (const index of indexes) {
+            let spans = index.forms(word);
+            if (word.loose) { for (const b of index.reach(word)) { spans.push(b); } }
+            for (const s of range(0, spans.length / 2)) {
+                let t = spans[2 * s]; const end = spans[2 * s + 1];
+                while (t < end) {
+                    const term = index.term(t); const position = t;
+                    const reached = word.reach(term, typing);
+                    t += 1;
+                    // No term that starts with the same letters is within the typo limit. The sorted terms that share those
+                    // bytes follow in a run, and their shared counts say how long it is.
+                    if (reached.skip > 0) { while (t < end && index.shared(t) >= reached.skip) { t += 1; } }
+                    const weight = reached.weight;
+                    if (weight === 0.0 || term === word.text) { continue; }
+                    const count = index.df(position);
+                    const at = slots.get(term);
+                    if (at === undefined) {
+                        slots.set(term, found.length); found.push(term); weights.push(weight); counts.push(count);
+                    } else {
+                        if (weight > weights[at]) { weights[at] = weight; }
+                        counts[at] += count;
+                    }
+                }
+            }
+        }
+        let kept: Vec<i64> = []; for (const i of range(0, found.length)) { kept.push(i); }
+        if (kept.length > MOST_TERMS) {
+            kept = kept.toSorted((a, b) => { return counts[a] > counts[b]; }).slice(0, MOST_TERMS);
+        }
+        q.terms.push(word.text); q.weights.push(f64(word.count)); q.groups.push(g);
+        for (const i of kept) {
+            q.terms.push(found[i]);
+            q.weights.push(weights[i] * f64(word.count));
+            q.groups.push(g);
+        }
+    }
+    return q;
+}
+/** The keys of the span of terms that may be other forms of WORD (analyzer.giz sameForm), a [from, to) pair: those that
+ * start with its form prefix. */
+function formKeys(word: Word): Vec<string> {
+    const prefix = formPrefix(word.text);
+    if (prefix.byteLength < 2) { return []; }
+    // U+10FFFF sorts after every letter that may follow the prefix, ASCII or not: the span ends past the last term that
+    // starts with it.
+    return [prefix, `${prefix}\u{10FFFF}`];
+}
+/** The keys of the term spans a typeahead WORD may reach, as [from, to) pairs: the terms that share its first letter,
+ * and for a Hangul initial consonant also the syllables it starts; a one-syllable prefix, the syllables that extend it. */
+function reachKeys(word: Word): Vec<string> {
+    const first = codePoints(word.text)[0];
+    let bounds: Vec<i64> = [first, first + 1];
+    if (first >= 0x1100 && first <= 0x1112) {
+        bounds.push(0xAC00 + (first - 0x1100) * 588); bounds.push(0xAC00 + (first - 0x1100 + 1) * 588);
+    } else if (first >= 0xAC00 && first <= 0xD7A3 && word.prefix && codePoints(word.text).length === 1) {
+        const base = first - (first - 0xAC00) % 28;
+        bounds = [base, base + 28];
+    }
+    return bounds.map(b => { return fromCodePoints([b]); });
+}
+/** The span of terms that may be other forms of WORD. */
+function TextIndex.forms(self: TextIndex, word: Word): Vec<i64> {
+    return formKeys(word).map(k => { return self.lowerBound(k); });
+}
+/** The term ranges of the sorted dictionary a typeahead WORD may reach (reachKeys). */
+function TextIndex.reach(self: TextIndex, word: Word): Vec<i64> {
+    return reachKeys(word).map(k => { return self.lowerBound(k); });
+}
+/** How many leading bytes A and B share, at most 255. */
+function commonBytes(a: string, b: string): i64 {
+    const x = utf8(a); const y = utf8(b);
+    let n: i64 = 0;
+    while (n < 255 && n < x.length && n < y.length && x[n] === y[n]) { n += 1; }
+    return n;
+}
+/** Whether A sorts before B by their UTF-8 bytes, read in place. */
+function byteBefore(a: string, b: string): bool {
+    let n = a.byteLength; if (b.byteLength < n) { n = b.byteLength; }
+    for (const i of range(0, n)) { const x = a.byteAt(i); const y = b.byteAt(i); if (x !== y) { return x < y; } }
+    return a.byteLength < b.byteLength;
+}
+
+/** TextIndex.searchFields of this one column. */
+export function TextIndex.search(
+    self: TextIndex, q: Query, stats: Stats, allowed: Kept, base: i64, heap: mut TopK
+): void {
+    let admit = noAdmission();
+    searchFields([self], [1.0], q, [stats], allowed, base, heap, admit);
+}
+/** The best rows of the indexes FIELDS of one segment's columns, one row numbering, with the column weights WEIGHTS
+ * and the statistics STATS of each: offers each allowed row scoring above the heap's threshold, as row `base + row`. A
+ * row's score is the sum over the columns of the weight times the column's BM25 score, each word at its best term in the
+ * column (BM25F as the indexes weigh it). `allowed` is the rows that may match.
+ * Rows are offered in increasing order and callers search segments in row order, so a row that only ties the threshold
+ * loses to the earlier one exactly as the heap's rule says: skipping it (strict `>`) gives the same result as exhaustive
+ * scoring. */
+export function searchFields(
+    fields: Vec<TextIndex>,
+    weights: Vec<f64>,
+    q: Query,
+    stats: Vec<Stats>,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission
+): void {
+    let avgs: Vec<f64> = []; for (const s of stats) { avgs.push(averageLength(s)); }
+    // One word in one column scores by its best term, so its top rows are among each term's own top rows: each term
+    // alone skips whole blocks by its block maxima, where a union of a typeahead word's 50 terms skipped almost none. The
+    // rows go to HEAP in row order, so ties fall as they do below.
+    // Each term is searched from the first row there, so operators, decided in rising row order, take the paths below.
+    if (fields.length === 1 && q.size === 1 && q.terms.length > 1 && !admit.active) {
+        let best = new Map<i64, f64>();
+        // A row scores by its best term, so the k-th best score found so far bounds the union's from below: each term
+        // starts at that floor, lowered by a few ulps so a tie still enters and falls by row. Terms of most weight go first.
+        let order: Vec<i64> = []; for (const i of range(0, q.terms.length)) { order.push(i); }
+        order = order.toSorted((a, b) => {
+            return idf(
+                stats[0], stats[0].frequencies[a]
+            ) * q.weights[a] > idf(stats[0], stats[0].frequencies[b]) * q.weights[b];
+        });
+        let floor = 0.0;
+        for (const i of order) {
+            let own = topK(heap.kept.limit()); own.floor = floor;
+            const one: Query = { terms: [q.terms[i]], weights: [q.weights[i]], groups: [0], size: 1, every: false };
+            const alone: Stats = {
+                documents: stats[0].documents, totalLength: stats[0].totalLength, frequencies: [stats[0].frequencies[i]]
+            };
+            searchFields(fields, weights, one, [alone], allowed, base, own, admit);
+            for (const hit of own.kept.items()) {
+                if (hit.score > (best.get(hit.row) ?? 0.0)) { best.set(hit.row, hit.score); }
+            }
+            if (heap.kept.limit() > 0 && best.size >= heap.kept.limit()) {
+                let scores: Vec<f64> = []; for (const [row, score] of best) { scores.push(score); }
+                const kth = scores.toSorted((a, b) => { return a > b; })[heap.kept.limit() - 1];
+                floor = kth - kth * 1e-15;
+            }
+        }
+        let rows: Vec<i64> = []; for (const [row, score] of best) { rows.push(row); }
+        for (const row of rows.toSorted((a, b) => { return a < b; })) {
+            heap.offer({ row: row, score: best.get(row)! });
+        }
+        return;
+    }
+    let cursors = cursorsOf(fields, weights, q, stats);
+    const m = cursors.length;
+    if (m === 0) { return; }
+    let d = decoded(m);
+    if (m === 1) {
+        const f = cursors[0].field; let c = cursors[0];
+        if (!q.every || q.size === 1) { alone(fields, c, d, avgs[f], allowed, base, heap, admit); return; }
+    }
+    opened(fields, cursors, d);
+    if (q.every && q.size > 1) {
+        conjoined(fields, cursors, d, q.size, new Array(q.size).fill(true), avgs, allowed, base, heap, admit); return;
+    }
+    if (admit.required.some(r => r)) {
+        const required = admit.required;
+        conjoined(fields, cursors, d, q.size, required, avgs, allowed, base, heap, admit); return;
+    }
+    disjoined(fields, cursors, d, q.size, avgs, allowed, base, heap, admit);
+}
+/** A cursor for each term of Q that a column of FIELDS holds, weighted by the column, the term's idf and the word; not
+ * yet open (opened). */
+function cursorsOf(fields: Vec<TextIndex>, weights: Vec<f64>, q: Query, stats: Vec<Stats>): Vec<Cursor> {
+    let cursors: Vec<Cursor> = [];
+    for (const f of range(0, fields.length)) {
+        const index = fields[f];
+        for (const i of range(0, q.terms.length)) {
+            const t = index.find(q.terms[i]);
+            if (t < 0) { continue; }
+            const weight = weights[f] * idf(stats[f], stats[f].frequencies[i]) * q.weights[i];
+            cursors.push(index.cursor(t, f, q.groups[i], weight, BLOCK * cursors.length));
+        }
+    }
+    return cursors;
+}
+function opened(fields: Vec<TextIndex>, cursors: mut Vec<Cursor>, d: mut Decoded): void {
+    for (const i of range(0, cursors.length)) { const f = cursors[i].field; fields[f].open(cursors[i], d); }
+}
+/** One term: each block whose best row can enter is scored in row order, and the others are passed undecoded. A row whose
+ * frequency is below `need` cannot enter at any length, so its length is not read: most rows of a common term. */
+function alone(
+    fields: Vec<TextIndex>,
+    c: mut Cursor,
+    d: mut Decoded,
+    avg: f64,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission
+): void {
+    let keep = keeper(allowed); const all = allowed.every();
+    const index = fields[c.field];
+    let threshold = heap.threshold(); let need = needed(c.weight, avg, threshold);
+    for (const b of range(0, c.blocks)) {
+        if (index.bound(c, b, avg) <= threshold) { continue; }
+        c.block = b; index.loadTfs(c, d);
+        const n = sizeOf(c, b); let any = false;
+        for (const j of range(0, n)) { if (d.tfs[c.lane + j] >= need) { any = true; break; } }
+        if (!any) { continue; }
+        index.load(c, d); index.loadLengths(d, c.lane, n);
+        for (const j of range(0, n)) {
+            const tf = d.tfs[c.lane + j];
+            if (tf < need) { continue; }
+            const row = i64(d.docs[c.lane + j]);
+            if (!all && !keep.has(row)) { continue; }
+            const score = c.weight * saturate(f64(tf), f64(d.lengths[c.lane + j]), avg);
+            if (score > threshold && admit.admits(fields, row)) {
+                heap.offer({ row: base + row, score: score }); threshold = heap.threshold();
+                need = needed(c.weight, avg, threshold);
+            }
+        }
+    }
+}
+/** The least frequency whose score at length 0, the most at any length (saturate falls as the length grows, in floating
+ * point too), passes THRESHOLD for a term of WEIGHT; past every frequency, 2^32. */
+function needed(weight: f64, avg: f64, threshold: f64): u64 {
+    const passes = (tf: u64): bool => { return weight * saturate(f64(tf), 0.0, avg) > threshold; };
+    if (passes(1u)) { return 1u; }
+    let hi = 2u;
+    while (!passes(hi)) { if (hi >= 4294967296u) { return 4294967296u; } hi = hi * 2u; }
+    let lo = hi / 2u;
+    // passes(lo) is false and passes(hi) true.
+    while (hi - lo > 1u) { const mid = (lo + hi) / 2u; if (passes(mid)) { hi = mid; } else { lo = mid; } }
+    return hi;
+}
+/** The fewest rows of a window of disjoined. */
+const WINDOW: i64 = 4096;
+/** The best rows that hold any word of SIZE (block-max MaxScore over windows of rows). In each window a word's bound is
+ * its best block bound there, for each column; the words of least bounds whose sum cannot beat the threshold are not
+ * essential: a row only they hold cannot enter. The essential words' postings in the window are merged by row, and each
+ * such row adds the other words and is offered in row order, so ties fall as in exhaustive scoring. */
+function disjoined(
+    fields: Vec<TextIndex>,
+    cursors: mut Vec<Cursor>,
+    d: mut Decoded,
+    size: i64,
+    avgs: Vec<f64>,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission
+): void {
+    let keep = keeper(allowed); const all = allowed.every();
+    const m = cursors.length;
+    // Kept by (column, word): a word scores in a column by its best term there.
+    const n = fields.length * size;
+    let bounds: Vec<f64> = new Array(n).fill(0.0);
+    let essential: Vec<bool> = new Array(n).fill(false);
+    let parts: Vec<f64> = new Array(n).fill(0.0);
+    let order: Vec<i64> = []; for (const at of range(0, n)) { order.push(at); }
+    // Each cursor's (column, word) once: the row loops below ran a multiply and a test of every cursor at each row.
+    let slots: Vec<i64> = []; for (const c of cursors) { slots.push(c.field * size + c.slot); }
+    let ess: Vec<i64> = []; let non: Vec<i64> = [];
+    while (true) {
+        let start = END;
+        for (const i of range(0, m)) { const x = cursors[i].doc; if (x < start) { start = x; } }
+        if (start === END) { return; }
+        // The window ends where the first block ends, so a bound is mostly one block's; at least WINDOW rows.
+        let end = END;
+        for (const i of range(0, m)) {
+            const c = cursors[i];
+            if (c.doc !== END) {
+                const last = fields[c.field].lastOf(c, c.block) + 1;
+                if (last < end) { end = last; }
+            }
+        }
+        if (end < start + WINDOW) { end = start + WINDOW; }
+        for (const at of range(0, n)) { bounds[at] = 0.0; }
+        for (const i of range(0, m)) {
+            const c = cursors[i];
+            if (c.doc >= end) { continue; }
+            const index = fields[c.field];
+            let b = c.block; let best = 0.0;
+            while (b < c.blocks) {
+                const s = index.bound(c, b, avgs[c.field]);
+                if (s > best) { best = s; }
+                if (index.lastOf(c, b) >= end) { break; }
+                b += 1;
+            }
+            const at = slots[i];
+            if (best > bounds[at]) { bounds[at] = best; }
+        }
+        let threshold = heap.threshold();
+        // The words by rising bound: those whose bounds sum to at most the threshold are not essential.
+        for (const i of range(1, n)) {
+            let j = i;
+            while (j > 0 && bounds[order[j - 1]] > bounds[order[j]]) {
+                const t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; j -= 1;
+            }
+        }
+        let rest = 0.0; let open = false;
+        for (const at of order) {
+            if (!open && rest + bounds[at] <= threshold) { rest += bounds[at]; essential[at] = false; }
+            else { open = true; essential[at] = true; }
+        }
+        ess = []; non = [];
+        for (const i of range(0, m)) { if (essential[slots[i]]) { ess.push(i); } else { non.push(i); } }
+        while (open) {
+            // The next row an essential word holds in the window, and its parts there.
+            let row = END;
+            for (const i of ess) { const x = cursors[i].doc; if (x < row) { row = x; } }
+            if (row >= end) { break; }
+            for (const i of ess) {
+                if (cursors[i].doc !== row) { continue; }
+                const f = cursors[i].field; const at = slots[i];
+                const tf = fields[f].tf(cursors[i], d);
+                const part = cursors[i].weight * saturate(f64(tf), f64(fields[f].lengthOf(row)), avgs[f]);
+                if (part > parts[at]) { parts[at] = part; }
+                fields[f].next(cursors[i], d);
+            }
+            let fits = all || keep.has(row);
+            if (fits) {
+                let partial = 0.0; for (const at of range(0, n)) { partial += parts[at]; }
+                fits = partial + rest > threshold;
+            }
+            if (fits && rest > 0.0) {
+                for (const i of non) {
+                    const f = cursors[i].field; const at = slots[i];
+                    if (cursors[i].doc < row) { fields[f].seek(cursors[i], d, row); }
+                    if (cursors[i].doc !== row) { continue; }
+                    const tf = fields[f].tf(cursors[i], d);
+                    const part = cursors[i].weight * saturate(f64(tf), f64(fields[f].lengthOf(row)), avgs[f]);
+                    if (part > parts[at]) { parts[at] = part; }
+                }
+            }
+            // Summed by column and then word as exhaustive scoring does, so equal rows score equal bits.
+            let score = 0.0; for (const at of range(0, n)) { score = score + parts[at]; parts[at] = 0.0; }
+            if (fits && score > threshold && admit.admits(fields, row)) {
+                heap.offer({ row: base + row, score: score });
+                threshold = heap.threshold();
+            }
+        }
+        for (const i of range(0, m)) {
+            const f = cursors[i].field;
+            if (cursors[i].doc < end) { fields[f].seek(cursors[i], d, end); }
+        }
+    }
+}
+/** The rows that hold each REQUIRED word of SIZE in some column, each scored whole with every word: a leapfrog of the
+ * required words, each the union of its terms' CURSORS, the word of fewest rows first. A row holds few typed words
+ * together, so the candidates are few, where an OR of all their terms ordered some 150 cursors at each step. When the
+ * words' best blocks there cannot beat the threshold, the rows up to the first block's end are passed, so a phrase of
+ * two frequent words scores few of the rows that hold both. */
+function conjoined(
+    fields: Vec<TextIndex>,
+    cursors: mut Vec<Cursor>,
+    d: mut Decoded,
+    size: i64,
+    required: Vec<bool>,
+    avgs: Vec<f64>,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission
+): void {
+    let keep = keeper(allowed); const all = allowed.every();
+    let members: Vec<Vec<i64>> = []; let rows: Vec<i64> = [];
+    for (const s of range(0, size)) { members.push([]); rows.push(0); }
+    for (const i of range(0, cursors.length)) {
+        const s = cursors[i].slot; members[s].push(i); rows[s] += cursors[i].df;
+    }
+    let order: Vec<i64> = [];
+    for (const s of range(0, size)) {
+        if (!required[s]) { continue; }
+        if (members[s].length === 0) { return; }
+        order.push(s);
+    }
+    order = order.toSorted((a, b) => { return rows[a] < rows[b]; });
+    const held = order.length;
+    const n = fields.length * size;
+    let parts: Vec<f64> = new Array(n).fill(0.0); let bounds: Vec<f64> = new Array(n).fill(0.0);
+    // MOST bounds the score of each row before VALID: every cursor stays in its block there. It is summed again only
+    // past VALID, from each cursor's block bound (read once a block), and only for words of few terms: a sum costs a
+    // read of every cursor, and the many terms of typed words (prefixes, typos) made the p99 of typeahead 10% longer,
+    // where a phrase of two frequent words gained 25% (p99 9.9 -> 7.5 ms at 200,000 rows).
+    const m = cursors.length;
+    const bounded = m <= 4 * n;
+    let most = 0.0; let valid: i64 = 0;
+    let seen: Vec<i64> = new Array(m).fill(-1);
+    let blockBound: Vec<f64> = new Array(m).fill(0.0);
+    let blockEnd: Vec<i64> = new Array(m).fill(0);
+    let target: i64 = 0;
+    while (true) {
+        // Visit the required words in turn until all of them, one after another, first hold the same row.
+        let agreed: i64 = 0; let k: i64 = 0;
+        while (agreed < held) {
+            const s = order[k];
+            let least = END;
+            for (const j of range(0, members[s].length)) {
+                const i = members[s][j];
+                if (cursors[i].doc < target) { const f = cursors[i].field; fields[f].seek(cursors[i], d, target); }
+                const x = cursors[i].doc;
+                if (x < least) { least = x; }
+            }
+            if (least === END) { return; }
+            if (least === target) { agreed += 1; } else { target = least; agreed = 1; }
+            k = (k + 1) % held;
+        }
+        const threshold = heap.threshold();
+        if (bounded && threshold > 0.0) {
+            if (target >= valid) {
+                // Each cursor at or past TARGET: its block's bound holds up to its block's last row.
+                valid = END;
+                for (const at of range(0, n)) { bounds[at] = 0.0; }
+                for (const i of range(0, m)) {
+                    const f = cursors[i].field;
+                    if (cursors[i].doc < target) { fields[f].seek(cursors[i], d, target); }
+                    if (cursors[i].doc === END) { continue; }
+                    if (seen[i] !== cursors[i].block) {
+                        seen[i] = cursors[i].block;
+                        blockEnd[i] = fields[f].lastOf(cursors[i], cursors[i].block) + 1;
+                        blockBound[i] = fields[f].bound(cursors[i], cursors[i].block, avgs[f]);
+                    }
+                    if (blockEnd[i] < valid) { valid = blockEnd[i]; }
+                    const at = f * size + cursors[i].slot;
+                    if (blockBound[i] > bounds[at]) { bounds[at] = blockBound[i]; }
+                }
+                most = 0.0; for (const at of range(0, n)) { most = most + bounds[at]; }
+            }
+            if (most <= threshold) { target = valid; continue; }
+        }
+        if (all || keep.has(target)) {
+            // Until HEAP holds k rows, each row that meets the operators enters it: they are checked first, so a row
+            // of a phrase's words that does not hold the phrase is not scored. Then the score decides first.
+            const filling = !heap.kept.full();
+            if (filling && !admit.admits(fields, target)) { target += 1; continue; }
+            // Each word at its best term in each column, summed as searchFields sums, so equal rows score equal bits.
+            for (const i of range(0, m)) {
+                if (cursors[i].doc < target) { const f = cursors[i].field; fields[f].seek(cursors[i], d, target); }
+                if (cursors[i].doc !== target) { continue; }
+                const f = cursors[i].field; const tf = fields[f].tf(cursors[i], d);
+                const part = cursors[i].weight * saturate(f64(tf), f64(fields[f].lengthOf(target)), avgs[f]);
+                const at = f * size + cursors[i].slot;
+                if (part > parts[at]) { parts[at] = part; }
+            }
+            let score = 0.0;
+            for (const at of range(0, n)) { score = score + parts[at]; parts[at] = 0.0; }
+            if (score > heap.threshold() && (filling || admit.admits(fields, target))) {
+                heap.offer({ row: base + target, score: score });
+            }
+        }
+        target += 1;
+    }
+}
+/** BM25's term frequency part: TF in a text of LENGTH terms, AVG terms the average. */
+export function saturate(tf: f64, length: f64, avg: f64): f64 {
+    return tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / avg));
+}
+
+/** Exhaustive BM25 over built postings: the oracle of TextIndex.search (each word group at its best term). */
+export function PostingsBuilder.search(
+    self: PostingsBuilder, q: Query, stats: Stats, allowed: Kept, base: i64, heap: mut TopK
+): void {
+    let keep = keeper(allowed); const all = allowed.every();
+    const avg = averageLength(stats);
+    let parts: Vec<f64> = new Array(self.lengths.length * q.size).fill(0.0);
+    let seen = new Array(self.lengths.length).fill(false);
+    let touched: Vec<i64> = [];
+    for (const i of range(0, q.terms.length)) {
+        const t = self.lookup.get(q.terms[i]);
+        if (t !== undefined) {
+            const weight = idf(stats, stats.frequencies[i]) * q.weights[i];
+            const docs = self.docs[t];
+            const tfs = self.tfs[t];
+            for (const k of range(0, docs.length)) {
+                const row = i64(docs[k]);
+                if (!seen[row]) { seen[row] = true; touched.push(row); }
+                const part = weight * saturate(f64(tfs[k]), f64(self.lengths[row]), avg);
+                const slot = row * q.size + q.groups[i];
+                if (part > parts[slot]) { parts[slot] = part; }
+            }
+        }
+    }
+    // Rows in rising order, as the scorers offer them.
+    for (const row of touched.toSorted((a, b) => { return a < b; })) {
+        let score = 0.0; let held: i64 = 0;
+        for (const g of range(0, q.size)) {
+            if (parts[row * q.size + g] > 0.0) { held += 1; }
+            score = score + parts[row * q.size + g];
+        }
+        if (q.every && held < q.size) { continue; }
+        if (all || keep.has(row)) { heap.offer({ row: base + row, score: score }); }
+    }
+}

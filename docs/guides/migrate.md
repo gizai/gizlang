@@ -46,7 +46,7 @@ against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../operations/benc
 :::
 
 GizDB speaks the PostgreSQL wire protocol. `psql`, pgbench and client drivers
-(node-postgres, psycopg, JDBC, `gizlang/postgres`) connect, but not every PostgreSQL
+(node-postgres, psycopg, JDBC, `gizlang/sql/postgres`) connect, but not every PostgreSQL
 function, catalog or ORM migration is compatible. In particular, **`pg_dump` is not a
 supported backup tool for GizDB**; use the [GizDB server backup](gizdb-server.md#back-up-and-restore-to-a-point-in-time).
 

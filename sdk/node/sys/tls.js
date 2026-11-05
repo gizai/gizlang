@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Node leaf of the TLS stream layer (sdk/core/sys/tls.giz, gizlang/sys/tls) on node:tls. A stream is a TCP handle of the system
+// The Node leaf of the TLS stream layer (sdk/sys/tls.giz, gizlang/sys/tls) on node:tls. A stream is a TCP handle of the system
 // leaf: securing it puts a TLSSocket in the handle's place, so the handle keeps its id and its reads and writes go through TLS.
 // Credentials are a handle to a SecureContext that keeps its PEM; an alias is an entry of its map, which the server's SNICallback
 // reads. The codes are those of runtime/tls.c: a negative errno, a certificate check's VERIFY code (its X509 number, OpenSSL's),
@@ -204,7 +204,7 @@ export async function gizlang_tls_session(stream) {
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 export function gizlang_tls_ocsp_staple(credentials, response, chain) { throw new Error("not yet on node: gizlang_tls_ocsp_staple"); }
 
-// The sys module wrappers: the same work as the natives they call (sdk/core/sys/tls.giz).
+// The sys module wrappers: the same work as the natives they call (sdk/sys/tls.giz).
 export async function client(stream, host, authority) { return gizlang_tls_client(stream, host, authority); }
 export async function server(stream, credentials, lazy) { return gizlang_tls_server(stream, credentials, lazy); }
 // The engine callbacks of runtime/tls.c pass addresses, which mean nothing on node: each one is a throw, with its arity.

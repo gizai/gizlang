@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of sdk/core/sys/math.giz: libm as JavaScript's Math where it has the function, and C99's definition where
+// Node leaf of sdk/sys/math.giz: libm as JavaScript's Math where it has the function, and C99's definition where
 // it has none. A domain error is NaN, as in libm. erf, erfc, tgamma and lgamma are this file's own and may differ from
 // libm in the last bits.
 

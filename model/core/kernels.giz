@@ -1,0 +1,836 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The vector loops over column storage: the one owner of SIMD in the GizDB executor. The batch kernels
+// (db/sql/exec/vm.giz), single-group aggregates (db/sql/exec/exec.giz) and zone maps (db/core/segment.giz) call these instead of
+// looping row by row; vector distances are gizlang/linalg's. 64-bit lanes go 8 at a time (one AVX-512 register, two
+// AVX2 or four NEON ones: the compiler picks), bytes 32 at a time, f32 16 at a time; a scalar tail finishes each loop.
+// Every kernel means exactly what its scalar tail does, which is what the callers' row loops
+// did before, so results do not depend on the lane count.
+//
+// Comparison ops are 0 =, 1 <>, 2 <, 3 <=, 4 >, 5 >= (db/sql/exec/vm.giz's EQ..GE less EQ). Floats
+// compare as compareValues orders them: NaN equals NaN and is above every number.
+import {I64_MAX} from "gizlang/math";
+import {unsigned, writeU32LE} from "gizlang/text";
+
+const W: i64 = 8;
+
+function pick(op: i64, lt: u64x8, gt: u64x8): u64x8 {
+    if (op === 0) { return ~(lt | gt); }
+    if (op === 1) { return lt | gt; }
+    if (op === 2) { return lt; }
+    if (op === 3) { return ~gt; }
+    if (op === 4) { return gt; }
+    return ~lt;
+}
+function bit(op: i64, lt: bool, gt: bool): i64 {
+    let r = false;
+    if (op === 0) { r = !lt && !gt; } else if (op === 1) { r = lt || gt; } else if (op === 2) { r = lt; }
+    else if (op === 3) { r = !gt; } else if (op === 4) { r = gt; } else { r = !lt; }
+    if (r) { return 1; }
+    return 0;
+}
+/** Whether row `i` is null in a nulls array (empty: none is). */
+function nullAt(nulls: bytes, i: i64): bool { return nulls.length > 0 && nulls[i] !== 0u; }
+/** The null lanes of rows i..i+8 as a mask. */
+function nullMask(nulls: bytes, i: i64): u64x8 { return u64x8(u8x8(nulls, i)) !== 0u; }
+
+/** 0 or 1 per row: x[i] op (y[i], or `s` when `scalar`). */
+export function compareInts(op: i64, x: Vec<i64>, y: Vec<i64>, scalar: bool, s: i64, n: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(n).fill(0);
+    const sv = i64x8(s);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = i64x8(x, i);
+        let b = sv; if (!scalar) { b = i64x8(y, i); }
+        out[i] = i64x8(pick(op, a < b, a > b) & 1u);
+        i += W;
+    }
+    while (i < n) { let b = s; if (!scalar) { b = y[i]; } out[i] = bit(op, x[i] < b, x[i] > b); i += 1; }
+    return out;
+}
+/** compareInts for floats. */
+export function compareFloats(op: i64, x: Vec<f64>, y: Vec<f64>, scalar: bool, s: f64, n: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(n).fill(0);
+    const sv = f64x8(s);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = f64x8(x, i);
+        let b = sv; if (!scalar) { b = f64x8(y, i); }
+        const an = a !== a; const bn = b !== b;
+        out[i] = i64x8(pick(op, (a < b) | (~an & bn), (a > b) | (an & ~bn)) & 1u);
+        i += W;
+    }
+    while (i < n) {
+        const a = x[i]; let b = s; if (!scalar) { b = y[i]; }
+        const an = a !== a; const bn = b !== b;
+        out[i] = bit(op, a < b || (!an && bn), a > b || (an && !bn));
+        i += 1;
+    }
+    return out;
+}
+
+/** x op y per row, op 0 +, 1 -, 2 * (each side a column, or its scalar when `xs`/`ys`); none
+ * when a row that is not null overflows i64, or the bounds of `width` (a product is refused from 9.2e18, as the
+ * scalar path's check). Null rows hold 0. */
+export function arithInts(
+    op: i64, x: Vec<i64>, xs: bool, xv: i64, y: Vec<i64>, ys: bool, yv: i64, nulls: bytes, n: i64, width: i64
+): Option<Vec<i64>> {
+    // PostgreSQL's integer and smallint (width 4, 2) overflow at their own bounds; 0 is the i64 bound.
+    let hi = I64_MAX; if (width === 4) { hi = 2147483647; } else if (width === 2) { hi = 32767; }
+    const narrow = width === 2 || width === 4; const lo = -hi - 1;
+    let out: Vec<i64> = new Array(n).fill(0);
+    const hasNulls = nulls.length > 0;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let a = i64x8(xv); if (!xs) { a = i64x8(x, i); }
+        let b = i64x8(yv); if (!ys) { b = i64x8(y, i); }
+        let r = a; let ov = u64x8(0u);
+        if (op === 0) { r = a + b; ov = ((a ^ r) & (b ^ r)) < 0; }
+        else if (op === 1) { r = a - b; ov = ((a ^ b) & (a ^ r)) < 0; }
+        else { const p = f64x8(a) * f64x8(b); ov = (p >= 9.2e18) | (p <= -9.2e18); r = a * b; }
+        if (narrow) { ov = ov | (r > i64x8(hi)) | (r < i64x8(lo)); }
+        if (hasNulls) { const nm = nullMask(nulls, i); ov = ov & ~nm; r = select(nm, i64x8(0), r); }
+        if (any(ov)) { return undefined; }
+        out[i] = r;
+        i += W;
+    }
+    while (i < n) {
+        let a = xv; if (!xs) { a = x[i]; }
+        let b = yv; if (!ys) { b = y[i]; }
+        if (nullAt(nulls, i)) { i += 1; continue; }
+        if (op === 0) {
+            if ((b > 0 && a > I64_MAX - b) || (b < 0 && a < -I64_MAX - 1 - b)) {
+                return undefined;
+            }
+            out[i] = a + b;
+        }
+        else if (op === 1) {
+            if ((b < 0 && a > I64_MAX + b) || (b > 0 && a < -I64_MAX - 1 + b)) {
+                return undefined;
+            }
+            out[i] = a - b;
+        }
+        else {
+            if (a !== 0 && b !== 0) {
+                const p = f64(a) * f64(b);
+                if (p >= 9.2e18 || p <= -9.2e18) { return undefined; }
+            }
+            out[i] = a * b;
+        }
+        if (narrow && (out[i] > hi || out[i] < lo)) { return undefined; }
+        i += 1;
+    }
+    return out;
+}
+/** arithInts for floats (no overflow; null rows hold whatever their lanes compute). */
+export function arithFloats(op: i64, x: Vec<f64>, xs: bool, xv: f64, y: Vec<f64>, ys: bool, yv: f64, n: i64): Vec<f64> {
+    let out: Vec<f64> = new Array(n).fill(0.0);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let a = f64x8(xv); if (!xs) { a = f64x8(x, i); }
+        let b = f64x8(yv); if (!ys) { b = f64x8(y, i); }
+        if (op === 0) { out[i] = a + b; } else if (op === 1) { out[i] = a - b; } else { out[i] = a * b; }
+        i += W;
+    }
+    while (i < n) {
+        let a = xv; if (!xs) { a = x[i]; }
+        let b = yv; if (!ys) { b = y[i]; }
+        if (op === 0) { out[i] = a + b; } else if (op === 1) { out[i] = a - b; } else { out[i] = a * b; }
+        i += 1;
+    }
+    return out;
+}
+/** Each int as a float. */
+export function intsAsFloats(v: Vec<i64>, n: i64): Vec<f64> {
+    let out: Vec<f64> = new Array(n).fill(0.0);
+    let i: i64 = 0;
+    while (i + W <= n) { out[i] = f64x8(i64x8(v, i)); i += W; }
+    while (i < n) { out[i] = f64(v[i]); i += 1; }
+    return out;
+}
+
+/** The union of two nulls arrays of `n` rows (an empty one has no nulls). */
+export function orNulls(a: bytes, b: bytes, n: i64): bytes {
+    if (a.length === 0) { return b; }
+    if (b.length === 0) { return a; }
+    let out: bytes = new Array(n).fill(0u);
+    let i: i64 = 0;
+    while (i + 32 <= n) { out[i] = u8x32(a, i) | u8x32(b, i); i += 32; }
+    while (i < n) { out[i] = a[i] | b[i]; i += 1; }
+    return out;
+}
+/** 1 per null row (0 per null row when `negate`), from a nulls array. */
+export function nullFlags(nulls: bytes, n: i64, negate: bool): Vec<i64> {
+    let flip: i64 = 0; if (negate) { flip = 1; }
+    if (nulls.length === 0) { return new Array(n).fill(flip); }
+    let out: Vec<i64> = new Array(n).fill(0);
+    const f = i64x8(flip);
+    let i: i64 = 0;
+    while (i + W <= n) { out[i] = i64x8(u8x8(nulls, i)) ^ f; i += W; }
+    while (i < n) { out[i] = i64(nulls[i]) ^ flip; i += 1; }
+    return out;
+}
+/** The rows whose flag is not 0 and that are not null. */
+export function selectedRows(v: Vec<i64>, nulls: bytes, n: i64): Vec<u32> {
+    // Counted first, so the rows are stored by index into one block instead of pushed one by one.
+    let out: Vec<u32> = new Array(countSelectedRows(v, nulls, n)).fill(0u);
+    const hasNulls = nulls.length > 0;
+    let k: i64 = 0;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let m = i64x8(v, i) !== 0;
+        if (hasNulls) { m = m & ~nullMask(nulls, i); }
+        let bits = bitmask(m);
+        while (bits !== 0u) { out[k] = u64(i) + u64(bits.trailingZeros()); k += 1; bits = bits & (bits - 1u); }
+        i += W;
+    }
+    while (i < n) { if (v[i] !== 0 && !nullAt(nulls, i)) { out[k] = u64(i); k += 1; } i += 1; }
+    return out;
+}
+
+/** The rows FROM..FROM+N (row numbers) of V, pushed onto OUT, whose value is a key of a ranked build: bit j of BITS for
+ * the value KLO + j, for j from 0 to TOP. A null row is no key. One loop with few live values: in the row loop of
+ * exec.giz joinFirst each row was 25 instructions, 7 of them reloads (TPC-H Q11: 38% of its time). */
+export function rankedRows(
+    out: mut Vec<u32>, v: Vec<i64>, nulls: bytes, from: i64, n: i64, bits: Vec<u64>, klo: i64, top: i64
+): void {
+    const hasNulls = nulls.length > 0;
+    // Eight rows at a time are tested against the key range first, so only rows in it read the bitmap: a row loop branched
+    // on the range at each row, and SSB Q1.1's one year of dates in seven spent a fifth of the query here.
+    const l = i64x8(klo); const h = i64x8(klo + top); const end = from + n; let i0 = from;
+    while (i0 + W <= end) {
+        const a = i64x8(v, i0);
+        let m = (a >= l) & (a <= h);
+        if (hasNulls) { m = m & ~nullMask(nulls, i0); }
+        let b = bitmask(m);
+        while (b !== 0u) {
+            const r = i0 + i64(b.trailingZeros()); const at = v[r] - klo;
+            if (((bits[at >> 6] >> unsigned(at & 63, 64)) & 1u) !== 0u) { out.push(u64(r)); }
+            b = b & (b - 1u);
+        }
+        i0 += W;
+    }
+    for (const i of range(i0, end)) {
+        const at = v[i] - klo;
+        if (
+            at >= 0
+                && at <= top
+                && ((bits[at >> 6] >> unsigned(at & 63, 64)) & 1u) !== 0u
+                && !(hasNulls && nulls[i] !== 0u)
+        ) {
+            out.push(u64(i));
+        }
+    }
+}
+/** `selectedRows(v, nulls, n).length` without the rows: a count(*) over a filter needs no gather. */
+export function countSelectedRows(v: Vec<i64>, nulls: bytes, n: i64): i64 {
+    const hasNulls = nulls.length > 0;
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let m = i64x8(v, i) !== 0;
+        if (hasNulls) { m = m & ~nullMask(nulls, i); }
+        count += bitmask(m).countOnes();
+        i += W;
+    }
+    while (i < n) { if (v[i] !== 0 && !nullAt(nulls, i)) { count += 1; } i += 1; }
+    return count;
+}
+
+/** The non-null count, integer sum and float sum. `ok` proves every ordered prefix fits i64;
+ * false selects the row fold, since cancellation can hide overflow in a lane-reordered sum. `wrapped`: a value plus
+ * sumInts' `plus` passes its width, which the caller's expression reports as the dialect does. */
+export type Sums = { count: i64; sum: i64; min: i64; max: i64; ok: bool; fsum: f64; wrapped: bool; };
+/** Sums of the non-NULL values of `v`, each plus `plus` (sum(x + 1) with no column made for x + 1: ClickBench Q29's 90
+ * sums), whose result is an integer of `size` bytes (arithInts' width: 4 and 2 are PostgreSQL's integer and smallint,
+ * 0 an i64). */
+export function sumInts(v: Vec<i64>, nulls: bytes, n: i64, plus: i64, size: i64): Sums {
+    const hasNulls = nulls.length > 0;
+    let acc = i64x8(0); let facc = f64x8(0.0); let cnt = i64x8(0);
+    let ok = true;
+    let top = I64_MAX; if (size === 4) { top = 2147483647; } else if (size === 2) { top = 32767; }
+    const narrow = size === 2 || size === 4; const bottom = -top - 1; const pv = i64x8(plus);
+    const wrapped: Sums = { count: 0, sum: 0, min: 0, max: 0, ok: false, fsum: 0.0, wrapped: true };
+    let i: i64 = 0;
+    let width = n; if (width < 1) { width = 1; }
+    // These per-value bounds contain every sign total, hence every ordering of its prefixes.
+    const upper = I64_MAX / width;
+    const lower = (-I64_MAX - 1) / width;
+    const high = i64x8(upper); const low = i64x8(lower);
+    let carry: i64 = 0; let mins = i64x8(0); let maxs = i64x8(0);
+    while (i + W <= n) {
+        let a = i64x8(v, i);
+        if (plus !== 0) {
+            const p = a + pv; let ov = ((a ^ p) & (pv ^ p)) < 0;
+            if (narrow) { ov = ov | (p > i64x8(top)) | (p < i64x8(bottom)); }
+            if (hasNulls) { ov = ov & ~nullMask(nulls, i); }
+            if (any(ov)) { return wrapped; }
+            a = p;
+        }
+        if (hasNulls) {
+            const nm = nullMask(nulls, i);
+            a = select(nm, i64x8(0), a);
+            cnt = cnt + i64x8(~nm & 1u);
+        } else {
+            cnt = cnt + 1;
+        }
+        const r = acc + a;
+        if (any((((acc ^ r) & (a ^ r)) < 0) | (a > high) | (a < low))) { ok = false; }
+        acc = r;
+        let prefix = a;
+        prefix = prefix + shuffle(i64x8(0), prefix, [0, 8, 9, 10, 11, 12, 13, 14]);
+        prefix = prefix + shuffle(i64x8(0), prefix, [0, 1, 8, 9, 10, 11, 12, 13]);
+        prefix = prefix + shuffle(i64x8(0), prefix, [0, 1, 2, 3, 8, 9, 10, 11]);
+        prefix = prefix + carry; carry = prefix[7];
+        mins = select(prefix < mins, prefix, mins); maxs = select(prefix > maxs, prefix, maxs);
+        facc = facc + f64x8(a);
+        i += W;
+    }
+    let sum: i64 = 0; let count = cnt.reduceAdd(); let fsum = facc.reduceAdd();
+    let lo = mins.reduceMin(); let hi = maxs.reduceMax();
+    for (const k of range(0, W)) {
+        const x = acc[k];
+        if ((x > 0 && sum > I64_MAX - x) || (x < 0 && sum < -I64_MAX - 1 - x)) {
+            ok = false;
+        } else {
+            sum += x;
+        }
+    }
+    while (i < n) {
+        if (!nullAt(nulls, i)) {
+            let x = v[i];
+            if (plus !== 0) {
+                if ((plus > 0 && x > I64_MAX - plus) || (plus < 0 && x < -I64_MAX - 1 - plus)) {
+                    return wrapped;
+                }
+                x += plus; if (narrow && (x > top || x < bottom)) { return wrapped; }
+            }
+            if (n >= W && (x > upper || x < lower)) { ok = false; }
+            count += 1; fsum += f64(x);
+            if ((x > 0 && sum > I64_MAX - x) || (x < 0 && sum < -I64_MAX - 1 - x)) {
+                ok = false;
+            } else {
+                sum += x;
+            }
+            if (sum < lo) { lo = sum; } if (sum > hi) { hi = sum; }
+        }
+        i += 1;
+    }
+    return { count: count, sum: sum, min: lo, max: hi, ok: ok, fsum: fsum, wrapped: false };
+}
+/** A run of integers summed exactly: the count, the total and the least and greatest prefix sums (the empty one, 0,
+ * included) as 128-bit two's complement words (high, low), and the float sum in row order. It is the state
+ * func.giz's stepInteger leaves after the run one value at a time (foldIntegers). */
+export type WideSums = { count: i64; th: i64; tl: u64; lh: i64; ll: u64; hh: i64; hl: u64; fsum: f64; };
+/** WideSums of the non-NULL values of `v` per group: row i is in group `local[i]` of `k` (every row in group 0 when
+ * `local` is empty). For runs whose i64 sum may overflow (sumInts' ok false): ClickBench's UserID is near 2^62, so
+ * every batch of its AVG took the row loop, a boxed value and a decimal add a row. Each value is taken plus `plus`, which
+ * the caller found does not wrap (sumInts). */
+export function wideSums(v: Vec<i64>, nulls: bytes, n: i64, local: Vec<i64>, k: i64, plus: i64): Vec<WideSums> {
+    const hasNulls = nulls.length > 0; const grouped = local.length > 0;
+    let count: Vec<i64> = new Array(k).fill(0); let fsum: Vec<f64> = new Array(k).fill(0.0);
+    let th: Vec<i64> = new Array(k).fill(0); let tl: Vec<u64> = new Array(k).fill(0u);
+    let lh: Vec<i64> = new Array(k).fill(0);
+    let ll: Vec<u64> = new Array(k).fill(0u);
+    let hh: Vec<i64> = new Array(k).fill(0);
+    let hl: Vec<u64> = new Array(k).fill(0u);
+    for (const i of range(0, n)) {
+        if (hasNulls && nulls[i] === 1u) { continue; }
+        let g: i64 = 0; if (grouped) { g = local[i]; }
+        const x = v[i] + plus; count[g] += 1; fsum[g] += f64(x);
+        // x sign extended is (x < 0 ? -1 : 0, x): add the low words, then the high words and the carry.
+        const l = tl[g].wrappingAdd(unsigned(x, 64));
+        let h = th[g]; if (l < tl[g]) { h += 1; } if (x < 0) { h -= 1; }
+        th[g] = h; tl[g] = l;
+        if (h < lh[g] || (h === lh[g] && l < ll[g])) { lh[g] = h; ll[g] = l; }
+        if (h > hh[g] || (h === hh[g] && l > hl[g])) { hh[g] = h; hl[g] = l; }
+    }
+    let out: Vec<WideSums> = [];
+    for (const g of range(0, k)) {
+        out.push({ count: count[g], th: th[g], tl: tl[g], lh: lh[g], ll: ll[g], hh: hh[g], hl: hl[g], fsum: fsum[g] });
+    }
+    return out;
+}
+export function sumFloats(v: Vec<f64>, nulls: bytes, n: i64): Sums {
+    const hasNulls = nulls.length > 0;
+    let facc = f64x8(0.0); let cnt = i64x8(0);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let a = f64x8(v, i);
+        if (hasNulls) {
+            const nm = nullMask(nulls, i);
+            a = select(nm, f64x8(0.0), a);
+            cnt = cnt + i64x8(~nm & 1u);
+        } else {
+            cnt = cnt + 1;
+        }
+        facc = facc + a;
+        i += W;
+    }
+    let count = cnt.reduceAdd(); let fsum = facc.reduceAdd();
+    while (i < n) { if (!nullAt(nulls, i)) { count += 1; fsum += v[i]; } i += 1; }
+    return { count: count, sum: 0, min: 0, max: 0, ok: false, fsum: fsum, wrapped: false };
+}
+
+/** The first row holding the greatest (else least) non-null value; -1 when every row is null. */
+export function extremeInts(v: Vec<i64>, nulls: bytes, n: i64, greatest: bool): i64 {
+    const hasNulls = nulls.length > 0;
+    let fill = I64_MAX; if (greatest) { fill = -I64_MAX - 1; }
+    let best = i64x8(fill); let seen = false;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let a = i64x8(v, i);
+        if (hasNulls) {
+            const nm = nullMask(nulls, i);
+            if (!all(nm)) { seen = true; }
+            a = select(nm, i64x8(fill), a);
+        } else {
+            seen = true;
+        }
+        if (greatest) { best = max(best, a); } else { best = min(best, a); }
+        i += W;
+    }
+    let m = fill;
+    if (greatest) { m = best.reduceMax(); } else { m = best.reduceMin(); }
+    while (i < n) {
+        if (!nullAt(nulls, i)) { seen = true; if ((greatest && v[i] > m) || (!greatest && v[i] < m)) { m = v[i]; } }
+        i += 1;
+    }
+    if (!seen) { return -1; }
+    return firstInt(v, nulls, n, m);
+}
+function firstInt(v: Vec<i64>, nulls: bytes, n: i64, m: i64): i64 {
+    const hasNulls = nulls.length > 0;
+    const mv = i64x8(m);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let hit = i64x8(v, i) === mv;
+        if (hasNulls) { hit = hit & ~nullMask(nulls, i); }
+        const bits = bitmask(hit);
+        if (bits !== 0u) { return i + i64(bits.trailingZeros()); }
+        i += W;
+    }
+    while (i < n) { if (v[i] === m && !nullAt(nulls, i)) { return i; } i += 1; }
+    return -1;
+}
+/** extremeInts for floats, in compareValues' order: NaN is the greatest value. */
+export function extremeFloats(v: Vec<f64>, nulls: bytes, n: i64, greatest: bool): i64 {
+    const hasNulls = nulls.length > 0;
+    let fill = inf; if (greatest) { fill = -inf; }
+    let best = f64x8(fill); let real = false; let hasNaN = false;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        let a = f64x8(v, i);
+        let skip = a !== a;
+        if (hasNulls) { const nm = nullMask(nulls, i); if (any((a !== a) & ~nm)) { hasNaN = true; } skip = skip | nm; }
+        else if (any(a !== a)) { hasNaN = true; }
+        if (!all(skip)) { real = true; }
+        a = select(skip, f64x8(fill), a);
+        if (greatest) { best = max(best, a); } else { best = min(best, a); }
+        i += W;
+    }
+    let m = fill;
+    if (greatest) { m = best.reduceMax(); } else { m = best.reduceMin(); }
+    while (i < n) {
+        if (!nullAt(nulls, i)) {
+            const x = v[i];
+            if (x !== x) { hasNaN = true; }
+            else { real = true; if ((greatest && x > m) || (!greatest && x < m)) { m = x; } }
+        }
+        i += 1;
+    }
+    if (hasNaN && (greatest || !real)) { return firstNaN(v, nulls, n); }
+    if (!real) { return -1; }
+    const mv = f64x8(m);
+    i = 0;
+    while (i + W <= n) {
+        let hit = f64x8(v, i) === mv;
+        if (hasNulls) { hit = hit & ~nullMask(nulls, i); }
+        const bits = bitmask(hit);
+        if (bits !== 0u) { return i + i64(bits.trailingZeros()); }
+        i += W;
+    }
+    while (i < n) { if (v[i] === m && !nullAt(nulls, i)) { return i; } i += 1; }
+    return -1;
+}
+function firstNaN(v: Vec<f64>, nulls: bytes, n: i64): i64 {
+    for (const i of range(0, n)) { if (v[i] !== v[i] && !nullAt(nulls, i)) { return i; } }
+    return -1;
+}
+
+/** The least and greatest of v[from..to], which must hold at least one value (zone maps). */
+export type Bounds = { lo: i64; hi: i64; };
+export function boundsInts(v: Vec<i64>, from: i64, to: i64): Bounds {
+    let lo = i64x8(v[from]); let hi = lo;
+    let i = from;
+    while (i + W <= to) { const a = i64x8(v, i); lo = min(lo, a); hi = max(hi, a); i += W; }
+    let l = lo.reduceMin(); let h = hi.reduceMax();
+    while (i < to) { if (v[i] < l) { l = v[i]; } if (v[i] > h) { h = v[i]; } i += 1; }
+    return { lo: l, hi: h };
+}
+
+/** How many of `n` rows are null. */
+export function countNulls(nulls: bytes, n: i64): i64 {
+    if (nulls.length === 0) { return 0; }
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while (i + 32 <= n) { count += i64(bitmask(u8x32(nulls, i) !== 0u).countOnes()); i += 32; }
+    while (i < n) { if (nulls[i] !== 0u) { count += 1; } i += 1; }
+    return count;
+}
+
+/** A truth column: not 0 is true, with its nulls (empty: none). */
+export type Truth = { v: Vec<i64>; nulls: bytes; };
+/** SQL's three-valued AND (else OR) of two truth columns: false (for OR, true) decides even
+ * against a null; otherwise a null makes the result null. */
+export function logic3(and: bool, a: Vec<i64>, an: bytes, b: Vec<i64>, bn: bytes, n: i64): Truth {
+    let v: Vec<i64> = new Array(n).fill(0);
+    const keep = an.length > 0 || bn.length > 0;
+    let nb: bytes = b"";
+    if (keep) { nb = new Array(n).fill(0u); }
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const av = i64x8(a, i) !== 0; const bv = i64x8(b, i) !== 0;
+        let anm = u64x8(0u); if (an.length > 0) { anm = nullMask(an, i); }
+        let bnm = u64x8(0u); if (bn.length > 0) { bnm = nullMask(bn, i); }
+        let decided = (~anm & av) | (~bnm & bv);
+        let value = decided;
+        if (and) { decided = (~anm & ~av) | (~bnm & ~bv); value = ~decided & ~anm & ~bnm; }
+        const nul = (anm | bnm) & ~decided;
+        v[i] = i64x8(value & ~nul & 1u);
+        if (keep) { nb[i] = u8x8(nul & 1u); }
+        i += W;
+    }
+    while (i < n) {
+        const ax = a[i] !== 0; const bx = b[i] !== 0;
+        const anull = an.length > 0 && an[i] !== 0u; const bnull = bn.length > 0 && bn[i] !== 0u;
+        let decided = (!anull && ax) || (!bnull && bx);
+        let value = decided;
+        if (and) { decided = (!anull && !ax) || (!bnull && !bx); value = !decided && !anull && !bnull; }
+        const nul = (anull || bnull) && !decided;
+        if (value && !nul) { v[i] = 1; }
+        if (keep && nul) { nb[i] = 1u; }
+        i += 1;
+    }
+    return { v: v, nulls: nb };
+}
+
+// ---- bit-packed truth ---------------------------------------------------------------------------
+// A predicate's result over `n` rows in one bit each: row r is bit r % 8 of byte r / 8, so a SIMD
+// compare's `bitmask` is a byte as it stands and 256 rows combine in one step. Bits past `n` are 0.
+// `Tri` is SQL's three values: `t` the rows that are true, `nul` the rows that are null (empty:
+// none is); every other row is false.
+
+export type Tri = { t: bytes; nul: bytes; };
+
+function bitBytes(n: i64): i64 { return (n + 7) / 8; }
+/** The mask of the valid bits of the last byte of `n` rows. */
+function lastMask(n: i64): u64 { const r = n % 8; if (r === 0) { return 255u; } return (1u << u64(r)) - 1u; }
+
+/** The rows whose `x[from + r]` is op `s`. */
+export function bitsCmpInts(op: i64, x: Vec<i64>, from: i64, n: i64, s: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    const sv = i64x8(s);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = i64x8(x, from + i);
+        out[i / 8] = bitmask(pick(op, a < sv, a > sv));
+        i += W;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) {
+            if (bit(op, x[from + i] < s, x[from + i] > s) === 1) { byte = byte | (1u << k); }
+            i += 1;
+            k += 1u;
+        }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** bitsCmpInts for floats, ordered as compareFloats orders them. */
+export function bitsCmpFloats(op: i64, x: Vec<f64>, from: i64, n: i64, s: f64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    const sv = f64x8(s);
+    const bn = sv !== sv;
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = f64x8(x, from + i);
+        const an = a !== a;
+        out[i / 8] = bitmask(pick(op, (a < sv) | (~an & bn), (a > sv) | (an & ~bn)));
+        i += W;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        const sn = s !== s;
+        while (i < n) {
+            const a = x[from + i]; const an = a !== a;
+            if (bit(op, a < s || (!an && sn), a > s || (an && !sn)) === 1) { byte = byte | (1u << k); }
+            i += 1; k += 1u;
+        }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** x[from + r] op y[from + r] for two integer columns. */
+export function bitsCmpIntCols(op: i64, x: Vec<i64>, y: Vec<i64>, from: i64, n: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = i64x8(x, from + i); const b = i64x8(y, from + i);
+        out[i / 8] = bitmask(pick(op, a < b, a > b));
+        i += W;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) {
+            if (bit(op, x[from + i] < y[from + i], x[from + i] > y[from + i]) === 1) { byte = byte | (1u << k); }
+            i += 1;
+            k += 1u;
+        }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** The rows whose dictionary code is in lo..hi. */
+export function bitsCodeRange(codes: Vec<u32>, from: i64, n: i64, lo: u64, hi: u64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    const l = u32x8(lo); const h = u32x8(hi);
+    let i: i64 = 0;
+    while (i + W <= n) {
+        const a = u32x8(codes, from + i);
+        out[i / 8] = bitmask((a >= l) & (a <= h));
+        i += W;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) {
+            const c = u64(codes[from + i]);
+            if (c >= lo && c <= hi) { byte = byte | (1u << k); }
+            i += 1;
+            k += 1u;
+        }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** The rows whose dictionary code `table` marks (one byte per code, 1 for true). */
+export function bitsCodeTable(codes: Vec<u32>, table: bytes, from: i64, n: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    let i: i64 = 0;
+    while (i + 8 <= n) {
+        let byte = 0u;
+        let k: i64 = 0;
+        while (k < 8) { byte = byte | (table[i64(codes[from + i + k])] << u64(k)); k += 1; }
+        out[i / 8] = byte;
+        i += 8;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) { byte = byte | (table[i64(codes[from + i])] << k); i += 1; k += 1u; }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** The rows whose flag byte (a nulls array) is not 0. */
+export function bitsOfBytes(flags: bytes, from: i64, n: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    let i: i64 = 0;
+    while (i + 32 <= n) {
+        const m = bitmask(u8x32(flags, from + i) !== 0u);
+        const q = i / 8;
+        out[q] = m & 255u;
+        out[q + 1] = (m >> 8u) & 255u;
+        out[q + 2] = (m >> 16u) & 255u;
+        out[q + 3] = (m >> 24u) & 255u;
+        i += 32;
+    }
+    while (i + 8 <= n) {
+        out[i / 8] = bitmask(u8x8(flags, from + i) !== 0u);
+        i += 8;
+    }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) { if (flags[from + i] !== 0u) { byte = byte | (1u << k); } i += 1; k += 1u; }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** The rows whose 0/1 flag is not 0 (a boolean column). */
+export function bitsOfFlags(v: Vec<i64>, from: i64, n: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(0u);
+    let i: i64 = 0;
+    while (i + W <= n) { out[i / 8] = bitmask(i64x8(v, from + i) !== 0); i += W; }
+    if (i < n) {
+        let byte = 0u; let k = 0u;
+        while (i < n) { if (v[from + i] !== 0) { byte = byte | (1u << k); } i += 1; k += 1u; }
+        out[(n - 1) / 8] = byte;
+    }
+    return out;
+}
+/** `n` rows all set. */
+export function bitsAll(n: i64): bytes {
+    let out: bytes = new Array(bitBytes(n)).fill(255u);
+    if (n % 8 !== 0) { out[(n - 1) / 8] = lastMask(n); }
+    return out;
+}
+export function bitsNone(n: i64): bytes { return new Array(bitBytes(n)).fill(0u); }
+
+function at32(a: bytes, j: i64): u8x32 { if (a.length === 0) { return u8x32(0u); } return u8x32(a, j); }
+function atByte(a: bytes, j: i64): u64 { if (a.length === 0) { return 0u; } return a[j]; }
+/** SQL AND (else OR) of two truths over `n` rows. */
+export function triLogic(and: bool, a: Tri, b: Tri, n: i64): Tri {
+    const m = bitBytes(n);
+    let t: bytes = new Array(m).fill(0u);
+    const keep = a.nul.length > 0 || b.nul.length > 0;
+    let nul: bytes = b"";
+    if (keep) { nul = new Array(m).fill(0u); }
+    let j: i64 = 0;
+    while (j + 32 <= m) {
+        const at = u8x32(a.t, j); const bt = u8x32(b.t, j);
+        if (and) {
+            t[j] = at & bt;
+            if (keep) {
+                const an = at32(a.nul, j); const bn = at32(b.nul, j);
+                const f = (~at & ~an) | (~bt & ~bn);
+                nul[j] = (an | bn) & ~f;
+            }
+        } else {
+            t[j] = at | bt;
+            if (keep) { nul[j] = (at32(a.nul, j) | at32(b.nul, j)) & ~(at | bt); }
+        }
+        j += 32;
+    }
+    while (j < m) {
+        const at = a.t[j]; const bt = b.t[j];
+        const an = atByte(a.nul, j); const bn = atByte(b.nul, j);
+        if (and) {
+            t[j] = at & bt;
+            if (keep) { const f = (~at & ~an) | (~bt & ~bn); nul[j] = (an | bn) & ~f & 255u; }
+        } else {
+            t[j] = at | bt;
+            if (keep) { nul[j] = (an | bn) & ~(at | bt) & 255u; }
+        }
+        j += 1;
+    }
+    return { t: t, nul: nul };
+}
+/** SQL NOT. */
+export function triNot(a: Tri, n: i64): Tri {
+    const m = bitBytes(n);
+    let t: bytes = new Array(m).fill(0u);
+    let j: i64 = 0;
+    while (j + 32 <= m) { t[j] = ~(u8x32(a.t, j) | at32(a.nul, j)); j += 32; }
+    while (j < m) { t[j] = ~(a.t[j] | atByte(a.nul, j)) & 255u; j += 1; }
+    if (n % 8 !== 0) { t[m - 1] = t[m - 1] & lastMask(n); }
+    return { t: t, nul: a.nul };
+}
+/** The rows that are true in both of `a`, `b` (no nulls to carry): a conjunction of filters. */
+export function bitsAnd(a: bytes, b: bytes): bytes {
+    const m = a.length;
+    let out: bytes = new Array(m).fill(0u);
+    let j: i64 = 0;
+    while (j + 32 <= m) { out[j] = u8x32(a, j) & u8x32(b, j); j += 32; }
+    while (j < m) { out[j] = a[j] & b[j]; j += 1; }
+    return out;
+}
+/** How many of the `n` rows are set. */
+export function bitsCount(a: bytes): i64 {
+    let acc = u64x4(0u);
+    let j: i64 = 0;
+    while (j + 32 <= a.length) { acc = acc + u64x4(a, j).countOnes(); j += 32; }
+    let c = i64(acc.reduceAdd());
+    while (j < a.length) { c += a[j].countOnes(); j += 1; }
+    return c;
+}
+/** The set rows, in order. */
+export function bitsRows(a: bytes): Vec<u32> {
+    let out: Vec<u32> = new Array(bitsCount(a)).fill(0u);
+    let k: i64 = 0;
+    let j: i64 = 0;
+    while (j < a.length) {
+        let bits = a[j];
+        while (bits !== 0u) { out[k] = u64(j * 8) + u64(bits.trailingZeros()); k += 1; bits = bits & (bits - 1u); }
+        j += 1;
+    }
+    return out;
+}
+/** The rows a mask of one byte a row sets (each byte 0 or 1, so bitsCount counts them), in order. A block of 32 clear
+ * rows costs one test. */
+export function onesAt(a: bytes): Vec<i64> {
+    let out: Vec<i64> = [];
+    let j: i64 = 0;
+    while (j + 32 <= a.length) {
+        if (u64x4(a, j).countOnes().reduceAdd() !== 0u) {
+            for (const i of range(j, j + 32)) { if (a[i] !== 0u) { out.push(i); } }
+        }
+        j += 32;
+    }
+    while (j < a.length) { if (a[j] !== 0u) { out.push(j); } j += 1; }
+    return out;
+}
+/** The rows set in `a` and not in `b`. */
+export function bitsMinus(a: bytes, b: bytes): bytes {
+    if (b.length === 0) { return a; }
+    const m = a.length;
+    let out: bytes = new Array(m).fill(0u);
+    let j: i64 = 0;
+    while (j + 32 <= m) { out[j] = u8x32(a, j) & ~u8x32(b, j); j += 32; }
+    while (j < m) { out[j] = a[j] & ~b[j] & 255u; j += 1; }
+    return out;
+}
+
+/** The bytes packBlock writes for 128 values of WIDTH bits: 8 lanes of 16 values, each lane in whole 32-bit words. */
+export function blockBytes(width: i64): i64 { return 32 * ((width + 1) / 2); }
+/** Appends the 128 values V[FROM, FROM + 128), each below 2^WIDTH (0 to 32), packed by lanes: value 8s + l is lane l's
+ * value s, at bit s * WIDTH of the lane, and word k of the lanes is the 32 bytes from 32k. So unpackBlock reads 8 values
+ * with one load and shift, where a value at a time cost five times as long (2026-10-29). */
+export function packBlock(out: mut bytes, v: Vec<u32>, from: i64, width: i64): void {
+    if (width === 0) { return; }
+    const words = (width + 1) / 2;
+    let lanes: Vec<u64> = new Array(W * words).fill(0u);
+    for (const s of range(0, 16)) {
+        const bit = s * width; const word = bit / 32; const shift = bit % 32;
+        for (const l of range(0, W)) {
+            const x = u64(v[from + s * W + l]);
+            lanes[word * W + l] = lanes[word * W + l] | ((x << u64(shift)) & 0xffffffffu);
+            if (shift + width > 32) { lanes[(word + 1) * W + l] = lanes[(word + 1) * W + l] | (x >> u64(32 - shift)); }
+        }
+    }
+    for (const x of lanes) { writeU32LE(out, x); }
+}
+/** The 128 values packBlock wrote at AT of DATA, each plus PLUS, into OUT from TO. */
+export function unpackBlock(data: bytes, at: i64, width: i64, plus: u64, out: mut Vec<u32>, to: i64): void {
+    if (width === 0) { const v = u32x8(plus); for (const s of range(0, 16)) { out[to + s * W] = v; } return; }
+    const mask = u32x8(width === 32 ? 0xffffffffu : (1u << u64(width)) - 1u);
+    for (const s of range(0, 16)) {
+        const bit = s * width; const word = bit >> 5; const shift = bit & 31;
+        let v = u32x8(data, at + word * 32) >> u64(shift);
+        if (shift + width > 32) { v = v | (u32x8(data, at + word * 32 + 32) << u64(32 - shift)); }
+        out[to + s * W] = (v & mask) + plus;
+    }
+}
+/** The 128 ascending values whose gaps less one packBlock wrote at AT of DATA, after LAST (0xffffffff before the first
+ * value 0), into OUT from TO: each step adds its 8 gaps in the register (a prefix sum of three shifts) and carries the last. */
+export function unpackGaps(data: bytes, at: i64, width: i64, last: u64, out: mut Vec<u32>, to: i64): void {
+    const mask = u32x8(width === 32 ? 0xffffffffu : (1u << u64(width)) - 1u);
+    const zero = u32x8(0u);
+    let carry = u32x8(last);
+    for (const s of range(0, 16)) {
+        let v = zero;
+        if (width > 0) {
+            const bit = s * width; const word = bit >> 5; const shift = bit & 31;
+            v = u32x8(data, at + word * 32) >> u64(shift);
+            if (shift + width > 32) { v = v | (u32x8(data, at + word * 32 + 32) << u64(32 - shift)); }
+            v = v & mask;
+        }
+        let d = v + 1u;
+        d = d + shuffle(zero, d, [0, 8, 9, 10, 11, 12, 13, 14]);
+        d = d + shuffle(zero, d, [0, 0, 8, 9, 10, 11, 12, 13]);
+        d = d + shuffle(zero, d, [0, 0, 0, 0, 8, 9, 10, 11]);
+        d = d + carry;
+        out[to + s * W] = d;
+        carry = shuffle(d, [7, 7, 7, 7, 7, 7, 7, 7]);
+    }
+}

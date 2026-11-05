@@ -1,4 +1,4 @@
-// The SQLite leaf of the sys module gizlang/sys/sqlite (core/sys/sqlite.giz): node:sqlite on Node and Deno, bun:sqlite on Bun. The
+// The SQLite leaf of the sys module gizlang/sys/sqlite (sdk/sys/sqlite.giz): node:sqlite on Node and Deno, bun:sqlite on Bun. The
 // runtime is picked once, at load. Every export is the libsqlite3 call of the same name; SQL is read here only for the parameter
 // numbering and for the empty-statement test. A handle is an entry of the shared table (handles.js): finalize and close delete
 // the entry, so the table never grows with the program's uses.

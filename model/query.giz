@@ -1,0 +1,936 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A stored table that follows a record type. The @was that a field rename
+// records (giz edit), and by which live state migrates, renames the table's
+// column, so a generation that renamed a field reads the rows the old one
+// wrote. New fields become columns; a column no field names is kept, and its
+// data with it. Typed queries and commands lower only to the existing Select
+// tree and source cursor. Their value contracts are in gizmodel/typed.
+
+// Live state migrates by the same @was in runtime/state.c.
+import {I64_MAX} from "gizlang/math";
+import {parseI64} from "gizlang/text";
+import * as Task from "gizlang/task";
+import * as Schema from "./schema.giz";
+import {DbError, dbError, ErrorKind} from "./error.giz";
+import {Value, Type, encodeTupleBounded} from "./value.giz";
+import {dialectOf} from "./sql/types/dialect.giz";
+import {Expr, Select, Statement, Item, Assign, Order} from "./sql/ast.giz";
+import {expr, lit, select, statement} from "./sql/ast.giz";
+import {parse, syntaxError} from "./sql/parse.giz";
+import {Batch, cell, FinitePoll} from "./sql/batch.giz";
+import {Source, Request, Requirement, Cursor, federated} from "./source.giz";
+import {newMap} from "gizlang/collections";
+import {
+    checkColumns,
+    Slot,
+    Codec,
+    Patch,
+    RowPatch,
+    mismatch,
+    accepts,
+    fills,
+    checkValues,
+    booleanCodec,
+    integerCodec,
+    optionalCodec,
+    floatCodec,
+    valueCodec
+} from "./typed.giz";
+// The public data surface for web and app modules: they name these here, never in db/sql.
+export {Batch, cell, FinitePoll, Delivery} from "./sql/batch.giz";
+// The syntax tree and its one printer, so a module that builds a query (gizweb/view) builds the tree, never SQL text.
+export {Statement, Select, Expr, From, Order, Item, Window, Assign, Conflict} from "./sql/ast.giz";
+export {expr, exprOf, lit, columnRef, paramRef, select, newFrom, statement, window} from "./sql/ast.giz";
+export {Rendered, Bound, render, mutation, bound, boundMutation} from "./sql/render.giz";
+export {sqlstate} from "./sql/errors.giz";
+
+/** An immutable definition. The binder checks outputs before any result decoder runs. */
+export type Prepared<P, R>= {
+    tree: Select;
+    parameters: Vec<Slot>;
+    outputs: Vec<Slot>;
+    encode: (input: P) => Result<Vec<Value>, DbError> effects {fail};
+    decode: (row: Vec<Value>) => Result<R, DbError> effects {fail};
+    sql: string;
+};
+/** A typed SQL expression: its tree and the codec of its value. */
+export type Expression<T>= {tree: Expr; codec: Codec<T>;};
+
+/** Require exactly rows affected by a data mutation. The DAL rolls back the
+ * whole batch or transaction on a mismatch (ErrorKind.conflict).
+ * Store a revision column. Use UPDATE records SET revision=revision+1,
+ * value=$1 WHERE key=$2 AND revision=$3, then require(statement,1).
+ * The expected revision is an integer parameter, never a float.
+ * The require node wraps the SQL statement; it is not SQL engine syntax. */
+export function require(command: Statement, rows: i64): Statement throws DbError {
+    if (rows < 0) { throw dbError({ kind: "invalid" }, "required affected rows must be nonnegative"); }
+    if (command.op !== "insert" && command.op !== "update" && command.op !== "delete") {
+        throw dbError({ kind: "unsupported" }, "required rows need a data mutation");
+    }
+    let wrapper = statement("require");
+    wrapper.inner = [command];
+    wrapper.value = [lit({ kind: "int", v: rows })];
+    return wrapper;
+}
+/** Decode the one DAL affected-row contract before the engine receives SQL. */
+export function requiredRows(command: Statement): Option<i64> throws DbError {
+    if (command.op !== "require") { return undefined; }
+    if (command.inner.length !== 1 || command.value.length !== 1 || command.value[0].op !== "lit") {
+        throw dbError({ kind: "invalid" }, "invalid required-row statement");
+    }
+    const inner = command.inner[0];
+    if (inner.op !== "insert" && inner.op !== "update" && inner.op !== "delete") {
+        throw dbError({ kind: "unsupported" }, "required rows need a data mutation");
+    }
+    const value = command.value[0].value;
+    if (value.kind === "int") { const rows = value.v; if (rows >= 0) { return rows; } }
+    throw dbError({ kind: "invalid" }, "required affected rows must be a nonnegative integer");
+}
+/** One UPDATE of TABLE for each patch, keyed by the key fields of the patch. */
+export function rowPatchCommands(table: string, patches: Vec<RowPatch>): Vec<Statement> throws DbError {
+    if (table === "" || patches.length === 0 || patches.length > 1024) {
+        throw dbError({ kind: "limit" }, "invalid row patch command admission");
+    }
+    let commands: Vec<Statement>= [];
+    for (const row of patches) {
+        if (row.key.names.length === 0 || row.key.names.length !== row.key.values.length) {
+            throw dbError({ kind: "invalid" }, "row mutation requires a complete key");
+        }
+        let predicates: Vec<Expr>= [];
+        for (const at of range(0, row.key.names.length)) {
+            if (row.key.values[at].kind === "null") {
+                throw dbError({ kind: "null" }, "row mutation key is NULL");
+            }
+            let column = expr("column");
+            column.table = table;
+            column.name = row.key.names[at];
+            let equality = expr("=");
+            equality.args = [column, lit(row.key.values[at])];
+            predicates.push(equality);
+        }
+        let predicate: Expression<bool> = { tree: predicates[0], codec: booleanCodec() };
+        for (const at of range(1, predicates.length)) {
+            predicate = andAlso(predicate, { tree: predicates[at], codec: booleanCodec() });
+        }
+        commands.push(update(table, row.patch, predicate));
+    }
+    return commands;
+}
+/** The values of the parameters of the query, encoded from INPUT. */
+export function Prepared.values<P, R>(self: Prepared<P, R>, input: P): Vec<Value> throws DbError {
+    if (self.outputs.length === 0) { throw mismatch(); }
+    const values = try self.encode(input);
+    try checkValues(self.parameters, values);
+    return values;
+}
+/** Checks that BATCH has the columns of SLOTS, of types that fill them; checkCell checks each value. */
+function checkShape(slots: Vec<Slot>, batch: Batch): bool throws DbError {
+    if (slots.length !== batch.cols.length || slots.length !== batch.types.length || batch.n < 0) {
+        throw mismatch();
+    }
+    for (const at of range(0, slots.length)) {
+        if (!fills(slots[at].ty, batch.types[at])) { throw mismatch(); }
+    }
+    return true;
+}
+function checkCell(slot: Slot, value: Value): bool throws DbError {
+    if (!accepts(slot, value)) {
+        throw dbError({ kind: "type_mismatch" }, `result value differs from field ${slot.name}`);
+    }
+    return true;
+}
+/** The rows of BATCH, decoded into records. Each value is read once, checked and decoded: a check of the whole batch first
+ * read every value twice, 3% of a comments page's CPU. */
+export function Prepared.records<P, R>(self: Prepared<P, R>, batch: Batch): Vec<R> throws DbError {
+    try checkShape(self.outputs, batch);
+    let records: Vec<R>= [];
+    for (const row of range(0, batch.n)) {
+        let values = Vec.withCapacity<Value>(batch.cols.length);
+        for (const col of range(0, batch.cols.length)) {
+            const value = cell(batch, col, row);
+            try checkCell(self.outputs[col], value);
+            values.push(value);
+        }
+        records.push(try self.decode(values));
+    }
+    return records;
+}
+/** The column NAME of TABLE, typed by CODEC. */
+export function field<T>(table: string, name: string, codec: Codec<T>): Expression<T> {
+    let tree = expr("column");
+    tree.table = table;
+    tree.name = name;
+    return Expression(tree, codec);
+}
+/** The parameter at INDEX (from 0), typed by CODEC. */
+export function parameter<T>(index: i64, codec: Codec<T>): Expression<T> {
+    let value = expr("param");
+    value.name = string(index + 1);
+    let tree = expr("cast");
+    tree.args = [value];
+    tree.ty = dialectOf("postgres").storageType(codec.slot.ty, 64);
+    return Expression(tree, codec);
+}
+/** The constant VALUE, encoded by CODEC. */
+export function constant<T>(codec: Codec<T>, value: T): Expression<T> throws DbError {
+    return Expression(lit(try codec.encode(value)), codec);
+}
+/** A = B. */
+export function equalTo<T>(a: Expression<T>, b: Expression<T>): Expression<bool> {
+    let tree = expr("=");
+    tree.args = [a.tree, b.tree];
+    return Expression(tree, booleanCodec());
+}
+/** A AND B. */
+export function andAlso(a: Expression<bool>, b: Expression<bool>): Expression<bool> {
+    let tree = expr("and");
+    tree.args = [a.tree, b.tree];
+    return { tree, codec: booleanCodec() };
+}
+/** SELECT from the table NAME, with no columns yet. */
+export function table(name: string): Select {
+    let tree = select();
+    let source = new From("table");
+    source.name = name;
+    tree.from = [source];
+    return tree;
+}
+/** TREE with PREDICATE added to its WHERE (AND). */
+export function where(tree: Select, predicate: Expression<bool>): Select {
+    let next = tree;
+    let combined = predicate;
+    for (const existing of next.where) { combined = andAlso({ tree: existing, codec: booleanCodec() }, combined); }
+    next.where = [combined.tree];
+    return next;
+}
+/** TREE with VALUE added to its columns as NAME. */
+export function projection<T>(tree: Select, name: string, value: Expression<T>): Select {
+    let next = tree;
+    next.items.push(Item(value.tree, name, "", false));
+    return next;
+}
+/** The statements of a SQL text (a DDL script, an admin upsert), or a syntax error. */
+export function statements(text: string): Vec<Statement> throws DbError {
+    const matched: Result<Vec<Statement>, string> = parse(text);
+    switch (matched.kind) {
+        case "ok": { const value = matched.value; return value; }
+        case "err": { const message = matched.error; throw syntaxError(message); }
+}}
+/** Conditions parsed once, by their text: a page asks the same few on each request, and parsing them was a quarter of a
+ * todo page's time (2026-11-04). Data.Db keeps one for its reads. */
+export type Conditions = Task.Cell<Vec<Parsed>>;
+/** A condition's text and its tree, its parameters still in it. */
+export type Parsed = { text: string; tree: Expr; };
+/** Empty Conditions. */
+export function conditions(): Conditions { return Task.cell<Vec<Parsed>>([]); }
+/** At most this many conditions are kept; more start the list again. */
+const CONDITIONS_MOST: i64 = 256;
+/** The condition TEXT (SQL over the columns of a table, its parameters $1.. given as VALUES) as a tree, its values in it:
+ * for conditions that a compiler writes as text (the `where` of a GHTML page, web/table.giz). KNOWN keeps each text's
+ * parse. A condition with a subquery is refused. */
+export function condition(known: Conditions, text: string, values: Vec<Value>): Expression<bool> throws DbError {
+    for (const p of known.load()) {
+        if (p.text === text) { return { tree: valuesIn(p.tree, values), codec: booleanCodec() }; }
+    }
+    const parsed = statements(`SELECT 1 WHERE ${text}`);
+    if (parsed.length !== 1 || parsed[0].query.length !== 1 || parsed[0].query[0].where.length !== 1) {
+        throw dbError({ kind: "invalid" }, "a condition is one expression");
+    }
+    const tree = parsed[0].query[0].where[0];
+    const out = valuesIn(tree, values);
+    let all = known.load();
+    if (all.length >= CONDITIONS_MOST) { all = []; }
+    all.push({ text, tree });
+    known.store(all);
+    return { tree: out, codec: booleanCodec() };
+}
+/** E with each parameter $N as the literal VALUES[N - 1]. */
+function valuesIn(e: Expr, values: Vec<Value>): Expr throws DbError {
+    if (e.query.length > 0) { throw dbError({ kind: "invalid" }, "a condition has no subquery"); }
+    if (e.op === "param") {
+        const matched = parseI64(e.name);
+        switch (matched.kind) {
+            case "ok": {
+                const n = matched.value;
+                if (n >= 1 && n <= values.length) { return lit(values[n - 1]); }
+                break;
+            }
+            case "invalid": { break; }
+            case "overflow": { break; }
+        }
+        throw dbError({ kind: "invalid" }, `a condition names a parameter it is not given: $${e.name}`);
+    }
+    let out = e;
+    for (const at of range(0, e.args.length)) { out.args[at] = valuesIn(e.args[at], values); }
+    for (const at of range(0, e.filter.length)) { out.filter[at] = valuesIn(e.filter[at], values); }
+    return out;
+}
+/** EXISTS (TREE): whether the query selects a row. `not` negates it. */
+export function exists(tree: Select): Expression<bool> {
+    let e = expr("exists");
+    e.query = [tree];
+    return { tree: e, codec: booleanCodec() };
+}
+/** (TREE) as a value: the one column of the one row that the query selects, as CODEC reads it. */
+export function scalar<T>(tree: Select, codec: Codec<T>): Expression<T> {
+    let e = expr("subquery");
+    e.query = [tree];
+    return Expression(e, codec);
+}
+/** The query TREE, whose values are in its tree, as a typed read of rows of the slots OUTPUTS (fetch it with `true`). */
+export function rows(tree: Select, outputs: Vec<Slot>): Prepared<bool, Vec<Value>> {
+    return Prepared(tree, [], outputs, (input: bool): Result<Vec<Value>, DbError> => {
+        return Result.ok([]);
+    }, (row: Vec<Value>): Result<Vec<Value>, DbError> => { return Result.ok(row); }, "");
+}
+/** The typed query of the SELECT TEXT with its PARAMETERS and OUTPUTS and the two conversions. It fails unless the text
+ * is one SELECT. */
+export function sql<P, R>(
+    text: string,
+    parameters: Vec<Slot>,
+    outputs: Vec<Slot>,
+    encode: (input: P) => Result<Vec<Value>, DbError> effects {fail},
+    decode: (row: Vec<Value>) => Result<R, DbError> effects {fail}
+): Prepared<P, R> throws DbError {
+    const parsed = try statements(text);
+    if (parsed.length !== 1 || parsed[0].op !== "select" || parsed[0].query.length !== 1) {
+        throw dbError(ErrorKind.invalid(), "typed SQL must contain exactly one SELECT");
+    }
+    return Prepared(parsed[0].query[0], parameters, outputs, encode, decode, text);
+}
+/** INSERT of ROWS into the columns NAMES of TABLE. */
+export function insert(table: string, names: Vec<string>, rows: Vec<Vec<Value>>): Statement throws DbError {
+    let command = statement("insert");
+    command.table = table;
+    command.columns = names;
+    for (const row of rows) {
+        if (row.length !== names.length) { throw mismatch(); }
+        let values: Vec<Expr>= [];
+        for (const value of row) { values.push(lit(value)); }
+        command.rows.push(values);
+    }
+    return command;
+}
+/** UPDATE of TABLE that sets the fields of PATCH where PREDICATE holds. */
+export function update(table: string, patch: Patch, predicate: Expression<bool>): Statement throws DbError {
+    if (patch.names.length !== patch.values.length || patch.names.length === 0) { throw mismatch(); }
+    let command = statement("update");
+    command.table = table;
+    command.where = [predicate.tree];
+    for (const i of range(0, patch.names.length)) {
+        for (const before of range(0, i)) {
+            if (patch.names[before] === patch.names[i]) {
+                throw dbError({ kind: "invalid" }, "duplicate patch field");
+            }
+        }
+        command.sets.push({columns: [patch.names[i]], value: lit(patch.values[i])});
+    }
+    return command;
+}
+/** DELETE from TABLE where PREDICATE holds. */
+export function remove(table: string, predicate: Expression<bool>): Statement {
+    let command = statement("delete");
+    command.table = table;
+    command.where = [predicate.tree];
+    return command;
+}
+/** INSERT of ROWS into TABLE that, on a conflict on KEYS, sets the fields of PATCH. */
+export function upsert(
+    table: string, names: Vec<string>, rows: Vec<Vec<Value>>, keys: Vec<string>, patch: Patch
+): Statement throws DbError {
+    let command = insert(table, names, rows);
+    if (keys.length === 0 || patch.names.length !== patch.values.length) { throw mismatch(); }
+    let sets: Vec<Assign>= [];
+    for (const i of range(0, patch.names.length)) {
+        sets.push({columns: [patch.names[i]], value: lit(patch.values[i])});
+    }
+    command.conflict.push({columns: keys, action: "update", sets: sets, where: [], predicate: "", text: ""});
+    return command;
+}
+function comparison<T>(op: string, a: Expression<T>, b: Expression<T>): Expression<bool> {
+    let tree = expr(op);
+    tree.args = [a.tree, b.tree];
+    return Expression(tree, booleanCodec());
+}
+/** A < B. */
+export function lessThan<T>(a: Expression<T>, b: Expression<T>): Expression<bool> { return comparison("<", a, b); }
+/** A <= B. */
+export function atMost<T>(a: Expression<T>, b: Expression<T>): Expression<bool> { return comparison("<=", a, b); }
+/** A > B. */
+export function greaterThan<T>(a: Expression<T>, b: Expression<T>): Expression<bool> { return comparison(">", a, b); }
+/** A >= B. */
+export function atLeast<T>(a: Expression<T>, b: Expression<T>): Expression<bool> { return comparison(">=", a, b); }
+/** A <> B. */
+export function notEqual<T>(a: Expression<T>, b: Expression<T>): Expression<bool> { return comparison("<>", a, b); }
+/** VALUE IS NULL. */
+export function isNull<T>(value: Expression<T>): Expression<bool> {
+    let tree = expr("isnull");
+    tree.args = [value.tree];
+    return Expression(tree, booleanCodec());
+}
+/** VALUE IS NOT NULL. */
+export function isNotNull<T>(value: Expression<T>): Expression<bool> {
+    let tree = isNull(value).tree;
+    tree.negated = true;
+    return Expression(tree, booleanCodec());
+}
+/** List entries are typed parameter expressions. An empty list is always false. */
+export function inList<T>(value: Expression<T>, parameters: Vec<Expression<T>>): Expression<bool> {
+    if (parameters.length === 0) { return Expression(lit(Value.boolean(false)), booleanCodec()); }
+    let tree = expr("in");
+    tree.args = [value.tree];
+    for (const entry of parameters) { tree.args.push(entry.tree); }
+    return Expression(tree, booleanCodec());
+}
+/** TEXT as a LIKE pattern that matches it only: the escape character before the LIKE metacharacters. */
+function escaped(text: string): string {
+    return text.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+function likeOf<T>(value: Expression<T>, pattern: string): Expression<bool> {
+    let tree = expr("like");
+    tree.args = [value.tree, lit(Value.text(pattern)), lit(Value.text("\\"))];
+    return Expression(tree, booleanCodec());
+}
+/** VALUE starts with TEXT. */
+export function prefix<T>(value: Expression<T>, text: string): Expression<bool> {
+    return likeOf(value, `${escaped(text)}%`);
+}
+/** VALUE holds TEXT. */
+export function contains<T>(value: Expression<T>, text: string): Expression<bool> {
+    return likeOf(value, `%${escaped(text)}%`);
+}
+/** The constant V, typed by its own type. */
+export function value(v: Value): Expression<Value> {
+    return { tree: lit(v), codec: valueCodec({ name: "", ty: v.declared(), nullable: v.kind === "null" }) };
+}
+/** LOWER(VALUE): a text in lower case (ASCII letters in SQLite). */
+export function lower<T>(value: Expression<T>): Expression<T> {
+    let tree = expr("call");
+    tree.name = "lower";
+    tree.args = [value.tree];
+    return Expression(tree, value.codec);
+}
+/** The text columns VALUES, each with a full-text index (Model.Search), hold WORDS (GizDB's BM25 match). Several columns
+ * score as one (BM25F: each index's weight times its column's score). TYPEAHEAD also takes the last word as a prefix,
+ * typos, Hangul initials and the other keyboard layout: what a search box finds as people type. */
+export function matches<T>(values: Vec<Expression<T>>, words: string, typeahead: bool = false): Expression<bool> {
+    let tree = expr("call");
+    tree.name = "match";
+    tree.args = values.map(v => v.tree);
+    tree.args.push(lit(Value.text(words)));
+    if (typeahead) { tree.args.push(lit(Value.text("typeahead"))); }
+    return Expression(tree, booleanCodec());
+}
+/** The BM25 score of the row for the `matches` of its query: order by it, descending, for the best first. */
+export function score(): Expression<f64> {
+    let tree = expr("call");
+    tree.name = "score";
+    return { tree, codec: floatCodec() };
+}
+/** A OR B. */
+export function orElse(a: Expression<bool>, b: Expression<bool>): Expression<bool> {
+    let tree = expr("or");
+    tree.args = [a.tree, b.tree];
+    return { tree, codec: booleanCodec() };
+}
+/** NOT VALUE. */
+export function not(value: Expression<bool>): Expression<bool> {
+    let tree = expr("not");
+    tree.args = [value.tree];
+    return { tree, codec: booleanCodec() };
+}
+/** TREE ordered by VALUE after its earlier keys, in the given direction and null order. */
+export function orderBy<T>(tree: Select, value: Expression<T>, descending: bool, nullsFirst: bool): Select {
+    let next = tree;
+    let nulls = 0;
+    if (nullsFirst) { nulls = 1; }
+    next.orderBy.push(Order(value.tree, descending, nulls));
+    return next;
+}
+/** TREE with LIMIT N. It fails when N is negative. */
+export function limit(tree: Select, n: i64): Select throws DbError {
+    if (n < 0) { throw dbError({ kind: "invalid" }, "negative query limit"); }
+    let next = tree;
+    next.limit = [lit({ kind: "int", v: n })];
+    return next;
+}
+
+/** Joins require declared columns of different tables with equal storage types. */
+function equalityJoin<L, R>(left: Expression<L>, right: Expression<R>, kind: string): Result<Select, DbError> {
+    if (
+        left.tree.op !== "column"
+            || right.tree.op !== "column"
+            || left.tree.table === ""
+            || right.tree.table === ""
+            || left.tree.table === right.tree.table
+            || !left.codec.slot.ty.same(right.codec.slot.ty)
+    ) {
+        return Result.err(
+            dbError(ErrorKind.invalid(), "join requires two declared fields of equal type from different tables")
+        );
+    }
+    let source = table(left.tree.table).from[0];
+    source.kind = "join";
+    source.name = "";
+    source.join = kind;
+    source.left = table(left.tree.table).from;
+    source.right = table(right.tree.table).from;
+    let on = expr("=");
+    on.args = [left.tree, right.tree];
+    source.on = [on];
+    let tree = select();
+    tree.from = [source];
+    return Result.ok(tree);
+}
+/** The inner join of the tables of LEFT and RIGHT on LEFT = RIGHT. */
+export function innerJoin<L, R>(left: Expression<L>, right: Expression<R>): Select throws DbError {
+    return equalityJoin(left, right, "inner");
+}
+/** Project right-hand fields with optionalCodec: unmatched children are NULL. */
+export function leftJoin<L, R>(left: Expression<L>, right: Expression<R>): Select throws DbError {
+    return equalityJoin(left, right, "left");
+}
+
+function aggregateExpression<T, I>(
+    name: string, value: Expression<I>, codec: Codec<T>
+): Result<Expression<Option<T>>, DbError> {
+    if (codec.slot.nullable || !codec.slot.ty.same(value.codec.slot.ty)) { return Result.err(mismatch()); }
+    let tree = expr("call");
+    tree.name = name;
+    tree.args = [value.tree];
+    return Result.ok(Expression(tree, optionalCodec(codec)));
+}
+/** COUNT(VALUE): the rows where VALUE is not NULL. */
+export function count<T>(value: Expression<T>): Expression<i64> {
+    let tree = expr("call");
+    tree.name = "count";
+    tree.args = [value.tree];
+    return Expression(tree, integerCodec());
+}
+/** COUNT(*): the rows. */
+export function countAll(): Expression<i64> {
+    let tree = expr("call");
+    tree.name = "count";
+    tree.star = true;
+    return { tree, codec: integerCodec() };
+}
+/** The output codec excludes NULL; the aggregate adds Option for empty groups. */
+export function sum<T, I>(value: Expression<I>, codec: Codec<T>): Expression<Option<T>> throws DbError {
+    if (
+        value.codec.slot.ty.kind !== "int"
+            && value.codec.slot.ty.kind !== "float"
+            && value.codec.slot.ty.kind !== "decimal"
+    ) {
+        throw mismatch();
+    }
+    return aggregateExpression("sum", value, codec);
+}
+/** MIN(VALUE), read by CODEC; none on no rows. */
+export function min<T, I>(value: Expression<I>, codec: Codec<T>): Expression<Option<T>> throws DbError {
+    return aggregateExpression("min", value, codec);
+}
+/** MAX(VALUE), read by CODEC; none on no rows. */
+export function max<T, I>(value: Expression<I>, codec: Codec<T>): Expression<Option<T>> throws DbError {
+    return aggregateExpression("max", value, codec);
+}
+/** AVG of an integer is an exact numeric in the PostgreSQL dialect, so the argument is cast to float and the average is a float in every dialect. Decimal averages need an exact engine type. */
+export function avg<T>(value: Expression<T>): Expression<Option<f64>> throws DbError {
+    if (value.codec.slot.ty.kind === "decimal") {
+        throw dbError(ErrorKind.unsupported(), "exact decimal AVG is not supported by the engine");
+    }
+    if (value.codec.slot.ty.kind !== "int" && value.codec.slot.ty.kind !== "float") { throw mismatch(); }
+    let wide = expr("cast");
+    wide.args = [value.tree];
+    wide.ty = dialectOf("postgres").storageType(Type.float(), 64);
+    let tree = expr("call");
+    tree.name = "avg";
+    tree.args = [wide];
+    return Expression(tree, optionalCodec(floatCodec()));
+}
+/** TREE grouped by VALUE after its earlier keys. */
+export function groupBy<T>(tree: Select, value: Expression<T>): Select {
+    let next = tree;
+    next.groupBy.push(value.tree);
+    return next;
+}
+/** TREE with PREDICATE added to its HAVING (AND). */
+export function having(tree: Select, predicate: Expression<bool>): Select {
+    let next = tree;
+    let combined = predicate;
+    for (const existing of next.having) { combined = andAlso({ tree: existing, codec: booleanCodec() }, combined); }
+    next.having = [combined.tree];
+    return next;
+}
+
+/** Collect through the existing source cursor. Close it on decode or poll failure. */
+export function Prepared.fetch<P, R>(self: Prepared<P, R>, source: Source, input: P): Vec<R> throws DbError {
+    return self.fetchBounded(source, input, I64_MAX);
+}
+/** Collect typed rows with a strict maximum; close the cursor on limit failure. */
+export function Prepared.fetchBounded<P, R>(
+    self: Prepared<P, R>, source: Source, input: P, maxRows: i64
+): Vec<R> throws DbError {
+    if (maxRows <= 0) { throw dbError(ErrorKind.limit(), "typed query row budget is exhausted"); }
+    let credit = 262144;
+    while (true) {
+        const cursor = try source.query(self, input, 1000, credit);
+        let rows: Vec<R>= [];
+        let failure = Option.none<DbError>();
+        let done = false;
+        let wider = 0;
+        while (!done && !failure.isSome() && wider === 0) {
+            match (cursor.poll(1000, credit)) {
+                Result.err(error) => { failure = Option.some(error); }
+                Result.ok(status) => { match (status) {
+                    FinitePoll.batch(batch) => {
+                        match (self.records(batch)) {
+                            Result.err(error) => { failure = Option.some(error); }
+                            Result.ok(records) => {
+                                for (const record of records) {
+                                    if (rows.length >= maxRows) {
+                                        failure = Option.some(
+                                            dbError(ErrorKind.limit(), "typed query row budget exceeded")
+                                        );
+                                        break;
+                                    }
+                                    rows.push(record);
+                                }
+                            }
+                        }
+                    }
+                    FinitePoll.done() => { done = true; } FinitePoll.yield() => {}
+                    FinitePoll.blocked(r, b) => {
+                        if (b <= credit) {
+                            failure = Option.some(
+                                dbError(ErrorKind.limit(), "typed result exceeds cursor delivery credit")
+                            );
+                        } else {
+                            wider = b;
+                        }
+                    }
+                }}
+            }
+        }
+        const closed = cursor.dispose();
+        if (wider > 0 && !failure.isSome()) { credit = wider; continue; }
+        if (failure.isSome()) { throw failure!; }
+        try closed;
+        return rows;
+    }
+}
+/** Bounded read-only fan-out of one typed query across compatible sources.
+ * Results are concatenated in source order, not globally sorted, joined or aggregated.
+ * Each source reads independently; there is no global snapshot or ACID transaction. */
+export function Prepared.fetchAcross<P, R>(
+    self: Prepared<P, R>, sources: Vec<Source>, input: P, maxRows: i64
+): Vec<R> throws DbError {
+    if (maxRows <= 0 || maxRows > 1000000) {
+        return Result.err(dbError(ErrorKind.limit(), "federated read needs a row budget from 1 to 1000000"));
+    }
+    try federated(sources, false, false);
+    let out: Vec<R> = [];
+    for (const source of sources) {
+        // Ask for one extra record to detect a truncated federation, including
+        // the case where a later source has rows after the budget was filled.
+        const available = maxRows - out.length;
+        const rows = try self.fetchBounded(source, input, available + 1);
+        if (rows.length > available) {
+            return Result.err(dbError(ErrorKind.limit(), "federated read row budget exceeded"));
+        }
+        for (const record of rows) { out.push(record); }
+    }
+    return Result.ok(out);
+}
+/** One key of keyset paging: its expression, slot and direction. */
+export type KeyField = {tree: Expr; slot: Slot; descending: bool;};
+/** VALUE as a key of keyset paging, in the given direction. */
+export function keyField<T>(value: Expression<T>, descending: bool): KeyField {
+    return KeyField(value.tree, value.codec.slot, descending);
+}
+/** A page of rows and the key values after its last row, or none when it is the last page. */
+export type Page<R>= {rows: Vec<R>; next: Option<Vec<Value>>;};
+/** One lowering point for lexicographic comparison. Keys must be non-null;
+ * the complete tuple must uniquely order the rows. No OFFSET is admitted. */
+function keyset(tree: Select, fields: Vec<KeyField>, after: Option<Vec<Value>>, size: i64): Select throws DbError {
+    if (
+        fields.length === 0
+            || size < 1
+            || size >= I64_MAX
+            || tree.offset.length > 0
+            || tree.limit.length > 0
+            || tree.distinct
+            || tree.distinctOn.length > 0
+            || tree.groupBy.length > 0
+            || tree.having.length > 0
+            || tree.setOp !== ""
+    ) {
+        throw dbError({ kind: "invalid" }, "keyset needs nonempty keys, a positive size and an unbounded row query");
+    }
+    let next = tree; let slots: Vec<Slot>= []; let orders: Vec<Order>= [];
+    for (const at of range(0, fields.length)) {
+        const key = fields[at];
+        if (key.tree.op !== "column" || key.slot.nullable || key.descending !== fields[0].descending) {
+            throw dbError({ kind: "invalid" }, "keyset fields must be non-null columns in one direction");
+        }
+        for (const before of range(0, at)) {
+            if (key.tree === fields[before].tree) {
+                throw dbError({ kind: "invalid" }, "duplicate keyset field");
+            }
+        }
+        slots.push(key.slot); orders.push({ expr: key.tree, desc: key.descending, nulls: -1 });
+    }
+    if (next.orderBy.length > 0) {
+        if (next.orderBy.length !== orders.length) {
+            throw dbError({ kind: "invalid" }, "keyset ORDER BY differs from keys");
+        }
+        for (const at of range(0, orders.length)) {
+            if (next.orderBy[at].expr !== orders[at].expr || next.orderBy[at].desc !== orders[at].desc) {
+                throw dbError({ kind: "invalid" }, "keyset ORDER BY differs from keys");
+            }
+        }
+    }
+    next.orderBy = orders;
+    if (after !== undefined) {
+        const values = after;
+        checkValues(slots, values);
+        let alternatives = expr("lit");
+        alternatives.value = { kind: "boolean", v: false };
+        let equalPrefix = lit({ kind: "boolean", v: true });
+        for (const at of range(0, fields.length)) {
+            let op = ">";
+            if (fields[at].descending) { op = "<"; }
+            let strict = expr(op);
+            strict.args = [fields[at].tree, lit(values[at])];
+            let term = expr("and");
+            term.args = [equalPrefix, strict];
+            let disjunction = expr("or");
+            disjunction.args = [alternatives, term];
+            alternatives = disjunction;
+            let equality = expr("=");
+            equality.args = [fields[at].tree, lit(values[at])];
+            let conjunction = expr("and");
+            conjunction.args = [equalPrefix, equality];
+            equalPrefix = conjunction;
+        }
+        next = where(next, { tree: alternatives, codec: booleanCodec() });
+    }
+    return limit(next, size + 1);
+}
+function rawQuery(tree: Select, parameters: Vec<Slot>, outputs: Vec<Slot>): Prepared<Vec<Value>, Vec<Value>> {
+    return Prepared(tree, parameters, outputs, (input: Vec<Value>): Result<Vec<Value>, DbError> => {
+        return Result.ok(input);
+    }, (row: Vec<Value>): Result<Vec<Value>, DbError> => {
+        return Result.ok(row);
+    }, "");
+}
+/** Hidden cursor projections permit keys that are absent from the public result. */
+export function page<P, R>(
+    source: Source, query: Prepared<P, R>, input: P, keyFields: Vec<KeyField>, after: Option<Vec<Value>>, size: i64
+): Page<R> throws DbError {
+    let tree = try keyset(query.tree, keyFields, after, size); let outputs = query.outputs;
+    for (const at of range(0, keyFields.length)) {
+        const name = "__dal_cursor_" + string(at);
+        for (const item of tree.items) {
+            if (item.alias === name) {
+                throw dbError(ErrorKind.invalid(), "reserved cursor projection name");
+            }
+        }
+        tree.items.push(Item(keyFields[at].tree, name, "", false));
+        let slot = keyFields[at].slot;
+        slot.name = name;
+        outputs.push(slot);
+    }
+    const records = try rawQuery(tree, query.parameters, outputs).fetch(source, try query.values(input));
+    let rows: Vec<R>= [];
+    let next = Option.none<Vec<Value>>();
+    for (const at of range(0, records.length)) {
+        if (at >= size) { break; }
+        rows.push(try query.decode(records[at].slice(0, query.outputs.length)));
+    }
+    if (records.length > size) { next = Option.some(records[size - 1].slice(query.outputs.length, outputs.length)); }
+    return Page(rows, next);
+}
+/** The most parents of one IN query of include. */
+export const INCLUDE_CHUNK: i64 = 1000;
+/** How children belong to parents: the child query, the child and parent keys, and the key of a parent record. */
+export type Relation<P, C, K>= {
+    children: Prepared<bool, C>;
+    foreignKey: Expression<K>;
+    parentKey: Expression<K>;
+    key: (parent: P) => K effects {fail};
+};
+/** A parent and its children. */
+export type Included<P, C>= {parent: P; children: Vec<C>;};
+function relationIdentity(value: Value): bytes throws DbError {
+    try {
+        const encoded = encodeTupleBounded([value], 262144);
+        return encoded;
+    } catch (message) {
+        throw dbError({ kind: "limit" }, message);
+}}
+/** One IN query per parent chunk. Group once, then emit in parent order.
+ * The child query declares its table and projection and has no parameters. */
+export function include<P, C, K>(
+    source: Source, parents: Vec<P>, relation: Relation<P, C, K>
+): Vec<Included<P, C>> throws DbError {
+    const child = relation.children; const fk = relation.foreignKey; const pk = relation.parentKey;
+    if (
+        fk.tree.op !== "column"
+            || pk.tree.op !== "column"
+            || fk.tree.table === ""
+            || pk.tree.table === ""
+            || pk.codec.slot.nullable
+            || !fk.codec.slot.ty.same(pk.codec.slot.ty)
+            || child.parameters.length !== 0
+            || child.tree.from.length !== 1
+            || child.tree.from[0].kind !== "table"
+            || child.tree.from[0].name !== fk.tree.table
+            || child.tree.limit.length > 0
+            || child.tree.offset.length > 0
+            || child.tree.groupBy.length > 0
+            || child.tree.having.length > 0
+            || child.tree.distinct
+            || child.tree.distinctOn.length > 0
+            || child.tree.setOp !== ""
+    ) {
+        throw
+        dbError(ErrorKind.invalid(), "include requires a declared relation and an unbounded child row query")
+        ;
+    }
+    try child.values(true);
+    let keys: Vec<Value>= [];
+    let identities: Vec<bytes>= [];
+    for (const parent of parents) {
+        const value = try pk.codec.encode(relation.key(parent));
+        if (!accepts(pk.codec.slot, value)) { throw mismatch(); }
+        keys.push(value);
+        identities.push(try relationIdentity(value));
+    }
+    let output: Vec<Included<P, C>>= []; let start = 0;
+    while (start < parents.length) {
+        let end = start + INCLUDE_CHUNK;
+        if (end > parents.length) { end = parents.length; }
+        let slots: Vec<Slot>= [];
+        let values: Vec<Value>= [];
+        let parameters: Vec<Expression<K>>= [];
+        for (const at of range(start, end)) {
+            let slot = pk.codec.slot;
+            slot.name = "key" + string(at - start);
+            slots.push(slot);
+            values.push(keys[at]);
+            parameters.push(parameter(at - start, fk.codec));
+        }
+        let tree = where(child.tree, inList(fk, parameters));
+        const name = "__dal_foreign_key";
+        for (const item of tree.items) {
+            if (item.alias === name) {
+                throw dbError(ErrorKind.invalid(), "reserved include projection name");
+            }
+        }
+        tree.items.push(Item(fk.tree, name, "", false));
+        let outputs = child.outputs;
+        let slot = fk.codec.slot;
+        slot.name = name;
+        outputs.push(slot);
+        const rows = try rawQuery(tree, slots, outputs).fetch(source, values); let groups = newMap<bytes, Vec<C>>();
+        for (const row of rows) {
+            const identity = try relationIdentity(row[child.outputs.length]);
+            const record = try child.decode(row.slice(0, child.outputs.length));
+            let group: Vec<C>= [];
+            if (groups.get(identity).isSome()) { group = groups.get(identity)!; }
+            group.push(record);
+            groups.set(identity, group);
+        }
+        for (const at of range(start, end)) {
+            let children: Vec<C>= [];
+            if (groups.get(identities[at]).isSome()) { children = groups.get(identities[at])!; }
+            output.push(Included(parents[at], children));
+        }
+        start = end;
+    }
+    return output;
+}
+
+/** The native commands that make a checked table when it is not there: CREATE TABLE IF NOT EXISTS with the key,
+ * unique, foreign key and check constraints, then CREATE INDEX IF NOT EXISTS for each index. No SQL text is parsed. */
+export function defineCommands(table: Schema.Table): Vec<Statement> throws DbError {
+    const invalid = (message: string): DbError => {
+        return dbError({ kind: "query", cause: { kind: "invalid_definition" } }, message);
+    };
+    try { Schema.plan(table, undefined, Schema.options()); } catch (message) { throw invalid(message); }
+    let create = statement("create_table"); create.table = table.name; create.ifNotExists = true;
+    for (const c of table.columns) {
+        let named: Vec<string>= [];
+        if (!c.nullable) { named.push("n:"); }
+        create.specs.push(
+            {
+                name: c.name,
+                declared: c.definition,
+                nullable: c.nullable,
+                primary: false,
+                unique: false,
+                auto: false,
+                default: c.default
+                    ?? "",
+                check: "",
+                references: "",
+                named
+            }
+        );
+    }
+    if (table.key.length > 0) { create.constraints.push({ kind: "primary", name: "", columns: table.key, text: "" }); }
+    for (const u of table.uniques) {
+        create.constraints.push({ kind: "unique", name: u.name, columns: u.columns, text: "" });
+    }
+    // A foreign key's text is the parser's: target table, its columns, ON DELETE and ON UPDATE, separated by U+0002.
+    for (const r of table.references) {
+        let action = "restrict";
+        switch (r.onDelete.kind) {
+            case "restrict": { break; }
+            case "cascade": { action = "cascade"; break; }
+            case "setNull": { action = "set null"; break; }
+        }
+        create.constraints.push(
+            {
+                kind: "foreign",
+                name: r.name,
+                columns: r.columns,
+                text: `${r.table}\u0002${r.targets.join(",")}\u0002${action}\u0002no action`
+            }
+        );
+    }
+    for (const c of table.checks) {
+        create.constraints.push({ kind: "check", name: c.name, columns: [], text: c.sql });
+    }
+    let out = [create];
+    for (const x of table.indexes) {
+        let index = statement("create_index");
+        index.name = x.name;
+        index.table = table.name;
+        index.columns = x.columns;
+        index.method = x.method;
+        for (const c of x.columns) { index.descending.push(false); }
+        index.ifNotExists = true;
+        out.push(index);
+    }
+    return out;
+}
+/** The rows of `query` from the source as a cursor of at most `rows` rows and `bytes` bytes a page; its columns must be the query's outputs. */
+export function Source.query<P, R>(
+    self: Source, q: Prepared<P, R>, input: P, rows: i64, bytes: i64
+): Cursor throws DbError {
+    const request = Request(q.tree, q.parameters, try q.values(input), q.outputs, rows, bytes, q.sql);
+    try self.request(request, Requirement(false, false, false, false));
+    const cursor = try self.prepare(request);
+    let names: Vec<string>= [];
+    let types: Vec<Type>= [];
+    for (const slot of cursor.slots) { names.push(slot.name); types.push(slot.ty); }
+    const checked: Result<bool, DbError> = checkColumns(q.outputs, names, types);
+    if (!checked.isOk()) {
+        try { cursor.dispose(); } catch {}
+        match (checked) { Result.err(error) => { return Result.err(error); } Result.ok(ok) => {} }
+    }
+    return cursor;
+}

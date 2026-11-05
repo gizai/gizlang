@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Node leaf of the live sys module (sdk/core/sys/live.giz). `giz live` is the giz runtime's hot reload, so outside a live
+// The Node leaf of the live sys module (sdk/sys/live.giz). `giz live` is the giz runtime's hot reload, so outside a live
 // host the natives answer what the module documents for that case: generation 0, no rejected generation, no build error.
 // changed() waits for a revision a plain Node run never has (its revision is 0): it returns at once when SEEN is not 0 or
 // MILLISECONDS is 0, after MILLISECONDS otherwise, and never when negative (no limit: the task parks).

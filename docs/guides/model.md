@@ -16,16 +16,16 @@ For GizDB engine SQL and its server, use [GizDB](data.md).
 You need:
 
 - The Gizlang toolchain. Refer to the [installation guide](../quickstart.md).
-- Model annotations are in `gizdb/model`. For the DAL and drivers, see [Data access](data-access.md).
+- Model annotations are in `gizmodel/model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model
 
-A model is a record type. Annotations from `gizdb/model` give its table, key, indexes,
+A model is a record type. Annotations from `gizmodel/model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
-import * as Model from "gizdb/model";
+import * as Model from "gizmodel/model";
 import {Dec} from "gizdb";
 
 /** An order of a customer. */
@@ -71,9 +71,9 @@ It is `examples/cli/orders.giz`, and a test checks its output.
 // A model without a web app: one record type is the table, the form check, the stored row and the JSON.
 // The program reads the type while it runs (`Model.shape`, `Memory.describe`), so no file is generated.
 // Run: giz examples/cli/orders.giz
-import * as Model from "gizdb/model";
+import * as Model from "gizmodel/model";
 import * as Memory from "gizlang/memory";
-import {dialectOf} from "gizdb/sql/types/dialect";
+import {dialectOf} from "gizmodel/sql/types/dialect";
 
 /** An order of a customer. */
 @Model.Table("orders") @Model.Submit("Save")
@@ -138,7 +138,7 @@ An action is a function of the app's context and an input record. It gives a rec
 registry is a function in your code, and the web layer, the agent tools and the tests read the same list:
 
 ```typescript gizlang
-import * as Model from "gizdb/model";
+import * as Model from "gizmodel/model";
 
 export type Session = { actor: string; };
 type Rename = { id: i64; name: string; };
@@ -194,7 +194,7 @@ To copy data from StarRocks, use `gizdb migrate copy`, `verify` and `compare`. T
 
 ## Control access
 
-The Policy (`gizdb/policy`) keeps grants on records and the ancestry of records in two
+The Policy (`gizmodel/policy`) keeps grants on records and the ancestry of records in two
 tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
@@ -211,7 +211,7 @@ grant, its person's grant and its ceiling.
 
 ### Judge rows and fields with the Model
 
-The Gate (`db/gate.giz`, used through `Data.as`) applies the Policy to the rows of a Shape, so a page, an API
+The Gate (`model/gate.giz`, used through `Data.as`) applies the Policy to the rows of a Shape, so a page, an API
 call, an agent's tool and a job that use one `Data.Scoped` are judged by one function. A table is the record
 `SPACE/table/NAME`; a row is `SPACE/NAME/KEY` below it, or below the row that its `@Model.Within` field names. A key
 of a judged Shape is a required text or integer. Any text is a key ("user:1", a URL): a part of other characters than
@@ -254,10 +254,10 @@ for how the DAL delivers committed changes.
 
 | Module | Owns |
 | --- | --- |
-| `gizdb/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
-| `gizdb/policy` | Grants, ancestry, roles and record-level access decisions |
-| `gizdb/gate` | Enforces row and field policy on scoped model operations |
-| `gizdb/schema` | Checked schema changes before migrations |
+| `gizmodel/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
+| `gizmodel/policy` | Grants, ancestry, roles and record-level access decisions |
+| `gizmodel/gate` | Enforces row and field policy on scoped model operations |
+| `gizmodel/schema` | Checked schema changes before migrations |
 | `gizdb/migrate` | Bounded and resumable migration steps for a Model |
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,

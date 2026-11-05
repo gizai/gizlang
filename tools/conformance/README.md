@@ -148,7 +148,7 @@ A sharded run and the same run unsharded give the same result files (checked wit
 
 ## SQL
 
-`sql.giz` measures GizDB as a SQL database over the PostgreSQL wire protocol (`gizlang/postgres`).
+`sql.giz` measures GizDB as a SQL database over the PostgreSQL wire protocol (`gizlang/sql/postgres`).
 
 | Part | Case | Pass |
 | --- | --- | --- |

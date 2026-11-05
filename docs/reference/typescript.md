@@ -357,7 +357,7 @@ overflow, a bad index) is wrong, and Node may give another value there.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
 name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `gizweb`,
-`gizdb/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
+`gizmodel/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
 `"imports"`: giz takes its `"gizlang"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
 differs by host and the rest is one source (`"#leaf": { "gizlang": "./leaf.giz", "default": "./leaf.js" }`).
 `export { f } from "./lib.ts"` and `export type { T } from "./lib.ts"` re-export, and `match`, `mut` and `effects` are
