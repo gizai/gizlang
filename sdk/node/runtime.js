@@ -8,6 +8,8 @@
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+// string(bytes) takes only well-formed UTF-8 (R003), as on the native target.
+const strict = new TextDecoder("utf-8", { fatal: true });
 
 /** A fault (language.md: Faults): what a Gizlang program stops with, as RangeError. CODE is its R code ("R003"). */
 export class Fault extends RangeError {
@@ -27,7 +29,7 @@ export function kind(option) { return option === undefined ? "none" : "some"; }
 export function unwrap(option) { return value(option); }
 
 // Result: an Ok or an Err, each with `kind` as a Gizlang union case has; generated methods go on Result's prototype.
-export class Result {}
+export class Result { static $record = true; }
 class Ok extends Result { constructor(v) { super(); this.kind = "ok"; this.value = v; } }
 class Err extends Result { constructor(e) { super(); this.kind = "err"; this.error = e; } }
 export function ok(v) { return new Ok(v); }
@@ -43,6 +45,18 @@ export function attempt(f) {
         return ok(made);
     } catch (e) { return errorOf(e); }
 }
+/** The Result of an interface method's call F (projection.giz): what an implementation returns that is a Result, or a
+ * throwing implementation's value or error. */
+export function result(f) {
+    const made = (m) => m instanceof Result ? m : ok(m);
+    try {
+        const r = f();
+        if (r instanceof Promise) { return r.then(made, errorOf); }
+        return made(r);
+    } catch (e) { return errorOf(e); }
+}
+/** Function F that throws as a value whose calls give its Result (projection.giz: `return open` as a Result's maker). */
+export function raw(f) { return (...args) => attempt(() => f(...args)); }
 const ABSENT = Symbol("absent");
 class Early { constructor(result) { this.result = result; } }
 /** `try o` of an Option: its value, or the enclosing function returns undefined (absent). */
@@ -51,6 +65,9 @@ export function tryOption(option) { if (option === undefined) { throw ABSENT; } 
 export function tryResult(result) { if (result.kind === "err") { throw new Early(result); } return result.value; }
 /** `try r` of a Result in a function that throws, and its returned Result: the value, or a throw of the error. */
 export function unwrapResult(result) { if (result.kind === "err") { throw result.error; } return result.value; }
+/** `try x` of a union of the program's own: x's FIELD when x is the first case KIND, else the function returns x
+ * (early), as the case of the same name of its own union. */
+export function tryCase(x, kind, field) { if (x.kind !== kind) { throw new Early(x); } return field === "" ? undefined : x[field]; }
 export function absent(e) { if (e === ABSENT) { return undefined; } throw e; }
 export function early(e) { if (e instanceof Early) { return e.result; } return errorOf(e); }
 
@@ -58,14 +75,22 @@ export function early(e) { if (e instanceof Early) { return e.result; } return e
 // past 2^53 is not exact as a number, and a checked one faults R003.
 function small(a) { return a >= -0x80000000 && a <= 0x7fffffff; }
 function exact(r) { if (!Number.isSafeInteger(r)) { fault("R003", "integer overflow"); } return r; }
+/** The fault of an i64 sum past 2^53 (projection.giz scriptBinary checks the range inline). */
+export function overflow() { fault("R003", "integer overflow"); }
+/** X stored into a cell of BITS (i8..i32, u8..u32): it must fit, as on the native target (projection.giz narrowOpen). */
+export function narrow(x, bits, signed) {
+    const least = signed ? -(2 ** (bits - 1)) : 0; const most = signed ? 2 ** (bits - 1) - 1 : 2 ** bits - 1;
+    if (x < least || x > most) { fault("R003", "integer overflow"); }
+    return x;
+}
 function wide(r) { return Number(BigInt.asIntN(64, r)); }
 export function and(a, b) { return small(a) && small(b) ? a & b : wide(BigInt(a) & BigInt(b)); }
 export function or(a, b) { return small(a) && small(b) ? a | b : wide(BigInt(a) | BigInt(b)); }
 export function xor(a, b) { return small(a) && small(b) ? a ^ b : wide(BigInt(a) ^ BigInt(b)); }
 export function not(a) { return -a - 1; }
-export function shl(a, n) { return exact(wide(BigInt(a) << BigInt(n & 63))); }
-export function shr(a, n) { return wide(BigInt(a) >> BigInt(n & 63)); }
-export function ushr(a, n) { return Number(BigInt.asUintN(64, BigInt(a)) >> BigInt(n & 63)); }
+export function shl(a, n) { return exact(wide(BigInt(a) << BigInt(count(n)))); }
+export function shr(a, n) { return wide(BigInt(a) >> BigInt(count(n))); }
+export function ushr(a, n) { return Number(BigInt.asUintN(64, BigInt(a)) >> BigInt(count(n))); }
 export function div(a, b) { if (b === 0) { fault("R002", "division by zero"); } return Math.trunc(a / b); }
 export function mul(a, b) { return exact(a * b); }
 
@@ -87,7 +112,8 @@ export function remU(a, b) {
     return safe(a, b) ? a % b : unsigned(BigInt(a) % BigInt(b));
 }
 function low(a) { return typeof a === "number" && a <= 0x7fffffff; }
-function count(n) { return typeof n === "number" ? n & 63 : Number(n & 63n); }
+// A shift count outside 0..63 faults R005, as on the native target.
+function count(n) { const k = Number(n); if (!(k >= 0 && k <= 63)) { fault("R005", "shift count out of range"); } return k; }
 export function andU(a, b) { return low(a) && low(b) ? a & b : unsigned(BigInt(a) & BigInt(b)); }
 export function orU(a, b) { return low(a) && low(b) ? a | b : unsigned(BigInt(a) | BigInt(b)); }
 export function xorU(a, b) { return low(a) && low(b) ? a ^ b : unsigned(BigInt(a) ^ BigInt(b)); }
@@ -128,10 +154,23 @@ function grown(b, extra) {
 }
 /** `a + b` of bytes. */
 export function concat(a, b) { const out = grown(a, b.length); out.set(b, a.length); return out; }
+/** `v.length = k` of a Vec or bytes: V cut to its first K cells; K past the end faults R001. A cut bytes is a view whose
+ * end is not its buffer's, so its next append copies and a value that shares the bytes keeps them (grown). */
+export function cut(v, k) {
+    const n = Number(k); if (!(n >= 0 && n <= v.length)) { fault("R001", "index out of range"); }
+    if (v instanceof Uint8Array) { return v.subarray(0, n); }
+    v.length = n; return v;
+}
 /** `b[i]` of bytes: a u64, so a number. */
 export function byteOf(b, i) { if (i < 0 || i >= b.length) { fault("R001", "index out of range"); } return b[i]; }
 /** `b[i] = x` of bytes. */
-export function setByte(b, i, x) { if (i < 0 || i >= b.length) { fault("R001", "index out of range"); } b[i] = Number(x); }
+export function setByte(b, i, x) { if (i < 0 || i >= b.length) { fault("R001", "index out of range"); } b[i] = byte(x); }
+/** `v[i]` of a Vec or a SIMD value: an index past the end faults R001, as on the native target. */
+export function at(v, i) { if (!(i >= 0 && i < v.length)) { fault("R001", "index out of range"); } return v[i]; }
+/** `v[i] = x` of a Vec or a SIMD value: it writes a cell there is, never grows V. */
+export function setAt(v, i, x) { if (!(i >= 0 && i < v.length)) { fault("R001", "index out of range"); } v[i] = x; }
+/** X as a byte of bytes: above 255 faults R003. */
+function byte(x) { const n = Number(x); if (!(n >= 0 && n <= 255)) { fault("R003", "not a byte"); } return n; }
 export function base64(text) { return Uint8Array.from(atob(text), (c) => c.charCodeAt(0)); }
 /** An enum's object, with each number member's reverse (`Color[0]` is "Red"), as TypeScript makes it. */
 export function enumOf(members) {
@@ -165,6 +204,8 @@ export function send(value, name, ...args) {
     for (const word of builtinWords(value)) { const fn = builtins[word]?.[name]; if (fn !== undefined) { return fn(value, ...args); } }
     throw new TypeError(`no method ${name} on ${typeof value}`);
 }
+/** Method NAME of VALUE as a function value, bound to VALUE (projection.giz storedValue: an interface method's value). */
+export function bound(value, name) { return (...args) => send(value, name, ...args); }
 /** Accessor NAME (`get` or `set`) of class TYPE: FN of its receiver. */
 export function accessor(type, name, which, fn) {
     const held = Object.getOwnPropertyDescriptor(type.prototype, name) ?? { configurable: true };
@@ -184,8 +225,13 @@ export function byteAt(s, i) {
     return byteOf(utf8Of(s), i);
 }
 export function byteSlice(s, start, end = undefined) {
-    if (ascii(s)) { return s.slice(start, end); }
-    const b = utf8Of(s); return decoder.decode(b.subarray(start, end ?? b.length));
+    // A slice stays in the text (R001) and may not split a character: neither end is a continuation byte.
+    const plain = ascii(s); const b = plain ? undefined : utf8Of(s); const size = plain ? s.length : b.length;
+    const last = end ?? size;
+    if (start < 0 || last < start || last > size || (!plain && ((b[start] & 0xc0) === 0x80 || (b[last] & 0xc0) === 0x80))) {
+        fault("R001", "the slice is out of the text or splits a character");
+    }
+    return plain ? s.slice(start, last) : decoder.decode(b.subarray(start, last));
 }
 function find(b, t, from, last) {
     const n = b.length - t.length;
@@ -208,15 +254,16 @@ export function byteLastIndexOf(s, t, from = Infinity) {
 export function len(x) { return typeof x === "string" ? byteLength(x) : x.length; }
 export function utf8(s) { return encoder.encode(s); }
 export function string(x) {
-    if (x instanceof Uint8Array) { return decoder.decode(x); }
+    if (x instanceof Uint8Array) { try { return strict.decode(x); } catch { fault("R003", "the bytes are not UTF-8"); } }
     if (x instanceof Some) { return string(x.some); }
     return String(x);
 }
 export function i64(x) {
-    if (typeof x === "bigint") { return Number(BigInt.asIntN(64, x)); }
+    // A u64 past 2^63 does not fit (R003); one past 2^53 has no exact number here (the host limit, R003 too).
+    if (typeof x === "bigint") { return exact(Number(x)); }
     if (typeof x === "boolean") { return x ? 1 : 0; }
     if (!Number.isFinite(x)) { fault("R003", "not an integer"); }
-    return Math.trunc(x);
+    return exact(Math.trunc(x));
 }
 export function u64(x) {
     if (typeof x === "bigint") { return unsigned(BigInt.asUintN(64, x)); }
@@ -225,6 +272,16 @@ export function u64(x) {
     return Math.trunc(x) <= 9007199254740991 ? Math.trunc(x) : unsigned(BigInt.asUintN(64, BigInt(Math.trunc(x))));
 }
 export function f64(x) { return Number(x); }
+/** The entry's MAIN as giz runs it (language.md): a number it returns is the exit status; a fault, or a value thrown out
+ * of it (R004), prints `runtime RNNN` as the native runtime does and exits 1. */
+export async function run(main) {
+    let status;
+    try { status = await main(); } catch (e) {
+        console.error(`gizlang: ${e instanceof Error ? e.message : string(e)}`);
+        console.log(`runtime ${e instanceof Fault ? e.code : "R004"}`); process.exitCode = 1; return;
+    }
+    if (typeof status === "number") { process.exitCode = status; }
+}
 export function assert(test) { if (!test) { fault("R004", "assertion failed"); } return true; }
 export function print(text) { console.log(text); return true; }
 export function printError(text) { console.error(text); return true; }
@@ -239,13 +296,33 @@ export function mulHigh(a, b) { return wide((BigInt(a) * BigInt(b)) >> 64n); }
 export function mulHighU(a, b) { return unsigned((BigInt(a) * BigInt(b)) >> 64n); }
 export function vec(...items) { return items; }
 export function emptyVec() { return []; }
+/** A value stored in a new place (compiler projection storedValue): a Gizlang Vec, bytes, record or union is a value and
+ * a JavaScript Array or object is shared, so it is copied to its depth. Other objects (a host's handle) stay shared. */
+export function copy(v) {
+    if (v === null || typeof v !== "object") { return v; }
+    if (v instanceof Uint8Array) { return v.slice(); }
+    if (Array.isArray(v)) { return v.map(copy); }
+    if (v instanceof Some) { return new Some(copy(v.some)); }
+    if (v.constructor === undefined || v.constructor.$record !== true) { return v; }
+    const out = Object.create(Object.getPrototypeOf(v));
+    for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
+    return out;
+}
 export function withCapacity(n) { return []; }
+/** bytes of capacity N: a buffer of N bytes, of which none is used yet, so `+=` and push fill it in place (grown). */
+export function withCapacityBytes(n) { const memory = new ArrayBuffer(Math.max(n, 1)); memory.$used = 0; return new Uint8Array(memory, 0, 0); }
 export function filled(n, x) { return Array.from({ length: n }, () => x); }
+export function filledBytes(n, x) { return new Uint8Array(n).fill(byte(x)); }
 export function push(v, x) {
-    if (v instanceof Uint8Array) { const out = grown(v, 1); out[v.length] = Number(x); return out; }
+    if (v instanceof Uint8Array) { const out = grown(v, 1); out[v.length] = byte(x); return out; }
     v.push(x); return v;
 }
-export function _map(v, f) { return v.map((x) => f(x)); }
+/** V mapped by F. Into a cell BITS wide of KIND (1 signed, 2 unsigned, 3 float), each result is stored as a narrow
+ * store does: checked to fit (R003), or rounded to f32. */
+export function _map(v, f, bits = 0, kind = 0) {
+    if (bits === 0) { return v.map((x) => f(x)); }
+    return v.map((x) => (kind === 3 ? Math.fround(f(x)) : narrow(f(x), bits, kind === 1)));
+}
 export function slice(v, start, end = undefined) {
     if (start < 0 || (end !== undefined && (end < start || end > v.length))) { fault("R001", "slice out of range"); }
     return v.slice(start, end);
@@ -258,6 +335,10 @@ export function _rotate(v, from, to, shift) {
     return v;
 }
 export function _move(x) { return x; }
+// A function value's identity (vi.fn's registry keys a mock by it): a number for each value, as giz's code address is.
+// _code_call, which would call that address, has no JavaScript form (javascript.giz portableBuiltin).
+const functionIds = new WeakMap(); let functionCount = 0;
+export function _fn_bits(f) { if (!functionIds.has(f)) { functionIds.set(f, ++functionCount); } return functionIds.get(f); }
 export function prefetch() { return true; }
 export function _read_u64(b, at) {
     if (at < 0 || at + 8 > b.length) { fault("R001", "index out of range"); }
@@ -267,22 +348,37 @@ const bits = new DataView(new ArrayBuffer(8));
 export function f64_bits(x) { bits.setFloat64(0, x, true); return unsigned(bits.getBigUint64(0, true)); }
 export function f64_from_bits(u) { bits.setBigUint64(0, BigInt(u), true); return bits.getFloat64(0, true); }
 export function f32_bits(x) { bits.setFloat32(0, x, true); return bits.getUint32(0, true); }
-export function f32_from_bits(u) { bits.setUint32(0, Number(BigInt(u) & 0xffffffffn), true); return bits.getFloat32(0, true); }
+export function f32_from_bits(u) {
+    if (BigInt(u) > 0xffffffffn) { fault("R003", "more than 32 bits"); }
+    bits.setUint32(0, Number(u), true); return bits.getFloat32(0, true);
+}
 export { f64_bits as f64Bits, f64_from_bits as f64FromBits, f32_bits as f32Bits, f32_from_bits as f32FromBits };
 export function trailingZeros(u) { u = BigInt(u); if (u === 0n) { return 64; } let n = 0; while ((u & 1n) === 0n) { u >>= 1n; n++; } return n; }
 export function leadingZeros(u) { u = BigInt(u); let n = 64; while (u > 0n) { u >>= 1n; n--; } return n; }
 export function countOnes(u) { u = BigInt(u); let n = 0; while (u > 0n) { n += Number(u & 1n); u >>= 1n; } return n; }
 
 // SIMD: a value is an Array of its lanes, and each operation a loop over them.
-/** A SIMD value of LANES lanes: the values given, or one value in every lane. */
-export function simd(lanes, ...values) { return values.length === 1 ? filled(lanes, values[0]) : values; }
+/** A SIMD value of LANES lanes: one value in every lane, a load of LANES elements of bytes or a Vec from an offset
+ * (`u8x32(b, i)`), or the values given. */
+export function simd(lanes, ...values) {
+    // One Array is the lanes themselves (`u8x16([1u, 2u, ...])`); one scalar fills every lane.
+    if (values.length === 1) { return Array.isArray(values[0]) ? values[0].slice() : filled(lanes, values[0]); }
+    const from = values[0];
+    if (values.length === 2 && (from instanceof Uint8Array || Array.isArray(from))) {
+        const at = Number(values[1]); if (at < 0 || at + lanes > from.length) { fault("R001", "index out of range"); }
+        return Array.from(from.subarray ? from.subarray(at, at + lanes) : from.slice(at, at + lanes));
+    }
+    return values;
+}
 function lanes1(x, f) { return Array.isArray(x) ? x.map(f) : f(x); }
 function lanes2(a, b, f) { return Array.isArray(a) ? a.map((x, i) => f(x, Array.isArray(b) ? b[i] : b)) : f(a, b); }
 /** Operator OPERATOR of SIMD values A and B, lane by lane; a comparison gives a mask of bools. */
 export function lanewise(operator, a, b) {
     const f = {
         "+": (x, y) => x + y, "-": (x, y) => x - y, "*": (x, y) => x * y, "/": (x, y) => x / y,
-        "&": (x, y) => x & y, "|": (x, y) => x | y, "^": (x, y) => x ^ y, "<<": (x, y) => x << y, ">>": (x, y) => x >> y,
+        // A comparison's lane is a bool, all ones as a lane: `&` with it keeps the other lane, `|` gives it.
+        "&": (x, y) => (x === true ? y : y === true ? x : x & y), "|": (x, y) => (x === true || y === true ? true : x | y),
+        "^": (x, y) => x ^ y, "<<": (x, y) => x << y, ">>": (x, y) => x >> y,
         "===": (x, y) => x === y, "!==": (x, y) => x !== y, "<": (x, y) => x < y, "<=": (x, y) => x <= y,
         ">": (x, y) => x > y, ">=": (x, y) => x >= y, "&&": (x, y) => x && y, "||": (x, y) => x || y,
     }[operator];
@@ -291,9 +387,18 @@ export function lanewise(operator, a, b) {
 export function select(mask, a, b) { return mask.map((m, i) => (m ? a[i] : b[i])); }
 export function any(mask) { return mask.some((m) => m); }
 export function all(mask) { return mask.every((m) => m); }
-export function bitmask(mask) { let u = 0n; mask.forEach((m, i) => { if (m) { u |= 1n << BigInt(i); } }); return unsigned(u); }
-export function lookup(table, index) { return index.map((i) => table[Number(i)] ?? 0); }
-export function shuffle(a, index) { return index.map((i) => a[Number(i)]); }
+/** The top bit of each lane of MASK, BITS wide (a comparison's lane is a bool): lane 0 lowest. */
+export function bitmask(mask, bits = 64) {
+    const top = 2 ** (bits - 1); let u = 0n;
+    mask.forEach((m, i) => { if (m === true || (typeof m !== "boolean" && (m < 0 || Number(m) >= top))) { u |= 1n << BigInt(i); } });
+    return unsigned(u);
+}
+/** Each lane of INDEX picks the lane of TABLE at it modulo the table's lane count (language.md). */
+export function lookup(table, index) { return index.map((i) => table[Number(i) % table.length]); }
+/** The lanes at INDEX of A, then of B: `shuffle(a, [k...])` or `shuffle(a, b, [k...])` (language.md). */
+export function shuffle(a, b, index = undefined) {
+    const lanes = index === undefined ? a : [...a, ...b]; return (index ?? b).map((i) => lanes[Number(i)]);
+}
 export function reduceAdd(v) { return v.reduce((x, y) => x + y); }
 export function reduceMin(v) { return v.reduce((x, y) => (y < x ? y : x)); }
 export function reduceMax(v) { return v.reduce((x, y) => (y > x ? y : x)); }
@@ -301,8 +406,19 @@ export function min(a, b) { return lanes2(a, b, (x, y) => (y < x ? y : x)); }
 export function max(a, b) { return lanes2(a, b, (x, y) => (y > x ? y : x)); }
 export function abs(a) { return lanes1(a, (x) => (x < 0 ? -x : x)); }
 export function fma(a, b, c) { return Array.isArray(a) ? a.map((x, i) => x * b[i] + c[i]) : a * b + c; }
-export function saturatingAdd(a, b) { return lanes2(a, b, (x, y) => x + y); }
-export function saturatingSub(a, b) { return lanes2(a, b, (x, y) => (typeof x === "bigint" && y > x ? 0n : x - y)); }
+// Saturating lanes clamp to the lane's range: BITS wide, SIGNED or not (projection.giz passes both).
+function saturate(x, bits, signed) {
+    if (typeof x === "bigint") { return x < 0n ? 0 : unsigned(x > MAX_U64 ? MAX_U64 : x); }
+    if (bits >= 64) { return signed ? x : Math.max(0, x); }
+    const least = signed ? -(2 ** (bits - 1)) : 0; const most = signed ? 2 ** (bits - 1) - 1 : 2 ** bits - 1;
+    return x < least ? least : x > most ? most : x;
+}
+export function saturatingAdd(a, b, bits = 64, signed = true) {
+    return lanes2(a, b, (x, y) => saturate(typeof x === "bigint" || typeof y === "bigint" ? BigInt(x) + BigInt(y) : x + y, bits, signed));
+}
+export function saturatingSub(a, b, bits = 64, signed = true) {
+    return lanes2(a, b, (x, y) => saturate(typeof x === "bigint" || typeof y === "bigint" ? BigInt(x) - BigInt(y) : x - y, bits, signed));
+}
 export function floor(a) { return lanes1(a, Math.floor); }
 export function ceil(a) { return lanes1(a, Math.ceil); }
 export function round(a) {
