@@ -1,15 +1,12 @@
 // The SQLite leaf of the sys module gizlang/sys/sqlite (core/sys/sqlite.giz): node:sqlite on Node and Deno, bun:sqlite on Bun. The
 // runtime is picked once, at load. Every export is the libsqlite3 call of the same name; SQL is read here only for the parameter
-// numbering and for the empty-statement test. A handle is a key of this file's table: a counter gives the number, and finalize
-// and close delete the entry, so the table never grows with the program's uses.
+// numbering and for the empty-statement test. A handle is an entry of the shared table (handles.js): finalize and close delete
+// the entry, so the table never grows with the program's uses.
+import { handles, openHandle, handleOf, DATABASE, STATEMENT } from "./handles.js";
 const sqlite = globalThis.Bun !== undefined ? await import("bun:sqlite") : await import("node:sqlite");
 const onBun = globalThis.Bun !== undefined;
 
 
-const databases = new Map();
-const statements = new Map();
-let nextDatabase = 1;
-let nextStatement = 1;
 
 // SQLite's parameter numbering, which binding follows: `?NNN` is index NNN and is named "?NNN"; a bare `?` is one past the
 // largest index so far and has no name; a named parameter (`$name`, `$1`, `:name`, `@name`) takes the next index at its first
@@ -115,14 +112,10 @@ function fault(error) {
     return { code, message: error.message };
 }
 function databaseOf(handle) {
-    const entry = databases.get(handle);
-    if (entry === undefined) { throw new Error(`fault 14: handle ${handle} is closed or not a sqlite database`); }
-    return entry;
+    return handleOf(handle, DATABASE);
 }
 function statementOf(handle) {
-    const entry = statements.get(handle);
-    if (entry === undefined) { throw new Error(`fault 14: handle ${handle} is closed or not a sqlite statement`); }
-    return entry;
+    return handleOf(handle, STATEMENT);
 }
 // The text of a REAL, as SQLite writes it (15 significant digits, "2.0" for two): SQLite's own conversion, not a JS formatter.
 function realText(entry, value) {
@@ -133,15 +126,12 @@ function realText(entry, value) {
 export function open(path) {
     try {
         const db = onBun ? new sqlite.Database(path) : new sqlite.DatabaseSync(path);
-        const handle = nextDatabase;
-        nextDatabase += 1;
-        databases.set(handle, { db, realText: undefined, changes: undefined });
-        return handle;
+        return openHandle(DATABASE, { db, realText: undefined, changes: undefined });
     } catch (error) { throw fault(error); }
 }
 export function close(database) {
     const entry = databaseOf(database);
-    databases.delete(database);
+    handles.delete(database);
     try { entry.db.close(); return true; } catch { return false; }
 }
 export function exec(database, sql) {
@@ -168,17 +158,14 @@ export function prepare(database, sql) {
     if (onBun) { statement.safeIntegers(true); } else { statement.setReturnArrays(true); statement.setReadBigInts(true); }
     const { count, names, nameOf, named, bare } = shape;
     const columns = onBun ? statement.columnNames : statement.columns().map((c) => c.name);
-    const handle = nextStatement;
-    nextStatement += 1;
-    statements.set(handle, {
+    return openHandle(STATEMENT, {
         statement, db: entry.db, sql, count, names, nameOf, named, bare, columns,
         values: new Array(count).fill(undefined), rows: null, cursor: 0,
     });
-    return handle;
 }
 export function finalize(statement) {
     const entry = statementOf(statement);
-    statements.delete(statement);
+    handles.delete(statement);
     if (onBun) { entry.statement.finalize(); }
 }
 // The rows are fetched when the first step runs (every SQLite side effect happens then, as in the C path); a step moves the cursor.

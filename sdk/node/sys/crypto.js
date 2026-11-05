@@ -1,28 +1,23 @@
 // The Node leaf of the crypto sys module (sdk/core/sys/crypto.giz) on node:crypto. Every export is the libcrypto operation of
-// the same name and arity; no algorithm is written here. A handle is a key of this file's table: a counter gives the number,
-// and a release deletes the entry (a table that only grows would leak in a server). Failures the Gizlang side catches are
+// the same name and arity; no algorithm is written here. A handle is an entry of the shared table (handles.js): a release deletes
+// the entry (a table that only grows would leak in a server). Failures the Gizlang side catches are
 // thrown as strings with the reason the libcrypto path gives (lastErrorText reads the last one).
 import crypto from "node:crypto";
+// The shared handle table (handles.js): a crypto object is an entry of kind CRYPTO, and a release deletes the entry.
+import { handles, openHandle, handleOf, CRYPTO } from "./handles.js";
 
 
-const objects = new Map();
-let nextHandle = 1;
 let lastError = "unknown error";
 
-function openHandle(object) {
-    const handle = nextHandle;
-    nextHandle += 1;
-    objects.set(handle, object);
-    return handle;
+function openObject(object) {
+    return openHandle(CRYPTO, { object });
 }
 function objectOf(handle) {
-    const object = objects.get(handle);
-    if (object === undefined) { throw new Error(`fault 14: handle ${handle} is closed or not a crypto object`); }
-    return object;
+    return handleOf(handle, CRYPTO).object;
 }
 function closeObject(handle) {
     const object = objectOf(handle);
-    objects.delete(handle);
+    handles.delete(handle);
     return object;
 }
 // The cipher errors Node reports by code, as the libcrypto path names them.
@@ -58,13 +53,13 @@ export function digestXof(name) {
     return /^shake/i.test(name);
 }
 export function digestOpen(name) {
-    try { return openHandle(crypto.createHash(name)); } catch { return 0; }
+    try { return openObject(crypto.createHash(name)); } catch { return 0; }
 }
 export function digestUpdate(digest, data) {
     objectOf(digest).update(data);
 }
 export function digestCopy(digest) {
-    return openHandle(objectOf(digest).copy());
+    return openObject(objectOf(digest).copy());
 }
 export function digestFinish(digest, xof, length) {
     const hash = closeObject(digest);
@@ -73,7 +68,7 @@ export function digestFinish(digest, xof, length) {
 
 // MACs and key derivation.
 export function hmacOpen(name, key) {
-    try { return openHandle(crypto.createHmac(name, key)); } catch { return 0; }
+    try { return openObject(crypto.createHmac(name, key)); } catch { return 0; }
 }
 export function hmacUpdate(hmac, data) {
     objectOf(hmac).update(data);
@@ -131,7 +126,7 @@ export function cipherOpen(name, encrypt, key, iv, authTagLength) {
     const options = {};
     if (authTagLength >= 0 && TAG_LENGTH_MODES.has(info.mode)) { options.authTagLength = authTagLength; }
     try {
-        return openHandle(encrypt
+        return openObject(encrypt
             ? crypto.createCipheriv(name, key, iv, options)
             : crypto.createDecipheriv(name, key, iv, options));
     } catch (error) { throw failure(error); }
@@ -176,7 +171,7 @@ export function keyFree(key) {
     closeObject(key);
 }
 export function keyShare(key) {
-    return openHandle(objectOf(key));
+    return openObject(objectOf(key));
 }
 export function keyKind(key) {
     return objectOf(key).asymmetricKeyType ?? "unknown";
@@ -239,7 +234,7 @@ export function rawKey(kind, data, isPrivate) {
     if (prefix === undefined) { return 0; }
     const der = Buffer.concat([Buffer.from(prefix[isPrivate ? 0 : 1], "hex"), Buffer.from(data)]);
     try {
-        return openHandle(isPrivate
+        return openObject(isPrivate
             ? crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" })
             : crypto.createPublicKey({ key: der, format: "der", type: "spki" }));
     } catch { return 0; }
@@ -250,10 +245,10 @@ export function parsePrivateKey(data, pem, structure, passphrase) {
     const key = Buffer.from(data);
     const secret = passphrase === "" ? undefined : passphrase;
     try {
-        if (pem) { return openHandle(crypto.createPrivateKey({ key, format: "pem", passphrase: secret })); }
+        if (pem) { return openObject(crypto.createPrivateKey({ key, format: "pem", passphrase: secret })); }
         const types = structure === "pkcs8" ? ["pkcs8"] : PRIVATE_DER_TYPES;
         for (const type of types) {
-            try { return openHandle(crypto.createPrivateKey({ key, format: "der", type, passphrase: secret })); } catch { /* next */ }
+            try { return openObject(crypto.createPrivateKey({ key, format: "der", type, passphrase: secret })); } catch { /* next */ }
         }
         throw new Error("error:1E08010C:DECODER routines::unsupported");
     } catch (error) { throw failure(error); }
@@ -261,8 +256,8 @@ export function parsePrivateKey(data, pem, structure, passphrase) {
 export function parsePublicKey(data, pem, structure, passphrase) {
     const key = Buffer.from(data);
     try {
-        if (pem) { return openHandle(crypto.createPublicKey({ key, format: "pem" })); }
-        return openHandle(crypto.createPublicKey({ key, format: "der", type: structure === "pkcs1" ? "pkcs1" : "spki" }));
+        if (pem) { return openObject(crypto.createPublicKey({ key, format: "pem" })); }
+        return openObject(crypto.createPublicKey({ key, format: "der", type: structure === "pkcs1" ? "pkcs1" : "spki" }));
     } catch (error) { throw failure(error); }
 }
 // The export type of a key structure: a traditional PEM or DER private key is RSA's PKCS #1, EC's SEC1, else PKCS #8.
@@ -301,11 +296,11 @@ export function generateKey(kind, bits, curve, exponent, qBits, generator) {
     const publicExponent = exponent > 0 ? exponent : 65537;
     try {
         switch (kind) {
-            case "rsa": return openHandle(crypto.generateKeyPairSync("rsa", { modulusLength: bits, publicExponent }).privateKey);
-            case "rsa-pss": return openHandle(crypto.generateKeyPairSync("rsa-pss", { modulusLength: bits, publicExponent }).privateKey);
-            case "ec": return openHandle(crypto.generateKeyPairSync("ec", { namedCurve: curve }).privateKey);
+            case "rsa": return openObject(crypto.generateKeyPairSync("rsa", { modulusLength: bits, publicExponent }).privateKey);
+            case "rsa-pss": return openObject(crypto.generateKeyPairSync("rsa-pss", { modulusLength: bits, publicExponent }).privateKey);
+            case "ec": return openObject(crypto.generateKeyPairSync("ec", { namedCurve: curve }).privateKey);
             case "ed25519": case "ed448": case "x25519": case "x448":
-                return openHandle(crypto.generateKeyPairSync(kind).privateKey);
+                return openObject(crypto.generateKeyPairSync(kind).privateKey);
             case "dsa": case "dh": throw new Error("not yet on node: generateKey");
             default: throw "unsupported key type";
         }
@@ -426,7 +421,7 @@ export function gizlang_sha256_blocks(state, data, from, blocks) {
     return out;
 }
 
-// The CPU has no AES instructions on Node: the bitsliced AES path runs (Sys.gizlang_machine_crypto() === 0 in the composition).
+// The CPU has no AES instructions on Node: the bitsliced AES path runs (Os.gizlang_machine_crypto() === 0 in the composition).
 export function gizlang_machine_crypto() { return 0; }
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
