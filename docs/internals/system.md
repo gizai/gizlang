@@ -778,7 +778,7 @@ callbacks and authority. This section says how they work.
   `@gizlang_native_frame`, which the native call sets. Once anything has failed, it returns 0 without running. The
   native call propagates the failure when C returns.
 - The checker gives a C call that can fault (a narrowed, string or callback parameter, or a string result) the effect
-  `fail` in its caller (checker.giz `rowCallMask`), so callers check the status after it.
+  `fail` in its caller (effects.giz `rowCallMask`), so callers check the status after it.
 - A C or C++ file is read by clang (tools/cli/cfiles.giz, the one owner of how C and C++ meet Gizlang). Its
   angle-bracket includes are read from a precompiled header, and clang dumps only what the file's own text declares.
   The CLI writes the Gizlang module of the declarations and a shim object, and caches both by the file's bytes, the
