@@ -845,7 +845,9 @@ and OUT lists what the type of `p` offers:
 
 `gizlang --hints FILE -o OUT` (or `--hints-package`) gives the type of each local whose type is not
 written: `const x = e;`, `let x = e;` and the item of `for (const x of v)`. Each hint is at the name of the
-local. When the check stops, the locals that it typed are still listed.
+local. When the check stops, the locals that it typed are still listed. A `let` that a lambda names is a shared
+cell, a traced Ref ([LANGUAGE](../reference/language.md#closures-and-function-values)): its value is freed at a collection and cannot go
+to another thread. Its hint says so, also when its type is written (`: i64 (shared cell)`, ` (shared cell)`).
 
 ```json
 {"hints":[{"location":{"path":"main.giz","start":110,"end":111},"label":": i64"}]}
