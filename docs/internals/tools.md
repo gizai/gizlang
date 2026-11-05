@@ -372,10 +372,7 @@ other release schema.
   "release": "INSERT_THE_EXISTING_RELEASE_METADATA_OBJECT_HERE",
   "inputs": {
     "libexec/llvm/clang": "/absolute/reviewed/clang"
-  },
-  "probes": [
-    {"label": "reviewed private implementation", "fragment": "EXACT_REVIEWED_PRIVATE_SOURCE_FRAGMENT"}
-  ]
+  }
 }
 ```
 
@@ -385,16 +382,14 @@ This excerpt shows only the placement of the fields. To make a real request:
 2. Put every prebuilt backend, runtime and sysroot input from its `files` in `inputs`. Each
    key is an exact payload path. Each value is an explicitly reviewed absolute source file.
 3. Get the sizes and hashes from the release artifact audit. Never invent them.
-4. Add reviewed probes of core implementation and paths. The Builder also keeps its mandatory
-   probe of the known private TypeScript helper.
 
 Rules:
 
 - `release.files` contain only pinned prebuilt inputs.
 - Generated payload paths must not be in the input mapping.
 - Every source must agree with its `File` size and SHA-256 before construction accepts it.
-- The Builder owns the target layout, the generated SDK, compiler and tool artifacts, the
-  source disclosure audit, compiler semantics and linking.
+- The Builder owns the target layout, the generated SDK, compiler and tool artifacts, compiler
+  semantics and linking.
 - The request is a regular UTF-8 file, limited by `Release.MOST_METADATA`, and parsed with
   SDK `Json.parseUnique`. Input mapping, target and `File` admission stay the contracts of the
   Builder and Release owners.
@@ -445,13 +440,12 @@ GIZLANG_BUILD=/absolute/private/build bin/giz tools/distribution/build.giz /abso
     "signedMetadataSha256": "<exact SHA-256 of signed-envelope bytes>",
     "trusted": [{ "id": "<reviewed release key id>", "publicKey": "<64 lowercase hex characters>" }],
     "httpsAuthority": "/absolute/reviewed/public-ca.pem"
-  },
-  "probes": [{ "label": "reviewed private implementation", "fragment": "<actual reviewed private implementation fragment>" }]
+  }
 }
 ```
 
-The placeholders are not admissible on purpose. Supply the actual signed envelope digest, the
-public release keys and the reviewed implementation probes.
+The placeholders are not admissible on purpose. Supply the actual signed envelope digest and the
+public release keys.
 
 - The candidate metadata is the unsigned `Release.metadata` of the earlier construction. It is
   not a second manifest.
@@ -473,9 +467,9 @@ A successful installer output is machine JSON with `operation:"installer"`,
 
 ### Installer trust
 
-`Builder.constructInstaller(sys, env, binding, candidate, signedMetadata, output,
-reviewedProbes)` authenticates the exact signed envelope through `Installer.admitted`. It
-compares the canonical `Release.metadata` identity with the constructed candidate.
+`Builder.constructInstaller(sys, env, binding, candidate, signedMetadata, output)` authenticates the
+exact signed envelope through `Installer.admitted`. It compares the canonical `Release.metadata`
+identity with the constructed candidate.
 
 - `Binding.httpsAuthority` contains the reviewed public PEM CA bytes. They are embedded with
   the public release keys and the immutable envelope digest.
