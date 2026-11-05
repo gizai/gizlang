@@ -177,6 +177,15 @@ void *memcpy(void *to, const void *from, size_t n);
 void *memmove(void *to, const void *from, size_t n);
 void *memset(void *to, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
+/* -ffreestanding makes each of these a call, even a copy of 8 bytes: crc32c_sse42's loads were 40% of a cold ClickBench
+ * scan's CPU. The builtins are inlined at a small constant size and call the function otherwise. Wasm (GIZLANG_BARE)
+ * defines the functions in bare.c, whose definitions the macros would rewrite. */
+#ifndef GIZLANG_BARE
+#define memcpy(to, from, n) __builtin_memcpy((to), (from), (n))
+#define memmove(to, from, n) __builtin_memmove((to), (from), (n))
+#define memset(to, c, n) __builtin_memset((to), (c), (n))
+#define memcmp(a, b, n) __builtin_memcmp((a), (b), (n))
+#endif
 int bcmp(const void *a, const void *b, size_t n);
 void *memchr(const void *s, int c, size_t n);
 void *memrchr(const void *s, int c, size_t n);
