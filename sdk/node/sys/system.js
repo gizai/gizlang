@@ -948,8 +948,31 @@ export function listDirectory(path) {
 export function gizlang_system_process_memory(system, pid) { throw new Error("not yet on node: gizlang_system_process_memory"); }
 export function gizlang_system_cpus(system) { throw new Error("not yet on node: gizlang_system_cpus"); }
 export function gizlang_system_process_usage(system) { throw new Error("not yet on node: gizlang_system_process_usage"); }
-export function gizlang_system_info(handle, path, file) { throw new Error("not yet on node: gizlang_system_info"); }
-export function gizlang_system_path_info(system, path) { throw new Error("not yet on node: gizlang_system_path_info"); }
+// What a stat of an entry says (fs.c stat_values): its size, when it changed in milliseconds, its kind (0 a file, 1 a
+// directory, 2 a link, 3 another) and its mode.
+function statInfo(info) {
+    const kind = info.isFile() ? 0 : info.isDirectory() ? 1 : info.isSymbolicLink() ? 2 : 3;
+    return { size: Number(info.size), modified: Math.trunc(info.mtimeMs), kind, mode: info.mode & MODE_MASK, error: 0 };
+}
+const noInfo = (error) => ({ size: 0, modified: 0, kind: 0, mode: 0, error });
+// An open file, or PATH in a granted directory (empty: the directory itself); a final link is the entry, not followed.
+export function gizlang_system_info(handle, path, file) {
+    const entry = softHandle(handle, file ? FILE : DIRECTORY);
+    if (!entry) { return noInfo(EBADF); }
+    try {
+        if (file) { return statInfo(fs.fstatSync(entry.fd)); }
+        if (path === "") { return statInfo(fs.statSync(entry.root)); }
+        if (!validPath(path)) { return noInfo(FS_PATH); }
+        const { parent, name } = parentOf(entry, path);
+        return statInfo(fs.lstatSync(parent + "/" + name));
+    } catch (error) { return noInfo(failed(error)); }
+}
+// PATH by the process's own authority (fs.c gizlang_fs_stat_path): one lstat.
+export function gizlang_system_path_info(system, path) {
+    handleOf(system, SYSTEM);
+    if (path === "" || path.includes("\0")) { return noInfo(EINVAL); }
+    try { return statInfo(fs.lstatSync(path)); } catch (error) { return noInfo(failed(error)); }
+}
 export function gizlang_system_file_touch(file) { throw new Error("not yet on node: gizlang_system_file_touch"); }
 export function gizlang_system_copy_file(from, to) { throw new Error("not yet on node: gizlang_system_copy_file"); }
 export function gizlang_system_attribute(dir, path, name) { throw new Error("not yet on node: gizlang_system_attribute"); }
@@ -992,10 +1015,28 @@ export function gizlang_system_receive(socket, limit) { throw new Error("not yet
 export function gizlang_system_datagram_option(socket, which, value) { throw new Error("not yet on node: gizlang_system_datagram_option"); }
 export function gizlang_system_sender(socket) { throw new Error("not yet on node: gizlang_system_sender"); }
 export function gizlang_system_sender_port(socket) { throw new Error("not yet on node: gizlang_system_sender_port"); }
-export function gizlang_system_peer(stream) { throw new Error("not yet on node: gizlang_system_peer"); }
-export function gizlang_system_fix_peer(stream, address) { throw new Error("not yet on node: gizlang_system_fix_peer"); }
-export function gizlang_system_ready_proxy(ready) { throw new Error("not yet on node: gizlang_system_ready_proxy"); }
-export function gizlang_system_listener_proxy(listener, on) { throw new Error("not yet on node: gizlang_system_listener_proxy"); }
+// The peer of a connection as an address (runtime/system.c gizlang_system_peer); a PROXY header fixes it once.
+export function gizlang_system_peer(stream) {
+    const entry = handleOf(stream, STANDARD, FILE, TCP);
+    if (entry.kind !== TCP) { return ""; }
+    if (entry.peer === undefined) { entry.peer = entry.socket.remoteAddress ?? ""; }
+    return entry.peer;
+}
+export function gizlang_system_fix_peer(stream, address) {
+    const entry = handleOf(stream, TCP);
+    if (entry.peerFixed) { return 0; }
+    entry.peer = address; entry.peerFixed = true;
+    return 1;
+}
+// Whether the listener of a Ready set expects a PROXY header at the start of each connection.
+export function gizlang_system_ready_proxy(ready) {
+    const set = handleOf(ready, READY);
+    return set.listener && set.listener.proxy ? 1 : 0;
+}
+export function gizlang_system_listener_proxy(listener, on) {
+    handleOf(listener, LISTENER).proxy = on !== 0;
+    return 1;
+}
 export function gizlang_system_stream_pair(system) { throw new Error("not yet on node: gizlang_system_stream_pair"); }
 export function gizlang_system_unread(stream, data) { throw new Error("not yet on node: gizlang_system_unread"); }
 export function gizlang_system_read_cancel(stream) { throw new Error("not yet on node: gizlang_system_read_cancel"); }

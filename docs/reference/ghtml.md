@@ -368,8 +368,8 @@ script is TypeScript, and these forms differ from Gizlang's:
   at the line of its `.ghtml` file, until a save fixes it. A saved `.ts` file needs a new process
   (`node --watch app.ts`). In production a page goes out compressed (brotli or gzip), and the kernel and the style
   sheet at an address of their content, kept for a year.
-- The module of each `.ghtml` file is written beside it, to a hidden `.NAME.ghtml.HASH.mts`; an app's `.gitignore`
-  holds `.*.mts`.
+- `listen` first compiles the `.ghtml` files and the routes of `pages/` with the GHTML compiler, which the `gizweb`
+  package carries as JavaScript, to modules in `.gizweb/` beside the app; an app's `.gitignore` holds `.gizweb/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
   password (`examples/web/notes`). The Gate, the agent tools and the catalogs are the same on every runtime: the
   framework is one source.
