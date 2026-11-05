@@ -55,8 +55,6 @@ export function result(f) {
         return made(r);
     } catch (e) { return errorOf(e); }
 }
-/** Function F that throws as a value whose calls give its Result (projection.giz: `return open` as a Result's maker). */
-export function raw(f) { return (...args) => attempt(() => f(...args)); }
 const ABSENT = Symbol("absent");
 class Early { constructor(result) { this.result = result; } }
 /** `try o` of an Option: its value, or the enclosing function returns undefined (absent). */
