@@ -1224,6 +1224,10 @@ Random tensors come from keys, not from a hidden state:
   from workgroup memory, `sstore4` stores them unchanged and `lane(v, j)` is word j. The words are F32 for F32
   memory, else raw I32. An `I32` stored into F16 or BF16 elements keeps its low 16
   bits unchanged, so a copy from a `U16` load converts nothing.
+- `asm(text, type, args)` puts inline PTX into the kernel, for an instruction the other ops do not give (NVIDIA only;
+  `llvm` and `msl` refuse it). In `text`, `$0` is the result's register, `$1`, `$2` ... the arguments', `$N.j` word j
+  of a tile or accumulator, `$sJ` the address of workgroup array J, `$xJ` that of buffer J and `$L` a label prefix of
+  the op's own.
 - `tune(key, choices, work)` measures equivalent variants after warm-up. It caches the
   fastest one on the opened GPU. Tensor `matmul` uses it for K tile depths 16, 32 and 64
   above 2^20 multiply-adds, keyed by shape, layout and dtype. All variants keep the same FMA order.
