@@ -23,6 +23,7 @@ your change needs.
   generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
   input, a profile. Never relax a check to make a failure pass.
+- **Change the method, not the guess.** When fixes repeat without the root cause, improve visibility or fix the class.
 - **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
