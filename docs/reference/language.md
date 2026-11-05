@@ -1852,6 +1852,8 @@ Use `assert` for a condition that must hold. It is the only contract form: a fai
   implementations of that method in the program, not every effect. Thus a `Task.thread` or
   `parallel` body can call such a method when its implementations are pure.
 - A `Task.parallel` body can only fail. What it calls through values must declare a maximum of `{fail}`.
+- A `Ref` in what a `Task.parallel` body captures, when the call starts, is R014: the workers cannot share the
+  caller's heap. The check is of the values, so an `Option<Ref<T>>` field that is `undefined` then crosses.
 
 ## Not in the language
 
@@ -1995,5 +1997,5 @@ large 1000 bytes 266240000 kept 0
 | R011 | Memory limit (`GIZLANG_MEMORY_LIMIT` bytes, default 80% of the machine's memory). |
 | R012 | Task cancelled. |
 | R013 | Deadlock: a task waits for something that nothing can cause. |
-| R014 | A task or handle used after it ended or closed. |
+| R014 | A task or handle used after it ended or closed, or a `Ref` in what a `Task.parallel` body captures. |
 | R015 | No library a declaration names (`from "libNAME.so.0 libNAME.dylib"`) is on the system, or none has the function. |
