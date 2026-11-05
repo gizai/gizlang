@@ -272,9 +272,10 @@ export function u64(x) {
 export function f64(x) { return Number(x); }
 /** The entry's MAIN as giz runs it (language.md): a number it returns is the exit status; a fault, or a value thrown out
  * of it (R004), prints `runtime RNNN` as the native runtime does and exits 1. */
+// main(sys: System) takes the ambient System; gizlang/system imports this module, so it loads late.
 export async function run(main) {
     let status;
-    try { status = await main(); } catch (e) {
+    try { status = await (main.length > 0 ? main(await (await import("gizlang/system")).ambient()) : main()); } catch (e) {
         console.error(`gizlang: ${e instanceof Error ? e.message : string(e)}`);
         console.log(`runtime ${e instanceof Fault ? e.code : "R004"}`); process.exitCode = 1; return;
     }

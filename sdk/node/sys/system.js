@@ -1018,7 +1018,11 @@ export function gizlang_system_set_credential(system, which, id) { throw new Err
 export function gizlang_system_set_groups(system, ids) { throw new Error("not yet on node: gizlang_system_set_groups"); }
 export function gizlang_system_init_groups(system, user, group) { throw new Error("not yet on node: gizlang_system_init_groups"); }
 export function gizlang_system_interfaces(system) { throw new Error("not yet on node: gizlang_system_interfaces"); }
-export function gizlang_system_host(system) { throw new Error("not yet on node: gizlang_system_host"); }
+/** uname as the native runtime gives it: "HOSTNAME\nSYSNAME\nRELEASE\nVERSION\nMACHINE". */
+export function gizlang_system_host(system) {
+    const text = `${os.hostname()}\n${os.type()}\n${os.release()}\n${os.version()}\n${os.machine()}`;
+    return { data: new TextEncoder().encode(text), error: 0 };
+}
 export function gizlang_system_load(system) { throw new Error("not yet on node: gizlang_system_load"); }
 export function gizlang_system_priority(system, pid) { throw new Error("not yet on node: gizlang_system_priority"); }
 export function gizlang_system_set_priority(system, pid, priority) { throw new Error("not yet on node: gizlang_system_set_priority"); }
