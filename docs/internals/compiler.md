@@ -272,6 +272,8 @@ gizlang-compiler --check-package package.json  # run from the package directory
 gizlang-compiler --emit-llvm-package package.json -o OUT.ll
 gizlang-compiler --emit-llvm-debug FILE -o OUT.ll  # with source places for a debugger (-package too)
 gizlang-compiler --project FILE -o OUT.giz     # canonical source projection
+gizlang-compiler --javascript FILE -o OUT.js   # ES module (-package, -module-package MODULE|* too)
+gizlang-compiler --declarations FILE -o OUT.d.ts  # its .d.ts (the same variants)
 gizlang-compiler --inspect FILE -o OUT.json    # entities and dependencies
 gizlang-compiler --outline FILE -o OUT.json    # declarations, effects, docs, annotations, hash
 gizlang-compiler --outline-package package.json -o OUT.json
@@ -515,6 +517,8 @@ read-only. A tool payload cannot request files.
 | --- | --- |
 | `check`, `explain` | Diagnostics. |
 | `project` | Canonical source. |
+| `javascript [MODULE\|*]` | The module as an ES module ([JavaScript back end](#javascript-back-end)). |
+| `declarations [MODULE\|*]` | Its `.d.ts`. |
 | `inspect` | Entities and dependencies. |
 | `plan <0..4> <stable-id>` | The impact plan for an edit of one graph entity. |
 | `imports` | A JSON array of the import and re-export specifiers, in source order, before resolution. |
@@ -522,6 +526,32 @@ read-only. A tool payload cannot request files.
 `imports` parses source declarations with the same lexer, parser and Unicode string decoder. The native driver gives it
 as `--imports FILE -o OUTPUT`. The script traversal of the CLI uses this metadata. It does not interpret source lines.
 Empty named imports stay dependencies. Native library declarations are not included.
+
+### JavaScript back end
+
+`javascript` writes a checked module as an ES module, and `declarations` writes its `.d.ts`. `projection.giz` writes
+both in the traversal that writes canonical source; `javascript.giz` holds only the JavaScript spellings. The source
+stays the one original: nothing generated is kept in git.
+
+- Values: `i64` and `f64` are a `number`, `bytes` is a `Uint8Array`, and `u64` is a `number` up to 2^53-1, else a
+  `bigint` (one form for each value). The integer operators whose JavaScript meaning differs (`& | ^ << >> >>> / *`
+  on `i64`, every operator but a comparison on `u64`) call the runtime, so a result is the same as on the native
+  target.
+- `Option` is the value or `undefined`; an `Option` in an `Option` is boxed. `Result` is the runtime's `Ok` or `Err`.
+- A record is a class. A union is a class with a subclass for each case. A method is a free function `Owner$name`
+  that the runtime puts on the class.
+- A function with the `io` effect is `async`, and each call of it is awaited. A `throws` function returns its value
+  and throws its error.
+- SIMD values are lane arrays.
+- Every module imports `gizlang/node/runtime.js`, the runtime of generated code (`sdk/node/runtime.js`); the SDK has a
+  module `gizlang/runtime` of its own.
+- A `declare function` has no JavaScript form. It may stand only in a sys module (a file `AREA.giz` in a `sys/`
+  folder), whose JavaScript takes each native from its Node leaf (`node/sys/AREA.js`). Elsewhere, and for the memory,
+  code-call and layout builtins, the generator fails with `E_PORTABLE`.
+
+The module is named as in `--emit-llvm-module-package`; `*` writes every module that is a file of the package (not
+an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `giz publish
+--npm` leaves it out with each module that imports it. Any other error fails the run.
 
 ### Resident check
 
