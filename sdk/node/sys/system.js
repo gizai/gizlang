@@ -282,6 +282,15 @@ export function gizlang_system_open(dir, path, mode) {
         return openHandle(FILE, { fd, offset: 0, permissions: mode & PERMISSION_MASK });
     } catch (error) { return failed(error); }
 }
+// A delegated subdirectory (fs.c sub): its own grant, with the parent's permissions, that outlives the parent's handle.
+export function gizlang_system_sub(dir, path) {
+    const directory = handleOf(dir, DIRECTORY);
+    if (path !== "" && !validPath(path)) { return FS_PATH; }
+    try {
+        const root = path === "" ? directory.root : walk(directory, path.split("/"));
+        return openHandle(DIRECTORY, { root, permissions: directory.permissions });
+    } catch (error) { return failed(error); }
+}
 export function gizlang_system_entries(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (path !== "" && !validPath(path)) { return FS_PATH; }
@@ -426,9 +435,13 @@ export function gizlang_system_truncate(file, length) {
     const entry = handleOf(file, FILE);
     try { fs.ftruncateSync(entry.fd, length); return 0; } catch (error) { return failed(error); }
 }
-export function gizlang_system_sync(file) {
-    const entry = handleOf(file, FILE);
-    try { fs.fsyncSync(entry.fd); return 0; } catch (error) { return failed(error); }
+// A file, or a directory (its entries made durable, as fsync of its descriptor).
+export function gizlang_system_sync(handle) {
+    const entry = handleOf(handle, FILE, DIRECTORY);
+    if (entry.kind === FILE) { try { fs.fsyncSync(entry.fd); return 0; } catch (error) { return failed(error); } }
+    let fd = -1;
+    try { fd = fs.openSync(entry.root, "r"); fs.fsyncSync(fd); return 0; } catch (error) { return failed(error); }
+    finally { if (fd >= 0) { fs.closeSync(fd); } }
 }
 
 // The errno of a Node error reported by an event or a callback (not thrown): the leaf answers a code, it does not throw.
@@ -944,7 +957,6 @@ export function gizlang_system_set_attribute(dir, path, name, value) { throw new
 export function gizlang_system_watch(dir, path) { throw new Error("not yet on node: gizlang_system_watch"); }
 export function gizlang_system_watch_add(watch, dir, path) { throw new Error("not yet on node: gizlang_system_watch_add"); }
 export function gizlang_system_clone_file(dir, destination, from, to, immutable) { throw new Error("not yet on node: gizlang_system_clone_file"); }
-export function gizlang_system_sub(dir, path) { throw new Error("not yet on node: gizlang_system_sub"); }
 export function gizlang_system_stage(dir, name) { throw new Error("not yet on node: gizlang_system_stage"); }
 export function gizlang_system_sync_filesystem(dir) { throw new Error("not yet on node: gizlang_system_sync_filesystem"); }
 export function gizlang_system_file_lock(file) { throw new Error("not yet on node: gizlang_system_file_lock"); }
