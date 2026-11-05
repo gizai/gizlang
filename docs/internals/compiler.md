@@ -536,19 +536,23 @@ stays the one original: nothing generated is kept in git.
 - Values: `i64` and `f64` are a `number`, `bytes` is a `Uint8Array`, and `u64` is a `number` up to 2^53-1, else a
   `bigint` (one form for each value). The integer operators whose JavaScript meaning differs (`& | ^ << >> >>> / *`
   on `i64`, every operator but a comparison on `u64`) call the runtime, so a result is the same as on the native
-  target.
+  target. An `i64` result past 2^53 is not exact as a `number`, so `+`, `-` and `*` on `i64` fault R003 there (a
+  host limit). `+` and `-` check the range inline.
 - `Option` is the value or `undefined`; an `Option` in an `Option` is boxed. `Result` is the runtime's `Ok` or `Err`.
-- A record is a class. A union is a class with a subclass for each case. A method is a free function `Owner$name`
+- A record is a class. A union is a class with a subclass for each case. A `namespace` is an object of its members.
+  An annotation is nothing. A method is a free function `Owner$name`
   that the runtime puts on the class.
 - A function with the `io` effect is `async`, and each call of it is awaited. A `throws` function returns its value
   and throws its error.
 - SIMD values are lane arrays.
+- The entry's `main` runs as giz runs it: `$.run(main)` makes a returned number the exit status, and a fault, or a
+  value thrown out of `main` (R004), prints `runtime RNNN` and exits 1.
 - Every module imports `gizlang/node/runtime.js`, the runtime of generated code (`sdk/node/runtime.js`); the SDK has a
   module `gizlang/runtime` of its own.
 - A `declare function` has no JavaScript form, and the generator fails with `E_PORTABLE` on it, as on the memory,
   code-call and layout builtins. What differs by host is a sys module (a file `AREA.giz` in a `sys/` folder): on a
   JavaScript host its Node leaf (`sdk/node/sys/AREA.js`) is its functions and constants, so only its record classes
-  are written. `giz publish --npm` adds `export * from` the leaf to them.
+  are written. `giz publish --npm` adds `export * from` the leaf to them and exports the module as `gizlang/sys/AREA`.
 
 The module is named as in `--emit-llvm-module-package`; `*` writes every module that is a file of the package (not
 an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `giz publish
