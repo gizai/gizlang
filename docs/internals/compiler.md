@@ -44,6 +44,11 @@ imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `e
 then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
 module asks about checked code (a type, a field, a place) lives in `types`, not in the `checker` that answers it.
 
+A builtin is one row in `builtins` (`builtinRow`): its family, shape, lanes, effect, lowering and the operation
+name that the back end spells (an LLVM intrinsic, a target instruction or a runtime function). The checker, `llvm`,
+`runtimecall`, `managed` and `projection` read the row; none of them keeps its own list of builtin names or ranges of
+ids. Byte scans (a listed word, `sameBytes`, eight bytes a step) belong to `lexer`, the module without imports.
+
 `doc` validates `@mustUse` on nominal record/union declarations before function bodies check. The checker rejects
 expression statements of these types with `E_MUST_USE`; generic instances read the contract of their template.
 The contract stays in projected documentation and does not change storage, copying or destruction.
