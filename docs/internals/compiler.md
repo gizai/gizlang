@@ -955,7 +955,9 @@ from the first byte of its file:
 
 READ says how the code reads a call's Result: `raw` (the Result itself), `try` (an implicit try), `fault` (a failure
 faults, as the function cannot return it) or `ambiguous` (a Result method or an untyped local that the value type
-reads the same way). `whole` marks a name narrowed to its value, and `method` a call with its receiver first. An
+reads the same way). `throws` marks a call whose callee is declared `T throws E`: a function, an interface method or
+a function value's type, which has no declaration of its own. `whole` marks a name narrowed to its value, and `method`
+a call with its receiver first. An
 expression of a generic function's body is listed once for each instance.
 
 The check runs in facts mode (`W_FACTS`): the parser keeps the tokens of each expression (node word 11) and the checker
