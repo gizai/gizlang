@@ -5,6 +5,7 @@
 // (compiler/builtins.giz BUILTIN_NAMES) and the values of docs/internals/compiler.md#javascript-back-end. An i64 is a
 // number, a u64 a number up to 2^53 - 1 and a bigint past it, an Option its value or undefined, a Result an Ok or an Err, a SIMD value an Array of its lanes.
 // It holds no algorithm of a library: those stay .giz and are generated.
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -223,7 +224,7 @@ export function send(value, name, ...args) {
 export function awaited(p, own) {
     if (p !== null && typeof p === "object" && "_task" in p) { return own(p); }
     if (typeof globalThis.Response === "function" && p instanceof globalThis.Response) { return hostResponse(p); }
-    return p;
+    return p && typeof p.then === "function" ? interruptible(p) : p;
 }
 async function hostResponse(r) {
     const N = await import("../node.js");
@@ -560,27 +561,82 @@ export function _budgeted(grant, f) { return f(); }
 
 // Tasks: one thread, so a task is a Promise and a thread is a task (Task.thread is Task.spawn on Node).
 const tasks = new Map(); let nextTask = 1;
+const taskScope = new AsyncLocalStorage();
+function cancelled() { return new Fault("R012", "task cancelled"); }
+/** One suspension owns and removes both its wakeup and cancellation registration. */
+function suspension(register, milliseconds = -1) {
+    const signal = taskScope.getStore()?.controller.signal;
+    if (signal?.aborted) return Promise.reject(cancelled());
+    return new Promise((resolve, reject) => {
+        let timer, unregister = () => {}, settled = false;
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+            unregister();
+            error ? reject(error) : resolve();
+        };
+        const abort = () => finish(cancelled());
+        signal?.addEventListener("abort", abort, { once: true });
+        unregister = register(() => finish());
+        if (milliseconds >= 0) timer = setTimeout(() => finish(), milliseconds);
+    });
+}
+function interruptible(promise) {
+    const signal = taskScope.getStore()?.controller.signal;
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(cancelled());
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(cancelled());
+        signal.addEventListener("abort", abort, { once: true });
+        Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+}
 export async function _task_spawn(work) {
-    const id = nextTask++; const task = { value: undefined, fault: 0, cancelled: false };
-    task.done = Promise.resolve().then(work).then(
+    const id = nextTask++, parent = taskScope.getStore();
+    const task = { id, parent, value: undefined, fault: 0, controller: new AbortController(), children: new Set(), finished: false };
+    parent?.children.add(task);
+    if (parent?.controller.signal.aborted) task.controller.abort();
+    task.done = Promise.resolve().then(() => taskScope.run(task, async () => {
+        try {
+            if (task.controller.signal.aborted) throw cancelled();
+            return await work();
+        } finally {
+            for (const child of task.children) child.controller.abort();
+            await Promise.allSettled([...task.children].map((child) => child.done));
+            for (const child of task.children) tasks.delete(child.id);
+            task.children.clear();
+        }
+    })).then(
         (v) => { task.value = v; },
         (e) => { task.fault = faultCode(e); task.error = e; },
-    );
+    ).finally(() => { task.finished = true; });
     tasks.set(id, task); return id;
 }
 // The report of the fault the last join returned: what the thrown value says, and where (gizlang_task_fault_report).
 let joinedReport = "";
 export function faultReport() { return joinedReport; }
 export async function _task_join(id) {
-    const task = tasks.get(id); await task.done;
+    const task = tasks.get(id); await interruptible(task.done);
     joinedReport = task.fault === 0 ? "" : String(task.error?.stack ?? task.error);
+    if (task.fault !== 0) { tasks.delete(id); task.parent?.children.delete(task); }
     return task.fault;
 }
-export async function _task_take(id) { const task = tasks.get(id); tasks.delete(id); return task.value; }
-export async function _task_cancel(id) { const task = tasks.get(id); if (task === undefined) { return false; } task.cancelled = true; return true; }
-export async function _task_sleep(ms) { await new Promise((done) => setTimeout(done, ms)); return true; }
-export async function _task_yield() { await new Promise((done) => setImmediate(done)); return true; }
-export function _task_now() { return Date.now(); }
+export async function _task_take(id) {
+    const task = tasks.get(id); tasks.delete(id); task.parent?.children.delete(task); return task.value;
+}
+export async function _task_cancel(id) {
+    const task = tasks.get(id);
+    if (task === undefined || task.finished || task.controller.signal.aborted) return false;
+    task.controller.abort(); return true;
+}
+export async function _task_sleep(ms) { await suspension(() => () => {}, Math.max(0, ms)); return true; }
+export async function _task_yield() {
+    await suspension((wake) => { const id = setImmediate(wake); return () => clearImmediate(id); });
+    return true;
+}
+export function _task_now() { return Math.floor(performance.now()); }
 export { _task_spawn as _thread_spawn, _task_join as _thread_join, _task_take as _thread_take };
 // Sync: a parallel body only computes (gizlang/task parallel), so its call is not awaited.
 export function _parallel(count, chunk, body = undefined) {
@@ -602,7 +658,7 @@ export async function _channel_create(capacity, crossing) {
 export async function _channel_send(id, value, keep = false) {
     const c = channels.get(id);
     if (keep && c !== undefined && !c.closed) { c.items = [value]; c.version += 1; changed(c, true); return true; }
-    while (c !== undefined && !c.closed && c.items.length >= c.capacity) { await new Promise((wake) => c.waiting.push(wake)); }
+    while (c !== undefined && !c.closed && c.items.length >= c.capacity) { await nextChange(c); }
     if (c === undefined || c.closed) { return false; }
     c.items.push(value); c.version += 1; changed(c, true); return true;
 }
@@ -612,7 +668,7 @@ export async function _channel_try_send(id, value) {
 }
 export async function _channel_wait(id) {
     const c = channels.get(id);
-    while (c !== undefined && c.items.length === 0 && !c.closed) { await new Promise((wake) => c.waiting.push(wake)); }
+    while (c !== undefined && c.items.length === 0 && !c.closed) { await nextChange(c); }
     return c !== undefined && c.items.length > 0;
 }
 export async function _channel_take(id, keep = false) {
@@ -622,7 +678,12 @@ export async function _channel_take(id, keep = false) {
 /** The channel ID's state, for the leaf of gizlang/sys/task (node/sys/task.js); undefined once there is none. */
 export function channelOf(id) { return channels.get(id); }
 /** A Promise resolved at the next change of channel C (a send, a take or the close). */
-export function nextChange(c) { return new Promise((wake) => c.waiting.push(wake)); }
+export function nextChange(c, milliseconds = -1) {
+    return suspension((wake) => {
+        c.waiting.push(wake);
+        return () => { const at = c.waiting.indexOf(wake); if (at >= 0) c.waiting.splice(at, 1); };
+    }, milliseconds);
+}
 export async function _channel_close(id) {
     const c = channels.get(id); if (c === undefined || c.closed) { return false; }
     c.closed = true; changed(c, true); return true;
