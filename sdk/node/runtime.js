@@ -62,6 +62,9 @@ export function result(f) {
         return made(r);
     } catch (e) { return errorOf(e); }
 }
+/** Function F as one that returns the Result of its call (result): a throwing function passed as a generic's
+ * type-parameter value, whose call natively is that Result (projection.giz callArguments). */
+export function resulting(f) { return (...args) => result(() => f(...args)); }
 const ABSENT = Symbol("absent");
 class Early { constructor(result) { this.result = result; } }
 /** `try o` of an Option: its value, or the enclosing function returns undefined (absent). */
@@ -75,6 +78,8 @@ export function unwrapResult(result) { if (result.kind === "err") { throw result
 export function tryCase(x, kind, field) { if (x.kind !== kind) { throw new Early(x); } return field === "" ? undefined : x[field]; }
 export function absent(e) { if (e === ABSENT) { return undefined; } throw e; }
 export function early(e) { if (e instanceof Early) { return e.result; } return errorOf(e); }
+/** E as a function that throws ends with it: an early return's Result (tryResult past a catch) throws its error. */
+export function unearly(e) { return e instanceof Early ? e.result.error : e; }
 /** E as a Gizlang catch takes it: a fault (a JavaScript Error), an early return and an absent value go on. */
 export function caught(e) { if (e instanceof Error || e instanceof Early || e === ABSENT) { throw e; } return e; }
 
