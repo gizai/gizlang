@@ -57,8 +57,9 @@ for that check.
 
 ### Without a system C library
 
-`giz build --target CPU-unknown-linux-none FILE` (CPU `x86_64`, `aarch64` or `riscv64`) links a static Linux program
-with no INTERP and no DT_NEEDED entry: the program, the native runtime and libuv, compiled against the headers of
+`giz build --target CPU-unknown-linux-none FILE` (CPU `x86_64`, `aarch64` or `riscv64`; `--fast` for -O0) links a
+static Linux program, kept in the program store as a native one is, keyed by its runtime objects too. It has
+no INTERP and no DT_NEEDED entry: the program, the native runtime and libuv, compiled against the headers of
 `libc/include`, and the C library `libc/`, a Gizlang package that the compiler builds as a freestanding Linux process
 of that CPU (`--emit-freestanding-linux-package`). The C library reaches the kernel by `gizlang/linux` operation, so
 the CPU's call numbers, flags and records come from one owner; `<sys/syscall.h>` takes the numbers from it too
