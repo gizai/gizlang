@@ -22,6 +22,12 @@ typedef struct Gizlang_Cancel Gizlang_Cancel;
 /* 1 when this process set UV_THREADPOOL_SIZE itself (io.c): a spawned program does not inherit it, and sizes its
  * own pool by the cgroup it enters. */
 extern int gizlang_file_pool_set;
+/* uring.c: the file reads, writes and data syncs of an event loop on its own io_uring (io.c). */
+enum { GIZLANG_RING_READ = 0, GIZLANG_RING_WRITE = 1, GIZLANG_RING_DATASYNC = 2 };
+void *gizlang_file_ring(int event_fd);
+void gizlang_file_ring_close(void *ring);
+int gizlang_file_ring_submit(void *ring, int op, int fd, void *data, unsigned size, int64_t offset, uint64_t user);
+int gizlang_file_ring_next(void *ring, uint64_t *user, int32_t *result);
 typedef struct {
     int32_t status;             /* 0 or the exact platform backend error */
     uint32_t cancel_requested;  /* does not imply no side effects */
