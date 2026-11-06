@@ -1144,6 +1144,21 @@ int64_t gizlang_system_descriptor(int32_t *status, Gizlang_Context *context, int
     if (!stream || !stream->tcp || gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return -1;
     return fd;
 }
+/* The process at the other end of unix-domain stream HANDLE as it connected (SO_PEERCRED): its uid << 32 | its pid, or a
+ * negative code. A server reads who asks from the kernel, not from what the client says. */
+int64_t gizlang_system_peer_credentials(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    if (!stream) return UV_EBADF;
+    int fd = -1;
+    if (!stream->tcp || gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return UV_ENOTSOCK;
+#if defined(__linux__)
+    struct ucred cred; socklen_t length = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length)) return -errno;
+    return ((int64_t)cred.uid << 32) | (int64_t)(uint32_t)cred.pid;
+#else
+    return UV_ENOTSUP;
+#endif
+}
 /* Makes the next close of TCP stream HANDLE abortive: SO_LINGER 0, so the close sends a reset (RST) in place of the end
  * (FIN) and the peer's reads fail with ECONNRESET (Node's socket.resetAndDestroy). 0, or a code. */
 int64_t gizlang_system_reset_on_close(int32_t *status, Gizlang_Context *context, int64_t handle) {
