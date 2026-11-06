@@ -20,6 +20,7 @@
 #include "win32.h"
 #else
 #include <unistd.h>
+#include <pthread.h>
 #endif
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -31,38 +32,33 @@
 #error "Gizlang common I/O requires libuv 1.53+ write cancellation accounting"
 #endif
 
-/* libuv runs the file calls (read, write, fsync) of the process on one pool of UV_THREADPOOL_SIZE threads, 4 by
- * default: 4 fsyncs that wait stopped every other file call (16 writers that each fsync: 3,600
- * IOPS on a mount, then 8,100 with 64 threads). A device queue takes many more calls at once, so the pool has 64
- * threads unless the environment names a size, or the cgroup of the process allows fewer than 1024 tasks (pids.max; a
- * spawned child reads the cgroup it enters, GIZLANG_CGROUP): a playground run may have 32, and a thread that libuv
- * cannot start stops the process. libuv reads the size at its first pool
- * call, after this. */
+/* Blocking calls (a DNS name, truncate, syncfs, native work, and file calls where the kernel gives no io_uring) run on
+ * the process's own pool. libuv's pool started all of its threads at its first call: a server that resolved one name or
+ * truncated one file held 64 threads for the rest of its life. This pool starts a thread only when a call finds none
+ * idle, and a thread ends after POOL_IDLE_MS without work. It holds up to 64 threads: 4 fsyncs that wait stopped every
+ * other file call of libuv's default 4 (16 writers that each fsync: 3,600 IOPS on a mount, then 8,100 with 64). A
+ * process whose cgroup allows fewer than 1024 tasks (pids.max; a spawned child reads the cgroup it enters,
+ * GIZLANG_CGROUP) keeps 4: a playground run may have 32. */
+#define POOL_THREADS 64
+#define POOL_IDLE_MS 10000
+static int pool_limit(void) {
 #if defined(__linux__)
-static long cgroup_tasks(void) {
     char path[4400]; const char *child = getenv("GIZLANG_CGROUP");
     if (child) snprintf(path, sizeof(path), "%s/pids.max", child);
     else {
         FILE *own = fopen("/proc/self/cgroup", "r"); char line[4096]; int found = 0;
-        if (!own) return -1;
+        if (!own) return POOL_THREADS;
         while (fgets(line, sizeof(line), own)) { if (!strncmp(line, "0::", 3)) { line[strcspn(line, "\n")] = 0; snprintf(path, sizeof(path), "/sys/fs/cgroup%s/pids.max", line + 3); found = 1; break; } }
-        fclose(own); if (!found) return -1;
+        fclose(own); if (!found) return POOL_THREADS;
     }
     FILE *limit = fopen(path, "r"); long tasks = -1;
-    if (!limit) return -1;
+    if (!limit) return POOL_THREADS;
     if (fscanf(limit, "%ld", &tasks) != 1) tasks = -1;
-    fclose(limit); return tasks;
-}
-static void file_pool(void) __attribute__((constructor));
-static void file_pool(void) {
-    if (getenv("UV_THREADPOOL_SIZE")) return;
-    const long tasks = cgroup_tasks(); if (tasks > 0 && tasks < 1024) return;
-    /* Not passed on (system.c environment_with): an unlimited platform's 64 reached the gizdb of each hosted app,
-     * whose cgroup allows 64 tasks, and every app's database aborted at its start (gizstack.com, 2026-10-17). */
-    if (setenv("UV_THREADPOOL_SIZE", "64", 0) == 0) gizlang_file_pool_set = 1;
-}
+    fclose(limit); return tasks > 0 && tasks < 1024 ? 4 : POOL_THREADS;
+#else
+    return POOL_THREADS;
 #endif
-int gizlang_file_pool_set = 0;
+}
 
 struct Gizlang_Buffer {
     _Atomic uint64_t references;
@@ -89,13 +85,19 @@ struct Gizlang_IO {
     _Atomic uint32_t waiting;
     Gizlang_IO *reclaim_next;
     /* File calls on the loop's own io_uring (uring.c), made at the first one: file_ring_state is 0 untried, 1 ready, -1
-     * none (they go to libuv's pool). Its completions signal file_event, which file_poll watches, referenced while calls
+     * none (they go to the pool). Its completions signal file_event, which file_poll watches, referenced while calls
      * are in flight. */
     void *file_ring;
     int32_t file_ring_state;
     int file_event;
     uint64_t file_inflight;
     uv_poll_t file_poll;
+    /* Calls on the pool: pool_async, made at the first one and referenced while calls are in flight, wakes the loop for
+     * pool_done, the calls that ended (under pool_lock). */
+    uv_async_t pool_async;
+    uint32_t pool_initialized;
+    uint64_t pool_inflight;
+    Gizlang_IOOp *pool_done;
 };
 struct Gizlang_Cancel {
     _Atomic uint64_t references;
@@ -148,8 +150,26 @@ struct Gizlang_IOOp {
     Gizlang_TCP **accepted;  /* accept: where the new connection goes */
     char *address;           /* resolve, receive: where the numeric address goes */
     int32_t *port;           /* receive: where the sender's port goes */
-    union { uv_timer_t timer; uv_fs_t file; uv_connect_t connect; uv_write_t write; uv_getaddrinfo_t resolve; uv_udp_send_t send; uv_async_t signal; uv_work_t work; } request;
+    union {
+        struct Gizlang_PoolCall {
+            Gizlang_IOOp *next;           /* in the pool's queue, then in its loop's pool_done */
+            void (*run)(Gizlang_IOOp *);  /* on a pool thread */
+            uint32_t state;               /* POOL_QUEUED, POOL_RUNNING or POOL_DONE, under pool_lock */
+            int32_t fd;
+            int64_t offset;               /* a read or write's (-1: the file position), a truncate's length */
+            char *host;                   /* resolve: a copy of the name */
+            struct addrinfo *found;
+        } pool;
+        uv_timer_t timer; uv_connect_t connect; uv_write_t write; uv_udp_send_t send; uv_async_t signal;
+    } request;
 };
+/* The pool: one queue for the process, served first in, first out. */
+enum { POOL_QUEUED=1, POOL_RUNNING, POOL_DONE };
+static uv_once_t pool_once=UV_ONCE_INIT;
+static uv_mutex_t pool_lock;
+static uv_cond_t pool_ready;
+static Gizlang_IOOp *pool_head,*pool_tail;
+static int pool_threads,pool_idle,pool_queued,pool_most;
 static int32_t owner(Gizlang_IO *runtime) {
     if (!runtime) return GIZLANG_IO_ARGUMENT;
     return runtime->owner==gizlang_thread()?0:GIZLANG_IO_THREAD;
@@ -220,6 +240,11 @@ int32_t gizlang_io_destroy(Gizlang_IO *runtime) {
         /* Only the private control handle remains. Pump its nonblocking close,
          * never wait for IO or run a foreign/user completion during teardown. */
         uv_run(&runtime->loop,UV_RUN_NOWAIT);
+    }
+    if(runtime->pool_initialized){
+        /* No call is pending; the lock waits out a pool thread still inside pool_finish's send. */
+        uv_mutex_lock(&pool_lock);uv_mutex_unlock(&pool_lock);
+        uv_close((uv_handle_t *)&runtime->pool_async,NULL);runtime->pool_initialized=0;uv_run(&runtime->loop,UV_RUN_NOWAIT);
     }
 #if defined(__linux__)
     if(runtime->file_ring){
@@ -307,12 +332,6 @@ static void timer_done(uv_timer_t *timer) {
     Gizlang_IOOp *operation=timer->data;if(operation->finishing)return;
     operation->finishing=1;uv_timer_stop(timer);uv_close((uv_handle_t *)timer,timer_closed);
 }
-static void file_done(uv_fs_t *request) {
-    Gizlang_IOOp *operation=request->data;
-    if(request->result<0)operation->status=(int32_t)request->result;
-    else operation->transferred=request->result;
-    uv_fs_req_cleanup(request);complete(operation);
-}
 #if defined(__linux__)
 /* The ring's completions: the eventfd is read first, so a completion after the last one taken signals it again. */
 static void file_ring_ready(uv_poll_t *poll,int status,int events){
@@ -337,7 +356,7 @@ static void *file_ring(Gizlang_IO *runtime){
     if(uv_poll_start(&runtime->file_poll,UV_READABLE,file_ring_ready)){runtime->file_ring_state=-2;return NULL;}
     uv_unref((uv_handle_t *)&runtime->file_poll);return ring;
 }
-/* OPERATION's call on the loop's ring: 0, or nonzero when it goes to libuv's pool instead. */
+/* OPERATION's call on the loop's ring: 0, or nonzero when it goes to the pool instead. */
 static int file_ring_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,int op,int32_t fd,void *data,unsigned size,int64_t offset){
     void *ring=file_ring(runtime);if(!ring)return -1;
     if(gizlang_file_ring_submit(ring,op,fd,data,size,offset,(uint64_t)(uintptr_t)operation))return -1;
@@ -377,21 +396,106 @@ int32_t gizlang_io_timer(Gizlang_IO *runtime,uint64_t delay,uint64_t world,Gizla
     }
     *output=operation;return 0;
 }
-static void work_run(uv_work_t *request){
-    Gizlang_IOOp *operation=request->data;
-    operation->status=operation->work(operation->work_state);
+#ifndef _WIN32
+/* A forked child (live.c, compiler_driver.c) has none of the parent's pool threads, and the lock may be held by one of
+ * them: the child starts an empty pool, or its first blocking call waits forever. */
+static void pool_forked(void){uv_mutex_init(&pool_lock);uv_cond_init(&pool_ready);pool_head=pool_tail=NULL;pool_threads=pool_idle=pool_queued=0;}
+#endif
+static void pool_setup(void){
+    uv_mutex_init(&pool_lock);uv_cond_init(&pool_ready);pool_most=pool_limit();
+#ifndef _WIN32
+    pthread_atfork(NULL,NULL,pool_forked);
+#endif
 }
-static void work_done(uv_work_t *request,int status){
-    Gizlang_IOOp *operation=request->data;
-    if(status<0)operation->status=status;
-    complete(operation);
+/* Under pool_lock. The send stays under the lock: the loop's owner may destroy the loop once the call completes, and
+ * gizlang_io_destroy takes the lock before it closes pool_async. */
+static void pool_finish(Gizlang_IOOp *operation){
+    Gizlang_IO *runtime=operation->runtime;
+    operation->request.pool.state=POOL_DONE;operation->request.pool.next=runtime->pool_done;runtime->pool_done=operation;
+    uv_async_send(&runtime->pool_async);
+}
+static void pool_worker(void *unused){
+    (void)unused;uv_mutex_lock(&pool_lock);
+    for(;;){
+        if(!pool_head){
+            pool_idle++;int waited=uv_cond_timedwait(&pool_ready,&pool_lock,(uint64_t)POOL_IDLE_MS*1000000);pool_idle--;
+            if(!pool_head){if(waited==UV_ETIMEDOUT)break;continue;}
+        }
+        Gizlang_IOOp *operation=pool_head;pool_head=operation->request.pool.next;if(!pool_head)pool_tail=NULL;pool_queued--;
+        operation->request.pool.state=POOL_RUNNING;
+        uv_mutex_unlock(&pool_lock);operation->request.pool.run(operation);uv_mutex_lock(&pool_lock);
+        pool_finish(operation);
+    }
+    pool_threads--;uv_mutex_unlock(&pool_lock);
+}
+static void resolved(Gizlang_IOOp *operation);
+static void pool_drain(uv_async_t *handle){
+    Gizlang_IO *runtime=handle->data;
+    uv_mutex_lock(&pool_lock);Gizlang_IOOp *done=runtime->pool_done;runtime->pool_done=NULL;uv_mutex_unlock(&pool_lock);
+    Gizlang_IOOp *ordered=NULL;
+    while(done){Gizlang_IOOp *next=done->request.pool.next;done->request.pool.next=ordered;ordered=done;done=next;}
+    while(ordered){
+        Gizlang_IOOp *operation=ordered;ordered=operation->request.pool.next;
+        if(--runtime->pool_inflight==0)uv_unref((uv_handle_t *)&runtime->pool_async);
+        if(operation->kind==8)resolved(operation);
+        complete(operation);
+    }
+}
+/* OPERATION runs RUN on a pool thread, then completes on its loop. A thread starts only when no idle one will take the
+ * call; when none can start, the call waits for a running one, and fails only when there is none. */
+static int32_t pool_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,void (*run)(Gizlang_IOOp *)){
+    uv_once(&pool_once,pool_setup);
+    if(!runtime->pool_initialized){
+        int32_t error=uv_async_init(&runtime->loop,&runtime->pool_async,pool_drain);if(error)return error;
+        runtime->pool_async.data=runtime;uv_unref((uv_handle_t *)&runtime->pool_async);runtime->pool_initialized=1;
+    }
+    operation->request.pool.run=run;operation->request.pool.state=POOL_QUEUED;operation->request.pool.next=NULL;
+    uv_mutex_lock(&pool_lock);
+    if(pool_queued>=pool_idle&&pool_threads<pool_most){
+        uv_thread_t thread;
+        if(!uv_thread_create(&thread,pool_worker,NULL)){uv_thread_detach(&thread);pool_threads++;}
+        else if(!pool_threads){uv_mutex_unlock(&pool_lock);return UV_EAGAIN;}
+    }
+    if(pool_tail)pool_tail->request.pool.next=operation;else pool_head=operation;
+    pool_tail=operation;pool_queued++;uv_cond_signal(&pool_ready);
+    uv_mutex_unlock(&pool_lock);
+    if(runtime->pool_inflight++==0)uv_ref((uv_handle_t *)&runtime->pool_async);
+    return 0;
+}
+/* A queued call completes as cancelled; one that runs cannot be stopped. */
+static int32_t pool_cancel(Gizlang_IOOp *operation){
+    uv_mutex_lock(&pool_lock);
+    if(operation->request.pool.state!=POOL_QUEUED){uv_mutex_unlock(&pool_lock);return UV_EBUSY;}
+    Gizlang_IOOp **link=&pool_head,*previous=NULL;
+    while(*link!=operation){previous=*link;link=&(*link)->request.pool.next;}
+    *link=operation->request.pool.next;if(pool_tail==operation)pool_tail=previous;pool_queued--;
+    operation->status=UV_ECANCELED;pool_finish(operation);
+    uv_mutex_unlock(&pool_lock);return 0;
+}
+static void pool_work(Gizlang_IOOp *operation){operation->status=operation->work(operation->work_state);}
+/* Kinds 2 and 3 (read, write) where there is no ring, 11 (fdatasync) and 12 (truncate to offset). */
+static void pool_file(Gizlang_IOOp *operation){
+    const struct Gizlang_PoolCall *call=&operation->request.pool;
+    unsigned char *data=operation->buffer?BUFFER_BYTES(operation->buffer)+operation->start:NULL;
+    int64_t result;
+    do{
+        if(operation->kind==2)result=call->offset<0?read(call->fd,data,operation->size):pread(call->fd,data,operation->size,call->offset);
+        else if(operation->kind==3)result=call->offset<0?write(call->fd,data,operation->size):pwrite(call->fd,data,operation->size,call->offset);
+        else if(operation->kind==11)result=fdatasync(call->fd);
+#ifdef _WIN32
+        else result=ftruncate64(call->fd,call->offset);
+#else
+        else result=ftruncate(call->fd,call->offset);
+#endif
+    }while(result<0&&errno==EINTR);
+    if(result<0)operation->status=-errno;else operation->transferred=result;
 }
 int32_t gizlang_io_work(Gizlang_IO *runtime,Gizlang_NativeWork work,void *state,uint64_t world,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output){
     int32_t error=validate(runtime,callback,output);if(error)return error;
     if(!work)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
-    operation->kind=13;operation->work=work;operation->work_state=state;operation->request.work.data=operation;
-    error=uv_queue_work(&runtime->loop,&operation->request.work,work_run,work_done);
+    operation->kind=13;operation->work=work;operation->work_state=state;
+    error=pool_submit(runtime,operation,pool_work);
     if(error){release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
@@ -419,14 +523,13 @@ static int32_t file_submit(Gizlang_IO *runtime,int32_t fd,Gizlang_Buffer *buffer
     if(fd<0||!buffer||start>buffer->size||size>buffer->size-start||size>UINT_MAX||offset< -1)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
     error=lease(buffer,kind==2);if(error){release(operation);return error;}
-    operation->buffer=buffer;operation->buffer_write=kind==2;operation->kind=kind;operation->request.file.data=operation;
+    operation->buffer=buffer;operation->buffer_write=kind==2;operation->kind=kind;
     if(!file_ring_submit(runtime,operation,kind==2?GIZLANG_RING_READ:GIZLANG_RING_WRITE,fd,BUFFER_BYTES(buffer)+start,(unsigned)size,offset)){
         runtime->pending++;*output=operation;return 0;
     }
-    uv_buf_t bytes=uv_buf_init((char *)BUFFER_BYTES(buffer)+start,(unsigned int)size);
-    if(kind==2)error=uv_fs_read(&runtime->loop,&operation->request.file,fd,&bytes,1,offset,file_done);
-    else error=uv_fs_write(&runtime->loop,&operation->request.file,fd,&bytes,1,offset,file_done);
-    if(error<0){uv_fs_req_cleanup(&operation->request.file);unlease(operation);release(operation);return error;}
+    operation->start=start;operation->size=size;operation->request.pool.fd=fd;operation->request.pool.offset=offset;
+    error=pool_submit(runtime,operation,pool_file);
+    if(error){unlease(operation);release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
 int32_t gizlang_io_read(Gizlang_IO *runtime,int32_t fd,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,uint64_t world,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
@@ -451,28 +554,18 @@ static int32_t sync_filesystem(void *state) {
     sync();return 0;
 #endif
 }
-#ifdef _WIN32
-/* Work for kind 11 on Windows: libuv flushes with the handle's own rights, and a directory handle, which has no write
- * access, failed with EPERM; fsync (win32.c) flushes a file and counts a directory's journaled entries as durable. */
-static int32_t sync_descriptor(void *state) { return fsync((int)(intptr_t)state)<0?-errno:0; }
-#endif
-/* A file operation without a buffer on the loop's thread pool, so the calling
- * task suspends instead of the whole thread: 11 makes written data durable
- * (fdatasync, which also covers a changed size), 12 sets the file's length, 15 makes all data
- * written to its file system durable (sync_filesystem). */
+/* A file operation without a buffer on the pool, so the calling task suspends instead of the whole thread: 11 makes
+ * written data durable (fdatasync, which also covers a changed size; on Windows win32.c fsync, which a directory handle
+ * without write access passes), 12 sets the file's length, 15 makes all data written to its file system durable
+ * (sync_filesystem). */
 int32_t gizlang_io_file_control(Gizlang_IO *runtime,int32_t fd,uint32_t kind,int64_t length,uint64_t world,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
     if(fd<0||(kind!=11&&kind!=12&&kind!=15)||length<0)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
-#ifdef _WIN32
-    if(kind==11){operation->kind=13;operation->work=sync_descriptor;operation->work_state=(void *)(intptr_t)fd;operation->request.work.data=operation;error=uv_queue_work(&runtime->loop,&operation->request.work,work_run,work_done);if(error){release(operation);return error;}runtime->pending++;*output=operation;return 0;}
-#endif
-    if(kind==15){operation->kind=13;operation->work=sync_filesystem;operation->work_state=(void *)(intptr_t)fd;operation->request.work.data=operation;error=uv_queue_work(&runtime->loop,&operation->request.work,work_run,work_done);if(error){release(operation);return error;}runtime->pending++;*output=operation;return 0;}
-    operation->kind=kind;operation->request.file.data=operation;
-    if(kind==11&&!file_ring_submit(runtime,operation,GIZLANG_RING_DATASYNC,fd,NULL,0,0)){runtime->pending++;*output=operation;return 0;}
-    if(kind==11)error=uv_fs_fdatasync(&runtime->loop,&operation->request.file,fd,file_done);
-    else error=uv_fs_ftruncate(&runtime->loop,&operation->request.file,fd,length,file_done);
-    if(error<0){uv_fs_req_cleanup(&operation->request.file);release(operation);return error;}
+    if(kind==15){operation->kind=13;operation->work=sync_filesystem;operation->work_state=(void *)(intptr_t)fd;error=pool_submit(runtime,operation,pool_work);}
+    else if(kind==11&&!file_ring_submit(runtime,operation,GIZLANG_RING_DATASYNC,fd,NULL,0,0)){operation->kind=kind;error=0;}
+    else{operation->kind=kind;operation->request.pool.fd=fd;operation->request.pool.offset=length;error=pool_submit(runtime,operation,pool_file);}
+    if(error){release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
 /* A numeric IPv4 or IPv6 address and port as a socket address. */
@@ -1029,14 +1122,43 @@ int32_t gizlang_tcp_accept(Gizlang_TCP *tcp,uint64_t world,Gizlang_TCP **accepte
     if(tcp->incoming){*output=NULL;accept_complete(tcp,0,-1);}
     return 0;
 }
-static void resolved(uv_getaddrinfo_t *request,int status,struct addrinfo *result) {
-    Gizlang_IOOp *operation=request->data;
+/* getaddrinfo's error as libuv's code (the SDK names it). */
+static int32_t resolve_error(int error) {
+    switch(error){
+    case 0:return 0;
+    case EAI_AGAIN:return UV_EAI_AGAIN;
+    case EAI_BADFLAGS:return UV_EAI_BADFLAGS;
+    case EAI_FAIL:return UV_EAI_FAIL;
+    case EAI_FAMILY:return UV_EAI_FAMILY;
+    case EAI_MEMORY:return UV_EAI_MEMORY;
+    case EAI_NONAME:return UV_EAI_NONAME;
+    case EAI_SERVICE:return UV_EAI_SERVICE;
+    case EAI_SOCKTYPE:return UV_EAI_SOCKTYPE;
+#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
+    case EAI_NODATA:return UV_EAI_NODATA;
+#endif
+#if defined(EAI_ADDRFAMILY)
+    case EAI_ADDRFAMILY:return UV_EAI_ADDRFAMILY;
+#endif
+#if defined(EAI_SYSTEM)
+    case EAI_SYSTEM:return errno?-errno:UV_EAI_FAIL;
+#endif
+    default:return UV_EAI_FAIL;
+    }
+}
+static void pool_resolve(Gizlang_IOOp *operation){
+    struct addrinfo hints;memset(&hints,0,sizeof(hints));hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
+    operation->status=resolve_error(getaddrinfo(operation->request.pool.host,NULL,&hints,&operation->request.pool.found));
+}
+/* On the loop, after pool_resolve or a cancel. */
+static void resolved(Gizlang_IOOp *operation) {
+    struct addrinfo *result=operation->status?NULL:operation->request.pool.found;
     int64_t count=0;
     /* Each family keeps half the slots first, then the rest fill in order: a name with more than
      * GIZLANG_RESOLVE_MAX IPv6 addresses listed first (a CDN) still gives an IPv4-only host its IPv4 ones. */
     int64_t kept[2]={0,0};
     for(int pass=0;pass<2;pass++){
-        for(struct addrinfo *entry=status?NULL:result;entry&&count<GIZLANG_RESOLVE_MAX;entry=entry->ai_next){
+        for(struct addrinfo *entry=result;entry&&count<GIZLANG_RESOLVE_MAX;entry=entry->ai_next){
             if(entry->ai_family!=AF_INET6&&entry->ai_family!=AF_INET)continue;
             const int family=entry->ai_family==AF_INET6;
             if(pass==0&&kept[family]>=GIZLANG_RESOLVE_MAX/2)continue;
@@ -1050,8 +1172,8 @@ static void resolved(uv_getaddrinfo_t *request,int status,struct addrinfo *resul
         }
     }
     operation->transferred=count;
-    if(result)uv_freeaddrinfo(result);
-    operation->status=status==UV_EAI_CANCELED?UV_ECANCELED:status;complete(operation);
+    if(operation->request.pool.found)freeaddrinfo(operation->request.pool.found);
+    free(operation->request.pool.host);
 }
 int32_t gizlang_io_resolve(Gizlang_IO *runtime,const char *host,uint64_t world,char *address,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
@@ -1060,10 +1182,10 @@ int32_t gizlang_io_resolve(Gizlang_IO *runtime,const char *host,uint64_t world,c
     if(strcmp(host,"localhost"))gizlang_inputs_note('x',-1,host,strlen(host));
     memset(address,0,GIZLANG_RESOLVE_MAX*64);
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
-    operation->kind=8;operation->address=address;operation->request.resolve.data=operation;
-    struct addrinfo hints;memset(&hints,0,sizeof(hints));hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
-    error=uv_getaddrinfo(&runtime->loop,&operation->request.resolve,resolved,host,NULL,&hints);
-    if(error){release(operation);return error;}
+    operation->kind=8;operation->address=address;
+    if(!(operation->request.pool.host=strdup(host))){release(operation);return GIZLANG_IO_MEMORY;}
+    error=pool_submit(runtime,operation,pool_resolve);
+    if(error){free(operation->request.pool.host);release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
 static void tcp_closed(uv_handle_t *handle) {
@@ -1096,12 +1218,10 @@ int32_t gizlang_io_cancel(Gizlang_IOOp *operation) {
     if(operation->kind==7){accept_complete(operation->tcp,UV_ECANCELED,-1);return 0;}
     if(operation->kind==10){receive_complete(operation->udp,UV_ECANCELED,0);return 0;}
     if(operation->kind==9||operation->kind==14)return UV_EINVAL;   /* a send, a signal: not cancellable */
-    if(operation->kind==8)return uv_cancel((uv_req_t *)&operation->request.resolve);
     if(operation->kind==6)return uv_cancel((uv_req_t *)&operation->request.write);
-    if(operation->kind==13)return uv_cancel((uv_req_t *)&operation->request.work);
     if(operation->kind==4)return UV_EINVAL;
     if(operation->ringed)return UV_EBUSY;
-    return uv_cancel((uv_req_t *)&operation->request.file);
+    return pool_cancel(operation);
 }
 
 void gizlang_cancel_retain(Gizlang_Cancel *cancel){

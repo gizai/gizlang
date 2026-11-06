@@ -1708,9 +1708,8 @@ int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *context, int64
 static int32_t resolve(Gizlang_Context *context, int32_t *status, int64_t address, int64_t length, char numeric[GIZLANG_RESOLVE_MAX * 64], int64_t *count) {
     char host[DNS_HOST_CAPACITY]; *count = 0;
     if (!terminated(host, sizeof(host), address, length) || !length) return UV_EINVAL;
-    /* A numeric address (no zone) is its own answer. getaddrinfo runs on the thread pool, and the first pool call starts
-     * all of its threads: a server that listened on 127.0.0.1 held 64 threads from its start, and each UDP
-     * datagram to a numeric host waited for a pool thread. Other forms (127.1, fe80::1%eth0) still go to getaddrinfo. */
+    /* A numeric address (no zone) is its own answer: getaddrinfo runs on a pool thread (io.c), and each UDP datagram to
+     * a numeric host waited for one. Other forms (127.1, fe80::1%eth0) still go to getaddrinfo. */
     struct sockaddr_in6 parsed; memset(&parsed, 0, sizeof(parsed));
     if (!strchr(host, '%') && uv_inet_pton(AF_INET6, host, &parsed.sin6_addr) == 0) {
         memset(numeric, 0, GIZLANG_RESOLVE_MAX * 64); parsed.sin6_family = AF_INET6;
@@ -2194,7 +2193,6 @@ static char **environment_with(char **adds,int inherit,int spawned,int64_t *erro
     }
     for(size_t i=0;i<inherited;i++){
         int replaced=0;
-        if(gizlang_file_pool_set&&!strncmp(environ[i],"UV_THREADPOOL_SIZE=",19))continue;
         /* The descriptors this process was handed are its own (gizlang_system_handed), never a spawned child's; an exec keeps
          * them (the same process), so `giz storage node start --listen HOST:handed` reaches the storage tool with them. */
         if(spawned&&!strncmp(environ[i],"GIZLANG_HANDED=",15))continue;

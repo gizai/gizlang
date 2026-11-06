@@ -240,10 +240,11 @@ Verification:
 - A write is durable only after `Stream.sync` returns. `Stream.sync` runs fdatasync.
 - Each event loop sends its reads, writes and fdatasyncs to its own io_uring, made on the first
   call (`runtime/uring.c`). A program that only reads and writes files starts no pool thread.
-- Other blocking calls (truncate, syncfs, DNS, work) and every file call on a kernel without
-  io_uring share one pool of 64 threads (libuv's default is 4: four fsyncs that wait stopped
-  every other file call). `UV_THREADPOOL_SIZE` sets another size. A process whose cgroup allows
-  fewer than 1024 tasks keeps 4 (`runtime/io.c`).
+- Other blocking calls (truncate, syncfs, DNS names, work) and every file call on a kernel
+  without io_uring share the process's own pool (`runtime/io.c`). It starts a thread only when a
+  call finds none idle, up to 64 (4 where the cgroup allows fewer than 1024 tasks), and a thread
+  ends after 10 s without work. libuv's pool started all of its threads at the first call, so a
+  server held 64 threads after one name lookup or truncate.
 - A created, renamed or removed entry is durable only after `Dir.sync` of its directory.
 - `Dir.syncFilesystem` makes all data written to the file system of a directory durable, with
   the entries of its directories, in one syncfs on the thread pool (sync where there is no
