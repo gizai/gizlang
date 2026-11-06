@@ -167,6 +167,8 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   `Task.Fault.message`. A thread's fault that nothing joined is printed when its spawner ends.
 - Each task keeps its own root chain. While the task is suspended, the chain is parked in the
   heap, so collection traces every task.
+- A task's stack (8 MiB of addresses, `GIZLANG_TASK_STACK`) is cut from a run of neighbours: a stack's top page and
+  the next one's guard share one page table, so a task costs one table (4 KiB), not two (`task.c` `stack_cut`).
 - Each task keeps its own stack floor: the end of its stack plus the reserve
   (`gizlang_stack_floor` for the own stack of a thread).
 - The box of a task holds its closure, then its result. The layout key of the result is

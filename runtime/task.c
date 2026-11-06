@@ -301,8 +301,11 @@ struct Gizlang_Scheduler {
      * included): a spawn then costs no mmap, guard or page faults (12 µs a
      * query in GizDB, b497234), and an exit no munmap (4.4 µs a task at
      * 100,000, bench/runtime/tasks). Past the first 16 their pages are given back
-     * with MADV_FREE, so the list holds address space, not memory. */
+     * with MADV_DONTNEED, so the list holds address space, not memory. MADV_FREE left them in the RSS and the cgroup
+     * until the host ran short: a server held 120 MB after a burst of 10,000 connections. */
     void **spare; size_t spare_size; int64_t spares, spare_capacity, cold;
+    /* New stacks are cut from runs of neighbours (stack_cut): arena is the next one, arena_left how many are left. */
+    char *arena; size_t arena_size; int64_t arena_left, arena_run;
 };
 
 /* The scheduler a new stack finds in gizlang_task_entry. */
@@ -379,13 +382,47 @@ static void release_stack(Gizlang_Task *task) {
     if (scheduler->spares < scheduler->spare_capacity) {
         scheduler->spare[scheduler->spares++] = task->stack; scheduler->spare_size = task->stack_size;
         if (scheduler->spares - scheduler->cold > TASK_WARM_STACKS) {
-            if (madvise(scheduler->spare[scheduler->cold], task->stack_size, MADV_FREE) != 0) {
+            if (madvise(scheduler->spare[scheduler->cold], task->stack_size, MADV_DONTNEED) != 0) {
                 munmap(scheduler->spare[scheduler->cold], task->stack_size);
                 scheduler->spare[scheduler->cold] = scheduler->spare[--scheduler->spares];
             } else scheduler->cold++;
         }
     } else munmap(task->stack, task->stack_size);
     task->stack = NULL;
+}
+/* A new stack of SIZE bytes. A task touches its stack's top page and its guard page, and Linux holds one 4 KiB page
+ * table for each 2 MiB of addresses in use. Separate mappings of 8 MiB lay apart (the kernel aligns them for huge
+ * pages), so each task took two tables: 8 KiB, more than its 4.6 KiB of pages (bench/runtime/tasks). So on Linux a
+ * stack is cut from a run of neighbours that starts 1 MiB into a 2 MiB window: a stack's top page and the next one's
+ * guard share a table, one a task. Runs grow from 4 stacks to 64; freeing one stack unmaps only its part. Elsewhere
+ * each stack is its own mapping: Windows' munmap releases a whole allocation. */
+static void *stack_cut(Gizlang_Scheduler *scheduler, size_t size) {
+#if defined(__linux__)
+    enum { WINDOW = 2u << 20 };
+    if (!scheduler->arena_left || scheduler->arena_size != size) {
+        if (scheduler->arena_left) munmap(scheduler->arena, (size_t)scheduler->arena_left * scheduler->arena_size);
+        scheduler->arena_left = 0;
+        int64_t count = scheduler->arena_run ? scheduler->arena_run * 2 : 4;
+        if (count > 64) count = 64;
+        size_t bytes = (size_t)count * size, slack = size % WINDOW ? 0 : WINDOW;
+        char *raw = mmap(NULL, bytes + slack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | GIZLANG_STACK_FLAGS, -1, 0);
+        if (raw == MAP_FAILED) return MAP_FAILED;
+        char *start = raw;
+        if (slack) {
+            start = (char *)(((uintptr_t)raw + WINDOW / 2 + WINDOW - 1) / WINDOW * WINDOW - WINDOW / 2);
+            if (start > raw) munmap(raw, (size_t)(start - raw));
+            if (raw + slack > start) munmap(start + bytes, (size_t)(raw + slack - start));
+        }
+        /* A huge page under a stack's top would cost 2 MiB a task where MAP_STACK does not already refuse them. */
+        madvise(start, bytes, MADV_NOHUGEPAGE);
+        scheduler->arena = start; scheduler->arena_size = size; scheduler->arena_left = count; scheduler->arena_run = count;
+    }
+    char *stack = scheduler->arena; scheduler->arena += size; scheduler->arena_left--;
+    return stack;
+#else
+    (void)scheduler;
+    return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | GIZLANG_STACK_FLAGS, -1, 0);
+#endif
 }
 static void reap(Gizlang_Scheduler *scheduler) {
     if (scheduler->zombie && scheduler->zombie != scheduler->current) { release_stack(scheduler->zombie); scheduler->zombie = NULL; }
@@ -743,8 +780,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     task->stack_size = stack_bytes();
     int fresh = !(scheduler->spares && scheduler->spare_size == task->stack_size);
     if (!fresh && scheduler->cold >= scheduler->spares) scheduler->cold = scheduler->spares - 1;
-    task->stack = !fresh ? scheduler->spare[--scheduler->spares]
-        : mmap(NULL, task->stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | GIZLANG_STACK_FLAGS, -1, 0);
+    task->stack = !fresh ? scheduler->spare[--scheduler->spares] : stack_cut(scheduler, task->stack_size);
     if (!task->box || task->stack == MAP_FAILED) {
         if (task->box) gizlang_buffer_free(context, task->box);
         if (task->stack != MAP_FAILED) munmap(task->stack, task->stack_size);
@@ -929,6 +965,7 @@ void gizlang_scheduler_destroy(Gizlang_Scheduler *scheduler) {
     if (!scheduler) return;
     unwatch(scheduler);
     unmap_spares(scheduler);
+    if (scheduler->arena_left) munmap(scheduler->arena, (size_t)scheduler->arena_left * scheduler->arena_size);
     free(scheduler->spare);
     free(scheduler->joined);
     free(scheduler->table); free(scheduler->generations); free(scheduler->free_slots); free(scheduler);
