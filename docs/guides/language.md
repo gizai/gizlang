@@ -365,7 +365,7 @@ giz check const_error.giz
 ```
 
 ```text
-const_error.giz:3:5: error E_IMMUTABLE in main: cannot assign to, or pass as mut, a const binding or an immutable value: declare it with let
+const_error.giz:3:5: error E_IMMUTABLE in main: cannot assign to, or pass as mut, a const binding or an immutable value: declare `total` with let
         total = 2;
         ^^^^^
 ```
