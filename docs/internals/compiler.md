@@ -232,7 +232,7 @@ you read any other module.**
   own scratch area when it starts.
 - Tokens stay indexes into the token table. Node identities stay aligned arena offsets. The
   named syntax owners access them.
-- The workspace is one flat view so that the compiler needs no heap. A request starts again by
+- The program (header, tokens and node arena) is one flat view. A request starts again by
   clearing the header, and any word can hold a node identity.
 - Code reads and writes a node word only through its accessor. `syntax.giz` owns each word that
   more than one pass reads (`a`, `next`, `resolvedTo`, `literalDatum`, and the others). It also
@@ -242,7 +242,9 @@ you read any other module.**
 - Native layout queries use `ir.giz`'s existing `naturalSize`, `naturalAlign` and `naturalOffset`. The checker validates
   fixed unmanaged fields and contracts, and direct lowering and module-constant folding share `layoutQuery`.
   Queries remain semantic calls in canonical source; projecting a program never removes a layout contract.
-- The compiler allocates nothing on the heap. It never recurses past fixed depth limits (`E_LIMIT`).
+- Nodes and types live only in the arena. A pass may keep a scratch list (`Vec`) of arena offsets or spans for
+  the length of one request, such as the docs of `wasDocs`; it never holds program state across requests. The
+  compiler never recurses past fixed depth limits (`E_LIMIT`).
 - A compiler function that can fail declares no `throws`. It calls `fail(w, E_x)` (or `failAt`, `failLimit`): the
   first error goes to `W_ERROR`, with `W_ERROR_TOKEN`, `W_FUNCTION` and the `W_DETAIL` slots, and the call returns 0.
   The caller tests `w[W_ERROR]`. This is the one exception to the `throws` rule of the contributor guide: a check
@@ -473,9 +475,8 @@ Docs and annotations are workspace roots (`NODE_DOC`, `NODE_ANNOTATION`). They a
 declaration that they belong to, and their target is in `binding`. No node word or header
 word was added for them.
 
-- Graph v8 imports documentation and nominal annotations into the same roots. This includes
+- A graph imports documentation and nominal annotations into the same roots. This includes
   the field and function `@was` names that Live migration uses.
-- Graph v7 keeps its explicit three-field schema and has no metadata.
 
 ### Packages
 
@@ -602,6 +603,11 @@ connections there, one after the other, with the same requests, until the proces
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
 INCREMENTAL is 1 when the kept program took the edit.
+
+The resident check does not lower. Every judgment of a program is the checker's (`checkProgram`, then `checkNodes`
+over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package` does: a Ref
+that crosses to a thread or a crossing channel, or a Ref whose target has no heap layout, is `E_MEMORY_UNSUPPORTED`
+in both.
 
 An edit is a delta after the kept text: the new text of the file. The compiler scans and parses it behind the old tokens
 (`compiler/driver/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
@@ -1198,7 +1204,8 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 
 ## Canonical graph
 
-`.gizgraph` files are versioned JSON: `gizlang.graph.v7` or `gizlang.graph.v8`.
+`.gizgraph` files are versioned JSON, `gizlang.graph.v8`, with four fields: `format`, `nodes`, `roots` and
+`metadata` (an empty list when there is none). Other versions are refused.
 
 - Every declaration and node has a stable ID. Edges are `{"$node": id}`.
 - Roots are `fn`, `record`, `variant`, `generic`, `protocol`, `module` and `const`.
