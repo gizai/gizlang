@@ -118,7 +118,9 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
   state (no action, no field of a row) only reads, outside a transaction.
 - `value` or `checked` on an `input`, `select` or `textarea` is two-way when it is a state name (`value={filter}`) or a field of
   the row of an `each` over a table, or over a constant of the page that reads one table (`checked={t.done}`, needs `key`). Such a control is named by the page; it has no `name`.
-  A state is sent on change; a field is written to its row on change, through the same Gate as an action.
+  A state is sent on change; a field is written to its row on change, through the same Gate as an action. A text area
+  bound to a field also writes after a pause in typing and when the page is hidden; it carries `data-unsaved` until an
+  answer confirms the text it sent, and the page asks before it is left while one does or a write is in flight.
 - A component that renders a control takes the binding as props: `<ModelPicker value={model}/>` or `value={a.model}`
   passes `form`, `name` and `value`, and the component puts `data-b` on its control when `form` is set. `onclick` on a
   component (`ChatStop`) passes the `form`, `name` and `value` of its button the same way.
