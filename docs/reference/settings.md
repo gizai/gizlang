@@ -58,6 +58,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | Variable | Effect | More |
 | --- | --- | --- |
 | `GIZDB_PASSWORD` | The password that the GizDB server asks for. The same as `--password`. | [GizDB server](../guides/gizdb-server.md) |
+| `GIZDB_STATE_SOCKET` | The socket of the typed state service that `gizdb state` talks to. The same as `--socket`. | [Database](../internals/database.md) |
 | `GIZDB_MODELS`, `GIZDB_MODELS_ALLOW`, `GIZDB_MODELS_LIMIT` | The models folder of SQL ML functions, the model names that may be fetched, and the bytes that they may hold. | [SQL ML](../guides/ml.md) |
 | `GIZ_STORAGE_NODES`, `GIZ_STORAGE_CREDENTIAL`, `GIZ_STORAGE_SITE` | For a GizFS client: the nodes of the range, the issued credential, and the site to read from first. | [Storage](../guides/storage.md) |
 | `GIZ_STORAGE_BUCKET_ACCESS`, `GIZ_STORAGE_BUCKET_SECRET`, `GIZ_STORAGE_BUCKET_REGION`, `GIZ_STORAGE_BUCKET_VIRTUAL` | For a GizFS node that keeps its bytes in an S3 bucket: the access key, the secret key, the region (default `us-east-1`), and `1` for virtual-hosted bucket addresses. | [Storage](../guides/storage.md) |
