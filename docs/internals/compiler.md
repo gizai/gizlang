@@ -34,7 +34,7 @@ It changes source, a canonical graph or a package into LLVM IR or a diagnostic. 
 | Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries`, `types` (questions about a checked type or place, which the back end and the tools ask too), `narrow` (what a test proves about a local: a held Option, a union case), `effects` (the fixed point of effect masks, the rows that bound them, and the checks after the bodies), `derive` (the functions the compiler writes for a type: JSON, shown, `_kind_name`, enum names), `native_module` (the native boundary: C and runtime declarations, their grants, native modules) |
 | Lower markup (TSX) to `gizlang/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
 | Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
-| Remove the internal functions that nothing reaches. This step does not apply to live generations, whose units are keyed. | `prune` |
+| Generate only the internal functions that the module's text names (`llvm` `emitReached`, after the entries: what each one names follows it), then remove the globals that nothing reaches. A process and a test program are closed: every function but their entries is internal. A live generation's units call one another, so its functions stay global and all are generated. | `llvm`, `prune` |
 | Or print source, or plan. | `projection`, `facts` (what the check recorded) and `factreply` (its reply) |
 | Answer a request: entry, tool protocol, edits, the resident check, error names and text, inspection. | `driver/`: `main`, `transaction`, `resident`, `explain`, `inspection` |
 
@@ -216,7 +216,7 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
 - **Layout.** The cases of a union share storage, and dup and drop look only at the active case. A record of more
   than six words passes by pointer; a local or an element passes where it is.
 - **Constants.** A Vec literal of constants is an immortal global, like a string literal.
-- **Inlining.** A program is one module whose functions are internal. A runtime operation is split into a small inline
+- **Inlining.** A program or a test program is one module whose functions are internal. A runtime operation is split into a small inline
   common case and an out-of-line rest (`concat`, `push`).
 
 ## Workspace and limits
