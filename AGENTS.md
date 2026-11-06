@@ -79,6 +79,7 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   `--warmup` for a database's kernels ([BENCHMARKS](docs/operations/benchmarks.md#a-release-build-for-an-ab)).
 - After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
   (minutes): start it detached and poll its log; `GIZLANG_LOCAL=1` builds here instead of on a remote slot.
+- The fleet: build slots in `~/.config/gizlang/slots`; every server, office and VPS, in `../giz/docs/ops/infra.md`.
 - `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. A new SDK module is an entry in `sdk/package.json`:
   the compiler reads the names from the bundle the host appends, so no compiler source changes.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
