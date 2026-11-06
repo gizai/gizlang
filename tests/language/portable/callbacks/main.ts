@@ -30,7 +30,8 @@ function shown(v: string | number | undefined): string {
 const found = new Map<string, string>([["a", "x"]]);
 console.log(`${shown(found.get("a"))} ${shown(found.get("b"))}`);
 const answer = Response.json({ id: found.get("a") ?? "" }, { status: 201 });
-console.log(`${answer.status} ${answer.headers.get("content-type")} ${await answer.text()}`);
+// The media type: Bun adds `;charset=utf-8`, which the Fetch standard does not.
+console.log(`${answer.status} ${(answer.headers.get("content-type") ?? "").split(";")[0]} ${await answer.text()}`);
 function tally(): number {
     let n = 0;
     function add(by: number) { n = n + by; }

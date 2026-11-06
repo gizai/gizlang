@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A .ts file keeps TypeScript's names and errors: a class may be named View, and a function that throws an Error may
-// also call one that fails with another type (a SQL error), which its caller catches as an Error. A Record takes a
-// computed key.
-import { open } from "gizlang/sql";
+// A .ts file keeps TypeScript's names and errors: a class may be named View, and a caught Error has its message. A
+// Record takes a computed key. (A SQL error caught as an Error is tests/language/typescript/ts-sql-errors: on Node a
+// query is a promise, which giz does not await yet.)
 
 class View<T> {
     rows: T[];
@@ -13,14 +12,12 @@ class View<T> {
 
 function count(table: string): number {
     if (table === "") { throw new Error("no table"); }
-    const db = open(":memory:");
-    return db.query(`select count(*) from ${table}`, []).rows.length;
+    return table.length;
 }
 
 const view = new View<{ id: string }>([{ id: "a" }]);
 console.log(view.rows[0].id);
 try { count(""); } catch (error) { console.log(error instanceof Error, error.message); }
-try { count("missing"); } catch (error) { console.log(error instanceof Error, error.message.includes("missing")); }
 const scores: Record<string, number> = { [view.rows[0].id]: 2, b: 3 };
 for (const [name, score] of Object.entries(scores)) { console.log(name, score); }
 // A constructor parameter named as a field is a parameter unless a modifier makes it a property.
