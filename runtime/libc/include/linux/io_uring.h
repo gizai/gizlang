@@ -27,8 +27,13 @@ struct io_uring_params {
 #define IORING_OFF_CQ_RING 0x8000000ull
 #define IORING_OFF_SQES 0x10000000ull
 #define IORING_FEAT_SINGLE_MMAP (1u << 0)
+#define IORING_FEAT_NODROP (1u << 1)
+#define IORING_FEAT_RW_CUR_POS (1u << 3)
+#define IORING_FSYNC_DATASYNC (1u << 0)
+#define IORING_REGISTER_EVENTFD 4
 #define IORING_ENTER_GETEVENTS (1u << 0)
 #define IORING_OP_NOP 0
+#define IORING_OP_FSYNC 3
 #define IORING_OP_READ 22
 #define IORING_OP_WRITE 23
 #define IORING_OP_URING_CMD 46

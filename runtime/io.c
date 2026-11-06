@@ -24,6 +24,9 @@
 #ifndef _WIN32
 #include <sys/socket.h>
 #endif
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
 #if UV_VERSION_HEX < 0x013500
 #error "Gizlang common I/O requires libuv 1.53+ write cancellation accounting"
 #endif
@@ -85,6 +88,14 @@ struct Gizlang_IO {
     uint32_t reclaim_initialized;
     _Atomic uint32_t waiting;
     Gizlang_IO *reclaim_next;
+    /* File calls on the loop's own io_uring (uring.c), made at the first one: file_ring_state is 0 untried, 1 ready, -1
+     * none (they go to libuv's pool). Its completions signal file_event, which file_poll watches, referenced while calls
+     * are in flight. */
+    void *file_ring;
+    int32_t file_ring_state;
+    int file_event;
+    uint64_t file_inflight;
+    uv_poll_t file_poll;
 };
 struct Gizlang_Cancel {
     _Atomic uint64_t references;
@@ -126,6 +137,7 @@ struct Gizlang_IOOp {
     void *user;
     uint64_t world;
     uint32_t kind, cancel_requested, finishing, buffer_write, standing;
+    uint32_t ringed;         /* a file call on the loop's ring (file_ring_submit): it cannot be cancelled */
     Gizlang_TCP *tcp;
     Gizlang_UDP *udp;
     uint64_t start, size;
@@ -209,6 +221,12 @@ int32_t gizlang_io_destroy(Gizlang_IO *runtime) {
          * never wait for IO or run a foreign/user completion during teardown. */
         uv_run(&runtime->loop,UV_RUN_NOWAIT);
     }
+#if defined(__linux__)
+    if(runtime->file_ring){
+        uv_close((uv_handle_t *)&runtime->file_poll,NULL);uv_run(&runtime->loop,UV_RUN_NOWAIT);
+        gizlang_file_ring_close(runtime->file_ring);close(runtime->file_event);runtime->file_ring=NULL;
+    }
+#endif
     error=uv_loop_close(&runtime->loop);if(error)return error;
     free(runtime);return 0;
 }
@@ -295,6 +313,43 @@ static void file_done(uv_fs_t *request) {
     else operation->transferred=request->result;
     uv_fs_req_cleanup(request);complete(operation);
 }
+#if defined(__linux__)
+/* The ring's completions: the eventfd is read first, so a completion after the last one taken signals it again. */
+static void file_ring_ready(uv_poll_t *poll,int status,int events){
+    Gizlang_IO *runtime=poll->data;(void)status;(void)events;
+    uint64_t count;while(read(runtime->file_event,&count,sizeof(count))<0&&errno==EINTR){}
+    uint64_t user;int32_t result;
+    while(gizlang_file_ring_next(runtime->file_ring,&user,&result)){
+        Gizlang_IOOp *operation=(Gizlang_IOOp *)(uintptr_t)user;
+        if(result<0)operation->status=result;else operation->transferred=result;
+        if(--runtime->file_inflight==0)uv_unref((uv_handle_t *)&runtime->file_poll);
+        complete(operation);
+    }
+}
+/* The loop's file ring, made at its first file call; NULL when the kernel gives none. */
+static void *file_ring(Gizlang_IO *runtime){
+    if(runtime->file_ring_state)return runtime->file_ring_state>0?runtime->file_ring:NULL;
+    runtime->file_ring_state=-1;
+    int event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);if(event<0)return NULL;
+    void *ring=gizlang_file_ring(event);
+    if(!ring||uv_poll_init(&runtime->loop,&runtime->file_poll,event)){gizlang_file_ring_close(ring);close(event);return NULL;}
+    runtime->file_poll.data=runtime;runtime->file_ring=ring;runtime->file_event=event;runtime->file_ring_state=1;
+    if(uv_poll_start(&runtime->file_poll,UV_READABLE,file_ring_ready)){runtime->file_ring_state=-2;return NULL;}
+    uv_unref((uv_handle_t *)&runtime->file_poll);return ring;
+}
+/* OPERATION's call on the loop's ring: 0, or nonzero when it goes to libuv's pool instead. */
+static int file_ring_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,int op,int32_t fd,void *data,unsigned size,int64_t offset){
+    void *ring=file_ring(runtime);if(!ring)return -1;
+    if(gizlang_file_ring_submit(ring,op,fd,data,size,offset,(uint64_t)(uintptr_t)operation))return -1;
+    operation->ringed=1;
+    if(runtime->file_inflight++==0)uv_ref((uv_handle_t *)&runtime->file_poll);
+    return 0;
+}
+#else
+static int file_ring_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,int op,int32_t fd,void *data,unsigned size,int64_t offset){
+    (void)runtime;(void)operation;(void)op;(void)fd;(void)data;(void)size;(void)offset;return -1;
+}
+#endif
 static Gizlang_IOOp *allocate(Gizlang_IO *runtime,uint64_t world,Gizlang_IOCallback callback,void *user) {
     Gizlang_IOOp *operation=gizlang_block_alloc(sizeof(*operation));if(!operation)return NULL;
     memset(operation,0,sizeof(*operation));
@@ -365,6 +420,9 @@ static int32_t file_submit(Gizlang_IO *runtime,int32_t fd,Gizlang_Buffer *buffer
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
     error=lease(buffer,kind==2);if(error){release(operation);return error;}
     operation->buffer=buffer;operation->buffer_write=kind==2;operation->kind=kind;operation->request.file.data=operation;
+    if(!file_ring_submit(runtime,operation,kind==2?GIZLANG_RING_READ:GIZLANG_RING_WRITE,fd,BUFFER_BYTES(buffer)+start,(unsigned)size,offset)){
+        runtime->pending++;*output=operation;return 0;
+    }
     uv_buf_t bytes=uv_buf_init((char *)BUFFER_BYTES(buffer)+start,(unsigned int)size);
     if(kind==2)error=uv_fs_read(&runtime->loop,&operation->request.file,fd,&bytes,1,offset,file_done);
     else error=uv_fs_write(&runtime->loop,&operation->request.file,fd,&bytes,1,offset,file_done);
@@ -411,6 +469,7 @@ int32_t gizlang_io_file_control(Gizlang_IO *runtime,int32_t fd,uint32_t kind,int
 #endif
     if(kind==15){operation->kind=13;operation->work=sync_filesystem;operation->work_state=(void *)(intptr_t)fd;operation->request.work.data=operation;error=uv_queue_work(&runtime->loop,&operation->request.work,work_run,work_done);if(error){release(operation);return error;}runtime->pending++;*output=operation;return 0;}
     operation->kind=kind;operation->request.file.data=operation;
+    if(kind==11&&!file_ring_submit(runtime,operation,GIZLANG_RING_DATASYNC,fd,NULL,0,0)){runtime->pending++;*output=operation;return 0;}
     if(kind==11)error=uv_fs_fdatasync(&runtime->loop,&operation->request.file,fd,file_done);
     else error=uv_fs_ftruncate(&runtime->loop,&operation->request.file,fd,length,file_done);
     if(error<0){uv_fs_req_cleanup(&operation->request.file);release(operation);return error;}
@@ -1041,6 +1100,7 @@ int32_t gizlang_io_cancel(Gizlang_IOOp *operation) {
     if(operation->kind==6)return uv_cancel((uv_req_t *)&operation->request.write);
     if(operation->kind==13)return uv_cancel((uv_req_t *)&operation->request.work);
     if(operation->kind==4)return UV_EINVAL;
+    if(operation->ringed)return UV_EBUSY;
     return uv_cancel((uv_req_t *)&operation->request.file);
 }
 
