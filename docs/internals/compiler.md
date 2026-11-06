@@ -604,10 +604,12 @@ connections there, one after the other, with the same requests, until the proces
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
 INCREMENTAL is 1 when the kept program took the edit.
 
-The resident check does not lower. Every judgment of a program is the checker's (`checkProgram`, then `checkNodes`
-over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package` does: a Ref
-that crosses to a thread or a crossing channel, or a Ref whose target has no heap layout, is `E_MEMORY_UNSUPPORTED`
-in both.
+A check does not lower, resident or not. Every judgment of a program is the checker's (`checkProgram`, then
+`checkNodes` over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package`
+does: a Ref that crosses to a thread or a crossing channel, or a Ref whose target has no heap layout, is
+`E_MEMORY_UNSUPPORTED` in both. A `machine_` function declared outside `gizlang/target` is `E_MODULE`: its signature
+is that module's. What depends on the build is the build's error: a C export's signature in a freestanding image, a
+machine operation the target lacks (`machine_argument` on a 32-bit CPU), the IR's size against its output.
 
 An edit is a delta after the kept text: the new text of the file. The compiler scans and parses it behind the old tokens
 (`compiler/driver/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
