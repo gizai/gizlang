@@ -1708,6 +1708,19 @@ int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *context, int64
 static int32_t resolve(Gizlang_Context *context, int32_t *status, int64_t address, int64_t length, char numeric[GIZLANG_RESOLVE_MAX * 64], int64_t *count) {
     char host[DNS_HOST_CAPACITY]; *count = 0;
     if (!terminated(host, sizeof(host), address, length) || !length) return UV_EINVAL;
+    /* A numeric address (no zone) is its own answer. getaddrinfo runs on the thread pool, and the first pool call starts
+     * all of its threads: a server that listened on 127.0.0.1 held 64 threads from its start, and each UDP
+     * datagram to a numeric host waited for a pool thread. Other forms (127.1, fe80::1%eth0) still go to getaddrinfo. */
+    struct sockaddr_in6 parsed; memset(&parsed, 0, sizeof(parsed));
+    if (!strchr(host, '%') && uv_inet_pton(AF_INET6, host, &parsed.sin6_addr) == 0) {
+        memset(numeric, 0, GIZLANG_RESOLVE_MAX * 64); parsed.sin6_family = AF_INET6;
+        uv_ip6_name(&parsed, numeric, 64); *count = 1; return 0;
+    }
+    struct sockaddr_in four; memset(&four, 0, sizeof(four));
+    if (uv_inet_pton(AF_INET, host, &four.sin_addr) == 0) {
+        memset(numeric, 0, GIZLANG_RESOLVE_MAX * 64); four.sin_family = AF_INET;
+        uv_ip4_name(&four, numeric, 64); *count = 1; return 0;
+    }
     Wait wait = {gizlang_task_current(context), 0, {0}}; Gizlang_IOOp *operation = NULL;
     int32_t error = gizlang_services_resolve(context->world_services, host, numeric, finished, &wait, &operation);
     if (error) return error;
