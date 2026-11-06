@@ -33,6 +33,22 @@ Each task stack has a guard page below it.
 - `runtime/task.c` uses guard regions, and falls back to `mprotect` on older kernels, where the limit stays.
 - A spawn that cannot make its guard fails with R011. It does not run without a guard.
 
+## Page tables
+
+Peak RSS leaves out the page tables (`VmPTE` in `/proc/PID/status`). The kernel holds one 4 KiB table for each 2 MiB
+of addresses in use, and a task uses two pages: the top of its stack and its guard.
+
+- Separate 8 MiB mappings lay apart, so each task took two tables: 8 KiB, more than its 4.6 KiB of pages.
+- `runtime/task.c` `stack_cut` cuts stacks from runs of neighbours that start 1 MiB into a 2 MiB window. A stack's top
+  page and the next stack's guard then share one table.
+
+Measured 2026-11-07 on backup (Linux 7.0, peak values):
+
+| N | Before: RSS, page tables, spawn | Runs of neighbours |
+|---|---|---|
+| 100,000 | 459 MB, 803 MB, 521 ms | 459 MB, 409 MB, 362 ms |
+| 1,000,000 | 4.56 GB, 8.03 GB, 5.05 s | 4.56 GB, 4.09 GB, 3.10 s |
+
 ## Where the time goes
 
 At 100,000 tasks, with different round counts:
@@ -43,7 +59,9 @@ At 100,000 tasks, with different round counts:
 | Switch when the stack of every task is cold (rounds 10 to 40) | 0.33 µs | 0.2 µs |
 
 - The rest of the time was the end of each task: its stack was unmapped (4.4 µs for each task).
-- Now finished stacks are kept for later spawns, and `MADV_FREE` gives their pages back (1.6 µs).
+- Now finished stacks are kept for later spawns. Past 16, `MADV_DONTNEED` gives their pages back. `MADV_FREE` (1.6 µs)
+  left them in the RSS until the host ran short: an HTTP server held 120 MB after 10,000 connections closed at once,
+  51 MB with `MADV_DONTNEED`.
   When the World ends, they are unmapped as runs of neighbors. One by one, a million of them took 2.3 s.
 - The gap that stays: a task costs at least one touched stack page (4 KB), more than the growable
   stacks of 2-2.5 KB of Go, and the cold switch.
