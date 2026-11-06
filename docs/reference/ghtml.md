@@ -107,6 +107,8 @@ new page, and the kernel morphs it in. Without JavaScript the same page is a pla
 
 The generated page and its layouts declare one revision in the form. A mutation from an older revision is refused
 with 409 before its event or bound field writes run. Scripted clients must send the revision from the served form.
+The kernel takes the current page in place for that 409 (it carries `x-giz-stale`), keeping what the person typed,
+and does not send the write again; a form without the kernel goes back to the page.
 Route guards run for both ordinary and live rendering. The initial HTML opens no watch; the kernel requests its
 live snapshot explicitly, so a browser with scripts disabled holds no watch lease.
 
