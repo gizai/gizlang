@@ -1,0 +1,686 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// gizlang/state: typed values at paths, for one program to own and others to read, change and watch: an operating
+// system's settings, an app's preferences, a service's configuration.
+//
+// - A path is segments joined by "/" (`display/monitor/del-a12f`). A value is JSON. A schema ties a path pattern to a
+//   Gizlang type and a rule: every write is read as that type, checked by its constraint annotations
+//   (gizlang/constraints) and the rule, and stored as the type writes it (gizlang/json encode), so a value has one form
+//   and a typo in a field name is refused, not stored.
+// - A commit is a list of edits (put, patch as RFC 7396 JSON Merge Patch, delete), each optionally on the condition of
+//   its path's revision. It is atomic and durable when it answers.
+// - A watch is a prefix and a revision: each path changed after it, once, at its last change, then those of each new
+//   commit. A watcher too far behind gets the prefix's current values instead (reset).
+// - A medium keeps the keys (Medium): the KV engine's log (gizdb/kv/local medium) or one TOML file (tomlFile). A program
+//   imports the one it keeps, so a small image links this module and gizlang/toml alone.
+// - One process owns the store. serve answers JSON-RPC 2.0 lines on a unix-domain socket; one task runs every request
+//   in turn, so commits that arrive together share one sync. `gizdb state` is its command line.
+import {System, Dir, Stream, Listener, PeerCredentials, WRITE, CREATE, TRUNCATE} from "gizlang/system";
+import * as Task from "gizlang/task";
+import * as JsonText from "gizlang/json";
+import {Json} from "gizlang/json";
+import {SortedMap, newSortedMap} from "gizlang/collections";
+import * as Memory from "gizlang/memory";
+import * as Toml from "gizlang/toml";
+import {checkerOf} from "gizlang/constraints";
+
+// ---- the medium -----------------------------------------------------------------------------------
+
+/** A key, its value and the revision of the commit that wrote it. */
+export type Entry = { key: bytes; value: bytes; revision: i64; };
+/** One write of a commit: KEY gets VALUE, or goes when VALUE is none. EXPECT: the key has not changed after that revision
+ * (0: it is absent), so one revision a reader read at guards every key it read; -1 for no condition. */
+export type Write = { key: bytes; value: Option<bytes>; expect: i64; };
+/** A key that a commit of REVISION wrote (VALUE) or deleted (none). */
+export type Change = { revision: i64; key: bytes; value: Option<bytes>; };
+/** The durable changes after a revision, up to REVISION. RESET: the changes were no longer kept, so CHANGES holds every
+ * current key of the prefix instead, and the reader replaces what it knew of the prefix. */
+export type Changed = { reset: bool; changes: Vec<Change>; revision: i64; };
+/** Why a commit failed: a condition did not hold (the key and its revision), a key the medium cannot keep, or the
+ * medium could not be written. */
+export type KvError =
+    | { kind: "conflict"; key: bytes; revision: i64 }
+    | { kind: "invalid"; key: bytes; message: string }
+    | { kind: "io"; message: string };
+
+/** A medium of a store: what keeps its keys, as functions over the medium's own state (gizdb/kv/local medium,
+ * tomlFile). A program holds the one it opened; the store calls nothing else. */
+export type Medium = {
+    /** The entry of KEY, or none. */
+    get: (key: bytes) => Option<Entry>;
+    /** The entries whose keys start with PREFIX, in byte order. */
+    range: (prefix: bytes) => Vec<Entry>;
+    /** Runs WRITES as the next commit, in memory: its revision. */
+    apply: (writes: Vec<Write>) => i64 throws KvError;
+    /** Makes every applied commit durable. */
+    flush: () => void throws KvError;
+    /** The durable changes after revision AFTER of the keys that start with PREFIX. */
+    changes: (prefix: bytes, after: i64) => Changed;
+    /** The last durable revision. */
+    committed: () => i64;
+    /** Flushes and closes the medium. */
+    dispose: () => void throws KvError;
+};
+
+/** A key a commit of REVISION wrote, or deleted (GONE). */
+export type Mark = { revision: i64; key: bytes; gone: bool; };
+/** The changes kept for readers behind the newest revision, after `floor`, in order: about 80 bytes each. A reader at
+ * or after `floor` sees every change since; one before it does not, and neither does a condition. */
+export type Recent = { marks: Vec<Mark>; floor: i64; };
+/** The changes kept: past it the oldest half goes, by whole commits. */
+const RECENT: i64 = 1024;
+
+/** Nothing kept yet, at REVISION: a reader from before it reads its prefix whole. */
+export function recentAt(revision: i64): Recent { return { marks: [], floor: revision }; }
+/** Keeps MARK; past RECENT the oldest commits go, whole, to half of it. */
+export function Recent.keep(self: mut Recent, mark: Mark): void {
+    self.marks.push(mark);
+    if (self.marks.length <= RECENT) { return; }
+    // A commit goes whole: a reader after `floor` must see all of the next one.
+    let drop = self.marks.length - RECENT / 2;
+    while (drop < self.marks.length && self.marks[drop].revision === self.marks[drop - 1].revision) { drop += 1; }
+    if (drop >= self.marks.length) { return; }
+    self.floor = self.marks[drop - 1].revision;
+    self.marks = self.marks.slice(drop, self.marks.length);
+}
+/** Whether KEY, whose last write is at revision NOW (0: it is absent), holds condition EXPECT: 0, the key is absent;
+ * N, its last write or delete is at or before N. A key absent now holds N only when no kept change of it is after N,
+ * and N is not before the kept ones. */
+export function Recent.holds(self: Recent, key: bytes, now: i64, expect: i64): bool {
+    if (expect === 0) { return now === 0; }
+    if (now > 0) { return now <= expect; }
+    if (expect < self.floor) { return false; }
+    for (const m of self.marks) {
+        if (m.revision > expect && m.key === key) { return false; }
+    }
+    return true;
+}
+/** The kept changes after AFTER up to DURABLE of the keys that start with PREFIX, or none when AFTER is before them
+ * (the reader resets). */
+export function Recent.since(self: Recent, prefix: bytes, after: i64, durable: i64): Option<Vec<Mark>> {
+    if (after < self.floor) { return undefined; }
+    let out: Vec<Mark> = [];
+    for (const m of self.marks) {
+        if (m.revision > after && m.revision <= durable && m.key.startsWith(prefix)) { out.push(m); }
+    }
+    return out;
+}
+/** Every current entry of a prefix, ENTRIES, as the changes up to DURABLE of a reader behind the kept ones (reset). */
+export function resetOf(entries: Vec<Entry>, durable: i64): Changed {
+    let out: Vec<Change> = [];
+    for (const e of entries) { out.push(Change(e.revision, e.key, e.value)); }
+    return { reset: true, changes: out, revision: durable };
+}
+/** The changes up to DURABLE of the marks SINCE gives (Recent.since), each with its key's entry NOW: the key once, at
+ * its last change, with its value now (none: deleted). */
+export function changedOf(since: Vec<Mark>, now: Vec<Option<Entry>>, durable: i64): Changed {
+    let out: Vec<Change> = [];
+    for (const i of range(0, since.length)) {
+        const m = since[i]; const entry = now[i];
+        // A key changed again later is told at that change; a delete, while the key stays absent.
+        if (entry !== undefined && entry!.revision === m.revision) { out.push(Change(m.revision, m.key, entry!.value)); }
+        else if (entry === undefined && m.gone) { out.push(Change(m.revision, m.key, undefined)); }
+    }
+    return { reset: false, changes: out, revision: durable };
+}
+
+// ---- typed values at paths ------------------------------------------------------------------------
+
+/** A path pattern ("*" is one segment, a last "**" any number) and what its values must be: CHECK gives a value's
+ * stored form, or why it is refused. */
+export type Schema = { pattern: Vec<string>; check: (value: Json) => Checked; };
+/** A value's stored form (TEXT), or the reason it is refused (ERROR, with TEXT empty). */
+export type Checked = { text: string; error: string; };
+/** A path, its value as stored JSON text ("null" for a deleted path in changes), and the revision of the commit that
+ * wrote it. The text is parsed only when asked (Item.value): a list need not parse what it hands on. */
+export type Item = { path: string; text: string; revision: i64; };
+/** The item's value. */
+export function Item.value(self: Item): Json {
+    try { return JsonText.parse(self.text); } catch { return { kind: "null" }; }
+}
+/** One edit of a commit. OP is "put" (VALUE is the value), "patch" (VALUE is a merge patch of the current value, or of
+ * {} when there is none) or "delete". EXPECT: the path has not changed after that revision (0: it is absent), so the
+ * revision a reader read at guards all it read; -1 for none. */
+export type Edit = { path: string; op: string; value: Json; expect: i64; };
+/** Why a request failed: "invalid" (a path or value its schema refuses), "conflict" (a path changed after its expected
+ * revision), "denied" (the service's admit refused it), "io" (the log could not be written: the store stops) or
+ * "closed" (no store answers). */
+export type StateError = { kind: string; path: string; message: string; };
+/** The changes after a revision; RESET: the values of the whole prefix, which replace what the reader knew. */
+export type Changes = { reset: bool; items: Vec<Item>; revision: i64; };
+
+/** Values at paths matching PATTERN are read as T: each field must meet its constraint annotations (Min, Max, MaxLength,
+ * Pattern and Values of gizlang/constraints), and the whole must pass RULE, which gives "" or the reason (a check of
+ * several fields, or of another path's value). The value is stored as T writes it. */
+export function schema<T>(pattern: string, rule: (value: T) => string): Schema {
+    const checker = checkerOf<T>();
+    return {
+        pattern: pattern.split("/"),
+        check: (value: Json): Checked => {
+            let typed: T;
+            try { typed.readJson(value); } catch (e) { return { text: "", error: e.message }; }
+            const broken = checker.check(value);
+            if (broken !== "") { return { text: "", error: broken }; }
+            const refused = rule(typed);
+            if (refused !== "") { return { text: "", error: refused }; }
+            return { text: JsonText.encode<T>(typed), error: "" };
+        }
+    };
+}
+/** Values at paths matching PATTERN hold some fields of T, as a layer of settings does: each field given is checked as
+ * T's, BASE gives the others for the check and RULE sees the whole, and a field T lacks is refused. The value stores
+ * only the fields given, in T's order. */
+export function partial<T>(pattern: string, base: T, rule: (value: T) => string): Schema {
+    const checker = checkerOf<T>();
+    let encoded: Json = { kind: "null" };
+    try { encoded = JsonText.parse(JsonText.encode<T>(base)); } catch {}
+    const whole = encoded;
+    return {
+        pattern: pattern.split("/"),
+        check: (value: Json): Checked => {
+            if (value.kind !== "object") { return { text: "", error: "a partial value is an object" }; }
+            let typed: T;
+            try { typed.readJson(JsonText.mergePatch(whole, value)); } catch (e) { return { text: "", error: e.message }; }
+            const broken = checker.check(value);
+            if (broken !== "") { return { text: "", error: broken }; }
+            const refused = rule(typed);
+            if (refused !== "") { return { text: "", error: refused }; }
+            try {
+                return { text: JsonText.stringify(layerOf(JsonText.parse(JsonText.encode<T>(typed)), value)), error: "" };
+            } catch (e) {
+                return { text: "", error: e.message };
+            }
+        }
+    };
+}
+
+/** The fields of STORED that GIVEN has, in STORED's order, and so on inside: the stored form of a layer (partial) that
+ * gave the fields of GIVEN. */
+export function layerOf(stored: Json, given: Json): Json {
+    if (stored.kind !== "object" || given.kind !== "object") { return stored; }
+    let keys: Vec<string> = []; let values: Vec<Json> = [];
+    for (const i of range(0, stored.keys.length)) {
+        match (given.get(stored.keys[i])) {
+            Option.some(inner) => { keys.push(stored.keys[i]); values.push(layerOf(stored.values[i], inner)); }
+            Option.none() => {}
+        }
+    }
+    return { kind: "object", keys, values };
+}
+/** Values at paths matching PATTERN may be any JSON. */
+export function untyped(pattern: string): Schema {
+    return {
+        pattern: pattern.split("/"),
+        check: (value: Json): Checked => { return { text: JsonText.stringify(value), error: "" }; }
+    };
+}
+/** Whether PATH's segments match PATTERN's. */
+function matches(pattern: Vec<string>, path: Vec<string>): bool {
+    for (const i of range(0, pattern.length)) {
+        if (pattern[i] === "**" && i === pattern.length - 1) { return true; }
+        if (i >= path.length) { return false; }
+        if (pattern[i] !== "*" && pattern[i] !== path[i]) { return false; }
+    }
+    return pattern.length === path.length;
+}
+
+/** The store: its medium and the schemas of its paths. */
+export type State = { medium: Medium; schemas: Vec<Schema>; };
+
+/** The store MEDIUM keeps, for paths SCHEMAS describe (the first match applies). */
+export function open(medium: Medium, schemas: Vec<Schema>): State { return { medium, schemas }; }
+/** The current revision: the last durable commit. */
+export function State.revision(self: State): i64 { return self.medium.committed(); }
+/** The item at PATH, or none. */
+export function State.get(self: mut State, path: string): Option<Item> {
+    match (self.medium.get(utf8(path))) {
+        Option.some(e) => { return { path, text: string(e.value), revision: e.revision }; }
+        Option.none() => { return undefined; }
+    }
+}
+/** The value at PATH as T, or none. A partial value (partial) reads as T only where it has every field. */
+export function State.read<T>(self: mut State, path: string): Option<T> throws StateError {
+    const item = self.get(path);
+    if (item === undefined) { return undefined; }
+    try { return JsonText.decode<T>(item!.text); } catch (e) { throw { kind: "invalid", path, message: e.message }; }
+}
+/** The items whose paths start with PREFIX, in byte order of their paths. */
+export function State.list(self: mut State, prefix: string): Vec<Item> {
+    let out: Vec<Item> = [];
+    for (const e of self.medium.range(utf8(prefix))) { out.push({ path: string(e.key), text: string(e.value), revision: e.revision }); }
+    return out;
+}
+/** The stored form of VALUE at PATH, by the first schema whose pattern matches. */
+function State.stored(self: State, path: string, value: Json): string throws StateError {
+    const segments = path.split("/");
+    if (path === "" || segments.some((s) => s === "" || s === "*" || s === "**")) {
+        throw { kind: "invalid", path, message: "a path is non-empty segments joined by /" };
+    }
+    for (const s of self.schemas) {
+        if (!matches(s.pattern, segments)) { continue; }
+        const checked = s.check(value);
+        if (checked.error !== "") { throw { kind: "invalid", path, message: checked.error }; }
+        return checked.text;
+    }
+    throw { kind: "invalid", path, message: "no schema has this path" };
+}
+/** Checks EDITS and runs them as the next commit, in memory; durable after flush. Its revision. */
+export function State.apply(self: mut State, edits: Vec<Edit>): i64 throws StateError {
+    let writes: Vec<Write> = [];
+    for (const e of edits) {
+        if (e.op === "delete") { writes.push(Write(utf8(e.path), undefined, e.expect)); continue; }
+        let value = e.value;
+        if (e.op === "patch") {
+            const now = self.get(e.path);
+            value = JsonText.mergePatch(now === undefined ? { kind: "object", keys: [], values: [] } : now!.value(), e.value);
+        } else if (e.op !== "put") {
+            throw { kind: "invalid", path: e.path, message: `no edit is named ${e.op}` };
+        }
+        writes.push(Write(utf8(e.path), utf8(self.stored(e.path, value)), e.expect));
+    }
+    try { return self.medium.apply(writes); } catch (e) { throw failure(e); }
+}
+function failure(e: KvError): StateError {
+    switch (e.kind) {
+        case "conflict": {
+            const key = e.key; const revision = e.revision;
+            return { kind: "conflict", path: string(key), message: `the revision is ${revision}` };
+        }
+        case "invalid": { const key = e.key; const message = e.message; return { kind: "invalid", path: string(key), message }; }
+        case "io": { const message = e.message; return { kind: "io", path: "", message }; }
+    }
+}
+/** Makes every applied commit durable. */
+export function State.flush(self: mut State): void throws StateError {
+    try { self.medium.flush(); } catch (e) { throw failure(e); }
+}
+/** apply, then flush: the commit is durable when it answers. */
+export function State.commit(self: mut State, edits: Vec<Edit>): i64 throws StateError {
+    const revision = self.apply(edits);
+    self.flush();
+    return revision;
+}
+/** Puts VALUE at PATH: a commit of one edit. */
+export function State.write<T>(self: mut State, path: string, value: T): i64 throws StateError {
+    let json: Json = { kind: "null" };
+    try { json = JsonText.parse(JsonText.encode<T>(value)); } catch (e) { throw { kind: "invalid", path, message: e.message }; }
+    return self.commit([{ path, op: "put", value: json, expect: -1 }]);
+}
+/** The durable changes after revision AFTER under PREFIX; a deleted path's value is null. */
+export function State.changes(self: mut State, prefix: string, after: i64): Changes {
+    const got = self.medium.changes(utf8(prefix), after);
+    let items: Vec<Item> = [];
+    for (const c of got.changes) {
+        const value = c.value;
+        items.push({ path: string(c.key), text: value === undefined ? "null" : string(value!), revision: c.revision });
+    }
+    return { reset: got.reset, items, revision: got.revision };
+}
+/** Flushes and closes the store. */
+export function State.dispose(self: mut State): void throws StateError {
+    try { self.medium.dispose(); } catch (e) { throw failure(e); }
+}
+
+// ---- the service ---------------------------------------------------------------------------------
+
+/** JSON-RPC error codes of this service, past the protocol's own. */
+const INVALID: i64 = 1;
+const CONFLICT: i64 = 2;
+const IO: i64 = 3;
+const DENIED: i64 = 4;
+/** A watcher's queue: past it, the watcher is dropped and its connection ends (it comes back from its revision). */
+const WATCH_QUEUE: i64 = 256;
+
+/** Who asks, as the kernel saw the connection (no uid: -1). */
+export type Peer = PeerCredentials;
+/** Whether PEER may run METHOD (get, list, watch, commit) on PATH: a get's or commit edit's path, a list's or watch's
+ * prefix. The store's owner gives its policy; the service asks it for every path of every request. */
+export type Admit = (peer: Peer, method: string, path: string) => bool;
+/** An Admit that lets everyone do everything: for a socket whose file mode already limits who connects. */
+export function everyone(peer: Peer, method: string, path: string): bool { return true; }
+
+/** A request of a connection: its JSON-RPC id, method, parameters and peer, and where its answers go. */
+type Request = { id: Json; method: string; params: Json; peer: Peer; reply: Task.Channel<Json>; };
+type Watcher = { prefix: string; after: i64; out: Task.Channel<Json>; };
+
+/** Serves STATE on LISTENER (a unix-domain socket the caller bound, and gave the mode its clients need) until STOP holds
+ * a value other than 0; serve closes LISTENER then. Each path of each request goes as
+ * ADMIT lets its peer. The methods:
+ * - get {path}: {path, value, revision} or null
+ * - list {prefix}: [{path, value, revision}]
+ * - commit {edits: [{path, op, value, expect}]}: {revision}
+ * - watch {prefix, after}: {revision}, then notices "changes" {reset, revision, items} with a deleted path's value null
+ * - revision {}: {revision}
+ * An error is code 1 invalid, 2 conflict, 3 io (the service stops after it) or 4 denied. */
+export function serve(sys: System, state: State, listener: Listener, stop: Task.Cell<i64>, admit: Admit): void throws StateError {
+    const server = listener;
+    const requests = Task.channel<Request>(1024);
+    Task.spawn((): i64 => {
+        while (stop.load() === 0) { stop.wait(stop.version(), -1); }
+        server.dispose();
+        Task.close(requests);
+        return 0;
+    });
+    Task.spawn((): i64 => {
+        while (true) {
+            let conn: Stream;
+            try { conn = server.accept(); } catch { return 0; }
+            const accepted = conn;
+            Task.spawn((): i64 => { session(accepted, requests); accepted.dispose(); return 0; });
+        }
+    });
+    let st = state;
+    let watchers: Vec<Watcher> = [];
+    while (true) {
+        const first = Task.receive(requests);
+        if (first === undefined) { break; }
+        let batch: Vec<Request> = [first!];
+        while (true) {
+            const more = Task.tryReceive(requests);
+            if (more === undefined) { break; }
+            batch.push(more!);
+        }
+        // Each commit is applied in turn; one flush makes them all durable before any answer.
+        let done: Vec<Request> = []; let revisions: Vec<i64> = [];
+        for (const r of batch) {
+            if (r.method !== "commit") {
+                const answer = answerOf(st, r, watchers, admit);
+                Task.send(r.reply, answer);
+                continue;
+            }
+            const edits = editsOf(r.params);
+            const refused = edits.find((e) => !admit(r.peer, "commit", e.path));
+            if (refused !== undefined) {
+                Task.send(r.reply, JsonText.rpcError(r.id, DENIED, `${refused!.path}: denied`));
+                continue;
+            }
+            try {
+                const revision = st.apply(edits);
+                done.push(r); revisions.push(revision);
+            } catch (e) {
+                Task.send(r.reply, errorOf(r.id, e));
+            }
+        }
+        let broken: Option<StateError> = undefined;
+        if (done.length > 0) { try { st.flush(); } catch (e) { broken = e; } }
+        for (const i of range(0, done.length)) {
+            if (broken !== undefined) { Task.send(done[i].reply, errorOf(done[i].id, broken!)); continue; }
+            Task.send(done[i].reply, JsonText.rpcResult(done[i].id, objectOf(["revision"], [JsonText.ofInteger(revisions[i])])));
+        }
+        if (broken !== undefined) { stop.store(1); throw broken!; }
+        let kept: Vec<Watcher> = [];
+        for (const w of watchers) {
+            const got = st.changes(w.prefix, w.after);
+            if (!got.reset && got.items.length === 0) { kept.push(w); continue; }
+            const notice = JsonText.rpcNotice("changes", changesJson(got));
+            if (!Task.trySend(w.out, notice)) { Task.close(w.out); continue; }
+            kept.push({ ...w, after: got.revision });
+        }
+        watchers = kept;
+    }
+}
+/** The answer to R, a request other than commit; a watch is added to WATCHERS. */
+function answerOf(st: mut State, r: Request, watchers: mut Vec<Watcher>, admit: Admit): Json {
+    const p = r.params;
+    const path = textOf(p, r.method === "get" ? "path" : "prefix");
+    if (r.method !== "revision" && !admit(r.peer, r.method, path)) {
+        return JsonText.rpcError(r.id, DENIED, `${path}: denied`);
+    }
+    if (r.method === "get") {
+        const item = st.get(textOf(p, "path"));
+        return JsonText.rpcResult(r.id, item === undefined ? { kind: "null" } : itemJson(item!));
+    }
+    if (r.method === "list") {
+        let items: Vec<Json> = [];
+        for (const item of st.list(textOf(p, "prefix"))) { items.push(itemJson(item)); }
+        return JsonText.rpcResult(r.id, { kind: "array", items });
+    }
+    if (r.method === "revision") {
+        return JsonText.rpcResult(r.id, objectOf(["revision"], [JsonText.ofInteger(st.revision())]));
+    }
+    if (r.method === "watch") {
+        watchers.push({ prefix: textOf(p, "prefix"), after: (p.get("after") ?? JsonText.ofInteger(0)).integerOr(0), out: r.reply });
+        return JsonText.rpcResult(r.id, objectOf(["revision"], [JsonText.ofInteger(st.revision())]));
+    }
+    return JsonText.rpcError(r.id, JsonText.RPC_METHOD_NOT_FOUND, `no method is named ${r.method}`);
+}
+function textOf(params: Json, key: string): string {
+    const v = params.get(key) ?? { kind: "null" };
+    return v.kind === "string" ? v.value : "";
+}
+function objectOf(keys: Vec<string>, values: Vec<Json>): Json { return { kind: "object", keys, values }; }
+function itemJson(item: Item): Json {
+    return objectOf(["path", "value", "revision"], [{ kind: "string", value: item.path }, item.value(), JsonText.ofInteger(item.revision)]);
+}
+function changesJson(c: Changes): Json {
+    let items: Vec<Json> = [];
+    for (const item of c.items) { items.push(itemJson(item)); }
+    return objectOf(["reset", "revision", "items"], [{ kind: "boolean", value: c.reset }, JsonText.ofInteger(c.revision), { kind: "array", items }]);
+}
+/** The edits of a commit's parameters; a malformed one is a put that its schema refuses. */
+function editsOf(params: Json): Vec<Edit> {
+    let out: Vec<Edit> = [];
+    for (const e of (params.get("edits") ?? { kind: "array", items: [] }).list()) {
+        const op = textOf(e, "op");
+        out.push({
+            path: textOf(e, "path"), op: op === "" ? "put" : op, value: e.get("value") ?? { kind: "null" },
+            expect: (e.get("expect") ?? JsonText.ofInteger(-1)).integerOr(-1)
+        });
+    }
+    return out;
+}
+function errorOf(id: Json, e: StateError): Json {
+    const code = e.kind === "conflict" ? CONFLICT : e.kind === "io" ? IO : e.kind === "denied" ? DENIED : INVALID;
+    return JsonText.rpcError(id, code, e.path === "" ? e.message : `${e.path}: ${e.message}`);
+}
+/** One connection: each line is a request, answered in order; a watch answers, then streams its notices. */
+function session(conn: Stream, requests: Task.Channel<Request>): void {
+    let lines = Lines(conn, b"");
+    const reply = Task.channel<Json>(WATCH_QUEUE);
+    // The kernel says who connected; a stream that cannot say (not a unix socket) is no one.
+    const peer: Peer = conn.peerCredentials().valueOr({ uid: -1, pid: -1 });
+    while (true) {
+        const line = lines.next();
+        if (line === undefined) { return; }
+        let message: Json = { kind: "null" };
+        try { message = JsonText.parseBytes(line!); } catch {
+            if (!send(conn, JsonText.rpcError({ kind: "null" }, JsonText.RPC_PARSE_ERROR, "not JSON"))) { return; }
+            continue;
+        }
+        const id = message.get("id") ?? { kind: "null" };
+        const method = textOf(message, "method");
+        const params = message.get("params") ?? objectOf([], []);
+        if (!Task.send(requests, { id, method, params, peer, reply })) { return; }
+        while (true) {
+            const answer = Task.receive(reply);
+            if (answer === undefined || !send(conn, answer!)) { return; }
+            if (method !== "watch") { break; }
+        }
+    }
+}
+function send(conn: Stream, message: Json): bool {
+    try { conn.write(utf8(JsonText.stringify(message)) + b"\n"); return true; } catch { return false; }
+}
+/** The lines a stream reads, without their newlines. */
+type Lines = { stream: Stream; buffer: bytes; };
+function Lines.next(self: mut Lines): Option<bytes> {
+    while (true) {
+        const end = self.buffer.indexOf(b"\n", 0);
+        if (end >= 0) {
+            const line = self.buffer.slice(0, end);
+            self.buffer = self.buffer.slice(end + 1, self.buffer.length);
+            return line;
+        }
+        let more = b"";
+        try { more = self.stream.read(65536); } catch { return undefined; }
+        if (more.length === 0) { return undefined; }
+        self.buffer += more;
+    }
+}
+
+// ---- the client -----------------------------------------------------------------------------------
+
+/** A connection to a store that serve answers. */
+export type Client = { lines: Lines; next: i64; };
+/** A connection to the store at SOCKET. */
+export function connect(sys: System, socket: string): Client throws StateError {
+    try {
+        const stream = sys.connectUnix(socket);
+        return { lines: Lines(stream, b""), next: 1 };
+    } catch (e) {
+        throw { kind: "closed", path: "", message: `${socket}: ${e.message()}` };
+    }
+}
+/** The result of METHOD with PARAMS, or its error. */
+export function Client.call(self: mut Client, method: string, params: Json): Json throws StateError {
+    const id = self.next; self.next += 1;
+    if (!send(self.lines.stream, JsonText.rpcCall(JsonText.ofInteger(id), method, params))) {
+        throw { kind: "closed", path: "", message: "the store closed the connection" };
+    }
+    const answer = self.receive();
+    const error = answer.get("error");
+    if (error !== undefined) {
+        const code = (error!.get("code") ?? JsonText.ofInteger(0)).integerOr(0);
+        const kind = code === CONFLICT ? "conflict" : code === IO ? "io" : code === DENIED ? "denied" : "invalid";
+        throw { kind, path: "", message: textOf(error!, "message") };
+    }
+    return answer.get("result") ?? { kind: "null" };
+}
+/** The next message the store sends: an answer, or a watch's notice. */
+export function Client.receive(self: mut Client): Json throws StateError {
+    const line = self.lines.next();
+    if (line === undefined) { throw { kind: "closed", path: "", message: "the store closed the connection" }; }
+    try { return JsonText.parseBytes(line!); } catch { throw { kind: "closed", path: "", message: "the store sent no JSON" }; }
+}
+/** Closes the connection. */
+export function Client.dispose(self: Client): void { self.lines.stream.dispose(); }
+
+
+// ---- one TOML file --------------------------------------------------------------------------------
+
+/** A store in one TOML file, for a machine too small for a log (tomlFile): `revision = N`, then each path's value, an
+ * object as the table ["path"] and any other value as the key "path" = value. A flush writes the whole file anew: a
+ * temporary file, its sync, a rename over the old one, the folder's sync (settings are a few KB). After a restart
+ * every path has the file's revision: a condition from before it conflicts, and a watcher from before it resets. TOML
+ * has no null: a null field is left out, and a value with a null in an array cannot be kept. */
+export type TomlFile = { dir: Dir; name: string; values: SortedMap<bytes, Kept>; revision: i64; durable: i64; recent: Recent; };
+export type Kept = { value: bytes; revision: i64; };
+/** The file's own key: no path may be it. */
+const REVISION = "revision";
+
+/** The file NAME of DIR as read back, or an empty one when it is not there. */
+function readToml(dir: Dir, name: string): TomlFile throws StateError {
+    let file: TomlFile = { dir, name, values: newSortedMap<bytes, Kept>(), revision: 0, durable: 0, recent: recentAt(0) };
+    if (!dir.exists(name)) { return file; }
+    let text = b"";
+    try { text = dir.readFile(name); } catch (e) { throw { kind: "io", path: name, message: e.message() }; }
+    let doc: Json = { kind: "null" };
+    try { doc = Toml.parse(string(text)); } catch (e) { throw { kind: "io", path: name, message: `line ${e.line}: ${e.message}` }; }
+    const revision = doc.field(REVISION).integerOr(0);
+    if (doc.kind === "object") {
+        for (const i of range(0, doc.keys.length)) {
+            if (doc.keys[i] === REVISION) { continue; }
+            file.values.set(utf8(doc.keys[i]), { value: utf8(JsonText.stringify(doc.values[i])), revision });
+        }
+    }
+    file.revision = revision; file.durable = revision; file.recent = recentAt(revision);
+    return file;
+}
+export function TomlFile.get(self: mut TomlFile, key: bytes): Option<Entry> {
+    const kept = self.values.get(key);
+    if (kept === undefined) { return undefined; }
+    return Entry(key, kept!.value, kept!.revision);
+}
+export function TomlFile.range(self: mut TomlFile, prefix: bytes): Vec<Entry> {
+    let out: Vec<Entry> = [];
+    let at = self.values.seek(prefix);
+    while (at.node >= 0) {
+        const key = self.values.keyAt(at);
+        if (!key.startsWith(prefix)) { break; }
+        const kept = self.values.valueAt(at);
+        out.push(Entry(key, kept.value, kept.revision));
+        at = self.values.next(at);
+    }
+    return out;
+}
+export function TomlFile.apply(self: mut TomlFile, writes: Vec<Write>): i64 throws KvError {
+    for (const w of writes) {
+        if (w.key === utf8(REVISION)) { throw { kind: "invalid", key: w.key, message: "the file keeps its revision there" }; }
+        const kept = self.values.get(w.key);
+        const now = kept === undefined ? 0 : kept!.revision;
+        if (w.expect < 0 || self.recent.holds(w.key, now, w.expect)) { continue; }
+        throw { kind: "conflict", key: w.key, revision: now };
+    }
+    const revision = self.revision + 1;
+    for (const w of writes) {
+        const value = w.value;
+        if (value !== undefined) { self.values.set(w.key, { value: value!, revision }); }
+        else { self.values.delete(w.key); }
+        self.recent.keep({ revision, key: w.key, gone: value === undefined });
+    }
+    self.revision = revision;
+    return revision;
+}
+export function TomlFile.flush(self: mut TomlFile): void throws KvError {
+    if (self.revision === self.durable) { return; }
+    let keys: Vec<string> = [REVISION]; let values: Vec<Json> = [JsonText.ofInteger(self.revision)];
+    let at = self.values.first();
+    while (at.node >= 0) {
+        keys.push(string(self.values.keyAt(at)));
+        try { values.push(JsonText.parseBytes(self.values.valueAt(at).value)); } catch (e) { throw { kind: "io", message: e.message }; }
+        at = self.values.next(at);
+    }
+    let text = "";
+    try { text = Toml.stringify({ kind: "object", keys, values }); } catch (e) { throw { kind: "io", message: e.message }; }
+    const temporary = `${self.name}.new`;
+    try {
+        const f = self.dir.open(temporary, WRITE | CREATE | TRUNCATE);
+        f.write(utf8(text));
+        f.sync();
+        f.dispose();
+        self.dir.rename(temporary, self.name);
+        self.dir.sync();
+    } catch (e) {
+        throw { kind: "io", message: e.message() };
+    }
+    self.durable = self.revision;
+}
+export function TomlFile.changes(self: mut TomlFile, prefix: bytes, after: i64): Changed {
+    const durable = self.durable;
+    const since = self.recent.since(prefix, after, durable);
+    if (since === undefined) { return resetOf(self.range(prefix), durable); }
+    let now: Vec<Option<Entry>> = [];
+    for (const m of since!) { now.push(self.get(m.key)); }
+    return changedOf(since!, now, durable);
+}
+/** The store in file NAME of DIR, read back when it is there. */
+export function tomlFile(dir: Dir, name: string): Medium throws StateError {
+    const cell = Memory.create(readToml(dir, name));
+    return {
+        get: (key: bytes): Option<Entry> => { return Memory.update(cell, (f: mut TomlFile): Option<Entry> => { return f.get(key); }); },
+        range: (prefix: bytes): Vec<Entry> => { return Memory.update(cell, (f: mut TomlFile): Vec<Entry> => { return f.range(prefix); }); },
+        apply: (writes: Vec<Write>): i64 throws KvError => {
+            let failed: Option<KvError> = undefined;
+            const revision = Memory.update(cell, (f: mut TomlFile): i64 => {
+                try { return f.apply(writes); } catch (e) { failed = e; return 0; }
+            });
+            if (failed !== undefined) { throw failed!; }
+            return revision;
+        },
+        flush: (): void throws KvError => {
+            let failed: Option<KvError> = undefined;
+            Memory.update(cell, (f: mut TomlFile): i64 => { try { f.flush(); } catch (e) { failed = e; } return 0; });
+            if (failed !== undefined) { throw failed!; }
+        },
+        changes: (prefix: bytes, after: i64): Changed => {
+            return Memory.update(cell, (f: mut TomlFile): Changed => { return f.changes(prefix, after); });
+        },
+        committed: (): i64 => { return Memory.load(cell).durable; },
+        dispose: (): void throws KvError => {
+            let failed: Option<KvError> = undefined;
+            Memory.update(cell, (f: mut TomlFile): i64 => { try { f.flush(); } catch (e) { failed = e; } return 0; });
+            if (failed !== undefined) { throw failed!; }
+        }
+    };
+}

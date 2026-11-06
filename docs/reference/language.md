@@ -1068,6 +1068,50 @@ to bytes. Thus you can serialize a typed record field by field.
 `writeExactInteger(out, n)` writes `n` as a number when `|n| <= MAX_SAFE_INTEGER` (2^53 - 1), else
 as a string of its digits. Use it where a browser reads the JSON: a JavaScript number is a double.
 
+### `gizlang/toml`
+
+TOML 1.0 on the JSON value model:
+
+- `parse(text): Json throws TomlError` reads a document into an object. Tables, arrays of tables, dotted keys and inline
+  tables nest as objects and arrays. Integers and floats are numbers (an integer past 2^53 loses its low digits). A
+  date, a time or a date-time is a string of its text. A key or a table defined twice is an error with its `line`.
+- `stringify(value): string throws TomlError` writes an object: its plain keys, then each table under a header, then
+  each array of objects as an array of tables, so `parse` gives the value back. TOML has no null: a null field is left
+  out, and a null in an array is an error.
+
+### `gizlang/constraints`
+
+What a field's annotations ask of its value. `@Min(n)` and `@Max(n)` bound a number, or a text's characters;
+`@MaxLength(n)` bounds a text; `@Pattern(re)` is a regular expression the whole text matches; `@Values("a,b")` lists
+the allowed texts. GizModel's record forms check them (`gizmodel` re-exports the annotations).
+
+- `checkerOf<T>()` compiles T's description once into what its JSON may hold. `checker.check(value)` gives "" or the
+  first fault, after its field's path: a field T lacks (`colour: no such field`) or a broken constraint
+  (`levels[0].value: 0 is the minimum.`). Whether the value reads as T at all is `readJson`'s.
+- `boundsOf(field)` reads one described field's constraints; `Bounds.text` and `Bounds.number` check one value.
+
+### `gizlang/state`
+
+Typed values at paths, for one program to own and others to read, change and watch: an operating system's settings,
+an app's preferences, a service's configuration.
+
+- A path is segments joined by `/`. A value is JSON. `schema<T>(pattern, rule)` ties a pattern (`*` one segment, a
+  last `**` the rest) to a type: a write is read as T, checked by its constraints (`gizlang/constraints`) and RULE,
+  and stored as T writes it. `partial<T>(pattern, base, rule)` keeps a layer: only the fields given, each checked as
+  T's. `untyped(pattern)` takes any JSON.
+- `open(medium, schemas): State`. A medium keeps the keys: `tomlFile(dir, name)` (one TOML file, `revision = N` then
+  one entry a path, written whole at each flush through a temporary file and a rename), or the KV engine's log
+  (`gizdb/kv/local` `medium(open(dir))`). A program imports the medium it keeps, so a small image links this module and
+  `gizlang/toml` alone.
+- `get`, `read<T>`, `list(prefix)`. `commit(edits)` runs puts, RFC 7396 patches and deletes, each on the condition
+  `expect` (the path has not changed after that revision; 0: it is absent), all or nothing, durable when it answers.
+  `changes(prefix, after)` gives each path changed after a revision once, at its last change; a reader too far behind
+  gets the prefix whole (`reset`).
+- `serve(sys, state, listener, stop, admit)` answers JSON-RPC 2.0 lines on a unix-domain socket: get, list, commit,
+  watch and revision, each path through `admit` with the peer's credentials. Commits that arrive together share one
+  flush. `connect(sys, socket)` is its client; `gizdb state` its command line.
+
+
 ### `gizlang/metrics`
 
 Counters, gauges and histograms that every task of a process changes without a lock, and their
