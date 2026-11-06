@@ -105,6 +105,11 @@ route file has; an action function reads them too (the address a message was wri
 A page is a function of its state. An event is a button of a form that carries the state; the server runs it and answers the
 new page, and the kernel morphs it in. Without JavaScript the same page is a plain form post.
 
+The generated page and its layouts declare one revision in the form. A mutation from an older revision is refused
+with 409 before its event or bound field writes run. Scripted clients must send the revision from the served form.
+Route guards run for both ordinary and live rendering. The initial HTML opens no watch; the kernel requests its
+live snapshot explicitly, so a browser with scripts disabled holds no watch lease.
+
 - `onclick` goes on a `<button>`; `onsubmit` and `create={table}` go on a `<form>`. The value is a call (`todos.remove(t)`), a
   function name or statements separated by `;`. A button inside an `each` knows its row.
 - A function that assigns state or writes a table (or calls one) gets the names it uses as extra parameters and returns nothing.

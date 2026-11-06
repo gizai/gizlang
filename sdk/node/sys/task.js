@@ -33,10 +33,15 @@ export function gizlang_cell_version(id) {
 export async function gizlang_cell_wait(id, seen, milliseconds) {
     const c = runtime.channelOf(id); if (c === undefined) { throw new runtime.Fault("R014", "used after it ended or closed"); }
     if (c.version !== seen || c.closed) { return c.version; }
-    const changes = (async () => { while (c.version === seen && !c.closed) { await runtime.nextChange(c); } })();
-    if (milliseconds < 0) { await changes; return c.version; }
-    let timer; await Promise.race([changes, new Promise((wake) => { timer = setTimeout(wake, milliseconds); })]);
-    clearTimeout(timer); return c.version;
+    const until = milliseconds < 0 ? Infinity : performance.now() + milliseconds;
+    while (c.version === seen && !c.closed) {
+        const left = until - performance.now();
+        if (left <= 0) break;
+        // As natively, a cancelled task's wait answers -1 so it can release what it holds.
+        try { await runtime.nextChange(c, Number.isFinite(left) ? left : -1); }
+        catch (e) { if (e instanceof runtime.Fault && e.code === "R012") return -1; throw e; }
+    }
+    return c.version;
 }
 
 const atomics = []; const named = new Map();
