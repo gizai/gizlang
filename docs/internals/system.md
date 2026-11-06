@@ -818,6 +818,15 @@ function base(sys: System, path: string): string throws string {
 - Tasks enter a realm one at a time. Each task's stack is scanned by the VM's collector.
 - A `declare function` from a runtime module (`from "node:path"`) is `E_MODULE`.
 - `tests/vm/embed/main.giz` covers these rules.
+- `Vm.web(sys)` opens the Web realm: JavaScript as a page runs it, with no Node lib and no Node
+  global. The host gives it its platform: `Realm.install(BIND)` calls BIND with the host API
+  (`gizvm/host`), where the host makes the window, the DOM and the other globals of its
+  scripts. `Realm.script(NAME, SOURCE)` runs a classic script at global scope, then its jobs.
+  `Realm.run(MS)` runs the timers and jobs for at most MS milliseconds and stops the loop's
+  wait. A module named by an http(s) URL resolves its imports as URLs; `moduleSource` in
+  `gizvm/host` gives their source, and `importUrl` runs one. `script` (gizvm) runs a classic
+  script from a host function, as a page runs one it inserts. GizBrowser
+  (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it.
 
 ### Import limits
 
