@@ -580,7 +580,7 @@ function describe(n: i64): string {
     `return` of a function that returns a `Result`;
   - a `switch` subject whose cases are the cases of `Result`, the operand of `try`, and `f().kind === "err"`;
   - an untyped `const r = half(n)` that the rest of its block reads as a `Result` (`switch (r.kind)` with `case "ok"` or
-    `case "err"` where the value has no kind of its own, `r.isOk()`, `r.kind === "ok"`,
+    `case "err"` where the value has no `ok` or `err` case of its own, `r.isOk()`, `r.kind === "ok"`,
     or `return r;` in a function that returns a `Result`), or as `try r`, `r!` or `r.unwrap()` where the value is not
     an `Option`;
   - the value of a lambda whose result type its `return`s give: a lambda cannot throw (`Task.spawn(() => read())`).
@@ -592,7 +592,7 @@ function describe(n: i64): string {
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
   `try Task.join(t)` of a task whose value is a `Result<T, E>` is `T`, and the task's failure goes on to the caller.
   So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`r.isOk()`, `r.kind === "err"`), it is
-  the join's, whose `err` is the `Fault`, and `switch (r.kind)` reads the task's own `Result`, which has a kind of its own. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
+  the join's, whose `err` is the `Fault`, and `switch (r.kind)` reads the task's own `Result`, which has `ok` and `err` cases of its own. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
   whether the task ended without a fault, and `Task.join(t)!` is its value.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
