@@ -496,14 +496,14 @@ The driver runs the entry two times for a package:
 
 ### Library modules
 
-The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizDesk
+The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizBrowser (`browser/`), GizDesk
 (`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
 it by that name, not by a relative path, as it imports a dependency (`package:module`).
 
 | Import | File |
 | --- | --- |
 | `gizdb`, `gizweb`, `gizvm`, `gizdesk` | `db/main.giz`, `web/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
-| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`. |
+| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH`, `gizbrowser:PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`. |
 
 - `gizlang:NAME` is only the standard library (the SDK). A dependency cannot take a library's name.
 
