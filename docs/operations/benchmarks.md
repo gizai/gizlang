@@ -173,12 +173,14 @@ bin/giz bench run tools/firstrun --size quick
 
 ## Recording a result
 
-`giz bench record SUITE` updates the published file. It accepts only a run that anyone can repeat:
+`giz bench record SUITE` updates the published file. It accepts a run whose commit anyone can build:
 
 - A run writes a lines file: a head (the commit that the measured programs were built from, whether the tree was
   clean, the machine, the day), then one line per value.
-- `record` merges a lines file and nothing else. It refuses a file whose commit is not on `origin/main`, or whose
-  programs were built from a changed tree.
+- `record` merges a lines file and nothing else. It refuses a file whose commit is not on `origin/main`.
+- A run on a tree with uncommitted changes records too, and says so: the tree is `changed-HASH`, HASH the first 12
+  hex digits of the SHA-256 of `git diff --binary HEAD` (tracked files outside `bench/results`), and each row names
+  the build `COMMIT+changed-HASH`. Only the commit is public; commit and record again for a row anyone can repeat.
 - A run on another machine (a benchmark host) writes the file there. The checkout then records it:
   `GIZLANG_BENCH_REPORTED=FILE bin/giz bench record SUITE`.
 
