@@ -19,9 +19,6 @@ typedef struct Gizlang_Buffer Gizlang_Buffer;
 typedef struct Gizlang_TCP Gizlang_TCP;
 typedef struct Gizlang_UDP Gizlang_UDP;
 typedef struct Gizlang_Cancel Gizlang_Cancel;
-/* 1 when this process set UV_THREADPOOL_SIZE itself (io.c): a spawned program does not inherit it, and sizes its
- * own pool by the cgroup it enters. */
-extern int gizlang_file_pool_set;
 /* uring.c: the file reads, writes and data syncs of an event loop on its own io_uring (io.c). */
 enum { GIZLANG_RING_READ = 0, GIZLANG_RING_WRITE = 1, GIZLANG_RING_DATASYNC = 2 };
 void *gizlang_file_ring(int event_fd);
