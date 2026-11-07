@@ -180,7 +180,8 @@ Hello, Zed.
 ## Check a program
 
 `giz check FILE...` checks the types and effects of each FILE. A FILE is a `.giz` file, a
-`.gizgraph` file or a `package.json`. `--json` takes one FILE. Then the command runs the tests of FILE and of each
+`.gizgraph` file or a `package.json`. With no FILE it checks each `.giz` file that git shows changed or new in the
+working tree: an edit of a module that the checked program does not import is checked too. `--json` takes one FILE. Then the command runs the tests of FILE and of each
 `X.test.giz` file beside its sources. It runs only the tests whose meaning changed since they
 passed.
 
@@ -638,6 +639,9 @@ arguments and locals.
 giz build --debug main.giz -o app
 gdb ./app
 ```
+
+`giz build --debug --release` builds it optimized with the same DWARF: `giz profile` then names the source line of each
+sample, not only its function.
 
 In gdb, `break main.giz:12` or `break total` stops there, `next` and `step` go by source line, `bt` shows the Gizlang
 functions and lines, and `info args`, `info locals` and `print` show values by their Gizlang names:
