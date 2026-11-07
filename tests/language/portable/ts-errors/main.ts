@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A .ts file keeps TypeScript's names and errors: a class may be named View, and a caught Error has its message. A
-// Record takes a computed key. (A SQL error caught as an Error is tests/language/typescript/ts-sql-errors: on Node a
-// query is a promise, which giz does not await yet.)
+// Record takes a computed key. (A SQL error caught as an Error is ts-sql-errors.)
 
 class View<T> {
     rows: T[];

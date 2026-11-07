@@ -94,7 +94,9 @@ fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
 **`async` and `await`**: as in TypeScript, a call of an async function gives its `Promise<T>` at once, and its body runs
 as a task of its own (gizlang/task `Promise`). The body is suspended where it waits (`await`, `sleep`, I/O), so calls
 made one after another run at once. `await p` suspends the calling task until `p` settles: its value, or its rejection
-thrown. A body that throws rejects its Promise; `Promise<T, E>` (or `: Promise<T> throws E`) names the rejection, and a
+thrown. `await v` of a value that is not a Promise is `v`, as in TypeScript: a program for Node and Bun awaits the SDK's
+I/O (`await db.query(...)`), which is a Promise there and a value here. On Node and Bun a record of the SDK with a text
+`message` (a `SqlError`) is an `Error`, so `e instanceof Error` holds there as here. A body that throws rejects its Promise; `Promise<T, E>` (or `: Promise<T> throws E`) names the rejection, and a
 Promise with no rejection is `Promise<T, never>`. A fault in the body is a fault of the awaiter. `Promise.all(ps)` and
 `Promise.resolve(x)` are gizlang/task's `all` and `resolved`. `new Promise(resolve => ...)` (and
 `new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until it resolves:
