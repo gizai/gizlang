@@ -829,6 +829,9 @@ function base(sys: System, path: string): string throws string {
   and `importUrl` runs one. `script` (gizvm) runs a classic
   script from a host function, as a page runs one it inserts. GizBrowser
   (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it.
+- `Vm.nextWeb(sys)` opens a new Web realm for the next document. The last one's state stops, and
+  its heap memory goes back to the system. Nothing of one page reaches the next. Each realm takes
+  the next free heap slot. `tests/browser/view.test.giz` covers it.
 
 ### Import limits
 
