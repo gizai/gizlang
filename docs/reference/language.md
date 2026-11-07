@@ -107,10 +107,10 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
 
 - The fields, and the constructor's parameters that start with `public`, `private`, `protected` or `readonly`, make
   the record of the class's name. A field without an annotation takes its literal initializer's type.
-- The class's name written as a type is `Ref<Point>`: an instance is an object that every name, argument and element
-  of it shares, as in TypeScript. `p.x` reads `_ref_load(p).x`. A statement that changes a place in it takes the
-  record, changes it and stores it back (`_ref_take`, `_ref_store`), after its values are computed. `a === b` is
-  `_ref_same(a, b)`, the same object.
+- The class's name written as a type is `Ref<Point>`, for a class of the SDK too: an instance is an object that every
+  name, argument and element of it shares, as in TypeScript. `p.x` reads `_ref_load(p).x`. A statement that changes a
+  place in it takes the record, changes it and stores it back (`_ref_take`, `_ref_store`), after its values are
+  computed. `a === b` is `_ref_same(a, b)`, the same object.
 - The constructor is the function `constructor` of a namespace of the class's name beside the record; `new Point(...)`
   calls it. Its body runs in order; the statement `this.f = e;` at its top level, for each field with no initializer,
   gives the field e, and `this` (`_ref_create` of the record, made there of those values in their order, then the
@@ -206,6 +206,7 @@ The compiler applies these alias rules:
   export {f};` (it uses f and exports it).
 
 - A namespace is a static binding. It is not a value.
+- A `namespace N { ... }` may hold a namespace. One inside another is local to it, as a class's namespace is.
 - A call `x.m()` finds a receiver function only in the modules that the file imports, directly or
   through them. `import {} from "./more.giz";` imports a module only for its receiver functions,
   such as the methods that it adds to a type of another module.
