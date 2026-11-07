@@ -1,0 +1,529 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+// A renderer: a view (view.giz) in a process of its own, so a page that faults, runs out of memory or is killed ends
+// that process and not the window that shows it. The window's side (Renderer) starts the process: the program's own
+// executable with RENDERER set in its environment, whose start calls `renderer` in place of itself. It sends the
+// process the window's input and shows the frames the process publishes. The renderer's side runs the view's loop as a
+// window's loop ran it: the moves that arrive, the live page's timers, answers and messages, and its pictures. It draws
+// a frame whenever what it shows changed.
+//
+// A frame is in a file of the user's runtime folder that both processes map (System.mapShared), so no frame goes
+// through the stream: two buffers, each written again only after the window took it. The stream is the renderer's
+// standard input and output. A message is a length (4 bytes, little-endian), then its fields, each a length and its
+// bytes; the first field names the message. An overlay's frame keeps its alpha: it is drawn on black and on white, and
+// the two give each pixel's coverage.
+//
+// When the process ends unasked, the window starts another one, which shows a page that says so, with a link to the
+// page that was shown.
+import {System, IoError, Child, Stream, spawnOptions} from "gizlang/system";
+import * as Task from "gizlang/task";
+import {Queue, newQueue} from "gizlang/task";
+import {native, Native} from "gizlang/native";
+import {Canvas, Rect, Fonts, folderFonts, fontFolders, area, radii, over} from "gizlang/graphics";
+import {machine_load32 as load32, machine_store32 as store32} from "gizlang/target";
+import {parseF64, parseInt, writeU32LE} from "gizlang/text";
+import {escaped} from "gizlang/html";
+import {View, dataUrl} from "./view.giz";
+import {Network} from "./net.giz";
+
+/** The environment variable that starts a program as a renderer. */
+export const RENDERER = "GIZBROWSER_RENDERER";
+/** A page's script time at its load (ms): its first timers run within it, before it is first drawn. */
+const SCRIPT_MS = 2000;
+/** Pictures are awaited this long in one turn of the renderer's loop. */
+const PICTURE_SLICE_MS = 40;
+/** The page the window shows when a renderer ended unasked: URL and WHY are filled in. */
+const ENDED = `<!doctype html><html style="color-scheme:light dark"><meta charset=utf-8><title>Page stopped</title>
+<body style="font:16px/1.5 sans-serif;max-width:36em;margin:20vh auto 0;padding:0 24px">
+<h1 style="font-size:24px">This page stopped</h1><p>The process that showed it ended (WHY). The window and its other
+pages go on.</p><p><a href="URL">Load the page again</a></p></body></html>`;
+
+// ---- messages ----------------------------------------------------------------------------------------------------
+
+function message(fields: Vec<string>): bytes {
+    let body = b"";
+    for (const f of fields) { const data = utf8(f); writeU32LE(body, u64(data.length)); body += data; }
+    let out = b""; writeU32LE(out, u64(body.length)); out += body;
+    return out;
+}
+/** The next message on IN: its fields; an ended stream throws. */
+function readMessage(input: Stream): Vec<string> throws IoError {
+    const head = input.readExact(4);
+    const body = input.readExact(i64(head.readU32LE(0)));
+    let fields: Vec<string> = []; let at = 0;
+    while (at + 4 <= body.length) {
+        const n = i64(body.readU32LE(at));
+        fields.push(string(body.slice(at + 4, at + 4 + n)));
+        at += 4 + n;
+    }
+    return fields;
+}
+function int(text: string): i64 { return parseInt(text) ?? 0; }
+function real(text: string): f64 { return parseF64(text) ?? 0.0; }
+function flag(on: bool): string { return on ? "1" : "0"; }
+
+/** The frame file of a renderer: two buffers of WIDTH x HEIGHT pixels at ADDRESS. */
+type Frames = { path: string; address: u64; bytes: i64; width: i64; height: i64; };
+
+// ---- the window's side --------------------------------------------------------------------------------------------
+
+/** A view whose page runs in a renderer process. Its fields and methods are what a window asks of a view; the state
+ * comes from the renderer as it changes. */
+export class Renderer {
+    sys: System;
+    program: string;
+    /** The app sites the view reaches as giz://NAME, by name: their sockets. */
+    sites: Map<string, string>;
+    /** Whether the window takes a link opened aside (a middle click or Ctrl+click): it comes in asides then. */
+    takesAsides: bool;
+    child: Option<Child> = undefined;
+    out: Option<Stream> = undefined;
+    /** The messages the reader took, for pump. */
+    inbox: Queue<Vec<string>> = newQueue<Vec<string>>();
+    /** Wakes the window's loop when a message comes. */
+    wake: () => void = (): void => {};
+    width: i64; height: i64;
+    dark: bool = false; overlay: bool = false; visible: bool = true;
+    // The state the renderer sent last.
+    shownTitle: string = ""; shownUrl: string = ""; going: string = ""; busy: bool = false;
+    held: bool = false; editing: bool = false; caretAt: Option<Rect> = undefined;
+    failed: Vec<string> = [];
+    /** What the page asked of the window since pump last ran: giz: commands, files to save, links opened aside, text to
+     * put on the clipboard. */
+    commands: Vec<string> = []; downloads: Vec<string> = []; asides: Vec<string> = []; copies: Vec<string> = [];
+    /** A page asks whether its origin may use KINDS; the window answers. */
+    permit: (origin: string, kinds: string, answer: (allowed: bool) => void) => void =
+        (origin: string, kinds: string, answer: (allowed: bool) => void): void => { answer(false); };
+    /** The frames the renderer maps, and the window's copy of the last one it took (premultiplied when an overlay). */
+    frames: Option<Frames> = undefined;
+    copy: u64 = 0u; copyWidth: i64 = 0; copyHeight: i64 = 0; copyBytes: i64 = 0;
+    /** The page shown when the renderer ended unasked ("" while it runs), for reload. */
+    ended: string = "";
+    /** The renderers started (a restart is a new one): messages of an older one are dropped. */
+    generation: i64 = 0;
+    /** The restarts since the last frame: a renderer that cannot even show the page that says so is not started again. */
+    restarts: i64 = 0;
+    constructor(sys: System, program: string, sites: Map<string, string>, width: i64, height: i64, takesAsides: bool) {
+        this.sys = sys; this.program = program; this.sites = sites; this.width = width; this.height = height;
+        this.takesAsides = takesAsides;
+        this.launch();
+    }
+    /** Starts a renderer process and tells it the view's sites, size and scheme. */
+    launch(): void {
+        this.generation += 1;
+        const generation = this.generation;
+        let o = spawnOptions();
+        o.stdin = { kind: "pipe" }; o.stdout = { kind: "pipe" };
+        o.environment = [`${RENDERER}=1`];
+        try {
+            const child = this.sys.spawn(this.program, [], o);
+            this.child = child; this.out = child.stdin();
+            const input = child.stdout()!;
+            const r = this;
+            // The reader: each message goes to the inbox, and the window wakes to take it in pump.
+            Task.spawn((): bool => {
+                let why = "";
+                while (true) {
+                    try { r.inbox.push([`${generation}`].concat(readMessage(input))); }
+                    catch (e: IoError) { why = e.message(); break; }
+                    r.wake();
+                }
+                let status = "it ended";
+                try {
+                    const s = child.wait();
+                    status = s.kind === "signal" ? `signal ${s.exitCode() - 128}` : `exit code ${s.exitCode()}`;
+                } catch (e: IoError) {}
+                r.inbox.push([`${generation}`, "ended", status]);
+                r.wake();
+                return true;
+            });
+        } catch (why: IoError) {
+            this.child = undefined; this.out = undefined;
+            this.inbox.push([`${generation}`, "ended", why.message()]);
+            return;
+        }
+        let start: Vec<string> = ["start", `${this.width}`, `${this.height}`, flag(this.dark), flag(this.overlay),
+            flag(this.visible), flag(this.takesAsides)];
+        for (const name of this.sites.keys()) { start.push(name); start.push(this.sites.get(name)!); }
+        this.send(start);
+    }
+    send(fields: Vec<string>): void {
+        if (this.out === undefined) { return; }
+        // A renderer that ended takes no more: its end comes as a message, and pump starts another.
+        try { this.out!.write(message(fields)); } catch (gone: IoError) { this.out = undefined; }
+    }
+
+    /** Takes the messages that came: the state, the frames (copied, then given back), what the page asked, and an
+     * unasked end (another renderer starts and says so). Whether the window is to be drawn again. */
+    pump(): bool {
+        let changed = false;
+        for (const m of this.inbox.take()) {
+            if (int(m[0]) !== this.generation) { continue; }
+            const kind = m[1];
+            if (kind === "state") {
+                this.shownTitle = m[2]; this.shownUrl = m[3]; this.going = m[4]; this.busy = m[5] === "1";
+                this.held = m[6] === "1"; this.editing = m[7] === "1";
+                this.caretAt = m[8] === "" ? undefined : { x: real(m[8]), y: real(m[9]), w: real(m[10]), h: real(m[11]) };
+                this.failed = m[12] === "" ? [] : m[12].split("\n");
+                changed = true;
+            } else if (kind === "frame") { this.take(m); this.restarts = 0; changed = true; }
+            else if (kind === "command") { this.commands.push(m[2]); }
+            else if (kind === "download") { this.downloads.push(m[2]); }
+            else if (kind === "aside") { this.asides.push(m[2]); }
+            else if (kind === "copy") { this.copies.push(m[2]); }
+            else if (kind === "ask") {
+                const id = m[2]; const r = this;
+                this.permit(m[3], m[4], (allowed: bool): void => { r.send(["answer", id, flag(allowed)]); });
+            } else if (kind === "ended") { this.restart(m[2]); changed = true; }
+        }
+        return changed;
+    }
+    /** The frame of message M: mapped when its file is new, copied, and its buffer given back. */
+    take(m: Vec<string>): void {
+        const path = m[2]; const bytes = int(m[3]); const buffer = int(m[4]); const w = int(m[5]); const h = int(m[6]);
+        const n = native(this.sys);
+        if (this.frames === undefined || this.frames!.path !== path) {
+            this.unmapFrames();
+            try {
+                const fd = this.sys.openFd(path, 0, 0);
+                const at = this.sys.mapShared(fd, 0, bytes, false);
+                this.sys.closeFd(fd);
+                // Mapped, the file needs no name: an end of either process frees it.
+                try { this.sys.unlink(path); } catch (busy: IoError) {}
+                this.frames = { path, address: at, bytes, width: w, height: h };
+            } catch (why: IoError) { say(`a frame: ${why.message()}`); return; }
+        }
+        const size = w * h * 4;
+        if (size > this.copyBytes) {
+            if (this.copy !== 0u) { n.free(this.copy); }
+            this.copy = n.allocate(size); this.copyBytes = size;
+        }
+        n.copy(this.copy, this.frames!.address + u64(buffer * (this.frames!.bytes / 2)), size);
+        this.copyWidth = w; this.copyHeight = h;
+        this.send(["took", `${buffer}`]);
+    }
+    unmapFrames(): void {
+        if (this.frames === undefined) { return; }
+        try { this.sys.unmap(this.frames!.address, this.frames!.bytes); } catch (why: IoError) {}
+        try { this.sys.unlink(this.frames!.path); } catch (gone: IoError) {}
+        this.frames = undefined;
+    }
+    /** The renderer ended unasked (WHY): another one starts and shows the page that says so. */
+    restart(why: string): void {
+        this.restarts += 1;
+        if (this.restarts > 2) { say(`no renderer starts: ${why}`); return; }
+        const was = this.ended !== "" ? this.ended : this.shownUrl;
+        say(`the renderer of ${was === "" ? "a page" : was} ended: ${why}`);
+        this.unmapFrames();
+        this.child = undefined; this.out = undefined;
+        this.ended = was;
+        this.launch();
+        const page = ENDED.replace("URL", escaped(was)).replace("WHY", escaped(why));
+        this.send(["open", dataUrl(page).href()]);
+    }
+
+    /** Draws the last frame taken into CANVAS (the view's place in the window): a page's as it is, an overlay's over
+     * what is below it. A page with no frame yet is blank. */
+    draw(canvas: Canvas): void {
+        if (this.copy === 0u) {
+            if (!this.overlay) { canvas.fill(area(0, 0, canvas.width, canvas.height), radii(0.0), 0xffffffff); }
+            return;
+        }
+        const n = native(this.sys);
+        const w = canvas.width < this.copyWidth ? canvas.width : this.copyWidth;
+        const h = canvas.height < this.copyHeight ? canvas.height : this.copyHeight;
+        for (let y = 0; y < h; y += 1) {
+            const from = this.copy + u64(y * this.copyWidth * 4); const to = u64(canvas.at + y * canvas.stride * 4);
+            if (this.overlay) { over(i64(to), i64(from), w); } else { n.copy(to, from, w * 4); }
+        }
+    }
+    /** Whether the overlay draws at (X, Y): it takes a point there and leaves the rest to the view below. */
+    covers(x: f64, y: f64): bool {
+        const px = i64(x); const py = i64(y);
+        if (this.copy === 0u || px < 0 || py < 0 || px >= this.copyWidth || py >= this.copyHeight) { return false; }
+        return (load32(i64(this.copy) + (py * this.copyWidth + px) * 4) >> 24u) !== 0u;
+    }
+
+    title(): string { return this.shownTitle; }
+    url(): string { return this.shownUrl; }
+    loading(): bool { return this.busy; }
+    holding(): bool { return this.held; }
+    typing(): bool { return this.editing; }
+    caret(): Option<Rect> { return this.caretAt; }
+
+    /** Lays the page out at W x H, in the DARK scheme, as an OVERLAY or not. */
+    fit(w: i64, h: i64, dark: bool, overlay: bool): void {
+        if (w === this.width && h === this.height && dark === this.dark && overlay === this.overlay) { return; }
+        this.width = w; this.height = h; this.dark = dark; this.overlay = overlay;
+        this.send(["fit", `${w}`, `${h}`, flag(dark), flag(overlay)]);
+    }
+    /** Shows the view or puts it behind (a tab not in front runs no script and draws nothing). */
+    show(visible: bool): void {
+        if (visible === this.visible) { return; }
+        this.visible = visible;
+        this.send(["show", flag(visible)]);
+    }
+    open(href: string): void { this.ended = ""; this.send(["open", href]); }
+    back(): void { this.send(["back"]); }
+    forward(): void { this.send(["forward"]); }
+    reload(): void { if (this.ended !== "") { this.open(this.ended); } else { this.send(["reload"]); } }
+    stop(): void { this.send(["stop"]); }
+    /** Runs CALL in the page's realm, as an input. */
+    input(call: string): void { this.send(["script", call]); }
+    blur(): void { this.send(["blur"]); }
+    press(x: f64, y: f64, button: i64, aside: bool): void { this.send(["press", `${x}`, `${y}`, `${button}`, flag(aside)]); }
+    move(x: f64, y: f64, dragging: bool): void { this.send(["move", `${x}`, `${y}`, flag(dragging)]); }
+    wheel(x: f64, y: f64, dx: f64, dy: f64): void { this.send(["wheel", `${x}`, `${y}`, `${dx}`, `${dy}`]); }
+    key(name: string, text: string, modifiers: i64): void { this.send(["key", name, text, `${modifiers}`]); }
+    compose(text: string): void { this.send(["compose", text]); }
+    commit(text: string): void { this.send(["commit", text]); }
+    paste(text: string): void { this.send(["paste", text]); }
+    /** Ends the renderer (a closed tab) and frees its frames. */
+    close(): void {
+        this.generation += 1;
+        this.send(["close"]);
+        this.out = undefined; this.child = undefined;
+        this.unmapFrames();
+        if (this.copy !== 0u) { native(this.sys).free(this.copy); this.copy = 0u; this.copyBytes = 0; }
+    }
+}
+
+// ---- the renderer's side ------------------------------------------------------------------------------------------
+
+/** The renderer process: the view's loop, until the window closes the stream or says close. Its exit code. */
+export function renderer(sys: System): i64 {
+    let input: Option<Stream> = undefined; let output: Option<Stream> = undefined;
+    try { input = sys.stdin(); output = sys.stdout(); } catch (why: IoError) { say(why.message()); return 1; }
+    const r = new Side(sys, output!);
+    const inbox = newQueue<Vec<string>>();
+    const woken = Task.cell<i64>(0);
+    let count = 0;
+    Task.spawn((): bool => {
+        while (true) {
+            try { inbox.push(readMessage(input!)); } catch (e: IoError) { inbox.push(["close"]); woken.store(-1); return true; }
+            count += 1; woken.store(count);
+        }
+    });
+    r.wake = (): void => { woken.store(-2); };
+    let seen = 0;
+    while (true) {
+        for (const m of inbox.take()) { if (!r.handle(m)) { r.end(); return 0; } }
+        const wait = r.turn();
+        seen = woken.wait(seen, wait);
+    }
+}
+
+/** The renderer's view and what it last told the window. */
+class Side {
+    sys: System;
+    out: Stream;
+    fonts: Fonts;
+    view: Option<View> = undefined;
+    wake: () => void = (): void => {};
+    width: i64 = 0; height: i64 = 0; dark: bool = false; overlay: bool = false; visible: bool = true;
+    takesAsides: bool = false;
+    sites: Map<string, string> = new Map();
+    /** Whether what the view shows changed since the last frame. */
+    dirty: bool = true;
+    frames: Option<Frames> = undefined;
+    made: i64 = 0;
+    /** Which buffers the window still holds (sent, not taken back). */
+    held: Vec<bool> = [false, false];
+    next: i64 = 0;
+    sent: string = "";
+    /** The questions of the page waiting for the window's answer, by id. */
+    asks: Map<string, (allowed: bool) => void> = new Map();
+    asked: i64 = 0;
+    constructor(sys: System, out: Stream) {
+        this.sys = sys; this.out = out;
+        this.fonts = folderFonts(sys, fontFolders(sys));
+    }
+    send(fields: Vec<string>): void {
+        try { this.out.write(message(fields)); } catch (gone: IoError) {}
+    }
+    /** A view on a new network that reaches the sites. */
+    newView(): View {
+        let net = new Network(this.sys);
+        for (const name of this.sites.keys()) { net.sites.set(name, this.sites.get(name)!); }
+        let v = new View(this.sys, net, this.fonts, this.width, this.height, SCRIPT_MS);
+        v.live = true; v.dark = this.dark; v.overlay = this.overlay;
+        const s = this;
+        v.notify = (): void => { s.wake(); }; net.wake = (): void => { s.wake(); };
+        net.permit = (origin: string, kinds: string, answer: (allowed: bool) => void): void => {
+            s.asked += 1;
+            const id = `${s.asked}`;
+            s.asks.set(id, answer);
+            s.send(["ask", id, origin, kinds]);
+        };
+        return v;
+    }
+    /** Does message M; false for close. */
+    handle(m: Vec<string>): bool {
+        const kind = m[0];
+        if (kind === "close") { return false; }
+        if (kind === "start") {
+            this.width = int(m[1]); this.height = int(m[2]); this.dark = m[3] === "1"; this.overlay = m[4] === "1";
+            this.visible = m[5] === "1"; this.takesAsides = m[6] === "1";
+            for (let i = 7; i + 1 < m.length; i += 2) { this.sites.set(m[i], m[i + 1]); }
+            this.view = this.newView();
+            return true;
+        }
+        if (kind === "took") { this.held[int(m[1])] = false; return true; }
+        if (kind === "answer") {
+            const answer = this.asks.get(m[1]);
+            this.asks.delete(m[1]);
+            if (answer !== undefined) { answer!(m[2] === "1"); }
+            this.dirty = true;
+            return true;
+        }
+        if (this.view === undefined) { return true; }
+        let v = this.view!;
+        this.dirty = true;
+        if (kind === "fit") {
+            this.width = int(m[1]); this.height = int(m[2]); this.dark = m[3] === "1"; this.overlay = m[4] === "1";
+            v.overlay = this.overlay; v.scheme(this.dark); v.resize(this.width, this.height);
+        }
+        else if (kind === "show") { this.visible = m[1] === "1"; }
+        else if (kind === "open") { say(v.open(m[1])); }
+        else if (kind === "back") { say(v.back()); }
+        else if (kind === "forward") { say(v.forward()); }
+        else if (kind === "reload") { say(v.reload()); }
+        else if (kind === "stop") { v.stop(); }
+        else if (kind === "script") { say(v.input(m[1])); }
+        else if (kind === "blur") { v.blur(); }
+        else if (kind === "compose") { say(v.compose(m[1])); }
+        else if (kind === "commit") { say(v.commit(m[1])); }
+        else if (kind === "paste") { say(v.paste(m[1])); }
+        else if (kind === "wheel") { if (!v.wheel(real(m[1]), real(m[2]), real(m[3]), real(m[4]))) { this.dirty = false; } }
+        else if (kind === "move") {
+            const x = real(m[1]); const y = real(m[2]);
+            let changed = v.point(x, y);
+            if (m[3] === "1" && v.drag(x, y)) { changed = true; }
+            this.dirty = changed;
+        } else if (kind === "press") {
+            const x = real(m[1]); const y = real(m[2]); const button = int(m[3]);
+            const href = m[4] === "1" && this.takesAsides ? v.link(x, y) : "";
+            if (href !== "") { this.send(["aside", href]); }
+            else if (button === BUTTON_BACK) { say(v.back()); }
+            else if (button === BUTTON_FORWARD) { say(v.forward()); }
+            else if (button >= 0 && button <= 2) { say(v.click(x, y, button)); }
+        } else if (kind === "key") {
+            const answer = v.key(m[1], m[2], int(m[3]));
+            say(answer.why);
+            if (answer.left) { v.scrollKey(m[1], (int(m[3]) & SHIFT) !== 0); }
+        }
+        return true;
+    }
+    /** One turn of the view's loop: a move that arrived is shown, a live page runs, pictures come, what the page asked
+     * goes to the window, and a frame is drawn when the view changed. How long the loop may then sleep (ms; -1: until a
+     * message or a wake). */
+    turn(): i64 {
+        if (this.view === undefined) { return -1; }
+        let v = this.view!;
+        if (v.arrived()) { say(v.arrive()); for (const why of v.failed) { say(why); } this.dirty = true; }
+        if (this.visible) {
+            if (v.pump()) { this.dirty = true; }
+            if (v.later(v.loading() ? PICTURE_SLICE_MS : 0)) { this.dirty = true; }
+        }
+        for (const c of v.commands) { this.send(["command", c]); }
+        v.commands = [];
+        for (const d of v.downloads) { this.send(["download", d]); }
+        v.downloads = [];
+        const copied = v.copied();
+        if (copied !== undefined) { this.send(["copy", copied!]); }
+        this.state(v);
+        if (this.dirty && this.visible) { this.frame(v); }
+        if (!this.visible) { return -1; }
+        if (v.loading()) { return 0; }
+        // A frame waits for a buffer the window gives back: its message wakes the loop.
+        return v.nextTimer();
+    }
+    /** Sends the view's state when it changed. */
+    state(v: View): void {
+        const c = v.caret();
+        let fields: Vec<string> = ["state", v.title(), v.url(), v.going === undefined ? "" : v.going!.href(),
+            flag(v.going !== undefined || v.loading()), flag(v.holding()), flag(v.typing())];
+        if (c === undefined || !v.typing()) { fields = fields.concat(["", "", "", ""]); }
+        else { fields = fields.concat([`${c!.x}`, `${c!.y}`, `${c!.w}`, `${c!.h}`]); }
+        fields.push(v.failed.join("\n"));
+        const text = fields.join("\u0000");
+        if (text === this.sent) { return; }
+        this.sent = text;
+        this.send(fields);
+    }
+    /** Draws the view into a free buffer and sends it; none while the window holds both. */
+    frame(v: View): void {
+        const k = !this.held[this.next] ? this.next : (!this.held[1 - this.next] ? 1 - this.next : -1);
+        if (k < 0) { return; }
+        const w = this.width; const h = this.height;
+        if (w <= 0 || h <= 0) { return; }
+        const size = w * h * 4;
+        if (this.frames === undefined || this.frames!.bytes < 2 * size) {
+            if (!this.mapFrames(2 * size)) { return; }
+            this.held = [false, false];
+        }
+        const f = this.frames!;
+        const half = f.bytes / 2;
+        const at = i64(f.address) + k * half;
+        let canvas: Canvas = { at, width: w, height: h, stride: w };
+        if (!this.overlay) { v.draw(canvas); }
+        else {
+            // Black, then white below the same drawing: where they differ the page let the background through.
+            const n = native(this.sys);
+            const black = n.allocate(size);
+            let dark: Canvas = { at: i64(black), width: w, height: h, stride: w };
+            dark.fill(area(0, 0, w, h), radii(0.0), 0xff000000);
+            v.draw(dark);
+            canvas.fill(area(0, 0, w, h), radii(0.0), 0xffffffff);
+            v.draw(canvas);
+            coverage(at, i64(black), w * h);
+            n.free(black);
+        }
+        this.held[k] = true;
+        this.next = 1 - k;
+        this.dirty = false;
+        this.send(["frame", f.path, `${f.bytes}`, `${k}`, `${w}`, `${h}`]);
+    }
+    /** A new frame file of BYTES, mapped; the old one is unmapped (the window maps the new one by its name). */
+    mapFrames(bytes: i64): bool {
+        if (this.frames !== undefined) { try { this.sys.unmap(this.frames!.address, this.frames!.bytes); } catch (why: IoError) {} }
+        this.frames = undefined;
+        const runtime = this.sys.environment("XDG_RUNTIME_DIR") ?? "";
+        const folder = runtime !== "" ? runtime : this.sys.temporaryFolder();
+        this.made += 1;
+        const path = `${folder}/gizbrowser-${this.sys.processId()}-${this.made}.frame`;
+        try {
+            // Read and write, made new (O_CREAT | O_EXCL), for the user alone.
+            const fd = this.sys.openFd(path, 2 | 0x40 | 0x80, 0x180);
+            this.sys.truncateFd(fd, bytes);
+            const at = this.sys.mapShared(fd, 0, bytes, true);
+            this.sys.closeFd(fd);
+            this.frames = { path, address: at, bytes, width: this.width, height: this.height };
+            return true;
+        } catch (why: IoError) { say(`${path}: ${why.message()}`); return false; }
+    }
+    /** The renderer ends: its frames' file goes. */
+    end(): void {
+        if (this.view !== undefined) { this.view!.close(); }
+        if (this.frames !== undefined) { try { this.sys.unlink(this.frames!.path); } catch (gone: IoError) {} }
+    }
+}
+
+/** The COUNT pixels at WHITE, drawn on white, made premultiplied ARGB with the same drawing on black at BLACK: a
+ * pixel's coverage is one less what the background added to it. */
+function coverage(white: i64, black: i64, count: i64): void {
+    for (let i = 0; i < count; i += 1) {
+        const b = load32(black + i * 4); const w = load32(white + i * 4);
+        // The green channel says the coverage; the drawing on black is the color already multiplied by it.
+        const a = 255u - (((w >> 8u) & 0xffu) - ((b >> 8u) & 0xffu));
+        store32(white + i * 4, (a << 24u) | (b & 0xffffffu));
+    }
+}
+
+/** The buttons of a press: 0 to 2 are the main, middle and right one. */
+export const BUTTON_BACK = 3;
+export const BUTTON_FORWARD = 4;
+/** The modifier the renderer reads: gizlang/window's SHIFT. */
+const SHIFT = 1;
+
+function say(why: string): void { if (why !== "") { console.error(`gizbrowser: ${why}`); } }
