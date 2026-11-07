@@ -1126,7 +1126,8 @@ int clone(int (*function)(void *), void *stack, int flags, void *argument, ...);
 typedef struct Gizlang_Thread *pthread_t;
 typedef struct { int __detached; size_t __stack_size; void *__stack; size_t __guard; int __policy, __priority, __inherit; } pthread_attr_t;
 typedef struct { int __type; } pthread_mutexattr_t;
-typedef struct { volatile int __state; int __type; volatile int __owner; int __count; } pthread_mutex_t;
+/* glibc's layout and size: a loaded object built on glibc keeps its own mutexes, and its static initializers. */
+typedef struct { volatile int __state; int __count; volatile int __owner; int __users; int __type; int __reserved[5]; } pthread_mutex_t;
 typedef struct { int __clock; } pthread_condattr_t;
 typedef struct { volatile int __sequence; int __clock; } pthread_cond_t;
 typedef struct { int __unused; } pthread_rwlockattr_t;
@@ -1137,8 +1138,8 @@ typedef struct { int __unused; } pthread_barrierattr_t;
 typedef struct { volatile int __count; volatile int __round; int __limit; } pthread_barrier_t;
 typedef volatile int pthread_spinlock_t;
 typedef struct { volatile int __value; volatile int __waiters; } sem_t;
-#define PTHREAD_MUTEX_INITIALIZER { 0, 0, 0, 0 }
-#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP { 0, 1, 0, 0 }
+#define PTHREAD_MUTEX_INITIALIZER { 0, 0, 0, 0, 0, { 0 } }
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP { 0, 0, 0, 0, 1, { 0 } }
 #define PTHREAD_COND_INITIALIZER { 0, 0 }
 #define PTHREAD_RWLOCK_INITIALIZER { 0, 0 }
 #define PTHREAD_ONCE_INIT 0

@@ -281,19 +281,38 @@ void gizlang_native_read_f32(int32_t *status, Gizlang_Context *ctx, int64_t addr
 }
 
 /* C callbacks for a library that calls back on the caller's thread (NVDEC's
- * parser): a fixed pool of functions int f(void *user, void *arg). A slot
+ * parser, a window's procedure): a fixed pool of functions of up to four integer
+ * words, int f(void *user, void *arg) for most. A slot
  * forwards ARG to a native int TARGET(FIRST, ARG) when TARGET is set,
  * and answers RESULT when that returns 0 (0 otherwise, or RESULT with no
  * TARGET); with SIZE > 0 it also puts the SIZE bytes at ARG (none when ARG is
  * null) on RECORDS with the slot's TAG. RECORDS keeps the order of the calls
- * of every slot that shares it; the library drains it after its call returns. */
+ * of every slot that shares it; the library drains it after its call returns. 
+ * SIZE -32 makes a slot a procedure of four words (a Win32 window procedure,
+ * hwnd, message, wParam, lParam): it records the four words and answers
+ * TARGET(the four words) (DefWindowProcW), except for the message FIRST, which
+ * it answers RESULT (WM_CLOSE: the program decides). */
 enum { CALLBACKS = 64 };
 typedef struct Record { struct Record *next; int64_t tag, size; unsigned char data[]; } Record;
 typedef struct { _Atomic(Record *) head; } Records;
 typedef struct { _Atomic int used; W target, first; int64_t size, result, tag; Records *records; } Callback;
 static Callback callbacks[CALLBACKS];
-static int callback_run(int slot, void *arg) {
+static W callback_run(int slot, W a0, W a1, W a2, W a3) {
     Callback *c = &callbacks[slot];
+    if (c->size == -32) {
+        W words[4] = {a0, a1, a2, a3};
+        if (c->records) {
+            Record *r = malloc(sizeof(Record) + 32);
+            if (r) {
+                r->tag = c->tag; r->size = 32; memcpy(r->data, words, 32);
+                r->next = atomic_load(&c->records->head);
+                while (!atomic_compare_exchange_weak(&c->records->head, &r->next, r)) {}
+            }
+        }
+        if (a1 == c->first || !c->target) return (W)c->result;
+        return ((W (*)(W, W, W, W))(uintptr_t)c->target)(a0, a1, a2, a3);
+    }
+    void *arg = (void *)(uintptr_t)a1;
     int answer = (int)c->result;
     if (c->target) answer = ((int (*)(W, W))(uintptr_t)c->target)(c->first, (W)(uintptr_t)arg) == 0 ? (int)c->result : 0;
     if (c->size != 0 && c->records) {
@@ -307,9 +326,9 @@ static int callback_run(int slot, void *arg) {
         r->next = atomic_load(&c->records->head);
         while (!atomic_compare_exchange_weak(&c->records->head, &r->next, r)) {}
     }
-    return answer;
+    return (W)(unsigned)answer;
 }
-#define SLOT(i) static int callback_##i(void *user, void *arg) { (void)user; return callback_run(i, arg); }
+#define SLOT(i) static W callback_##i(W a0, W a1, W a2, W a3) { return callback_run(i, a0, a1, a2, a3); }
 SLOT(0) SLOT(1) SLOT(2) SLOT(3) SLOT(4) SLOT(5) SLOT(6) SLOT(7)
 SLOT(8) SLOT(9) SLOT(10) SLOT(11) SLOT(12) SLOT(13) SLOT(14) SLOT(15)
 SLOT(16) SLOT(17) SLOT(18) SLOT(19) SLOT(20) SLOT(21) SLOT(22) SLOT(23)
@@ -318,7 +337,7 @@ SLOT(32) SLOT(33) SLOT(34) SLOT(35) SLOT(36) SLOT(37) SLOT(38) SLOT(39)
 SLOT(40) SLOT(41) SLOT(42) SLOT(43) SLOT(44) SLOT(45) SLOT(46) SLOT(47)
 SLOT(48) SLOT(49) SLOT(50) SLOT(51) SLOT(52) SLOT(53) SLOT(54) SLOT(55)
 SLOT(56) SLOT(57) SLOT(58) SLOT(59) SLOT(60) SLOT(61) SLOT(62) SLOT(63)
-static int (*const slots[CALLBACKS])(void *, void *) = {
+static W (*const slots[CALLBACKS])(W, W, W, W) = {
     callback_0, callback_1, callback_2, callback_3, callback_4, callback_5, callback_6, callback_7,
     callback_8, callback_9, callback_10, callback_11, callback_12, callback_13, callback_14, callback_15,
     callback_16, callback_17, callback_18, callback_19, callback_20, callback_21, callback_22, callback_23,

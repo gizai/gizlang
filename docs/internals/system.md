@@ -356,7 +356,9 @@ No operation normalizes malformed paths or permits `..` or absolute paths.
 
 ### Temporary directories and exit
 
-`sys.temporaryDir()` returns a new private 0700 directory under `/tmp`.
+`sys.temporaryDir()` returns a new private 0700 directory in the temporary folder.
+`sys.temporaryFolder()` names that folder: `$TMPDIR`, else `TEMP` on Windows, else `/tmp`.
+`sys.makeTempDir(prefix)` makes a named directory in it.
 
 - When it closes, or when its owner task ends, its contents are removed recursively, without
   following links. The same resource destructor as World teardown does this.
@@ -866,7 +868,7 @@ filter refuses io_uring.
 | `ring.enter(wait)` | Submits the queued commands and waits until `wait` completions are ready (0: no wait). Gives the number submitted. An interrupted wait fails with errno 4 (`EINTR`); call it again. |
 | `ring.next()` | The oldest completion, consumed: `{userData, result}` (`result` below 0 is -errno), or none. |
 | `ring.dispose()` | Closes the ring. |
-| `sys.mapShared(fd, offset, length, writable = false, alignment = 1)` | `length` bytes of `fd` from `offset`, mapped shared and read-only unless `writable`, at an address that is a multiple of `alignment` (a power of two; 1 for any). Gives the address, which `Native.readInto` reads. `sys.unmap(address, length)` unmaps it. |
+| `sys.mapShared(fd, offset, length, writable = false, alignment = 1)` | `length` bytes of `fd` from `offset`, mapped shared and read-only unless `writable`, at an address that is a multiple of `alignment` (a power of two; 1 for any; above 1 on Linux only). Two processes that map one file share its bytes, on every system. Gives the address, which `Native.readInto` reads. `sys.unmap(address, length)` unmaps it. |
 | `sys.pageSize()`, `sys.processId()` | The page size in bytes, and the id of this process. |
 
 A ring belongs to one thread: its submitter and its reaper.
