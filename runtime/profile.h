@@ -43,7 +43,12 @@ enum {
      * a heap sample's) and dropped (resource = its address). */
     PROFILE_DEVICE_GIVEN = 43, PROFILE_DEVICE_FREED = 44,
     /* A kernel's work (gizhw/gpu Gpu.work), beside its kernel event: a = its operations, b = the bytes it moves. */
-    PROFILE_GPU_WORK = 45
+    PROFILE_GPU_WORK = 45,
+    /* A process this one started, or one of its descendants, over one look of the sampler (tid = its pid, resource =
+     * its parent's pid; a = its nanoseconds on a CPU, b = its nanoseconds runnable without one, both summed over its
+     * threads; text = its name, a tab, and the wait channel of its first thread at the look's start). A program that is
+     * not Gizlang writes no profile: these are what the critical path knows inside it. */
+    PROFILE_KIN = 49
 };
 /* Why a task's run ended (PROFILE_TASK_RUN a): it yielded, parked (resource names what for), or finished. */
 enum { PROFILE_RAN_YIELD = 1, PROFILE_RAN_PARK = 2, PROFILE_RAN_DONE = 3 };
@@ -83,6 +88,8 @@ void gizlang_profile_socket(int fd);
 /* A child this process started under PARENT was reaped: its pid, name, start, exit and its id SPAN (given at its start). */
 void gizlang_profile_child(int64_t pid, const char *program, uint64_t start, uint64_t span, uint64_t parent, uint64_t task,
                           int64_t status);
+/* A child this process started (io.c): the sampler reads it and its descendants at each look (PROFILE_KIN). */
+void gizlang_profile_child_started(int64_t pid);
 /* A runtime thread starts (parallel.c, io.c): the sampler gives it its timer now. */
 void gizlang_profile_thread(void);
 /* The environment entry that tells a child it was started under SPAN (GIZLANG_PROFILE_PARENT), "" when nothing records. */
