@@ -412,13 +412,18 @@ other CPUs at with INIT and SIPI. Each CPU takes a ticket, goes from real mode t
 `secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`gizlang/target` lists the words the kernel
 fills). `machine_loadGs64` and `machine_storeGs64` read and write the running CPU's record at the GS base.
 
-`gizlang/target` owns raw machine declarations; `freestanding.giz` owns their
-instruction selection: volatile memory, block copy and fill, aligned 64-bit acquire/release/CAS,
-x86 port I/O, IRQ controls, descriptor-table loads, control registers, MSRs, CPUID, XSAVE state and
-plain-function callbacks. Callback status is stack-local, without host TLS. Machine operations
-have full target authority. They lower the same way in a Linux program, which uses the system call, cycle and
-memory operations. Atomic addresses require aligned normal RAM,
-never MMIO. Hosted CPU topology remains in `gizlang/machine`.
+`gizlang/target` owns raw machine declarations. One with `@Asm(cpu, code, constraints)` annotations is that inline
+assembly, one annotation for each CPU (`freestanding.giz` `asmOperation`): x86 port I/O, IRQ controls, descriptor-table
+loads, MSRs, XCR0, page invalidation and the GS block. The image whose CPU the compiler knows (a Linux process, the
+x86-64 kernel) takes its CPU's variant; a firmware image, whose CPU only its link names, takes the one variant of an
+operation that has one; a hosted image (its IR is built for several CPUs and wasm64), and an image of a CPU without a
+variant, traps at a call. `freestanding.giz` writes the bodies that need IR or a CPU-dependent choice: volatile
+memory, block copy and fill, aligned 64-bit acquire/release/CAS, control registers, CPUID, XSAVE state, the spin hint,
+cycles, CRC-32C and SHA-256 (which return 0 where the CPU lacks them) and plain-function callbacks. Callback status is
+stack-local, without host TLS. Machine operations have full target authority. A module that may declare a C function
+(the same authority) may declare its own `machine_` operation with `@Asm`; any other `machine_` declaration is
+`E_MODULE`. They lower the same way in a Linux program, which uses the system call, cycle and memory operations.
+Atomic addresses require aligned normal RAM, never MMIO. Hosted CPU topology remains in `gizlang/machine`.
 
 `machine_svmEnter` switches an AMD SVM guest and host VMCB with VMSAVE, VMLOAD and VMRUN.
 It preserves the caller's ABI and exchanges guest general registers through the caller's buffer.
