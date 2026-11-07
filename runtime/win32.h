@@ -264,16 +264,31 @@ char *gizlang_win32_dlerror(void);
 
 /* spawn.h: the subset the runtime uses (functions.c): standard input and output from descriptors, PATH
  * searched, the child given exactly its three standard handles. waitpid takes the pid of a child posix_spawnp made. */
-typedef struct { int standard[3]; } posix_spawn_file_actions_t;
+/* `opened`: the descriptors an open action made here, closed with the actions. */
+typedef struct { int standard[3]; int opened[3]; } posix_spawn_file_actions_t;
 typedef int posix_spawnattr_t;
-static inline int posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions) { actions->standard[0] = actions->standard[1] = actions->standard[2] = -1; return 0; }
-static inline int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions) { (void)actions; return 0; }
+static inline int posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions) {
+    for (int i = 0; i < 3; i++) actions->standard[i] = actions->opened[i] = -1;
+    return 0;
+}
+static inline int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions) {
+    for (int i = 0; i < 3; i++) if (actions->opened[i] >= 0) close(actions->opened[i]);
+    return 0;
+}
 static inline int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int fd, int to) {
     if (to < 0 || to > 2) return EINVAL;
     actions->standard[to] = fd; return 0;
 }
 /* The child inherits no other handle, so a close action has nothing to do. */
 static inline int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions, int fd) { (void)actions; (void)fd; return 0; }
+/* A standard handle from a file, opened here: Windows has no /dev/null, its NUL device is the same. */
+static inline int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *actions, int fd, const char *path, int flags, int mode) {
+    if (fd < 0 || fd > 2) return EINVAL;
+    const int opened = open(path[0] == '/' && !strcmp(path, "/dev/null") ? "NUL" : path, flags, mode);
+    if (opened < 0) return errno;
+    if (actions->opened[fd] >= 0) close(actions->opened[fd]);
+    actions->standard[fd] = actions->opened[fd] = opened; return 0;
+}
 int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes, char *const argv[], char *const environment[]);
 /* sys/wait.h: the exit code; a code over 255 (an NTSTATUS) is kept whole. */
 #define WIFEXITED(status) 1
