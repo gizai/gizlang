@@ -85,10 +85,10 @@ struct Gizlang_IO {
     uint32_t reclaim_initialized;
     _Atomic uint32_t waiting;
     Gizlang_IO *reclaim_next;
-    /* File calls on the loop's own io_uring (uring.c), made at the first one: file_ring_state is 0 untried, 1 ready, -1
+    /* File calls on the loop's own io_uring (uring.giz), made at the first one: file_ring_state is 0 untried, 1 ready, -1
      * none (they go to the pool). Its completions signal file_event, which file_poll watches, referenced while calls
      * are in flight. */
-    void *file_ring;
+    int64_t file_ring;
     int32_t file_ring_state;
     int file_event;
     uint64_t file_inflight;
@@ -256,7 +256,7 @@ int32_t gizlang_io_destroy(Gizlang_IO *runtime) {
 #if defined(__linux__)
     if(runtime->file_ring){
         uv_close((uv_handle_t *)&runtime->file_poll,NULL);uv_run(&runtime->loop,UV_RUN_NOWAIT);
-        gizlang_file_ring_close(runtime->file_ring);close(runtime->file_event);runtime->file_ring=NULL;
+        int32_t s=0;gizlang_file_ring_close(&s,NULL,runtime->file_ring);close(runtime->file_event);runtime->file_ring=0;
     }
 #endif
     error=uv_loop_close(&runtime->loop);if(error)return error;
@@ -390,29 +390,30 @@ static void timer_done(uv_timer_t *timer) {
 static void file_ring_ready(uv_poll_t *poll,int status,int events){
     Gizlang_IO *runtime=poll->data;(void)status;(void)events;
     uint64_t count;while(read(runtime->file_event,&count,sizeof(count))<0&&errno==EINTR){}
-    uint64_t user;int32_t result;
-    while(gizlang_file_ring_next(runtime->file_ring,&user,&result)){
+    int64_t got[2];int32_t s=0;
+    while(gizlang_file_ring_next(&s,NULL,runtime->file_ring,(int64_t)(uintptr_t)got)){
+        uint64_t user=(uint64_t)got[0];int32_t result=(int32_t)got[1];
         Gizlang_IOOp *operation=(Gizlang_IOOp *)(uintptr_t)user;
         if(result<0)operation->status=result;else operation->transferred=result;
         if(--runtime->file_inflight==0)uv_unref((uv_handle_t *)&runtime->file_poll);
         complete(operation);
     }
 }
-/* The loop's file ring, made at its first file call; NULL when the kernel gives none. */
-static void *file_ring(Gizlang_IO *runtime){
-    if(runtime->file_ring_state)return runtime->file_ring_state>0?runtime->file_ring:NULL;
+/* The loop's file ring, made at its first file call; 0 when the kernel gives none. */
+static int64_t file_ring(Gizlang_IO *runtime){
+    if(runtime->file_ring_state)return runtime->file_ring_state>0?runtime->file_ring:0;
     runtime->file_ring_state=-1;
-    int event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);if(event<0)return NULL;
-    void *ring=gizlang_file_ring(event);
-    if(!ring||uv_poll_init(&runtime->loop,&runtime->file_poll,event)){gizlang_file_ring_close(ring);close(event);return NULL;}
+    int event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);if(event<0)return 0;
+    int32_t s=0;int64_t ring=gizlang_file_ring(&s,NULL,event);
+    if(!ring||uv_poll_init(&runtime->loop,&runtime->file_poll,event)){gizlang_file_ring_close(&s,NULL,ring);close(event);return 0;}
     runtime->file_poll.data=runtime;runtime->file_ring=ring;runtime->file_event=event;runtime->file_ring_state=1;
-    if(uv_poll_start(&runtime->file_poll,UV_READABLE,file_ring_ready)){runtime->file_ring_state=-2;return NULL;}
+    if(uv_poll_start(&runtime->file_poll,UV_READABLE,file_ring_ready)){runtime->file_ring_state=-2;return 0;}
     uv_unref((uv_handle_t *)&runtime->file_poll);return ring;
 }
 /* OPERATION's call on the loop's ring: 0, or nonzero when it goes to the pool instead. */
 static int file_ring_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,int op,int32_t fd,void *data,unsigned size,int64_t offset){
-    void *ring=file_ring(runtime);if(!ring)return -1;
-    if(gizlang_file_ring_submit(ring,op,fd,data,size,offset,(uint64_t)(uintptr_t)operation))return -1;
+    int64_t ring=file_ring(runtime);if(!ring)return -1;int32_t s=0;
+    if(gizlang_file_ring_submit(&s,NULL,ring,op,fd,(int64_t)(uintptr_t)data,size,offset,(int64_t)(uintptr_t)operation))return -1;
     operation->ringed=1;
     if(runtime->file_inflight++==0)uv_ref((uv_handle_t *)&runtime->file_poll);
     return 0;

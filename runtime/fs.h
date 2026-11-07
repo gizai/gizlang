@@ -109,10 +109,12 @@ int32_t gizlang_fs_read(Gizlang_Resources *,Gizlang_IO *,Gizlang_File,uint64_t w
 int32_t gizlang_fs_read_now(Gizlang_Resources *,Gizlang_File,uint64_t world,
                      Gizlang_Buffer *,uint64_t start,uint64_t size,int64_t offset,uint64_t *transferred);
 /* SIZE bytes from each of OFFSETS[0..COUNT) into the buffer from its start, in one io_uring batch on the calling
- * thread (uring.c), which waits for the device: 0 when every read gave SIZE bytes, or GIZLANG_FS_LATER (no ring, an
- * error or a short read) for the caller to read them one by one. */
+ * thread's ring (runtime/uring.giz), which waits for the device: 0 when every read gave SIZE bytes, or GIZLANG_FS_LATER
+ * (no ring, an error or a short read) for the caller to read them one by one. */
 int32_t gizlang_fs_read_many_now(Gizlang_Resources *,Gizlang_File,uint64_t world,Gizlang_Buffer *,const int64_t *parts,int64_t count,uint64_t total);
-int gizlang_uring_read_many(int fd,unsigned char *data,const int64_t *parts,int64_t count);
+/* runtime/uring.giz, in the package convention (io.h): a thread's batch ring, 0 for none, and one batch on it. */
+int64_t gizlang_uring_reader(int32_t *status,void *context);
+int64_t gizlang_uring_read_many(int32_t *status,void *context,int64_t ring,int64_t fd,int64_t data,int64_t parts,int64_t count);
 int32_t gizlang_fs_write(Gizlang_Resources *,Gizlang_IO *,Gizlang_File,uint64_t world,
                       Gizlang_Buffer *,uint64_t start,uint64_t size,int64_t offset,
                       Gizlang_IOCallback,void *,Gizlang_IOOp **);

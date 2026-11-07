@@ -464,12 +464,32 @@ int32_t gizlang_fs_read_now(Gizlang_Resources *resources,Gizlang_File file,uint6
     (void)resources;(void)file;(void)world;(void)buffer;(void)start;(void)size;(void)offset;(void)transferred;return GIZLANG_FS_LATER;
 #endif
 }
+#if defined(__linux__)
+#include <pthread.h>
+/* The calling thread's batch ring (runtime/uring.giz gizlang_uring_reader), made at its first batch and closed with the
+ * thread; (void *)-1 marks a thread the kernel gave none. */
+static pthread_key_t read_ring_key;
+static pthread_once_t read_ring_once=PTHREAD_ONCE_INIT;
+static void read_ring_end(void *ring){int32_t s=0;if(ring&&ring!=(void *)-1)gizlang_file_ring_close(&s,NULL,(int64_t)(uintptr_t)ring);}
+static void read_ring_key_make(void){pthread_key_create(&read_ring_key,read_ring_end);}
+static int64_t read_ring(void){
+    pthread_once(&read_ring_once,read_ring_key_make);
+    void *ring=pthread_getspecific(read_ring_key);
+    if(ring)return ring==(void *)-1?0:(int64_t)(uintptr_t)ring;
+    int32_t s=0;int64_t made=gizlang_uring_reader(&s,NULL);
+    pthread_setspecific(read_ring_key,made?(void *)(uintptr_t)made:(void *)-1);
+    return made;
+}
+#else
+static int64_t read_ring(void){return 0;}
+#endif
 int32_t gizlang_fs_read_many_now(Gizlang_Resources *resources,Gizlang_File file,uint64_t world,Gizlang_Buffer *buffer,const int64_t *parts,int64_t count,uint64_t total) {
     char *data=gizlang_buffer_data(buffer);
     if(!data||count<=0||total>gizlang_buffer_size(buffer))return GIZLANG_FS_LATER;
     Gizlang_Borrow borrow={0};if(gizlang_resource_borrow(resources,file,FS_FILE_KIND,world,0,&borrow))return GIZLANG_FS_LATER;
     FileGrant *grant=borrow.value;int failed=1;
-    if(grant->permissions&GIZLANG_FS_READ)failed=gizlang_uring_read_many(grant->fd,(unsigned char *)data,parts,count);
+    int32_t s=0;
+    if(grant->permissions&GIZLANG_FS_READ)failed=gizlang_uring_read_many(&s,NULL,read_ring(),grant->fd,(int64_t)(uintptr_t)data,(int64_t)(uintptr_t)parts,count)!=0;
     int32_t returned=gizlang_resource_return(resources,&borrow);
     return failed||returned?GIZLANG_FS_LATER:0;
 }

@@ -391,6 +391,12 @@ bounds of the preinit, init and fini arrays), calls
 `run(): void` and, when the link has a `main` (a hosted program on `runtime/libc`), runs `main(argc, argv)` and
 exits with its result. Without a `main` the process exits with 0.
 
+`--emit-runtime-package CPU-OS PACKAGE.JSON -o OUT.ll` builds the runtime's Gizlang half (`runtime/package.json`) as a
+freestanding package for one target: CPU as above, OS `linux`, `darwin` or `windows`. Its machine operations lower
+for that CPU (an `@Asm` variant, the system call registers), and `machine_os()` is the constant 1, 2 or 3, so a branch
+for another system folds away with the operations it calls. An export named `gizlang_*` takes the status word and the
+context first, as the runtime's C functions do, and a fault returns its status to the caller.
+
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
 2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image

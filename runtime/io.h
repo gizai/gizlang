@@ -19,12 +19,14 @@ typedef struct Gizlang_Buffer Gizlang_Buffer;
 typedef struct Gizlang_TCP Gizlang_TCP;
 typedef struct Gizlang_UDP Gizlang_UDP;
 typedef struct Gizlang_Cancel Gizlang_Cancel;
-/* uring.c: the file reads, writes and data syncs of an event loop on its own io_uring (io.c). */
+/* runtime/uring.giz: the file reads, writes and data syncs of an event loop on its own io_uring (io.c). As every entry
+ * of the runtime package, each takes a status and a context first; these read neither. A ring is its address, 0 none. */
 enum { GIZLANG_RING_READ = 0, GIZLANG_RING_WRITE = 1, GIZLANG_RING_DATASYNC = 2 };
-void *gizlang_file_ring(int event_fd);
-void gizlang_file_ring_close(void *ring);
-int gizlang_file_ring_submit(void *ring, int op, int fd, void *data, unsigned size, int64_t offset, uint64_t user);
-int gizlang_file_ring_next(void *ring, uint64_t *user, int32_t *result);
+int64_t gizlang_file_ring(int32_t *status, void *context, int64_t event_fd);
+int64_t gizlang_file_ring_close(int32_t *status, void *context, int64_t ring);
+int64_t gizlang_file_ring_submit(int32_t *status, void *context, int64_t ring, int64_t op, int64_t fd, int64_t data,
+                                 int64_t size, int64_t offset, int64_t user);
+int64_t gizlang_file_ring_next(int32_t *status, void *context, int64_t ring, int64_t into);
 typedef struct {
     int32_t status;             /* 0 or the exact platform backend error */
     uint32_t cancel_requested;  /* does not imply no side effects */

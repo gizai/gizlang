@@ -330,8 +330,10 @@ reads any record without generated code.
   same targets as a doc comment. It comes after the doc comment.
 - The compiler checks each annotation as a call of the constructor of that record, with
   scalar literals (`E_TYPE`, `E_CONSTANT`).
-- An annotation does not change what a program does. Tools read it. The one exception is `@Asm` of `gizlang/target`
-  on a `machine_` declaration: it is that operation's inline assembly ([COMPILER](../internals/compiler.md#freestanding-and-kernel-images)).
+- An annotation does not change what a program does. Tools read it. The exceptions are of `gizlang/target`: `@Asm` on
+  a `machine_` declaration is that operation's inline assembly, and `@Section(name)` and `@Align(bytes)` place a
+  function or a module `let` in that linker section and at that alignment
+  ([COMPILER](../internals/compiler.md#freestanding-and-kernel-images)).
 - A record with no fields exists only for annotations. To make or use its value is `E_TYPE`.
 
 ### Tool output
