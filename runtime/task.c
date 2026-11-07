@@ -11,6 +11,7 @@
 #include "process.h"
 #include "replay.h"
 #include "value_layout.h"
+#include "profile.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -273,6 +274,7 @@ struct Gizlang_Task {
     Gizlang_HeapHold result_hold, closure_hold;
     Gizlang_TaskDefer *deferred;
     Gizlang_MemoryScope *memory_scope;  /* its innermost budget scope while it is parked */
+    uint64_t profile_id, profile_span;  /* its id and running span in the profile (profile.h), given when it first runs */
 #ifdef GIZLANG_ASAN
     void *fake_stack;
 #endif
@@ -358,8 +360,10 @@ static void enqueue_first(Gizlang_Task *task) {
     if (!scheduler->ready_tail) scheduler->ready_tail = task;
 }
 /* A task handed a channel value runs next, so the value (a pooled connection) does not idle behind the ready queue. */
+static uint64_t profile_of(Gizlang_Task *task);
 static void enqueue_next(Gizlang_Task *task) {
     if (task->state != TASK_PARKED) return;
+    if (gizlang_profile_on) gizlang_profile_wake(profile_of(task));
     gizlang_replay_woke(task->id);
     enqueue_first(task);
 }
@@ -525,13 +529,26 @@ static void unwatch(Gizlang_Scheduler *scheduler) {
     }
     pthread_mutex_unlock(&watch_lock);
 }
+/* The profile's id of TASK, given at its first use while the process records (a task spawned before a recording
+ * started has none). */
+static uint64_t profile_of(Gizlang_Task *task) {
+    if (!task->profile_id) task->profile_id = gizlang_profile_id();
+    return task->profile_id;
+}
+/* The profile's view of a switch: SELF stops (why, from its state), NEXT runs with its span. */
+static void profile_stop(Gizlang_Task *self) {
+    gizlang_profile_task = profile_of(self); self->profile_span = gizlang_profile_span;
+    gizlang_profile_stop(self->state == TASK_DONE ? PROFILE_RAN_DONE : self->state == TASK_PARKED ? PROFILE_RAN_PARK : PROFILE_RAN_YIELD);
+}
+static void profile_run(Gizlang_Task *next) { if (gizlang_profile_on) gizlang_profile_run(profile_of(next), next->profile_span); }
 static void schedule(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *self = scheduler->current; int64_t now = gizlang_clock_ms();
     held(scheduler, self, now);
+    if (gizlang_profile_on) profile_stop(self);
     for (;;) {
         Gizlang_Task *next = dequeue(scheduler);
-        if (next == self) { self->state = TASK_RUNNING; begin_slice(scheduler, self, now); return; }
-        if (next) { begin_slice(scheduler, next, now); switch_to(scheduler, next); return; }
+        if (next == self) { self->state = TASK_RUNNING; begin_slice(scheduler, self, now); profile_run(self); return; }
+        if (next) { begin_slice(scheduler, next, now); profile_run(next); switch_to(scheduler, next); return; }
         if (gizlang_replay_mode == GIZLANG_REPLAY_REPLAY) { if (gizlang_replay_deliver(scheduler, 0, 0, 1)) continue; }
         else if (gizlang_services_io_pending(scheduler->services, 0)) {
             /* No task runs while the World waits: the watchdog must not count the wait as held. */
@@ -541,7 +558,7 @@ static void schedule(Gizlang_Scheduler *scheduler) {
         }
         /* Nothing is ready and no I/O is pending: every parked task waits on
          * another parked task. Wake one of them (this one when it waits). */
-        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; begin_slice(scheduler, self, now); return; }
+        if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; begin_slice(scheduler, self, now); profile_run(self); return; }
         Gizlang_Task *stuck = NULL;
         for (int64_t i = 0; i < scheduler->capacity && !stuck; i++)
             if (scheduler->table[i] && scheduler->table[i]->state == TASK_PARKED) stuck = scheduler->table[i];
@@ -556,7 +573,12 @@ Gizlang_Task *gizlang_task_current(Gizlang_Context *context) {
     return scheduler ? scheduler->current : NULL;
 }
 int gizlang_task_cancelled(Gizlang_Task *task) { return task && task->cancelled && !task->finishing; }
-void gizlang_task_wake(Gizlang_Task *task) { if (task && task->state == TASK_PARKED) { gizlang_replay_woke(task->id); enqueue(task); } }
+void gizlang_task_wake(Gizlang_Task *task) {
+    if (task && task->state == TASK_PARKED) {
+        if (gizlang_profile_on) gizlang_profile_wake(profile_of(task));
+        gizlang_replay_woke(task->id); enqueue(task);
+    }
+}
 static Gizlang_Task *lookup(Gizlang_Scheduler *scheduler, int64_t id);
 int64_t gizlang_task_id_of(Gizlang_Context *context) { Gizlang_Scheduler *scheduler = of(context); return scheduler ? scheduler->current->id : -1; }
 /* Task.stackTop: the address above the running task's stack, or 0 on the thread's own stack (pthread knows that one). */
@@ -567,7 +589,10 @@ uint64_t gizlang_task_stack_top(int32_t *status, Gizlang_Context *context) {
 }
 void gizlang_task_wake_id(void *opaque, int64_t id) {
     Gizlang_Scheduler *scheduler = opaque; Gizlang_Task *task = id == 0 ? &scheduler->root : lookup(scheduler, id);
-    if (task && task->state == TASK_PARKED) { task->replay_woken = 1; enqueue(task); }
+    if (task && task->state == TASK_PARKED) {
+        if (gizlang_profile_on) gizlang_profile_wake(profile_of(task));
+        task->replay_woken = 1; enqueue(task);
+    }
 }
 static int32_t park_task(Gizlang_Scheduler *scheduler, int cancellable) {
     Gizlang_Task *self = scheduler->current;
@@ -616,6 +641,7 @@ static int32_t await_done(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int 
     Gizlang_Task *self = scheduler->current;
     while (task->state != TASK_DONE) {
         self->next_waiter = task->waiters; task->waiters = self;
+        if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_JOIN; gizlang_profile_resource = (int64_t)profile_of(task); }
         task->joiners++; int32_t status = park_task(scheduler, cancellable); task->joiners--;
         if (status) { unwait(task, self); return status; }
     }
@@ -745,6 +771,7 @@ void gizlang_task_entry(void) {
     run_deferred(scheduler, self);
     /* Its frames are gone: its table and pin are free to be reclaimed. */
     live_set(NULL); gizlang_live_unpin(self->live_base); self->live_base = NULL;
+    if (gizlang_profile_on) gizlang_profile_ended(profile_of(self), self->fault);
     self->state = TASK_DONE; wake_waiters(self);
     atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
@@ -821,6 +848,11 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     if (task->sibling) task->sibling->previous_sibling = task;
     atomic_fetch_add_explicit(&scheduler->alive, 1, memory_order_relaxed); watch(scheduler);
     enqueue(task);
+    if (gizlang_profile_on) {
+        gizlang_profile_task = profile_of(parent);
+        /* It starts in its spawner's span: its work is part of the same request. */
+        task->profile_id = gizlang_profile_id(); task->profile_span = gizlang_profile_span; gizlang_profile_spawned(task->profile_id, site);
+    }
     *box = task->box; *id = task->id;
     return 0;
 }
@@ -919,6 +951,7 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
     if (error) return GIZLANG_FAULT_TASK;
     int32_t status = 0;
     while (!sleep.fired) {
+        if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_SLEEP; gizlang_profile_resource = milliseconds; }
         status = park_task(scheduler, 1);
         if (status == GIZLANG_FAULT_CANCELLED && !sleep.fired) {
             /* The timer callback still points at this frame: cancel it and
@@ -997,6 +1030,7 @@ typedef struct Thread {
     Gizlang_Scheduler *world;
     Gizlang_IOOp *signal;
     Gizlang_Task *waiter;
+    uint64_t profile_id, profile_span;  /* its root task's id in the profile, and the span it starts in */
     struct Thread *next;
 } Thread;
 static GIZLANG_TLS Thread *threads;
@@ -1024,6 +1058,8 @@ static int32_t thread_hook(void *user, Gizlang_Context *context, int phase) {   
         live_set(thread->live_generation);
         thread->world = scheduler;
         scheduler->root.site = thread->site;   /* the thread's root runs its closure */
+        scheduler->root.profile_id = thread->profile_id; scheduler->root.profile_span = thread->profile_span;
+        if (gizlang_profile_on) gizlang_profile_run(profile_of(&scheduler->root), thread->profile_span);
         if (thread->cancel_wanted) scheduler->root.cancelled = 1;
         /* A standing signal: the thread's own deadlocks are still fault 13. */
         else if (gizlang_services_signal_open(scheduler->world, 1, cancel_arrived, thread, &thread->cancel_signal)) thread->cancel_signal = NULL;
@@ -1046,9 +1082,14 @@ static void cancel_thread(Thread *thread) {   /* on the spawner */
 /* The thread's fault, 0 when its work returned. */
 static int32_t run_thread(Thread *thread) {
     int32_t fault = thread->fault = gizlang_process_thread(thread->run, thread->box, &thread->held, &thread->ran, &thread->report, thread_hook, thread);
+    if (gizlang_profile_on && thread->profile_id) {
+        gizlang_profile_task = thread->profile_id; gizlang_profile_stop(PROFILE_RAN_DONE); gizlang_profile_ended(thread->profile_id, fault);
+    }
     Gizlang_IOOp *signal = thread->signal;   /* read first: after the store the record is the spawner's */
     atomic_store_explicit(&thread->finished, 1, memory_order_release);
     gizlang_io_signal(signal);
+    /* A pool thread runs other work next: none of it is this thread's root task. */
+    gizlang_profile_task = 0; gizlang_profile_span = 0;
     return fault;
 }
 /* A pool thread (parallel.c gizlang_pool_run) runs the work. Work that faulted skipped its own cleanup, and the kernel
@@ -1072,6 +1113,7 @@ static Thread *find_thread(int64_t id) {
 static int32_t await_thread(Gizlang_Scheduler *scheduler, Thread *thread, int cancellable) {
     while (!thread->ended) {
         thread->waiter = scheduler->current;
+        if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_THREAD; gizlang_profile_resource = (int64_t)thread->profile_id; }
         int32_t status = park_task(scheduler, cancellable);
         if (status == GIZLANG_FAULT_CANCELLED) { thread->waiter = NULL; return status; }
     }
@@ -1112,6 +1154,10 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
         gizlang_live_unpin(thread->live_generation); free(box); free(thread); return GIZLANG_FAULT_MEMORY;   /* the caller drops its closure */
     }
     thread->id = atomic_fetch_add(&thread_ids, 1) + 1;
+    if (gizlang_profile_on) {
+        gizlang_profile_task = profile_of(scheduler->current);
+        thread->profile_id = gizlang_profile_id(); thread->profile_span = gizlang_profile_span; gizlang_profile_spawned(thread->profile_id, site);
+    }
     thread->next = threads; threads = thread;
     thread->defer.run = thread_at_end; gizlang_task_defer(context, &thread->defer);
     if (!start_thread(thread)) {
@@ -1273,6 +1319,7 @@ static int32_t wait_local(Gizlang_Context *context, Channel *channel, Waiter *se
     Waiter **last = &channel->waiters;
     while (*last) last = &(*last)->next;
     *last = self;
+    if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_CHANNEL; gizlang_profile_resource = ((int64_t)channel->generation << 32) | channel->index; }
     int32_t status = gizlang_task_park(context);
     if (self->listed) {
         for (Waiter **link = &channel->waiters; *link; link = &(*link)->next) if (*link == self) { *link = self->next; break; }
@@ -1292,7 +1339,10 @@ static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, co
     channel->waiters = &self;
     pthread_mutex_unlock(&channel->lock);
     int32_t status = 0;
-    while (!self.fired && !status && !(stop && *stop)) status = park_task(scheduler, 1);
+    while (!self.fired && !status && !(stop && *stop)) {
+        if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_CHANNEL; gizlang_profile_resource = ((int64_t)channel->generation << 32) | channel->index; }
+        status = park_task(scheduler, 1);
+    }
     if (!self.fired) {
         /* Cancelled or stopped: leave the list and signal the operation closed
          * ourselves unless a waker already did; it still points at this frame. */

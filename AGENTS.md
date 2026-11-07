@@ -63,7 +63,7 @@ bin/giz test FILE.test.giz         # the tests of one file
 bin/giz test NAME                  # the cases and suites under tests/NAME
 bin/giz FILE.giz ARG...            # run a script
 bin/giz fmt FILE.giz               # lay out FILE; --check lists and changes nothing
-bin/giz profile -- CMD             # where the time and memory of every process of CMD go (docs/guides/performance.md)
+bin/giz profile run -- CMD         # record CMD; then explain, critical-path, top, compare (docs/guides/performance.md)
 bin/giz structure                  # package imports, concepts and test data against structure/ (0 violations)
 bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # retake the guidebook's GizDesk screenshots from a running Desk
 ```
@@ -73,8 +73,8 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   and no temporary branch; commit finished work yourself, in fairly large batches. Edit, `check` while you edit,
   then run the tests of the changed paths once. CI runs the rest. Size a command to end within 10 s; run one over 5 s
   in the background and keep working meanwhile.
-- A slow command is profiled before it is tuned: measure with `giz profile`, fix the largest owner, compare
-  with `--baseline`. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
+- A slow command is profiled before it is tuned: record it with `giz profile run`, fix the first cause of `explain`,
+  `compare` the two sessions. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
   `--warmup` for a database's kernels ([PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)).
 - After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once

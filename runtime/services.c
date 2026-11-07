@@ -438,12 +438,12 @@ int32_t gizlang_services_standard(Gizlang_WorldServices *world,int fd,Gizlang_TC
 }
 int32_t gizlang_services_spawn(Gizlang_WorldServices *world,const char *program,char **args,
                               const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
-                              const Gizlang_ProcessGrant *handed,int handed_count,
+                              const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                               Gizlang_IOCallback callback,void *user,Gizlang_ChildProcess **out,int64_t *pid){
     int error=world_owner(world);if(error)return error;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
     world->pending++;
-    error=gizlang_io_spawn(world->services->io,world->epoch,program,args,cwd,env,modes,pipes,handed,handed_count,completed,state,out,pid);
+    error=gizlang_io_spawn(world->services->io,world->epoch,program,args,cwd,env,modes,pipes,handed,handed_count,detached,completed,state,out,pid);
     if(error&&!*out){world->pending--;gizlang_block_free(state,sizeof(*state));}
     return error;
 }

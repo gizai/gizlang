@@ -2269,6 +2269,12 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
         cgroup_made=1;
         adds[i]=cgroup_entry;
     }
+    /* SpawnOptions.detached arrives as GIZLANG_DETACH=1, which the child does not see. */
+    int detached=0;
+    for(size_t i=0,kept=0;;i++){
+        if(adds[i]&&!strcmp(adds[i],"GIZLANG_DETACH=1")){detached=1;continue;}
+        adds[kept++]=adds[i];if(!adds[i])break;
+    }
     /* Runtime process grants above remain ordinary explicit additions. */
     env=environment_with(adds,inherit_environment,1,&result);if(!env)goto done;
     Stream *handle=create(context,status,CHILD);if(!handle){result=0;goto done;}
@@ -2280,7 +2286,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     Stream *handles[3]={0};Gizlang_TCP *pipes[3]={0};int failed=0;
     for(int i=0;i<3;i++)if(modes[i]==1){handles[i]=create(context,status,PIPE_STREAM);if(!handles[i])failed=1;}
     if(*status){failed=2;}
-    int error=failed?UV_ENOMEM:gizlang_services_spawn(context->world_services,program,args,has_cwd?cwd:NULL,env,modes,pipes,handed,handed_count,child_exited,child,&child->process,&child->pid);
+    int error=failed?UV_ENOMEM:gizlang_services_spawn(context->world_services,program,args,has_cwd?cwd:NULL,env,modes,pipes,handed,handed_count,detached,child_exited,child,&child->process,&child->pid);
     for(int i=0;i<3;i++)if(handles[i]){handles[i]->tcp=pipes[i];child->child_pipes[i]=handle_of(handles[i]);}
     if(error){
         for(int i=0;i<3;i++)if(handles[i])close_stream(context,handles[i]);

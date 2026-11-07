@@ -625,6 +625,7 @@ current environment. A `SpawnOptions` has:
 | `isolated: bool` | Refer to [Isolation](#isolation). |
 | `handed` | Refer to [Handed resources](#handed-resources). |
 | `limits` | Refer to [Resource limits](#resource-limits). |
+| `detached: bool` | The child runs in a session of its own and outlives this process: neither its exit nor the `Child`'s end stops it (`giz profile start`). |
 
 `Stdio.stream(stream)` gives a native file or an imported descriptor to the child as the
 selected standard descriptor. It requires the corresponding read or write access, and the

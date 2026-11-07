@@ -29,6 +29,7 @@
  * nesting than it, so no wait closes a cycle. Past POSTED it runs on its
  * caller alone. */
 #include "runtime.h"
+#include "profile.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -87,6 +88,8 @@ typedef struct {
      * and pool threads in it now. */
     int64_t wanted, active;
     void *live_generation;
+    /* The caller's task and span (runtime/profile.h): a pool thread's samples in the section are theirs. */
+    uint64_t profile_task, profile_span;
 } Work;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -132,6 +135,8 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
     context.memory_remaining = 0;
     void *previous_generation=gizlang_live_generation;
     __atomic_store_n(&gizlang_live_generation,work->live_generation,__ATOMIC_RELEASE);
+    const uint64_t task=gizlang_profile_task,span=gizlang_profile_span;
+    gizlang_profile_task=work->profile_task;gizlang_profile_span=work->profile_span;
     for (;;) {
         if (atomic_load_explicit(&work->status, memory_order_relaxed)) break;
         if (joined && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) != *joined) break;
@@ -145,6 +150,7 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
     /* The slice it did not use, what it freed and what it shared go back. */
     gizlang_memory_settle((int64_t *)&context);
     atomic_fetch_add_explicit(work->pool, context.memory_remaining, memory_order_relaxed);
+    gizlang_profile_task=task;gizlang_profile_span=span;
     __atomic_store_n(&gizlang_live_generation,previous_generation,__ATOMIC_RELEASE);
 }
 /* A thread starts from the sections posted before its own creation, so it
@@ -214,12 +220,14 @@ static void pool_loop(uint64_t seen) {
     }
 }
 static void *pool_main(void *before) {
+    gizlang_profile_thread();
     pthread_mutex_lock(&lock);
     pool_loop((uint64_t)(uintptr_t)before);
     pthread_mutex_unlock(&lock);
     return NULL;
 }
 static void *job_main(void *first) {
+    gizlang_profile_thread();
     pthread_mutex_lock(&lock);
     pool++;
     if (run_job(first)) pool_loop(generation);
@@ -333,6 +341,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     if (count <= 0) return 0;
     Work work = { run, shared, cells, count, size, ctx->memory_remaining, NULL, 0, 0, 0, 0 };
     work.live_generation = gizlang_live_pin();
+    work.profile_task = gizlang_profile_task; work.profile_span = gizlang_profile_span;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
     work.pool = outer ? outer : &work.budget;
     size_t slot = ((uintptr_t)run >> 4) % COSTS;

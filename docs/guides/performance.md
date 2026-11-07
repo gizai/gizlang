@@ -1,128 +1,160 @@
 ---
-description: "Measure where a Gizlang program spends its time and memory, and improve it: giz profile, phases, memory owners, A/B builds and the rules that past gains came from."
+description: "Measure where a Gizlang program spends its time, CPU, memory, I/O and GPU, and why: giz profile sessions, critical paths, causes, comparisons, phases and spans."
 ---
 # Measure and improve performance
 
-This guide shows how to find where a program's time and memory go and how to make it faster and smaller. One tool
-answers both questions for every Gizlang program, the compiler included: `giz profile`. It needs no perf, no
-valgrind and no special build. Published numbers and how to reproduce them are in [Benchmarks](../operations/benchmarks.md).
+This guide shows how to find where a program's time and memory go, why, and how to make it faster and smaller. One
+tool answers these questions for every Gizlang program, the compiler included: `giz profile`. It needs no perf, no
+privileges, no install and no special build. Its answers are JSON, for a program or an agent to loop on. Published
+numbers and how to reproduce them are in [Benchmarks](../operations/benchmarks.md).
 
 ## The method
 
 1. **State the question.** "Why does a page load take 4 s?" is a question. "Make it faster" is not.
 2. **Profile once, small.** Run the smallest input that shows the cost, for a few seconds.
-3. **Fix the largest owner.** Change the function or the owner with the largest share. A small share is not worth a
-   change, however easy it is.
-4. **Compare.** Profile again with `--baseline` and keep the change only when its number moved.
+3. **Find the cause on the critical path.** `explain` ranks the causes by what removing each saves at most. CPU off
+   the critical path costs CPU, not time: making it faster does not shorten the run.
+4. **Test the hypothesis.** Each cause comes with an experiment. Change one thing, record again, and `compare`: keep
+   the change only when its interval excludes zero.
 5. **Measure the whole once, at the end.** While changes still improve, measure the rows in question only. Then run the
    full benchmark once and report the best of 3 runs.
 
-When two attempts at the same failure do not find its cause, stop guessing. Get more visibility first: a phase, a
-narrower `--focus`, the memory view.
+When two attempts at the same failure do not find its cause, stop guessing. Get more visibility first: a span, a
+phase, a narrower `--focus`, a query of the records.
 
-## Profile a run
-
-```sh
-giz profile -- giz check main.giz              # run a command, then report its CPU by function
-giz profile --memory -- ./server --port 8080   # where its memory went
-giz profile --phases -- ./gizbrowser URL       # its time and memory by the phases it marked
-giz profile --until listening -- ./server      # a server's start, up to its ready line
-giz profile --repeat 8 -- ./gizbrowser URL     # 8 runs: their spread, then the report of the slowest
-giz profile --baseline OLD --fail-if 5 NEW     # exit 3 when NEW takes 5% more than OLD, beyond noise
-```
-
-`giz profile -- PROGRAM` runs the program with every process it starts recorded (`GIZLANG_PROFILE=DIR/%p`): a test
-runner, the compiler, workers. It prints where the files are. Read them again with other views, at no cost:
+## Record a session
 
 ```sh
-giz profile --wall /tmp/gizlang-profile-ab12
-giz profile --focus resultUses /tmp/gizlang-profile-ab12
+giz profile capabilities                         # what this host records, how exactly, and what is missing
+giz profile run -- giz check main.giz            # record a command in the foreground
+giz profile run --repeat 5 -- ./bench            # five runs: the first is the cold one, the rest are compared
+giz profile run --until listening -- ./server    # a server's start, up to its ready line
+giz profile start -- ./server --port 8080        # record a server that outlives this command
+giz profile start --paused -- ./server           # ... recording only from `attach` on
+giz profile attach latest                        # (and `pause`)
+giz profile stop latest                          # end the recording, then the program (--keep: not the program)
+giz profile status latest | list | gc
 ```
+
+A session is a private folder (mode 0700) under `$GIZLANG_CACHE/profile/ID`: `session.json`, a folder for each run,
+the program's output in `output.log`, and a file for each process (mode 0600: stacks and arguments may be private).
+`latest` names the newest. A session's runs record every process the program starts (`GIZLANG_PROFILE=DIR/%p`): a
+test runner, the compiler, workers, servers it starts. `--limit-bytes N` stops a process's recording at N bytes (1 GiB
+by default), and says so. `gc --days N` removes sessions that ended N days ago.
 
 What a run records:
 
 - **CPU.** A timer on each thread's own CPU clock samples it about 1000 times a second of its CPU (`--hz`; a kernel
   checks the timers at its tick, so `CONFIG_HZ=250` gives at most 250). A sample stands for the CPU its thread used
-  since the previous one, so the tables add up to the CPU time of the run. A parked thread costs nothing. A sample goes
-  into its thread's ring in memory, and the sampler thread writes the rings out every 10 ms, so a sample makes no
-  system call to the file. The cost is 1 to 3% of the CPU at 997 Hz.
-- **Waits.** A thread off the CPU for 10 ms or more is a wait: what it waited for (a child process, a lock, a pipe, the
-  disk, a socket, a CPU) and the stack it waited in. A wait is an estimate: the sampler reads where each thread blocks
-  (its kernel wchan) every 10 ms. It is not a scheduler event; those need perf or eBPF.
-- **Children.** Each process the program started and reaped: its program, arguments and run time. A build's time in
-  clang shows here.
-- **Page faults.** Each sample carries the pages its thread touched first since its previous sample (minor faults).
-  Memory grows by such faults, so they say which code made the memory grow. Major faults, pages the thread waited for
-  the disk for, are counted apart. Neither is the change of the resident bytes (Memory, below) nor what malloc holds
-  (Heap): a page can be faulted in and given back, and malloc reuses pages it holds.
-- **Heap.** A malloc block per 512 KiB given on average, drawn at random, with the stack that asked for it, and its
-  free. A block of S bytes counts as S over its chance to be drawn, so the sums are unbiased. The C library calls
-  the sampler (`runtime/libc/memory.giz`), so the blocks of the VM and of C code count by the code that made them.
-- **Memory.** The process's resident bytes every 10 ms, and its owners (below) when it grew by a quarter, at each phase
-  and at exit.
-- **Processes.** Each process writes its own file, with a random instance id: two workers of one program, or two
-  processes of one pid, never mix. When two processes ran the same program, the views name each `PROGRAM#N`.
-- **Phases.** The parts of the run the program names (below).
-- **Quality.** At exit, each process records its CPU time, the sampler's, what was lost, and the cores `Task.cores()`
-  gave it beside those its CPU affinity and quota allow and the machine has. Each file is private
-  (mode 0600): stacks and arguments may hold private names.
-- **Programs.** Each file a process runs code from is kept in `DIR/files` (a hard link, or a copy on another file
-  system), so a program that is deleted or rebuilt after the run (a test runner's) is still named.
+  since the previous one, so the tables add up to the CPU time of the run. Each sample carries its thread's task and
+  span, its page faults and context switches, and its cycles, instructions, cache misses and branch misses when the
+  kernel allows them (`perf_event_paranoid` 2 or less). A parked thread costs nothing.
+- **Tasks.** The scheduler records each task's spawn (with its site), each run on a thread and why it stopped (it
+  yielded, parked for I/O, a join, a sleep, a channel or a thread, or ended), each wake and what woke it: the I/O
+  operation whose completion woke it, or the task. Parallel work on pool threads counts as its caller's task.
+- **I/O.** Each operation of the I/O loop: its kind (file, socket, DNS, timer, fdatasync, pool work), descriptor,
+  bytes, status, submit and completion, and the time a pool operation waited for a pool thread. A stream's reads and
+  direct writes are summed a millisecond at a time. `/proc/self/io` says how much of the reading came from the device,
+  and `/proc/diskstats` what the devices did.
+- **Network.** `TCP_INFO` at each connect, accept and close (round trip, retransmissions, delivery rate, receive-window
+  and send-buffer limits), and when the peer acknowledged the bytes a write sent: a write ends when the kernel has the
+  bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
+- **GPU.** Each kernel, graph replay and copy of `gizhw/gpu`, timed on the GPU between two events that are read back
+  without a sync, so the program runs as fast as without; their CPU submit, their mapping onto the CPU's clock with its
+  error, the device memory, and each time the CPU waited for the GPU.
+- **Spans.** Code names its requests and steps with `gizlang/profile` (below). An HTTP server makes a span of each
+  request and joins the caller's span from its `traceparent`; an HTTP client sends its running span. GizDB makes a span
+  of each statement, and the LLM engine of each prefill and decode step.
+- **Processes.** Each process writes its own file with a random instance id; a child names the span that started it,
+  so the processes of a run form one graph. Two workers of one program never mix.
+- **Waits.** A thread off the CPU for 10 ms or more: what it waited for and the stack it waited in, an estimate from the
+  kernel's wchan each 10 ms. A task's waits are exact (above). Each running thread's run-queue delay comes from its
+  schedstat.
+- **Children.** Each process the program started and reaped: its program, arguments, run time and exit.
+- **Memory.** The resident bytes every 10 ms, the owners of the memory (below) when it grew by a quarter, at each phase
+  and at exit; the pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
+  and a malloc block per 512 KiB given on average with its stack and its free, so the sums are unbiased.
+- **Quality.** At exit each process records its CPU time, the recorder's own (its sampler thread, its signal handler and
+  its events), what was lost or cut, its exit status, and the cores `Task.cores()` gave it beside those its affinity and
+  quota allow and the machine has. Each file a process runs code from is kept in `DIR/files`, so a program deleted or
+  rebuilt after the run is still named.
 
-## Read a report
+The recorder costs 1 to 3% of the CPU at 997 Hz. A sample or an event goes into its thread's ring in memory, which the
+sampler thread writes out; no record makes a system call, takes a lock or waits, and a full ring drops the record and
+counts it.
 
-Every view starts with two lines and the warnings that apply:
+## Ask the profile
 
-```text
-62 samples, 75.6 CPU ms over 70.8 ms of wall time; 2 waits, 101.5 ms off the CPU
-quality: 2 processes; samples cover 69.3 of 70.8 CPU ms (97%); 8.8 ms ran before it started (a shell launcher before its exec); the sampler took 4.1 ms (4% of the CPU)
+Every command but `report` prints one JSON envelope, and its exit code is 0 or that of its error (2 usage, 3
+regression, 4 data, 5 not found, 6 unsupported, 7 the program failed):
+
+```json
+{"schema":"gizlang.profile/1","command":"explain","ok":true,"session":"20261107-153012-ab12",
+ "quality":{"complete":true,"processes":3,"ended":3,"coverage":97,"samples":2210,"events":18321,"lost":0,
+            "overheadPpm":14000,"warnings":[]},
+ "data":[...],"page":{"cursor":"100","more":true},"next":["giz profile critical-path 20261107-153012-ab12"]}
 ```
 
-A warning names each loss the reader can see: a process killed before its end record, a file cut short, samples that
-cover under 90% of the CPU (threads that lived under 1 ms), stacks deeper than 128 frames or cut where a function
-keeps no frame pointer, a full heap table, a late sampler, and programs that are gone with no copy in `DIR/files`. A
-number from a profile with a warning is a lower bound.
+`quality` says what the data is worth: `complete` is false when a process has no end record (killed, or still
+running), a file was cut or reached its limit, records were lost, or the samples cover under 90% of the CPU, and each
+`warnings` line names the loss. A number from incomplete data is a lower bound. `next` holds the commands that look
+closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 
-The default view then lists the largest bottlenecks. Each has what removing it saves at most, its kind (CPU, wait,
-child, serial, cores: a serial run whose processes could use fewer cores than the machine has, and why
-(`GIZLANG_THREADS`, or the CPU affinity or quota), or unseen: wall outside the recorded processes, such as a shell
-launcher's), its evidence and the command that looks closer:
+| Command | Answers |
+| --- | --- |
+| `explain S [--target T]` | The causes, largest first. Each has what removing it saves at most (`costNs`, `lowNs`..`highNs`), how sure that is (measured, sampled, estimated), its evidence (record ids), a falsifiable hypothesis, the experiment that tests it, and the commands that look closer. |
+| `critical-path S [--target T]` | The chain of work that set the target's end: each stretch's kind (cpu, queue: runnable but its thread ran other work, io, pool: waiting for a pool thread, dispatch, signal, sleep, child, gpu, blocked, spawn, unknown), its time, task, what it was and its records; the time of each kind; and over many targets their p50, p90 and p99. |
+| `query S [--kind K] [--where F=V] [--from MS] [--to MS] [--sort S]` | The records: runs, wakes, spawns, io, spans, kernels, waits, tcp, acks and the rest, filtered (`=`, `!=`, `>`, `<`, `>=`, `<=`, `~` holds) and paged. `--jsonl` gives a row a line. |
+| `top S [--measure cpu\|wall\|memory\|heap] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). |
+| `flame S` | Folded stacks with their weight. |
+| `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O in flight, GPU busy, resident bytes and the hottest function. |
+| `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, and each function's change. With three runs or more a side, the first is a cold start and is compared apart. With one run a side, the interval is the sampling noise alone, and says so. |
+| `regress BASE NEW --fail-if PCT` | Exit 3 when the measure grew by more than PCT percent with its whole interval: a check for a script or CI. |
+| `export S --format chrome\|folded\|jsonl [--redact]` | A Chrome trace (Perfetto opens it: tasks, I/O, spans and GPU streams on their tracks), folded stacks, or the records as JSON lines. `--redact` leaves out every text. |
+| `report S [VIEW]` | The text views for a person (below). |
 
-```text
-   up to ms  kind    evidence
-       66.1  child   compiler: 1 runs, 66.1 ms of wall with one running, at most 1 at once; the longest 66.1 ms (...)
-                     next: giz profile --timeline 20 /tmp/gizlang-profile-ab12
-        9.0  CPU     11% of the CPU is in gizlang_syntax__newNode itself
-                     next: giz profile --focus gizlang_syntax__newNode /tmp/gizlang-profile-ab12
-     memory  40.9 MB resident at most in compiler, 31.8 MB of it malloc
-                     next: giz profile --heap /tmp/gizlang-profile-ab12
-```
+A target (`--target`) is `process:N` (a process's whole run; process 0 by default), `span:TEXT` (every span whose name
+holds TEXT: each HTTP request of a route, each statement), or a span's record id.
 
-## Views
+The loop of an agent: `run` or `start`, `explain`, read the first cause's evidence with `query` and `critical-path`,
+change the code as its experiment says, `run` again, then `compare` the two sessions.
+
+### Text views
+
+`giz profile report S` prints, for a person, the quality lines, the largest bottlenecks, then the functions by CPU and
+the waits by what they waited for. Its views:
 
 | Option | Shows |
 | --- | --- |
-| (none) | The largest bottlenecks, then the functions by CPU: inclusive and self share, then the waits by what they waited for. |
 | `--wall` | The functions by wall time: each wait is a sample of its wall time ("wait: lock" on its stack). |
-| `--timeline MS` | Busy threads by MS of wall time, where most samples stopped, and who waited. Under 1.5 busy threads is a serial stretch. |
-| `--phases` | The quality lines, then each phase: its start, wall ms, CPU ms, wait ms, the MB its threads faulted in, and its resident MB from start to most. |
+| `--timeline MS` | Busy threads by MS of wall time, where most samples stopped, and who waited. |
+| `--phases` | Each phase: its start, wall ms, CPU ms, wait ms, the MB its threads faulted in, and its resident MB. |
 | `--memory` | Resident MB over time with the phases, the owners at the most, then the functions that faulted the memory in. |
-| `--faults` | The functions by the MB they faulted in, as the CPU tables are by ms. |
-| `--heap` | The functions by the malloc MB they held when the process held the most (the sampled blocks). |
+| `--faults` | The functions by the MB they faulted in. |
+| `--heap` | The functions by the malloc MB they held when the process held the most. |
 | `--focus NAME` | Only the stacks that hold a function whose name contains NAME, with its callers and callees. |
-| `--phase NAME` | Only the phases named NAME. It combines with every view. |
-| `--baseline DIR` | Each function before (DIR) and now, largest change first. It uses the same measure and phase. "~" marks a change within the noise of sampling: twice the standard deviation of the two sums, from the squares of their samples' weights. |
-| `--fail-if PCT` | With `--baseline`: exit 3 when the measure grew by more than PCT percent, beyond noise. A check in a script or CI. |
-| `--folded FILE` | Also writes folded stacks for [speedscope](https://www.speedscope.app) or inferno. |
+| `--phase NAME` | Only the phases named NAME. It combines with every view, and with `top`. |
 
-`--top N` sets the rows of each table (40). `--jit-trace FILE` names the code of the VM's JIT from the VM's
-`--jit-trace` output.
+## Spans
 
-A run that is slow only now and then, such as a request that stalls, is caught with `--repeat N`: the program runs N
-times, each into `DIR/runK`, and the report is of the slowest. The first line gives the least, median and most wall
-time, and says when the first run took more than one and a half times the others: a cold start (caches filled, files
-read) is not the steady cost, so compare like with like. `giz profile DIR` reads all the runs again. Every report also lists each wait of a second or more by
-itself, with its start, its thread and the functions that waited: one long stall does not hide in a total of short ones.
+A span names a request or a step of the program, and ties to it the tasks it spawns, their I/O and CPU, and the
+processes it starts. When the program is not profiled, each call costs one test.
+
+```gizlang
+import {begin, mark, counter} from "gizlang/profile";
+
+function handle(request: Request): Response {
+    const span = begin("checkout");
+    const answer = work(request);
+    counter("queue depth", depth());
+    span.finish(answer.body.length, answer.status, 0);
+    return answer;
+}
+```
+
+`join(name, parent)` starts a span under a span of another process (the 16 hex digits of a traceparent), and
+`traceSpan()` gives the running span to send. `giz profile critical-path S --target span:checkout` then gives each
+request's critical path and their latency distribution.
 
 ## Phases
 
@@ -143,16 +175,16 @@ export function main(sys: System): i64 {
 }
 ```
 
-`giz profile --phases` then gives each phase its time and memory, and `--phase report` restricts any view to it. A
-wait or a child that crosses a phase's start or end counts in it by the part inside it. A phase name that no process
-marked is an error, with the names that were marked. The GizBrowser command line marks `load`, `fonts`, `render` and
-`draw`.
+`giz profile report S --phases` then gives each phase its time and memory, and `--phase report` restricts `top` and
+every view to it. A wait, a child or an event that crosses a phase's start or end counts in it by the part inside it.
+A phase name that no process marked is an error, with the names that were marked. The GizBrowser command line marks
+`load`, `fonts`, `render` and `draw`.
 
 ## Memory
 
 Three questions, three answers:
 
-- **How much, and when?** `--memory` shows the resident MB over time and the most. Outside a profile, `sys.usage()`
+- **How much, and when?** `report S --memory` shows the resident MB over time and the most. Outside a profile, `sys.usage()`
   gives a process's resident and peak bytes.
 - **Who holds it?** `--memory` lists the owners when the process was most resident, by proportional resident bytes:
 
@@ -167,8 +199,8 @@ Three questions, three answers:
 
   `Memory.census(top)` (`gizlang/memory`) splits the runtime's part further: its heap objects by type and its blocks by
   size class. A fault at the memory limit prints it.
-- **Who made it grow?** `--faults`, and the end of `--memory`, rank the functions by the memory they touched first.
-- **Who holds the `malloc` part?** `--heap` ranks the code that asked for the blocks held at the most.
+- **Who made it grow?** `report S --faults`, and the end of `--memory`, rank the functions by the memory they touched first.
+- **Who holds the `malloc` part?** `top S --measure heap` ranks the code that asked for the blocks held at the most.
 
 To find a program's real working set, lower its limit until it fails: `GIZLANG_MEMORY_LIMIT=150000000 PROGRAM`. Under a
 limit, the allocator gives back what it keeps before it refuses. A run that passes at a limit far below its usual peak
@@ -179,6 +211,8 @@ held memory that it did not need.
 Pick the cheapest measure that answers the question. Make one change at a time, and revert a change that does not move
 the measure.
 
+- **A session a side.** `giz profile run --repeat 5` records each side; `compare BASE NEW` gives the change with its
+  interval and effect size, the cold first run apart.
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
   subtract, so that start-up is not spread over the work. For HTTP: `bin/giz bench/web/http/run.giz instructions PORT
   COMMAND...`.
@@ -217,9 +251,9 @@ Most past gains came from a few habits. The mechanisms are documented in
   2 KB response.
 - **Stay typed on hot paths.** Writing a typed record field by field was 6.4 times faster than building and walking a
   generic JSON tree.
-- **Share what threads compute.** When `--timeline` shows the same function on many threads at once, compute it once.
-- **Overlap waits with work.** When `--wall` shows a thread waiting on the network while work that does not need the
-  answer is ready, start the work first. GizBrowser loads a page's pictures while its scripts' timers run.
+- **Share what threads compute.** When the timeline shows the same function on many threads at once, compute it once.
+- **Overlap waits with work.** When the critical path shows a task waiting on the network while work that does not
+  need the answer is ready, start the work first. GizBrowser loads a page's pictures while its scripts' timers run.
 - **Keep memory in proportion to use.** A cache of freed memory is bounded by what is in use now, not by the machine:
   malloc kept 64 MiB a size class on a 62 GB host, 100 MB of a page load's peak.
 - **State the cost.** A library function on a hot path documents what it allocates and copies, and the commit of an
@@ -227,18 +261,19 @@ Most past gains came from a few habits. The mechanisms are documented in
 
 ## Limits
 
-- The profile shows no kernel stacks and cannot attach to a running process. Start the program with `giz profile`, or
-  set `GIZLANG_PROFILE` ([Settings](../reference/settings.md)).
-- Programs that are not Gizlang write no profile: their time is the `child process` wait of their caller.
-- A wait shorter than 10 ms counts as neither CPU nor wait.
-- A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the samples of its last
-  10 ms are lost with its rings. The quality line names such processes.
-- A thread is sampled from the first 1 ms of its life, and a process from the start of its runtime. A thread's CPU
-  clock runs on through an exec, so the quality line gives the CPU before the recorder started apart: the program the
-  process was before (a shell launcher that ends by exec) and its start. A thread that lives less than 1 ms is CPU the
-  samples do not cover.
+- The profile shows no kernel stacks and no GPU hardware counters: those need perf, eBPF, CUPTI or rocprofiler, which
+  it does not use. `capabilities` lists each feature this host records, how exactly, and what it lacks.
+- It cannot attach to a process that it did not start. Start the program with `giz profile start` (with `--paused`, to
+  record only from `attach` on), or set `GIZLANG_PROFILE` ([Settings](../reference/settings.md)).
+- Programs that are not Gizlang write no profile: their time is the `child` stretch of their caller's critical path.
+- A thread's wait shorter than 10 ms counts as neither CPU nor wait; a task's waits are exact.
+- A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the records of its last
+  10 ms are lost with its rings. `quality` names such processes and sets `complete` to false.
+- A thread is sampled from the first 1 ms of its life. A thread that lives less than 1 ms is CPU the samples do not
+  cover.
 - Owners need Linux 5.17 or later (named anonymous memory). On an older kernel, all anonymous memory is `malloc`.
+- NUMA placement is not recorded.
 - For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
-The recorder is `runtime/profile.c`. The format and its reader are `tools/perf/format.giz`: a tool of your own can
-import it to read a profile.
+The recorder is `runtime/profile.c`. The format and its reader are `tools/perf/format.giz`, the sessions
+`tools/perf/session.giz` and the causal analysis `tools/perf/analysis.giz`: a tool of your own can import them.

@@ -48,7 +48,7 @@ typedef struct { Gizlang_TCP *listener; int descriptor; } Gizlang_ProcessGrant;
 #define GIZLANG_HANDED_MAX 16
 int32_t gizlang_io_spawn(Gizlang_IO *,uint64_t world,const char *program,char **args,
                        const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
-                       const Gizlang_ProcessGrant *handed,int handed_count,
+                       const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                        Gizlang_IOCallback,void *,Gizlang_ChildProcess **,int64_t *pid);
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *,int signal);
 Gizlang_IO *gizlang_io_create(uint64_t max_pending);
