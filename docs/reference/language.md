@@ -1928,19 +1928,24 @@ Use `assert` for a condition that must hold. It is the only contract form: a fai
 | `write` | Writes managed state. |
 | `fail` | Can fault. |
 | `console` | Prints. |
-| `io` | Tasks, time, files and the network. |
+| `io` | Tasks, time, files, the network and waiting. A row with `io` admits `alloc`. |
+| `alloc` | Makes a heap value: builds a string, bytes or Vec, copies one before a write, or makes a `Ref` or a closure. |
 
 - An effect row can also contain the rows of callable parameters: `effects {f, fail}`.
 - A process `main` holds the console. The compiler and library calls do not. A `console.log` there
   is fault R006.
 - The compiler infers effects over the call graph.
+- A row without `alloc` proves that no heap value is made: `effects {fail}` suits a signal or interrupt handler and
+  the inside of an allocator. A native function that gives a string, bytes, a Vec or a managed value, or appends to
+  one it is lent, allocates whatever its row says.
 - A declared row is an upper limit that callers depend on. The same is true for the row of
   an interface method (no row allows any effect), for a generic bound and an interface value,
   and for the row of a function type. An implementation that goes past the row is `E_PROTOCOL`.
 - A call through an interface value whose method has no row costs the effects of the
   implementations of that method in the program, not every effect. Thus a `Task.thread` or
   `parallel` body can call such a method when its implementations are pure.
-- A `Task.parallel` body can only fail. What it calls through values must declare a maximum of `{fail}`.
+- A `Task.parallel` body can only fail and allocate. What it calls through values must declare a maximum of
+  `{fail, alloc}`.
 - A `Ref` in what a `Task.parallel` body captures, when the call starts, is R014: the workers cannot share the
   caller's heap. The check is of the values, so an `Option<Ref<T>>` field that is `undefined` then crosses.
 
