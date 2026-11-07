@@ -57,8 +57,11 @@ What a run records:
 - **Memory.** The process's resident bytes every 10 ms, and its owners (below) when it grew by a quarter, at each phase
   and at exit.
 - **Phases.** The parts of the run the program names (below).
-- **Quality.** At exit, each process records its CPU time, the sampler's, and what was lost. Each file is private
+- **Quality.** At exit, each process records its CPU time, the sampler's, what was lost, and the cores `Task.cores()`
+  gave it beside those its CPU affinity and quota allow and the machine has. Each file is private
   (mode 0600): stacks and arguments may hold private names.
+- **Programs.** Each file a process runs code from is kept in `DIR/files` (a hard link, or a copy on another file
+  system), so a program that is deleted or rebuilt after the run (a test runner's) is still named.
 
 ## Read a report
 
@@ -71,10 +74,13 @@ quality: 2 processes; samples cover 69.3 of 70.8 CPU ms (97%); 8.8 ms ran before
 
 A warning names each loss the reader can see: a process killed before its end record, a file cut short, samples that
 cover under 90% of the CPU (threads that lived under 1 ms), stacks deeper than 128 frames or cut where a function
-keeps no frame pointer, a full heap table, and a late sampler. A number from a profile with a warning is a lower bound.
+keeps no frame pointer, a full heap table, a late sampler, and programs that are gone with no copy in `DIR/files`. A
+number from a profile with a warning is a lower bound.
 
 The default view then lists the largest bottlenecks. Each has what removing it saves at most, its kind (CPU, wait,
-child, serial, or unseen: wall outside the recorded processes, such as a shell launcher's), its evidence and the command that looks closer:
+child, serial, cores: a serial run whose processes could use fewer cores than the machine has, and why
+(`GIZLANG_THREADS`, or the CPU affinity or quota), or unseen: wall outside the recorded processes, such as a shell
+launcher's), its evidence and the command that looks closer:
 
 ```text
    up to ms  kind    evidence
