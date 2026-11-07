@@ -35,7 +35,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`internals/database.md`](internals/database.md) |
 | Search: full text, typeahead and hybrid | [`guides/data.md`](guides/data.md) (SQL), [`guides/web.md`](guides/web.md) (pages) | [`guides/vector.md`](guides/vector.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
-| Compute and models | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
+| Compute, images and video | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
 | Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |

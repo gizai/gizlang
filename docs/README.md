@@ -30,7 +30,8 @@ Each lab is a complete walkthrough that you can run.
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md) |
 | Store files, objects or volumes | [GizFS](guides/storage.md), [operate a storage range](guides/storage-range.md) |
-| Compute and run generative models | [Compute and generative AI](guides/compute.md), [hardware and devices](guides/hardware.md) |
+| Run, serve and tune language models | [Language models](guides/llm.md) |
+| Compute and generate images and video | [Compute and generative AI](guides/compute.md), [hardware and devices](guides/hardware.md) |
 | Train classical ML models | [Machine learning in code and SQL](guides/ml.md) |
 | Build or use an agent | [Agent SDK](guides/agent.md), [GizDesk application](guides/desk.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |

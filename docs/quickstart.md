@@ -134,7 +134,8 @@ After the first program, choose the shortest path to a useful result.
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [GizWeb guide](guides/web.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Query or operate data | [GizDB guide](guides/data.md) | Store and query application data |
-| Run models | [Compute guide](guides/compute.md) | Run tensors and generative models |
+| Run language models | [Language models](guides/llm.md) | Chat, serve, convert and tune LLMs |
+| Run tensors and media models | [Compute guide](guides/compute.md) | Tensors, kernels, images and video |
 | Build an agent | [Agent guide](guides/agent.md) and [GizDesk lab](labs/gizdesk.md) | Connect models, tools and knowledge |
 | Deploy an app | [Deploy to GizStack](https://gizstack.com/docs/platform/deploy) | Put an app at its own address |
 
