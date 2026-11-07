@@ -8,6 +8,7 @@
 #include "io.h"
 #include "memory.h"
 #include "replay.h"
+#include "profile.h"
 #include <uv.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -122,6 +123,9 @@ struct Gizlang_TCP {
     void *stream_user;
     Gizlang_IOCallback close_callback;
     void *close_user;
+    /* The profile's sums of a stream's reads and of its direct writes (gizlang_tcp_try_write) since their first: one
+     * event a millisecond, never one a packet. */
+    uint64_t profile_read_since,profile_read_bytes,profile_read_count,profile_write_since,profile_write_bytes,profile_write_count;
 };
 struct Gizlang_UDP {
     Gizlang_IO *runtime;
@@ -150,6 +154,9 @@ struct Gizlang_IOOp {
     Gizlang_TCP **accepted;  /* accept: where the new connection goes */
     char *address;           /* resolve, receive: where the numeric address goes */
     int32_t *port;           /* receive: where the sender's port goes */
+    /* The profile (profile.h): its id, the task and span that submitted it, its descriptor, and when it was submitted and
+     * when a pool thread started it. */
+    uint64_t profile_id,profile_task,profile_parent,profile_start,profile_ran;int32_t profile_fd;
     union {
         struct Gizlang_PoolCall {
             Gizlang_IOOp *next;           /* in the pool's queue, then in its loop's pool_done */
@@ -314,7 +321,52 @@ static void unlease(Gizlang_IOOp *operation) {
 }
 /* Operations come from runtime/memory.c: one per read or write. */
 static void release(Gizlang_IOOp *operation) {gizlang_block_free(operation,sizeof(*operation));}
+/* The profile's record of each operation (profile.h PROFILE_IO): every call of the loop passes allocate and complete,
+ * so these two are the one place I/O is recorded. An operation is submitted by the running task in its span; its
+ * completion wakes a task with gizlang_profile_completing set to it, which ties the wake to the I/O. */
+static void profile_submit(Gizlang_IOOp *operation){
+    operation->profile_fd=-1;
+    if(!(operation->profile_id=gizlang_profile_id()))return;
+    operation->profile_task=gizlang_profile_task;operation->profile_parent=gizlang_profile_span;
+    operation->profile_start=gizlang_profile_ns();gizlang_profile_submitted=operation->profile_id;
+}
+static int profile_descriptor(Gizlang_TCP *tcp,Gizlang_UDP *udp,int fd){
+    uv_os_fd_t descriptor;
+    if(tcp&&!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor))return (int)descriptor;
+    if(udp&&!uv_fileno((uv_handle_t *)&udp->handle,&descriptor))return (int)descriptor;
+    return fd;
+}
+/* A resolve's name: kept by resolved until its completion's record, on the loop's thread. */
+static GIZLANG_TLS char profile_host[256];
+static void profile_complete(Gizlang_IOOp *operation){
+    const uint64_t now=gizlang_profile_ns();
+    int fd=profile_descriptor(operation->tcp,operation->udp,operation->profile_fd);
+    /* An accept's connection is the new socket's. */
+    if(operation->kind==7&&!operation->status&&operation->accepted&&*operation->accepted)fd=profile_descriptor(*operation->accepted,NULL,fd);
+    const uint64_t task=gizlang_profile_task;gizlang_profile_task=operation->profile_task;
+    /* a: the kind, 256 when the kernel's ring ran it, 512 when a pool thread did (b is then its wait in the queue). */
+    const int64_t how=(int64_t)operation->kind|(operation->ringed?256:0)|(operation->profile_ran?512:0);
+    const int64_t queued=operation->profile_ran?(int64_t)(operation->profile_ran-operation->profile_start):0;
+    const size_t named=operation->kind==8?strlen(profile_host):0;
+    gizlang_profile_event(PROFILE_IO,operation->profile_start,now,operation->profile_id,operation->profile_parent,fd,
+        operation->transferred,operation->status,how,queued,profile_host,named);
+    gizlang_profile_task=task;
+    if(operation->kind==6&&!operation->status&&operation->transferred>0)gizlang_profile_sent(fd,(uint64_t)operation->transferred);
+    if((operation->kind==4||operation->kind==7)&&!operation->status)gizlang_profile_socket(fd);
+}
+/* The sums of a stream's reads or direct writes as one event, once a millisecond passed since their first (or at
+ * NOW = 0, the close). KIND 5 or 6; 1024 marks a sum. */
+static void profile_flow(Gizlang_TCP *tcp,int kind,uint64_t *since,uint64_t *bytes,uint64_t *count,uint64_t added,uint64_t now){
+    if(added){if(!*count)*since=now;*bytes+=added;(*count)++;}
+    if(!*count||(now&&now-*since<1000000))return;
+    const uint64_t end=now?now:gizlang_profile_ns();
+    gizlang_profile_event(PROFILE_IO,*since,end,0,gizlang_profile_span,profile_descriptor(tcp,NULL,-1),(int64_t)*bytes,0,
+        kind|1024,(int64_t)*count,NULL,0);
+    *bytes=*count=0;
+}
 static void complete(Gizlang_IOOp *operation) {
+    if(operation->profile_id&&gizlang_profile_on)profile_complete(operation);
+    const uint64_t completing=gizlang_profile_completing;gizlang_profile_completing=operation->profile_id;
     uint32_t requested=operation->cancel_requested;
     if(operation->cancel){
         Gizlang_Cancel *cancel=operation->cancel;cancel->operation=NULL;
@@ -326,6 +378,7 @@ static void complete(Gizlang_IOOp *operation) {
     Gizlang_IOCallback callback=operation->callback;void *user=operation->user;
     if(operation->standing)operation->runtime->standing--;
     unlease(operation);operation->runtime->pending--;release(operation);callback(user,result);
+    gizlang_profile_completing=completing;
 }
 static void timer_closed(uv_handle_t *handle) {complete(handle->data);}
 static void timer_done(uv_timer_t *timer) {
@@ -372,7 +425,9 @@ static int file_ring_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,int op,i
 static Gizlang_IOOp *allocate(Gizlang_IO *runtime,uint64_t world,Gizlang_IOCallback callback,void *user) {
     Gizlang_IOOp *operation=gizlang_block_alloc(sizeof(*operation));if(!operation)return NULL;
     memset(operation,0,sizeof(*operation));
-    operation->runtime=runtime;operation->callback=callback;operation->user=user;operation->world=world;return operation;
+    operation->runtime=runtime;operation->callback=callback;operation->user=user;operation->world=world;
+    if(gizlang_profile_on)profile_submit(operation);
+    return operation;
 }
 static int32_t validate(Gizlang_IO *runtime,Gizlang_IOCallback callback,Gizlang_IOOp **output) {
     if(output)*output=NULL;
@@ -415,7 +470,7 @@ static void pool_finish(Gizlang_IOOp *operation){
     uv_async_send(&runtime->pool_async);
 }
 static void pool_worker(void *unused){
-    (void)unused;uv_mutex_lock(&pool_lock);
+    (void)unused;gizlang_profile_thread();uv_mutex_lock(&pool_lock);
     for(;;){
         if(!pool_head){
             pool_idle++;int waited=uv_cond_timedwait(&pool_ready,&pool_lock,(uint64_t)POOL_IDLE_MS*1000000);pool_idle--;
@@ -423,6 +478,7 @@ static void pool_worker(void *unused){
         }
         Gizlang_IOOp *operation=pool_head;pool_head=operation->request.pool.next;if(!pool_head)pool_tail=NULL;pool_queued--;
         operation->request.pool.state=POOL_RUNNING;
+        if(operation->profile_id)operation->profile_ran=gizlang_profile_ns();
         uv_mutex_unlock(&pool_lock);operation->request.pool.run(operation);uv_mutex_lock(&pool_lock);
         pool_finish(operation);
     }
@@ -517,11 +573,19 @@ int32_t gizlang_io_signal_open(Gizlang_IO *runtime,uint64_t world,int standing,G
     if(standing){operation->standing=1;runtime->standing++;}
     *output=operation;return 0;
 }
-void gizlang_io_signal(Gizlang_IOOp *operation) {uv_async_send(&operation->request.signal);}
+/* A signal sent, maybe from another thread: the profile ties the sender's task to the wake its completion brings. */
+void gizlang_io_signal(Gizlang_IOOp *operation) {
+    if(gizlang_profile_on&&operation->profile_id){
+        const uint64_t now=gizlang_profile_ns();
+        gizlang_profile_event(PROFILE_TASK_WAKE,now,now,0,gizlang_profile_span,0,0,0,(int64_t)operation->profile_id,1,NULL,0);
+    }
+    uv_async_send(&operation->request.signal);
+}
 static int32_t file_submit(Gizlang_IO *runtime,int32_t fd,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,uint64_t world,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output,uint32_t kind) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
     if(fd<0||!buffer||start>buffer->size||size>buffer->size-start||size>UINT_MAX||offset< -1)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
+    operation->profile_fd=fd;
     error=lease(buffer,kind==2);if(error){release(operation);return error;}
     operation->buffer=buffer;operation->buffer_write=kind==2;operation->kind=kind;
     if(!file_ring_submit(runtime,operation,kind==2?GIZLANG_RING_READ:GIZLANG_RING_WRITE,fd,BUFFER_BYTES(buffer)+start,(unsigned)size,offset)){
@@ -562,6 +626,7 @@ int32_t gizlang_io_file_control(Gizlang_IO *runtime,int32_t fd,uint32_t kind,int
     int32_t error=validate(runtime,callback,output);if(error)return error;
     if(fd<0||(kind!=11&&kind!=12&&kind!=15)||length<0)return GIZLANG_IO_ARGUMENT;
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
+    operation->profile_fd=fd;
     if(kind==15){operation->kind=13;operation->work=sync_filesystem;operation->work_state=(void *)(intptr_t)fd;error=pool_submit(runtime,operation,pool_work);}
     else if(kind==11&&!file_ring_submit(runtime,operation,GIZLANG_RING_DATASYNC,fd,NULL,0,0)){operation->kind=kind;error=0;}
     else{operation->kind=kind;operation->request.pool.fd=fd;operation->request.pool.offset=length;error=pool_submit(runtime,operation,pool_file);}
@@ -701,6 +766,7 @@ static void read_done(uv_stream_t *stream,ssize_t count,const uv_buf_t *bytes) {
         if(count==UV_ENOBUFS){uv_read_stop(stream);tcp->watching=0;return;}
         if(!count)return;
         if(count<0){uv_read_stop(stream);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,count==UV_EOF?0:count);return;}
+        if(gizlang_profile_on)profile_flow(tcp,5,&tcp->profile_read_since,&tcp->profile_read_bytes,&tcp->profile_read_count,(uint64_t)count,gizlang_profile_ns());
         tcp->stream_deliver(tcp->stream_user,count);return;
     }
     /* Reading stays on between reads, so a connection that answers each
@@ -779,6 +845,10 @@ int64_t gizlang_tcp_try_write(Gizlang_TCP *tcp,const void *data,uint64_t size,ui
     /* process_open ignores SIGPIPE on every Unix host; platforms with a
      * per-send suppression flag use it too. A broken pipe remains an IoError. */
     do sent=send(tcp->handle.io_watcher.fd,data,(size_t)size,flags);while(sent<0&&errno==EINTR);
+    if(sent>0&&gizlang_profile_on){
+        profile_flow(tcp,6,&tcp->profile_write_since,&tcp->profile_write_bytes,&tcp->profile_write_count,(uint64_t)sent,gizlang_profile_ns());
+        gizlang_profile_sent(tcp->handle.io_watcher.fd,(uint64_t)sent);
+    }
     return sent>=0?(int64_t)sent:errno==EAGAIN||errno==EWOULDBLOCK?UV_EAGAIN:-errno;
 #else
     uv_buf_t bytes=uv_buf_init((char *)data,(unsigned int)size);
@@ -1173,6 +1243,7 @@ static void resolved(Gizlang_IOOp *operation) {
     }
     operation->transferred=count;
     if(operation->request.pool.found)freeaddrinfo(operation->request.pool.found);
+    if(operation->profile_id)snprintf(profile_host,sizeof profile_host,"%s",operation->request.pool.host);
     free(operation->request.pool.host);
 }
 int32_t gizlang_io_resolve(Gizlang_IO *runtime,const char *host,uint64_t world,char *address,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
@@ -1198,6 +1269,11 @@ static void tcp_closed(uv_handle_t *handle) {
 int32_t gizlang_tcp_close(Gizlang_TCP *tcp,uint64_t world,Gizlang_IOCallback callback,void *user) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!callback)return GIZLANG_IO_ARGUMENT;
+    if(gizlang_profile_on){
+        profile_flow(tcp,5,&tcp->profile_read_since,&tcp->profile_read_bytes,&tcp->profile_read_count,0,0);
+        profile_flow(tcp,6,&tcp->profile_write_since,&tcp->profile_write_bytes,&tcp->profile_write_count,0,0);
+        if(tcp->connected&&!tcp->unix_socket)gizlang_profile_socket(profile_descriptor(tcp,NULL,-1));
+    }
     tcp->closing=1;tcp->close_callback=callback;tcp->close_user=user;tcp->runtime->pending++;
     if(tcp->streaming){tcp->streaming=0;tcp->stream_deliver=NULL;tcp->runtime->pending--;}
     /* Queue close before invoking user cancellation callback. It may re-enter. */
@@ -1317,11 +1393,10 @@ struct Gizlang_ChildProcess {
     Gizlang_IOCallback callback;
     void *user;
     Gizlang_IOResult result;
-    uint64_t started;           /* uv_hrtime at spawn, for the profile's child record */
+    uint64_t started;           /* uv_hrtime (CLOCK_MONOTONIC) at spawn, for the profile's child record */
+    uint64_t profile_id,profile_parent,profile_task;  /* its id in the profile, and the span and task that started it */
     char program[160];          /* its base name and the base names of its last three arguments (the input and output) */
 };
-/* runtime/profile.c: a reaped child in this process's profile (a no-op when it is not profiled). */
-void gizlang_profile_child(int64_t pid,const char *program,uint64_t start);
 /* The profile's name of a child: PROGRAM's base name and the base names of its last three ARGS, as `clang unit-e67.ll -o
  * x.o.tmp`, so a long compile names its unit. */
 static void child_what(char *out,size_t size,const char *program,char **args){
@@ -1339,7 +1414,8 @@ static void process_closed(uv_handle_t *handle) {
 }
 static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     Gizlang_ChildProcess *process=handle->data;
-    gizlang_profile_child(handle->pid,process->program,process->started);
+    gizlang_profile_child(handle->pid,process->program,process->started,process->profile_id,process->profile_parent,
+        process->profile_task,signal?-(int64_t)signal:code);
     process->result=(Gizlang_IOResult){signal,0,code,process->world};
     uv_close((uv_handle_t *)handle,process_closed);
 }
@@ -1392,7 +1468,7 @@ static int shell_command(const char *program,char **args){
 #endif
 int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,char **args,
                          const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
-                         const Gizlang_ProcessGrant *handed,int handed_count,
+                         const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                          Gizlang_IOCallback callback,void *user,Gizlang_ChildProcess **out,int64_t *pid) {
     gizlang_inputs_spawn(program,cwd,env);
     *out=NULL;*pid=0;
@@ -1429,27 +1505,42 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     process->started=uv_hrtime();child_what(process->program,sizeof process->program,program,args);
     uv_process_options_t options={0};
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
+    /* A recorded child names the span that started it (GIZLANG_PROFILE_PARENT): its profile joins this one's. */
+    char **traced=NULL;char parent[96];
+    if(gizlang_profile_on&&(process->profile_id=gizlang_profile_id())){
+        process->profile_parent=gizlang_profile_span;process->profile_task=gizlang_profile_task;
+        gizlang_profile_parent_entry(process->profile_id,parent,sizeof parent);
+        extern char **environ;char **from=env?env:environ;size_t count=0;while(from&&from[count])count++;
+        if((traced=calloc(count+2,sizeof(char *)))){
+            size_t kept=0;for(size_t i=0;i<count;i++)if(strncmp(from[i],"GIZLANG_PROFILE_PARENT=",23))traced[kept++]=from[i];
+            traced[kept]=parent;options.env=traced;
+        }
+    }
 #ifdef _WIN32
     if(shell_command(program,args))options.flags|=UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
 #endif
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
+    if(detached)options.flags|=UV_PROCESS_DETACHED;
     process->handle.data=process;
     char **wrapped=NULL;
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
-    if(gizlang_spawn_dies_with_parent&&args&&args[0]&&self_executable(self)){
+    if(gizlang_spawn_dies_with_parent&&!detached&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
-        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(process);return UV_ENOMEM;}
+        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
         snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",(long)getpid());
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
         options.file=self;options.args=wrapped;
     }
 #endif
-    error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);
+    error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);free(traced);
     /* uv_spawn initializes its handle even when exec fails. */
     runtime->handles++;runtime->pending++;
     if(error){*out=process;process->result=(Gizlang_IOResult){error,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);return error;}
-    *pid=process->handle.pid;*out=process;return 0;
+    *pid=process->handle.pid;*out=process;
+    /* A detached child is not waited for: its handle closes now, so its Child ends with status 0 and nothing kills it. */
+    if(detached){process->result=(Gizlang_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
+    return 0;
 }
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *process,int signal) {
     int error=process?owner(process->runtime):GIZLANG_IO_ARGUMENT;

@@ -18,6 +18,7 @@ import {sha256} from "gizlang/crypto";
 import {Kernel, STATIC_SHARED_BYTES} from "./kernel.giz";
 import * as K from "./kernel.giz";
 import * as Math from "gizlang/math";
+import * as Profile from "gizlang/profile";
 const DRIVER_SCRATCH_BYTES: i64 = 4096;
 const DRIVER_NAME_BYTES: i64 = 256;
 const HIP_PROPERTIES_BYTES: i64 = 8192;
@@ -89,6 +90,9 @@ type Calls = {
     eventCreate: u64;
     eventRecord: u64;
     streamWait: u64;
+    // The timeline (Timeline): whether an event is done, and the milliseconds between two (a float written to the scratch).
+    eventQuery: u64;
+    eventElapsed: u64;
     launchEx: u64;
     encodeMap: u64;
     // CUDA: the device's ordinal, its primary context and cuCtxSetCurrent, which Gpu.enter calls (0 elsewhere).
@@ -103,6 +107,23 @@ export type Sources = { sys: System; folder: string; };
 const SOURCES_ENV = "GIZLANG_GPU_SOURCES";
 /** The time of one kernel's launches on `blocks` workgroups while profiling: `key` as compiled, `entry` its address. */
 export type KernelTime = { key: string; entry: u64; blocks: i64; launches: i64; ns: i64; };
+/** A kernel, copy or replay on the stream between two timing events, not yet read back: its kind (Profile.GPU_KERNEL,
+ * GPU_COPY or GPU_GRAPH), name, entry and grid, the CPU time it was submitted and the span it was submitted in. */
+type Timed = {
+    kind: i64; name: string; entry: u64; blocks: i64; threads: i64; bytes: i64; start: u64; end: u64; submitted: i64;
+    parent: i64;
+};
+/** The GPU's timeline without a wait. Each timed piece of work is put between two events on the stream (from `free`,
+ * created once), and read back with cuEventQuery and cuEventElapsedTime once done, never by a sync, so a profiled
+ * program runs as an unprofiled one. Times are on the CPU's clock from the anchor: an event of CPU time `anchorNs`
+ * within `anchorError` (recorded on an idle stream, or an earlier event already placed); a newer placed event takes
+ * its place every 100 ms, so the float milliseconds between two events stay precise. At most MOST_TIMED wait to be
+ * read; work beyond is not timed and counted in `untimed`. */
+type Timeline = { pending: Vec<Timed>; free: Vec<u64>; anchor: u64; anchorNs: i64; anchorError: i64; untimed: i64; };
+const MOST_TIMED: i64 = 4096;
+const ANCHOR_AGE_NS: i64 = 100000000;
+// CUDA_ERROR_NOT_READY and hipErrorNotReady: the event is not done yet.
+const EVENT_NOT_READY = 600u;
 /** Device memory of `size` bytes no Buffer holds, kept for the next of that size. */
 type Block = { size: i64; address: u64; };
 /** A kernel's launch facts: `shared` bytes of dynamic workgroup memory, `after` its programmatic dependency (awaitGrid). */
@@ -130,8 +151,10 @@ export type Gpu = {
     _scratch: u64;
     // The kernels whose workgroup memory is dynamic: its bytes (size) for each entry (address).
     _launching: Ref<Vec<Launching>>;
-    // While profiling, each launch waits for the work before it and for itself, and adds its time here.
+    // After Gpu.startProfile, the time of each kernel so far (from the timeline).
     _profile: Ref<Option<Vec<KernelTime>>>;
+    // The work timed on the GPU while a profile records or startProfile is on (Timeline).
+    _timeline: Ref<Timeline>;
     // The stream of every launch (a created one: only those can be recorded), and a non-blocking one for the copies
     // to the device made while recording.
     // Gpu.copyAhead: the side stream waits at _ahead for the work before; Gpu.awaitCopies: the stream at _landed.
@@ -267,6 +290,8 @@ function newGpu(
     const blocks: Vec<Block> = []; const dynamic: Vec<Launching> = [];
     const off: Option<Vec<KernelTime>> = undefined;
     const none: Block = { size: 0, address: 0u };
+    const noTimed: Vec<Timed> = []; const noEvents: Vec<u64> = [];
+    const timeline: Timeline = { pending: noTimed, free: noEvents, anchor: 0u, anchorNs: 0, anchorError: 0, untimed: 0 };
     // Metal has no streams or events: its launches are ordered, and a copy waits for them.
     let stream = 0u; let side = 0u; let ahead = 0u; let landed = 0u;
     if (calls.stream !== 0u) {
@@ -296,6 +321,7 @@ function newGpu(
         _tuningBuild: Memory.create(""),
         _launching: Memory.create(dynamic),
         _profile: Memory.create(off),
+        _timeline: Memory.create(timeline),
         _forced: Memory.create(-1),
         _blas: Memory.create(noBlas),
         _stream: stream,
@@ -368,6 +394,7 @@ function hipWith(nat: Native, lib: Library, comgr: Library): Option<Gpu> {
         eventCreate: symbolOf(lib, "hipEventCreateWithFlags"),
         eventRecord: symbolOf(lib, "hipEventRecord"),
         streamWait: symbolOf(lib, "hipStreamWaitEvent"),
+        eventQuery: symbolOf(lib, "hipEventQuery"), eventElapsed: symbolOf(lib, "hipEventElapsedTime"),
         launchEx: 0u, encodeMap: 0u, ordinal: 0, context: 0u, current: 0u,
     };
     return newGpu(nat, "hip", arch, name, calls, comgr, undefined, scratch);
@@ -426,6 +453,7 @@ function cudaWith(nat: Native, lib: Library, ordinal: i64 = 0): Option<Gpu> {
         eventCreate: symbolOf(lib, "cuEventCreate"),
         eventRecord: symbolOf(lib, "cuEventRecord"),
         streamWait: symbolOf(lib, "cuStreamWaitEvent"),
+        eventQuery: symbolOf(lib, "cuEventQuery"), eventElapsed: symbolOf(lib, "cuEventElapsedTime"),
         launchEx: symbolOf(lib, "cuLaunchKernelEx"), encodeMap: symbolOf(lib, "cuTensorMapEncodeTiled"),
         ordinal: ordinal, context: context, current: current,
     };
@@ -451,6 +479,8 @@ export function openApple(nat: Native, objc: Objc): Option<Gpu> {
         eventCreate: 0u,
         eventRecord: 0u,
         streamWait: 0u,
+        eventQuery: 0u,
+        eventElapsed: 0u,
         launchEx: 0u,
         encodeMap: 0u,
         ordinal: 0,
@@ -489,7 +519,14 @@ function copyIn(self: Gpu, target: u64, source: u64, size: i64): void {
         self._nat.copy(metal(self).host(target), source, size);
         return;
     }
+    const since = Profile.recording() ? self.now() : 0;
     check(self._nat.call(calls(self).toDevice, [target, source, u64(size)]), "copy to device");
+    copied(self, since, size, "copy to device");
+}
+/** A copy that blocked the CPU from SINCE (0: no profile records) into the profile: the driver's synchronous copy waits
+ * for the work before, then moves SIZE bytes, so its time is both. */
+function copied(self: Gpu, since: i64, size: i64, what: string): void {
+    if (since !== 0) { Profile.event(Profile.GPU_COPY, since, self.now(), 0, Profile.current(), i64(self._stream), size, 0, since, -1, what); }
 }
 /** Copies `size` bytes from device memory at `source` to host memory at `target`, after the work before. */
 function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
@@ -498,8 +535,10 @@ function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
         self._nat.copy(target, metal(self).host(source), size);
         return;
     }
-    check(self._nat.call(calls(self).sync, []), "kernel");
+    self.sync();
+    const since = Profile.recording() ? self.now() : 0;
     check(self._nat.call(calls(self).toHost, [target, source, u64(size)]), "copy to host");
+    copied(self, since, size, "copy to host");
 }
 /** Device bytes of a Gpu: `taken` from the driver now (in use or pooled), `used` by live buffers now, and `peak` the
  * most used since Gpu.resetPeak. A pooled block is not used: a peak of taken bytes counted the pool's idle blocks of
@@ -547,6 +586,10 @@ function using(self: Gpu, size: i64): void {
     const u = Memory.load(self._usage);
     const used = u.used + size;
     Memory.store(self._usage, { taken: u.taken, used: used, peak: Math.maxI64(u.peak, used) });
+    if (Profile.recording()) {
+        const at = self.now();
+        Profile.event(Profile.GPU_MEMORY, at, at, 0, Profile.current(), i64(self._stream), used, 0, u.taken, 0, "");
+    }
 }
 /** The device bytes this Gpu holds from the driver now: its buffers and its pool of dropped ones. */
 export function Gpu.taken(self: Gpu): i64 { return Memory.load(self._usage).taken; }
@@ -778,7 +821,9 @@ export function Gpu.stream(self: Gpu): u64 { return isMetal(self) ? 0u : self._s
 /** Waits for every launched kernel (a fault in one fails here). */
 export function Gpu.sync(self: Gpu): void throws GpuError {
     if (isMetal(self)) { check(metal(self).sync(), "kernel"); return; }
+    const since = Profile.recording() ? self.now() : 0;
     check(self._nat.call(calls(self).sync, []), "kernel");
+    waited(self, since, "sync");
 }
 /** Waits for every kernel launched on the stream, but suspends only the calling task: a thread of its own waits on the
  * driver, so the other tasks of this thread run meanwhile (a server's requests during a long step).
@@ -793,8 +838,10 @@ export function Gpu.settle(self: Gpu): void throws GpuError {
         if (current !== 0u) { nat.call(current, [context]); }
         return nat.call(wait, [stream]);
     });
+    const since = Profile.recording() ? self.now() : 0;
     const rc = try waiter.join().mapErr((f): GpuError => ({ kind: "driver", what: "wait", code: f.code }));
     check(rc, "kernel");
+    waited(self, since, "settle");
 }
 /** Whether this GPU can run no more work: a kernel's fault (status 700, 714 to 719 on CUDA and HIP: an illegal address
  * or instruction, a failed launch) stays in the context, so every later call fails too, and only a new process gets a
@@ -850,7 +897,11 @@ function recorded(self: Gpu, work: () => void): Recording {
 /** Runs the recorded kernels again, after the work before (returns at once, as a launch does). */
 export function Gpu.replay(self: Gpu, r: Recording): void {
     if (isMetal(self)) { metal(self).replay(i64(r._exec)); return; }
+    if (!timing(self)) { check(self._nat.call(calls(self).replay, [r._exec, self._stream]), "replay"); return; }
+    const submitted = self.now();
+    const start = timedStart(self);
     check(self._nat.call(calls(self).replay, [r._exec, self._stream]), "replay");
+    timedEnd(self, start, Profile.GPU_GRAPH, "replay", r._exec, 1, 1, 0, submitted);
 }
 /** Frees a recording after the work before. Its buffers that were dropped go back to the pool, and the others do
  * when they are dropped. */
@@ -1026,21 +1077,122 @@ export function Gpu.launch(
 ): void throws GpuError {
     assert(arguments.length <= MAX_KERNEL_ARGUMENTS && blocks >= 0 && threads > 0);
     if (blocks === 0) { return; }
-    const times = Memory.load(self._profile);
-    if (times === undefined) { enqueue(self, kernel, blocks, threads, arguments); return; }
-    self.sync(); const start = self.now();
+    if (!timing(self)) { enqueue(self, kernel, blocks, threads, arguments); return; }
+    const submitted = self.now();
+    const start = timedStart(self);
     enqueue(self, kernel, blocks, threads, arguments);
-    self.sync(); const took = self.now() - start;
-    let next = times; let found = false;
-    for (const j of range(0, next.length)) {
-        if (next[j].entry === kernel && next[j].blocks === blocks) {
-            next[j].launches += 1;
-            next[j].ns += took;
-            found = true;
-        }
+    timedEnd(self, start, Profile.GPU_KERNEL, keyOf(self, kernel), kernel, blocks, threads, 0, submitted);
+}
+/** Whether the GPU's work is timed now: a profile records or startProfile is on, the driver has events (not Metal),
+ * and Gpu.record does not capture (an event there would join the recording). */
+function timing(self: Gpu): bool {
+    if (calls(self).eventQuery === 0u || Memory.load(self._recording) !== undefined) { return false; }
+    return Memory.load(self._profile) !== undefined || Profile.recording();
+}
+/** A timing event: a free one, else a new one. */
+function timingEvent(self: Gpu, t: mut Timeline): u64 throws GpuError {
+    const kept = t.free.pop();
+    if (kept !== undefined) { return kept; }
+    check(self._nat.call(calls(self).eventCreate, [self._scratch, 0u]), "event");
+    return word(self._nat, self._scratch);
+}
+/** Records the start event of a piece of work on the stream, and returns it; 0 when MOST_TIMED wait already. With
+ * nothing timed pending, the anchor is recorded first: the stream then has no timed work, so it is done about now. */
+function timedStart(self: Gpu): u64 throws GpuError {
+    let t = Memory.load(self._timeline);
+    collect(self, t, false);
+    if (t.pending.length >= MOST_TIMED) {
+        t.untimed += 1;
+        if ((t.untimed & 255) === 1) { Profile.counter("gpu untimed work", t.untimed); }
+        Memory.store(self._timeline, t);
+        return 0u;
     }
-    if (!found) { next.push({ key: keyOf(self, kernel), entry: kernel, blocks: blocks, launches: 1, ns: took }); }
-    Memory.store(self._profile, next);
+    const c = calls(self);
+    if (t.pending.length === 0) {
+        if (t.anchor === 0u) { t.anchor = timingEvent(self, t); }
+        const before = self.now();
+        check(self._nat.call(c.eventRecord, [t.anchor, self._stream]), "event");
+        t.anchorNs = before; t.anchorError = self.now() - before;
+    }
+    const start = timingEvent(self, t);
+    check(self._nat.call(c.eventRecord, [start, self._stream]), "event");
+    Memory.store(self._timeline, t);
+    return start;
+}
+/** Records the end event of the work begun at START and keeps it to read back (collect). */
+function timedEnd(
+    self: Gpu, start: u64, kind: i64, name: string, entry: u64, blocks: i64, threads: i64, bytes: i64, submitted: i64
+): void throws GpuError {
+    if (start === 0u) { return; }
+    let t = Memory.load(self._timeline);
+    const end = timingEvent(self, t);
+    check(self._nat.call(calls(self).eventRecord, [end, self._stream]), "event");
+    t.pending.push({ kind, name, entry, blocks, threads, bytes, start, end, submitted, parent: Profile.current() });
+    Memory.store(self._timeline, t);
+}
+/** The nanoseconds from event FROM to event TO, both done. */
+function between(self: Gpu, from: u64, to: u64): i64 throws GpuError {
+    check(self._nat.call(calls(self).eventElapsed, [self._scratch, from, to]), "event");
+    return i64(f64(self._nat.readF32(self._scratch, 1)[0]) * 1000000.0);
+}
+/** Reads back the timed work that is done, in order, onto the CPU's clock: to the profile, and to the kernel times
+ * after startProfile. ALL: every piece is done (after a sync), so none is asked. A start before its submission means
+ * the anchor was done later than placed (untimed work was before it on the stream): the anchor moves by the
+ * difference, which joins its error. */
+function collect(self: Gpu, t: mut Timeline, all: bool): void throws GpuError {
+    const c = calls(self);
+    let done: i64 = 0;
+    let times = Memory.load(self._profile);
+    const recording = Profile.recording();
+    while (done < t.pending.length) {
+        const w = t.pending[done];
+        if (!all) {
+            const rc = self._nat.call(c.eventQuery, [w.end]);
+            if (rc === EVENT_NOT_READY) { break; }
+            check(rc, "event");
+        }
+        let start = t.anchorNs + between(self, t.anchor, w.start);
+        if (start < w.submitted) {
+            t.anchorNs += w.submitted - start; t.anchorError += w.submitted - start; start = w.submitted;
+        }
+        const end = start + between(self, w.start, w.end);
+        if (recording) {
+            Profile.event(
+                w.kind, start, end, Profile.newId(), w.parent, i64(self._stream), w.kind === Profile.GPU_KERNEL ? w.blocks : w.bytes,
+                w.threads, w.submitted, t.anchorError, w.name
+            );
+        }
+        const kernels = times;
+        if (kernels !== undefined && w.kind === Profile.GPU_KERNEL) {
+            let next = kernels; let found = false;
+            for (const j of range(0, next.length)) {
+                if (next[j].entry === w.entry && next[j].blocks === w.blocks) {
+                    next[j].launches += 1; next[j].ns += end - start; found = true;
+                }
+            }
+            if (!found) { next.push({ key: w.name, entry: w.entry, blocks: w.blocks, launches: 1, ns: end - start }); }
+            times = next;
+        }
+        t.free.push(w.start);
+        // A placed event older than ANCHOR_AGE_NS: the newer one anchors, so the float milliseconds stay short.
+        if (end - t.anchorNs > ANCHOR_AGE_NS) { t.free.push(t.anchor); t.anchor = w.end; t.anchorNs = end; }
+        else { t.free.push(w.end); }
+        done += 1;
+    }
+    if (done > 0) {
+        t.pending = t.pending.slice(done, t.pending.length);
+        if (times !== undefined) { Memory.store(self._profile, times); }
+    }
+}
+/** After the CPU waited for the GPU from SINCE (0: no profile records) for WHAT: the wait into the profile, and the
+ * timed work read back, all of it done now. */
+function waited(self: Gpu, since: i64, what: string): void throws GpuError {
+    if (since !== 0) {
+        Profile.event(Profile.GPU_SYNC, since, self.now(), 0, Profile.current(), i64(self._stream), 0, 0, 0, 0, what);
+    }
+    let t = Memory.load(self._timeline);
+    if (t.pending.length > 0) { collect(self, t, true); Memory.store(self._timeline, t); }
+    if (since !== 0 && t.untimed > 0) { Profile.counter("gpu untimed work", t.untimed); }
 }
 /** The driver's launch: the argument values are at scratch+2048, and pointers to them at scratch+1024. */
 function enqueue(self: Gpu, kernel: u64, blocks: i64, threads: i64, arguments: Vec<u64>): void throws GpuError {
@@ -1119,16 +1271,18 @@ export function Gpu.tensorMap(
     if (rc !== 0u) { throw { kind: "driver", what: "tensor map", code: i64(rc) }; }
     return self.uploadBytes(nat.read(out, 128));
 }
-/** Starts profiling (and clears the times): each launch from now on waits for the work before it and for itself, so
- * the times are the kernels' own, and the program runs slower. */
+/** Starts profiling (and clears the times): each kernel launched from now on is timed on the GPU between two events,
+ * read back later without a wait (Timeline), so the program runs as fast as without. */
 export function Gpu.startProfile(self: Gpu): void {
     const none: Vec<KernelTime> = [];
     Memory.store(self._profile, none);
 }
 /** Whether startProfile is on (a recording cannot be made then). */
 export function Gpu.profiling(self: Gpu): bool { return Memory.load(self._profile) !== undefined; }
-/** The time of each kernel launched since startProfile, the slowest first; profiling stops. */
+/** The time of each kernel launched since startProfile, the slowest first, once they are done (this waits for them);
+ * profiling stops. */
 export function Gpu.profile(self: Gpu): Vec<KernelTime> {
+    self.sync();
     let times: Vec<KernelTime> = Memory.load(self._profile) ?? [];
     const off: Option<Vec<KernelTime>> = undefined; Memory.store(self._profile, off);
     times.sort((x, y) => { return x.ns > y.ns; });

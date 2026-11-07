@@ -6,6 +6,7 @@
  * that holds the console and the memory limit, and check that every buffer
  * came back. */
 #include "process.h"
+#include "profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -375,7 +376,6 @@ char *gizlang_fault_text(const Gizlang_Context *context,int32_t status) {
 #endif
     return text;
 }
-void gizlang_profile_if_asked(void);void gizlang_profile_forked(void);
 /* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
 int gizlang_main_status(int64_t bits,int32_t kind) { return kind==0?0:(int)(bits&255); }
 /* A process main exits with its result, or prints `runtime RNNN` and exits 1. Bytes

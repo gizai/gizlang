@@ -182,7 +182,7 @@ int32_t gizlang_services_fs_control(Gizlang_WorldServices *,Gizlang_Resource,uin
 int32_t gizlang_services_standard(Gizlang_WorldServices *,int fd,Gizlang_TCP **);
 int32_t gizlang_services_work(Gizlang_WorldServices *,Gizlang_NativeWork,void *,Gizlang_IOCallback,void *,Gizlang_IOOp **);
 int32_t gizlang_services_spawn(Gizlang_WorldServices *,const char *,char **,const char *,char **,
-                              const int modes[3],Gizlang_TCP *pipes[3],const Gizlang_ProcessGrant *handed,int handed_count,
+                              const int modes[3],Gizlang_TCP *pipes[3],const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                               Gizlang_IOCallback,void *,Gizlang_ChildProcess **,int64_t *);
 int32_t gizlang_services_file_grant(Gizlang_WorldServices *,int fd,uint32_t permissions,Gizlang_File *);
 int32_t gizlang_services_file_descriptor(Gizlang_WorldServices *,Gizlang_File,uint32_t permission,int *);
