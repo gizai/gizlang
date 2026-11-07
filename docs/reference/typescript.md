@@ -274,7 +274,9 @@ method, with no annotation, and compiles to a direct call.
   class instance is not written or read yet.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
   does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
-- An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. A method
+- An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. An object literal
+  with no expected type has the record type of its fields, as TypeScript infers it: `const o = { a: 1 }`, and
+  `c ? undefined : { a: 1 }` is an Option of that record. A method
   `{ reply(r: Request): Reply }` is a field of that function type, and an object literal's method `{ find(n: string):
   string { … } }` is a field of that function. `Uint8Array` is `bytes`. `View` and `MutableView`
   are names as any other (the memory views are Gizlang's only).
