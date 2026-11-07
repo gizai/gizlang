@@ -5,7 +5,7 @@ description: "How the toolchain is built and run: bin/giz, the command line and 
 
 This page is for maintainers of the toolchain. It says how `bin/giz` builds the toolchain and how the command line,
 the formatter, the language server and the debugger work inside. The [command-line guide](../guides/command-line.md)
-says how to use them.
+and the [editors and debugging guide](../guides/editors.md) say how to use them.
 
 All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler and the C runtime), then runs
 the Gizlang command line, `tools/cli/main.giz`, for every command.
@@ -335,10 +335,9 @@ In a `.ghtml` file, completion and hover outside the Gizlang code also ask VS Co
 virtual document that keeps that language and blanks the rest (`src/embedded.ts`). What a position is comes from the
 server (`gizlang/place`). Emmet works, and a typed `>` of an opening tag adds its end tag.
 
-The Test Explorer reads `giz test --json`, and its Debug profile and the Debug code lens start `giz debug --dap`.
-
-In a checkout, set `gizlang.path` to `/absolute/path/to/gizlang/bin/giz`, and set `GIZLANG_BUILD` in the environment
-of VS Code. The [command-line guide](../guides/command-line.md#editor-setup) has the setup of each editor.
+The extension keeps no second copy of a rule of the toolchain: the Test Explorer reads `giz test --json`, the debug
+adapter is `giz debug --dap`, and the place of a `.ghtml` position comes from the server. The
+[editors and debugging guide](../guides/editors.md) has its use and settings and the setup of other editors.
 
 ### Test
 
@@ -347,34 +346,26 @@ drives a complete framed session through pipes. The test and the launcher inheri
 
 ## Debugger
 
+The [editors and debugging guide](../guides/editors.md#debug-a-program) shows how to debug. This section is how it
+works.
+
 `giz build --debug FILE` builds the program at -O0 with DWARF for its Gizlang sources: line tables, a subprogram
-for each function, and the arguments and locals with their types (`tools/cli/debuginfo.giz`). gdb or lldb then stops
-at a `.giz` line (`break main.giz:12`) or a function (`break twice`), steps by source line, `bt` shows Gizlang names
-and lines, and `info locals` shows numbers, `bool`, records, and `string`, `bytes` and `Vec` as `{data, length}`.
+for each function, and the arguments and locals with their types (`tools/cli/debuginfo.giz`).
 The IR goes to the link with a mark that names its folder and entry (`debugMark`). The link splits it into units as it
 splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
 parallel. A gizdb debug build takes about 75 s cold and 15 s after an edit (it was over 15 minutes as one module).
 
-`giz debug FILE [ARGS...]` (`tools/cli/debug.giz`) builds FILE that way into the store, by its full path, and runs it
-under a debugger that speaks the Debug Adapter Protocol: gdb 14 or later (`gdb -i=dap`) or lldb-dap. It is the one
-adapter of every client:
+`giz debug` (`tools/cli/debug.giz`) is the one debug adapter of every client. It builds into the store, under a folder
+named by the hash of the source's full path, so two files with one name in two folders are two programs. The engine is
+gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
 
-- At a terminal, the debugger's own prompt on the built program.
-- `--dap`: the protocol on stdin and stdout, for an editor. A `launch` of a `.giz` program builds it first, and a
-  failed build fails the launch with its message. gdb 15 starts the program when it receives `launch`, before the
-  client sends the breakpoints, so the adapter holds `launch` until `configurationDone`. The VS Code extension
-  (`tools/vscode/src/debug.ts`) starts it as its debug adapter; nvim-dap and Zed start it the same way.
-- `--json --break FILE:LINE [--eval EXPR]`: for an agent or a script. At each breakpoint it writes a JSON line: the
-  reason, the program's frames (function, file, line), the variables of the top frame (a record by its fields) and
-  the value of each `--eval`. Then come the program's output and `{"exit":CODE}`. After 100 stops it ends the program.
-
-```text
-$ giz debug --json --break main.giz:4 --eval twice main.giz
-{"stop":"breakpoint","frames":[{"name":"total","file":"/src/main.giz","line":4},{"name":"main","file":"/src/main.giz","line":9}],"variables":{"n":"0","p":"{x: 4, y: 1.5}","twice":"0"},"values":{"twice":"0"}}
-…
-{"output":"18\n"}
-{"exit":0}
-```
+- `--dap` relays the Debug Adapter Protocol between the client and the debugger, in the framing of
+  `tools/cli/frames.giz` that `giz lsp` uses too. It rewrites the `program` of a `launch` of a `.giz` file to its
+  build. gdb 15 starts the program when it receives `launch`, before the client sends the breakpoints, so the adapter
+  holds `launch` until `configurationDone`.
+- `--json` is a client of the same protocol: it sets the breakpoints by absolute path, and at each `stopped` event
+  asks for the stack trace, the scopes (without registers), the variables (a record by its fields, two levels deep)
+  and each `--eval`. Frames without a source (the runtime's entry) are left out.
 
 `tests/tools/debug` checks the metadata, the binary's DWARF, and `giz debug --json` and `--dap` against a small adapter
 (`adapter.giz`), as the test hosts have no debugger. `tests/tools/vscode/manifest.test.giz` checks the debugger

@@ -5,7 +5,8 @@ description: "The daily work with the giz command: make a project, run it, check
 
 This guide shows the daily work with the `giz` command: make a project, run it, check it,
 test it, format it, build an executable, update it live, and use packages. It also shows the
-editor setup and the machine-readable output for AI agents.
+machine-readable output for AI agents. Editors and debuggers have their own guide:
+[Editors and debugging](editors.md).
 
 - This guide is task-oriented. The command reference gives each option.
 - Each example shows real output from the current toolchain. Long output is trimmed (`…`).
@@ -435,6 +436,7 @@ Hello, Eve.
 | `-o PATH` | The executable at PATH. It may come before or after FILE. |
 | `--fast` | Link fast: -O0. The test runner builds its suites so, and every build inside a suite is linked so too. Do not use it for a program that you ship. |
 | `--release` | Link optimized (-O2, ThinLTO) inside a test run as well, for a suite that measures speed. |
+| `--debug` | Unoptimized, with DWARF for a debugger; with `--release`, optimized with the same DWARF ([Editors and debugging](editors.md#debug-a-program)). |
 | `--store` | Build into the machine store only, with no output file. |
 | `--wasm` | A wasm64 module. |
 
@@ -594,119 +596,6 @@ In a terminal, type the same lines after the `giz>` prompt.
 
 An entry continues on the next line while a bracket or a string is open.
 
-## Editor setup
-
-`giz lsp` runs the language server on standard input and output (LSP 3.17). Editors use
-the same toolchain as the CLI.
-
-The server gives diagnostics on open and change, document symbols, hover with signatures and
-inferred effects, definitions, references, highlights, completion (the members of a value after `.`), signature help,
-formatting (as `giz fmt`), rename (checked by the compiler), semantic tokens, folding ranges, inlay hints, quick
-fixes, Run and Debug code lenses, linked editing of `.ghtml` tags and workspace symbols. Edits are sent as
-incremental changes. Positions use UTF-16.
-
-A framed session with an `initialize` request and a `didOpen` of a file with a type error
-gave:
-
-```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2},"documentSymbolProvider":true,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentHighlightProvider":true,"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]},"documentFormattingProvider":true,"renameProvider":{"prepareProvider":true},"semanticTokensProvider":{"legend":{"tokenTypes":["type","enum","interface","function","method","variable"],"tokenModifiers":["declaration"]},"full":true},"foldingRangeProvider":true,"linkedEditingRangeProvider":true,"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"codeActionProvider":{"codeActionKinds":["quickfix"]}},"serverInfo":{"name":"gizlang-lsp","version":"0.2"}}}
-{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///…/a.giz","version":1,"diagnostics":[{"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":11}},"severity":1,"code":"E_TYPE","codeDescription":{"href":"https://gizstack.com/docs/reference/language#compile-errors"},"source":"gizlang","message":"E_TYPE in main"}]}}
-```
-
-### VS Code
-
-:::status{of="lsp"}
-:::
-
-The toolchain release carries the Gizlang extension. Install it, and again after each upgrade:
-
-```sh
-giz vscode
-```
-
-This runs `code --install-extension` on the release's `share/gizlang/vscode/gizlang.vsix`. It finds VS Code on `PATH`
-(`code`, `code-insiders`, `codium`) or in its standard install folder (`/Applications` on macOS, where a first install
-leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code it says how to install it on your system.
-With only `@gizai/cli` installed, `giz vscode` first installs the toolchain.
-
-It starts `giz lsp` and adds the Test Explorer, debugging (see [Debugging](#debugging)), the `giz` task type and the
-Run, Debug, Check and Test File commands. Set `gizlang.path` to your `giz` when it is not on `PATH`.
-
-### Neovim
-
-For Neovim 0.11 and later, put this in `init.lua`. The lspconfig plugin is not necessary.
-
-```lua
-vim.filetype.add({ extension = { giz = 'gizlang', ghtml = 'ghtml' } })
-vim.lsp.config('gizlang', {
-  cmd = { 'giz', 'lsp' },
-  filetypes = { 'gizlang', 'ghtml' },
-  root_markers = { 'package.json', '.git' },
-})
-vim.lsp.enable('gizlang')
-```
-
-In a Gizlang checkout, set `cmd` to `{ '/absolute/path/to/gizlang/bin/giz', 'lsp' }` and add
-`cmd_env = { GIZLANG_BUILD = '/absolute/build/directory' }`.
-
-## Debugging
-
-`giz build --debug` builds a program for a debugger: unoptimized, with DWARF for its `.giz` lines, functions,
-arguments and locals.
-
-```sh
-giz build --debug main.giz -o app
-gdb ./app
-```
-
-`giz build --debug --release` builds it optimized with the same DWARF: `giz profile` then names the source line of each
-sample, not only its function.
-
-In gdb, `break main.giz:12` or `break total` stops there, `next` and `step` go by source line, `bt` shows the Gizlang
-functions and lines, and `info args`, `info locals` and `print` show values by their Gizlang names:
-
-```text
-Breakpoint 1, show (n=4, label=...) at main.giz:8
-(gdb) info locals
-p = {x = 4, y = 1.5}
-words = {data = 0x555555a60060, length = 4}
-flag = true
-(gdb) print *words.data@words.length
-$1 = {1, 2, 3, 4}
-```
-
-A `string`, `bytes` or `Vec` value is `{data, length}`. A record shows its fields. lldb reads the same information.
-
-`giz debug FILE [ARGS...]` does both steps: it builds FILE with `--debug` and runs it under gdb 14 or later (or
-`--debugger lldb-dap`), at the debugger's prompt.
-
-An agent or a script asks for the stops as JSON: at each `--break FILE:LINE`, a line with the frames, the variables of
-the top frame and the value of each `--eval`; then the program's output and its exit.
-
-```text
-$ giz debug --json --break main.giz:4 --eval twice main.giz
-{"stop":"breakpoint","frames":[{"name":"total","file":"/src/main.giz","line":4},{"name":"main","file":"/src/main.giz","line":9}],"variables":{"n":"0","p":"{x: 4, y: 1.5}","twice":"0"},"values":{"twice":"0"}}
-…
-{"output":"18\n"}
-{"exit":0}
-```
-
-`giz debug --dap` is the debug adapter of an editor (the Debug Adapter Protocol on stdin and stdout): it builds the
-`.giz` program that a launch names. In VS Code, the Gizlang extension starts it for F5, the **Debug** lens above
-`main`, a test's Debug button, or **Gizlang: Debug File**; `"debugger": "lldb-dap"` in `launch.json` picks lldb-dap.
-In Neovim, nvim-dap starts it as an executable adapter (`command = 'giz', args = { 'debug', '--dap' }`). Breakpoints,
-stepping, the call stack and the variables work as in any other language:
-
-```json
-{
-  "type": "gizlang",
-  "request": "launch",
-  "name": "Debug Gizlang file",
-  "program": "${file}",
-  "args": []
-}
-```
-
 ## Environment variables
 
 | Variable | Effect |
@@ -754,6 +643,8 @@ the output. Refer also to [Gizlang for agents](https://gizstack.com/docs/platfor
 | --- | --- | --- |
 | Identify the toolchain and its operations | `giz capabilities` | JSON (`gizlang.capabilities.v1`) |
 | Get source diagnostics, without tests or execution | `giz check --json FILE` | JSON, or nothing |
+| Run tests and read each result | `giz test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
+| Stop at lines and read the frames and variables | `giz debug --json --break FILE:LINE FILE` ([Editors and debugging](editors.md#for-an-agent-or-a-script)) | One JSON line for each stop |
 | Read declarations, effects and the source hash | `giz outline --json FILE` | JSON |
 | Change declarations in one checked transaction | `giz edit FILE` (request on standard input) | Report, or JSON (`gizlang.edit`) |
 | Read the declarations about some words | `giz context FILE WORD...` | Source text |
