@@ -11,6 +11,7 @@ C or C++ file, and the `giz` command makes the module, compiles the code and lin
 | A C or C++ source file | [Import the file](#import-a-c-file) as a module |
 | A C library and its header | [Import a header of two lines](#use-a-c-library) |
 | One function of a library | [Declare the function](#declare-one-c-function) |
+| A C program of its own | [Build it with `giz cc`](#build-a-c-program) |
 
 `giz run`, `giz check`, `giz test` and `giz build` all work with C and C++ files. clang must be installed when you
 build from a source checkout; an installed toolchain has its own clang.
@@ -215,6 +216,17 @@ your file that calls it with the types above.
 - A callback receives pointers as `u64`. To read through one, declare a C function such as `memcpy`.
 - A C call that can fail (R003, a string with NUL, a failed callback) makes the function that calls it fail, as any
   other fault does.
+
+## Build a C program
+
+`giz cc` runs clang on the Gizlang C library, with the headers that an imported C file compiles with. Its arguments
+are clang's. On Linux a link makes a static program on that library, as `giz build` links a Gizlang program: it needs
+no system C library and no loader, so it runs on any Linux of its CPU.
+
+```sh
+giz cc -O2 hello.c -o hello     # a static program
+giz cc -c fast.c -o fast.o      # an object
+```
 
 ## Authority
 
