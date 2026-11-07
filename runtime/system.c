@@ -1743,14 +1743,67 @@ static int32_t attempt(Gizlang_Context *context, int32_t *status, Stream *stream
     }
     return wait.result.status;
 }
+/* Happy Eyeballs (RFC 8305 §5): the addresses in the resolver's order, each started RACE_DELAY_MS after the one before
+ * unless one connected, or at once when the ones started all failed; the first to connect is the stream's and the rest
+ * are closed. Tried one at a time, an address whose packets vanish (an IPv6 route that leads nowhere, as in QEMU's user
+ * network) held the connect for the kernel's two minutes before the next was tried. */
+#define RACE_DELAY_MS 250
+typedef struct { Gizlang_Task *task; int fired; } Stagger;
+static void staggered(void *user, Gizlang_IOResult result) {
+    (void)result; Stagger *stagger = user; stagger->fired = 1; gizlang_task_wake(stagger->task);
+}
+/* Closes the attempt TCP and waits for its connect's callback too, which points at WAIT. */
+static void drop_attempt(Gizlang_Context *context, Gizlang_TCP *tcp, Wait *wait) {
+    Wait closed = {gizlang_task_current(context), 0, {0}};
+    if (!gizlang_services_tcp_close(context->world_services, tcp, finished, &closed)) while (!closed.done) gizlang_task_settle(context);
+    while (!wait->done) gizlang_task_settle(context);
+}
+static int64_t race(Gizlang_Context *context, int32_t *status, Stream *stream, const char *numeric, int64_t count, int64_t port) {
+    Gizlang_TCP *tcp[GIZLANG_RESOLVE_MAX] = {0}; Wait waits[GIZLANG_RESOLVE_MAX]; int seen[GIZLANG_RESOLVE_MAX] = {0};
+    Gizlang_Task *self = gizlang_task_current(context);
+    Stagger stagger = {self, 1}; Gizlang_IOOp *timer = NULL;
+    int64_t started = 0, failed = 0, winner = -1; int32_t error = UV_ECONNREFUSED, fault = 0;
+    while (winner < 0 && !fault) {
+        /* The next address: when its delay passed, or when every one started has failed. */
+        if (started < count && (stagger.fired || failed == started)) {
+            if (!stagger.fired && timer) { gizlang_io_cancel(timer); while (!stagger.fired) gizlang_task_settle(context); }
+            int64_t i = started++;
+            waits[i] = (Wait){self, 0, {0}};
+            tcp[i] = gizlang_services_tcp_create(context->world_services);
+            if (!tcp[i]) { fault = GIZLANG_FAULT_MEMORY; waits[i].done = 1; seen[i] = 1; break; }
+            Gizlang_IOOp *operation = NULL;
+            int32_t refused = gizlang_services_tcp_connect(context->world_services, tcp[i], numeric + i * 64, (uint16_t)port, finished, &waits[i], &operation);
+            if (refused) { waits[i].done = 1; waits[i].result.status = refused; }
+            stagger.fired = 0; timer = NULL;
+            if (started < count && gizlang_services_timer(context->world_services, RACE_DELAY_MS, staggered, &stagger, &timer)) stagger.fired = 1;
+        }
+        for (int64_t i = 0; i < started && winner < 0; i++) {
+            if (!waits[i].done || seen[i]) continue;
+            seen[i] = 1;
+            if (waits[i].result.status == 0) { winner = i; break; }
+            error = waits[i].result.status; failed++;
+        }
+        if (winner >= 0 || (failed == started && started == count)) break;
+        if (failed == started && started < count) continue;
+        fault = gizlang_task_park(context);
+    }
+    if (!stagger.fired && timer) { gizlang_io_cancel(timer); while (!stagger.fired) gizlang_task_settle(context); }
+    for (int64_t i = 0; i < started; i++) { if (i != winner && tcp[i]) drop_attempt(context, tcp[i], &waits[i]); }
+    if (fault) { *status = fault; return 0; }
+    if (winner < 0) return error;
+    stream->tcp = tcp[winner];
+    return 0;
+}
 static int64_t connect_stream(int32_t *status, Gizlang_Context *context, Stream *stream, int64_t address, int64_t length, int64_t port) {
     if (stream->tcp || stream->layer || stream->set) return UV_EISCONN;
     if (port < 1 || port > 65535) return UV_EINVAL;
     char numeric[GIZLANG_RESOLVE_MAX * 64]; int64_t count = 0;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
+    if (count > 1 && gizlang_replay_mode == GIZLANG_REPLAY_OFF) return race(context, status, stream, numeric, count, port);
     /* Each address in the resolver's order until one accepts (a name like
-     * localhost may resolve to ::1 and 127.0.0.1). */
+     * localhost may resolve to ::1 and 127.0.0.1). A recorded or replayed run keeps this order: its wakes are the
+     * recorded ones, and a race's timer has none. */
     for (int64_t i = 0; i < count; i++) {
         error = attempt(context, status, stream, numeric + i * 64, port);
         if (*status) return 0;
