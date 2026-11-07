@@ -36,11 +36,17 @@ giz profile stop latest                          # end the recording, then the p
 giz profile status latest | list | gc
 ```
 
-A session is a private folder (mode 0700) under `$GIZLANG_CACHE/profile/ID`: `session.json`, a folder for each run,
-the program's output in `output.log`, and a file for each process (mode 0600: stacks and arguments may be private).
-`latest` names the newest. A session's runs record every process the program starts (`GIZLANG_PROFILE=DIR/%p`): a
-test runner, the compiler, workers, servers it starts. `--limit-bytes N` stops a process's recording at N bytes (1 GiB
-by default), and says so. `gc --days N` removes sessions that ended N days ago.
+A session is a private folder (mode 0700) under `$GIZLANG_PROFILE_DIR/ID`, by default `$GIZLANG_CACHE/profile/ID`:
+`session.json`, a folder for each run, the program's output in `output.log`, and a file for each process (mode 0600:
+stacks and arguments may be private). `latest` names the newest. A session's runs record every process the program
+starts (`GIZLANG_PROFILE=DIR/%p`): a test runner, the compiler, workers, servers it starts, also through a program that
+is not Gizlang (`env`, a shell). `--limit-bytes N` stops a process's recording at N bytes (1 GiB by default), and says
+so. Each new session first removes the sessions that ended 7 days ago and ends the recording of older running ones;
+`gc --days N` does it now. While `run` runs, each finished run prints a progress line to standard error
+(`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`); standard output holds the envelope alone.
+
+A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
+GIZLANG_WORKERS=4 ./server`. Every Gizlang program reads it, so on `giz` it would fork `giz` itself.
 
 What a run records:
 
@@ -71,17 +77,19 @@ What a run records:
   kernel's wchan each 10 ms. A task's waits are exact (above). Each running thread's run-queue delay comes from its
   schedstat.
 - **Children.** Each process the program started and reaped: its program, arguments, run time and exit.
-- **Memory.** The resident bytes every 10 ms, the owners of the memory (below) when it grew by a quarter, at each phase
-  and at exit; the pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
+- **Memory.** The resident bytes every 10 ms; the owners of the memory (below) and the pages on each NUMA node
+  (`numa_maps`) when it grew by a quarter and 64 MiB, at each phase and at exit; the pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
   and a malloc block per 512 KiB given on average with its stack and its free, so the sums are unbiased.
 - **Quality.** At exit each process records its CPU time, the recorder's own (its sampler thread, its signal handler and
   its events), what was lost or cut, its exit status, and the cores `Task.cores()` gave it beside those its affinity and
   quota allow and the machine has. Each file a process runs code from is kept in `DIR/files`, so a program deleted or
   rebuilt after the run is still named.
 
-The recorder costs 1 to 3% of the CPU at 997 Hz. A sample or an event goes into its thread's ring in memory, which the
-sampler thread writes out; no record makes a system call, takes a lock or waits, and a full ring drops the record and
-counts it.
+The recorder's cost is measured on each thread's CPU clock and reported in `quality.overheadPpm`. On 16 CPUs, with the
+same work split over 1 to 256 threads, the CPU with and without recording differed by less than the runs did (5%); 1000
+threads that each lived 1.5 ms took up to 12% more CPU at 997 Hz, as each new thread gets its timer and ring. A sample or an event goes into its thread's ring in memory, which the sampler thread writes out;
+no record makes a system call to the file, takes a lock or waits. An event that finds its ring full writes the ring
+out itself when no other thread is writing; otherwise the record is dropped and counted.
 
 ## Ask the profile
 
@@ -105,16 +113,22 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | `explain S [--target T]` | The causes, largest first. Each has what removing it saves at most (`costNs`, `lowNs`..`highNs`), how sure that is (measured, sampled, estimated), its evidence (record ids), a falsifiable hypothesis, the experiment that tests it, and the commands that look closer. |
 | `critical-path S [--target T]` | The chain of work that set the target's end: each stretch's kind (cpu, queue: runnable but its thread ran other work, io, pool: waiting for a pool thread, dispatch, signal, sleep, child, gpu, blocked, spawn, unknown), its time, task, what it was and its records; the time of each kind; and over many targets their p50, p90 and p99. |
 | `query S [--kind K] [--where F=V] [--from MS] [--to MS] [--sort S]` | The records: runs, wakes, spawns, io, spans, kernels, waits, tcp, acks and the rest, filtered (`=`, `!=`, `>`, `<`, `>=`, `<=`, `~` holds) and paged. `--jsonl` gives a row a line. |
-| `top S [--measure cpu\|wall\|memory\|heap] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). |
-| `flame S` | Folded stacks with their weight. |
+| `top S [--measure cpu\|wall\|memory\|heap\|leak] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). `leak` ranks the code whose malloc blocks a process never freed before it ended. |
+| `flame S` | Folded stacks with their weight (`report S --flame` draws them as text). |
+| `io S` | Each kind of I/O operation (file read, fdatasync, ...; by the kernel's ring or the pool apart), the time pool operations waited for a pool thread, each process's bytes and the share the page cache served, and each device's busy share and queue. |
+| `net S` | Each socket operation and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
+| `gpu S` | The kernels, graph replays and copies by name, the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most and the clock mapping's error. |
+| `memory S` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, and how long freed blocks lived by function. |
 | `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O in flight, GPU busy, resident bytes and the hottest function. |
-| `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, and each function's change. With three runs or more a side, the first is a cold start and is compared apart. With one run a side, the interval is the sampling noise alone, and says so. |
+| `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, each side's median, p95 and p99, the runs far from the rest (beyond 3.5 median absolute deviations, with the command that reads them), and each function's change. With three runs or more a side, the first is a cold start and is compared apart. With one run a side, the interval is the sampling noise alone, and says so. |
 | `regress BASE NEW --fail-if PCT` | Exit 3 when the measure grew by more than PCT percent with its whole interval: a check for a script or CI. |
-| `export S --format chrome\|folded\|jsonl [--redact]` | A Chrome trace (Perfetto opens it: tasks, I/O, spans and GPU streams on their tracks), folded stacks, or the records as JSON lines. `--redact` leaves out every text. |
+| `export S --format chrome\|pprof\|otlp\|folded\|jsonl [--redact] [--out FILE]` | A Chrome trace (Perfetto opens it: tasks, I/O, spans and GPU streams on their tracks), a gzipped pprof profile of the samples (`go tool pprof`, and every tool that reads pprof; `--measure` picks its value), OpenTelemetry traces as OTLP JSON (the spans, I/O, children and GPU work, under the trace of the root span), folded stacks, or the records as JSON lines. `--redact` leaves out every text. |
 | `report S [VIEW]` | The text views for a person (below). |
 
 A target (`--target`) is `process:N` (a process's whole run; process 0 by default), `span:TEXT` (every span whose name
-holds TEXT: each HTTP request of a route, each statement), or a span's record id.
+holds TEXT: each HTTP request of a route, each statement), or a span's record id. `--run N` reads run N of a
+session alone (1 is the cold run). Every row of a group (`io`, `net`, `gpu`) has its count, total, p50, p95, p99, the
+longest, the bytes, the most in flight at once and the ids of its slowest records, for `query`.
 
 The loop of an agent: `run` or `start`, `explain`, read the first cause's evidence with `query` and `critical-path`,
 change the code as its experiment says, `run` again, then `compare` the two sessions.
@@ -132,6 +146,8 @@ the waits by what they waited for. Its views:
 | `--memory` | Resident MB over time with the phases, the owners at the most, then the functions that faulted the memory in. |
 | `--faults` | The functions by the MB they faulted in. |
 | `--heap` | The functions by the malloc MB they held when the process held the most. |
+| `--leak` | The functions by the malloc MB that a process never freed before it ended. |
+| `--flame` | A text flame graph, outermost first, each callee under its caller with its share (`--least PERMILLE` leaves out smaller frames; 5 by default). |
 | `--focus NAME` | Only the stacks that hold a function whose name contains NAME, with its callers and callees. |
 | `--phase NAME` | Only the phases named NAME. It combines with every view, and with `top`. |
 
@@ -263,8 +279,9 @@ Most past gains came from a few habits. The mechanisms are documented in
 
 - The profile shows no kernel stacks and no GPU hardware counters: those need perf, eBPF, CUPTI or rocprofiler, which
   it does not use. `capabilities` lists each feature this host records, how exactly, and what it lacks.
-- It cannot attach to a process that it did not start. Start the program with `giz profile start` (with `--paused`, to
-  record only from `attach` on), or set `GIZLANG_PROFILE` ([Settings](../reference/settings.md)).
+- It cannot attach to a process that it did not start (`attach PID` exits 6). Start the program with `giz profile
+  start` (with `--paused`, to record only from `attach` on), or set `GIZLANG_PROFILE`
+  ([Settings](../reference/settings.md)).
 - Programs that are not Gizlang write no profile: their time is the `child` stretch of their caller's critical path.
 - A thread's wait shorter than 10 ms counts as neither CPU nor wait; a task's waits are exact.
 - A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the records of its last
@@ -272,8 +289,10 @@ Most past gains came from a few habits. The mechanisms are documented in
 - A thread is sampled from the first 1 ms of its life. A thread that lives less than 1 ms is CPU the samples do not
   cover.
 - Owners need Linux 5.17 or later (named anonymous memory). On an older kernel, all anonymous memory is `malloc`.
-- NUMA placement is not recorded.
-- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
+- NUMA placement is the pages on each node, not which node each thread ran on. Memory bandwidth is not measured: it
+  needs the uncore counters of perf.
+- Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
+  (a C library lock) is the 10 ms wchan estimate.- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
 The recorder is `runtime/profile.c`. The format and its reader are `tools/perf/format.giz`, the sessions
 `tools/perf/session.giz` and the causal analysis `tools/perf/analysis.giz`: a tool of your own can import them.

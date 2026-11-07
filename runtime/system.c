@@ -20,6 +20,7 @@
 #include "fs.h"
 #include "runtime.h"
 #include "replay.h"
+#include "profile.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -2363,7 +2364,10 @@ int64_t gizlang_system_child_wait(int32_t *status,Gizlang_Context *context,int64
     Stream *stream=find(status,handle,1u<<CHILD);
     Child *child=stream?stream->child:NULL;if(!child)return 0;
     ChildWait wait={gizlang_task_current(context),child->child_waiters};child->child_waiters=&wait;
-    while(!*status&&find(status,handle,1u<<CHILD)&&!child->exited)*status=gizlang_task_park(context);
+    while(!*status&&find(status,handle,1u<<CHILD)&&!child->exited){
+        if(gizlang_profile_on){gizlang_profile_reason=PROFILE_FOR_CHILD;gizlang_profile_resource=child->pid;}
+        *status=gizlang_task_park(context);
+    }
     if(!find(status,handle,1u<<CHILD))return 0;
     ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
     return 0;
