@@ -604,6 +604,7 @@ connections there, one after the other, with the same requests, until the proces
 | `emit OUTPUT` | Write the kept program's live IR to OUTPUT, the bytes that `--emit-live-package` writes. |
 | `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. An edit moves the declarations it did not change to the new text of their file (resident.giz repoint), so no whole check comes first. |
 | `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does. |
+| `complete RELATIVE PROBE OUTPUT` | Write to OUTPUT the completion that PROBE asks for: the file RELATIVE with `__complete__` written at the cursor ([Completion](#completion)). The kept program does not change. |
 | `quit` | End. |
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
@@ -648,10 +649,12 @@ records (`placeRoots`, `replaceRecords`), so names and order are the ones of a f
 unused copies a key would count: a function type it already has and the type arguments of an instance it already has
 become scratch. So the resident `emit` writes the same bytes as `--emit-live-package`.
 
-An emit or an outline changes the workspace. So a child process of the server runs it, on a copy-on-write copy of the
-workspace, and replies; the server keeps the checked program for the next edit. The emit request is `W_DELTA_AT` = -3
-(`RESIDENT_EMIT`), the outline -4 (`RESIDENT_OUTLINE`). An editor (`giz lsp`) asks its project's resident compiler for
-the outline, so hover, definitions and semantic tokens do not check the program again in a new process.
+An emit, an outline, hints or a completion changes the workspace. So a child process of the server runs it, on a
+copy-on-write copy of the workspace, and replies; the server keeps the checked program for the next edit. The emit
+request is `W_DELTA_AT` = -3 (`RESIDENT_EMIT`), the outline -4 (`RESIDENT_OUTLINE`), the hints -5 and a completion -6
+(`RESIDENT_COMPLETE`). An editor (`giz lsp`) asks its project's resident compiler for them, so hover, definitions,
+semantic tokens and member completion do not check the program again in a new process. The server keeps its input
+buffer from request to request and writes only the 64 KiB pieces that changed, so a fork copies few pages.
 
 The units a live generation does not emit are the ones that its `// gizlang-cached:` line lists. The lists are no source:
 `emit OUTPUT UNITS` names their file, and `--emit-live` reads it from `GIZLANG_LIVE_UNITS`. The driver puts them after
@@ -913,6 +916,10 @@ and OUT lists what the type of `p` offers:
 - `detail` is the type of a field or the result of a function. A function also has `parameters`
   (`[{"name":"by","type":"i64"}]`), without the receiver; signature help reads them.
 - When the check stops before the member, there are no items.
+- The resident compiler completes too: `complete RELATIVE PROBE OUTPUT` reads PROBE, the file RELATIVE with the member
+  written in, and checks it as an edit of the kept program in a child process (`RESIDENT_COMPLETE`, -6), so only the
+  changed declarations are checked again. The kept program stays as it was. `giz lsp` completes a member this way:
+  60 ms for `sys.` in a 1,700-line file, where a new process took 170 to 250 ms.
 
 ### Hints
 
