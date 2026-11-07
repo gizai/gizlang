@@ -17,6 +17,10 @@ export class Fault extends RangeError {
     constructor(code, message) { super(`${code}: ${message}`); this.code = code; }
 }
 function fault(code, message) { throw new Fault(code, message); }
+/** Whether E is a fault or a JavaScript defect: an Error that is no Gizlang error record. A record with a text `message`
+ * (projection.giz messageField) extends Error, so a .ts caller's `e instanceof Error` holds as on giz, and is marked
+ * `$failure`. Such a value goes on past a Gizlang catch; a record is caught. */
+function faulted(e) { return e instanceof Error && e.constructor.$failure !== true; }
 /** The fault number of E, as a task reports it (runtime/process.c fault_name): a Fault's own, 9 for an exhausted stack
  * (V8's RangeError), and 4 for any other value thrown out (R004). */
 function faultCode(e) {
@@ -43,7 +47,7 @@ export function ok(v) { return new Ok(v); }
 export function err(e) { return new Err(e); }
 
 /** The error E of a Gizlang throw as a Result's err. A JavaScript Error (a fault, or a defect) is not one: it goes on. */
-function errorOf(e) { if (e instanceof Error) { throw e; } return err(e); }
+function errorOf(e) { if (faulted(e)) { throw e; } return err(e); }
 /** The Result of F, a call that throws in JavaScript: a raw call of a function that throws (checker FLAG_RAW). */
 export function attempt(f) {
     try {
@@ -81,7 +85,7 @@ export function early(e) { if (e instanceof Early) { return e.result; } return e
 /** E as a function that throws ends with it: an early return's Result (tryResult past a catch) throws its error. */
 export function unearly(e) { return e instanceof Early ? e.result.error : e; }
 /** E as a Gizlang catch takes it: a fault (a JavaScript Error), an early return and an absent value go on. */
-export function caught(e) { if (e instanceof Error || e instanceof Early || e === ABSENT) { throw e; } return e; }
+export function caught(e) { if (faulted(e) || e instanceof Early || e === ABSENT) { throw e; } return e; }
 
 // Integers. An i64 is a number: its operators that JavaScript computes on 32 bits or as a float are these. A result
 // past 2^53 is not exact as a number, and a checked one faults R003.
