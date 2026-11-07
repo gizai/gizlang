@@ -39,6 +39,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Language models: run, serve, convert, tune, measure | [`guides/llm.md`](guides/llm.md) | [`bench/ai/llm/README.md`](https://github.com/gizai/gizlang/blob/main/bench/ai/llm/README.md), [`internals/compute.md`](internals/compute.md) |
 | Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
+| Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.c`) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |
 | Data safety guarantees | [`operations/data-safety.md`](operations/data-safety.md) | `tests/db/replication`, `tests/db/faults` |
 | Release changes | [`operations/changelog.md`](operations/changelog.md) | Source and tests for the release |
