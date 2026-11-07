@@ -214,6 +214,16 @@ bad.giz:2:11: error E_TYPE in main: type mismatch: expected i64, got string
 For JSON diagnostics without tests, use `giz check --json FILE`
 ([agents](#source-diagnostics-as-json)).
 
+`giz check --costs FILE` lists the lines of FILE's program with the most calls that its text does not show: copies of
+a value that is shared (`copy`), drops (`drop`), reads and writes of module state such as a module `let` (`state`), and
+allocations (`alloc`). The counts are call sites in the unoptimized program, so a line in a loop costs that much each
+turn. Use it before a profile to see where a value is copied or a module name is looked up:
+
+```sh
+giz check --costs main.giz
+main.giz:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
+```
+
 ## Test a program
 
 A test is `test("name", () => { ... })` of `gizlang/test`. It passes when it returns without a fault. A vitest or Bun
