@@ -352,7 +352,7 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
 void gizlang_function_kernel(int32_t *status, Gizlang_Context *ctx, int64_t entry, void *io) { (void)ctx; (void)entry; (void)io; *status = 1; }
 int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t which) { (void)status; (void)ctx; (void)which; return 0; }
 
-/* gizlang/task Atomic (runtime/atomic.c) for one thread: plain loads and stores
+/* gizlang/task Atomic (runtime/atomic.giz) for one thread: plain loads and stores
  * are atomic here, and the named table is the same. */
 typedef struct Named { struct Named *next; int64_t *cell; size_t length; char name[]; } Named;
 static Named *named_cells;
