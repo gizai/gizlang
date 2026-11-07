@@ -41,7 +41,9 @@ enum {
     PROFILE_GUEST = 42,
     /* A device buffer of gizhw/gpu given (resource = its address, bytes = its size, text = the stack that asked for it, as
      * a heap sample's) and dropped (resource = its address). */
-    PROFILE_DEVICE_GIVEN = 43, PROFILE_DEVICE_FREED = 44
+    PROFILE_DEVICE_GIVEN = 43, PROFILE_DEVICE_FREED = 44,
+    /* A kernel's work (gizhw/gpu Gpu.work), beside its kernel event: a = its operations, b = the bytes it moves. */
+    PROFILE_GPU_WORK = 45
 };
 /* Why a task's run ended (PROFILE_TASK_RUN a): it yielded, parked (resource names what for), or finished. */
 enum { PROFILE_RAN_YIELD = 1, PROFILE_RAN_PARK = 2, PROFILE_RAN_DONE = 3 };
