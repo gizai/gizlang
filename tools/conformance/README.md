@@ -10,7 +10,8 @@ compiler milestone runs them again. The numbers are in
 | --- | --- |
 | `conformance.giz` | The command line. It picks the suite and the engine. |
 | `harness.giz` | The core, with no language in it: options, a process with a timeout, the pinned checkout, the parallel pool, the result files, the section tables. |
-| `typescript.giz`, `test262.giz`, `node.giz`, `npm.giz`, `sql.giz` | One adapter for each suite: case discovery, prelude, expected outcome. |
+| `typescript.giz`, `test262.giz`, `node.giz`, `npm.giz`, `sql.giz`, `cpython.giz`, `wasm.giz` | One adapter for each suite: case discovery, prelude, expected outcome. |
+| `wast.giz` | The WebAssembly spec's script format: the text format encoded to binary, and its commands run on gizvm/wasm. |
 | `check.giz` | The compiler as a checker (`--engine check`), with its diagnostics. |
 | `host262.cjs` | `print` and `$262` for test262 under the `node` engine. |
 
@@ -31,6 +32,8 @@ bin/giz tools/conformance/conformance.giz npm run --engine gizlang              
 bin/giz tools/conformance/conformance.giz sql fetch
 bin/giz tools/conformance/conformance.giz sql logic --engine gizdb:GIZDB --jobs 6            # sqllogictest
 bin/giz tools/conformance/conformance.giz sql regress --engine "gizdb:GIZDB pg:127.0.0.1:5432:postgres"   # PostgreSQL 16 regression
+bin/giz tools/conformance/conformance.giz wasm fetch
+bin/giz tools/conformance/conformance.giz wasm run --jobs 8                       # the WebAssembly spec on gizvm/wasm, in process
 ```
 
 | Option | Meaning |
@@ -49,7 +52,7 @@ Everything is below `~/.cache/conformance`. Git never sees it.
 
 | Path | Content |
 | --- | --- |
-| `test262/`, `typescript-vX/`, `node-vX/` | The pinned suites. Pins are in the adapters: test262 commit 2e0a567, TypeScript tag v6.0.3, the Node tag of the local `node`. |
+| `test262/`, `typescript-vX/`, `node-vX/` | The pinned suites. Pins are in the adapters: test262 commit 2e0a567, TypeScript tag v6.0.3, the Node tag of the local `node`, WebAssembly/spec tag wg-2.0 (`wasm-spec-wg-2.0/`). |
 | `npm/`, `npm-store/` | The package clones at their release commit, and the tarball store of `tools/npm`. |
 | `results/SUITE-ENGINE.json` | Sections (cases, pass, fail, skip) and every case. `.tsv` has the same cases, one a line, for `diff`. |
 
@@ -161,3 +164,16 @@ A sharded run and the same run unsharded give the same result files (checked wit
 - The report ranks the failures by kind: the SQLSTATE and the message with names and numbers removed. One kind
   is one engine gap.
 - Run it on a quiet host with PostgreSQL 16 there as the reference.
+
+## WebAssembly
+
+`wasm.giz` runs the core tests of the WebAssembly 2.0 spec (`test/core/*.wast` of WebAssembly/spec at tag wg-2.0) in
+this process on gizvm/wasm, so `--engine` does not apply. A script is a section, and each of its commands is a case:
+a module, an action, or an assertion. Results of 2026-11-08: 27,416 of 27,997 commands pass and none fails.
+
+- The 581 skipped cases are `assert_malformed` of a quoted module: they test a parser of the text format, and gizvm
+  reads only the binary format.
+- `assert_invalid`, `assert_malformed` and `assert_unlinkable` pass when the module is refused, whatever the message.
+  `assert_trap` compares the message.
+- The SIMD scripts (`test/core/simd/`) are not run: gizvm/wasm has no `v128`.
+- `tests/vm/wasm.test.giz` keeps each engine fault that the suite found as a small script.
