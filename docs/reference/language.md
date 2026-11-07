@@ -1285,7 +1285,9 @@ Random tensors come from keys, not from a hidden state:
 - `GIZLANG_DEVICE=hip`, `cuda` or `cpu` selects the device. With `gpu`, `hip` or `cuda`, `open` faults when
   no GPU opens.
 - `GIZLANG_GPU_SOURCES=FOLDER` writes each kernel's source as it is compiled to `FOLDER/NAME-HASH.ptx`
-  (`.ll` on AMD, `.metal` on Apple), its key on the first line, to read with `ptxas -v` or `nvdisasm`.
+  (`.ll` on AMD, `.metal` on Apple), its key on the first line, to read with `ptxas -v` or `nvdisasm`. A copy
+  edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place (standard error names it): an ablation or a
+  change to a kernel is tried without a build.
 - A `Gpu` has `kind`, `arch` (`gfx1151`, `sm_120`) and `name`.
 - `buffer(count)`, `upload(data)` and `download(buffer)` move `f32` values. When the last
   `Buffer` is dropped, its device memory goes into a pool, by size.
