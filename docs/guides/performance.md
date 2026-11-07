@@ -43,19 +43,25 @@ What a run records:
 
 - **CPU.** A timer on each thread's own CPU clock samples it about 1000 times a second of its CPU (`--hz`; a kernel
   checks the timers at its tick, so `CONFIG_HZ=250` gives at most 250). A sample stands for the CPU its thread used
-  since the previous one, so the tables add up to the CPU time of the run. A parked thread costs nothing. The cost is
-  about 1.5% of the CPU at 997 Hz.
+  since the previous one, so the tables add up to the CPU time of the run. A parked thread costs nothing. A sample goes
+  into its thread's ring in memory, and the sampler thread writes the rings out every 10 ms, so a sample makes no
+  system call to the file. The cost is 1 to 3% of the CPU at 997 Hz.
 - **Waits.** A thread off the CPU for 10 ms or more is a wait: what it waited for (a child process, a lock, a pipe, the
-  disk, a socket, a CPU) and the stack it waited in.
+  disk, a socket, a CPU) and the stack it waited in. A wait is an estimate: the sampler reads where each thread blocks
+  (its kernel wchan) every 10 ms. It is not a scheduler event; those need perf or eBPF.
 - **Children.** Each process the program started and reaped: its program, arguments and run time. A build's time in
   clang shows here.
-- **Page faults.** Each sample carries the pages its thread touched first since its previous sample. Memory grows by
-  such faults, so they say which code made the memory grow.
+- **Page faults.** Each sample carries the pages its thread touched first since its previous sample (minor faults).
+  Memory grows by such faults, so they say which code made the memory grow. Major faults, pages the thread waited for
+  the disk for, are counted apart. Neither is the change of the resident bytes (Memory, below) nor what malloc holds
+  (Heap): a page can be faulted in and given back, and malloc reuses pages it holds.
 - **Heap.** A malloc block per 512 KiB given on average, drawn at random, with the stack that asked for it, and its
   free. A block of S bytes counts as S over its chance to be drawn, so the sums are unbiased. The C library calls
   the sampler (`runtime/libc/memory.giz`), so the blocks of the VM and of C code count by the code that made them.
 - **Memory.** The process's resident bytes every 10 ms, and its owners (below) when it grew by a quarter, at each phase
   and at exit.
+- **Processes.** Each process writes its own file, with a random instance id: two workers of one program, or two
+  processes of one pid, never mix. When two processes ran the same program, the views name each `PROGRAM#N`.
 - **Phases.** The parts of the run the program names (below).
 - **Quality.** At exit, each process records its CPU time, the sampler's, what was lost, and the cores `Task.cores()`
   gave it beside those its CPU affinity and quota allow and the machine has. Each file is private
@@ -99,7 +105,7 @@ launcher's), its evidence and the command that looks closer:
 | (none) | The largest bottlenecks, then the functions by CPU: inclusive and self share, then the waits by what they waited for. |
 | `--wall` | The functions by wall time: each wait is a sample of its wall time ("wait: lock" on its stack). |
 | `--timeline MS` | Busy threads by MS of wall time, where most samples stopped, and who waited. Under 1.5 busy threads is a serial stretch. |
-| `--phases` | Each phase: its start, wall ms, CPU ms, the MB its threads faulted in, and its resident MB from start to most. |
+| `--phases` | The quality lines, then each phase: its start, wall ms, CPU ms, wait ms, the MB its threads faulted in, and its resident MB from start to most. |
 | `--memory` | Resident MB over time with the phases, the owners at the most, then the functions that faulted the memory in. |
 | `--faults` | The functions by the MB they faulted in, as the CPU tables are by ms. |
 | `--heap` | The functions by the malloc MB they held when the process held the most (the sampled blocks). |
@@ -137,8 +143,10 @@ export function main(sys: System): i64 {
 }
 ```
 
-`giz profile --phases` then gives each phase its time and memory, and `--phase report` restricts any view to it. The
-GizBrowser command line marks `load`, `fonts`, `render` and `draw`.
+`giz profile --phases` then gives each phase its time and memory, and `--phase report` restricts any view to it. A
+wait or a child that crosses a phase's start or end counts in it by the part inside it. A phase name that no process
+marked is an error, with the names that were marked. The GizBrowser command line marks `load`, `fonts`, `render` and
+`draw`.
 
 ## Memory
 
@@ -223,6 +231,8 @@ Most past gains came from a few habits. The mechanisms are documented in
   set `GIZLANG_PROFILE` ([Settings](../reference/settings.md)).
 - Programs that are not Gizlang write no profile: their time is the `child process` wait of their caller.
 - A wait shorter than 10 ms counts as neither CPU nor wait.
+- A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the samples of its last
+  10 ms are lost with its rings. The quality line names such processes.
 - A thread is sampled from the first 1 ms of its life, and a process from the start of its runtime. A thread's CPU
   clock runs on through an exec, so the quality line gives the CPU before the recorder started apart: the program the
   process was before (a shell launcher that ends by exec) and its start. A thread that lives less than 1 ms is CPU the
