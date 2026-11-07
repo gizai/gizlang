@@ -341,6 +341,9 @@ drives a complete framed session through pipes. The test and the launcher inheri
 for each function, and the arguments and locals with their types (`tools/cli/debuginfo.giz`). gdb or lldb then stops
 at a `.giz` line (`break main.giz:12`) or a function (`break twice`), steps by source line, `bt` shows Gizlang names
 and lines, and `info locals` shows numbers, `bool`, records, and `string`, `bytes` and `Vec` as `{data, length}`.
+The IR goes to the link with a mark that names its folder and entry (`debugMark`). The link splits it into units as it
+splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
+parallel. A gizdb debug build takes about 75 s cold and 15 s after an edit (it was over 15 minutes as one module).
 
 The VS Code extension (`tools/vscode/src/debug.ts`) builds the file with `giz build --debug` and runs it under
 `gdb -i=dap` (gdb 14 or later) or lldb-dap. gdb 15 starts the program when it receives `launch`, before VS Code sends
