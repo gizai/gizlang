@@ -40,6 +40,9 @@ int64_t gizlang_stack_floor(void);
  * each World's budget, the bound on bytes shared between threads, and the
  * bound on all the process's blocks together (gizlang_memory_resident). */
 int64_t gizlang_memory_limit(void);
+/* 2 MiB pages for the SIZE bytes at BLOCK when free 2 MiB blocks hold TOUCHED of them (memory.c: a fragmented host compacts
+ * and fails on each first write). */
+void gizlang_memory_huge(void *block, uint64_t size, uint64_t touched);
 #if defined(__linux__)
 /* The process's cgroup v2 folder ("/sys/fs/cgroup" and the path in /proc/self/cgroup) into PATH: 0, or -1 without
  * cgroup v2, for a path that is not plain, or one longer than ROOM. The memory room, the CPU quota (parallel.c) and the
