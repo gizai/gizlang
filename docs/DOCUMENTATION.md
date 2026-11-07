@@ -26,6 +26,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | --- | --- | --- |
 | Language meaning and diagnostics | [`reference/language.md`](reference/language.md) | [`guides/language.md`](guides/language.md), [`internals/compiler.md`](internals/compiler.md) |
 | CLI workflow | [`guides/command-line.md`](guides/command-line.md) | [`internals/tools.md`](internals/tools.md) |
+| Editors, language server and debugging | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | GHTML syntax | [`reference/ghtml.md`](reference/ghtml.md) | [`guides/web.md`](guides/web.md), [`internals/web.md`](internals/web.md) |
 | Web application workflow | [`guides/web.md`](guides/web.md) | [`internals/web.md`](internals/web.md) |

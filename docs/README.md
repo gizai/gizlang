@@ -25,7 +25,7 @@ Each lab is a complete walkthrough that you can run.
 
 | Your task | Guides |
 | --- | --- |
-| Write and develop native programs | [Language](guides/language.md), [command line and editors](guides/command-line.md), [packages](guides/packages.md) |
+| Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors and debugging](guides/editors.md), [packages](guides/packages.md) |
 | Build a web application | [GizWeb](guides/web.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md) |

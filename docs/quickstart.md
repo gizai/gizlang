@@ -116,7 +116,7 @@ The result of `giz build` is one native executable with no runtime to install.
 | --- | --- |
 | Upgrade | `npm install -g @gizai/cli@latest` |
 | Pin a project's version | `giz init` puts `"version"` in the `gizlang` section of `package.json`. `giz` then runs that version in the folder and below, and installs it on first use. `GIZ_VERSION=VERSION` selects a version for one command. |
-| Use an editor | `giz vscode` installs the Gizlang extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `giz lsp` as their language server ([command-line guide](guides/command-line.md#vs-code)). |
+| Use an editor | `giz vscode` installs the Gizlang extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `giz lsp` and `giz debug --dap` ([editors and debugging](guides/editors.md)). |
 | Uninstall | `npm uninstall -g @gizai/cli`, then remove `~/.giz`. |
 
 A version never changes after it is published. Each file of a release has a SHA-256 in an envelope signed with

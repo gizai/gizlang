@@ -170,12 +170,17 @@ A span names a request or a step of the program, and ties to it the tasks it spa
 processes it starts. When the program is not profiled, each call costs one test.
 
 ```gizlang
-import {begin, mark, counter} from "gizlang/profile";
+import {begin, counter} from "gizlang/profile";
 
-function handle(request: Request): Response {
+type Request = { body: string; };
+type Response = { status: i64; body: string; };
+
+function work(request: Request): Response { return { status: 200, body: request.body }; }
+
+export function handle(request: Request, waiting: i64): Response {
     const span = begin("checkout");
     const answer = work(request);
-    counter("queue depth", depth());
+    counter("queue depth", waiting);
     span.finish(answer.body.length, answer.status, 0);
     return answer;
 }
