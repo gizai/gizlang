@@ -92,6 +92,7 @@ int32_t gizlang_heap_can_destroy(Gizlang_Heap *); /* nonmutating same owner chec
  * value must be live in this heap. */
 int32_t gizlang_heap_allocate(Gizlang_Heap *,Gizlang_Context *,const Gizlang_HeapType *,const void *,Gizlang_Ref *);
 int32_t gizlang_heap_read(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapType *,const void **value,const Gizlang_HeapType **actual);
+int32_t gizlang_heap_field(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapType *,void *output,uint64_t offset,uint64_t size);
 /* The exact schema of an object (immutable metadata, borrowed). */
 int32_t gizlang_heap_type_of(Gizlang_Heap *,Gizlang_Ref,const Gizlang_HeapType **);
 /* VALUE replaces the object's value, as allocate takes it; the old value is
