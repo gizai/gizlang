@@ -48,6 +48,8 @@ fails with fault 11 on the thread that asks (the table below).
   loaded value copies only what it changes. A read of one field, `Memory.load(r).f` or a class
   instance's `obj.f`, copies only that field (`gizlang_services_ref_field`). Its temporary holds
   that field alone, and the drop at the end of the statement releases and clears only that field.
+  A read of one cell that needs no drop, `obj.f[i]`, releases the field at once, so a write to
+  `obj.f` in the same statement finds its buffer unshared and does not copy it.
 - A Ref lives only in the heap that made it. No boundary admits a Ref: thread closures and
   results, crossing channels and cells refuse one (`gizlang_value_transfer`). A Ref from another
   heap names nothing, because each heap starts its generations at its own seed.
