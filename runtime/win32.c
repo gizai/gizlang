@@ -663,6 +663,9 @@ int madvise(void *address, size_t length, int advice) {
 /* No memory file: the VM runs without its JIT on Windows (vm/cli.giz), and so makes no code memory. */
 int memfd_create(const char *name, unsigned flags) { (void)name; (void)flags; errno = ENOSYS; return -1; }
 int *__errno_location(void) { return _errno(); }
+/* No Linux system call: an SDK module's machine_syscall links here and fails, as Native.syscall does off Linux (the
+ * Wayland client of gizlang/window, which a Windows program carries but does not run). */
+long syscall(long number, ...) { (void)number; errno = ENOSYS; return -1; }
 /* A Linux ucontext_t's general registers as the VM's conservative scan reads them (vm/heap.giz: 23 words from offset
  * 40, rsp at 160): Win64's callee-saved registers, the caller's rsp, and zero in the rest. A leaf with no stack use. */
 __asm__(".globl getcontext\n"
