@@ -27,6 +27,7 @@
 #else
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -183,14 +184,16 @@ static int compile_unit(char *path, const char *hash, const char *source, size_t
     }
     return made;
 }
-/* `CLI function WORD` with SOURCE on its standard input: true when it exited with 0, its first output line in OUT. */
-static int run_cli(const char *cli, const char *word, const char *source, size_t length, int idle, char *out, size_t capacity) {
+/* `CLI function WORD` with SOURCE on its standard input: true when it exited with 0, its first output line in OUT. QUIET
+ * drops its errors: a probe of a program that may not be the CLI (GizOS's /bin/giz is its package manager) printed them. */
+static int run_cli(const char *cli, const char *word, const char *source, size_t length, int idle, int quiet, char *out, size_t capacity) {
     int input[2], output[2];
     if (pipe(input) != 0) return 0;
     if (pipe(output) != 0) { close(input[0]); close(input[1]); return 0; }
     posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, input[0], 0); posix_spawn_file_actions_adddup2(&actions, output[1], 1);
     posix_spawn_file_actions_addclose(&actions, input[1]); posix_spawn_file_actions_addclose(&actions, output[0]);
+    if (quiet) posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
     char *argv[] = { (char *)cli, "function", (char *)word, NULL };
     pid_t child;
     gizlang_inputs_spawn(cli, NULL, NULL);
@@ -270,7 +273,7 @@ static void find_sibling(void) {
     if (access(path, X_OK) != 0) return;
 #endif
     char key[128], symbol[160];
-    if (!run_cli(path, "--toolchain", "", 0, 0, key, sizeof key) || !key[0]) return;
+    if (!run_cli(path, "--toolchain", "", 0, 0, 1, key, sizeof key) || !key[0]) return;
     snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
     if (dlsym(RTLD_DEFAULT, symbol)) memcpy(sibling, path, sizeof path);
 }
@@ -285,7 +288,7 @@ static int compile_unit_timed(char *path, const char *hash, const char *source, 
     const char *cli = unit_cli();
     if (!cli) return 0;
     char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
-    return run_cli(cli, word, source, length, idle, path, FUNCTION_PATH_CAPACITY) && UNIT_ABSOLUTE(path);
+    return run_cli(cli, word, source, length, idle, 0, path, FUNCTION_PATH_CAPACITY) && UNIT_ABSOLUTE(path);
 }
 /* Collect mode (`giz build --warmup`, tools/cli/build.giz collectFunctions): a kernel source the program does
  * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
