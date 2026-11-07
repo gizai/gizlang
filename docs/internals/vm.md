@@ -269,6 +269,16 @@ the hole is full.
 
 A named property read whose map the feedback saw is two loads: the map compare and the slot.
 
+A web realm (`main.giz` `web`) compiles a function at its first call. The parser skips its body with a scan of the
+tokens that keeps its free names and directive (`jsparse.giz` `lazyBody`). The function's FuncInfo holds the span
+of the source and the free names (`FI_LAZY`), and `compile.giz` `compileLazy` parses and compiles it when it is
+first entered. A parenthesized function, `(function () {...})()`, is compiled at once. Nested lazy functions share
+one copy of the source. A body with `eval`, `with`, `super` or `new.target` is compiled at once. A syntax error in
+a skipped body is raised at the first call. A module's tokens and tree are freed before its body runs. On
+github.com, 10% of the largest bundle's tree is built. A pattern's automata are built only after its searches
+have scanned 4096 units (`gizlang/regex` `EsRegex.used`). Before that, its compiled code runs. Each set of
+automata is about 150 KB.
+
 FastAPI (`/bench` returning a small dict, the ASGI app called in process, 10000 calls after 3000): VM 45.3 us,
 CPython 3.15 27.1 us a call (a build host bench CPUs, 2026-10-20). A regex match (`re` over the native `_sre`) is 0.43 us
 on the VM and 0.12 us on CPython (a build host; the bridge took 1.25 us).
