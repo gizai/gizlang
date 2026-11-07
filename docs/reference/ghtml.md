@@ -54,7 +54,7 @@ form: a refusal is answered with status 422 and the reason in `<output role="ale
 
 | Kind | Name | Module |
 | --- | --- | --- |
-| Component | Capital first: `Card.ghtml` | `export type Props` from its `prop` lines, and `export function Card(_p: Props, children): Html` |
+| Component | Capital first: `Card.ghtml` | `export type Props` from its `prop` lines, and `export function Card(_p: Props, children: Html = empty()): Html`: `_p` only when it has `prop` lines, `children` only when it has a `<slot/>` : a `Card` without a slot is called `Card({ title: "x" })` |
 | Library | Only `<template fn>` at the top level, any name | One function for each template; `export` makes it public |
 | Route | Lower case, `[` or `_` first: `index.ghtml`, `[slug].ghtml`, `_layout.ghtml` | `export function page(_p, children): Html` and `export const style`; see §7 |
 | Endpoint | A `.giz` file, lower case or `[` first: `api/notes.giz`, `api/[id].giz` | `export function handle(props: Pages.Props): Http.Response`: every method of its address; a write is one transaction |
