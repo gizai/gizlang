@@ -66,7 +66,7 @@ Every view starts with two lines and the warnings that apply:
 
 ```text
 62 samples, 75.6 CPU ms over 70.8 ms of wall time; 2 waits, 101.5 ms off the CPU
-quality: 2 processes; samples cover 76.5 of 78.2 CPU ms (97%); the sampler took 4.6 ms (5% of the CPU)
+quality: 2 processes; samples cover 69.3 of 70.8 CPU ms (97%); 8.8 ms ran before it started (a shell launcher before its exec); the sampler took 4.1 ms (4% of the CPU)
 ```
 
 A warning names each loss the reader can see: a process killed before its end record, a file cut short, samples that
@@ -217,8 +217,10 @@ Most past gains came from a few habits. The mechanisms are documented in
   set `GIZLANG_PROFILE` ([Settings](../reference/settings.md)).
 - Programs that are not Gizlang write no profile: their time is the `child process` wait of their caller.
 - A wait shorter than 10 ms counts as neither CPU nor wait.
-- A thread is sampled from the first 1 ms of its life: a thread that lives less is not sampled, and the quality line
-  shows the CPU it took as not covered.
+- A thread is sampled from the first 1 ms of its life, and a process from the start of its runtime. A thread's CPU
+  clock runs on through an exec, so the quality line gives the CPU before the recorder started apart: the program the
+  process was before (a shell launcher that ends by exec) and its start. A thread that lives less than 1 ms is CPU the
+  samples do not cover.
 - Owners need Linux 5.17 or later (named anonymous memory). On an older kernel, all anonymous memory is `malloc`.
 - For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
