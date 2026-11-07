@@ -1537,7 +1537,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     /* uv_spawn initializes its handle even when exec fails. */
     runtime->handles++;runtime->pending++;
     if(error){*out=process;process->result=(Gizlang_IOResult){error,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);return error;}
-    *pid=process->handle.pid;*out=process;
+    *pid=process->handle.pid;*out=process;gizlang_profile_child_started(process->handle.pid);
     /* A detached child is not waited for: its handle closes now, so its Child ends with status 0 and nothing kills it. */
     if(detached){process->result=(Gizlang_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
     return 0;
