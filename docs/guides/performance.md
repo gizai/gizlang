@@ -27,6 +27,7 @@ giz profile -- giz check main.giz              # run a command, then report its 
 giz profile --memory -- ./server --port 8080   # where its memory went
 giz profile --phases -- ./gizbrowser URL       # its time and memory by the phases it marked
 giz profile --until listening -- ./server      # a server's start, up to its ready line
+giz profile --repeat 8 -- ./gizbrowser URL     # 8 runs; the report is of the slowest
 ```
 
 `giz profile -- PROGRAM` runs the program with every process it starts recorded (`GIZLANG_PROFILE=DIR/%p`): a test
@@ -71,6 +72,14 @@ What a run records:
 
 `--top N` sets the rows of each table (40). `--jit-trace FILE` names the code of the VM's JIT from the VM's
 `--jit-trace` output.
+
+A run that is slow only now and then, such as a request that stalls, is caught with `--repeat N`: the program runs N
+times, each into `DIR/runK`, and the report is of the slowest. Every report also lists each wait of a second or more by
+itself, with its start, its thread and the functions that waited: one long stall does not hide in a total of short ones.
+
+When 2% or more of the samples have a stack that ends in a function that other stacks show a caller of, the report
+starts with a warning that names those functions. Such a stack was cut where a function keeps no frame pointer, and its
+time is missing under its callers.
 
 ## Phases
 
