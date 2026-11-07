@@ -47,6 +47,8 @@ What a run records:
   clang shows here.
 - **Page faults.** Each sample carries the pages its thread touched first since its previous sample. Memory grows by
   such faults, so they say which code made the memory grow.
+- **Heap.** A malloc block in every 512 KiB given, with the stack that asked for it, and its free. The C library calls
+  the sampler (`runtime/libc/memory.giz`), so the blocks of the VM and of C code count by the code that made them.
 - **Memory.** The process's resident bytes every 10 ms, and its owners (below) when it grew by a quarter, at each phase
   and at exit.
 - **Phases.** The parts of the run the program names (below).
@@ -61,6 +63,7 @@ What a run records:
 | `--phases` | Each phase: its start, wall ms, CPU ms, the MB its threads faulted in, and its resident MB from start to most. |
 | `--memory` | Resident MB over time with the phases, the owners at the most, then the functions that faulted the memory in. |
 | `--faults` | The functions by the MB they faulted in, as the CPU tables are by ms. |
+| `--heap` | The functions by the malloc MB they held when the process held the most (the sampled blocks). |
 | `--focus NAME` | Only the stacks that hold a function whose name contains NAME, with its callers and callees. |
 | `--phase NAME` | Only the phases named NAME. It combines with every view. |
 | `--baseline DIR` | Each function before (DIR) and now, largest change first. It uses the same measure and phase. |
@@ -111,6 +114,7 @@ Three questions, three answers:
   `Memory.census(top)` (`gizlang/memory`) splits the runtime's part further: its heap objects by type and its blocks by
   size class. A fault at the memory limit prints it.
 - **Who made it grow?** `--faults`, and the end of `--memory`, rank the functions by the memory they touched first.
+- **Who holds the `malloc` part?** `--heap` ranks the code that asked for the blocks held at the most.
 
 To find a program's real working set, lower its limit until it fails: `GIZLANG_MEMORY_LIMIT=150000000 PROGRAM`. Under a
 limit, the allocator gives back what it keeps before it refuses. A run that passes at a limit far below its usual peak
