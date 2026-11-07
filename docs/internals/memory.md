@@ -45,7 +45,9 @@ fails with fault 11 on the thread that asks (the table below).
 - A buffer has one count. A heap object holds its value's buffers as one more owner. A load gives
   the caller one more owner (`gizlang_services_ref_load`: one copy of the fixed bytes, no
   buffer copy). A store gives the object the new value and drops the old one. A write to a
-  loaded value copies only what it changes.
+  loaded value copies only what it changes. A read of one field, `Memory.load(r).f` or a class
+  instance's `obj.f`, copies only that field (`gizlang_services_ref_field`). Its temporary holds
+  that field alone, and the drop at the end of the statement releases and clears only that field.
 - A Ref lives only in the heap that made it. No boundary admits a Ref: thread closures and
   results, crossing channels and cells refuse one (`gizlang_value_transfer`). A Ref from another
   heap names nothing, because each heap starts its generations at its own seed.

@@ -105,6 +105,7 @@ void gizlang_memory_object(int32_t *status,Gizlang_Context *,int64_t address,int
 void gizlang_memory_json(int32_t *status,Gizlang_Context *,int64_t address,int64_t length,Gizlang_OwnedSlice *out);
 int32_t gizlang_services_ref_put(Gizlang_Context *,const Gizlang_HeapType *,const void *value,Gizlang_Ref *out);
 int32_t gizlang_services_ref_copy(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
+int32_t gizlang_services_ref_field(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t offset,uint64_t size);
 int32_t gizlang_services_ref_swap(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,const void *value,void *old);
 /* Physical identity within one World, not value equality. Both handles are
  * validated even when numerically equal. No allocation or collection. */
