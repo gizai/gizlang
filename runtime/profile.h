@@ -36,7 +36,9 @@ enum {
      * freed, a thread's CPU when its timer started, /proc/self/io, /proc/diskstats lines that changed, the pages
      * on each NUMA node (with the mappings: text "N0=PAGES N1=PAGES"), and the end. */
     PROFILE_WAIT = 32, PROFILE_SCHED = 33, PROFILE_MEMORY = 34, PROFILE_MAPPINGS = 35, PROFILE_HEAP_GIVEN = 36,
-    PROFILE_HEAP_FREED = 37, PROFILE_TIMER = 38, PROFILE_PROC_IO = 39, PROFILE_DISK = 40, PROFILE_NUMA = 41, PROFILE_END = 48
+    PROFILE_HEAP_FREED = 37, PROFILE_TIMER = 38, PROFILE_PROC_IO = 39, PROFILE_DISK = 40, PROFILE_NUMA = 41, PROFILE_END = 48,
+    /* A guest's function (gizvm), which samples name by its info (a); text: its name, file and line. */
+    PROFILE_GUEST = 42
 };
 /* Why a task's run ended (PROFILE_TASK_RUN a): it yielded, parked (resource names what for), or finished. */
 enum { PROFILE_RAN_YIELD = 1, PROFILE_RAN_PARK = 2, PROFILE_RAN_DONE = 3 };

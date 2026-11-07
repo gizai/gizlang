@@ -54,7 +54,10 @@ What a run records:
   checks the timers at its tick, so `CONFIG_HZ=250` gives at most 250). A sample stands for the CPU its thread used
   since the previous one, so the tables add up to the CPU time of the run. Each sample carries its thread's task and
   span, its page faults and context switches, and its cycles, instructions, cache misses and branch misses when the
-  kernel allows them (`perf_event_paranoid` 2 or less). A parked thread costs nothing.
+  kernel allows them (`perf_event_paranoid` 2 or less). A parked thread costs nothing. A thread that runs the VM
+  (gizvm: JavaScript, Python) has its guest frames too: each function shows as `vm NAME (FILE)` in the stack, where
+  the interpreter runs it, or outermost when compiled guest code cut the native stack. `flame --focus "vm "` and
+  `top --sort inclusive --focus "vm "` rank them.
 - **Tasks.** The scheduler records each task's spawn (with its site), each run on a thread and why it stopped (it
   yielded, parked for I/O, a join, a sleep, a channel or a thread, or ended), each wake and what woke it: the I/O
   operation whose completion woke it, or the task. Parallel work on pool threads counts as its caller's task.
