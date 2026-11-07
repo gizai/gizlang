@@ -667,7 +667,9 @@ static void forget(Gizlang_Scheduler *scheduler, Gizlang_Task *child) {
     forget_children(scheduler, child);
     if (child->drop) child->drop(scheduler->context, child->box, !child->started ? GIZLANG_TASK_DROP_CLOSURE : child->fault == 0 && !child->taken ? GIZLANG_TASK_DROP_RESULT : GIZLANG_TASK_DROP_EMPTY);
     gizlang_heap_release_hold(&child->closure_hold); gizlang_heap_release_hold(&child->result_hold);
-    free(child->report);
+    /* A fault nobody joined is printed, as a thread's is (thread_at_end): freed unread, it vanished, and a fault in a
+     * background task was found only by counters. A join moves the report away first. */
+    if (child->report) { fflush(stdout); fputs(child->report, stderr); free(child->report); }
     if (child->box) gizlang_buffer_free(scheduler->context, child->box);
     release_slot(scheduler, child);
     /* A record retired right after it finished can still be the zombie whose

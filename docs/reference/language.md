@@ -169,6 +169,9 @@ thrown ([TypeScript](typescript.md)).
 A `mut` parameter (`function add(v: mut Vec<i64>, x: i64)`, `self: mut Bag`) is a `let`
 local of the caller, or a field or cell of one (`add(o.items, 1)`). The function changes it
 in place. For example, `add(v, 1)` makes `v` longer without a copy.
+A field of a class instance (`add(this.items, 1)`) is lent for the call: the instance gives
+its record, the function changes the field, and the record goes back. The instance is busy
+meanwhile, so the other arguments are read before the call.
 
 The compiler applies these alias rules:
 
@@ -562,7 +565,10 @@ function describe(n: i64): string {
 - `throw e;` in a function that throws makes the call fail with `e`. In a `try` block it leaves the block.
 - `try { ... } catch (e) { ... }` runs the handler when a call that throws, or a `throw`, fails in the block. `e` is
   the failure; its type is that of the first failure of the block, or the one written (`catch (e: string)`), and
-  every other failure of the block has it (`E_TYPE`). `break` and `continue` in the block leave the loop around it.
+  every other failure of the block has it (`E_TYPE`). A block whose calls throw several types takes them all with
+  `catch (e: Error)`: each failure is an `Error` by its `toError()` (gizlang/core `Failure`; a method of another
+  module is exported), else with its text as the message. `catch { }`, which names no failure, takes any type.
+  `break` and `continue` in the block leave the loop around it.
 - `try { ... } finally { ... }` (also after `catch`) runs the `finally` block when the statement ends: after the block
   or the handler, on `return`, `break` and `continue` that leave the statement, and before a failure goes on to the
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
@@ -573,7 +579,9 @@ function describe(n: i64): string {
 - `return v;` in a function that throws returns `v` as the `ok` case of its `Result`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
-  (`gizlang: R004 thrown odd 7`).
+  (`gizlang: R004 thrown odd 7`), or a record with a `code: i64` field (an `IoError`), by its type, code and system
+  text (`IoError code -2: No such file or directory`), or another type by its name (`thrown a Refused`). `x!` of an
+  absent Option says `thrown the Option is none (x!)`.
 - `main` does not throw, even when it is written `: void throws E`: what it throws ends the program with that fault
   and exit status 1, as an uncaught throw ends a TypeScript program.
 - A call that throws is the `Result` itself where a `Result` is expected:
