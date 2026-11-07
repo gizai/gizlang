@@ -77,13 +77,16 @@ What a run records:
   kernel's wchan each 10 ms. A task's waits are exact (above). Each running thread's run-queue delay comes from its
   schedstat.
 - **Children.** Each process the program started and reaped: its program, arguments, run time and exit.
-- **Memory.** The resident bytes every 10 ms; the owners of the memory (below) and the pages on each NUMA node
-  (`numa_maps`) when it grew by a quarter and 64 MiB, at each phase and at exit; the pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
+- **Memory.** The resident bytes every 10 ms; the owners of the memory (below), and with more than one NUMA node the
+  pages on each (`numa_maps`), when it grew by a quarter and 64 MiB, at each phase and at exit. Such a reading walks the
+  page tables and holds the lock the program's `mmap` waits for, so it comes no sooner than 100 times its own cost after
+  the last one. The pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
   and a malloc block per 512 KiB given on average with its stack and its free, so the sums are unbiased.
 - **Quality.** At exit each process records its CPU time, the recorder's own (its sampler thread, its signal handler and
   its events), what was lost or cut, its exit status, and the cores `Task.cores()` gave it beside those its affinity and
-  quota allow and the machine has. Each file a process runs code from is kept in `DIR/files`, so a program deleted or
-  rebuilt after the run is still named.
+  quota allow and the machine has. Each file a process runs code from is kept once in `GIZLANG_PROFILE_FILES` (relative
+  to the profile's folder; `files` by default, a session's `files` for all its runs), so a program deleted or rebuilt
+  after the run is still named.
 
 The recorder's cost is measured on each thread's CPU clock and reported in `quality.overheadPpm`. On 16 CPUs, with the
 same work split over 1 to 256 threads, the CPU with and without recording differed by less than the runs did (5%); 1000
