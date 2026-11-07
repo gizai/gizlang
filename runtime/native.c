@@ -34,6 +34,21 @@ static char *terminated(const void *address, int64_t length, char *small, size_t
     memcpy(text, address, (size_t)length); text[length] = 0;
     return text;
 }
+/* Why the last gizlang_native_open or gizlang_native_symbol of this thread failed, as the loader said (dlerror): the
+ * loader's reason (a missing file, a refused TLS alignment) was lost, and finding it took a rebuild with a print. */
+static _Thread_local char native_failure[512];
+static void native_failed(const char *what) {
+    const char *said = dlerror(); if (!said) said = what;
+    size_t length = strlen(said); if (length >= sizeof native_failure) length = sizeof native_failure - 1;
+    memcpy(native_failure, said, length); native_failure[length] = 0;
+}
+void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
+    size_t length = strlen(native_failure);
+    void *data = gizlang_buffer_allocate(ctx, (uint64_t)length);
+    if (!data && length) { *status = GIZLANG_FAULT_MEMORY; *out = (Gizlang_OwnedSlice){0, 0}; return; }
+    memcpy(data, native_failure, length);
+    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
+}
 /* A library by path (as dlopen finds it), or 0 when it is not there. */
 int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length) {
     (void)status; (void)ctx;
@@ -41,6 +56,7 @@ int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t addre
     if (!path) return 0;
     if (length) gizlang_inputs_library(path);
     void *library = dlopen(length ? path : NULL, RTLD_NOW | RTLD_LOCAL);
+    if (!library) native_failed("the library does not load");
     if (path != small) free(path);
     return (int64_t)(uintptr_t)library;
 }
@@ -51,6 +67,7 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
     char small[256]; char *name = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
     if (!name) return 0;
     void *symbol = dlsym((void *)(uintptr_t)library, name);
+    if (!symbol) native_failed("the symbol is not there");
     if (name != small) free(name);
     return (int64_t)(uintptr_t)symbol;
 }
