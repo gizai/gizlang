@@ -1,7 +1,7 @@
 # gizhw
 
 Hardware for Gizlang: the machine (CPU, caches, memory nodes), devices and their readings, GPUs and GPU kernels,
-NPUs, cameras, audio, video codecs, V4L2, ALSA, DRM, TPM and RDMA.
+NPUs, input, video codecs, DRM, TPM and RDMA. Sound and cameras are the SDK's (`gizlang/audio`, `gizlang/camera`).
 
 ```ts
 import * as Gpu from "gizhw/gpu";
