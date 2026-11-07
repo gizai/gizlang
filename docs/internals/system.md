@@ -828,10 +828,13 @@ function base(sys: System, path: string): string throws string {
   by `moduleResolve` in `gizvm/host` (a page's import map); `moduleSource` gives their source,
   and `importUrl` runs one. `script` (gizvm) runs a classic
   script from a host function, as a page runs one it inserts. GizBrowser
-  (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it.
-- `Vm.nextWeb(sys)` opens a new Web realm for the next document. The last one's state stops, and
-  its heap memory goes back to the system. Nothing of one page reaches the next. Each realm takes
-  the next free heap slot. `tests/browser/view.test.giz` covers it.
+  (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it. A `giz://NAME` module URL
+  resolves as an http(s) one: it is a GizBrowser app's own site.
+- `Vm.newWeb(sys)` opens a Web realm for a new document, beside the documents that live (the
+  tabs of a window, an app's bar). Each takes the next free heap slot, so nothing of one document
+  reaches another. `Realm.close()` ends one: its state stops and its heap memory goes back to the
+  system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
+  page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
 
 ### Import limits
 
