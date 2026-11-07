@@ -650,8 +650,11 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t of
     return at;
 }
 /* MADV_DONTNEED: the pages go back to the system and read as zero after. In a deferred range they are decommitted
- * (the next touch commits zero pages); elsewhere they are decommitted and committed again. */
+ * (the next touch commits zero pages); elsewhere they are decommitted and committed again. Memory not reserved fails
+ * with ENOMEM, as on Linux: the VM finds a free heap slot so (vm/heap.giz slotTaken), and a 0 here took every slot. */
 int madvise(void *address, size_t length, int advice) {
+    MEMORY_BASIC_INFORMATION region;
+    if (!VirtualQuery(address, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
     if (advice != LINUX_MADV_DONTNEED) return 0;
     uintptr_t at = (uintptr_t)address;
     for (LONG i = 0; i < lazy_count; i++) {
