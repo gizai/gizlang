@@ -70,9 +70,10 @@ What a run records:
   bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
 - **GPU.** Each kernel, graph replay and copy of `gizhw/gpu`, timed on the GPU between two events that are read back
   without a sync, so the program runs as fast as without; their CPU submit, their mapping onto the CPU's clock with its
-  error, the device memory, each device buffer with the stack that asked for it and when it was dropped, and each time
-  the CPU waited for the GPU. A graph replay is one record; with
-  `GIZLANG_PROFILE_GPU=kernels`, `Gpu.profiling` is on, and a program that records only when it is off (gizai's
+  error, the device memory, each device buffer with the stack that asked for it and when it was dropped, each time the
+  CPU waited for the GPU, and the work a launch declares (`Gpu.work`: its operations and bytes moved), which gives each
+  kernel's TOP/s and GB/s to set beside the device's peaks (attention and matrix products declare theirs). A graph
+  replay is one record; with `GIZLANG_PROFILE_GPU=kernels`, `Gpu.profiling` is on, and a program that records only when it is off (gizai's
   engine) runs its kernels one by one, each timed (slower: for where the time goes, not for how fast).
 - **Spans.** Code names its requests and steps with `gizlang/profile` (below). An HTTP server makes a span of each
   request and joins the caller's span from its `traceparent`; an HTTP client sends its running span. GizDB makes a span
@@ -126,7 +127,7 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | `flame S` | Folded stacks with their weight (`report S --flame` draws them as text). |
 | `io S` | Each kind of I/O operation (file read, fdatasync, ...; by the kernel's ring or the pool apart), the time pool operations waited for a pool thread, each process's bytes and the share the page cache served, and each device's busy share and queue. |
 | `net S` | Each socket operation, TLS handshake and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
-| `gpu S` | The kernels, graph replays and copies by name, the kernels and replays by the span that submitted them (`llm decode`, `llm prefill`, a request), the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most and the clock mapping's error. |
+| `gpu S` | The kernels, graph replays and copies by name, the kernels and replays by the span that submitted them (`llm decode`, `llm prefill`, a request), the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most, the clock mapping's error, and each kernel's rates (`rates`: TOP/s and GB/s of the work its launches declared). |
 | `memory S` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, how long freed blocks lived by function, and the device buffers held at their most by stack. |
 | `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O in flight, GPU busy, resident bytes and the hottest function. |
 | `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, each side's median, p95 and p99, the runs far from the rest (beyond 3.5 median absolute deviations, with the command that reads them), and each function's change. With three runs or more a side, the first is a cold start and is compared apart. With one run a side, the interval is the sampling noise alone, and says so. |
