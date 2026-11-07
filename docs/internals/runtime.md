@@ -32,10 +32,9 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `text.c` | Console output (with the console grant of the call). |
 | `base64.c` | Base64. It is freestanding: the native and the Wasm runtime both link it. Refer to [Base64 in C](#base64-in-c). |
 | `isolate.c` | A process spawned `isolated` confines itself at start: namespaces, its folder as root, no capabilities, seccomp, no new machine code. |
-| `uring.c` | The C part of `System.ring`: one io_uring of 128-byte entries that carries `URING_CMD`, and the read-only map of a descriptor area (`System.mapShared`). It is the only io_uring of the runtime. Refer to [SYSTEM](system.md#rings). |
 | `levels.c` | `gizlang_cpu_level`: the x86-64 level (baseline, v3 or v4) that the vector functions of a program run at (`tools/cli/levels.giz` gives each one a copy for each level). It reads the CPU once, or the level that `GIZLANG_CPU` names, and stops a program with a wrong `GIZLANG_CPU` before `main`. |
 | `machine.c` | `gizlang/machine`, the one owner of the host's CPU facts: the instruction-set features, capped at the `levels.c` level (no AVX-512 under `GIZLANG_CPU=v3`), the CPUs of the process's affinity, each cache instance and the CPUs that share it, and the memory nodes. It reads them once a process (sysfs on Linux, sysctl on macOS). |
-| `package.json`, `runtime.giz`, `atomic.giz` | The runtime's Gizlang half: each module exports runtime functions by their C names, in the convention of the C files (the status word and the context first). The compiler builds the package as one freestanding object, which every native program links beside the C files. `atomic.giz` is `gizlang/task` `Atomic`: a cell of 8 bytes is its own handle, and each operation is one instruction with no branch on the order. |
+| `package.json`, `runtime.giz`, `atomic.giz`, `uring.giz` | The runtime's Gizlang half: each module exports runtime functions by their C names, in the convention of the C files (the status word and the context first). The compiler builds the package as one freestanding object for each target (`--emit-runtime-package CPU-OS`), its machine operations lowered for that CPU and system: `machine_os()` is a constant, so the code of another system folds away. Every native program links it beside the C files. `atomic.giz` is `gizlang/task` `Atomic`: a cell of 8 bytes is its own handle, and each operation is one instruction with no branch on the order. `uring.giz` holds the io_uring rings: `System.ring` (128-byte entries for `URING_CMD`), the file ring of each event loop, the batch ring of each thread (`readMany`), and `System.mapShared`. Refer to [SYSTEM](system.md#rings). |
 | `glibc235.c` | Linked into every program, so that it runs on glibc 2.35 and later. It gives the `__isoc23_*` functions that glibc 2.38 headers call under `_GNU_SOURCE`. It is compiled without `_GNU_SOURCE`, so it calls the older functions. `tests/tools/levels` checks that no symbol is newer than 2.35.  On Windows it holds the thread's marked bytes instead (a DLL cannot share a thread-local variable). |
 | `win32.c` | Windows only (empty elsewhere): the POSIX file, directory, descriptor and process calls that `win32.h` declares, on Win32 handles, so the other files keep one code path. Refer to [Windows](#windows). |
 | `format.c` | Value text, and UTF-8 validation of the C strings that native calls return. It uses memory only, so Wasm shares it. `string(bytes)` validation and byte search are Gizlang SIMD (`utf8Valid` in `sdk/core/runtime.giz`, `bytes.indexOf` and `indexOfAny` in `sdk/core/text.giz`). |
@@ -240,7 +239,7 @@ Verification:
 
 - A write is durable only after `Stream.sync` returns. `Stream.sync` runs fdatasync.
 - Each event loop sends its reads, writes and fdatasyncs to its own io_uring, made on the first
-  call (`runtime/uring.c`). A program that only reads and writes files starts no pool thread.
+  call (`runtime/uring.giz`). A program that only reads and writes files starts no pool thread.
 - Other blocking calls (truncate, syncfs, DNS names, work) and every file call on a kernel
   without io_uring share the process's own pool (`runtime/io.c`). It starts a thread only when a
   call finds none idle, up to 64 (4 where the cgroup allows fewer than 1024 tasks), and a thread
@@ -251,7 +250,7 @@ Verification:
   the entries of its directories, in one syncfs on the thread pool (sync where there is no
   syncfs). It needs write authority. Use it for many files: 950 kept blobs took 3 s of fsyncs
   4 at a time on a 24-core host.
-- `readAt`, `writeAt` and `truncate` address a file by offset. `readMany` reads many offsets in one io_uring batch (runtime/uring.c).
+- `readAt`, `writeAt` and `truncate` address a file by offset. `readMany` reads many offsets in one io_uring batch (runtime/uring.giz).
 
 ### Teardown never guesses
 
