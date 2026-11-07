@@ -133,7 +133,8 @@ Strict global identifier stores check binding existence before writing, in the i
   An element access `o[k]` whose key is one atom or symbol that is no index (Node's `this[kHeaders]`) has a keyed
   cache: a raw record of that key and a property cache, which compiled code guards on the key and embeds like
   `o.k`. A second key makes the site generic. Each collection marks the maps, holders and keys of the feedback
-  words, the polymorphic records and the keyed records.
+  words, the polymorphic records and the keyed records. A function gets its feedback words at its first run
+  (`bytecode.giz` `feedback`): most functions of a page's scripts never run.
   A read cache also holds a getter (the interpreter and the helper call it on the receiver) and an absent key
   (`IC_ABSENT`: each object of the chain is made a prototype, so a key added to one moves the epoch; compiled code
   gives undefined after the map and epoch guards). A string's methods are cached on the map all strings share. An
