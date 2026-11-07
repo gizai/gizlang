@@ -1162,6 +1162,31 @@ Before you read or write, `format(delimiter: u64, quote: u64): bool` selects dif
 that are not CR or LF. The defaults are comma and double quote. An invalid or late
 configuration stops the reader or writer. `error()` reports it.
 
+### `gizlang/jinja`
+
+Jinja templates, as Jinja2 renders them. `parse(source, blocks)` reads a template (`blocks`: trim_blocks and
+lstrip_blocks, as Hugging Face renders chat templates); `render(template, names, values)` writes it with those
+variables. `fromJson` turns a JSON value into a `Value` (an object into a dict that keeps its key order); `str`,
+`integer`, `boolean`, `list`, `dict` and `none` make others.
+
+- Statements: `if`/`elif`/`else`, `for` (with unpacking, a filter `if`, `else`, `loop.*` and `break`/`continue`),
+  `set` (also of a namespace's attribute, and a block set), `macro`, `raw`, `generation`, and `-`/`+` whitespace
+  control.
+- Expressions: literals, `[...]`, `{...}`, `( , )`, attributes, items, slices (`xs[::-1]`), calls with keywords,
+  `if`/`else`, `and`/`or`/`not`, `in`, comparisons, `~`, arithmetic as Python's.
+- Filters: `trim`, `tojson` (Python's `json.dumps` spacing; `indent`), `length`, `default`, `items`, `string`, `safe`,
+  `join`, `list`, `first`, `last`, `reverse`, `upper`, `lower`, `capitalize`, `title`, `replace`, `int`, `float`,
+  `abs`, `escape`, `map`, `select`, `reject`, `selectattr`, `rejectattr`, `unique`, `sum`, `indent`, `dictsort`,
+  `wordcount`.
+- Tests: `defined`, `undefined`, `none`, `string`, `number`, `integer`, `float`, `boolean`, `true`, `false`,
+  `mapping`, `iterable`, `sequence`, `callable`, `odd`, `even`, `divisibleby`, `eq`, `ne`, `lt`, `gt`, `le`, `ge`,
+  `in`, `lower`, `upper`.
+- Methods of strings (`strip`, `split`, `startswith`, `endswith`, `replace`, `upper`, `lower`, `find`, `count`, `join`,
+  ...) and dicts (`items`, `keys`, `values`, `get`). Globals: `namespace`, `dict`, `range`, `raise_exception` (the
+  render throws its message).
+- Values print as Python prints them (`True`, `None`, `['a', 1]`). Template inheritance (`extends`, `include`,
+  `import`) and autoescape are not supported.
+
 ### `gizlang/erasure`
 
 Erasure codes over GF(2^8) (polynomial 0x11D). A `Code` has `data` data pieces and a parity piece for each
