@@ -396,6 +396,7 @@ static void release_stack(Gizlang_Task *task) {
  * stack is cut from a run of neighbours that starts 1 MiB into a 2 MiB window: a stack's top page and the next one's
  * guard share a table, one a task. Runs grow from 4 stacks to 64; freeing one stack unmaps only its part. Elsewhere
  * each stack is its own mapping: Windows' munmap releases a whole allocation. */
+void gizlang_profile_name(const void *at, uint64_t size, const char *name);
 static void *stack_cut(Gizlang_Scheduler *scheduler, size_t size) {
 #if defined(__linux__)
     enum { WINDOW = 2u << 20 };
@@ -415,6 +416,7 @@ static void *stack_cut(Gizlang_Scheduler *scheduler, size_t size) {
         }
         /* A huge page under a stack's top would cost 2 MiB a task where MAP_STACK does not already refuse them. */
         madvise(start, bytes, MADV_NOHUGEPAGE);
+        gizlang_profile_name(start, bytes, "task stacks");
         scheduler->arena = start; scheduler->arena_size = size; scheduler->arena_left = count; scheduler->arena_run = count;
     }
     char *stack = scheduler->arena; scheduler->arena += size; scheduler->arena_left--;

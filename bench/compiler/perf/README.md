@@ -35,4 +35,4 @@ stay. Bun is the floor (`bench/compiler/perf/run.giz`).
     But it measured Sort::Self -3.3% against BWTEncode +2.5% (register allocation in the merge
     of the sort).
   - A `nsw` step measured Sieve +9%.
-  - Neither shipped. [Benchmarks](../../../docs/operations/benchmarks.md) contains the rules that we learned.
+  - Neither shipped. [Performance](../../../docs/guides/performance.md) contains the rules that we learned.

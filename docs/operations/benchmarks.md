@@ -1,5 +1,5 @@
 ---
-description: Published measurements of Gizlang, GizWeb, GizDB and its AI inference against widely used tools, how to reproduce each one, and how to measure a change.
+description: Published measurements of Gizlang, GizWeb, GizDB and its AI inference against widely used tools, and how to reproduce each one.
 ---
 # Benchmarks
 
@@ -193,72 +193,8 @@ folder, under `share/gizlang/bench`.
 
 ## Measuring a change
 
-Pick the cheapest measure that answers the question. Make one change at a time, and revert a change that does not
-move the measure.
-
-- **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
-  subtract, so that start-up is not spread over the work. For HTTP: `bin/giz bench/web/http/run.giz instructions PORT
-  COMMAND...`.
-- **CPU time** per unit of work comes from `/proc/PID/stat` of one pinned worker.
-- **Wall-clock rates** confirm the other two. Alternate both sides in the same period on pinned, separate CPUs, take
-  the best of several runs, and make sure the load generator is not the bottleneck.
-- **System calls**: `strace -c`.
-
-### Profile by owner
-
-Every Gizlang executable, the compiler included, samples itself when `GIZLANG_PROFILE` names a file. No perf and no
-special build are needed. `tools/perf/profile.giz` runs a command with sampling on in every process it starts, and
-reads them as one profile:
-
-```sh
-bin/giz tools/perf/profile.giz -- bin/giz check desk/data.giz          # run, then report
-bin/giz tools/perf/profile.giz --focus resultUses DIR                  # one function's callers and callees
-bin/giz tools/perf/profile.giz --baseline BEFORE AFTER                 # the largest changes first
-bin/giz tools/perf/profile.giz --wall DIR                              # wall time, waits included
-bin/giz tools/perf/profile.giz --timeline 20 DIR                       # busy and waiting threads, 20 ms buckets
-bin/giz tools/perf/profile.giz --folded STACKS DIR                     # for speedscope or flamegraph.pl
-bin/giz tools/perf/profile.giz --until listening -- bin/giz desk/main.giz  # a server, stopped at its ready line
-```
-
-The sampler visits each thread about 1000 times a second, at about 5% overhead. A running thread is charged the CPU it
-used since its last sample. A blocked thread is charged as a wait, with what it waits for (a child process, a lock, a
-pipe, the disk, a socket, a CPU) and where. Stacks come from frame pointers. The profiler does not see inside
-programs that are not Gizlang (their time is the `child process` wait of the caller), cannot attach to a running
-process, and shows no kernel stacks. For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the
-addresses in a `perf report`. For VM JIT code, pass the VM's `--jit-trace` output with `--jit-trace`.
-
-### A release build for an A/B
-
-Compare release builds, not debug builds. `bin/giz build --release` builds one program at -O2 in minutes and reuses
-the cached units. A database also needs its kernels. Without them every query runs on the interpreter.
-`--warmup` runs a warm-up against the server and links the kernels it uses:
-
-```sh
-bin/giz build --release --warmup "bin/giz bench/db/engine/warm.giz 47610" db/pg/main.giz -o build/gizdb-ab \
-    -- serve --port 47610 --bind 127.0.0.1 --dir build/warm-db
-```
-
-Build the base and the change in the same checkout, each with its own `-o`. Before comparing, check that
-`pg_stat_gizdb` reports `kernel_units_linked` above 0 and no `kernel_misses` during the measured queries. Set
-`GIZLANG_CLI` to `bin/giz` while the server runs, so that a query shape the warm-up missed is compiled instead of
-interpreted.
-
-## Principles
-
-Most past gains came from a few habits. The mechanisms are documented in
-[Generated code](../internals/compiler.md#generated-code) and [Hot paths](../internals/runtime.md#hot-paths).
-
-- **Measure the owner.** Fix the function with the largest cost first, and keep a change only when the number moves.
-  An `nsw` hint that LLVM had already inferred changed nothing, and it was reverted.
-- **Copy once.** Parse in place, keep positions, and make an owned value only for what the caller receives.
-- **Pay for the common case only.** A fast path stays when its hit rate is measured and a test asserts the hit.
-- **Size work to the input.** A per-call table as large as the format's maximum made DEFLATE ten times slower on a
-  2 KB response.
-- **Stay typed on hot paths.** Writing a typed record field by field was 6.4 times faster than building and walking a
-  generic JSON tree.
-- **Share what threads compute.** When `--timeline` shows the same function on many threads at once, compute it once.
-- **State the cost.** A library function on a hot path documents what it allocates and copies, and the commit of an
-  optimization includes its measurement.
+How to find where a program's time and memory go (`giz profile`), how to compare a change (instructions, CPU time,
+release builds) and the rules that past gains came from are in [Measure and improve performance](../guides/performance.md).
 
 ## Rules for `bench/`
 
