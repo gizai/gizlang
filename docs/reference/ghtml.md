@@ -296,6 +296,7 @@ and comes before `listen`:
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
+| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own window reaches it there and no other program sees a port (`gizapps/window`) |
 
 `app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
 
