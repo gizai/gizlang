@@ -15,6 +15,7 @@
  * here (gizlang_tls_identity). */
 #include "stream.h"
 #include "runtime.h"
+#include "profile.h"
 #ifdef _WIN32
 #include "win32.h"
 #include <stdatomic.h>
@@ -392,8 +393,10 @@ static int64_t darwin_judge(int32_t *status, Gizlang_Context *context, Engine *e
 }
 #endif
 /* Runs the handshake of ENGINE over HANDLE and installs the layer: 0 or a negative code. A lazy server's handshake runs
- * in its first read instead. */
-static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t handle, Engine *engine, int64_t lazy) {
+ * in its first read instead. A profile records the handshake as an operation (kind 15) named NAME (the client's host). */
+static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t handle, Engine *engine, int64_t lazy,
+                            const char *name, size_t named) {
+    const uint64_t began = gizlang_profile_on ? gizlang_profile_ns() : 0;
     engine->handshaking = 1; gizlang_stream_until(status, handle, gizlang_clock_ms() + HANDSHAKE_MS);
     int64_t progress = lazy ? ENGINE_OPEN : engine_flush(status, context, engine, handle);
     char chunk[CHUNK];
@@ -412,6 +415,8 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     }
 #endif
     if (!*status && progress == ENGINE_OPEN) progress = gizlang_stream_layer(status, handle, &engine_layer, engine);
+    if (began && !lazy) gizlang_profile_event(PROFILE_IO, began, gizlang_profile_ns(), gizlang_profile_id(), gizlang_profile_span, -1, 0,
+                                       *status ? *status : progress, 15, 0, name, named);
     if (*status || progress != 0) {
         if (!*status) gizlang_stream_until(status, handle, 0);
         if (!*status) gizlang_tls_end(status, context, engine->id, 0);
@@ -448,7 +453,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
                                    (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
     engine->world = gizlang_tls_mark(status, context);
-    return engine_start(status, context, handle, engine, 0);
+    return engine_start(status, context, handle, engine, 0, (const char *)(uintptr_t)host_address, (size_t)host_length);
 }
 int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
                            int64_t authority, int64_t authority_length) {
@@ -640,7 +645,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     if (!engine) return UV_ENOMEM;
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : UV_EINVAL; }
     engine->world = gizlang_tls_mark(status, context);
-    return engine_start(status, context, handle, engine, lazy);
+    return engine_start(status, context, handle, engine, lazy, NULL, 0);
 }
 /* The PEM bytes that answer a client asking for the name at NAME: an alias's, none (0 bytes) when no alias answers, and
  * the credentials' own for an empty name. The lengths of the chain and the key (8 bytes each, the host's order), then

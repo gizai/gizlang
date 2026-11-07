@@ -21,7 +21,8 @@ enum {
      * on its thread; a = why it stopped, b = what for, resource = the operation or task it waits for), woken (task = the
      * waker, a = the I/O operation whose completion woke it), ended (status its fault); a thread's name. */
     PROFILE_TASK_SPAWN = 8, PROFILE_TASK_RUN = 9, PROFILE_TASK_WAKE = 10, PROFILE_TASK_END = 11, PROFILE_THREAD = 12,
-    /* I/O (io.c): an operation (a = its kind, b = its wait in the pool's queue, resource = its descriptor); a child
+    /* I/O (io.c): an operation (a = its kind, 15 a TLS handshake of tls.c with its host and result; b = its wait in the
+     * pool's queue, resource = its descriptor); a child
      * process (resource = its pid, a = the task that started it); a socket's sent bytes acknowledged (start = the
      * write's end, end = the acknowledgement seen); a socket's TCP_INFO. */
     PROFILE_IO = 16, PROFILE_CHILD = 17, PROFILE_NET_ACK = 18, PROFILE_NET_INFO = 19,
