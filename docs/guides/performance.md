@@ -62,7 +62,7 @@ What a run records:
   bytes, status, submit and completion, and the time a pool operation waited for a pool thread. A stream's reads and
   direct writes are summed a millisecond at a time. `/proc/self/io` says how much of the reading came from the device,
   and `/proc/diskstats` what the devices did.
-- **Network.** `TCP_INFO` at each connect, accept and close (round trip, retransmissions, delivery rate, receive-window
+- **Network.** Each TLS handshake with its host and result, `TCP_INFO` at each connect, accept and close (round trip, retransmissions, delivery rate, receive-window
   and send-buffer limits), and when the peer acknowledged the bytes a write sent: a write ends when the kernel has the
   bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
 - **GPU.** Each kernel, graph replay and copy of `gizhw/gpu`, timed on the GPU between two events that are read back
@@ -116,7 +116,7 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | `top S [--measure cpu\|wall\|memory\|heap\|leak] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). `leak` ranks the code whose malloc blocks a process never freed before it ended. |
 | `flame S` | Folded stacks with their weight (`report S --flame` draws them as text). |
 | `io S` | Each kind of I/O operation (file read, fdatasync, ...; by the kernel's ring or the pool apart), the time pool operations waited for a pool thread, each process's bytes and the share the page cache served, and each device's busy share and queue. |
-| `net S` | Each socket operation and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
+| `net S` | Each socket operation, TLS handshake and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
 | `gpu S` | The kernels, graph replays and copies by name, the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most and the clock mapping's error. |
 | `memory S` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, and how long freed blocks lived by function. |
 | `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O in flight, GPU busy, resident bytes and the hottest function. |
@@ -228,7 +228,8 @@ Pick the cheapest measure that answers the question. Make one change at a time, 
 the measure.
 
 - **A session a side.** `giz profile run --repeat 5` records each side; `compare BASE NEW` gives the change with its
-  interval and effect size, the cold first run apart.
+  interval and effect size, the cold first run apart. `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
+  records the new side and judges it in one call (exit 3 when it regressed).
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
   subtract, so that start-up is not spread over the work. For HTTP: `bin/giz bench/web/http/run.giz instructions PORT
   COMMAND...`.
