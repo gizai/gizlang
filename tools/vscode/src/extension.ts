@@ -31,12 +31,26 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
   const serverOptions: ServerOptions = { command: giz(), args };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "gizlang" }, { scheme: "file", language: "ghtml" }],
+    // A file that changes outside the editor (a git checkout, a generator) is checked again with its importers.
+    synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.{giz,ghtml}") },
     outputChannel: output,
-    middleware,
+    middleware: middleware(() => client),
   };
-  client = new LanguageClient("gizlang", "Gizlang", serverOptions, clientOptions);
-  context.subscriptions.push(client);
-  await client.start();
+  const started = new LanguageClient("gizlang", "Gizlang", serverOptions, clientOptions);
+  context.subscriptions.push(started);
+  try {
+    await started.start();
+    client = started;
+  } catch (error) {
+    // Without giz the rest of the extension still works (highlighting, snippets); say how to fix the command.
+    const choice = await vscode.window.showErrorMessage(
+      `Cannot start the Gizlang language server (${giz()} ${args.join(" ")}): ${error instanceof Error ? error.message : error}`,
+      "Set gizlang.path",
+      "Show Output",
+    );
+    if (choice === "Set gizlang.path") void vscode.commands.executeCommand("workbench.action.openSettings", "gizlang.path");
+    if (choice === "Show Output") output.show(true);
+  }
 }
 
 async function stopServer(): Promise<void> {
@@ -45,10 +59,14 @@ async function stopServer(): Promise<void> {
   if (running) await running.stop();
 }
 
-function activeFile(): string | undefined {
+/** The `.giz` file of a command: the URI that a code lens or a menu passes, else the active editor's file. */
+function fileOf(uri?: unknown): vscode.Uri | undefined {
+  if (uri instanceof vscode.Uri) return uri;
+  if (typeof uri === "string") return vscode.Uri.parse(uri);
   const editor = vscode.window.activeTextEditor;
-  if (!editor || editor.document.languageId !== "gizlang") return undefined;
-  return editor.document.uri.fsPath;
+  if (editor && editor.document.languageId === "gizlang") return editor.document.uri;
+  vscode.window.showWarningMessage("Open a Gizlang file first.");
+  return undefined;
 }
 
 function gizTask(command: string, file: string | undefined, args: string[] = []): vscode.Task {
@@ -80,14 +98,11 @@ class GizTasks implements vscode.TaskProvider {
   }
 }
 
-function runOnActiveFile(command: string): () => Thenable<unknown> | undefined {
-  return () => {
-    const file = activeFile();
-    if (!file) {
-      vscode.window.showWarningMessage("Open a Gizlang file first.");
-      return undefined;
-    }
-    return vscode.tasks.executeTask(gizTask(command, file));
+/** The command that runs `giz COMMAND` on a file (fileOf) as a task. */
+function onFile(command: string): (uri?: unknown) => Thenable<unknown> | undefined {
+  return (uri?: unknown) => {
+    const file = fileOf(uri);
+    return file ? vscode.tasks.executeTask(gizTask(command, file.fsPath)) : undefined;
   };
 }
 
@@ -100,9 +115,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await stopServer();
       await startServer(context);
     }),
-    vscode.commands.registerCommand("gizlang.runFile", runOnActiveFile("run")),
-    vscode.commands.registerCommand("gizlang.checkFile", runOnActiveFile("check")),
-    vscode.commands.registerCommand("gizlang.testFile", runOnActiveFile("test")),
+    vscode.commands.registerCommand("gizlang.runFile", onFile("run")),
+    vscode.commands.registerCommand("gizlang.checkFile", onFile("check")),
+    vscode.commands.registerCommand("gizlang.testFile", onFile("test")),
     vscode.commands.registerCommand("gizlang.showOutput", () => output.show(true)),
     vscode.workspace.onDidChangeConfiguration(async (change) => {
       if (change.affectsConfiguration("gizlang.path") || change.affectsConfiguration("gizlang.server")) {
@@ -112,8 +127,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
   registerTests(context, giz);
-  registerEmbedded(context);
-  registerDebugging(context, giz, () => output);
+  registerEmbedded(context, () => client);
+  registerDebugging(context, giz, fileOf);
   await startServer(context);
 }
 

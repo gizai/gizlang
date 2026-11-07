@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0
+
+- The debug adapter is `giz debug --dap`: one adapter for every editor. A failed build fails the launch with its
+  message. A test file debugs from the Test Explorer.
+- The Test Explorer reads `giz test --json`: each test's status and time, and a failure at its line. A test inside
+  `describe`, a skipped test and a run that did not finish each show as such.
+- Run and Debug code lenses above `main`; highlights of a name's uses in the file; linked editing of a tag's name and
+  its end tag in `.ghtml` files.
+- The editor sends only the changed text of each edit, and files changed outside the editor (a checkout, a generator)
+  are checked again.
+- A missing `giz` says how to set `gizlang.path` instead of failing the extension.
+- The place of a `.ghtml` position (code, tag, attribute, text, style) comes from the language server.
+- Newer language client (LSP 3.18) and TypeScript 7; the bundle is minified.
+
 ## 0.4.0
 
 - `.ghtml` files have the language features of `.giz` files in their script and `{}` holes: diagnostics at the place in

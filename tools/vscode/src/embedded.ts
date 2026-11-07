@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as vscode from "vscode";
-import { Middleware } from "vscode-languageclient/node";
+import { BaseLanguageClient, Middleware } from "vscode-languageclient";
 
 // A `.ghtml` file is HTML with Gizlang in its `<script>` and in `{}` holes, and CSS in its `<style>`. `giz lsp` answers for
 // the Gizlang, the components and the directives; the HTML and the CSS go to the editor's own HTML and CSS language
@@ -15,49 +15,15 @@ const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input"
 
 const virtual = new Map<string, string>();
 
-/** Where OFFSET of a `.ghtml` TEXT is, as giz lsp tells it (tools/lsp/main.giz markupPlace). */
-export function regionAt(text: string, offset: number): Region {
-  const script = text.indexOf("<script");
-  const scriptEnd = script < 0 ? -1 : text.indexOf("</script>", script);
-  if (script >= 0 && offset > script && (scriptEnd < 0 || offset <= scriptEnd)) {
-    return offset > text.indexOf(">", script) ? "code" : "attribute";
-  }
-  let at = scriptEnd < 0 ? 0 : scriptEnd + 9;
-  let region: Region = "text";
-  let back: Region = "text";
-  let quote = "";
-  let depth = 0;
-  while (at < offset) {
-    const c = text[at];
-    if (depth > 0) {
-      if (c === "{") depth++;
-      else if (c === "}" && --depth === 0) region = back;
-    } else if (quote) {
-      if (c === quote) quote = "";
-    } else if (region === "text") {
-      if (c === "{") {
-        depth = 1;
-        back = "text";
-        region = "code";
-      } else if (c === "<" && /[\w/]/.test(text[at + 1] ?? "")) {
-        if (text.startsWith("<style", at)) {
-          const close = text.indexOf("</style>", at);
-          if (close < 0 || close >= offset) return text.indexOf(">", at) < offset ? "style" : "attribute";
-          at = close + 8;
-          continue;
-        }
-        region = "tag";
-      }
-    } else if (c === ">") region = "text";
-    else if (c === '"' || c === "'") quote = c;
-    else if (c === "{") {
-      depth = 1;
-      back = "attribute";
-      region = "code";
-    } else if (/\s/.test(c)) region = "attribute";
-    at++;
-  }
-  return quote ? "text" : region;
+/** Where POSITION of a `.ghtml` DOCUMENT is, as giz lsp tells it (tools/lsp/main.giz markupPlace): one scanner, the
+ * server's. */
+async function placeAt(client: BaseLanguageClient | undefined, document: vscode.TextDocument, position: vscode.Position): Promise<Region> {
+  if (!client) return "code";
+  const answer = await client.sendRequest<{ place: Region }>("gizlang/place", {
+    textDocument: { uri: client.code2ProtocolConverter.asUri(document.uri) },
+    position: { line: position.line, character: position.character },
+  });
+  return answer.place;
 }
 
 /** TEXT with only what LANGUAGE reads kept: HTML without its script, styles and holes; CSS of the styles alone. */
@@ -109,15 +75,12 @@ function project(text: string, language: "html" | "css"): string {
   return out.join("");
 }
 
-/** The virtual document of DOCUMENT in LANGUAGE, kept up to date for the editor's own language features. */
+/** The virtual document of DOCUMENT in LANGUAGE, kept up to date for the editor's own language features. Its URI
+ * carries the version, so the editor reads each version once; the map keeps only the last one of each document. */
 function embedded(document: vscode.TextDocument, language: "html" | "css"): vscode.Uri {
-  const uri = vscode.Uri.from({
-    scheme: SCHEME,
-    path: `/${language}${document.uri.path}.${language}`,
-    query: document.version.toString(),
-  });
-  virtual.set(uri.toString(), project(document.getText(), language));
-  return uri;
+  const kept = `/${language}${document.uri.path}.${language}`;
+  virtual.set(kept, project(document.getText(), language));
+  return vscode.Uri.from({ scheme: SCHEME, path: kept, query: document.version.toString() });
 }
 
 /** The language REGION forwards to, if any. */
@@ -128,59 +91,66 @@ function forwarded(region: Region): "html" | "css" | undefined {
 }
 
 /** The language client's middleware: completion and hover outside the Gizlang of a `.ghtml` file ask the editor's
- * HTML or CSS features too, beside giz lsp's components and directives. */
-export const middleware: Middleware = {
-  async provideCompletionItem(document, position, context, token, next) {
-    const ours = await next(document, position, context, token);
-    if (document.languageId !== "ghtml") return ours;
-    const language = forwarded(regionAt(document.getText(), document.offsetAt(position)));
-    if (!language) return ours;
-    const theirs = await vscode.commands.executeCommand<vscode.CompletionList>(
-      "vscode.executeCompletionItemProvider",
-      embedded(document, language),
-      position,
-      context.triggerCharacter,
-    );
-    const own = Array.isArray(ours) ? ours : (ours?.items ?? []);
-    return new vscode.CompletionList([...own, ...(theirs?.items ?? [])], true);
-  },
-  async provideHover(document, position, token, next) {
-    const ours = await next(document, position, token);
-    if (ours || document.languageId !== "ghtml") return ours;
-    const language = forwarded(regionAt(document.getText(), document.offsetAt(position)));
-    if (!language) return ours;
-    const theirs = await vscode.commands.executeCommand<vscode.Hover[]>(
-      "vscode.executeHoverProvider",
-      embedded(document, language),
-      position,
-    );
-    return theirs?.[0];
-  },
-};
+ * HTML or CSS features too, beside giz lsp's components and directives. CLIENT is the running client. */
+export function middleware(client: () => BaseLanguageClient | undefined): Middleware {
+  return {
+    async provideCompletionItem(document, position, context, token, next) {
+      const ours = await next(document, position, context, token);
+      if (document.languageId !== "ghtml") return ours;
+      const language = forwarded(await placeAt(client(), document, position));
+      if (!language || token.isCancellationRequested) return ours;
+      const theirs = await vscode.commands.executeCommand<vscode.CompletionList>(
+        "vscode.executeCompletionItemProvider",
+        embedded(document, language),
+        position,
+        context.triggerCharacter,
+      );
+      const own = Array.isArray(ours) ? ours : (ours?.items ?? []);
+      return new vscode.CompletionList([...own, ...(theirs?.items ?? [])], true);
+    },
+    async provideHover(document, position, token, next) {
+      const ours = await next(document, position, token);
+      if (ours || document.languageId !== "ghtml") return ours;
+      const language = forwarded(await placeAt(client(), document, position));
+      if (!language || token.isCancellationRequested) return ours;
+      const theirs = await vscode.commands.executeCommand<vscode.Hover[]>(
+        "vscode.executeHoverProvider",
+        embedded(document, language),
+        position,
+      );
+      return theirs?.[0];
+    },
+  };
+}
 
 /** The virtual documents, and the end tag that an opening tag of a `.ghtml` file gets when its `>` is typed. */
-export function registerEmbedded(context: vscode.ExtensionContext): void {
+export function registerEmbedded(context: vscode.ExtensionContext, client: () => BaseLanguageClient | undefined): void {
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
-      provideTextDocumentContent: (uri) => virtual.get(uri.toString()) ?? "",
+      provideTextDocumentContent: (uri) => virtual.get(uri.path) ?? "",
     }),
     vscode.workspace.onDidCloseTextDocument((document) => {
-      if (document.uri.scheme === SCHEME) virtual.delete(document.uri.toString());
+      if (document.languageId !== "ghtml") return;
+      for (const language of ["html", "css"]) virtual.delete(`/${language}${document.uri.path}.${language}`);
     }),
-    vscode.workspace.onDidChangeTextDocument((change) => {
+    vscode.workspace.onDidChangeTextDocument(async (change) => {
       const document = change.document;
       const last = change.contentChanges[change.contentChanges.length - 1];
       if (document.languageId !== "ghtml" || !last || last.text !== ">" || change.reason !== undefined) return;
       const editor = vscode.window.activeTextEditor;
       if (editor?.document !== document) return;
+      const place = await placeAt(client(), document, last.range.start);
+      // The document may have changed while the server answered: the end tag goes only where `>` still is.
       const end = document.offsetAt(last.range.start) + 1;
       const text = document.getText();
-      if (regionAt(text, end - 1) !== "tag" && regionAt(text, end - 1) !== "attribute") return;
+      if ((place !== "tag" && place !== "attribute") || text[end - 1] !== ">") return;
       const open = text.lastIndexOf("<", end - 1);
       const name = /^<([A-Za-z][\w.-]*)/.exec(text.slice(open, end))?.[1];
       if (!name || text[end - 2] === "/" || VOID.has(name.toLowerCase())) return;
-      const at = document.positionAt(end);
-      void editor.insertSnippet(new vscode.SnippetString(`$0</${name}>`), at, { undoStopBefore: false, undoStopAfter: false });
+      void editor.insertSnippet(new vscode.SnippetString(`$0</${name}>`), document.positionAt(end), {
+        undoStopBefore: false,
+        undoStopAfter: false,
+      });
     }),
   );
 }

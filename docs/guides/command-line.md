@@ -319,6 +319,14 @@ test:
         Tests  1 failed | 5 passed | 2 cached (8)
   ```
 
+- `giz test --json [FILE...]` writes one JSON line for each file, for an editor or an agent: its counts, an `error`
+  that kept its tests from running (`""` when none) and each test with its `status` (`passed`, `failed`, `cached`,
+  `skipped` or `todo`), its time in `ms`, and for a failure its `message` and its `line` in the test file:
+
+  ```json
+  {"file":"m.test.giz","passed":1,"failed":1,"cached":0,"skipped":0,"todo":0,"error":"","tests":[{"name":"adds","status":"passed","ms":0,"message":"","line":0},{"name":"breaks","status":"failed","ms":0,"message":"…expected 4 to be 5…","line":5}]}
+  ```
+
 - `giz test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
   test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
 - `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
@@ -592,15 +600,16 @@ An entry continues on the next line while a bracket or a string is open.
 the same toolchain as the CLI.
 
 The server gives diagnostics on open and change, document symbols, hover with signatures and
-inferred effects, definitions, references, completion (the members of a value after `.`), signature help,
-formatting (as `giz fmt`), rename (checked by the compiler), semantic tokens, folding ranges and workspace
-symbols. Positions use UTF-16.
+inferred effects, definitions, references, highlights, completion (the members of a value after `.`), signature help,
+formatting (as `giz fmt`), rename (checked by the compiler), semantic tokens, folding ranges, inlay hints, quick
+fixes, Run and Debug code lenses, linked editing of `.ghtml` tags and workspace symbols. Edits are sent as
+incremental changes. Positions use UTF-16.
 
 A framed session with an `initialize` request and a `didOpen` of a file with a type error
 gave:
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"documentSymbolProvider":true,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]},"documentFormattingProvider":true,"renameProvider":{"prepareProvider":true},"semanticTokensProvider":{"legend":{"tokenTypes":["type","enum","interface","function","method","variable"],"tokenModifiers":["declaration"]},"full":true},"foldingRangeProvider":true,"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]}},"serverInfo":{"name":"gizlang-lsp","version":"0.1"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2},"documentSymbolProvider":true,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentHighlightProvider":true,"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]},"documentFormattingProvider":true,"renameProvider":{"prepareProvider":true},"semanticTokensProvider":{"legend":{"tokenTypes":["type","enum","interface","function","method","variable"],"tokenModifiers":["declaration"]},"full":true},"foldingRangeProvider":true,"linkedEditingRangeProvider":true,"workspaceSymbolProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"codeActionProvider":{"codeActionKinds":["quickfix"]}},"serverInfo":{"name":"gizlang-lsp","version":"0.2"}}}
 {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///…/a.giz","version":1,"diagnostics":[{"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":11}},"severity":1,"code":"E_TYPE","codeDescription":{"href":"https://gizstack.com/docs/reference/language#compile-errors"},"source":"gizlang","message":"E_TYPE in main"}]}}
 ```
 
@@ -668,9 +677,25 @@ $1 = {1, 2, 3, 4}
 
 A `string`, `bytes` or `Vec` value is `{data, length}`. A record shows its fields. lldb reads the same information.
 
-In VS Code, the Gizlang extension debugs the open file with F5 or **Gizlang: Debug File**. It builds the file with
-`giz build --debug` and runs it under gdb 14 or later (`gdb -i=dap`), or under lldb-dap with `"debugger": "lldb-dap"`
-in `launch.json`. Breakpoints, stepping, the call stack and the variables work as in any other language:
+`giz debug FILE [ARGS...]` does both steps: it builds FILE with `--debug` and runs it under gdb 14 or later (or
+`--debugger lldb-dap`), at the debugger's prompt.
+
+An agent or a script asks for the stops as JSON: at each `--break FILE:LINE`, a line with the frames, the variables of
+the top frame and the value of each `--eval`; then the program's output and its exit.
+
+```text
+$ giz debug --json --break main.giz:4 --eval twice main.giz
+{"stop":"breakpoint","frames":[{"name":"total","file":"/src/main.giz","line":4},{"name":"main","file":"/src/main.giz","line":9}],"variables":{"n":"0","p":"{x: 4, y: 1.5}","twice":"0"},"values":{"twice":"0"}}
+…
+{"output":"18\n"}
+{"exit":0}
+```
+
+`giz debug --dap` is the debug adapter of an editor (the Debug Adapter Protocol on stdin and stdout): it builds the
+`.giz` program that a launch names. In VS Code, the Gizlang extension starts it for F5, the **Debug** lens above
+`main`, a test's Debug button, or **Gizlang: Debug File**; `"debugger": "lldb-dap"` in `launch.json` picks lldb-dap.
+In Neovim, nvim-dap starts it as an executable adapter (`command = 'giz', args = { 'debug', '--dap' }`). Breakpoints,
+stepping, the call stack and the variables work as in any other language:
 
 ```json
 {
