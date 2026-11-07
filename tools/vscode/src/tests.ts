@@ -4,15 +4,16 @@
 import { spawn } from "child_process";
 import * as path from "path";
 import * as vscode from "vscode";
+import { launchOf } from "./debug";
 
 // The Test Explorer: the tests of a `*.test.giz` file are its symbols whose detail is "test", the kind that the
-// compiler's outline gives through the language server. No second test rule lives here. A run runs `giz test FILE`
-// once for each file; its output is the file's line (`✓ FILE  N passed` or `✗ FILE  N failed, ...`), then each failed
-// test (`  ✗ NAME  CODE`, then its indented trace), so every other test of the file passed.
+// compiler's outline gives through the language server. No second test rule lives here. A run runs
+// `giz test --json FILE` once for each file: one JSON line with each test's status, time, failure and line.
 
-const FAILED = /^  ✗ (.+?)  (.*)$/;
-const SUMMARY = /^[✓✗] \S.*  /;
-const SITE = /\(([^():]+\.test\.giz):(\d+)\)/;
+/** One test of `giz test --json` (tools/cli/test.giz TestResult). */
+type Result = { name: string; status: string; ms: number; message: string; line: number };
+/** One file of `giz test --json`: its tests, or the error that kept them from running. */
+type FileRun = { tests: Result[]; error: string };
 
 export function registerTests(context: vscode.ExtensionContext, giz: () => string): void {
   const controller = vscode.tests.createTestController("gizlang", "Gizlang");
@@ -58,85 +59,83 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
     watcher.onDidCreate((uri) => fileItem(uri)),
     watcher.onDidDelete((uri) => controller.items.delete(uri.toString())),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.uri.fsPath.endsWith(".test.giz")) load(doc.uri);
+      if (doc.uri.fsPath.endsWith(".test.giz")) void load(doc.uri);
     }),
   );
 
-  controller.createRunProfile("Run", vscode.TestRunProfileKind.Run, async (request, token) => {
-    const run = controller.createTestRun(request);
-    const files = new Map<string, vscode.TestItem[]>();
+  /** The tests REQUEST asks for, by file. */
+  async function selected(request: vscode.TestRunRequest): Promise<Map<vscode.Uri, vscode.TestItem[]>> {
+    const files = new Map<string, { uri: vscode.Uri; tests: vscode.TestItem[] }>();
     const wanted: vscode.TestItem[] = [];
     if (request.include) request.include.forEach((item) => wanted.push(item));
     else controller.items.forEach((item) => wanted.push(item));
     for (const item of wanted) {
       const file = item.parent ?? item;
-      if (file.uri) await load(file.uri);
+      if (!file.uri) continue;
+      if (!item.parent) await load(file.uri);
       const tests: vscode.TestItem[] = [];
       if (item.parent) tests.push(item);
       else item.children.forEach((child) => tests.push(child));
-      const key = file.uri!.fsPath;
-      files.set(key, [...(files.get(key) ?? []), ...tests.filter((test) => !request.exclude?.includes(test))]);
+      const entry = files.get(file.id) ?? { uri: file.uri, tests: [] };
+      entry.tests.push(...tests.filter((test) => !request.exclude?.includes(test)));
+      files.set(file.id, entry);
     }
-    for (const [file, tests] of files) {
+    return new Map([...files.values()].map((entry) => [entry.uri, entry.tests]));
+  }
+
+  controller.createRunProfile("Run", vscode.TestRunProfileKind.Run, async (request, token) => {
+    const run = controller.createTestRun(request);
+    for (const [uri, tests] of await selected(request)) {
       if (token.isCancellationRequested) break;
       tests.forEach((test) => run.started(test));
-      const result = await runFile(giz(), file, token);
-      run.appendOutput(result.output.replace(/\r?\n/g, "\r\n"));
+      const result = await runFile(giz(), uri.fsPath, token);
+      if (result.error !== "") run.appendOutput(result.error.replace(/\r?\n/g, "\r\n") + "\r\n");
       for (const test of tests) {
-        const failure = result.failures.get(test.label);
-        if (failure) {
-          const message = new vscode.TestMessage(failure.text);
-          if (failure.line > 0 && test.uri) message.location = new vscode.Location(test.uri, new vscode.Position(failure.line - 1, 0));
-          run.failed(test, message);
-        } else if (result.finished) {
-          run.passed(test);
+        // A test inside `describe` is named by its labels joined with " > "; the outline names it by its own label.
+        const found = result.tests.find((t) => t.name === test.label || t.name.endsWith(` > ${test.label}`));
+        if (!found) {
+          run.errored(test, new vscode.TestMessage(result.error || "giz test did not report this test"));
+        } else if (found.status === "failed") {
+          const message = new vscode.TestMessage(found.message);
+          if (found.line > 0) message.location = new vscode.Location(uri, new vscode.Position(found.line - 1, 0));
+          run.failed(test, message, found.ms);
+        } else if (found.status === "passed" || found.status === "cached") {
+          run.passed(test, found.ms);
         } else {
-          run.errored(test, new vscode.TestMessage(result.output.trim() || "giz test ended without a summary"));
+          run.skipped(test);
         }
       }
     }
     run.end();
   }, true);
-}
 
-type Failure = { text: string; line: number };
-type FileRun = { output: string; failures: Map<string, Failure>; finished: boolean };
-
-function runFile(giz: string, file: string, token: vscode.CancellationToken): Promise<FileRun> {
-  return new Promise((resolve) => {
-    const child = spawn(giz, ["test", path.basename(file)], { cwd: path.dirname(file) });
-    let output = "";
-    child.stdout.on("data", (data) => (output += data.toString()));
-    child.stderr.on("data", (data) => (output += data.toString()));
-    token.onCancellationRequested(() => child.kill());
-    const done = () => resolve(parseRun(output));
-    child.on("close", done);
-    child.on("error", (error) => {
-      output += `${error.message}\n`;
-      done();
-    });
+  // Debug a test: the file under the debugger (`giz debug --dap`), with its breakpoints.
+  controller.createRunProfile("Debug", vscode.TestRunProfileKind.Debug, async (request) => {
+    for (const uri of (await selected(request)).keys()) {
+      await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), launchOf(uri));
+    }
   });
 }
 
-export function parseRun(output: string): FileRun {
-  const failures = new Map<string, Failure>();
-  let finished = false;
-  let current: { name: string; failure: Failure } | undefined;
-  for (const line of output.split(/\r?\n/)) {
-    const failed = FAILED.exec(line);
-    if (failed) {
-      current = { name: failed[1], failure: { text: line, line: 0 } };
-      failures.set(current.name, current.failure);
-      continue;
-    }
-    if (current && line.startsWith("    ")) {
-      current.failure.text += `\n${line.trim()}`;
-      const site = SITE.exec(line);
-      if (site && current.failure.line === 0) current.failure.line = Number(site[2]);
-      continue;
-    }
-    current = undefined;
-    if (SUMMARY.test(line.trim())) finished = true;
-  }
-  return { output, failures, finished };
+function runFile(giz: string, file: string, token: vscode.CancellationToken): Promise<FileRun> {
+  return new Promise((resolve) => {
+    const child = spawn(giz, ["test", "--json", path.basename(file)], { cwd: path.dirname(file) });
+    let output = "";
+    let errors = "";
+    child.stdout.on("data", (data) => (output += data.toString()));
+    child.stderr.on("data", (data) => (errors += data.toString()));
+    const cancel = token.onCancellationRequested(() => child.kill());
+    const done = () => {
+      cancel.dispose();
+      const line = output.split("\n").find((l) => l.startsWith("{"));
+      if (!line) return resolve({ tests: [], error: (errors + output).trim() || "giz test wrote no result" });
+      const told = JSON.parse(line) as FileRun;
+      resolve({ tests: told.tests, error: [told.error, errors.trim()].filter((s) => s !== "").join("\n") });
+    };
+    child.on("close", done);
+    child.on("error", (error) => {
+      errors += `${error.message}\n`;
+      done();
+    });
+  });
 }

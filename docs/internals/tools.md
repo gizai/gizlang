@@ -233,14 +233,21 @@ The server implements the
 [LSP 3.17 protocol](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/):
 
 - initialize, shutdown and exit;
-- full document sync;
+- incremental document sync: a change with a range edits the buffer there, one without replaces it;
+- `workspace/didChangeWatchedFiles`: a file changed outside the editor checks again the documents whose program holds
+  it;
 - diagnostics on open and change;
 - document symbols;
 - hover: a declaration's signature, doc and inferred effects; a parameter, local, field or case as it is
   declared, with the type the compiler inferred for a local whose type is not written (the last inlay hints); an
   imported module by its specifier and the comment at its top;
-- definition lookup and references;
-- completion: after `value.`, the fields and methods of its type ([COMPILER](compiler.md#completion)), also
+- definition lookup and references; document highlights: the uses of the name at the cursor in its own file;
+- code lenses: Run and Debug above `main` of a program file (not a test file), with the commands `gizlang.runFile` and
+  `gizlang.debugFile` and the document URI as their argument;
+- linked editing of a tag's name and its end tag in a `.ghtml` file; `gizlang/place` gives what a position of a
+  `.ghtml` file is (`code`, `tag`, `attribute`, `text` or `style`), so an editor needs no second scanner of the markup;
+- completion: after `value.`, the fields and methods of its type ([COMPILER](compiler.md#completion)), from the
+  project's resident compiler (its `complete` request, so a member list does not check the program again), also
   while the edit does not check; elsewhere, the declarations of the last outline and the keywords. In a `.ghtml` file,
   also the names its script and markup declare; at a tag name, the components it may use (Name.ghtml near it, as the
   CLI finds them, and its imports); in a tag, the directives.
@@ -275,13 +282,14 @@ Behavior:
   moves it to the new snapshot and sends `edit FILE` for each changed file, so a changed function body is checked
   alone (the live host drives it the same way). No source file is ever changed.
 - At most three resident compilers run, one for each program of the open documents most recently checked; each keeps
-  its program checked (near 1 GB for a GizWeb page), and the oldest ends.
+  its program checked (440 MB for a GizWeb page, flat over 100 edits), and the oldest ends.
 - A change of a buffer checks again the open documents whose program holds that file. A buffer opened or closed as
   its file is on disk checks no other document.
 - The outline is made only for a symbol, hover, definition, reference or completion request, once
   for each valid buffer.
 - Headers have a limit of 8 KiB. Bodies have a limit of 16 MiB.
-- Incremental sync and range formatting are not advertised.
+- Range formatting is not advertised.
+- The messages are framed by `tools/cli/frames.giz`, which `giz debug --dap` uses too.
 
 ### Editor buffers and the checked closure
 
@@ -308,8 +316,8 @@ Behavior:
   collisions.
 - Checks stay synchronous. These operations are read-only, so they need no edit transaction.
 - Before it handles a message, the server reads every message that has already come. A change that a newer change of
-  the same document replaces, with no request between them, is not checked. A request that a later `$/cancelRequest`
-  names gets the error RequestCancelled (-32800).
+  the same document replaces, with no request between them, is applied but not checked. A request that a later
+  `$/cancelRequest` names gets the error RequestCancelled (-32800).
 
 ### VS Code
 
@@ -320,12 +328,14 @@ To build it from a checkout:
 cd tools/vscode
 npm install
 npm run package
-code --install-extension gizlang-0.4.0.vsix
+code --install-extension gizlang-0.5.0.vsix
 ```
 
 In a `.ghtml` file, completion and hover outside the Gizlang code also ask VS Code's HTML and CSS features, through a
-virtual document that keeps that language and blanks the rest (`src/embedded.ts`); Emmet works, and a typed `>` of an
-opening tag adds its end tag.
+virtual document that keeps that language and blanks the rest (`src/embedded.ts`). What a position is comes from the
+server (`gizlang/place`). Emmet works, and a typed `>` of an opening tag adds its end tag.
+
+The Test Explorer reads `giz test --json`, and its Debug profile and the Debug code lens start `giz debug --dap`.
 
 In a checkout, set `gizlang.path` to `/absolute/path/to/gizlang/bin/giz`, and set `GIZLANG_BUILD` in the environment
 of VS Code. The [command-line guide](../guides/command-line.md#editor-setup) has the setup of each editor.
@@ -345,10 +355,30 @@ The IR goes to the link with a mark that names its folder and entry (`debugMark`
 splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
 parallel. A gizdb debug build takes about 75 s cold and 15 s after an edit (it was over 15 minutes as one module).
 
-The VS Code extension (`tools/vscode/src/debug.ts`) builds the file with `giz build --debug` and runs it under
-`gdb -i=dap` (gdb 14 or later) or lldb-dap. gdb 15 starts the program when it receives `launch`, before VS Code sends
-the breakpoints, so the extension holds `launch` until `configurationDone`. `tests/tools/debug` checks the metadata and
-the binary's DWARF; the test hosts have no debugger. `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
+`giz debug FILE [ARGS...]` (`tools/cli/debug.giz`) builds FILE that way into the store, by its full path, and runs it
+under a debugger that speaks the Debug Adapter Protocol: gdb 14 or later (`gdb -i=dap`) or lldb-dap. It is the one
+adapter of every client:
+
+- At a terminal, the debugger's own prompt on the built program.
+- `--dap`: the protocol on stdin and stdout, for an editor. A `launch` of a `.giz` program builds it first, and a
+  failed build fails the launch with its message. gdb 15 starts the program when it receives `launch`, before the
+  client sends the breakpoints, so the adapter holds `launch` until `configurationDone`. The VS Code extension
+  (`tools/vscode/src/debug.ts`) starts it as its debug adapter; nvim-dap and Zed start it the same way.
+- `--json --break FILE:LINE [--eval EXPR]`: for an agent or a script. At each breakpoint it writes a JSON line: the
+  reason, the program's frames (function, file, line), the variables of the top frame (a record by its fields) and
+  the value of each `--eval`. Then come the program's output and `{"exit":CODE}`. After 100 stops it ends the program.
+
+```text
+$ giz debug --json --break main.giz:4 --eval twice main.giz
+{"stop":"breakpoint","frames":[{"name":"total","file":"/src/main.giz","line":4},{"name":"main","file":"/src/main.giz","line":9}],"variables":{"n":"0","p":"{x: 4, y: 1.5}","twice":"0"},"values":{"twice":"0"}}
+…
+{"output":"18\n"}
+{"exit":0}
+```
+
+`tests/tools/debug` checks the metadata, the binary's DWARF, and `giz debug --json` and `--dap` against a small adapter
+(`adapter.giz`), as the test hosts have no debugger. `tests/tools/vscode/manifest.test.giz` checks the debugger
+contribution.
 
 ## Private native release construction
 
