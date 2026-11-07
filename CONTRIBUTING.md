@@ -44,7 +44,7 @@ type-checking, executed examples, hardware checks and deployment evidence.
 - Generated reference pages own API declarations and command options. `docs/internals/` owns implementation
   details. A library README explains its source layout and links to user guides.
 - Extend the existing guide before creating another one. Compute, training and generative model usage belong to
-  `docs/guides/compute.md`; agent control belongs to `docs/guides/agent.md`.
+  `docs/guides/compute.md`, language models to `docs/guides/llm.md`; agent control belongs to `docs/guides/agent.md`.
 - Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact source example, and a
   `text output` fence for checked output. Label partial integration fragments. Shell, SQL, model and device
   workflows require their owning scenario tests; formatting a code block does not execute it.
