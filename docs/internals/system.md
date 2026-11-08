@@ -860,6 +860,12 @@ function base(sys: System, path: string): string throws string {
   reaches another. `Realm.close()` ends one: its state stops and its heap memory goes back to the
   system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
   page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
+- GizBrowser opens a realm only for a document that runs a script (a script element, a handler
+  attribute, a `javascript:` URL). The user's input is the engine's in Gizlang either way
+  (`browser/interact.giz`): the focus, a field's editing and undo, checkboxes, form submission,
+  popovers and modal dialogs, their state in the Document. A page's scripts see each step as an
+  event, which a handler may prevent; the prelude's element methods are bindings to it. A page
+  with no script takes no VM memory: a renderer of a static page holds 2.4 MB of its own, not 14.
 
 ### Import limits
 
