@@ -24,6 +24,11 @@ export function gizlang_task_nanos() { return Number(process.hrtime.bigint()); }
 
 // What tryReceive takes next: 1 when a value waits.
 export function gizlang_task_reserve(queue) { const c = runtime.channelOf(queue); return c !== undefined && c.items.length > 0 ? 1 : 0; }
+// Task.within: join ID, cancelling it once MILLISECONDS pass (runtime/task.c gizlang_task_join_within).
+export async function gizlang_task_join_within(id, milliseconds) {
+    const timer = setTimeout(() => { runtime._task_cancel(id); }, Math.max(0, milliseconds));
+    try { return await runtime._task_join(id); } finally { clearTimeout(timer); }
+}
 // A cell lives while the program does: nothing frees it early here.
 export function gizlang_channel_last(id) { return 0; }
 export function gizlang_cell_version(id) {
