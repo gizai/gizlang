@@ -56,7 +56,7 @@ export function main(): i64 { return ANSWER + 2; }
   task that read it first: a later request's task still uses it.
 - A constant may have the name of a type, as in TypeScript (`export type Note = {...}; export const Note = schema(...)`):
   a type position reads the type, an expression the constant, and an import of the name takes both. Any other two
-  declarations of one name are `E_DUPLICATE`.
+  declarations of one name are `E_DUPLICATE`, except functions that differ by their parameter types (static dispatch).
 
 ### Records
 
@@ -211,6 +211,10 @@ The compiler applies these alias rules:
   differ by their bounds (`Box.kind<T extends Named>` beside `Box.kind<T>`): an instance takes the most bounded one
   whose bounds its type argument meets. Two methods for one instance, or two generic ones with the same bounds, are
   E_DUPLICATE.
+- Functions of one name, or methods of one receiver, may also differ by the types of their other parameters:
+  `Pair.mul(self: Pair, b: Pair)` beside `Pair.mul(self: Pair, b: f64)`, `scale(a: Pair, b: f64)` beside
+  `scale(a: f64, b: Pair)`. The argument types choose when the program is compiled; one of fixed types comes before a
+  generic one, which serves the rest. Two with the same parameter types are E_DUPLICATE.
 - A test of a generic's type arguments is decided when the generic is specialized: `if (T extends Ordered)`,
   `if (T === f32)`, `T !== U`, and `&&`, `||` and `!` of them. Each instance keeps the arm it takes; the other arm is
   not checked, so it may use what only its types have (`T.label()` where T is Named). A generic's one JavaScript body
