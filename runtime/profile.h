@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* runtime/profile.c: the one recorder of a profile (GIZLANG_PROFILE). The task scheduler (task.c), the I/O loop (io.c),
+/* runtime/profile.giz: the one recorder of a profile (GIZLANG_PROFILE). The task scheduler (task.c), the I/O loop (io.c),
  * the system calls (system.c) and Gizlang code (gizlang/profile) report what they do through these calls; each costs
  * one test of gizlang_profile_on while nothing records. tools/perf/format.giz reads the file. */
 #ifndef GIZLANG_PROFILE_H
@@ -59,11 +59,11 @@ enum {
 };
 
 /* Nonzero while this process records. */
-extern int gizlang_profile_on;
+extern int64_t gizlang_profile_on;
 /* The thread's running task and span as the profile names them, 0 for none; the operation it submitted last and the
  * one whose completion it handles now; what it parks for next. */
 extern GIZLANG_TLS uint64_t gizlang_profile_task, gizlang_profile_span, gizlang_profile_submitted, gizlang_profile_completing;
-extern GIZLANG_TLS int gizlang_profile_reason;
+extern GIZLANG_TLS int64_t gizlang_profile_reason;
 extern GIZLANG_TLS int64_t gizlang_profile_resource;
 
 /* An id no other task, span or operation of this process has (0 while nothing records). */
@@ -99,4 +99,7 @@ int gizlang_profiling(void);
 void gizlang_profile_if_asked(void);
 void gizlang_profile_forked(void);
 void gizlang_profile_name(const void *at, uint64_t size, const char *name);
+/* Set by the task runtime (parallel.c): a C function that writes Task.cores(), the allowed CPUs and the machine's into
+ * the three words at its argument, for the end record. The compiler links no task runtime: there it stays 0. */
+extern uint64_t gizlang_profile_cores;
 #endif
