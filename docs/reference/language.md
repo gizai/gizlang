@@ -1257,8 +1257,8 @@ coefficient row of `parity`.
 `gizai/tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
 `mma` (matrix-core products) and `reduce` (GPU reductions) are the other modules of the folder.
 
-A `Tensor<T = f32>` holds an n-dimensional array of any element type; `Tensor` alone is `Tensor<f32>`. An f32
-tensor's data is row-major `data` on the host, or a GPU buffer with empty `data`.
+A `Tensor<T = f32>` holds an n-dimensional array of any element type; `Tensor` alone is `Tensor<f32>`. A tensor's data
+is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its storage types, f64 and i64).
 
 - Any element type (f64, i64, narrow types, bool, `Complex<f64>`, records) has the generic operations: make one with
   `Tensor.of(shape, data)`, `Tensor.full`, `Tensor.zeros` or `Tensor.identity`. A tensor of another type than f32
@@ -1267,6 +1267,11 @@ tensor's data is row-major `data` on the host, or a GPU buffer with empty `data`
   copies nothing on contiguous data. A tensor is a value: `set` copies a shared buffer first, so a write never shows
   through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
   view in place. The numeric operations take `T extends Numeric`.
+- `on(gpu)` moves a `Tensor<f64>` or `Tensor<i64>` to a GPU in its own type (`DeviceElement`), and `host()` back.
+  There `+ - * /` (both operands on that GPU) run as one kernel, `sum()` adds in parts of 4096 and `matmul` adds
+  each element's products in order, so i64 results equal the host's. Apple GPUs have no f64: there an f64 is a pair
+  of f32 (about 48 significant bits). A narrow type has its value type's static members, so `Tensor<i32>` stays on
+  the host.
 - `Tensor<f32>` keeps its own methods of those names (lanes, FMA tiles, the GPU, the lazy graph), chosen by static
   dispatch, also inside generic code. Its views are contiguous copies, so its kernels always read `data` row-major.
 
