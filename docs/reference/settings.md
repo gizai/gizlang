@@ -40,7 +40,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 
 | Variable | Effect | More |
 | --- | --- | --- |
-| `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process. The default is 80% of the memory of the machine or of its cgroup. Past it, the program faults with R011. | [Runtime](../internals/runtime.md) |
+| `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process: a count, or a number with KB, MB, GB, TB (powers of 1000) or KiB, MiB, GiB, TiB, such as `7GB` or `0.5GiB`. Another form ends the program (exit 70) with a line that names it. The default is 80% of the memory of the machine or of its cgroup. Past it, the program faults with R011. | [Runtime](../internals/runtime.md) |
 | `GIZLANG_THREADS` | The number of threads of parallel loops and tasks. The default is one for each CPU of the affinity and quota. | [System](../internals/system.md) |
 | `GIZLANG_WORKERS`, `GIZLANG_WORKER` | `N` or `auto`: run `main` in N processes that share the listening sockets. Each worker has `GIZLANG_WORKER` set. | [System](../internals/system.md#worker-processes) |
 | `GIZLANG_TASK_STACK` | The bytes of the stack of each task. Smaller values than the minimum are ignored. | [Runtime](../internals/runtime.md) |
