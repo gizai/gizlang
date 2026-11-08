@@ -168,7 +168,9 @@ thrown ([TypeScript](typescript.md)).
   generic function, where it is the member of the type argument. A generic type's member takes the type arguments of
   the instance it is called on. An interface member without `self` asks for a static member
   (`interface Numeric { zero(): Self; }`), so a bound such as `<T extends Numeric>` admits each type that has it. Such an
-  interface is a bound only, not a value type.
+  interface is a bound only, not a value type. A narrow type (`i32`, `f32`) has its own static members
+  (`function i32.packed`) and, beside them, its value type's (`f32.zero()` is f64's); Self is the type that declares
+  the member found.
 - A function declared `: void` has no result. `return;` ends it early. The end of its body
   also returns. A call of a `void` function is a statement.
 
@@ -1020,9 +1022,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   keeps its digits.
 - `solveOde(f, t0, y0, t1, tolerance)` solves y' = f(t, y) by the Dormand-Prince 5(4) pair with adaptive steps, forward
   or backward in time. It gives each time it stepped to and the state there.
-- `gizlang/linalg` keeps a sparse matrix (`Sparse`, made by `sparseOf` from entries) in compressed rows.
-  `sparseMultiply` multiplies it by a vector. `conjugateGradient` solves its symmetric positive definite systems, with
-  the diagonal as the preconditioner.
+- `hadamard` is the Walsh-Hadamard transform of an f32 slice in place, in n log n.
 - `gizlang/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
@@ -1267,11 +1267,16 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
   copies nothing on contiguous data. A tensor is a value: `set` copies a shared buffer first, so a write never shows
   through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
   view in place. The numeric operations take `T extends Numeric`.
-- `on(gpu)` moves a `Tensor<f64>` or `Tensor<i64>` to a GPU in its own type (`DeviceElement`), and `host()` back.
-  There `+ - * /` (both operands on that GPU) run as one kernel, `sum()` adds in parts of 4096 and `matmul` adds
-  each element's products in order, so i64 results equal the host's. Apple GPUs have no f64: there an f64 is a pair
-  of f32 (about 48 significant bits). A narrow type has its value type's static members, so `Tensor<i32>` stays on
-  the host.
+- `on(gpu)` moves a `Tensor<f64>`, `Tensor<i64>` or `Tensor<i32>` to a GPU in its own type (`DeviceElement`), and
+  `host()` back. There `+ - * /` (both operands on that GPU) run as one kernel, `sum()` adds in parts of 4096 and
+  `matmul` adds each element's products in order, so integer results equal the host's. Apple GPUs have no f64: there
+  an f64 is a pair of f32 (about 48 significant bits).
+- `gizai/tensor/linalg` is the linear algebra of `Tensor<f64>` matrices (any view), as numpy.linalg: `cholesky`,
+  `choleskySolve`, `eigh` (cyclic Jacobi, eigenvalues descending), `solveSymmetric` (Cholesky, else the
+  pseudo-inverse), `pseudoSolve`, `columnMeans` and `principalComponents`. A product is `matmul` (xᵀx is
+  `x.transpose().matmul(x)`). `Sparse.of` assembles a sparse matrix in compressed rows from entries; its `matmul`
+  multiplies a vector, and `conjugateGradient` solves its symmetric positive definite systems with the diagonal as the
+  preconditioner.
 - `Tensor<f32>` keeps its own methods of those names (lanes, FMA tiles, the GPU, the lazy graph), chosen by static
   dispatch, also inside generic code. Its views are contiguous copies, so its kernels always read `data` row-major.
 
