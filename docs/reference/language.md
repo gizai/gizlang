@@ -208,7 +208,9 @@ The compiler applies these alias rules:
   (`120` is i64, `120u` is u64) are part of the type identity, so `Boxed<0x78>` and `Boxed<120>`
   are one type, and `Boxed<7>` is another. In the generic body, the parameter is that integer as a
   constant: `function Boxed.tag<MASK>(self: Boxed<MASK>): u64 { return self.word & u64(MASK); }`.
-  An integer type argument is not a value type: `Holder<3>` for `{ value: T }` is E_TYPE.
+  An integer type argument is not a value type: `Holder<3>` for `{ value: T }` is E_TYPE. A module constant of an
+  integer literal is that integer as a type argument (`const BLOCK = 64;` then `Tile<BLOCK>`), unless a type has its
+  name.
 
 ### Modules and packages
 
