@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Console output for generated code (value text and UTF-8 validation are format.c; base64 is base64.c). */
+/* Console output for generated code (value text and UTF-8 validation are text.giz; base64 is base64.c). */
 #include "runtime.h"
 #include <stdio.h>
 #include <stdlib.h>

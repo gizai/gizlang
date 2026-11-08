@@ -83,25 +83,25 @@ GIZLANG_ABI_ASSERT(sizeof(Gizlang_Context) == 72 * 8, "context ABI mismatch");
  * saves it per coroutine; threads and pure workers inherit it explicitly.
  * Its lifetime is retained by the Live host, independently of the native ABI. */
 extern GIZLANG_TLS void *gizlang_live_generation;
-/* An uncaught thrown string, or a failed expectation's message (gizlang/test), said after a fault's trace (format.c
+/* An uncaught thrown string, or a failed expectation's message (gizlang/test), said after a fault's trace (fault.giz
  * gizlang_fault_thrown): a copy of its first GIZLANG_THROWN_BYTES, made on the first fault; length -1 when none. A diff
  * of two values is many lines, so the bound is 64 KiB. */
 enum { GIZLANG_THROWN_BYTES = 65536 };
 extern GIZLANG_TLS char *gizlang_thrown_text;
 extern GIZLANG_TLS int64_t gizlang_thrown_length;
-/* What the thrown text is: a thrown string or a failed expectation (0), or a failed assert's source (format.c
+/* What the thrown text is: a thrown string or a failed expectation (0), or a failed assert's source (fault.giz
  * gizlang_fault_assert), which the report says after the fault's name. */
 enum { GIZLANG_THROWN_ASSERT = 1, GIZLANG_THROWN_EXPECTATION = 2 };
-extern GIZLANG_TLS int32_t gizlang_thrown_kind;
-/* Set by the native runtime: moduleGet's initializer bracket (format.c gizlang_module_making). */
+extern GIZLANG_TLS int64_t gizlang_thrown_kind;
+/* Set by the native runtime: moduleGet's initializer bracket (fault.giz gizlang_module_making). */
 extern void (*gizlang_module_hook)(Gizlang_Context *, int64_t);
-/* The running test's mark, time limit and failed soft expectations (format.c gizlang_test_mark, gizlang_test_soft_failed), and the soft messages, which run_test reads. */
+/* The running test's mark, time limit and failed soft expectations (fault.giz gizlang_test_mark, gizlang_test_soft_failed), and the soft messages, which run_test reads. */
 extern GIZLANG_TLS int64_t gizlang_test_marked;
 extern GIZLANG_TLS int64_t gizlang_test_limit_ms;
 extern GIZLANG_TLS int64_t gizlang_test_soft;
 extern GIZLANG_TLS char *gizlang_test_soft_text;
 extern GIZLANG_TLS int64_t gizlang_test_soft_length;
-/* The running test's toMatchSnapshot values, one escaped line each (format.c gizlang_test_snapshot), which run_test reports. */
+/* The running test's toMatchSnapshot values, one escaped line each (fault.giz gizlang_test_snapshot), which run_test reports. */
 extern GIZLANG_TLS char *gizlang_test_snapshots;
 extern GIZLANG_TLS int64_t gizlang_test_snapshots_length;
 void *gizlang_live_snapshot(void);
