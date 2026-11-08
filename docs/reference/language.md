@@ -1007,6 +1007,11 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   incomplete gamma functions `gammaP` and `gammaQ` (chi-square, Poisson) and the regularized incomplete beta function
   `betaInc` (Student's t, F, binomial). P and Q each come from their own series or continued fraction, so a far tail
   keeps its digits.
+- `solveOde(f, t0, y0, t1, tolerance)` solves y' = f(t, y) by the Dormand-Prince 5(4) pair with adaptive steps, forward
+  or backward in time. It gives each time it stepped to and the state there.
+- `gizlang/linalg` keeps a sparse matrix (`Sparse`, made by `sparseOf` from entries) in compressed rows.
+  `sparseMultiply` multiplies it by a vector. `conjugateGradient` solves its symmetric positive definite systems, with
+  the diagonal as the preconditioner.
 - `gizlang/ndarray` has `NdArray<T>`, an n-dimensional array of any element type. It is a view of a buffer: a shape,
   a stride for each axis (in elements) and an offset. `slice` (with a step, also negative), `at`, `permute`,
   `transpose` and `broadcastTo` (stride 0) copy nothing. `reshape` copies nothing on contiguous data. An `NdArray`
