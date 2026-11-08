@@ -137,7 +137,9 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | `report S [VIEW]` | The text views for a person (below). |
 
 A target (`--target`) is `process:N` (a process's whole run; process 0 by default), `span:TEXT` (every span whose name
-holds TEXT: each HTTP request of a route, each statement), or a span's record id. `--run N` reads run N of a
+holds TEXT: each HTTP request of a route, each statement), or a span's record id. A span target narrows every view
+to the time of those spans in their process: `top S --target "span:db select SELECT sum"` is the CPU of those GizDB
+statements, with no times copied by hand. `--run N` reads run N of a
 session alone (1 is the cold run). Every row of a group (`io`, `net`, `gpu`) has its count, total, p50, p95, p99, the
 longest, the bytes, the most in flight at once and the ids of its slowest records, for `query`.
 
