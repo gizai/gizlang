@@ -313,5 +313,5 @@ Most past gains came from a few habits. The mechanisms are documented in
 - Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
   (a C library lock) is the 10 ms wchan estimate.- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
-The recorder is `runtime/profile.c`. The format and its reader are `tools/perf/format.giz`, the sessions
+The recorder is `runtime/profile.giz`. The format and its reader are `tools/perf/format.giz`, the sessions
 `tools/perf/session.giz` and the causal analysis `tools/perf/analysis.giz`: a tool of your own can import them.
