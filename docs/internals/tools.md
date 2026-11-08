@@ -5,7 +5,7 @@ description: "How the toolchain is built and run: bin/giz, the command line and 
 
 This page is for maintainers of the toolchain. It says how `bin/giz` builds the toolchain and how the command line,
 the formatter, the language server and the debugger work inside. The [command-line guide](../guides/command-line.md)
-and the [editors and debugging guide](../guides/editors.md) say how to use them.
+and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) guides say how to use them.
 
 All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler and the C runtime), then runs
 the Gizlang command line, `tools/cli/main.giz`, for every command.
@@ -337,7 +337,7 @@ server (`gizlang/place`). Emmet works, and a typed `>` of an opening tag adds it
 
 The extension keeps no second copy of a rule of the toolchain: the Test Explorer reads `giz test --json`, the debug
 adapter is `giz debug --dap`, and the place of a `.ghtml` position comes from the server. The
-[editors and debugging guide](../guides/editors.md) has its use and settings and the setup of other editors.
+[editors guide](../guides/editors.md) has its use and settings and the setup of other editors.
 
 ### Test
 
@@ -346,7 +346,7 @@ drives a complete framed session through pipes. The test and the launcher inheri
 
 ## Debugger
 
-The [editors and debugging guide](../guides/editors.md#debug-a-program) shows how to debug. This section is how it
+The [debugging guide](../guides/debugging.md) shows how to debug. This section is how it
 works.
 
 `giz build --debug FILE` builds the program at -O0 with DWARF for its Gizlang sources: line tables, a subprogram
@@ -355,7 +355,7 @@ The IR goes to the link with a mark that names its folder and entry (`debugMark`
 splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
 parallel. A gizdb debug build takes about 75 s cold and 15 s after an edit (it was over 15 minutes as one module).
 
-`giz debug` (`tools/cli/debug.giz`) is the one debug adapter of every client. It builds into the store, under a folder
+`giz debug` (`tools/cli/debug.giz`) is the one debug engine of every client. It builds into the store, under a folder
 named by the hash of the source's full path, so two files with one name in two folders are two programs. The engine is
 gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
 
@@ -363,13 +363,24 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
   `tools/cli/frames.giz` that `giz lsp` uses too. It rewrites the `program` of a `launch` of a `.giz` file to its
   build. gdb 15 starts the program when it receives `launch`, before the client sends the breakpoints, so the adapter
   holds `launch` until `configurationDone`.
-- `--json` is a client of the same protocol: it sets the breakpoints by absolute path, and at each `stopped` event
-  asks for the stack trace, the scopes (without registers), the variables (a record by its fields, two levels deep)
-  and each `--eval`. Frames without a source (the runtime's entry) are left out.
+- Any other run is a session, a client of the same protocol (`session`). Its requests come from one place each: the
+  `--break` and `--eval` of a scripted run, or a line of standard input (a DAP request as JSON with `--json`, a short
+  command at a terminal, which becomes the same request; any other line is the debugger's own command through
+  `evaluate` in the `repl` context). At each `stopped` event it asks for the stack trace, the scopes (without
+  registers) and the variables of the top frame with a source; frames without a source (the runtime's entry) are left
+  out. `--json` writes DAP messages; a terminal gets the same bodies as text.
+- Values have one view (`shown`): a record by its fields, and a `string`, `bytes` or `Vec`, which the DWARF describes as
+  `{data, length}`, by its items, read with `evaluate`. gdb 15 cannot show a DWARF array with a dynamic data location
+  (DW_AT_data_location) as a field or an item, so the DWARF does not describe one.
+- Every function that leaves with a fault calls `gizlang_fault_frame` before it releases its frame
+  ([compiler](compiler.md)), so a function breakpoint there stops at the fault with its locals. The failing function's
+  callers call it too as the fault leaves them: a stop whose stack is the last fault stop's without its top frame goes
+  on with no report. `setFunctionBreakpoints` of a client keeps this one.
+- A session ends: after 100 stops, at the end of standard input, or after `--timeout` (the debugger is killed).
 
-`tests/tools/debug` checks the metadata, the binary's DWARF, and `giz debug --json` and `--dap` against a small adapter
-(`adapter.giz`), as the test hosts have no debugger. `tests/tools/vscode/manifest.test.giz` checks the debugger
-contribution.
+`tests/tools/debug` checks the metadata, the binary's DWARF, `giz debug --json` and `--dap` against a small adapter
+(`adapter.giz`), and a session for an agent under gdb: requests on standard input, a condition, Gizlang values and the
+stop at a fault. `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
 
 ## Private native release construction
 

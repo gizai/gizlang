@@ -47,6 +47,7 @@ your change needs.
 | Compiler, bootstrap, goldens | [COMPILER](docs/internals/compiler.md) |
 | Runtime, memory, tasks, system | [RUNTIME](docs/internals/runtime.md), [MEMORY](docs/internals/memory.md), [SYSTEM](docs/internals/system.md) |
 | The command line and tools | [TOOLS](docs/internals/tools.md) |
+| Debugging a program: stops, values, faults, sessions for agents | [DEBUGGING](docs/guides/debugging.md) |
 | Markup files (`.ghtml`, pages) | [GHTML](docs/reference/ghtml.md) |
 | GizWeb | [WEB-ARCHITECTURE](docs/internals/web.md), [web/README](web/README.md) |
 | GizDB | [DATABASE](docs/internals/database.md) |

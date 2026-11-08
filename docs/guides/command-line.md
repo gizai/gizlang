@@ -6,7 +6,7 @@ description: "The daily work with the giz command: make a project, run it, check
 This guide shows the daily work with the `giz` command: make a project, run it, check it,
 test it, format it, build an executable, update it live, and use packages. It also shows the
 machine-readable output for AI agents. Editors and debuggers have their own guide:
-[Editors and debugging](editors.md).
+[Editors](editors.md) and [Debugging](debugging.md).
 
 - This guide is task-oriented. The command reference gives each option.
 - Each example shows real output from the current toolchain. Long output is trimmed (`…`).
@@ -436,7 +436,7 @@ Hello, Eve.
 | `-o PATH` | The executable at PATH. It may come before or after FILE. |
 | `--fast` | Link fast: -O0. The test runner builds its suites so, and every build inside a suite is linked so too. Do not use it for a program that you ship. |
 | `--release` | Link optimized (-O2, ThinLTO) inside a test run as well, for a suite that measures speed. |
-| `--debug` | Unoptimized, with DWARF for a debugger; with `--release`, optimized with the same DWARF ([Editors and debugging](editors.md#debug-a-program)). |
+| `--debug` | Unoptimized, with DWARF for a debugger; with `--release`, optimized with the same DWARF ([Debugging](debugging.md)). |
 | `--store` | Build into the machine store only, with no output file. |
 | `--wasm` | A wasm64 module. |
 
@@ -644,7 +644,7 @@ the output. Refer also to [Gizlang for agents](https://gizstack.com/docs/platfor
 | Identify the toolchain and its operations | `giz capabilities` | JSON (`gizlang.capabilities.v1`) |
 | Get source diagnostics, without tests or execution | `giz check --json FILE` | JSON, or nothing |
 | Run tests and read each result | `giz test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
-| Stop at lines and read the frames and variables | `giz debug --json --break FILE:LINE FILE` ([Editors and debugging](editors.md#for-an-agent-or-a-script)) | One JSON line for each stop |
+| Stop at lines and faults and read the frames and variables | `giz debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE` ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
 | Read declarations, effects and the source hash | `giz outline --json FILE` | JSON |
 | Change declarations in one checked transaction | `giz edit FILE` (request on standard input) | Report, or JSON (`gizlang.edit`) |
 | Read the declarations about some words | `giz context FILE WORD...` | Source text |
