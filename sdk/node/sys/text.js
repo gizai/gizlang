@@ -70,8 +70,10 @@ export function gizlang_text_base64_decode(text) {
     return { data: out, error: 0 };
 }
 
-/** sdk/sys/text.giz hostIndexOf: NEEDLE in HAY[START, END), no byte at or past END read. */
+/** sdk/sys/text.giz hostIndexOf: NEEDLE in HAY[START, END), never found at or past END. */
 export function hostIndexOf(hay, needle, start, end) {
+    // One byte (`<`, a line feed) needs no Buffer view: making one each call was most of a short search.
+    if (needle.length === 1) { const at = hay.indexOf(needle[0], start); return at < 0 || at >= end ? -1 : at; }
     if (Buffer !== undefined) { return Buffer.from(hay.buffer, hay.byteOffset, end).indexOf(needle, start); }
     // As Buffer.indexOf: an empty needle is found at START; the first byte is found natively, then the rest compared.
     const n = needle.length; if (n === 0) { return Math.min(start, end); }
@@ -89,3 +91,53 @@ export function hostDecimal(data, start, end) { return Number(latin1(data.subarr
 
 /** sdk/sys/text.giz hostF64: X as String(x) writes it, in bytes. */
 export function hostF64(x) { return encoder.encode(String(x)); }
+
+// sdk/sys/text.giz hostWordHash: core/collections.giz wordHash, bit for bit, on 16-bit limbs (exact in a double), so no
+// BigInt is made but the result's. A 64-bit value is four limbs, least significant first.
+const P0 = limbs(0xa0761d64, 0x78bd642f); // 11562461410679940143
+const P1 = limbs(0xe7037ed1, 0xa0b428db); // 16646288086500911323
+const P2 = limbs(0x61c88646, 0x80b583eb); // 7046029254386353131; its ^ n is made per call
+function limbs(hi, lo) { return [lo & 0xffff, lo >>> 16, hi & 0xffff, hi >>> 16]; }
+const product = new Float64Array(8);
+/** a.wrappingMul(b) ^ a.mulHigh(b) on limbs, into OUT. */
+function fold(a, b, out) {
+    product.fill(0);
+    for (let i = 0; i < 4; i++) {
+        let carry = 0;
+        for (let j = 0; j < 4; j++) {
+            const t = product[i + j] + a[i] * b[j] + carry;
+            carry = Math.floor(t / 65536); product[i + j] = t - carry * 65536;
+        }
+        product[i + 4] += carry;
+    }
+    for (let k = 0; k < 4; k++) { out[k] = product[k] ^ product[k + 4]; }
+}
+function xorInto(a, b) { for (let k = 0; k < 4; k++) { a[k] ^= b[k]; } }
+function wordAt(data, i, out) {
+    out[0] = data[i] | (data[i + 1] << 8); out[1] = data[i + 2] | (data[i + 3] << 8);
+    out[2] = data[i + 4] | (data[i + 5] << 8); out[3] = data[i + 6] | (data[i + 7] << 8);
+}
+export function hostWordHash(data, from, to) {
+    if (from < 0 || to > data.length || from > to) { throw new RangeError("hash: range outside its buffer"); }
+    const n = to - from;
+    const h = [0, 0, 0, 0], w = [0, 0, 0, 0], tail = [0, 0, 0, 0];
+    const size = limbs(Math.floor(n / 4294967296), n >>> 0);
+    const seed = P0.slice(); xorInto(seed, size); fold(seed, P1, h);
+    if (n >= 8) {
+        let i = from;
+        while (i + 8 < to) { wordAt(data, i, w); xorInto(w, h); fold(w, P0, h); i += 8; }
+        wordAt(data, to - 8, tail);
+    } else if (n >= 4) {
+        const a = to - 4;
+        tail[0] = data[a] | (data[a + 1] << 8); tail[1] = data[a + 2] | (data[a + 3] << 8);
+        tail[2] = data[from] | (data[from + 1] << 8); tail[3] = data[from + 2] | (data[from + 3] << 8);
+    } else if (n > 0) {
+        const v = (data[from] << 16) | (data[from + (n >> 1)] << 8) | data[to - 1];
+        tail[0] = v & 0xffff; tail[1] = v >>> 16;
+    }
+    xorInto(h, tail); xorInto(h, P1);
+    const last = P2.slice(); xorInto(last, size); fold(h, last, w);
+    const hi = w[2] + w[3] * 65536, lo = w[0] + w[1] * 65536;
+    // u64 is a Number up to 2^53 - 1 and a BigInt above (runtime.js unsigned).
+    return hi < 2097152 ? hi * 4294967296 + lo : (BigInt(hi) << 32n) | BigInt(lo);
+}
