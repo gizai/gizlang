@@ -31,3 +31,19 @@ import { flatForm, objectOf } from "../runtime.js";
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 
+
+/** sdk/sys/memory.giz hostFields: the fields of FLAT's object as gizlang_memory_json's text names them, without making
+ * and reading the text (a row's key read every field so: a tenth of a todo page on Node). A key JSON leaves out (an
+ * undefined or a function) is left out; a number that is not finite is null, as JSON writes it. */
+export function hostFields(flat) {
+    const object = objectOf(flat); const out = [];
+    for (const name of Object.keys(object)) {
+        const value = object[name];
+        if (value === undefined || typeof value === "function" || typeof value === "symbol") { continue; }
+        if (value === null || (typeof value === "number" && !Number.isFinite(value))) { out.push(name, "", ""); continue; }
+        // A string is itself and a bigint its digits, as jsonFields reads the JSON string that the replacer made of it.
+        out.push(name, "=", typeof value === "string" ? value : typeof value === "bigint" ? value.toString()
+            : JSON.stringify(value, (key, v) => (typeof v === "bigint" ? v.toString() : v)) ?? String(value));
+    }
+    return out;
+}

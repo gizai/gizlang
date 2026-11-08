@@ -98,19 +98,18 @@ const P0 = limbs(0xa0761d64, 0x78bd642f); // 11562461410679940143
 const P1 = limbs(0xe7037ed1, 0xa0b428db); // 16646288086500911323
 const P2 = limbs(0x61c88646, 0x80b583eb); // 7046029254386353131; its ^ n is made per call
 function limbs(hi, lo) { return [lo & 0xffff, lo >>> 16, hi & 0xffff, hi >>> 16]; }
-const product = new Float64Array(8);
-/** a.wrappingMul(b) ^ a.mulHigh(b) on limbs, into OUT. */
+/** a.wrappingMul(b) ^ a.mulHigh(b) on limbs, into OUT: the 16 limb products summed by column (each below 2^35, exact),
+ * then carried once. */
 function fold(a, b, out) {
-    product.fill(0);
-    for (let i = 0; i < 4; i++) {
-        let carry = 0;
-        for (let j = 0; j < 4; j++) {
-            const t = product[i + j] + a[i] * b[j] + carry;
-            carry = Math.floor(t / 65536); product[i + j] = t - carry * 65536;
-        }
-        product[i + 4] += carry;
-    }
-    for (let k = 0; k < 4; k++) { out[k] = product[k] ^ product[k + 4]; }
+    const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+    let t = a0 * b0; let c = Math.floor(t / 65536); const r0 = t - c * 65536;
+    t = a0 * b1 + a1 * b0 + c; c = Math.floor(t / 65536); const r1 = t - c * 65536;
+    t = a0 * b2 + a1 * b1 + a2 * b0 + c; c = Math.floor(t / 65536); const r2 = t - c * 65536;
+    t = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + c; c = Math.floor(t / 65536); const r3 = t - c * 65536;
+    t = a1 * b3 + a2 * b2 + a3 * b1 + c; c = Math.floor(t / 65536); const r4 = t - c * 65536;
+    t = a2 * b3 + a3 * b2 + c; c = Math.floor(t / 65536); const r5 = t - c * 65536;
+    t = a3 * b3 + c; const r7 = Math.floor(t / 65536); const r6 = t - r7 * 65536;
+    out[0] = r0 ^ r4; out[1] = r1 ^ r5; out[2] = r2 ^ r6; out[3] = r3 ^ r7;
 }
 function xorInto(a, b) { for (let k = 0; k < 4; k++) { a[k] ^= b[k]; } }
 function wordAt(data, i, out) {
