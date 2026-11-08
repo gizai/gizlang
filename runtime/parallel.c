@@ -6,10 +6,10 @@
  * shared counter to the caller's thread and a pool of threads that live as
  * long as the process (as rayon's): one per CPU the process may use (its
  * affinity, as Rust's available_parallelism), less the caller. Pool threads
- * keep their allocator caches (runtime/memory.c), so a section's memory is
+ * keep their allocator caches (runtime/memory.giz), so a section's memory is
  * reused by the next. Each thread gets its own context: no ambient authority,
  * no services, and slices of the caller's memory budget taken as it needs them
- * (gizlang_memory_more, runtime/memory.c), so one busy thread may use what the others do not
+ * (gizlang_memory_more, runtime/memory.giz), so one busy thread may use what the others do not
  * (it was a fixed 1/threads share: 256 MB of 4 GiB on 16 CPUs). What the body reads is
  * marked shared by the caller (compiler/ownership.giz emitMarkOp): threads change
  * its reference counts atomically. The
@@ -107,7 +107,7 @@ typedef struct Job { int (*run)(void *); void *argument; struct Job *next; } Job
 static Job *jobs;
 static int64_t jobs_queued;
 enum { RECLAIM_WAIT_NS = 100000000 };
-/* Over the memory limit (memory.c reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
+/* Over the memory limit (memory.giz reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
  * most RECLAIM_WAIT_NS, so the next measure sees it. A thread that runs a section frees into its pages as it goes. */
 static void reclaim_waiting(void) {
     pthread_mutex_lock(&lock);

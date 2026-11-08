@@ -3,8 +3,8 @@
 
 /* The runtime without a C library: what generated code calls of the runtime, for a host that gives only
  * memory and the console (bare.h): Wasm (wasm.c). It keeps the native ABI (64-bit pointers, the context's word
- * offsets), so the same IR compiles for native and Wasm. Single threaded: blocks come
- * from per-class free lists over the host's memory, and tasks, threads and I/O are not provided yet. Shared with
+ * offsets), so the same IR compiles for native and Wasm. Single threaded: blocks come from the runtime's allocator
+ * (memory.giz) over the host's memory, and tasks, threads and I/O are not provided yet. Shared with
  * the native runtime: the runtime package, and Refs over one World's heap (refs.c, heap.c,
  * resources.c, value_layout.c), which build against the headers of runtime/libc. */
 #include "bare.h"
@@ -76,59 +76,13 @@ u128 __multi3(u128 a, u128 b) {
     return ((u128)high << 64) | low;
 }
 
-/* Blocks: 16-byte classes up to 1 KiB, then powers of two; a freed block
- * goes on its class's list and is taken first. */
-enum { STEP = 16, SMALL = 1024, CLASSES = 64 + 48 };
-static void *lists[CLASSES];
-static unsigned char *bump, *limit;
-static unsigned class_of(uint64_t size) {
-    if (size <= SMALL) return (unsigned)((size + STEP - 1) / STEP);
-    return 64 + (unsigned)(64 - __builtin_clzll(size - 1));
-}
-static uint64_t class_size(unsigned index) { return index <= 64 ? (uint64_t)index * STEP : (uint64_t)1 << (index - 64); }
-static unsigned char *aligned(unsigned char *at) { return (unsigned char *)(((uintptr_t)at + STEP - 1) & ~(uintptr_t)(STEP - 1)); }
-uint64_t gizlang_block_size(uint64_t size) { return size ? class_size(class_of(size)) : 0; }
-void *gizlang_block_alloc(uint64_t size) {
-    if (!size) return 0;
-    unsigned index = class_of(size);
-    void *block = lists[index];
-    if (block) { lists[index] = *(void **)block; return block; }
-    uint64_t rounded = class_size(index);
-    bump = aligned(bump);
-    if (!bump || (uint64_t)(limit - bump) < rounded) {
-        uint64_t got = rounded + STEP;
-        unsigned char *region = (unsigned char *)(uintptr_t)gizlang_entry_memory((int64_t)(uintptr_t)&got);
-        if (!region) return 0;
-        /* A region apart from the last one leaves the last one's tail unused. */
-        if (region != limit) bump = aligned(region);
-        limit = region + got;
-        if ((uint64_t)(limit - bump) < rounded) return 0;
-    }
-    block = bump; bump += rounded; return block;
-}
-void *gizlang_block_take(uint64_t *size) { *size = gizlang_block_size(*size); return gizlang_block_alloc(*size); }
-void *gizlang_block_take_zeroed(uint64_t *size) { void *block = gizlang_block_take(size); if (block) memset(block, 0, (size_t)*size); return block; }
-uint64_t gizlang_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed) { return gizlang_buffer_take_in(context, bytes, zeroed); }
-uint64_t gizlang_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes) { return gizlang_buffer_grow_in(context, address, bytes); }
-void gizlang_block_free(void *block, uint64_t size) {
-    if (!block || !size) return;
-    unsigned index = class_of(size);
-    *(void **)block = lists[index]; lists[index] = block;
-}
-void *gizlang_block_resize(void *block, uint64_t old, uint64_t size) {
-    if (old && size && class_of(old) == class_of(size)) return block;
-    void *moved = gizlang_block_alloc(size);
-    if (!moved) return 0;
-    memcpy(moved, block, (size_t)(old < size ? old : size));
-    gizlang_block_free(block, old);
-    return moved;
-}
-/* The C library's allocation for the heap (heap.c, resources.c): a block
+/* The C library's allocation for the heap (heap.c, resources.c): a block of the runtime's allocator (memory.giz)
  * with its size in a 16-byte header, keeping 16-byte alignment. */
+enum { HEADER = 16 };
 void *malloc(size_t size) {
-    uint64_t *block = gizlang_block_alloc((uint64_t)size + STEP);
+    uint64_t *block = gizlang_block_alloc((uint64_t)size + HEADER);
     if (!block) return 0;
-    block[0] = (uint64_t)size + STEP; return block + 2;
+    block[0] = (uint64_t)size + HEADER; return block + 2;
 }
 void free(void *data) { if (data) { uint64_t *block = (uint64_t *)data - 2; gizlang_block_free(block, block[0]); } }
 void *calloc(size_t count, size_t size) {
@@ -140,25 +94,11 @@ void *calloc(size_t count, size_t size) {
 void *realloc(void *data, size_t size) {
     if (!data) return malloc(size);
     uint64_t *block = (uint64_t *)data - 2;
-    uint64_t *moved = gizlang_block_resize(block, block[0], (uint64_t)size + STEP);
+    uint64_t *moved = gizlang_block_resize(block, block[0], (uint64_t)size + HEADER);
     if (!moved) return 0;
-    moved[0] = (uint64_t)size + STEP; return moved + 2;
+    moved[0] = (uint64_t)size + HEADER; return moved + 2;
 }
 
-/* The memory budget, as memory.c keeps it, with one thread and no shared budget. */
-__thread char gizlang_thread_mark;
-__thread int64_t gizlang_marked_bytes;
-_Atomic int64_t gizlang_shared_bytes;
-int64_t gizlang_memory_limit(void) { return GIZLANG_MEMORY_LIMIT; }
-int64_t gizlang_memory_limit_bytes(int32_t *status, void *context) {
-    (void)status; (void)context; return gizlang_memory_limit();
-}
-int64_t gizlang_memory_resident_bytes(int32_t *status, void *context) { (void)status; (void)context; return 0; }
-uint64_t gizlang_memory_pressed(void) { return 0; }
-int64_t gizlang_memory_room_bytes(int32_t *status, void *context) { (void)status; (void)context; return INT64_MAX; }
-/* The bare runtime has its own allocator: Memory.census lists the heap's objects only. */
-void gizlang_block_census(Gizlang_BlockCensus *census) { memset(census, 0, sizeof(*census)); }
-int64_t gizlang_memory_set_essential(int32_t *status, void *context, int64_t on) { (void)status; (void)context; (void)on; return 0; }
 /* Replay (runtime/replay.h) is native only: it stays off, so generated code
  * never calls these. */
 int32_t gizlang_replay_mode = 0;
@@ -167,18 +107,6 @@ void gizlang_replay_put(int32_t *status, Gizlang_Context *context, int64_t kind,
 }
 void gizlang_replay_take(int32_t *status, Gizlang_Context *context, int64_t kind, const void *layout, void *value) {
     (void)context; (void)kind; (void)layout; (void)value; *status = GIZLANG_FAULT_TASK;
-}
-void gizlang_memory_settle(int64_t *context) {
-    int64_t marked = gizlang_marked_bytes;
-    if (!marked) return;
-    gizlang_marked_bytes = 0; context[4] += marked; gizlang_shared_bytes += marked;
-}
-int32_t gizlang_memory_more(int64_t *context, int64_t needed) {
-    if (gizlang_marked_bytes && gizlang_shared_bytes + gizlang_marked_bytes <= gizlang_memory_limit()) {
-        gizlang_memory_settle(context);
-        return context[4] >= needed;
-    }
-    return 0;
 }
 
 static void put(int32_t stream, const void *bytes, uint64_t length) { gizlang_entry_write(stream, (int64_t)(uintptr_t)bytes, (int64_t)length); }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* runtime/memory.c: blocks whose size the caller passes back. */
+/* runtime/memory.giz: blocks whose size the caller passes back, the budget and the process's bound, for C callers. */
 #ifndef GIZLANG_MEMORY_H
 #define GIZLANG_MEMORY_H
 #include <stdint.h>
@@ -22,11 +22,11 @@ uint64_t gizlang_block_size(uint64_t size);
 void *gizlang_block_take(uint64_t *size);
 /* The same, zeroed (filled(n, 0)). */
 void *gizlang_block_take_zeroed(uint64_t *size);
-/* Refill a context's budget from the shared one it draws on (memory.c). */
+/* Refill a context's budget from the shared one it draws on (memory.giz). */
 int32_t gizlang_memory_more(int64_t *context, int64_t needed);
 /* The calling thread, as the address of a thread-local no other live thread
  * shares: an owner check costs a compare, not pthread_self and _equal. */
-extern GIZLANG_TLS char gizlang_thread_mark;
+extern GIZLANG_TLS int64_t gizlang_thread_mark;
 static inline const void *gizlang_thread(void) { return &gizlang_thread_mark; }
 /* The lowest stack address the calling thread's Gizlang frames may reach:
  * its stack's end plus GIZLANG_STACK_RESERVE for the C code they call
@@ -40,7 +40,7 @@ int64_t gizlang_stack_floor(void);
  * each World's budget, the bound on bytes shared between threads, and the
  * bound on all the process's blocks together (gizlang_memory_resident). */
 int64_t gizlang_memory_limit(void);
-/* 2 MiB pages for the SIZE bytes at BLOCK when free 2 MiB blocks hold TOUCHED of them (memory.c: a fragmented host compacts
+/* 2 MiB pages for the SIZE bytes at BLOCK when free 2 MiB blocks hold TOUCHED of them (memory.giz: a fragmented host compacts
  * and fails on each first write). */
 void gizlang_memory_huge(void *block, uint64_t size, uint64_t touched);
 #if defined(__linux__)
@@ -73,7 +73,7 @@ extern GIZLANG_TLS int64_t gizlang_marked_bytes;
 #endif
 extern _Atomic int64_t gizlang_shared_bytes;
 void gizlang_memory_settle(int64_t *context);
-/* A budget scope (memory.c, Memory.budgeted), on the stack of the call it
+/* A budget scope (memory.giz, Memory.budgeted), on the stack of the call it
  * bounds. REST is the outer budget set aside, BUDGET the outer word 1,
  * TRACED the trace depth at entry, LEFT the scope's budget while its task is
  * parked. */
@@ -90,7 +90,7 @@ int64_t gizlang_memory_scope_failed(int32_t *status, void *context);
 /* The running task's scopes leave and take back word 4 at a task switch. */
 void gizlang_memory_scope_park(int64_t *context);
 void gizlang_memory_scope_resume(int64_t *context);
-/* This OS thread's tag in runtime handles and channel ids (memory.c). */
+/* This OS thread's tag in runtime handles and channel ids (memory.giz). */
 enum {
     GIZLANG_HANDLE_INDEX_BITS = 20, GIZLANG_HANDLE_THREAD_BITS = 12,
     GIZLANG_HANDLE_GENERATION_SHIFT = GIZLANG_HANDLE_INDEX_BITS + GIZLANG_HANDLE_THREAD_BITS,
@@ -111,18 +111,18 @@ extern void (*gizlang_memory_reclaim_waiting)(void);
  * threads keep and waits until they did, briefly. */
 extern void (*gizlang_memory_reclaim_loops)(void);
 /* The process's anonymous resident memory, less the freed large blocks it keeps for reuse (reclaim gives them back first):
- * what GIZLANG_MEMORY_LIMIT bounds for all Worlds together (memory.c charge). A request past it, or past the limit less a
+ * what GIZLANG_MEMORY_LIMIT bounds for all Worlds together (memory.giz charge). A request past it, or past the limit less a
  * reserve for a thread that is not essential, fails as a budget does: fault 11. */
 int64_t gizlang_memory_resident(void);
 /* The bytes the host can still give before its kernel kills a process (cgroup and machine room); INT64_MAX where unknown. */
 int64_t gizlang_memory_room(void);
-/* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.c
+/* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.giz
  * measured): a World collects when it moved. */
 uint64_t gizlang_memory_pressed(void);
 /* Marks the calling thread as one that must not fail while others still use the limit (a server's engine loop): it may take the
  * reserve. */
 void gizlang_memory_essential(int on);
-/* The runtime's monotonic clocks (memory.c). Milliseconds from the coarse clock, a few ns to read and ticking every few ms:
+/* The runtime's monotonic clocks (memory.giz). Milliseconds from the coarse clock, a few ns to read and ticking every few ms:
  * for timeouts, idle pages and task slices. Nanoseconds from the precise one: for measured costs. */
 int64_t gizlang_clock_ms(void);
 int64_t gizlang_clock_ns(void);
@@ -138,26 +138,4 @@ static inline int64_t gizlang_buffer_capacity(const int64_t *block) { return blo
 /* The uniquely owned buffer at ADDRESS with room for BYTES, its contents kept (gizlang_rc_grow): the same address or
  * a new one, or 0 when the budget or the system refuses (the old buffer is then unchanged). */
 uint64_t gizlang_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes);
-/* Their bodies, which memory.c and wasm.c define them with, where the block allocator inlines: one call each. */
-static inline uint64_t gizlang_buffer_take_in(int64_t *context, uint64_t bytes, int32_t zeroed) {
-    if (bytes >= (UINT64_C(1) << 62)) return 0;
-    /* The block's own size is charged: a large one is rounded to its grid (gizlang_block_size). */
-    uint64_t total = gizlang_block_size(bytes + 16);
-    while ((int64_t)total > context[4]) if (!gizlang_memory_more(context, (int64_t)total)) return 0;
-    int64_t *block = zeroed ? gizlang_block_take_zeroed(&total) : gizlang_block_take(&total);
-    if (!block) return 0;
-    context[4] -= (int64_t)total; block[0] = 1; block[1] = (int64_t)total - 16;
-    return (uint64_t)(uintptr_t)(block + 2);
-}
-static inline uint64_t gizlang_buffer_grow_in(int64_t *context, uint64_t address, uint64_t bytes) {
-    if (bytes >= (UINT64_C(1) << 62)) return 0;
-    int64_t *block = (int64_t *)(uintptr_t)address - 2;
-    uint64_t total = gizlang_block_size(bytes + 16);
-    int64_t extra = (int64_t)total - 16 - gizlang_buffer_capacity(block);
-    while (extra > context[4]) if (!gizlang_memory_more(context, extra)) return 0;
-    int64_t *moved = gizlang_block_resize(block, (uint64_t)gizlang_buffer_capacity(block) + 16, total);
-    if (!moved) return 0;
-    context[4] -= extra; moved[1] = (int64_t)total - 16;
-    return (uint64_t)(uintptr_t)(moved + 2);
-}
 #endif
