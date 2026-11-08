@@ -167,13 +167,12 @@ A sharded run and the same run unsharded give the same result files (checked wit
 
 ## WebAssembly
 
-`wasm.giz` runs the core tests of the WebAssembly 2.0 spec (`test/core/*.wast` of WebAssembly/spec at tag wg-2.0) in
+`wasm.giz` runs the core tests of the WebAssembly 2.0 spec (`test/core/*.wast` and `test/core/simd/*.wast` of WebAssembly/spec at tag wg-2.0) in
 this process on gizvm/wasm, so `--engine` does not apply. A script is a section, and each of its commands is a case:
-a module, an action, or an assertion. Results of 2026-11-08: 27,416 of 27,997 commands pass and none fails.
+a module, an action, or an assertion. Results of 2026-11-08: 52,893 of 53,984 commands pass and none fails. The 58 SIMD scripts hold 25,987 of the commands, and 25,477 of them pass.
 
-- The 581 skipped cases are `assert_malformed` of a quoted module: they test a parser of the text format, and gizvm
+- The 1,091 skipped cases are `assert_malformed` of a quoted module: they test a parser of the text format, and gizvm
   reads only the binary format.
 - `assert_invalid`, `assert_malformed` and `assert_unlinkable` pass when the module is refused, whatever the message.
   `assert_trap` compares the message.
-- The SIMD scripts (`test/core/simd/`) are not run: gizvm/wasm has no `v128`.
 - `tests/vm/wasm.test.giz` keeps each engine fault that the suite found as a small script.
