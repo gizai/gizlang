@@ -976,6 +976,35 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
     }
     return status;
 }
+/* Task.within: the fault of task ID once it ends (0 when it returned), as gizlang_task_join, after it is cancelled when
+ * MILLISECONDS pass first. The deadline is a timer of the joiner, not a task: a request's deadline took two more tasks
+ * and their stacks (web/app.giz planned). A cancelled task that does not wait again still runs to its end. */
+int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int64_t id, int64_t milliseconds) {
+    Gizlang_Scheduler *scheduler = of(context);
+    Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || task == scheduler->current) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (task->state != TASK_DONE) {
+        Gizlang_Task *self = scheduler->current;
+        Sleeper sleep = {self, 0}; Gizlang_IOOp *timer = NULL;
+        if (gizlang_services_timer(scheduler->world, milliseconds > 0 ? (uint64_t)milliseconds : 0, slept, &sleep, &timer)) {
+            *status = GIZLANG_FAULT_TASK; return 0;
+        }
+        int32_t fault = 0;
+        while (task->state != TASK_DONE && !sleep.fired && !fault) {
+            self->next_waiter = task->waiters; task->waiters = self;
+            if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_JOIN; gizlang_profile_resource = (int64_t)profile_of(task); }
+            task->joiners++; fault = park_task(scheduler, 1); task->joiners--;
+            /* Woken by the timer or a cancel, not by its end (wake_waiters empties the list): leave the list. */
+            if (task->state != TASK_DONE) unwait(task, self);
+        }
+        if (!sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+        else if (task->state != TASK_DONE) { int64_t accepted = 0; (void)gizlang_task_cancel(context, id, &accepted); }
+        if (fault) { *status = fault; return 0; }
+    }
+    int64_t fault = 0; int32_t error = gizlang_task_join(context, id, &fault);
+    if (error) *status = error;
+    return fault;
+}
 /* Nanoseconds on the monotonic clock, not replayed: JavaScript's performance.now and process.hrtime (sdk/core/task.giz nanos). */
 int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *context) {
     (void)status; (void)context; return gizlang_clock_ns();

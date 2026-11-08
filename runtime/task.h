@@ -69,6 +69,8 @@ int32_t gizlang_thread_take(Gizlang_Context *, int64_t id, const char *key, int6
 /* Monotonic milliseconds. */
 int32_t gizlang_task_now(Gizlang_Context *, int64_t *milliseconds);
 int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *);
+/* Task.within: join ID, cancelling it once MILLISECONDS pass; its fault (0 when it returned). */
+int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *, int64_t id, int64_t milliseconds);
 
 /* For runtime adapters (I/O, channels): block the current task until another
  * party wakes it. Returns 12 if the task was cancelled while waiting; the
