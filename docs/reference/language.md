@@ -1001,6 +1001,12 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   `i32`, `u32` and `Complex<T>` implement it. Thus one algorithm over `T extends Numeric` runs on each of them.
 - `Complex<T>` (`Complex.of(re, im)`, `polar(r, theta)`) has `+ - * /`, unary `-`, `conj`, `norm`, and on
   `Complex<f64>` also `abs` and `arg`. Division scales by the larger part (Smith), so it does not overflow near 1e300.
+- `fft(re, im)` transforms a complex signal in place, for any length: radix 2 for a power of two, else Bluestein's
+  chirp transform. `inverseFft(re, im)` undoes it. Each root of unity comes from its own `cos` and `sin`.
+- Special functions: libm's `erf`, `erfc`, `tgamma` and `lgamma`, with `digamma`, `beta`, `logBeta`, the regularized
+  incomplete gamma functions `gammaP` and `gammaQ` (chi-square, Poisson) and the regularized incomplete beta function
+  `betaInc` (Student's t, F, binomial). P and Q each come from their own series or continued fraction, so a far tail
+  keeps its digits.
 - `gizlang/ndarray` has `NdArray<T>`, an n-dimensional array of any element type. It is a view of a buffer: a shape,
   a stride for each axis (in elements) and an offset. `slice` (with a step, also negative), `at`, `permute`,
   `transpose` and `broadcastTo` (stride 0) copy nothing. `reshape` copies nothing on contiguous data. An `NdArray`
