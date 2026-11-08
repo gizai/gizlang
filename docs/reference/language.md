@@ -209,6 +209,10 @@ The compiler applies these alias rules:
   differ by their bounds (`Box.kind<T extends Named>` beside `Box.kind<T>`): an instance takes the most bounded one
   whose bounds its type argument meets. Two methods for one instance, or two generic ones with the same bounds, are
   E_DUPLICATE.
+- A test of a generic's type arguments is decided when the generic is specialized: `if (T extends Ordered)`,
+  `if (T === f32)`, `T !== U`, and `&&`, `||` and `!` of them. Each instance keeps the arm it takes; the other arm is
+  not checked, so it may use what only its types have (`T.label()` where T is Named). A generic's one JavaScript body
+  has no T to decide by: such a test there is E_PORTABLE.
 - A method on any record can have its own type parameters:
   `function Pool.with<F, E>(self: Pool, work: F, failure: (error: PgError) => E): ReturnType<F>`.
 - Type arguments come from the arguments. An object literal or an empty `[]` gets its type
