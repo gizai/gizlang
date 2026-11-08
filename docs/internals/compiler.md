@@ -5,8 +5,8 @@ description: "How the compiler works: its modules, the bootstrap from the seed, 
 
 The compiler is the Gizlang package `compiler/`. Its `package.json` names each module (no sha256:
 git owns the bytes). The compiler has one entry, `compile(input: bytes, w: MutableView<i64>, out: MutableView<u64>): i64`.
-It changes source, a canonical graph or a package into LLVM IR or a diagnostic. The C driver
-(`runtime/compiler_driver.c`) only reads files, allocates the workspace and writes the result.
+It changes source, a canonical graph or a package into LLVM IR or a diagnostic. The compiler's main
+(`runtime/compiler.giz`, Gizlang in the runtime package) only reads files, allocates the workspace and writes the result.
 
 ## Contents
 
