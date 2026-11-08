@@ -743,8 +743,12 @@ thread, the program:
 
 If the filter cannot be set, the child exits with 71 without running. A browser's renderer
 reads the system's folders, its program's folder, the runtime's cache and the fonts, and
-writes only its frame folder and the sound, video and GPU devices. The renderer of a `file:`
-page reads every file (`tests/browser/renderer.test.giz`).
+writes only its frame folder, the sound output and the GPU. Of `/dev` it opens only those and
+the null, zero and random devices: no camera, microphone, disk or terminal. When the user lets
+a page use a camera or microphone, the window opens it and hands the renderer the open
+descriptor over a unix socket (descriptor 3, `Native.sendDescriptor` and `receiveDescriptor`).
+The renderer of a `file:` page reads every file outside `/dev`
+(`tests/browser/renderer.test.giz`).
 
 ### Handed resources
 
