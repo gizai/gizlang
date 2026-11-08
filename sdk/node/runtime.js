@@ -373,7 +373,8 @@ export function mulHighU(a, b) { return unsigned((BigInt(a) * BigInt(b)) >> 64n)
 export function vec(...items) { return items; }
 export function emptyVec() { return []; }
 /** A value stored in a new place (compiler projection storedValue): a Gizlang Vec, bytes, record or union is a value and
- * a JavaScript Array or object is shared, so it is copied to its depth. Other objects (a host's handle) stay shared. */
+ * a JavaScript Array or object is shared, so it is copied to its depth. Other objects (a host's handle) stay shared. What
+ * a copy may keep, the program that writes it decides (projection keptField): a class compiled in another unit cannot. */
 export function copy(v) {
     if (v === null || typeof v !== "object") { return v; }
     if (v instanceof Uint8Array) { return v.slice(); }
@@ -386,6 +387,8 @@ export function copy(v) {
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
 }
+/** The items of Vec V, each a copy: a loop binding that changes its item in place (projection changedItems). */
+export function copies(v) { return v.map(copy); }
 export function withCapacity(n) { return []; }
 /** bytes of capacity N: a buffer of N bytes, of which none is used yet, so `+=` and push fill it in place (grown). */
 export function withCapacityBytes(n) { const memory = new ArrayBuffer(Math.max(n, 1)); memory.$used = 0; return new Uint8Array(memory, 0, 0); }

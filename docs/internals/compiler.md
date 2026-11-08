@@ -594,8 +594,13 @@ stays the one original: nothing generated is kept in git.
 - A Vec, bytes, record or union is a value, and a JavaScript Array or object is shared, so a store into a new place
   copies it (runtime `copy`). No copy is made when no one can see the sharing (`markChanged`): a value of a record
   type that nothing changes in place, a value from a binding that nothing changes in place into another such binding,
-  and the items of a Vec written as the iterable of a `for ... of` whose binding nothing changes. A class copies itself
-  (`$copy`, its constructor): it copies only the fields that hold such values, and keeps a record that nothing changes.
+  and the items of a Vec written as the iterable of a `for ... of` whose binding nothing changes. A local binding that
+  the program changes in place owns its value: a name, field, cell or call result enters it as a copy, and a store
+  from it copies; a `for ... of` binding that changes its item gets a copy of each. A class copies itself (`$copy`,
+  its constructor): it keeps the fields of a type that nothing changes through a field, a cell or a module binding,
+  and copies only the cells of a Vec of such values.
+- Open: a callee may keep an argument (in a record it returns) while the caller's binding changes it in place later;
+  JavaScript then shows the change (the language's aliasing rule closes this).
 - A function that can suspend is `async`, and each call of it is awaited (`markSuspending`): one that waits on a task,
   a channel, a live cell or a leaf that returns a Promise (a stream, TLS), or calls such a function. Other I/O answers
   at once on Node (a file, the clock, a module `let`'s cell) and stays sync. A call of a function value whose type
