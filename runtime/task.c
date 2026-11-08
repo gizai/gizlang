@@ -118,7 +118,7 @@ int gizlang_live_replace(void *expected,void *publication) {
 
 enum {
     TASK_STACK_MIN_BYTES = 65536, TASK_STACK_DEFAULT_BYTES = 8 << 20,
-    TASK_WARM_STACKS = 16, TASK_TABLE_INITIAL_CAPACITY = 64,
+    TASK_WARM_STACKS = 16, TASK_WARM_MOST = 128, TASK_WARM_WINDOW_MS = 1000, TASK_TABLE_INITIAL_CAPACITY = 64,
     CHANNEL_TABLE_INITIAL_CAPACITY = 16, CHANNEL_MAX_CAPACITY = 1 << 24
 };
 
@@ -306,6 +306,9 @@ struct Gizlang_Scheduler {
      * with MADV_DONTNEED, so the list holds address space, not memory. MADV_FREE left them in the RSS and the cgroup
      * until the host ran short: a server held 120 MB after a burst of 10,000 connections. */
     void **spare; size_t spare_size; int64_t spares, spare_capacity, cold;
+    /* The stacks in use (stacked), the most in use at once in this window and in the last (peak, last_peak), and when
+     * the window began: release_stack keeps that many spares warm. */
+    int64_t stacked, peak, last_peak, peak_at;
     /* New stacks are cut from runs of neighbours (stack_cut): arena is the next one, arena_left how many are left. */
     char *arena; size_t arena_size; int64_t arena_left, arena_run;
 };
@@ -380,12 +383,22 @@ static void release_stack(Gizlang_Task *task) {
         void **grown = realloc(scheduler->spare, (size_t)capacity * sizeof(void *));
         if (grown) { scheduler->spare = grown; scheduler->spare_capacity = capacity; }
     }
-    /* The spares are a stack: the top TASK_WARM_STACKS stay warm, and the one that falls below them is freed to the
-     * kernel once (spare[0..cold) are freed). Freeing the stack just released instead cost an madvise and page faults
-     * on every task once more than TASK_WARM_STACKS spares were kept (4.6 per create in a FUSE mount). */
+    /* The spares are a stack: the top ones stay warm, and the one that falls below them is freed to the kernel once
+     * (spare[0..cold) are freed). Freeing the stack just released instead cost an madvise and page faults on every task
+     * once more than TASK_WARM_STACKS spares were kept (4.6 per create in a FUSE mount). As many stay warm as the
+     * scheduler ran at once in this second or the last, TASK_WARM_STACKS to TASK_WARM_MOST: with a fixed 16, a server
+     * with 50 requests at once gave back and faulted in a stack per request (madvise was 4% of its CPU, 2026-11-08). */
+    scheduler->stacked--;
+    int64_t now = gizlang_clock_ms();
+    if (now - scheduler->peak_at >= TASK_WARM_WINDOW_MS) {
+        scheduler->last_peak = scheduler->peak; scheduler->peak = scheduler->stacked; scheduler->peak_at = now;
+    }
+    int64_t warm = scheduler->peak > scheduler->last_peak ? scheduler->peak : scheduler->last_peak;
+    if (warm < TASK_WARM_STACKS) warm = TASK_WARM_STACKS;
+    if (warm > TASK_WARM_MOST) warm = TASK_WARM_MOST;
     if (scheduler->spares < scheduler->spare_capacity) {
         scheduler->spare[scheduler->spares++] = task->stack; scheduler->spare_size = task->stack_size;
-        if (scheduler->spares - scheduler->cold > TASK_WARM_STACKS) {
+        if (scheduler->spares - scheduler->cold > warm) {
             if (madvise(scheduler->spare[scheduler->cold], task->stack_size, MADV_DONTNEED) != 0) {
                 munmap(scheduler->spare[scheduler->cold], task->stack_size);
                 scheduler->spare[scheduler->cold] = scheduler->spare[--scheduler->spares];
@@ -812,9 +825,10 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     int fresh = !(scheduler->spares && scheduler->spare_size == task->stack_size);
     if (!fresh && scheduler->cold >= scheduler->spares) scheduler->cold = scheduler->spares - 1;
     task->stack = !fresh ? scheduler->spare[--scheduler->spares] : stack_cut(scheduler, task->stack_size);
+    if (task->stack != MAP_FAILED && ++scheduler->stacked > scheduler->peak) scheduler->peak = scheduler->stacked;
     if (!task->box || task->stack == MAP_FAILED) {
         if (task->box) gizlang_buffer_free(context, task->box);
-        if (task->stack != MAP_FAILED) munmap(task->stack, task->stack_size);
+        if (task->stack != MAP_FAILED) { munmap(task->stack, task->stack_size); scheduler->stacked--; }
         free(task); return GIZLANG_FAULT_MEMORY;
     }
     /* The overflow guard: a page-table marker (Linux 6.13's guard regions),
@@ -827,7 +841,8 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
         && madvise(task->stack, (size_t)sysconf(_SC_PAGESIZE), GIZLANG_MADV_GUARD_INSTALL) != 0
 #endif
         && mprotect(task->stack, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE) != 0) {
-        gizlang_buffer_free(context, task->box); munmap(task->stack, task->stack_size); free(task); return GIZLANG_FAULT_MEMORY;
+        gizlang_buffer_free(context, task->box); munmap(task->stack, task->stack_size); scheduler->stacked--; free(task);
+        return GIZLANG_FAULT_MEMORY;
     }
     prepare_stack(&task->sp, task->stack, task->stack_size);
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
