@@ -66,6 +66,11 @@ export function digestFinish(digest, xof, length) {
     return new Uint8Array(xof ? hash.digest({ outputLength: length }) : hash.digest());
 }
 
+// sdk/sys/crypto.giz hostSha256, hostSha1 and hostHmacSha256: one whole hash, no handle.
+export function hostSha256(data) { return new Uint8Array(crypto.createHash("sha256").update(data).digest()); }
+export function hostSha1(data) { return new Uint8Array(crypto.createHash("sha1").update(data).digest()); }
+export function hostHmacSha256(key, data) { return new Uint8Array(crypto.createHmac("sha256", key).update(data).digest()); }
+
 // MACs and key derivation.
 export function hmacOpen(name, key) {
     try { return openObject(crypto.createHmac(name, key)); } catch { return 0; }
