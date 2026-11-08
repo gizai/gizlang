@@ -238,6 +238,7 @@ A C function has all the authority of the process, and the checker cannot see in
   `dependencies`). If not, the package is `E_PACKAGE`.
 - The CLI grants an imported C or C++ file the object that it built, so its functions run. An `"imports"` limit
   decides which modules may import it ([packages](packages.md)).
-- Symbols that start with `gizlang_` are runtime services. Only the standard library declares them.
+- Symbols that start with `gizlang_` are runtime services. Only the standard library declares them, without `from`: a
+  declaration `from` a C library is a C function of that name.
 
 How the CLI reads, compiles and caches the files is in [the system internals](../internals/system.md#native-functions).
