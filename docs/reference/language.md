@@ -1000,7 +1000,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - Each request has a 10-second limit. An operation has a 120-second limit. A response has
   a 65,536-byte limit. Polling stops after 30 responses. A bad nonce has at most three attempts.
 
-### `gizlang/math`, `gizlang/ndarray` and `gizlang/random`
+### `gizlang/math` and `gizlang/random`
 
 - `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`,
   `atan2`, `hypot`, …), with `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
@@ -1023,12 +1023,6 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `gizlang/linalg` keeps a sparse matrix (`Sparse`, made by `sparseOf` from entries) in compressed rows.
   `sparseMultiply` multiplies it by a vector. `conjugateGradient` solves its symmetric positive definite systems, with
   the diagonal as the preconditioner.
-- `gizlang/ndarray` has `NdArray<T>`, an n-dimensional array of any element type. It is a view of a buffer: a shape,
-  a stride for each axis (in elements) and an offset. `slice` (with a step, also negative), `at`, `permute`,
-  `transpose` and `broadcastTo` (stride 0) copy nothing. `reshape` copies nothing on contiguous data. An `NdArray`
-  is a value: `set` copies a shared buffer first, so a write never shows through another view. `map`, `zipWith`,
-  `+ - * /` (broadcasting as NumPy does), `sum` and `matmul` read any view in place. The numeric operations take
-  `T extends Numeric`.
 - `gizlang/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
@@ -1263,8 +1257,18 @@ coefficient row of `parity`.
 `gizai/tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
 `mma` (matrix-core products) and `reduce` (GPU reductions) are the other modules of the folder.
 
-A `Tensor` holds an n-dimensional array. The data is row-major `f32` `data` on the host, or a
-GPU buffer with empty `data`.
+A `Tensor<T = f32>` holds an n-dimensional array of any element type; `Tensor` alone is `Tensor<f32>`. An f32
+tensor's data is row-major `data` on the host, or a GPU buffer with empty `data`.
+
+- Any element type (f64, i64, narrow types, bool, `Complex<f64>`, records) has the generic operations: make one with
+  `Tensor.of(shape, data)`, `Tensor.full`, `Tensor.zeros` or `Tensor.identity`. A tensor of another type than f32
+  may be a view of a buffer: a stride for each axis (`strides()`, in elements) and an `offset()`. `slice`, `stepped`
+  (a step, also negative), `at`, `permute`, `transpose` and `broadcastTo` (stride 0) copy nothing, and `reshape`
+  copies nothing on contiguous data. A tensor is a value: `set` copies a shared buffer first, so a write never shows
+  through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
+  view in place. The numeric operations take `T extends Numeric`.
+- `Tensor<f32>` keeps its own methods of those names (lanes, FMA tiles, the GPU, the lazy graph), chosen by static
+  dispatch, also inside generic code. Its views are contiguous copies, so its kernels always read `data` row-major.
 
 - Make a tensor with `tensor(shape, values)`, `fromData(shape, f32s)`, `full`, `zeros`,
   `ones`, `scalar` or `arange`.
