@@ -90,7 +90,8 @@ a value that the code already holds. A private field written beside it (`{ ...x,
 
 ### Interfaces
 
-- An interface is a structural set of methods. Each method has an explicit `self: Self`.
+- An interface is a structural set of methods. Each method has an explicit `self: Self`; a member without `self` asks
+  for a static member of the type ([Functions](#functions)).
 - Use an interface as a generic bound (`<T extends Area>`). Records, scalars, strings and
   bytes can implement an interface.
 - An interface name can also be a type: `const shapes: Vec<Area> = [circle, square]`. The
@@ -161,6 +162,12 @@ thrown ([TypeScript](typescript.md)).
   generic types (`function Box.count<T>(self: Box<T>)`) and every Vec (`function Vec.m<T>(self: Vec<T>)`). Call them
   as `x.m()`. In a generic function, `x.m()` on a value of a type parameter calls the receiver function of the type it
   is given.
+- A receiver function that takes no value of its type first is a static member of the type: `function f64.zero(): f64`,
+  `function Point.of(x: i64, y: i64): Point`. Call it on the type, never on a value: `Point.of(1, 2)`, and `T.zero()` in a
+  generic function, where it is the member of the type argument. A generic type's member takes the type arguments of
+  the instance it is called on. An interface member without `self` asks for a static member
+  (`interface Numeric { zero(): Self; }`), so a bound such as `<T extends Numeric>` admits each type that has it. Such an
+  interface is a bound only, not a value type.
 - A function declared `: void` has no result. `return;` ends it early. The end of its body
   also returns. A call of a `void` function is a statement.
 
