@@ -1064,19 +1064,20 @@ The report lists:
 
 ## Bootstrap
 
-`bootstrap/compiler.ll.xz` is the IR of the compiler, compiled by itself. `giz bootstrap`
-does these steps:
+`bootstrap/compiler.ll.xz` is the IR of the compiler, compiled by itself, and `bootstrap/runtime.ll.xz` the IR of the
+runtime package (`runtime/package.json`) that the compiler links, one section for each host that bootstraps
+(x86-64 and ARM64 Linux and macOS). `giz bootstrap` does these steps:
 
-1. It builds the seed.
-2. It compiles `compiler/` with the seed (stage1).
-3. It compiles `compiler/` with stage1 (stage2).
+1. It builds the seed, with the seed's runtime package of this host.
+2. It compiles `compiler/` with the seed (stage1), linked with the same runtime package.
+3. It compiles `compiler/` and `runtime/package.json` with stage1 (stage2 and its runtime package).
 4. It requires that the IR of stage1 and stage2 is the same.
 
 `compiler/` imports no SDK module, so it keeps its own hex, base64 and sha256 encoders; `runtime/libc/` imports only the SDK's `target`, `linux`, `time` and `math`.
 
 The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
-and `bin/giz seed` writes it from the compiler sources of the commit that stores it, so a reviewer can rebuild it and
-compare.
+and `bin/giz seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
+and compare.
 
 A change to code generation shows first in stage2. In that case, the bootstrap builds stage3
 with stage2, and requires that the IR of stage2 and stage3 is the same.
