@@ -132,6 +132,20 @@ with its docs and annotations, `Model.shape<T>()` builds the Shape from it, and 
 `Memory.unflatten<T>` turn any record into words and back. Nothing is generated, so a change of the type is a
 change of the Shape on the next build.
 
+## Query by lambdas
+
+A find takes lambdas over the record, not column names. Each lambda becomes SQL (`gizlang/expr`). A value that it
+captures is read when the query is made.
+
+```
+import {count, sum} from "gizlang/expr";
+const big = Data.find(db, Model.find<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10))!;
+const byState = Data.summarize(db, Model.find<Order>(), (o) => ({ state: o.state, n: count(), cents: sum(o.cents) }))!;
+```
+
+`Data.summarize` makes one record of the lambda's type for each group. A field that is no aggregate (`state`) groups
+the records. With no such field, the result is one record. The find's order and limit apply to the records it makes.
+
 ## Name the actions of an app
 
 An action is a function of the app's context and an input record. It gives a record or a rejection. The
