@@ -608,7 +608,8 @@ stays the one original: nothing generated is kept in git.
   value and throws its error.
 - SIMD values are lane arrays.
 - A method of one instance beside another of its name (static dispatch) is its own function, named by its type
-  arguments (`Box$show$f64`), and not the class's method. A generic's body that calls such a method is `E_PORTABLE`:
+  arguments (`Box$show$f64`), or a generic one beside it by its bounds (`Box$kind$Named`), and not the class's
+  method. A generic's body that calls such a method is `E_PORTABLE`:
   its one body has no type argument to choose by.
 - The entry's `main` runs as giz runs it: `$.run(main)` makes a returned number the exit status, and a fault, or a
   value thrown out of `main` (R004), prints `runtime RNNN` and exits 1.

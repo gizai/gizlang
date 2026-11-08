@@ -205,7 +205,9 @@ The compiler applies these alias rules:
   default is E_GENERIC.
 - Static dispatch: a generic method (`function Box.show<T>(self: Box<T>)`) serves every instance, and a method of one
   instance (`function Box.show(self: Box<f64>)`) serves that instance. The instance's own method wins, also where
-  generic code calls it, since the choice is made when the code is specialized. Two methods for one instance are
+  generic code calls it, since the choice is made when the code is specialized. Two generic methods of one name may
+  differ by their bounds (`Box.kind<T extends Named>` beside `Box.kind<T>`): an instance takes the most bounded one
+  whose bounds its type argument meets. Two methods for one instance, or two generic ones with the same bounds, are
   E_DUPLICATE.
 - A method on any record can have its own type parameters:
   `function Pool.with<F, E>(self: Pool, work: F, failure: (error: PgError) => E): ReturnType<F>`.
@@ -1268,9 +1270,11 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
   through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
   view in place. The numeric operations take `T extends Numeric`.
 - `on(gpu)` moves a `Tensor<f64>`, `Tensor<i64>` or `Tensor<i32>` to a GPU in its own type (`DeviceElement`), and
-  `host()` back. There `+ - * /` (both operands on that GPU) run as one kernel, `sum()` adds in parts of 4096 and
-  `matmul` adds each element's products in order, so integer results equal the host's. Apple GPUs have no f64: there
-  an f64 is a pair of f32 (about 48 significant bits).
+  `host()` back. There `+ - * /`, `maximum`, `minimum`, `neg` and `abs` run as one kernel, and a host operand (a
+  scalar, a row) goes to the other operand's GPU in its own type. `sum()` adds in parts of 4096 and `matmul` adds each
+  element's products in order, so integer results equal the host's. `Tensor<f64>`'s `sqrt` is correctly rounded on
+  both, and its `exp` and `log` on a GPU are within 1 and 2 ulp of the host's. Apple GPUs have no f64: there an f64
+  is a pair of f32 (about 48 significant bits).
 - `gizai/tensor/linalg` is the linear algebra of `Tensor<f64>` matrices (any view), as numpy.linalg: `cholesky`,
   `choleskySolve`, `eigh` (cyclic Jacobi, eigenvalues descending), `solveSymmetric` (Cholesky, else the
   pseudo-inverse), `pseudoSolve`, `columnMeans` and `principalComponents`. A product is `matmul` (xᵀx is
