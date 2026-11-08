@@ -210,7 +210,9 @@ The compiler applies these alias rules:
   constant: `function Boxed.tag<MASK>(self: Boxed<MASK>): u64 { return self.word & u64(MASK); }`.
   An integer type argument is not a value type: `Holder<3>` for `{ value: T }` is E_TYPE. A module constant of an
   integer literal is that integer as a type argument (`const BLOCK = 64;` then `Tile<BLOCK>`), unless a type has its
-  name.
+  name. A type argument may also be integer arithmetic (`+ - * / %` and parentheses) of integers, such constants and
+  integer parameters: `function Tile.doubled<N>(self: Tile<N>): Tile<N * 2>`. It folds when the generic is specialized,
+  so `Tile<8>` gives `Tile<16>`; a division by zero is E_TYPE.
 
 ### Modules and packages
 
