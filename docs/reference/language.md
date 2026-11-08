@@ -334,8 +334,8 @@ reads any record without generated code.
   a `machine_` declaration is that operation's inline assembly, and `@Section(name)` and `@Align(bytes)` place a
   function or a module `let` in that linker section and at that alignment. `@ThreadLocal` gives each thread its own
   copy of a static module `let` of a runtime package or a freestanding Linux process; elsewhere it is `E_TYPE`.
-  `@Export(name)` makes a function or a static module `let` of a freestanding image the C symbol `name`, in C's
-  calling convention; in a hosted program it is `E_TYPE`
+  `@Export(name)` makes an exported function or a static module `let` of a freestanding image the C symbol `name`, in C's
+  calling convention and with its declared types (`i32` is a C `int32_t`); in a hosted program it is `E_TYPE`
   ([COMPILER](../internals/compiler.md#freestanding-and-kernel-images)).
 - A record with no fields exists only for annotations. To make or use its value is `E_TYPE`.
 

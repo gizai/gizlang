@@ -329,11 +329,11 @@ status on its stack. Normal returns preserve the actual result; a language fault
 runtime.
 
 A module `let` of an i64, u64, f64 or bool with a literal initializer is static data in a freestanding program; an
-exported one is also a C data symbol of its name (`export let environ: i64 = 0;`). `@Export("name")` gives a function
-or such a `let` of any module the C symbol `name` instead, in C's convention. `_mem_static(x)` is the address of the
-module `let` x, and `_mem_static("text")` the address of a constant C string. Other module state needs a World
-and is refused. `machine_clone` starts a Linux thread that runs a callback with one argument, `machine_call` calls a C
-function pointer, `machine_threadPointer` reads the thread pointer and `machine_signalReturn` gives x86-64's signal
+exported one is also a C data symbol of its name (`export let environ: i64 = 0;`). `@Export("name")` gives an
+exported function or such a `let` of any module the C symbol `name` instead, in C's convention and its declared
+types. `_mem_static(x)` is the address of the module `let` x, and `_mem_static("text")` the address of a constant C
+string. Other module state needs a World and is refused. `machine_clone` starts a Linux thread that runs a callback
+with one argument, `machine_call` calls a C function pointer, `machine_threadPointer` reads the thread pointer and `machine_signalReturn` gives x86-64's signal
 restorer. `machine_copy` may copy between overlapping ranges. `machine_longjmp` jumps to a `setjmp` buffer;
 in the C library it also defines `setjmp`, a naked function that saves the callee-saved registers.
 
