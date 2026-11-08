@@ -92,6 +92,8 @@ a value that the code already holds. A private field written beside it (`{ ...x,
 
 - An interface is a structural set of methods. Each method has an explicit `self: Self`; a member without `self` asks
   for a static member of the type ([Functions](#functions)).
+- `interface Ring extends Semiring, Other { ... }` has the members of each interface it extends too. A bound of Ring
+  meets a call that asks for Semiring.
 - Use an interface as a generic bound (`<T extends Area>`). Records, scalars, strings,
   bytes and classes can implement an interface. A class implements it by its methods: an instance is the value, and a
   call through it changes the instance, which every name of it shares.
@@ -167,7 +169,7 @@ thrown ([TypeScript](typescript.md)).
   `function Point.of(x: i64, y: i64): Point`. Call it on the type, never on a value: `Point.of(1, 2)`, and `T.zero()` in a
   generic function, where it is the member of the type argument. A generic type's member takes the type arguments of
   the instance it is called on. An interface member without `self` asks for a static member
-  (`interface Numeric { zero(): Self; }`), so a bound such as `<T extends Numeric>` admits each type that has it. Such an
+  (`interface Semiring { zero(): Self; ... }`), so a bound such as `<T extends Semiring>` admits each type that has it. Such an
   interface is a bound only, not a value type. A narrow type (`i32`, `f32`) has its own static members
   (`function i32.packed`) and, beside them, its value type's (`f32.zero()` is f64's); Self is the type that declares
   the member found.
@@ -1016,11 +1018,12 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   subnormal rounding and signed zeros. It does not make an intermediate `pow(2, exponent)`.
 - The binary64 layout constants (`F64_EPSILON`, `F64_FRACTION_BITS`, ...) and `addCompensated`, a compensated sum that
   refuses a term that is not finite.
-- `Numeric` is a number type with the static members `zero()` and `one()` and `+ - * /`. `i64`, `u64`, `f64`, `f32`,
-  `i32`, `u32` and `Complex<T>` implement it. Thus one algorithm over `T extends Numeric` runs on each of them.
-- `Ordered` is a type with `<`: an interface member named for an operator (`lt(self: Self, b: Self): bool`) is
-  implemented by a number's built-in operator, or by the type's method of that name. `Complex<T>` is Numeric but not
-  Ordered; `T extends Numeric & Ordered` admits the real ones.
+- `Semiring` (`zero()`, `one()`, `+`, `*`), `Ring` (and `-`) and `Field` (and `/`) are the algebra of generic numeric
+  code: `interface Ring extends Semiring`. A generic function asks for the least one it uses (a sum Semiring, a
+  difference Ring), so one algorithm runs on `i64`, `f64`, `f32`, `i32` and `Complex<T>`. `u64` is a Semiring.
+- `Ordered` is a type with `<`. An interface member named for an operator (`add`, `sub`, `mul`, `div`, `lt`) is
+  implemented by a number's built-in operator, or by the type's method of that name. `Complex<T>` is a Field but not
+  Ordered; `T extends Field & Ordered` admits the real ones. `Real` (`extends Field, Ordered`) adds `toF64`.
 - `Complex<T>` (`Complex.of(re, im)`, `polar(r, theta)`) has `+ - * /`, unary `-`, `conj`, `norm`, and on
   `Complex<f64>` also `abs` and `arg`. Division scales by the larger part (Smith), so it does not overflow near 1e300.
 - `fft(re, im)` transforms a complex signal in place, for any length: radix 2 for a power of two, else Bluestein's
@@ -1293,7 +1296,7 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
   (a step, also negative), `at`, `permute`, `transpose` and `broadcastTo` (stride 0) copy nothing, and `reshape`
   copies nothing on contiguous data. A tensor is a value: `set` copies a shared buffer first, so a write never shows
   through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
-  view in place. The numeric operations take `T extends Numeric`.
+  view in place. Each numeric operation takes the least bound it uses: `sum` Semiring, `neg` Ring, `add` and `div` Field.
 - `on(gpu)` moves a `Tensor<f64>`, `Tensor<i64>` or `Tensor<i32>` to a GPU in its own type (`DeviceElement`), and
   `host()` back. There `+ - * /`, `maximum`, `minimum`, `neg` and `abs` run as one kernel, and a host operand (a
   scalar, a row) goes to the other operand's GPU in its own type. `sum()` adds in parts of 4096 and `matmul` adds each
