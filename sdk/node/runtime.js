@@ -8,6 +8,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const encoder = new TextEncoder();
+const NodeBuffer = globalThis.Buffer;
+/** The UTF-8 bytes of S as a plain Uint8Array: Buffer.from where there is one (Node, Bun), 5x TextEncoder on a short
+ * text (240 ns a call, Node 24); a view over its memory, since a Buffer's `slice` is a view and runtime copy needs a copy. */
+function encodeText(s) {
+    if (NodeBuffer === undefined) { return encoder.encode(s); }
+    const b = NodeBuffer.from(s, "utf8"); return new Uint8Array(b.buffer, b.byteOffset, b.length);
+}
 const decoder = new TextDecoder();
 // string(bytes) takes only well-formed UTF-8 (R003), as on the native target.
 const strict = new TextDecoder("utf-8", { fatal: true });
@@ -271,15 +278,19 @@ export function accessor(type, name, which, fn) {
 // they never push the long one out: one slot for all made minifying the kernel quadratic (seconds before the first
 // request).
 const SHORT = 256;
+const NON_ASCII = /[^\x00-\x7f]/;
 let heldText = ""; let heldBytes = new Uint8Array(0); let askedText = ""; let askedAscii = true;
 function utf8Of(s) {
-    if (s.length < SHORT) { return encoder.encode(s); }
-    if (s !== heldText) { heldText = s; heldBytes = encoder.encode(s); }
+    if (s.length < SHORT) { return encodeText(s); }
+    if (s !== heldText) { heldText = s; heldBytes = encodeText(s); }
     return heldBytes;
 }
 function ascii(s) {
     if (s.length >= SHORT && s === askedText) { return askedAscii; }
-    let plain = true; for (let i = 0; i < s.length; i++) { if (s.charCodeAt(i) > 127) { plain = false; break; } }
+    // A native regex scan from 16 characters: 3x the loop at 300 characters (Node 24, 2026-11-08); the loop wins below.
+    let plain = true;
+    if (s.length >= 16) { plain = !NON_ASCII.test(s); }
+    else { for (let i = 0; i < s.length; i++) { if (s.charCodeAt(i) > 127) { plain = false; break; } } }
     if (s.length >= SHORT) { askedText = s; askedAscii = plain; }
     return plain;
 }
@@ -307,16 +318,16 @@ function find(b, t, from, last) {
 }
 export function byteIndexOf(s, t, from = 0) {
     if (ascii(s) && ascii(t)) { return s.indexOf(t, from); }
-    return find(encoder.encode(s), encoder.encode(t), from, false);
+    return find(encodeText(s), encodeText(t), from, false);
 }
 export function byteLastIndexOf(s, t, from = Infinity) {
     if (ascii(s) && ascii(t)) { return s.lastIndexOf(t, from); }
-    const b = encoder.encode(s); return find(b, encoder.encode(t), Math.min(from, b.length), true);
+    const b = encodeText(s); return find(b, encodeText(t), Math.min(from, b.length), true);
 }
 
 // The builtins, by name.
 export function len(x) { return typeof x === "string" ? byteLength(x) : x.length; }
-export function utf8(s) { return encoder.encode(s); }
+export function utf8(s) { return encodeText(s); }
 export function string(x) {
     if (x instanceof Uint8Array) { try { return strict.decode(x); } catch { fault("R003", "the bytes are not UTF-8"); } }
     if (x instanceof Some) { return string(x.some); }
@@ -369,6 +380,8 @@ export function copy(v) {
     if (Array.isArray(v)) { return v.map(copy); }
     if (v instanceof Some) { return new Some(copy(v.some)); }
     if (v.constructor === undefined || v.constructor.$record !== true) { return v; }
+    // A generated class copies itself (projection scriptFields `$copy`): its constructor, a copy only where one is needed.
+    if (v.constructor.$copy !== undefined) { return v.constructor.$copy(v, copy); }
     const out = Object.create(Object.getPrototypeOf(v));
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
