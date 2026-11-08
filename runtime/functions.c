@@ -89,13 +89,14 @@ static int units_folder(char *path) {
     return n > 0 && n < FUNCTION_PATH_CAPACITY;
 }
 /* A unit that does not load says why on stderr: its callers run the interpreter, which hid a unit that never loaded
- * (kernel_misses grew for minutes while kernel_runs stayed 0). */
-static int64_t entry_of(const char *path) {
+ * (kernel_misses grew for minutes while kernel_runs stayed 0). QUIET drops the error of a load
+ * that may fail by design: a cached unit of another toolchain (cached_entry). */
+static int64_t entry_of(const char *path, int quiet) {
     gizlang_inputs_library(path);
     void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!library) {
         const char *said = dlerror();
-        fprintf(stderr, "gizlang: unit %s: %s\n", path, said ? said : "not loaded");
+        if (!quiet) fprintf(stderr, "gizlang: unit %s: %s\n", path, said ? said : "not loaded");
         return 0;
     }
     void *entry = dlsym(library, FUNCTION_ENTRY_SYMBOL);
@@ -157,7 +158,7 @@ static int64_t cached_entry(const char *hash) {
         if (unit_level(unit_names[at]) > gizlang_cpu_level()) continue;
         int n = snprintf(path, sizeof path, "%s/%s", folder, unit_names[at]);
         if (n <= 0 || n >= (int)sizeof path) continue;
-        entry = entry_of(path);
+        entry = entry_of(path, 1);
     }
     return entry;
 }
@@ -280,7 +281,9 @@ static void find_sibling(void) {
     char key[128], symbol[160];
     if (!run_cli(path, "--toolchain", "", 0, 0, 1, key, sizeof key) || !key[0]) return;
     snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
-    if (dlsym(RTLD_DEFAULT, symbol)) memcpy(sibling, path, sizeof path);
+    if (dlsym(RTLD_DEFAULT, symbol)) { memcpy(sibling, path, sizeof path); return; }
+    /* A program copied into another release's folder: without this line its kernels ran interpreted, unseen. */
+    fprintf(stderr, "gizlang: %s compiles units of toolchain %s, not this program's: kernels run interpreted\n", path, key);
 }
 /* The compiler of units: GIZLANG_CLI, else the `giz` beside this program (find_sibling); NULL when there is none. */
 static const char *unit_cli(void) {
@@ -322,7 +325,7 @@ int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t has
     if (entry) { pthread_mutex_unlock(&loaded_lock); return entry; }
     char path[FUNCTION_PATH_CAPACITY];
     entry = cached_entry(word);
-    if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path);
+    if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path, 0);
     if (entry) {
         Loaded *made = malloc(sizeof *made);
         if (made) { memcpy(made->hash, word, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made; }
@@ -358,7 +361,7 @@ static void *compile_jobs(void *argument) {
         queued = job->next; if (!queued) queued_last = NULL;
         pthread_mutex_unlock(&loaded_lock);
         char path[FUNCTION_PATH_CAPACITY];
-        const int64_t entry = compile_unit(path, job->hash, job->source, job->length, 1) ? entry_of(path) : 0;
+        const int64_t entry = compile_unit(path, job->hash, job->source, job->length, 1) ? entry_of(path, 0) : 0;
         if (entry) { pthread_mutex_lock(&loaded_lock); remember(job->hash, entry); pthread_mutex_unlock(&loaded_lock); }
         free(job->source); free(job);
     }
