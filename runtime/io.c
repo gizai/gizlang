@@ -181,7 +181,7 @@ static int32_t owner(Gizlang_IO *runtime) {
     if (!runtime) return GIZLANG_IO_ARGUMENT;
     return runtime->owner==gizlang_thread()?0:GIZLANG_IO_THREAD;
 }
-/* Loops that wait give back what their thread keeps when another thread's request would pass the memory limit (memory.c
+/* Loops that wait give back what their thread keeps when another thread's request would pass the memory limit (memory.giz
  * reclaim): the pages a thread freed stay its own until it sweeps them, a second after they emptied and only when it next
  * runs. GizDB's forwarding loops that each ended a large query held about a gigabyte that way while the next query, on
  * another loop, faulted (ClickBench at 100M rows, a 2.6 GB limit). */
@@ -195,7 +195,7 @@ static void reclaim_ready(uv_async_t *handle) {
     (void)handle; gizlang_memory_idle(1); atomic_fetch_add_explicit(&reclaim_done, 1, memory_order_release);
 }
 /* Wakes each loop that waits to give back what its thread keeps (gizlang_memory_idle(1)), and waits until they did, at most
- * RECLAIM_WAIT_MS. memory.c's reclaim calls it, one thread at a time. */
+ * RECLAIM_WAIT_MS. memory.giz's reclaim calls it, one thread at a time. */
 static void reclaim_waiting_loops(void) {
     uint64_t start = atomic_load_explicit(&reclaim_done, memory_order_acquire), asked = 0;
     uv_mutex_lock(&reclaim_lock);
@@ -319,7 +319,7 @@ static void unlease(Gizlang_IOOp *operation) {
     else atomic_fetch_sub_explicit(&operation->buffer->readers,1,memory_order_seq_cst);
     gizlang_buffer_release(operation->buffer);operation->buffer=NULL;
 }
-/* Operations come from runtime/memory.c: one per read or write. */
+/* Operations come from runtime/memory.giz: one per read or write. */
 static void release(Gizlang_IOOp *operation) {gizlang_block_free(operation,sizeof(*operation));}
 /* The profile's record of each operation (profile.h PROFILE_IO): every call of the loop passes allocate and complete,
  * so these two are the one place I/O is recorded. An operation is submitted by the running task in its span; its

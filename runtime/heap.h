@@ -76,7 +76,7 @@ enum { GIZLANG_HEAP_ARGUMENT=-40201, GIZLANG_HEAP_THREAD=-40202,
        /* A Ref that names no live object of this heap. */
        GIZLANG_HEAP_STALE=-40208 };
 /* One heap per World, on the World's thread. The heap owns its objects: their
- * handles, their blocks (memory.c) and their values. An object and the
+ * handles, their blocks (memory.giz) and their values. An object and the
  * buffers its value holds count against the World's memory budget (the
  * context of the call that made them, as buffers do): there is no second
  * heap quota. Budget refusal is fault 11 (R011), after a collection. */
