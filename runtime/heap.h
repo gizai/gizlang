@@ -22,13 +22,13 @@ GIZLANG_ABI_ASSERT(sizeof(Gizlang_HeapFieldSpan)==32,"heap field span ABI mismat
 /* A type's own walks, emitted by the compiler; each may be null, and then
  * the heap walks the layout (gizlang_value_retain, _drop, _trace). retain
  * gives each buffer of the value one more owner; drop takes one away (the
- * value's bytes are not used after it); trace calls visit(state, edge) for
+ * value's bytes are not used after it); trace calls gizlang_heap_edge(heap, edge) for
  * each Ref, and for each boxed word whose tag is in the mask with the short
  * form (1 << 63) | payload, and returns the first nonzero result. A
  * callable's environment is traced with gizlang_value_trace. */
 typedef void (*Gizlang_HeapRetain)(void *value);
 typedef void (*Gizlang_HeapDrop)(Gizlang_Context *context,void *value);
-typedef int32_t (*Gizlang_HeapTrace)(const void *value,Gizlang_ValueRefVisitor visit,void *state);
+typedef int32_t (*Gizlang_HeapTrace)(const void *value,Gizlang_Heap *heap);
 typedef struct {
     const Gizlang_ValueLayout *layout;
     const unsigned char *key;

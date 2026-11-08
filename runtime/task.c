@@ -1641,15 +1641,13 @@ int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *read
  * than one. A value past LOCAL_COPY_MAX, or one the walk cannot encode, stays the shared copy: the result is the same
  * value either way. */
 enum { LOCAL_COPY_MAX = 64 << 20 };
-static void *local_allocate(void *context, uint64_t bytes) { return gizlang_buffer_allocate(context, bytes); }
-static void local_free(void *context, void *data) { gizlang_buffer_free(context, data); }
 static void localize(Gizlang_Context *context, const Gizlang_ValueLayout *layout, void *out, uint64_t size) {
     uint64_t length = 0;
     if (!context || gizlang_value_encode(layout, out, NULL, LOCAL_COPY_MAX, &length) || length > LOCAL_COPY_MAX) return;
     unsigned char *data = malloc(length ? length : 1);
     void *copy = calloc(1, size ? size : 1);
     if (!data || !copy || gizlang_value_encode(layout, out, data, length, &length) ||
-        gizlang_value_decode(layout, data, length, copy, local_allocate, local_free, context)) { free(data); free(copy); return; }
+        gizlang_value_decode(layout, data, length, copy, context)) { free(data); free(copy); return; }
     free(data);
     gizlang_value_drop(layout, out, context);
     memcpy(out, copy, (size_t)size); free(copy);

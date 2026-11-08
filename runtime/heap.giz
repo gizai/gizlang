@@ -1,0 +1,741 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The managed heap of a World (heap.h), for Ref<T>: precise, non-moving and generational. An object is a block with its
+// type and payload; a Ref is its slot's generation and index, so an old Ref names nothing. Roots are the frames of
+// compiler values (compiler/managed.giz pushes them at the heap's word 1), the frames of parked task stacks, holds and
+// pins; there is no conservative scan. Each object and the buffers its value holds count against the World's budget.
+// [MEMORY](docs/internals/memory.md) owns the model.
+import {
+    Export,
+    machine_os as os,
+    machine_fetchAdd as fetchAdd
+} from "gizlang/target";
+import {threadOf, blockSize, blockAlloc, blockFree, memoryLimit, memoryPressed, memoryMore, run1, run2, run3, int2} from "memory";
+import {traceCounted, retain, drop, held, mayHoldRefs} from "value";
+
+declare function calloc(count: i64, size: i64): i64 effects { io } from "c";
+declare function realloc(address: i64, size: i64): i64 effects { io } from "c";
+declare function free(address: i64): void effects { io } from "c";
+declare function memmove(to: i64, from: i64, count: i64): i64 effects { io } from "c";
+declare function memset(to: i64, value: i32, count: i64): i64 effects { io } from "c";
+declare function memcmp(left: i64, right: i64, count: i64): i32 effects { read } from "c";
+declare function getenv(name: i64): i64 effects { read } from "c";
+
+const WASM: i64 = 4;
+// The errors of heap.h, and runtime.h's memory fault.
+const ARGUMENT: i64 = -40201;
+const THREAD: i64 = -40202;
+const BUSY: i64 = -40203;
+const LIMIT: i64 = -40204;
+const MEMORY: i64 = -40205;
+const TYPE: i64 = -40206;
+const ROOT: i64 = -40207;
+const STALE: i64 = -40208;
+const FAULT_MEMORY: i64 = 11;
+
+// Collection is automatic: an allocation that finds the heap at twice what the last collection left (at least 4,096
+// objects or 4 MiB of objects) collects first; a minor collection runs after 4,096 young objects or 4 MiB of them.
+const COLLECTION_MIN_OBJECTS: i64 = 4096;
+const COLLECTION_MIN_BYTES: i64 = 4194304;
+const YOUNG_OBJECTS: i64 = 4096;
+const YOUNG_BYTES: i64 = 4194304;
+const KEY_MAX: i64 = 1048576;
+const SLOTS_FIRST: i64 = 1024;
+const SLOTS_MOST: i64 = 4294967294;
+const UINT32_MAX: i64 = 4294967295;
+const INT64_MAX: i64 = 9223372036854775807;
+// Generations have 31 bits: bit 63 of an edge marks the short form of a boxed word (expand).
+const GENERATION_MASK: i64 = 0x7fffffff;
+const BOXED_PAYLOAD: u64 = 0xffffffffffffu;
+
+// A Gizlang_HeapType: the layout, the key and its size, the field spans, then the type's own walks (each may be 0).
+const T_LAYOUT: i64 = 0;
+const T_KEY: i64 = 8;
+const T_KEY_SIZE: i64 = 16;
+const T_RETAIN: i64 = 40;
+const T_DROP: i64 = 48;
+const T_TRACE: i64 = 56;
+// A Gizlang_ValueLayout's size and alignment.
+const L_SIZE: i64 = 8;
+const L_ALIGNMENT: i64 = 16;
+// A Gizlang_HeapRoots frame: heap, previous, values, value count (32 bits), activation.
+const F_HEAP: i64 = 0;
+const F_PREVIOUS: i64 = 8;
+const F_VALUES: i64 = 16;
+const F_COUNT: i64 = 24;
+const F_ACTIVATION: i64 = 32;
+const FRAME_BYTES: i64 = 40;
+// A Gizlang_HeapStack: its roots, previous, next, linked (32 bits).
+const S_ROOTS: i64 = 0;
+const S_PREVIOUS: i64 = 8;
+const S_NEXT: i64 = 16;
+const S_LINKED: i64 = 24;
+// A Gizlang_HeapHold: heap, previous, next, then the root's layout and value.
+const D_HEAP: i64 = 0;
+const D_PREVIOUS: i64 = 8;
+const D_NEXT: i64 = 16;
+const D_LAYOUT: i64 = 24;
+const D_VALUE: i64 = 32;
+const HOLD_BYTES: i64 = 40;
+
+// An object: its type, its block's size (charged to the budget), the buffers its payload owns (counted toward a
+// collection only), then 32-bit marks: the collection epoch that reached it; its old value is being dropped (WRITER);
+// its value reaches no Ref (LEAF: marked, never traced); moved out by _ref_take (TAKEN: the payload is not its own); lent
+// in place by Memory.update (LENT); survived a collection (OLD: a minor one neither frees nor traces it); in the
+// remembered set; its Memory.pin holds. The payload follows, aligned for any layout.
+const O_TYPE: i64 = 0;
+const O_BYTES: i64 = 8;
+const O_HELD: i64 = 16;
+const O_MARKED: i64 = 24;
+const O_WRITER: i64 = 28;
+const O_LEAF: i64 = 32;
+const O_TAKEN: i64 = 36;
+const O_LENT: i64 = 40;
+const O_OLD: i64 = 44;
+const O_REMEMBERED: i64 = 48;
+const O_PINS: i64 = 52;
+const OBJECT_BYTES: i64 = 64;
+// A slot: the object, or 0 and the next free slot (index + 1). Its generation changes each time its object is freed.
+// Generations start at a per-heap seed, so another heap's Ref names nothing here either.
+const SLOT_OBJECT: i64 = 0;
+const SLOT_GENERATION: i64 = 8;
+const SLOT_NEXT: i64 = 12;
+const SLOT_BYTES: i64 = 16;
+
+// The heap. Word 1 is the root chain, which generated code pushes (compiler/managed.giz): it stays at offset 8. Every
+// object is young until it survives a collection. A minor collection traces the roots and the remembered set and sweeps
+// the young list only; its survivors become old. The remembered set holds each old object stored into since the last
+// collection (the barrier in replace and swap), the one way an old object can come to name a young one: a new object
+// names only older ones. While a Memory.region runs the survivors of a minor collection stay young, so the region's end
+// frees all it made and did not keep.
+const H_OWNER: i64 = 0;
+const H_ROOTS: i64 = 8;
+const H_PARKED: i64 = 16;
+const H_HOLDS: i64 = 24;
+const H_SLOTS: i64 = 32;
+const H_WORK: i64 = 40;
+const H_YOUNG: i64 = 48;
+const H_REMEMBERED: i64 = 56;
+const H_YOUNG_COUNT: i64 = 64;
+const H_REMEMBERED_COUNT: i64 = 72;
+const H_REGIONS: i64 = 80;
+const H_YOUNG_BYTES: i64 = 88;
+const H_YOUNG_OBJECTS_DUE: i64 = 96;
+const H_YOUNG_BYTES_DUE: i64 = 104;
+const H_CAPACITY: i64 = 112;
+const H_USED: i64 = 120;
+const H_FREE_SLOT: i64 = 128;
+const H_SEED: i64 = 136;
+const H_EPOCH: i64 = 144;
+const H_LIVE_OBJECTS: i64 = 152;
+const H_LIVE_BYTES: i64 = 160;
+const H_COLLECTIONS: i64 = 168;
+const H_MINOR_COLLECTIONS: i64 = 176;
+const H_WORK_COUNT: i64 = 184;
+const H_EXCLUSIVE: i64 = 192;
+const H_TRACING: i64 = 200;
+const H_MINOR: i64 = 208;
+const H_PINNED: i64 = 216;
+// The next automatic major collection.
+const H_COLLECT_OBJECTS: i64 = 224;
+const H_COLLECT_BYTES: i64 = 232;
+// A quarter of the budget limit; the budget the last collection left; gizlang_memory_pressed when this heap last
+// collected for it.
+const H_PRESSURE: i64 = 240;
+const H_SETTLED: i64 = 248;
+const H_PRESSED: i64 = 256;
+// GIZLANG_GC_STRESS (the default of giz test): collect at every Ref allocation and store while 64 objects or fewer live,
+// and past that at one in live/64, so a Ref that generated code holds without a root fails at once in small cases and
+// soon in large ones, for at most 64 marks per operation. The walk of the root values counts too (root steps): a large
+// frame value over few objects made each operation walk it in full, and a stored-query test took 1,109 s, not 36 s.
+const H_STRESS: i64 = 264;
+const H_STRESS_TICK: i64 = 272;
+const H_ROOT_STEPS: i64 = 280;
+// A collection that validates a stored value's edges, not marks them (validateValue).
+const H_VALIDATING: i64 = 288;
+const HEAP_BYTES: i64 = 296;
+// The context's budget (runtime.h, word 4).
+const C_BUDGET: i64 = 32;
+
+function word(at: i64, offset: i64): i64 { return signed(_mem_load(unsigned(at, 64), offset), 64); }
+function setWord(at: i64, offset: i64, value: i64): void { _mem_store(unsigned(at, 64), offset, unsigned(value, 64)); }
+function half(at: i64, offset: i64): i64 { return i64(_mem_load32(unsigned(at, 64), offset)); }
+function setHalf(at: i64, offset: i64, value: i64): void { _mem_store32(unsigned(at, 64), offset, unsigned(value, 64)); }
+function add(at: i64, offset: i64, delta: i64): void { setWord(at, offset, word(at, offset) + delta); }
+
+function owned(heap: i64): i64 {
+    if (heap === 0) { return ARGUMENT; }
+    if (word(heap, H_OWNER) !== threadOf()) { return THREAD; }
+    return word(heap, H_TRACING) !== 0 ? BUSY : 0;
+}
+function layoutOf(type: i64): i64 { return word(type, T_LAYOUT); }
+function sizeOfType(type: i64): i64 { return word(layoutOf(type), L_SIZE); }
+function validType(type: i64): bool {
+    if (type === 0 || layoutOf(type) === 0) { return false; }
+    const size = sizeOfType(type); const keySize = word(type, T_KEY_SIZE);
+    return size > 0 && size <= UINT32_MAX && word(type, T_KEY) !== 0 && keySize > 0 && keySize <= KEY_MAX;
+}
+/** The exact schema: the same descriptor, or equal key bytes and geometry. */
+function sameType(actual: i64, expected: i64): bool {
+    if (actual === expected) { return true; }
+    const left = layoutOf(actual); const right = layoutOf(expected);
+    return word(left, L_SIZE) === word(right, L_SIZE) && word(left, L_ALIGNMENT) === word(right, L_ALIGNMENT)
+        && word(actual, T_KEY_SIZE) === word(expected, T_KEY_SIZE)
+        && memcmp(word(actual, T_KEY), word(expected, T_KEY), word(actual, T_KEY_SIZE)) === 0;
+}
+function slotAt(heap: i64, index: i64): i64 { return word(heap, H_SLOTS) + index * SLOT_BYTES; }
+function objectAt(heap: i64, index: i64): i64 { return word(slotAt(heap, index), SLOT_OBJECT); }
+function payloadOf(object: i64): i64 { return object + OBJECT_BYTES; }
+/** The live object REFERENCE names, or 0. */
+function lookup(heap: i64, reference: u64): i64 {
+    const index = i64(reference & 0xffffffffu);
+    if (index === 0 || index > word(heap, H_USED)) { return 0; }
+    const slot = slotAt(heap, index - 1); const object = word(slot, SLOT_OBJECT);
+    return object !== 0 && half(slot, SLOT_GENERATION) === i64(reference >> 32u) ? object : 0;
+}
+/** The full Ref of the short form of a Ref in a boxed word: its slot in the low 32 bits and the low 16 bits of its
+ * generation above them. Only a traced, strong edge has this form, so its object is alive and the 16 bits are a guard,
+ * never the identity (a Weak is the full Ref). 0 when it names nothing. */
+function expandShort(heap: i64, payload: u64): u64 {
+    const index = i64(payload & 0xffffffffu);
+    if (index === 0 || index > word(heap, H_USED)) { return 0u; }
+    const slot = slotAt(heap, index - 1); const generation = half(slot, SLOT_GENERATION);
+    if (word(slot, SLOT_OBJECT) === 0 || (generation & 0xffff) !== i64((payload >> 32u) & 0xffffu)) { return 0u; }
+    return (unsigned(generation, 64) << 32u) | unsigned(index, 64);
+}
+function lookupEdge(heap: i64, edge: u64): i64 {
+    let full = edge;
+    if ((edge >> 63u) !== 0u) { full = expandShort(heap, edge & BOXED_PAYLOAD); if (full === 0u) { return 0; } }
+    return lookup(heap, full);
+}
+/** BYTES from the budget of CONTEXT, moving a slice from a shared budget when it is short: whether it was charged. */
+function charge(context: i64, bytes: i64): bool {
+    if (bytes > word(context, C_BUDGET) && memoryMore(context, bytes) === 0) { return false; }
+    add(context, C_BUDGET, 0 - bytes); return true;
+}
+function typeRetain(type: i64, value: i64): void {
+    const own = word(type, T_RETAIN);
+    if (own !== 0) { run1(unsigned(own, 64), value); } else { retain(layoutOf(type), value); }
+}
+function typeDrop(type: i64, context: i64, value: i64): void {
+    const own = word(type, T_DROP);
+    if (own !== 0) { run2(unsigned(own, 64), context, value); } else { drop(layoutOf(type), value, context); }
+}
+/** Every Ref of VALUE, by its type's own trace or its layout, to the heap's edge visitor; the values walked add to the
+ * root steps when STEPS. */
+function typeTrace(heap: i64, type: i64, value: i64, steps: bool): i64 {
+    const own = word(type, T_TRACE);
+    if (own !== 0) { return i64(int2(unsigned(own, 64), value, heap)); }
+    return traced(heap, layoutOf(type), value, steps);
+}
+function traced(heap: i64, layout: i64, value: i64, steps: bool): i64 {
+    const counter = heap + H_ROOT_STEPS; const before = word(counter, 0);
+    const error = traceCounted(layout, value, heap, counter);
+    if (!steps) { setWord(counter, 0, before); }
+    return error;
+}
+function releaseObject(heap: i64, index: i64, context: i64): void {
+    const slot = slotAt(heap, index); const object = word(slot, SLOT_OBJECT);
+    setWord(slot, SLOT_OBJECT, 0);
+    // A generation that would come back to the seed retires the slot.
+    const generation = (half(slot, SLOT_GENERATION) + 1) & GENERATION_MASK; setHalf(slot, SLOT_GENERATION, generation);
+    if (generation !== word(heap, H_SEED)) { setHalf(slot, SLOT_NEXT, word(heap, H_FREE_SLOT)); setWord(heap, H_FREE_SLOT, index + 1); }
+    add(heap, H_LIVE_OBJECTS, -1); add(heap, H_LIVE_BYTES, 0 - word(object, O_BYTES) - word(object, O_HELD));
+    if (half(object, O_TAKEN) === 0) { typeDrop(word(object, O_TYPE), context, payloadOf(object)); }
+    if (context !== 0) { add(context, C_BUDGET, word(object, O_BYTES)); }
+    blockFree(object, unsigned(word(object, O_BYTES), 64));
+}
+let serial: u64 = 0u;
+@Export("gizlang_heap_create")
+export function create(): i64 {
+    const heap = calloc(1, HEAP_BYTES); if (heap === 0) { return 0; }
+    setWord(heap, H_OWNER, threadOf());
+    const number = fetchAdd(i64(_mem_static(serial)), 1u) + 1u;
+    setWord(heap, H_SEED, i64((number * 2654435761u) & unsigned(GENERATION_MASK, 64)));
+    setWord(heap, H_COLLECT_OBJECTS, COLLECTION_MIN_OBJECTS); setWord(heap, H_COLLECT_BYTES, COLLECTION_MIN_BYTES);
+    setWord(heap, H_YOUNG_OBJECTS_DUE, YOUNG_OBJECTS); setWord(heap, H_YOUNG_BYTES_DUE, YOUNG_BYTES);
+    setWord(heap, H_PRESSURE, memoryLimit() / 4); setWord(heap, H_SETTLED, INT64_MAX); setWord(heap, H_PRESSED, i64(memoryPressed()));
+    // The Wasm runtime has no environment; its heap never runs stressed.
+    if (os() !== WASM) {
+        const stress = getenv(i64(_mem_static("GIZLANG_GC_STRESS")));
+        const set = stress !== 0 && _mem_load8(unsigned(stress, 64), 0) !== 0u
+            && !(_mem_load8(unsigned(stress, 64), 0) === 48u && _mem_load8(unsigned(stress, 64), 1) === 0u);
+        setWord(heap, H_STRESS, set ? 1 : 0);
+    }
+    return heap;
+}
+@Export("gizlang_heap_can_destroy")
+export function canDestroy(heap: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    return word(heap, H_ROOTS) !== 0 || word(heap, H_PARKED) !== 0 || word(heap, H_HOLDS) !== 0 ? BUSY : 0;
+}
+/** Busy with frames, holds or borrows. What is left is dropped, crediting no budget. */
+@Export("gizlang_heap_destroy")
+export function destroy(heap: i64): i32 {
+    const error = canDestroy(heap); if (error !== 0) { return error; }
+    for (let i: i64 = 0; i < word(heap, H_USED); i += 1) { if (objectAt(heap, i) !== 0) { releaseObject(heap, i, 0); } }
+    free(word(heap, H_SLOTS)); free(word(heap, H_WORK)); free(word(heap, H_YOUNG)); free(word(heap, H_REMEMBERED)); free(heap);
+    return 0;
+}
+/** Every Ref in a value generated code holds is rooted, so a stored value's edges are valid by construction; the walk
+ * that checks them runs under GC stress (the default of giz test) only. In production it cost a walk of the whole value
+ * per store (7 µs per Resources reserve in COPY). */
+function validateValue(heap: i64, type: i64, value: i64): i64 {
+    if (word(heap, H_STRESS) === 0 || mayHoldRefs(layoutOf(type)) === 0) { return 0; }
+    setWord(heap, H_TRACING, 1); setWord(heap, H_VALIDATING, 1);
+    const error = traced(heap, layoutOf(type), value, false);
+    setWord(heap, H_TRACING, 0); setWord(heap, H_VALIDATING, 0); return error;
+}
+function stressed(heap: i64): bool {
+    if (word(heap, H_STRESS) === 0) { return false; }
+    add(heap, H_STRESS_TICK, 1);
+    if (word(heap, H_STRESS_TICK) * 64 < word(heap, H_LIVE_OBJECTS) + word(heap, H_ROOT_STEPS)) { return false; }
+    setWord(heap, H_STRESS_TICK, 0); return true;
+}
+/** A stressed heap runs three minor collections to each major one, so both kinds and the barrier are checked. */
+function collectStressed(heap: i64, context: i64): i64 { return collectWith(heap, context, 0, word(heap, H_COLLECTIONS) % 4 !== 3); }
+/** Collection is automatic: an allocation that finds the heap at twice what the last collection left, or the World's
+ * budget below a quarter of its limit and a sixteenth of the limit lower than the last collection left it, collects
+ * first. So does the first allocation after the allocator found the process past 3 / 4 of its limit, once for each step
+ * it grew there. A Ref's buffers are charged when they are made, not by the heap, so the budget is what shows dead ones.
+ * The caller roots every Ref it still holds. Skipped while an exclusive borrow is open, as a collection refuses then. */
+function collectIfDue(heap: i64, context: i64): i64 {
+    if (word(heap, H_EXCLUSIVE) !== 0 || word(heap, H_TRACING) !== 0) { return 0; }
+    if (stressed(heap)) { return collectStressed(heap, context); }
+    const pressed = i64(memoryPressed());
+    if (pressed !== word(heap, H_PRESSED)) { setWord(heap, H_PRESSED, pressed); return collectWith(heap, context, 0, false); }
+    const budget = word(context, C_BUDGET); const pressure = word(heap, H_PRESSURE);
+    if (
+        word(heap, H_LIVE_OBJECTS) >= word(heap, H_COLLECT_OBJECTS) || word(heap, H_LIVE_BYTES) >= word(heap, H_COLLECT_BYTES)
+            || (budget < pressure && budget <= word(heap, H_SETTLED) - pressure / 4)
+    ) {
+        return collectWith(heap, context, 0, false);
+    }
+    if (word(heap, H_YOUNG_COUNT) >= word(heap, H_YOUNG_OBJECTS_DUE) || word(heap, H_YOUNG_BYTES) >= word(heap, H_YOUNG_BYTES_DUE)) {
+        return collectWith(heap, context, 0, true);
+    }
+    return 0;
+}
+/** The buffers OBJECT's payload owns now count toward the next collection, beside its block: a Ref of a large buffer
+ * presses the collector by that buffer, as dropping the Ref frees it. They were charged where they were made. */
+function countHeld(heap: i64, object: i64): void {
+    const now = half(object, O_TAKEN) !== 0 ? 0 : signed(held(layoutOf(word(object, O_TYPE)), payloadOf(object)), 64);
+    const change = now - word(object, O_HELD);
+    add(heap, H_LIVE_BYTES, change); if (half(object, O_OLD) === 0) { add(heap, H_YOUNG_BYTES, change); }
+    setWord(object, O_HELD, now);
+}
+/** The write barrier: an old object stored into may now name a young one. */
+function remember(heap: i64, object: i64, index: i64): void {
+    if (half(object, O_OLD) === 0 || half(object, O_REMEMBERED) !== 0 || half(object, O_LEAF) !== 0) { return; }
+    setHalf(object, O_REMEMBERED, 1);
+    const count = word(heap, H_REMEMBERED_COUNT); setHalf(word(heap, H_REMEMBERED), count * 4, index);
+    setWord(heap, H_REMEMBERED_COUNT, count + 1);
+}
+function indexOf(reference: u64): i64 { return i64(reference & 0xffffffffu) - 1; }
+/** BYTES from the budget, collecting once when it is short. */
+function chargeCollecting(heap: i64, context: i64, bytes: i64): i64 {
+    if (charge(context, bytes)) { return 0; }
+    if (word(heap, H_EXCLUSIVE) === 0 && word(heap, H_TRACING) === 0) {
+        const error = collectWith(heap, context, 0, false); if (error !== 0) { return error; }
+        if (charge(context, bytes)) { return 0; }
+    }
+    return FAULT_MEMORY;
+}
+/** A free slot's index, or -1 - the error. */
+function takeSlot(heap: i64): i64 {
+    const vacant = word(heap, H_FREE_SLOT);
+    if (vacant !== 0) { setWord(heap, H_FREE_SLOT, half(slotAt(heap, vacant - 1), SLOT_NEXT)); return vacant - 1; }
+    const capacity = word(heap, H_CAPACITY);
+    if (word(heap, H_USED) === capacity) {
+        if (capacity >= SLOTS_MOST) { return -1 - LIMIT; }
+        let grown = capacity !== 0 ? 2 * capacity : SLOTS_FIRST; if (grown > SLOTS_MOST) { grown = SLOTS_MOST; }
+        const slots = realloc(word(heap, H_SLOTS), grown * SLOT_BYTES); if (slots === 0) { return -1 - MEMORY; }
+        setWord(heap, H_SLOTS, slots);
+        const work = realloc(word(heap, H_WORK), grown * 8); if (work === 0) { return -1 - MEMORY; }
+        setWord(heap, H_WORK, work);
+        const young = realloc(word(heap, H_YOUNG), grown * 4); if (young === 0) { return -1 - MEMORY; }
+        setWord(heap, H_YOUNG, young);
+        const remembered = realloc(word(heap, H_REMEMBERED), grown * 4); if (remembered === 0) { return -1 - MEMORY; }
+        setWord(heap, H_REMEMBERED, remembered); setWord(heap, H_CAPACITY, grown);
+    }
+    const index = word(heap, H_USED); setWord(heap, H_USED, index + 1);
+    const slot = slotAt(heap, index); setHalf(slot, SLOT_GENERATION, word(heap, H_SEED)); setWord(slot, SLOT_OBJECT, 0);
+    return index;
+}
+function allocate(heap: i64, context: i64, type: i64, value: i64, output: i64, retaining: bool): i64 {
+    if (output !== 0) { setWord(output, 0, 0); }
+    let error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || output === 0 || value === 0 || !validType(type)) { return ARGUMENT; }
+    const size = sizeOfType(type); const bytes = signed(blockSize(unsigned(OBJECT_BYTES + size, 64)), 64);
+    error = collectIfDue(heap, context); if (error !== 0) { return error; }
+    error = validateValue(heap, type, value); if (error !== 0) { return error; }
+    error = chargeCollecting(heap, context, bytes); if (error !== 0) { return error; }
+    const index = takeSlot(heap);
+    const object = index < 0 ? 0 : blockAlloc(unsigned(bytes, 64));
+    if (object === 0) {
+        add(context, C_BUDGET, bytes);
+        if (index >= 0) { setHalf(slotAt(heap, index), SLOT_NEXT, word(heap, H_FREE_SLOT)); setWord(heap, H_FREE_SLOT, index + 1); return MEMORY; }
+        return -1 - index;
+    }
+    memset(object, 0, OBJECT_BYTES); setWord(object, O_TYPE, type); setWord(object, O_BYTES, bytes);
+    setHalf(object, O_LEAF, mayHoldRefs(layoutOf(type)) === 0 ? 1 : 0);
+    memmove(payloadOf(object), value, size); if (retaining) { typeRetain(type, payloadOf(object)); }
+    const slot = slotAt(heap, index); setWord(slot, SLOT_OBJECT, object);
+    const young = word(heap, H_YOUNG_COUNT); setHalf(word(heap, H_YOUNG), young * 4, index); setWord(heap, H_YOUNG_COUNT, young + 1);
+    add(heap, H_YOUNG_BYTES, bytes); add(heap, H_LIVE_OBJECTS, 1); add(heap, H_LIVE_BYTES, bytes);
+    countHeld(heap, object);
+    _mem_store(unsigned(output, 64), 0, (unsigned(half(slot, SLOT_GENERATION), 64) << 32u) | unsigned(index + 1, 64));
+    return 0;
+}
+/** A new object holding VALUE: its fixed bytes are copied and its buffers get one more owner. */
+@Export("gizlang_heap_allocate")
+export function allocateRetained(heap: i64, context: i64, type: i64, value: i64, output: i64): i32 {
+    return allocate(heap, context, type, value, output, true);
+}
+/** allocate for a compiler that dups by type: the object takes VALUE as is. */
+@Export("gizlang_heap_put")
+export function put(heap: i64, context: i64, type: i64, value: i64, output: i64): i32 {
+    return allocate(heap, context, type, value, output, false);
+}
+/** The live, idle object REFERENCE names if it is of TYPE, or -1 - the error. */
+function idleObject(heap: i64, reference: u64, type: i64): i64 {
+    const object = lookup(heap, reference); if (object === 0) { return -1 - STALE; }
+    if (!sameType(word(object, O_TYPE), type)) { return -1 - TYPE; }
+    if (half(object, O_TAKEN) !== 0 || half(object, O_WRITER) !== 0 || half(object, O_LENT) !== 0) { return -1 - BUSY; }
+    return object;
+}
+/** The payload and exact type of REFERENCE (to VALUE and ACTUAL) for a copy the caller makes at once: on the owner
+ * thread, with no safepoint before the copy, nothing can move, change or free it, so no borrow is recorded. */
+@Export("gizlang_heap_read")
+export function read(heap: i64, reference: u64, type: i64, value: i64, actual: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (!validType(type)) { return ARGUMENT; }
+    const object = idleObject(heap, reference, type); if (object < 0) { return -1 - object; }
+    setWord(value, 0, payloadOf(object)); setWord(actual, 0, word(object, O_TYPE)); return 0;
+}
+/** One field of an object's value: SIZE bytes at OFFSET into OUTPUT. The common read (the object's own type, idle) skips
+ * the checks of read: a class's field read is this call, and the full checks were 9% of a page's CPU. */
+@Export("gizlang_heap_field")
+export function field(heap: i64, reference: u64, type: i64, output: i64, offset: i64, size: i64): i32 {
+    const object = word(heap, H_OWNER) === threadOf() && word(heap, H_TRACING) === 0 ? lookup(heap, reference) : 0;
+    if (
+        object !== 0 && word(object, O_TYPE) === type
+            && (half(object, O_TAKEN) | half(object, O_WRITER) | half(object, O_LENT)) === 0 && offset + size <= sizeOfType(type)
+    ) {
+        if (size === 8) { setWord(output, 0, word(payloadOf(object), offset)); } else { memmove(output, payloadOf(object) + offset, size); }
+        return 0;
+    }
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (!validType(type)) { return ARGUMENT; }
+    const found = idleObject(heap, reference, type); if (found < 0) { return -1 - found; }
+    const whole = sizeOfType(word(found, O_TYPE));
+    if (offset > whole || size > whole - offset) { return TYPE; }
+    memmove(output, payloadOf(found) + offset, size); return 0;
+}
+@Export("gizlang_heap_type_of")
+export function typeOf(heap: i64, reference: u64, type: i64): i32 {
+    setWord(type, 0, 0); const error = owned(heap); if (error !== 0) { return error; }
+    const object = lookup(heap, reference); if (object === 0) { return STALE; }
+    setWord(type, 0, word(object, O_TYPE)); return 0;
+}
+/** The object a store into REFERENCE writes, after the checks a store makes, or -1 - the error. Under stress a store
+ * collects first: the object and the value are rooted by the caller. */
+function storedObject(heap: i64, context: i64, reference: u64, type: i64, value: i64): i64 {
+    if (stressed(heap) && word(heap, H_EXCLUSIVE) === 0) { const error = collectStressed(heap, context); if (error !== 0) { return -1 - error; } }
+    const object = lookup(heap, reference); if (object === 0) { return -1 - STALE; }
+    if (!sameType(word(object, O_TYPE), type)) { return -1 - TYPE; }
+    if (half(object, O_WRITER) !== 0 || half(object, O_LENT) !== 0) { return -1 - BUSY; }
+    const error = validateValue(heap, word(object, O_TYPE), value); if (error !== 0) { return -1 - error; }
+    remember(heap, object, indexOf(reference));
+    return object;
+}
+/** VALUE replaces the object's value, as allocate takes it; the old value is dropped. */
+@Export("gizlang_heap_replace")
+export function replace(heap: i64, context: i64, reference: u64, type: i64, value: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || value === 0 || !validType(type)) { return ARGUMENT; }
+    const object = storedObject(heap, context, reference, type, value); if (object < 0) { return -1 - object; }
+    const own = word(object, O_TYPE); const size = sizeOfType(own); const payload = payloadOf(object);
+    if (half(object, O_TAKEN) !== 0) {
+        // Memory.update puts its value back: the payload's old bits were moved out (the value holds them).
+        memmove(payload, value, size); typeRetain(own, payload); setHalf(object, O_TAKEN, 0); countHeld(heap, object);
+        return 0;
+    }
+    // The new value's buffers get their owner before the old one's are dropped: the two may share a buffer. The old
+    // value is kept aside in a block of its own so the payload changes in one copy.
+    const old = blockAlloc(unsigned(size, 64)); if (old === 0) { return MEMORY; }
+    memmove(old, payload, size); memmove(payload, value, size); typeRetain(own, payload);
+    setHalf(object, O_WRITER, 1); add(heap, H_EXCLUSIVE, 1);
+    typeDrop(own, context, old);
+    setHalf(object, O_WRITER, 0); add(heap, H_EXCLUSIVE, -1);
+    blockFree(old, unsigned(size, 64)); countHeld(heap, object);
+    return 0;
+}
+/** replace for a compiler that dups and drops by type: the payload takes VALUE as is, and the old bits go to OLD for the
+ * caller to drop; OLD is zero when Memory.update had taken the value. */
+@Export("gizlang_heap_swap")
+export function swap(heap: i64, context: i64, reference: u64, type: i64, value: i64, old: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || value === 0 || old === 0 || !validType(type)) { return ARGUMENT; }
+    const object = storedObject(heap, context, reference, type, value); if (object < 0) { return -1 - object; }
+    const size = sizeOfType(word(object, O_TYPE));
+    if (half(object, O_TAKEN) !== 0) { memset(old, 0, size); setHalf(object, O_TAKEN, 0); } else { memmove(old, payloadOf(object), size); }
+    memmove(payloadOf(object), value, size); countHeld(heap, object); return 0;
+}
+/** A `_ref_take` whose value does not stay in place (Memory.take): the value moves out to OUTPUT, so the caller is its
+ * one owner; the object answers BUSY until the store that puts it back. */
+@Export("gizlang_heap_take")
+export function take(heap: i64, reference: u64, type: i64, output: i64, size: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (output === 0 || !validType(type)) { return ARGUMENT; }
+    const object = lookup(heap, reference); if (object === 0) { return STALE; }
+    if (!sameType(word(object, O_TYPE), type) || size !== sizeOfType(word(object, O_TYPE))) { return TYPE; }
+    if (half(object, O_TAKEN) !== 0 || half(object, O_WRITER) !== 0 || half(object, O_LENT) !== 0) { return BUSY; }
+    memmove(output, payloadOf(object), size); setHalf(object, O_TAKEN, 1); countHeld(heap, object); return 0;
+}
+/** Memory.update: the caller writes the payload where it is (to PAYLOAD), until return. While lent it is in the
+ * remembered set, as a young value written into it has no other root. Objects never move, so the address holds. */
+@Export("gizlang_heap_lend")
+export function lend(heap: i64, reference: u64, type: i64, payload: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (payload === 0 || !validType(type)) { return ARGUMENT; }
+    const object = idleObject(heap, reference, type); if (object < 0) { return -1 - object; }
+    remember(heap, object, indexOf(reference));
+    setHalf(object, O_LENT, 1); setWord(payload, 0, payloadOf(object)); return 0;
+}
+@Export("gizlang_heap_return")
+export function giveBack(heap: i64, reference: u64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    const object = lookup(heap, reference); if (object === 0) { return STALE; }
+    if (half(object, O_LENT) === 0) { return ARGUMENT; }
+    setHalf(object, O_LENT, 0); countHeld(heap, object); return 0;
+}
+/** A Weak's Ref, when its object is alive and of TYPE; else 0. */
+@Export("gizlang_heap_upgrade")
+export function upgrade(heap: i64, reference: u64, type: i64): u64 {
+    if (owned(heap) !== 0 || !validType(type)) { return 0u; }
+    const object = lookup(heap, reference);
+    return object !== 0 && sameType(word(object, O_TYPE), type) ? reference : 0u;
+}
+@Export("gizlang_heap_expand")
+export function expand(heap: i64, payload: u64): u64 { return heap !== 0 && owned(heap) === 0 ? expandShort(heap, payload & BOXED_PAYLOAD) : 0u; }
+@Export("gizlang_heap_collections")
+export function collections(heap: i64): u64 { return heap !== 0 ? unsigned(word(heap, H_COLLECTIONS), 64) : 0u; }
+/** Memory.pin and unpin: a pinned object is a root, so a word outside every frame can hold its Ref. */
+@Export("gizlang_heap_pin")
+export function pin(heap: i64, reference: u64, pinning: i32): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    const object = lookup(heap, reference); if (object === 0) { return ARGUMENT; }
+    const pins = half(object, O_PINS);
+    if (pinning !== 0 ? pins === UINT32_MAX : pins === 0) { return ARGUMENT; }
+    if (pinning !== 0) { setHalf(object, O_PINS, pins + 1); if (pins === 0) { add(heap, H_PINNED, 1); } }
+    else { setHalf(object, O_PINS, pins - 1); if (pins === 1) { add(heap, H_PINNED, -1); } }
+    return 0;
+}
+/** The end of an entry ends its pins: a pin is program state, as a module's state is, so the collection after the entry
+ * frees them into its budget. Kept, they were a leak at every exit (tests/vm/embed). */
+@Export("gizlang_heap_unpin_all")
+export function unpinAll(heap: i64): void {
+    if (heap === 0 || word(heap, H_PINNED) === 0) { return; }
+    for (let i: i64 = 0; i < word(heap, H_USED); i += 1) { const object = objectAt(heap, i); if (object !== 0) { setHalf(object, O_PINS, 0); } }
+    setWord(heap, H_PINNED, 0);
+}
+@Export("gizlang_heap_push_value_roots")
+export function pushValueRoots(heap: i64, frame: i64, values: i64, count: u32): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (frame === 0 || word(frame, F_HEAP) !== 0 || (values === 0 && count !== 0u)) { return ARGUMENT; }
+    setWord(frame, F_HEAP, heap); setWord(frame, F_VALUES, values); setHalf(frame, F_COUNT, i64(count)); setWord(frame, F_ACTIVATION, 0);
+    setWord(frame, F_PREVIOUS, word(heap, H_ROOTS)); setWord(heap, H_ROOTS, frame); return 0;
+}
+@Export("gizlang_heap_pop_roots")
+export function popRoots(frame: i64): i32 {
+    if (frame === 0 || word(frame, F_HEAP) === 0) { return ARGUMENT; }
+    const heap = word(frame, F_HEAP); const error = owned(heap); if (error !== 0) { return error; }
+    if (word(heap, H_ROOTS) !== frame) { return BUSY; }
+    setWord(heap, H_ROOTS, word(frame, F_PREVIOUS)); memset(frame, 0, FRAME_BYTES); return 0;
+}
+/** A value outside every frame whose Refs stay live while held. */
+@Export("gizlang_heap_hold")
+export function hold(heap: i64, entry: i64, layout: i64, value: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (entry === 0 || word(entry, D_HEAP) !== 0 || layout === 0 || value === 0) { return ARGUMENT; }
+    setWord(entry, D_HEAP, heap); setWord(entry, D_LAYOUT, layout); setWord(entry, D_VALUE, value); setWord(entry, D_PREVIOUS, 0);
+    const next = word(heap, H_HOLDS); setWord(entry, D_NEXT, next);
+    if (next !== 0) { setWord(next, D_PREVIOUS, entry); }
+    setWord(heap, H_HOLDS, entry); return 0;
+}
+@Export("gizlang_heap_release_hold")
+export function releaseHold(entry: i64): void {
+    if (entry === 0 || word(entry, D_HEAP) === 0) { return; }
+    const previous = word(entry, D_PREVIOUS); const next = word(entry, D_NEXT);
+    if (previous !== 0) { setWord(previous, D_NEXT, next); } else { setWord(word(entry, D_HEAP), H_HOLDS, next); }
+    if (next !== 0) { setWord(next, D_PREVIOUS, previous); }
+    memset(entry, 0, HOLD_BYTES);
+}
+/** The root chain of a task that suspends moves into STACK; the heap has none until resume moves it back. */
+@Export("gizlang_heap_park_roots")
+export function parkRoots(heap: i64, stack: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (stack === 0 || half(stack, S_LINKED) !== 0) { return ARGUMENT; }
+    setWord(stack, S_ROOTS, word(heap, H_ROOTS)); setWord(heap, H_ROOTS, 0); setHalf(stack, S_LINKED, 1); setWord(stack, S_PREVIOUS, 0);
+    const next = word(heap, H_PARKED); setWord(stack, S_NEXT, next);
+    if (next !== 0) { setWord(next, S_PREVIOUS, stack); }
+    setWord(heap, H_PARKED, stack); return 0;
+}
+@Export("gizlang_heap_resume_roots")
+export function resumeRoots(heap: i64, stack: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (stack === 0 || half(stack, S_LINKED) === 0 || word(heap, H_ROOTS) !== 0) { return ARGUMENT; }
+    const previous = word(stack, S_PREVIOUS); const next = word(stack, S_NEXT);
+    if (previous !== 0) { setWord(previous, S_NEXT, next); } else { setWord(heap, H_PARKED, next); }
+    if (next !== 0) { setWord(next, S_PREVIOUS, previous); }
+    setWord(heap, H_ROOTS, word(stack, S_ROOTS)); setWord(stack, S_ROOTS, 0); setHalf(stack, S_LINKED, 0);
+    setWord(stack, S_PREVIOUS, 0); setWord(stack, S_NEXT, 0); return 0;
+}
+function markFrames(heap: i64, top: i64): i64 {
+    let frame = top;
+    while (frame !== 0) {
+        const values = word(frame, F_VALUES);
+        for (let i: i64 = 0; i < half(frame, F_COUNT); i += 1) {
+            const value = word(values, i * 16 + 8);
+            if (value !== 0) { const error = traced(heap, word(values, i * 16), value, true); if (error !== 0) { return error; } }
+        }
+        frame = word(frame, F_PREVIOUS);
+    }
+    return 0;
+}
+function markObject(heap: i64, object: i64): void {
+    if (half(object, O_MARKED) === word(heap, H_EPOCH) || (word(heap, H_MINOR) !== 0 && half(object, O_OLD) !== 0)) { return; }
+    setHalf(object, O_MARKED, word(heap, H_EPOCH));
+    if (half(object, O_LEAF) === 0 && half(object, O_TAKEN) === 0) {
+        const count = word(heap, H_WORK_COUNT); setWord(word(heap, H_WORK), count * 8, object); setWord(heap, H_WORK_COUNT, count + 1);
+    }
+}
+/** An edge a trace reached: a Ref, or a boxed word's short form with bit 63 set. Every edge reached from the root set
+ * must be a live object of this heap, which a collection marks; a validation only checks it. The one visit of every
+ * trace: a type's compiled walk (compiler/heaptype.giz) and value.giz call it with the heap. */
+@Export("gizlang_heap_edge")
+export function edge(heap: i64, reference: i64): i32 {
+    if (reference === 0) { return 0; }
+    const object = lookupEdge(heap, unsigned(reference, 64));
+    if (word(heap, H_VALIDATING) !== 0) { return object !== 0 ? 0 : STALE; }
+    if (object === 0) { return ROOT; }
+    markObject(heap, object); return 0;
+}
+function collectWith(heap: i64, context: i64, reclaimed: i64, minor: bool): i64 {
+    if (reclaimed !== 0) { setWord(reclaimed, 0, 0); }
+    let error = owned(heap); if (error !== 0) { return error; }
+    // Mutable borrowed values may be between typed stores: no collection while any exclusive lease exists.
+    if (word(heap, H_EXCLUSIVE) !== 0) { return BUSY; }
+    // A new epoch unmarks every object at once; 0 is never an epoch.
+    let epoch = (word(heap, H_EPOCH) + 1) & UINT32_MAX;
+    if (epoch === 0) {
+        for (let i: i64 = 0; i < word(heap, H_USED); i += 1) { const object = objectAt(heap, i); if (object !== 0) { setHalf(object, O_MARKED, 0); } }
+        epoch = 1;
+    }
+    setWord(heap, H_EPOCH, epoch);
+    setWord(heap, H_WORK_COUNT, 0); setWord(heap, H_TRACING, 1); setWord(heap, H_MINOR, minor ? 1 : 0); setWord(heap, H_ROOT_STEPS, 0);
+    let chain = word(heap, H_HOLDS);
+    while (chain !== 0 && error === 0) { error = traced(heap, word(chain, D_LAYOUT), word(chain, D_VALUE), true); chain = word(chain, D_NEXT); }
+    if (error === 0) { error = markFrames(heap, word(heap, H_ROOTS)); }
+    let stack = word(heap, H_PARKED);
+    while (stack !== 0 && error === 0) { error = markFrames(heap, word(stack, S_ROOTS)); stack = word(stack, S_NEXT); }
+    const young = word(heap, H_YOUNG); const remembered = word(heap, H_REMEMBERED);
+    if (minor) {
+        // Old objects stored into: their edges to young objects are roots. A taken payload is the caller's, rooted there.
+        for (let i: i64 = 0; i < word(heap, H_REMEMBERED_COUNT) && error === 0; i += 1) {
+            const object = objectAt(heap, half(remembered, i * 4));
+            if (object !== 0 && half(object, O_TAKEN) === 0) { error = typeTrace(heap, word(object, O_TYPE), payloadOf(object), false); }
+        }
+        if (word(heap, H_PINNED) !== 0) {
+            for (let i: i64 = 0; i < word(heap, H_YOUNG_COUNT); i += 1) {
+                const object = objectAt(heap, half(young, i * 4)); if (object !== 0 && half(object, O_PINS) !== 0) { markObject(heap, object); }
+            }
+        }
+    } else if (word(heap, H_PINNED) !== 0) {
+        for (let i: i64 = 0; i < word(heap, H_USED); i += 1) {
+            const object = objectAt(heap, i); if (object !== 0 && half(object, O_PINS) !== 0) { markObject(heap, object); }
+        }
+    }
+    while (word(heap, H_WORK_COUNT) !== 0 && error === 0) {
+        const count = word(heap, H_WORK_COUNT) - 1; setWord(heap, H_WORK_COUNT, count);
+        const object = word(word(heap, H_WORK), count * 8);
+        error = typeTrace(heap, word(object, O_TYPE), payloadOf(object), false);
+    }
+    setWord(heap, H_TRACING, 0); setWord(heap, H_MINOR, 0);
+    // No sweep after a bad root, edge or trace.
+    if (error !== 0) { return error; }
+    const before = word(heap, H_LIVE_OBJECTS); add(heap, H_COLLECTIONS, 1);
+    if (minor) {
+        add(heap, H_MINOR_COLLECTIONS, 1);
+        for (let i: i64 = 0; i < word(heap, H_YOUNG_COUNT); i += 1) {
+            const index = half(young, i * 4); const object = objectAt(heap, index);
+            if (object !== 0 && half(object, O_MARKED) !== epoch) { releaseObject(heap, index, context); }
+        }
+    } else {
+        for (let i: i64 = 0; i < word(heap, H_USED); i += 1) {
+            const object = objectAt(heap, i); if (object !== 0 && half(object, O_MARKED) !== epoch) { releaseObject(heap, i, context); }
+        }
+    }
+    // Young survivors become old, or stay young while a region runs (a sweep allocates nothing, so a freed young slot is
+    // still empty).
+    const promote = word(heap, H_REGIONS) === 0; let kept: i64 = 0; let keptBytes: i64 = 0;
+    for (let i: i64 = 0; i < word(heap, H_YOUNG_COUNT); i += 1) {
+        const index = half(young, i * 4); const object = objectAt(heap, index);
+        if (object === 0) { continue; }
+        if (promote) { setHalf(object, O_OLD, 1); if (half(object, O_LENT) !== 0) { remember(heap, object, index); } }
+        else { setHalf(young, kept * 4, index); kept += 1; keptBytes += word(object, O_BYTES) + word(object, O_HELD); }
+    }
+    setWord(heap, H_YOUNG_COUNT, kept); setWord(heap, H_YOUNG_BYTES, keptBytes);
+    // No young object left: no old object names one, so the remembered set is empty, but for a lent object: young values
+    // may yet be written into it. Else it keeps its live entries (a major collection freed some).
+    let still: i64 = 0;
+    for (let i: i64 = 0; i < word(heap, H_REMEMBERED_COUNT); i += 1) {
+        const index = half(remembered, i * 4); const object = objectAt(heap, index);
+        if (object === 0) { continue; }
+        if (kept !== 0 || half(object, O_LENT) !== 0) { setHalf(remembered, still * 4, index); still += 1; } else { setHalf(object, O_REMEMBERED, 0); }
+    }
+    setWord(heap, H_REMEMBERED_COUNT, still);
+    setWord(heap, H_YOUNG_OBJECTS_DUE, 2 * kept > YOUNG_OBJECTS ? 2 * kept : YOUNG_OBJECTS);
+    setWord(heap, H_YOUNG_BYTES_DUE, 2 * keptBytes > YOUNG_BYTES ? 2 * keptBytes : YOUNG_BYTES);
+    if (reclaimed !== 0) { setWord(reclaimed, 0, before - word(heap, H_LIVE_OBJECTS)); }
+    if (context !== 0) { setWord(heap, H_SETTLED, word(context, C_BUDGET)); }
+    if (!minor) {
+        const objects = 2 * word(heap, H_LIVE_OBJECTS); const bytes = 2 * word(heap, H_LIVE_BYTES);
+        setWord(heap, H_COLLECT_OBJECTS, objects > COLLECTION_MIN_OBJECTS ? objects : COLLECTION_MIN_OBJECTS);
+        setWord(heap, H_COLLECT_BYTES, bytes > COLLECTION_MIN_BYTES ? bytes : COLLECTION_MIN_BYTES);
+    }
+    return 0;
+}
+/** A major collection: every object. The objects freed go to RECLAIMED. */
+@Export("gizlang_heap_collect")
+export function collect(heap: i64, context: i64, reclaimed: i64): i32 {
+    if (reclaimed === 0) { const error = owned(heap); return error !== 0 ? error : ARGUMENT; }
+    return collectWith(heap, context, reclaimed, false);
+}
+@Export("gizlang_heap_region_enter")
+export function regionEnter(heap: i64): void { if (heap !== 0) { add(heap, H_REGIONS, 1); } }
+@Export("gizlang_heap_region_leave")
+export function regionLeave(heap: i64): void { if (heap !== 0 && word(heap, H_REGIONS) !== 0) { add(heap, H_REGIONS, -1); } }
+/** After a region left, with its result rooted: a minor collection frees what it made and did not keep. */
+@Export("gizlang_heap_collect_young")
+export function collectYoung(heap: i64, context: i64, reclaimed: i64): i32 {
+    if (reclaimed === 0) { const error = owned(heap); return error !== 0 ? error : ARGUMENT; }
+    return collectWith(heap, context, reclaimed, true);
+}
+@Export("gizlang_heap_minor_collections")
+export function minorCollections(heap: i64): u64 { return heap !== 0 ? unsigned(word(heap, H_MINOR_COLLECTIONS), 64) : 0u; }
+@Export("gizlang_heap_live_objects")
+export function liveObjects(heap: i64): u64 { return heap !== 0 ? unsigned(word(heap, H_LIVE_OBJECTS), 64) : 0u; }
+@Export("gizlang_heap_live_bytes")
+export function liveBytes(heap: i64): u64 { return heap !== 0 ? unsigned(word(heap, H_LIVE_BYTES), 64) : 0u; }
+/** EACH(USER, type, bytes) for every live object. */
+@Export("gizlang_heap_visit")
+export function visit(heap: i64, each: u64, user: i64): void {
+    if (heap === 0) { return; }
+    for (let i: i64 = 0; i < word(heap, H_USED); i += 1) {
+        const object = objectAt(heap, i);
+        if (object !== 0) { run3(each, user, word(object, O_TYPE), word(object, O_BYTES)); }
+    }
+}

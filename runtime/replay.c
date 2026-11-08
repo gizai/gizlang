@@ -99,8 +99,6 @@ static Entry *peek_or_end(void) {
 }
 static Entry *peek(void) {Entry *next=peek_or_end();if(!next)diverged("the log ended");return next;}
 static void consume(void) {free(head.data);memset(&head,0,sizeof(head));passed++;}
-static void *decode_allocate(void *context,uint64_t bytes){return gizlang_buffer_allocate(context,bytes);}
-static void decode_free(void *context,void *data){gizlang_buffer_free(context,data);}
 void gizlang_replay_take(int32_t *status,Gizlang_Context *context,int64_t kind,
                          const Gizlang_ValueLayout *layout,void *value) {
     if(!on_main(context))diverged("an I/O call on another thread");
@@ -115,7 +113,7 @@ void gizlang_replay_take(int32_t *status,Gizlang_Context *context,int64_t kind,
     if(head.kind!=kind)diverged("a different call than the recorded one");
     *status=head.status;
     if(!head.status&&layout){
-        if(gizlang_value_decode(layout,head.data,head.length,value,decode_allocate,decode_free,context))
+        if(gizlang_value_decode(layout,head.data,head.length,value,context))
             diverged("a result that does not fit the call's type");
     }
     consume();
