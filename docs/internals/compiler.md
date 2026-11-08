@@ -591,6 +591,11 @@ stays the one original: nothing generated is kept in git.
 - A record is a class. A union is a class with a subclass for each case. A `namespace` is an object of its members.
   An annotation is nothing. A method is a free function `Owner$name`
   that the runtime puts on the class.
+- A Vec, bytes, record or union is a value, and a JavaScript Array or object is shared, so a store into a new place
+  copies it (runtime `copy`). No copy is made when no one can see the sharing (`markChanged`): a value of a record
+  type that nothing changes in place, a value from a binding that nothing changes in place into another such binding,
+  and the items of a Vec written as the iterable of a `for ... of` whose binding nothing changes. A class copies itself
+  (`$copy`, its constructor): it copies only the fields that hold such values, and keeps a record that nothing changes.
 - A function that can suspend is `async`, and each call of it is awaited (`markSuspending`): one that waits on a task,
   a channel, a live cell or a leaf that returns a Promise (a stream, TLS), or calls such a function. Other I/O answers
   at once on Node (a file, the clock, a module `let`'s cell) and stays sync. A call of a function value whose type
