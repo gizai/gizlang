@@ -52,6 +52,7 @@ The docs suite (`tests/docs`) fails when the code reads a variable that this pag
 | `GIZLANG_RECORD`, `GIZLANG_REPLAY` | Set by `--record LOG` and `--replay LOG`: the log of the inputs of the run. | [Command line](../guides/command-line.md#record-and-replay) |
 | `GIZLANG_GC_STRESS` | Any value but `0` collects at each allocation of a Ref, to find a missing root. | [Memory](../internals/memory.md) |
 | `GIZLANG_ISOLATE`, `GIZLANG_ISOLATE_CODE`, `GIZLANG_HANDED`, `GIZLANG_CGROUP` | Set by a program that starts a confined child: confine it, the folder whose files it may run, the descriptors that it gets, and the cgroup that it enters. | [System](../internals/system.md) |
+| `GIZLANG_CONFINE_READ`, `GIZLANG_CONFINE_WRITE` | Set by a program that starts a child for untrusted content (a browser's renderer): the paths, separated by `:`, that the child may read and write (Landlock, where the kernel has it). The child also gets no_new_privs and a seccomp filter. | [System](../internals/system.md) |
 | `GIZLANG_IPC`, `GIZLANG_SCRIPT` | Set by the VM for a Node child process: framed IPC on its channel, and the script that a fork runs. | [VM](../internals/vm.md) |
 
 ## Libraries

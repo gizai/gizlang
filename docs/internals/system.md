@@ -727,6 +727,25 @@ The implementation is `runtime/isolate.c`.
 > **Warning:** Isolation is a first step to a process for each tenant. It has had no
 > independent review.
 
+### Confinement
+
+A child that runs untrusted content but needs the network, such as a browser's renderer
+(`browser/renderer.giz`), is started with `GIZLANG_CONFINE_READ` and `GIZLANG_CONFINE_WRITE`.
+Each is a list of paths, separated by `:`. Before any of its code runs, while it has one
+thread, the program:
+
+1. Restricts its files with Landlock, where the kernel has it (Linux 5.13 and later). It can
+   read and execute only below the read paths. It can write, make, remove and control (ioctl)
+   only below the write paths. A path that does not exist is skipped. A kernel without Landlock,
+   and GizOS, leave files as they were.
+2. Sets no_new_privs and installs the seccomp filter of [Isolation](#isolation), without its
+   socket and machine-code rules.
+
+If the filter cannot be set, the child exits with 71 without running. A browser's renderer
+reads the system's folders, its program's folder, the runtime's cache and the fonts, and
+writes only its frame folder and the sound, video and GPU devices. The renderer of a `file:`
+page reads every file (`tests/browser/renderer.test.giz`).
+
 ### Handed resources
 
 `handed: [ProcessGrant.listener(listener), ProcessGrant.stream(stream), ...]` explicitly
