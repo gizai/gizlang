@@ -88,12 +88,18 @@ static int units_folder(char *path) {
     else return 0;
     return n > 0 && n < FUNCTION_PATH_CAPACITY;
 }
+/* A unit that does not load says why on stderr: its callers run the interpreter, which hid a unit that never loaded
+ * (kernel_misses grew for minutes while kernel_runs stayed 0). */
 static int64_t entry_of(const char *path) {
     gizlang_inputs_library(path);
     void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!library) return 0;
+    if (!library) {
+        const char *said = dlerror();
+        fprintf(stderr, "gizlang: unit %s: %s\n", path, said ? said : "not loaded");
+        return 0;
+    }
     void *entry = dlsym(library, FUNCTION_ENTRY_SYMBOL);
-    if (!entry) { dlclose(library); return 0; }
+    if (!entry) { fprintf(stderr, "gizlang: unit %s: no %s\n", path, FUNCTION_ENTRY_SYMBOL); dlclose(library); return 0; }
     return (int64_t)(uintptr_t)entry;
 }
 /* The folder's units (HASH-TOOLCHAIN.so), read once per process and sorted, so a lookup is a binary search: the folder
@@ -287,7 +293,9 @@ static int compile_unit_timed(char *path, const char *hash, const char *source, 
     const char *cli = unit_cli();
     if (!cli) return 0;
     char word[FUNCTION_HASH_BYTES + 1]; memcpy(word, hash, FUNCTION_HASH_BYTES); word[FUNCTION_HASH_BYTES] = 0;
-    return run_cli(cli, word, source, length, idle, 0, path, FUNCTION_PATH_CAPACITY) && UNIT_ABSOLUTE(path);
+    if (!run_cli(cli, word, source, length, idle, 0, path, FUNCTION_PATH_CAPACITY)) return 0;
+    if (!UNIT_ABSOLUTE(path)) { fprintf(stderr, "gizlang: unit %s: %s function gave no path\n", word, cli); return 0; }
+    return 1;
 }
 /* Collect mode (`giz build --warmup`, tools/cli/build.giz collectFunctions): a kernel source the program does
  * not link is written to GIZLANG_COLLECT/HASH.EXT, and a release built after links its unit (staticUnits). */
