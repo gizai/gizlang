@@ -989,7 +989,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - Each request has a 10-second limit. An operation has a 120-second limit. A response has
   a 65,536-byte limit. Polling stops after 30 responses. A bad nonce has at most three attempts.
 
-### `gizlang/math` and `gizlang/random`
+### `gizlang/math`, `gizlang/ndarray` and `gizlang/random`
 
 - `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`,
   `atan2`, `hypot`, …), with `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
@@ -997,6 +997,16 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   subnormal rounding and signed zeros. It does not make an intermediate `pow(2, exponent)`.
 - The binary64 layout constants (`F64_EPSILON`, `F64_FRACTION_BITS`, ...) and `addCompensated`, a compensated sum that
   refuses a term that is not finite.
+- `Numeric` is a number type with the static members `zero()` and `one()` and `+ - * /`. `i64`, `u64`, `f64`, `f32`,
+  `i32`, `u32` and `Complex<T>` implement it. Thus one algorithm over `T extends Numeric` runs on each of them.
+- `Complex<T>` (`Complex.of(re, im)`, `polar(r, theta)`) has `+ - * /`, unary `-`, `conj`, `norm`, and on
+  `Complex<f64>` also `abs` and `arg`. Division scales by the larger part (Smith), so it does not overflow near 1e300.
+- `gizlang/ndarray` has `NdArray<T>`, an n-dimensional array of any element type. It is a view of a buffer: a shape,
+  a stride for each axis (in elements) and an offset. `slice` (with a step, also negative), `at`, `permute`,
+  `transpose` and `broadcastTo` (stride 0) copy nothing. `reshape` copies nothing on contiguous data. An `NdArray`
+  is a value: `set` copies a shared buffer first, so a write never shows through another view. `map`, `zipWith`,
+  `+ - * /` (broadcasting as NumPy does), `sum` and `matmul` read any view in place. The numeric operations take
+  `T extends Numeric`.
 - `gizlang/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
