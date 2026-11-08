@@ -1358,7 +1358,10 @@ Random tensors come from keys, not from a hidden state:
   (`.ll` on AMD, `.metal` on Apple), its key on the first line, to read with `ptxas -v` or `nvdisasm`. A copy
   edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place (standard error names it): an ablation or a
   change to a kernel is tried without a build. On NVIDIA and AMD, `FOLDER/NAME-HASH.usage` holds the registers a
-  thread takes and its local bytes (spills), as the driver loaded it: no toolkit needed.
+  thread takes, its local bytes (spills), its threads and workgroup memory, and on NVIDIA the workgroups that fit on
+  a unit at once, as the driver loaded it: no toolkit needed. `FOLDER/tune-HASH.txt` holds each choice a tune
+  measured. A run that records a profile keeps all of these beside the recording when the variable is unset: `giz
+  profile kernels` reads them.
 - A `Gpu` has `kind`, `arch` (`gfx1151`, `sm_120`) and `name`.
 - `buffer(count)`, `upload(data)` and `download(buffer)` move `f32` values. When the last
   `Buffer` is dropped, its device memory goes into a pool, by size.
