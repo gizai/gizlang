@@ -1014,6 +1014,9 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
   refuses a term that is not finite.
 - `Numeric` is a number type with the static members `zero()` and `one()` and `+ - * /`. `i64`, `u64`, `f64`, `f32`,
   `i32`, `u32` and `Complex<T>` implement it. Thus one algorithm over `T extends Numeric` runs on each of them.
+- `Ordered` is a type with `<`: an interface member named for an operator (`lt(self: Self, b: Self): bool`) is
+  implemented by a number's built-in operator, or by the type's method of that name. `Complex<T>` is Numeric but not
+  Ordered; `T extends Numeric & Ordered` admits the real ones.
 - `Complex<T>` (`Complex.of(re, im)`, `polar(r, theta)`) has `+ - * /`, unary `-`, `conj`, `norm`, and on
   `Complex<f64>` also `abs` and `arg`. Division scales by the larger part (Smith), so it does not overflow near 1e300.
 - `fft(re, im)` transforms a complex signal in place, for any length: radix 2 for a power of two, else Bluestein's
@@ -1277,10 +1280,13 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
   is a pair of f32 (about 48 significant bits).
 - `gizai/tensor/linalg` is the linear algebra of `Tensor<f64>` matrices (any view), as numpy.linalg: `cholesky`,
   `choleskySolve`, `eigh` (cyclic Jacobi, eigenvalues descending), `solveSymmetric` (Cholesky, else the
-  pseudo-inverse), `pseudoSolve`, `columnMeans` and `principalComponents`. A product is `matmul` (xᵀx is
+  pseudo-inverse), `pseudoSolve` and `principalComponents`. A product is `matmul` (xᵀx is
   `x.transpose().matmul(x)`). `Sparse.of` assembles a sparse matrix in compressed rows from entries; its `matmul`
   multiplies a vector, and `conjugateGradient` solves its symmetric positive definite systems with the diagonal as the
   preconditioner.
+- `gizai/tensor/stats` is the statistics of a tensor of any `T extends Real` (a number with an f64 value: `toF64`),
+  as numpy: `mean`, `variance(ddof)`, `quantile(q)` (closest ranks interpolated), `median` and `meanAlong(axis)`. Each
+  computes in f64 and gives f64. `gizlang/stats` keeps the forms over a sequence that is not a tensor.
 - `Tensor<f32>` keeps its own methods of those names (lanes, FMA tiles, the GPU, the lazy graph), chosen by static
   dispatch, also inside generic code. Its views are contiguous copies, so its kernels always read `data` row-major.
 
