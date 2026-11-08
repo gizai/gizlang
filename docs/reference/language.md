@@ -92,8 +92,9 @@ a value that the code already holds. A private field written beside it (`{ ...x,
 
 - An interface is a structural set of methods. Each method has an explicit `self: Self`; a member without `self` asks
   for a static member of the type ([Functions](#functions)).
-- Use an interface as a generic bound (`<T extends Area>`). Records, scalars, strings and
-  bytes can implement an interface.
+- Use an interface as a generic bound (`<T extends Area>`). Records, scalars, strings,
+  bytes and classes can implement an interface. A class implements it by its methods: an instance is the value, and a
+  call through it changes the instance, which every name of it shares.
 - An interface name can also be a type: `const shapes: Vec<Area> = [circle, square]`. The
   value holds any implementation. Call its methods as `s.area()`. This is possible only when
   an immutable `self` is the only `Self` in the interface.
