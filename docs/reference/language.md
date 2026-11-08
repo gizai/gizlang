@@ -1144,6 +1144,21 @@ the allowed texts. GizModel's record forms check them (`gizmodel` re-exports the
   (`levels[0].value: 0 is the minimum.`). Whether the value reads as T at all is `readJson`'s.
 - `boundsOf(field)` reads one described field's constraints; `Bounds.text` and `Bounds.number` check one value.
 
+### `gizlang/expr`
+
+A lambda as a value that a query engine plans. Where a parameter's type is `Expr<Row, T>`, a lambda literal passed to it
+is its expression tree, not a closure: `frame.where((r) => r.price * 2.0 > limit)`. The `Expr` holds `root` (a
+`Node`), `slots` and `at`, the lambda itself, which computes the same T of one row. T comes from the lambda.
+
+- A node's `op` is `field` (`field` is the row's field index in `Memory.describe` order, `name` its name),
+  `constant`, `slot`, an operator (`+ - * / %`, comparisons, `&& || !`, `neg`, `??`, `?:`, `is null`, `is not null`),
+  `cast` (`i64()`, `f64()`) or `call`. The known calls are the text methods `startsWith`, `endsWith`, `includes`,
+  `toLowerCase`, `toUpperCase`, `trim` and `length`, and the functions `abs`, `min`, `max`, `floor`, `ceil`,
+  `round` and `sqrt`.
+- A part that does not read the row (a captured value, `cfg.limit`) is a slot: it is computed when the call runs, and
+  its value is `slots[node.field]`. A tree of one shape is one plan for every call.
+- Anything else in the lambda (a statement, another call) is `E_EXPR`. `node.text()` writes a tree as one line.
+
 ### `gizlang/state`
 
 Typed values at paths, for one program to own and others to read, change and watch: an operating system's settings,
@@ -2101,6 +2116,7 @@ to this table.
 | `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Invalid canonical graph input, or a memory operation the target does not support. | These come from tools that write the graph. Report them with the input. |
 | `E_CONFLICT` | An edit request whose base is not the source it was applied to. | Read the file again and send the edit on its current text. |
 | `E_SYS_PRIVATE` | A program or library imports a sys module (`gizlang/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`gizlang/system`, `gizlang/math`, ...). |
+| `E_EXPR` | A lambda passed as a `gizlang/expr` Expr holds a statement, a call that is not known, or another form that is no expression tree. | Write one expression of the row's fields, constants, operators, casts and the known calls; compute other values outside the lambda. |
 | `E_PORTABLE` | A module that `javascript` writes holds a `declare function` outside a sys module, or a memory, code-call or layout builtin. | Move the native into the package's `sys/` module, whose Node leaf takes its place, or write the code without the builtin. |
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
