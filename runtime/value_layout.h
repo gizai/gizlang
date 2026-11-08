@@ -54,9 +54,6 @@ typedef struct {
 } Gizlang_CallableBox;
 enum {GIZLANG_VALUE_ARGUMENT=-40401,GIZLANG_VALUE_LIMIT=-40402,
       GIZLANG_VALUE_TAG=-40403};
-typedef int32_t (*Gizlang_ValueRefVisitor)(void *,uint64_t);
-typedef void *(*Gizlang_ValueAllocate)(void *state,uint64_t bytes);
-typedef void (*Gizlang_ValueFree)(void *state,void *data);
 /* One more owner of VALUE's buffers, as generated dup gives (no copy): a
  * later write to either copy copies what it changes (copy on write). */
 void gizlang_value_retain(const Gizlang_ValueLayout *,const void *value);
@@ -70,21 +67,17 @@ void gizlang_value_drop(const Gizlang_ValueLayout *,void *value,Gizlang_Context 
  * Callable code/descriptor addresses cannot be encoded or decoded. */
 int32_t gizlang_value_encode(const Gizlang_ValueLayout *,const void *value,
                            unsigned char *buffer,uint64_t capacity,uint64_t *used);
-/* Back from such a buffer: every slice its own buffer. An offset or length outside the buffer fails ARGUMENT, with
+/* Back from such a buffer: every slice a new buffer of CONTEXT. An offset or length outside the buffer fails ARGUMENT, with
  * everything allocated freed and destination zeroed. */
 int32_t gizlang_value_decode(const Gizlang_ValueLayout *,const unsigned char *buffer,uint64_t length,
-                           void *destination,Gizlang_ValueAllocate,Gizlang_ValueFree,void *state);
-/* A value as words a program reads without its layout (the flat form, runtime/value_layout.c), in a new buffer owned once;
+                           void *destination,Gizlang_Context *context);
+/* A value as words a program reads without its layout (the flat form, runtime/value.giz), in a new buffer owned once;
  * and back: OUT is zeroed, then built, or zeroed again on a failure. */
 int32_t gizlang_value_flatten(Gizlang_Context *,const Gizlang_ValueLayout *,const void *value,Gizlang_OwnedSlice *out);
 int32_t gizlang_value_unflatten(Gizlang_Context *,const Gizlang_ValueLayout *,const Gizlang_OwnedSlice *data,void *out);
-/* Visit every active Ref, including nested vectors/variants; no conservative
- * stack scan or allocation. Nonzero visitor status is propagated unchanged. */
-int32_t gizlang_value_trace(const Gizlang_ValueLayout *,const void *,
-                          Gizlang_ValueRefVisitor,void *);
-/* The same, and adds to *STEPS the values it walked (its cost). */
-int32_t gizlang_value_trace_counted(const Gizlang_ValueLayout *,const void *,
-                          Gizlang_ValueRefVisitor,void *,uint64_t *steps);
+/* Every active Ref, including nested vectors and variants, to HEAP's edge visit (gizlang_heap_edge); no conservative
+ * stack scan or allocation. A type's compiled walk calls it for a callable's captures and a boxed word. */
+int32_t gizlang_value_trace(const Gizlang_ValueLayout *,const void *,void *heap);
 /* Whether a value of LAYOUT can reach a Ref (or a callable, whose captures
  * can): 0 means a trace of it never visits one. 1 when the layout is invalid. */
 int gizlang_value_may_hold_refs(const Gizlang_ValueLayout *);

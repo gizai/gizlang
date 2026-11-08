@@ -321,7 +321,7 @@ fields or cases and their types, as `Memory.describe<T>()` (`gizlang/memory`): t
 gives for that type, fixed at compile time, except that a type names no module path and an annotation argument that is not a string is a string of its source token (an integer keeps every digit).
 The description ends with `"types"`: the same description of every record and union that the type reaches through its fields, cases, vectors and references (each once, a generic type through its arguments), so a program reads a nested type without a second call.
 A program turns a value of a record or union type into words and back as `Memory.flatten(value)` and
-`Memory.unflatten<T>(words)`: each node is its layout kind and its contents (runtime/value_layout.c), so a program
+`Memory.unflatten<T>(words)`: each node is its layout kind and its contents (runtime/value.giz), so a program
 reads any record without generated code.
 
 ### Annotations
