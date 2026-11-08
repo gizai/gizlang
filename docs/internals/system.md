@@ -861,7 +861,9 @@ function base(sys: System, path: string): string throws string {
   system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
   page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
 - GizBrowser opens a realm only for a document that runs a script (a script element, a handler
-  attribute, a `javascript:` URL). The user's input is the engine's in Gizlang either way
+  attribute, a `javascript:` URL, a GizWeb app's custom elements). A GizWeb app's page runs no script for its kernel:
+  the engine speaks its protocol itself (`browser/gizweb.giz`), and the view's loop takes the answers of its requests
+  and its live channel. The user's input is the engine's in Gizlang either way
   (`browser/interact.giz`): the focus, a field's editing and undo, checkboxes, form submission,
   popovers and modal dialogs, their state in the Document. A page's scripts see each step as an
   event, which a handler may prevent; the prelude's element methods are bindings to it. A page
