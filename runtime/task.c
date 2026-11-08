@@ -291,6 +291,7 @@ struct Gizlang_Scheduler {
      * ends: a long-running parent (a server loop) holds only live children. */
     Gizlang_Task **table; int64_t capacity, next_id;
     int64_t yields;  /* yields so far: where a recorded batch was delivered (replay.h) */
+    int64_t turns;  /* how many times a task left the CPU (gizlang_task_turn) */
     /* When the running task got the thread, in coarse ms (held), and its id; the watchdog thread reads both. */
     _Atomic int64_t slice_at, running;
     _Atomic(const char *) running_site;  /* the running task's site, for the watchdog */
@@ -552,6 +553,7 @@ static void profile_stop(Gizlang_Task *self) {
 static void profile_run(Gizlang_Task *next) { if (gizlang_profile_on) gizlang_profile_run(profile_of(next), next->profile_span); }
 static void schedule(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *self = scheduler->current; int64_t now = gizlang_clock_ms();
+    scheduler->turns++;
     held(scheduler, self, now);
     if (gizlang_profile_on) profile_stop(self);
     for (;;) {
@@ -1004,6 +1006,13 @@ int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int6
     int64_t fault = 0; int32_t error = gizlang_task_join(context, id, &fault);
     if (error) *status = error;
     return fault;
+}
+/* Task.turn: changes each time a task of this thread leaves the CPU (a wait, a yield, a switch). Until it changes, the
+ * running task has received nothing, so what it read of the world before still stands for it (sqlite Database.version). */
+int64_t gizlang_task_turn(int32_t *status, Gizlang_Context *context) {
+    Gizlang_Scheduler *scheduler = of(context);
+    if (!scheduler) { *status = GIZLANG_FAULT_TASK; return 0; }
+    return scheduler->turns;
 }
 /* Nanoseconds on the monotonic clock, not replayed: JavaScript's performance.now and process.hrtime (sdk/core/task.giz nanos). */
 int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *context) {

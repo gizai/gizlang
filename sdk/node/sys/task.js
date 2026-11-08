@@ -24,6 +24,12 @@ export function gizlang_task_nanos() { return Number(process.hrtime.bigint()); }
 
 // What tryReceive takes next: 1 when a value waits.
 export function gizlang_task_reserve(queue) { const c = runtime.channelOf(queue); return c !== undefined && c.items.length > 0 ? 1 : 0; }
+// Task.turn: the next microtask ends the turn, and every await waits for at least one, so an await always changes it.
+let turns = 0; let turning = false;
+export function gizlang_task_turn() {
+    if (!turning) { turning = true; queueMicrotask(() => { turns += 1; turning = false; }); }
+    return turns;
+}
 // Task.within: join ID, cancelling it once MILLISECONDS pass (runtime/task.c gizlang_task_join_within).
 export async function gizlang_task_join_within(id, milliseconds) {
     const timer = setTimeout(() => { runtime._task_cancel(id); }, Math.max(0, milliseconds));
