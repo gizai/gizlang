@@ -284,6 +284,11 @@ function main(sys: System): i64 {
 }
 ```
 
+The module `.script` of a folder is its `main.giz` as one browser script: `export const text: string`, which runs that
+module's `start()`. The CLI compiles the modules it reaches to JavaScript, its sys modules as their leaves
+(`node/sys/AREA.js` beside each `sys/` folder), and links the declarations that `start` needs into one function, with
+no import and no Node module (`tools/cli/browserscript.giz`). GizWeb's page client is the `.script` of `web/client`.
+
 `Local.app(sys, site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
 
