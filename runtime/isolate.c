@@ -82,8 +82,11 @@ static const long refused[] = {
     __NR_fsopen, __NR_fsmount, __NR_move_mount, __NR_open_tree, __NR_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
 };
 
-static int filter(void) {
+/* TENANT adds the rules of an isolated tenant: sockets other than unix and IPv4, and new machine code, are refused. A
+ * confined process (gizlang_confine_if_asked) keeps both: a renderer reaches the network and may compile code. */
+static int filter(int tenant) {
 #ifndef ISOLATE_ARCH
+    (void)tenant;
     return -1;
 #else
     enum { COUNT = sizeof(refused) / sizeof(refused[0]) };
@@ -108,6 +111,7 @@ static int filter(void) {
      * Handed TCP listeners and their accepted sockets need no socket call. IPv4
      * sockets reach only the loopback of its own network namespace
      * (loopback_up), where an in-process GizDB's loops talk. */
+    if (tenant) {
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0);
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 5);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
@@ -129,6 +133,7 @@ static int filter(void) {
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    }
     /* clone3 is not available, so threads come from clone (glibc falls back
      * on ENOSYS), whose flags in arg 0 the filter can see: threads are
      * allowed, new namespaces are not. */
@@ -258,7 +263,7 @@ static int confine(const char *code, int input, int output) {
     struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
     struct __user_cap_data_struct none[2] = {{0}};
     if (syscall(SYS_capset, &header, none)) return -1;
-    if (filter()) return -1;
+    if (filter(1)) return -1;
     return separate();
 }
 #endif
@@ -277,6 +282,84 @@ void gizlang_isolate_if_asked(const char *code, int input, int output) {
     (void)code;
     (void)input; (void)output;
     fprintf(stderr, "gizlang: cannot isolate this process: only Linux can\n");
+#endif
+    exit(71);
+}
+
+/* A confined process: a program that runs untrusted content but keeps the network, such as a browser's renderer. It
+ * is started with GIZLANG_CONFINE_READ and GIZLANG_CONFINE_WRITE, each a list of paths separated by ':', and confines
+ * itself while it still has one thread, since Landlock binds only the calling thread and the threads it makes later:
+ *
+ * - files (Landlock, where the kernel has it): only below the READ paths, read and executed, and below the WRITE paths,
+ *   also written, made, removed and controlled (ioctl). Nothing else, such as the user's home, is reached. A path that
+ *   does not exist is skipped. A kernel without Landlock (before Linux 5.13, and GizOS) leaves files as they were;
+ * - no_new_privs, and the seccomp filter of an isolated tenant without its socket and machine-code rules: no tracing
+ *   or reading another process, no namespaces or mounts, no bpf, perf, userfaultfd, keyrings or io_uring.
+ *
+ * If the filter cannot be set the process exits with status 71 and runs nothing. */
+#if defined(__linux__)
+#define LANDLOCK_EXECUTE (1ull << 0)
+#define LANDLOCK_WRITE_FILE (1ull << 1)
+#define LANDLOCK_READ_FILE (1ull << 2)
+#define LANDLOCK_READ_DIR (1ull << 3)
+#define LANDLOCK_REFER (1ull << 13)
+#define LANDLOCK_TRUNCATE (1ull << 14)
+#define LANDLOCK_IOCTL_DEV (1ull << 15)
+/* The rights a regular file (not a folder) takes: the others are of folders, and add_rule refuses them on a file. */
+#define LANDLOCK_FILE_RIGHTS (LANDLOCK_EXECUTE | LANDLOCK_WRITE_FILE | LANDLOCK_READ_FILE | LANDLOCK_TRUNCATE | LANDLOCK_IOCTL_DEV)
+struct landlock_beneath { uint64_t allowed; int32_t parent; } __attribute__((packed));
+/* Each path of LIST (':'-separated) granted RIGHTS of HANDLED in RULESET. */
+static int landlock_paths(int ruleset, const char *list, uint64_t rights, uint64_t handled) {
+    char path[4096];
+    for (const char *at = list; at && *at;) {
+        const char *end = strchr(at, ':'); size_t length = end ? (size_t)(end - at) : strlen(at);
+        if (length > 0 && length < sizeof(path)) {
+            memcpy(path, at, length); path[length] = 0;
+            int fd = open(path, O_PATH | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat info;
+                uint64_t allowed = rights & handled;
+                if (fstat(fd, &info) == 0 && !S_ISDIR(info.st_mode)) allowed &= LANDLOCK_FILE_RIGHTS;
+                struct landlock_beneath rule = { allowed, fd };
+                long done = syscall(445 /* landlock_add_rule */, ruleset, 1 /* PATH_BENEATH */, &rule, 0);
+                close(fd);
+                if (done) return -1;
+            } else if (errno != ENOENT && errno != ENOTDIR && errno != EACCES) return -1;
+        }
+        at = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+/* 0 when files are confined, 1 when the kernel has no Landlock, -1 with errno on a failure. */
+static int landlock(const char *reads, const char *writes) {
+    long abi = syscall(444 /* landlock_create_ruleset */, NULL, 0, 1 /* VERSION */);
+    if (abi < 0) return errno == ENOSYS || errno == EOPNOTSUPP ? 1 : -1;
+    uint64_t handled = (1ull << 13) - 1;
+    if (abi >= 2) handled |= LANDLOCK_REFER;
+    if (abi >= 3) handled |= LANDLOCK_TRUNCATE;
+    if (abi >= 5) handled |= LANDLOCK_IOCTL_DEV;
+    uint64_t attr = handled;
+    int ruleset = (int)syscall(444, &attr, sizeof(attr), 0);
+    if (ruleset < 0) return -1;
+    int failed = landlock_paths(ruleset, reads, LANDLOCK_EXECUTE | LANDLOCK_READ_FILE | LANDLOCK_READ_DIR, handled)
+        || landlock_paths(ruleset, writes, handled, handled)
+        || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+        || syscall(446 /* landlock_restrict_self */, ruleset, 0);
+    int saved = errno; close(ruleset); errno = saved;
+    return failed ? -1 : 0;
+}
+#endif
+void gizlang_confine_if_asked(void) {
+    const char *reads = getenv("GIZLANG_CONFINE_READ"); const char *writes = getenv("GIZLANG_CONFINE_WRITE");
+    if (!reads && !writes) return;
+#if defined(__linux__)
+    if (landlock(reads, writes) >= 0 && filter(0) == 0) {
+        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE");
+        return;
+    }
+    fprintf(stderr, "gizlang: cannot confine this process: %s\n", strerror(errno));
+#else
+    fprintf(stderr, "gizlang: cannot confine this process: only Linux can\n");
 #endif
     exit(71);
 }
