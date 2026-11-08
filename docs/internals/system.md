@@ -862,7 +862,7 @@ function base(sys: System, path: string): string throws string {
   page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
 - GizBrowser opens a realm only for a document that runs a script (a script element, a handler
   attribute, a `javascript:` URL, a GizWeb app's custom elements). A GizWeb app's page runs no script for its kernel:
-  the engine speaks its protocol itself (`browser/gizweb.giz`), and the view's loop takes the answers of its requests
+  the engine is the host of GizWeb's one kernel (`web/client/kernel.giz`, through `browser/client.giz`), and the view's loop takes the answers of its requests
   and its live channel. The user's input is the engine's in Gizlang either way
   (`browser/interact.giz`): the focus, a field's editing and undo, checkboxes, form submission,
   popovers and modal dialogs, their state in the Document. A page's scripts see each step as an
