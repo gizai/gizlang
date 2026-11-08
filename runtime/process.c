@@ -489,6 +489,7 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
 int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     gizlang_spawn_dies_with_parent=1;
     gizlang_limits_enter_if_asked();  /* before any of its code: nothing starts outside */
+    (void)gizlang_cpu_level();  /* a wrong GIZLANG_CPU stops the program here, not at its first vector call */
     /* GIZLANG_ISOLATE_CODE: the folder under its working directory the spawner wrote its loadable units to (the agent's
      * code mode: a JavaScript unit compiled outside), executable and read-only inside; none by default. */
     gizlang_isolate_if_asked(getenv("GIZLANG_ISOLATE_CODE"), -1, -1);  /* before any thread: unshare needs one */
@@ -615,6 +616,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
     gizlang_spawn_dies_with_parent=1;
+    (void)gizlang_cpu_level();
     gizlang_profile_if_asked();  /* each forked worker starts its own (gizlang_profile_forked) */
     take_source_name();
     gizlang_function_compile_foreground=1;  /* a test waits on its kernels: no idle priority */

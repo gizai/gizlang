@@ -133,7 +133,6 @@ static void read_units(const char *folder) {
  * two trees on a host do not compile each other's over again): the first that loads. A unit of another toolchain fails
  * on its guard symbol and is no error of this program's: without GIZLANG_CLI it reads as none there, as a release
  * without the source in its warm-up should (it loaded a stale unit of the host's cache and died, 10/16). */
-int32_t gizlang_cpu_level(void);
 /* The x86-64 level a unit was compiled for, from its name's suffix (HASH-TOOLCHAIN-v4.so, tools/cli/functions.giz
  * unitPath): 4, 3, or 2 for the baseline. */
 static int32_t unit_level(const char *name) {

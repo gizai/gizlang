@@ -127,6 +127,32 @@ extern const char *gizlang_live_failure;
 int64_t gizlang_machine_cpus(void);
 /* gizlang_machine_cpus, lowered by the cgroup quota on Linux (parallel.c). */
 int64_t gizlang_cpus_allowed(void);
+/* The x86 features that the runtime asks for (cpu.giz): the leaf of CPUID (0 for 1, 1 for 7.0, 2 for 7.1, 3 for
+ * 0x80000001), its register (eax ebx ecx edx), the bit, and the vector state that the OS must save (XCR0: 1 for AVX's,
+ * 2 for AVX-512's too). */
+#define GIZLANG_CPU_FEATURE(leaf, reg, bit, state) ((bit) | (reg) << 5 | (leaf) << 7 | (state) << 9)
+enum {
+    GIZLANG_CPU_SSE3 = GIZLANG_CPU_FEATURE(0, 2, 0, 0), GIZLANG_CPU_PCLMUL = GIZLANG_CPU_FEATURE(0, 2, 1, 0),
+    GIZLANG_CPU_SSSE3 = GIZLANG_CPU_FEATURE(0, 2, 9, 0), GIZLANG_CPU_FMA = GIZLANG_CPU_FEATURE(0, 2, 12, 1),
+    GIZLANG_CPU_SSE41 = GIZLANG_CPU_FEATURE(0, 2, 19, 0), GIZLANG_CPU_SSE42 = GIZLANG_CPU_FEATURE(0, 2, 20, 0),
+    GIZLANG_CPU_POPCNT = GIZLANG_CPU_FEATURE(0, 2, 23, 0), GIZLANG_CPU_AES = GIZLANG_CPU_FEATURE(0, 2, 25, 0),
+    GIZLANG_CPU_AVX = GIZLANG_CPU_FEATURE(0, 2, 28, 1), GIZLANG_CPU_F16C = GIZLANG_CPU_FEATURE(0, 2, 29, 1),
+    GIZLANG_CPU_AVX2 = GIZLANG_CPU_FEATURE(1, 1, 5, 1), GIZLANG_CPU_BMI2 = GIZLANG_CPU_FEATURE(1, 1, 8, 0),
+    GIZLANG_CPU_AVX512F = GIZLANG_CPU_FEATURE(1, 1, 16, 2), GIZLANG_CPU_AVX512DQ = GIZLANG_CPU_FEATURE(1, 1, 17, 2),
+    GIZLANG_CPU_AVX512IFMA = GIZLANG_CPU_FEATURE(1, 1, 21, 2), GIZLANG_CPU_AVX512CD = GIZLANG_CPU_FEATURE(1, 1, 28, 2),
+    GIZLANG_CPU_SHA = GIZLANG_CPU_FEATURE(1, 1, 29, 0), GIZLANG_CPU_AVX512BW = GIZLANG_CPU_FEATURE(1, 1, 30, 2),
+    GIZLANG_CPU_AVX512VL = GIZLANG_CPU_FEATURE(1, 1, 31, 2), GIZLANG_CPU_AVX512VBMI = GIZLANG_CPU_FEATURE(1, 2, 1, 2),
+    GIZLANG_CPU_AVX512VBMI2 = GIZLANG_CPU_FEATURE(1, 2, 6, 2), GIZLANG_CPU_GFNI = GIZLANG_CPU_FEATURE(1, 2, 8, 0),
+    GIZLANG_CPU_VPCLMULQDQ = GIZLANG_CPU_FEATURE(1, 2, 10, 1), GIZLANG_CPU_AVX512VNNI = GIZLANG_CPU_FEATURE(1, 2, 11, 2),
+    GIZLANG_CPU_AVX512BITALG = GIZLANG_CPU_FEATURE(1, 2, 12, 2),
+    GIZLANG_CPU_AVX512VPOPCNTDQ = GIZLANG_CPU_FEATURE(1, 2, 14, 2),
+    GIZLANG_CPU_AVX512VP2INTERSECT = GIZLANG_CPU_FEATURE(1, 3, 8, 2),
+    GIZLANG_CPU_AVX512FP16 = GIZLANG_CPU_FEATURE(1, 3, 23, 2), GIZLANG_CPU_AVX512BF16 = GIZLANG_CPU_FEATURE(2, 0, 5, 2),
+};
+/* Whether this CPU, and the OS for vector state, has FEATURE, a GIZLANG_CPU_*; 0 on another CPU. */
+int32_t gizlang_cpu_has(int64_t feature);
+/* The x86-64 level that vector functions run at: 4, 3 or 2 (cpu.giz). */
+int32_t gizlang_cpu_level(void);
 
 /* A context for calls on the calling thread's stack. */
 static inline Gizlang_Context gizlang_context(void) {
