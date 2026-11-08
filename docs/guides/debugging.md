@@ -103,7 +103,8 @@ status is 0 when the program exits with 0.
 ### In an editor
 
 `giz debug --dap` speaks the protocol on standard input and output. A `launch` whose `program` is a `.giz` file builds
-it first; a failed build fails the launch with its message, and `giz check FILE` shows the errors.
+it first; a failed build fails the launch with its message, and `giz check FILE` shows the errors. The variables of
+each frame show their values as a [stop](#what-a-stop-shows) does.
 
 In VS Code, press F5 in a `.giz` file, click **Debug** above `main` or beside a test, or run **Gizlang: Debug File**.
 A `launch.json` entry:

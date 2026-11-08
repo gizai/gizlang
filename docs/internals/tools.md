@@ -362,7 +362,9 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
 - `--dap` relays the Debug Adapter Protocol between the client and the debugger, in the framing of
   `tools/cli/frames.giz` that `giz lsp` uses too. It rewrites the `program` of a `launch` of a `.giz` file to its
   build. gdb 15 starts the program when it receives `launch`, before the client sends the breakpoints, so the adapter
-  holds `launch` until `configurationDone`.
+  holds `launch` until `configurationDone`. Its relay rewrites the `variables` response of each scope of a frame
+  (registers aside) with the one view of values below; its own requests take numbers above any client's
+  (`ENGINE_SEQ`), so their responses stay in the adapter.
 - Any other run is a session, a client of the same protocol (`session`). Its requests come from one place each: the
   `--break` and `--eval` of a scripted run, or a line of standard input (a DAP request as JSON with `--json`, a short
   command at a terminal, which becomes the same request; any other line is the debugger's own command through
@@ -371,14 +373,14 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
   out. `--json` writes DAP messages; a terminal gets the same bodies as text.
 - Values have one view (`shown`): a record by its fields, and a `string`, `bytes` or `Vec`, which the DWARF describes as
   `{data, length}`, by its items, read with `evaluate`. gdb 15 cannot show a DWARF array with a dynamic data location
-  (DW_AT_data_location) as a field or an item, so the DWARF does not describe one.
+  (DW_AT_data_location) as a field or an item, so the DWARF does not describe one. Every client gets this view.
 - Every function that leaves with a fault calls `gizlang_fault_frame` before it releases its frame
   ([compiler](compiler.md)), so a function breakpoint there stops at the fault with its locals. The failing function's
   callers call it too as the fault leaves them: a stop whose stack is the last fault stop's without its top frame goes
   on with no report. `setFunctionBreakpoints` of a client keeps this one.
 - A session ends: after 100 stops, at the end of standard input, or after `--timeout` (the debugger is killed).
 
-`tests/tools/debug` checks the metadata, the binary's DWARF, `giz debug --json` and `--dap` against a small adapter
+`tests/tools/debug` checks the metadata, the binary's DWARF, `giz debug --json` and `--dap` (its values too) against a small adapter
 (`adapter.giz`), and a session for an agent under gdb: requests on standard input, a condition, Gizlang values and the
 stop at a fault. `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
 
