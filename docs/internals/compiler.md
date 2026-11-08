@@ -596,8 +596,9 @@ stays the one original: nothing generated is kept in git.
   type that nothing changes in place, a value from a binding that nothing changes in place into another such binding,
   and the items of a Vec written as the iterable of a `for ... of` whose binding nothing changes. A local binding that
   the program changes in place owns its value: a name, field, cell or call result enters it as a copy, and a store
-  from it or an argument of it copies (but a `mut` or View argument, which lends it), so a callee may keep or return
-  what it is given; a `for ... of` binding that changes its item gets a copy of each. A class copies itself (`$copy`,
+  from it copies, and so does an argument of it to a call whose result may hold a value (not a `mut` or View
+  argument, which lends it); a callee copies a parameter it stores, since the caller may change it later; a
+  `for ... of` binding that changes its item gets a copy of each. A class copies itself (`$copy`,
   its constructor): it keeps the fields of a type that nothing changes through a field, a cell or a module binding,
   and copies only the cells of a Vec of such values.
 - A function that can suspend is `async`, and each call of it is awaited (`markSuspending`): one that waits on a task,
