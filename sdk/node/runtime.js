@@ -576,7 +576,7 @@ export function _gc_collect() { return 0; }
 export function _gc_live() { return 0; }
 const cells = new Map();
 /** The cell of module `let` NAME (core moduleGet), made with INITIAL on its first use. */
-export async function _live_bind(name, initial) {
+export function _live_bind(name, initial) {
     if (!cells.has(name)) { cells.set(name, _ref_create(initial)); }
     return cells.get(name);
 }

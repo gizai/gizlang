@@ -591,8 +591,12 @@ stays the one original: nothing generated is kept in git.
 - A record is a class. A union is a class with a subclass for each case. A `namespace` is an object of its members.
   An annotation is nothing. A method is a free function `Owner$name`
   that the runtime puts on the class.
-- A function with the `io` effect is `async`, and each call of it is awaited. A `throws` function returns its value
-  and throws its error.
+- A function that can suspend is `async`, and each call of it is awaited (`markSuspending`): one that waits on a task,
+  a channel, a live cell or a leaf that returns a Promise (a stream, TLS), or calls such a function. Other I/O answers
+  at once on Node (a file, the clock, a module `let`'s cell) and stays sync. A call of a function value whose type
+  declares no effects may suspend, except in `**` when nothing that the program's own code reaches suspends: then no
+  function value can, and a browser's event listener gets its answer in the same turn. A `throws` function returns its
+  value and throws its error.
 - SIMD values are lane arrays.
 - The entry's `main` runs as giz runs it: `$.run(main)` makes a returned number the exit status, and a fault, or a
   value thrown out of `main` (R004), prints `runtime RNNN` and exits 1.
@@ -603,9 +607,15 @@ stays the one original: nothing generated is kept in git.
   JavaScript host its Node leaf (`sdk/node/sys/AREA.js`) is its functions and constants, so only its record classes
   are written. `giz publish --npm` adds `export * from` the leaf to them and exports the module as `gizlang/sys/AREA`.
 
+- `JAVASCRIPT` of `gizlang/sys/core` is true there: `if (JAVASCRIPT) { ... }` is written as its block alone, and when
+  that block ends in a `return`, the rest of its block is not written. An SDK function that asks the host (`indexOf`,
+  `decimalPrefix`, `writeF64` ask `sdk/node/sys/text.js`) carries no native path into a script.
+
 The module is named as in `--emit-llvm-module-package`; `*` writes every module that is a file of the package (not
 an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `giz publish
---npm` leaves it out with each module that imports it. Any other error fails the run.
+--npm` leaves it out with each module that imports it. Any other error fails the run. `**` writes every module the
+package reaches, SDK modules too (named `gizlang/NAME`); a sys module is the line `//@sys NAME` and its records, which
+its leaf completes. The CLI links that output into one browser script (a folder's `.script`, [GHTML](../reference/ghtml.md)).
 
 ### Resident check
 

@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of sdk/sys/text.giz: the natives that bytes and base64 need. Ranges that the C runtime faults on
-// (runtime/text.giz) throw here; the decoder accepts exactly what runtime/base64.c accepts.
+// JavaScript leaf of sdk/sys/text.giz: the natives that bytes, base64 and decimal numbers need. Ranges that the C runtime
+// faults on (runtime/text.giz) throw here; the decoder accepts exactly what runtime/base64.c accepts. Node and Bun have
+// Buffer; a browser (the page client, web/client) has none and takes the paths that need no Buffer.
 
-import { Buffer } from "node:buffer";
+const Buffer = globalThis.Buffer;
+const encoder = new TextEncoder();
 
 /** The standard alphabet, padded (RFC 4648): length 4n, with `=` only as the last one or two characters. */
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -14,6 +16,13 @@ function view(data) { return Buffer.from(data.buffer, data.byteOffset, data.byte
 
 /** The bytes of BUFFER as a Uint8Array over the same memory. */
 function bytesOf(buffer) { return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length); }
+
+/** DATA as a string of one character a byte, in parts that a call's arguments hold. */
+function latin1(data) {
+    let out = "";
+    for (let at = 0; at < data.length; at += 32768) { out += String.fromCharCode.apply(null, data.subarray(at, at + 32768)); }
+    return out;
+}
 
 /** bytes.copyFrom and bytes.copyWithin: SIZE bytes of SOURCE from FROM to DESTINATION at AT; the ranges may overlap. */
 export function gizlang_bytes_copy(destination, at, source, from, size) {
@@ -43,10 +52,9 @@ export function gizlang_bytes_join(prefix, parts, spans) {
     }
     return out;
 }
-
 /** base64Encode: DATA as padded base64 text. Never fails. */
 export function gizlang_text_base64_encode(data) {
-    return { text: view(data).toString("base64"), error: 0 };
+    return { text: Buffer !== undefined ? view(data).toString("base64") : btoa(latin1(data)), error: 0 };
 }
 
 /** base64Decode: TEXT (UTF-8 bytes) as the bytes it encodes. error 1 when it is not padded base64. */
@@ -54,12 +62,30 @@ export function gizlang_text_base64_decode(text) {
     const none = { data: new Uint8Array(0), error: 1 };
     if (text.length % 4 !== 0) { return none; }
     if (text.length === 0) { return { data: new Uint8Array(0), error: 0 }; }
-    const latin = view(text).toString("latin1");
+    const latin = latin1(text);
     if (!BASE64.test(latin)) { return none; }
-    return { data: bytesOf(Buffer.from(latin, "base64")), error: 0 };
+    if (Buffer !== undefined) { return { data: bytesOf(Buffer.from(latin, "base64")), error: 0 }; }
+    const decoded = atob(latin); const out = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) { out[i] = decoded.charCodeAt(i); }
+    return { data: out, error: 0 };
 }
 
 /** sdk/sys/text.giz hostIndexOf: NEEDLE in HAY[START, END), no byte at or past END read. */
 export function hostIndexOf(hay, needle, start, end) {
-    return Buffer.from(hay.buffer, hay.byteOffset, end).indexOf(needle, start);
+    if (Buffer !== undefined) { return Buffer.from(hay.buffer, hay.byteOffset, end).indexOf(needle, start); }
+    // As Buffer.indexOf: an empty needle is found at START; the first byte is found natively, then the rest compared.
+    const n = needle.length; if (n === 0) { return Math.min(start, end); }
+    const last = end - n; const first = needle[0];
+    for (let at = start; at <= last; at++) {
+        at = hay.indexOf(first, at); if (at < 0 || at > last) { return -1; }
+        let k = 1; while (k < n && hay[at + k] === needle[k]) { k++; }
+        if (k === n) { return at; }
+    }
+    return -1;
 }
+
+/** sdk/sys/text.giz hostDecimal: the nearest f64 to the decimal number DATA[START, END) spells, as Number reads it. */
+export function hostDecimal(data, start, end) { return Number(latin1(data.subarray(start, end))); }
+
+/** sdk/sys/text.giz hostF64: X as String(x) writes it, in bytes. */
+export function hostF64(x) { return encoder.encode(String(x)); }
