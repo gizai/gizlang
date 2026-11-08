@@ -100,13 +100,20 @@ export function narrow(x, bits, signed) {
     return x;
 }
 function wide(r) { return Number(BigInt.asIntN(64, r)); }
-export function and(a, b) { return small(a) && small(b) ? a & b : wide(BigInt(a) & BigInt(b)); }
-export function or(a, b) { return small(a) && small(b) ? a | b : wide(BigInt(a) | BigInt(b)); }
-export function xor(a, b) { return small(a) && small(b) ? a ^ b : wide(BigInt(a) ^ BigInt(b)); }
+// A safe integer is HIGH * 2^32 + LOW, HIGH within 22 bits signed and LOW 32 bits unsigned (two's complement of the 64-bit
+// value), so a bit operation is one on each half: exact for every i64 a number holds, with no bigint.
+const high = (a) => Math.floor(a / TWO32);
+export function and(a, b) { return small(a) && small(b) ? a & b : (high(a) & high(b)) * TWO32 + (((a >>> 0) & (b >>> 0)) >>> 0); }
+export function or(a, b) { return small(a) && small(b) ? a | b : (high(a) | high(b)) * TWO32 + (((a >>> 0) | (b >>> 0)) >>> 0); }
+export function xor(a, b) { return small(a) && small(b) ? a ^ b : (high(a) ^ high(b)) * TWO32 + (((a >>> 0) ^ (b >>> 0)) >>> 0); }
 export function not(a) { return -a - 1; }
-export function shl(a, n) { return exact(wide(BigInt(a) << BigInt(count(n)))); }
-export function shr(a, n) { return wide(BigInt(a) >> BigInt(count(n))); }
-export function ushr(a, n) { return Number(BigInt.asUintN(64, BigInt(a)) >> BigInt(count(n))); }
+export function shl(a, n) {
+    const k = count(n); const r = a * 2 ** k;
+    return Number.isSafeInteger(r) ? r : exact(wide(BigInt(a) << BigInt(k)));
+}
+// An arithmetic shift right is a division by 2^k rounded down: exact for a number.
+export function shr(a, n) { return Math.floor(a / 2 ** count(n)); }
+export function ushr(a, n) { const k = count(n); return a >= 0 ? Math.floor(a / 2 ** k) : Number(BigInt.asUintN(64, BigInt(a)) >> BigInt(k)); }
 export function div(a, b) { if (b === 0) { fault("R002", "division by zero"); } return Math.trunc(a / b); }
 export function mul(a, b) { return exact(a * b); }
 
@@ -130,11 +137,16 @@ export function remU(a, b) {
 function low(a) { return typeof a === "number" && a <= 0x7fffffff; }
 // A shift count outside 0..63 faults R005, as on the native target.
 function count(n) { const k = Number(n); if (!(k >= 0 && k <= 63)) { fault("R005", "shift count out of range"); } return k; }
-export function andU(a, b) { return low(a) && low(b) ? a & b : unsigned(BigInt(a) & BigInt(b)); }
-export function orU(a, b) { return low(a) && low(b) ? a | b : unsigned(BigInt(a) | BigInt(b)); }
-export function xorU(a, b) { return low(a) && low(b) ? a ^ b : unsigned(BigInt(a) ^ BigInt(b)); }
-export function shlU(a, n) { const k = count(n); return low(a) && k < 22 ? a * 2 ** k : unsigned(BigInt.asUintN(64, BigInt(a) << BigInt(k))); }
-export function shrU(a, n) { const k = count(n); if (low(a)) { return k > 30 ? 0 : a >>> k; } return unsigned(BigInt(a) >> BigInt(k)); }
+// A u64 held as a number is below 2^53: its halves are taken as an i64's are (and).
+export function andU(a, b) { return low(a) && low(b) ? a & b : safe(a, b) ? and(a, b) : unsigned(BigInt(a) & BigInt(b)); }
+export function orU(a, b) { return low(a) && low(b) ? a | b : safe(a, b) ? or(a, b) : unsigned(BigInt(a) | BigInt(b)); }
+export function xorU(a, b) { return low(a) && low(b) ? a ^ b : safe(a, b) ? xor(a, b) : unsigned(BigInt(a) ^ BigInt(b)); }
+export function shlU(a, n) {
+    const k = count(n);
+    if (typeof a === "number") { const r = a * 2 ** k; if (r <= 9007199254740991) { return r; } }
+    return unsigned(BigInt.asUintN(64, BigInt(a) << BigInt(k)));
+}
+export function shrU(a, n) { const k = count(n); return typeof a === "number" ? Math.floor(a / 2 ** k) : unsigned(BigInt(a) >> BigInt(k)); }
 export function notU(a) { return unsigned(BigInt.asUintN(64, ~BigInt(a))); }
 
 // Values.
@@ -419,7 +431,8 @@ export function trailingZeros(u) {
         const low = u % TWO32; if (low !== 0) { return 31 - Math.clz32(low & -low); }
         const high = Math.floor(u / TWO32); return 63 - Math.clz32(high & -high);
     }
-    u = BigInt(u); if (u === 0n) { return 64; } let n = 0; while ((u & 1n) === 0n) { u >>= 1n; n++; } return n;
+    const lowHalf = Number(BigInt(u) & 0xffffffffn); if (lowHalf !== 0) { return 31 - Math.clz32(lowHalf & -lowHalf); }
+    const highHalf = Number(BigInt(u) >> 32n); return 63 - Math.clz32(highHalf & -highHalf);
 }
 export function leadingZeros(u) {
     if (typeof u === "number") { const high = Math.floor(u / TWO32); return high !== 0 ? Math.clz32(high) : 32 + Math.clz32(u % TWO32); }
@@ -554,7 +567,8 @@ class Box { constructor(v) { this.v = v; } }
 function boxed(x) { return x === null || typeof x !== "object" || Array.isArray(x) || x instanceof Uint8Array; }
 export function _ref_create(x) { return boxed(x) ? new Box(x) : x; }
 export function _ref_load(r) { return r instanceof Box ? r.v : r; }
-export function _ref_store(r, x) { if (r instanceof Box) { r.v = x; } else { Object.assign(r, x); } return true; }
+// A taken object is the object itself (_ref_take), so storing it back changes nothing: only another value is copied in.
+export function _ref_store(r, x) { if (r instanceof Box) { r.v = x; } else if (r !== x) { Object.assign(r, x); } return true; }
 export function _ref_same(a, b) { return a === b; }
 export function _ref_take(r) { return _ref_load(r); }
 export function _ref_upgrade(r) { return r; }

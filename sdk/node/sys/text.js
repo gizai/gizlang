@@ -58,3 +58,8 @@ export function gizlang_text_base64_decode(text) {
     if (!BASE64.test(latin)) { return none; }
     return { data: bytesOf(Buffer.from(latin, "base64")), error: 0 };
 }
+
+/** sdk/sys/text.giz hostIndexOf: NEEDLE in HAY[START, END), no byte at or past END read. */
+export function hostIndexOf(hay, needle, start, end) {
+    return Buffer.from(hay.buffer, hay.byteOffset, end).indexOf(needle, start);
+}

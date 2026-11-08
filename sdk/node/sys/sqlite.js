@@ -126,7 +126,7 @@ function realText(entry, value) {
 export function open(path) {
     try {
         const db = onBun ? new sqlite.Database(path) : new sqlite.DatabaseSync(path);
-        return openHandle(DATABASE, { db, realText: undefined, changes: undefined });
+        return openHandle(DATABASE, { db, realText: undefined, changes: undefined, prepared: new Map() });
     } catch (error) { throw fault(error); }
 }
 export function close(database) {
@@ -135,13 +135,29 @@ export function close(database) {
     try { entry.db.close(); return true; } catch { return false; }
 }
 export function exec(database, sql) {
-    try { databaseOf(database).db.exec(sql); } catch (error) { throw fault(error); }
+    const entry = databaseOf(database);
+    // A script may change the schema, and with it the columns a kept statement names: they are compiled again.
+    entry.prepared.clear();
+    try { entry.db.exec(sql); } catch (error) { throw fault(error); }
 }
 // The first statement of sql, or 0 when sql has none. The statement keeps sql as its text (sqlite3_sql), and its names
 // come from numbering(sql).
 export function prepare(database, sql) {
     const entry = databaseOf(database);
-    if (!hasStatement(sql)) { return 0; }
+    const { statement, shape, columns } = entry.prepared.get(sql) ?? compiled(entry, sql);
+    if (statement === undefined) { return 0; }
+    const { count, names, nameOf, named, bare } = shape;
+    return openHandle(STATEMENT, {
+        statement, db: entry.db, sql, count, names, nameOf, named, bare, columns,
+        values: new Array(count).fill(undefined), rows: null, cursor: 0,
+    });
+}
+// A statement compiled once for each text of a database and kept (at most PREPARED texts, the oldest out first): a server
+// prepares the same few texts on each request, and compiling one cost more than running it. Handles share it, since each
+// step fetches all its rows at once into its own handle.
+const PREPARED = 256;
+function compiled(entry, sql) {
+    if (!hasStatement(sql)) { return { statement: undefined }; }
     const shape = numbering(sql);
     let statement;
     try { statement = entry.db.prepare(sql); } catch (error) { throw fault(error); }
@@ -156,17 +172,15 @@ export function prepare(database, sql) {
     if (hasStatement(sql.slice(end))) { throw { code: 0, message: "one statement per call" }; }
     // Bun: a method, not a property; INTEGER comes back as a BigInt only after this call.
     if (onBun) { statement.safeIntegers(true); } else { statement.setReturnArrays(true); statement.setReadBigInts(true); }
-    const { count, names, nameOf, named, bare } = shape;
     const columns = onBun ? statement.columnNames : statement.columns().map((c) => c.name);
-    return openHandle(STATEMENT, {
-        statement, db: entry.db, sql, count, names, nameOf, named, bare, columns,
-        values: new Array(count).fill(undefined), rows: null, cursor: 0,
-    });
+    const made = { statement, shape, columns };
+    if (entry.prepared.size >= PREPARED) { entry.prepared.delete(entry.prepared.keys().next().value); }
+    entry.prepared.set(sql, made);
+    return made;
 }
+// The kept statement stays for the next prepare of its text; the database frees it when it closes.
 export function finalize(statement) {
-    const entry = statementOf(statement);
     handles.delete(statement);
-    if (onBun) { entry.statement.finalize(); }
 }
 // The rows are fetched when the first step runs (every SQLite side effect happens then, as in the C path); a step moves the cursor.
 export function reset(statement) {

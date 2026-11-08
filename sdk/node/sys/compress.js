@@ -14,3 +14,14 @@ export function gizlang_crc32_update(state, data, from, to) {
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 export function gizlang_crc32c_update(state, data, from, to) { throw new Error("not yet on node: gizlang_crc32c_update"); }
+
+// The encoders of sdk/sys/compress.giz on node:zlib. A Buffer's slice shares its memory, and a Gizlang bytes value is
+// copied with slice, so each result is a plain Uint8Array over the buffer's bytes.
+const plain = (buffer) => new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length);
+export function hostGzip(data) { return plain(zlib.gzipSync(data)); }
+export function hostDeflate(data) { return plain(zlib.deflateRawSync(data)); }
+export function hostBrotli(data, quality) {
+    return plain(zlib.brotliCompressSync(data, { params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: Number(quality), [zlib.constants.BROTLI_PARAM_LGWIN]: 22,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: data.length } }));
+}
