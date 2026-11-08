@@ -21,7 +21,7 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 
 | File | Owns |
 | --- | --- |
-| `resources.c` | One handle table of files, sockets and processes: handles checked by generation, leases, borrows, deferred disposal, owner thread. |
+| `resources.giz` | One handle table of files, sockets and processes: handles checked by generation, leases, borrows, deferred disposal, owner thread. |
 | `heap.c` | The precise, non-moving managed heap of each World, for `Ref<T>`: its own handles, typed roots, holds for values owned outside frames (task boxes, channel items, live state), collection. [MEMORY](memory.md) owns the model. |
 | `value_layout.c` | Walks the layout descriptors that the compiler emits (scalars, Refs, slices, products, variants): traces Refs, counts buffers as generated dup and drop do, and encodes a value independently of its position, for replay. |
 | `replay.c` | Records the inputs of a run (declared I/O results, `Task.now`, batches of woken tasks) and replays them with no I/O (`giz run --record/--replay LOG`). A different call is a divergence (status 76). |
@@ -43,7 +43,7 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `live.c` | The `giz live` host. A builder builds generations when sources change. A forked host loads a complete immutable function table and publishes it through the execution owner. |
 | `profile.giz` | `GIZLANG_PROFILE`: the recorder of every Gizlang executable, programs and the compiler alike. A timer on each thread's own CPU clock samples its stack; the scheduler, the I/O loop, the parallel pool, child processes and `gizlang/profile` record events (task runs and wakes, operations, spans, GPU work). Each thread writes into a ring of its own with no lock or system call, and a sampler thread drains the rings, reads memory and its NUMA nodes, schedstat, `/proc/self/io` and TCP acknowledgements, and writes the file (mode 0600). An end record at exit gives the process's CPU, the recorder's own cost (on each thread's CPU clock) and what was lost. Refer to [Measure and improve performance](../guides/performance.md). |
 | `compiler.json`, `compiler.giz`, `transport.giz` | The compiler's runtime package: the runtime package's modules and the main of the compiler executable, which reads the input and the SDK bundle beside the executable, allocates the workspace, runs the compile entry, writes the result and serves the resident compiler (`--serve`, `--serve-socket`). `transport.giz` reads the package files that the compiler asks for. The compiler links no runtime C, and `bootstrap/runtime.ll.xz` holds the seed's copy. `compiler.json` lists every module of `package.json` too: a module added there is added here. |
-| `bare.c`, `bare.h` | The Wasm runtime: malloc over the runtime's blocks, one World, the console and the arguments. The runtime package, `refs.c`, `state.c`, `heap.c`, `resources.c` and `value_layout.c` are built with it, against the headers of `libc/include`. Refer to [Wasm](#wasm). |
+| `bare.c`, `bare.h` | The Wasm runtime: malloc over the runtime's blocks, one World, the console and the arguments. The runtime package, `refs.c`, `state.c`, `heap.c` and `value_layout.c` are built with it, against the headers of `libc/include`. Refer to [Wasm](#wasm). |
 | `wasm.c`, `wasm.mjs` | The Wasm host of `bare.c` (wasm64), and its host calls. |
 | `libc/` | The C library of static Linux programs, in Gizlang, and its headers. Refer to [Without a system C library](#without-a-system-c-library). |
 
