@@ -5,7 +5,7 @@
  * memory and the console (bare.h): Wasm (wasm.c). It keeps the native ABI (64-bit pointers, the context's word
  * offsets), so the same IR compiles for native and Wasm. Single threaded: blocks come
  * from per-class free lists over the host's memory, and tasks, threads and I/O are not provided yet. Shared with
- * the native runtime: value text and search (format.c), and Refs over one World's heap (refs.c, heap.c,
+ * the native runtime: the runtime package, and Refs over one World's heap (refs.c, heap.c,
  * resources.c, value_layout.c), which build against the headers of runtime/libc. */
 #include "bare.h"
 #include "process.h"
@@ -15,7 +15,7 @@
 
 
 /* The C library functions the compiler emits for copies and comparisons, and
- * format.c's search uses. Built with -fno-builtin, so these loops are not
+ * the runtime package uses. Built with -fno-builtin, so these loops are not
  * turned back into calls. */
 void *memcpy(void *to, const void *from, size_t n) { unsigned char *d = to; const unsigned char *s = from; while (n--) *d++ = *s++; return to; }
 void *memmove(void *to, const void *from, size_t n) {

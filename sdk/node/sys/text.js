@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Node leaf of sdk/sys/text.giz: the natives that bytes and base64 need. Ranges that the C runtime faults on
-// (runtime/format.c) throw here; the decoder accepts exactly what runtime/base64.c accepts.
+// (runtime/text.giz) throw here; the decoder accepts exactly what runtime/base64.c accepts.
 
 import { Buffer } from "node:buffer";
 

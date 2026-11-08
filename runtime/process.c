@@ -327,7 +327,7 @@ static void print_census(const Gizlang_Context *context){
 /* On stderr, as Node prints a stack: what failed (an uncaught throw by its text), then the faulting call path from the
  * innermost frame, each `at NAME (FILE:LINE)` by declaration name, the names diagnostics and edits use. The innermost
  * frame also shows its arguments. FILE is after the name's zero byte (compiler/llvm.giz frameName), or the program's
- * own file; LINE is the file line (runtime/format.c gizlang_fault_frame).
+ * own file; LINE is the file line (runtime/fault.giz gizlang_fault_frame).
  *
  *     gizlang: R001 index out of bounds
  *         at inner (a.giz:7) (xs = [1, 2, 3], i = 5)
@@ -587,7 +587,7 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     /* `compile MILLISECONDS`, a tab and NAME: the time the test waited on kernel compiles, which its limit left out. */
     const long long compiled=(long long)((gizlang_function_compile_ns()-compiled_before)/1000000);
     if(compiled>0)fprintf(out,"compile %lld\t%s\n",compiled,name);
-    /* `snapshot`, a tab, NAME, a tab, and a toMatchSnapshot's hint and value, escaped (format.c gizlang_test_snapshot). */
+    /* `snapshot`, a tab, NAME, a tab, and a toMatchSnapshot's hint and value, escaped (fault.giz gizlang_test_snapshot). */
     for(int64_t at=0;at<gizlang_test_snapshots_length;){
         const char *line=gizlang_test_snapshots+at;
         const char *end=memchr(line,'\n',(size_t)(gizlang_test_snapshots_length-at));

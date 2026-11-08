@@ -379,7 +379,7 @@ export function curveNames() {
 }
 
 // SHA-256 compression (FIPS 180-4 6.2.2): the state (eight big-endian words) after `blocks` 64-byte blocks of data from `from`.
-// The same function as runtime/format.c's gizlang_sha256_blocks; the SHA-NI path there is the giz one. Pure, so the JS is exact.
+// The same function as runtime/hash.giz's gizlang_sha256_blocks; the SHA-NI path there is the giz one. Pure, so the JS is exact.
 // A range outside data faults, as the C does.
 const SHA256_K = Int32Array.from([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
