@@ -198,6 +198,13 @@ The compiler applies these alias rules:
 ### Generics
 
 - The compiler specializes generics statically. Instantiations nest to a maximum depth of 128.
+- A type parameter of a record or union may have a default, as in TypeScript: `type Tensor<T = f32>`. A use that
+  names fewer arguments takes the defaults, so `Tensor` is `Tensor<f32>`. A use that leaves out a parameter without a
+  default is E_GENERIC.
+- Static dispatch: a generic method (`function Box.show<T>(self: Box<T>)`) serves every instance, and a method of one
+  instance (`function Box.show(self: Box<f64>)`) serves that instance. The instance's own method wins, also where
+  generic code calls it, since the choice is made when the code is specialized. Two methods for one instance are
+  E_DUPLICATE.
 - A method on any record can have its own type parameters:
   `function Pool.with<F, E>(self: Pool, work: F, failure: (error: PgError) => E): ReturnType<F>`.
 - Type arguments come from the arguments. An object literal or an empty `[]` gets its type
