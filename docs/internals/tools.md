@@ -373,7 +373,10 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
   out. `--json` writes DAP messages; a terminal gets the same bodies as text.
 - Values have one view (`shown`): a record by its fields, and a `string`, `bytes` or `Vec`, which the DWARF describes as
   `{data, length}`, by its items, read with `evaluate`. gdb 15 cannot show a DWARF array with a dynamic data location
-  (DW_AT_data_location) as a field or an item, so the DWARF does not describe one. Every client gets this view.
+  (DW_AT_data_location) as a field or an item, so the DWARF does not describe one. A union is `{kind, cases}` in the
+  DWARF: its tag as an enumeration of the case names, and a C union of one structure for each case
+  (`debuginfo.giz` `variants`, from the compiler's `; giz.union` line); the view shows the case `kind` names. Every
+  client gets this view.
 - Every function that leaves with a fault calls `gizlang_fault_frame` before it releases its frame
   ([compiler](compiler.md)), so a function breakpoint there stops at the fault with its locals. The failing function's
   callers call it too as the fault leaves them: a stop whose stack is the last fault stop's without its top frame goes

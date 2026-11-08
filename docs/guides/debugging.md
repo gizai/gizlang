@@ -129,7 +129,8 @@ The frames of the program (the runtime's own frames are left out), and each argu
 
 - a record by its fields, `{x: 4, y: 1.5}`, three levels deep;
 - a `string` as its text, `"ab"`, and `bytes` as `b"..."`, the first 256 bytes and then the length;
-- a `Vec` by its first 8 items, `[1, 2, 3, … 40 items]`, each shown the same way.
+- a `Vec` by its first 8 items, `[1, 2, 3, … 40 items]`, each shown the same way;
+- a union (`Option`, `Result` and your own) by its case, `{kind: "square", side: 3}`.
 
 To keep the binary, build it yourself: `giz build --debug main.giz -o app`. `giz build --debug --release` builds it
 optimized with the same DWARF, so `giz profile` names the source line of each sample.
