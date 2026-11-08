@@ -1159,6 +1159,9 @@ is its expression tree, not a closure: `frame.where((r) => r.price * 2.0 > limit
   `cast` (`i64()`, `f64()`) or `call`. The known calls are the text methods `startsWith`, `endsWith`, `includes`,
   `toLowerCase`, `toUpperCase`, `trim` and `length`, and the functions `abs`, `min`, `max`, `floor`, `ceil`,
   `round` and `sqrt`.
+- A record the lambda makes (`(r) => ({ region: r.region, total: sum(r.units) })`) is `record`, each field an `as`
+  node named by the field. The aggregates `count()`, `sum`, `avg`, and `min` or `max` of one value are calls: a query
+  computes each over a group of rows, and `at` over one row (the group of that row alone).
 - A part that does not read the row (a captured value, `cfg.limit`) is a slot: it is computed when the call runs, and
   its value is `slots[node.field]`. A tree of one shape is one plan for every call.
 - Anything else in the lambda (a statement, another call) is `E_EXPR`. `node.text()` writes a tree as one line.
