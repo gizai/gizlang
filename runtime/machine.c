@@ -38,8 +38,6 @@
 #include <windows.h>
 #endif
 
-int32_t gizlang_cpu_level(void);
-int gizlang_cpu_supports(const char *name);
 int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx);
 
 typedef struct Text { char *data; size_t used, room; int failed; } Text;
@@ -110,12 +108,15 @@ static void cpu_text(Text *t0) {
 #if defined(__x86_64__)
     word(&t, "x86-64");
     const int32_t level = gizlang_cpu_level();
-#define X86(feature, at) if (level >= (at) && gizlang_cpu_supports(feature)) word(&t, feature)
-    X86("sse4.2", 2); X86("popcnt", 2); X86("aes", 2); X86("pclmul", 2); X86("gfni", 2);
-    X86("avx", 3); X86("avx2", 3); X86("fma", 3); X86("f16c", 3); X86("bmi2", 3); X86("vpclmulqdq", 3);
-    X86("avx512f", 4); X86("avx512bw", 4); X86("avx512dq", 4); X86("avx512vl", 4); X86("avx512cd", 4);
-    X86("avx512vnni", 4); X86("avx512bf16", 4); X86("avx512fp16", 4); X86("avx512vbmi", 4); X86("avx512vbmi2", 4);
-    X86("avx512ifma", 4); X86("avx512bitalg", 4); X86("avx512vpopcntdq", 4); X86("avx512vp2intersect", 4);
+#define X86(feature, name, at) if (level >= (at) && gizlang_cpu_has(GIZLANG_CPU_##feature)) word(&t, name)
+    X86(SSE42, "sse4.2", 2); X86(POPCNT, "popcnt", 2); X86(AES, "aes", 2); X86(PCLMUL, "pclmul", 2); X86(GFNI, "gfni", 2);
+    X86(AVX, "avx", 3); X86(AVX2, "avx2", 3); X86(FMA, "fma", 3); X86(F16C, "f16c", 3); X86(BMI2, "bmi2", 3);
+    X86(VPCLMULQDQ, "vpclmulqdq", 3);
+    X86(AVX512F, "avx512f", 4); X86(AVX512BW, "avx512bw", 4); X86(AVX512DQ, "avx512dq", 4); X86(AVX512VL, "avx512vl", 4);
+    X86(AVX512CD, "avx512cd", 4); X86(AVX512VNNI, "avx512vnni", 4); X86(AVX512BF16, "avx512bf16", 4);
+    X86(AVX512FP16, "avx512fp16", 4); X86(AVX512VBMI, "avx512vbmi", 4); X86(AVX512VBMI2, "avx512vbmi2", 4);
+    X86(AVX512IFMA, "avx512ifma", 4); X86(AVX512BITALG, "avx512bitalg", 4); X86(AVX512VPOPCNTDQ, "avx512vpopcntdq", 4);
+    X86(AVX512VP2INTERSECT, "avx512vp2intersect", 4);
 #undef X86
     /* AMX: CPUID.7.0 EDX bits 24 (tile), 22 (bf16), 25 (int8), and the OS saving tile state (XCR0 bits 17-18). */
     unsigned eax, ebx, ecx, edx;
@@ -292,7 +293,7 @@ static void topology_text(Text *t0) {
 int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx) {
     (void)status; (void)ctx;
 #if defined(__x86_64__)
-    return gizlang_cpu_supports("aes") && gizlang_cpu_supports("pclmul");
+    return gizlang_cpu_has(GIZLANG_CPU_AES) && gizlang_cpu_has(GIZLANG_CPU_PCLMUL);
 #elif defined(__aarch64__) && defined(__linux__)
     return (getauxval(AT_HWCAP) & 24) == 24; /* HWCAP_AES (1 << 3) and HWCAP_PMULL (1 << 4) */
 #elif defined(__aarch64__) && defined(__APPLE__)
