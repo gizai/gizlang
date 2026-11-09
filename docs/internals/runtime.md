@@ -163,6 +163,8 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   closure of a thread's root, or `main`.
 - A joined task's or thread's fault is not printed: its report (`gizlang_fault_text`) goes to the joiner as
   `Task.Fault.message`. A thread's fault that nothing joined is printed when its spawner ends.
+- A consumed task or thread retires at the next task call, after its result has moved to the caller. Its record and
+  Live generation pin do not wait for a long-running spawner to end. Unjoined work still ends with its spawner.
 - Each task keeps its own root chain. While the task is suspended, the chain is parked in the
   heap, so collection traces every task.
 - A task's stack (8 MiB of addresses, `GIZLANG_TASK_STACK`) is cut from a run of neighbours: a stack's top page and
