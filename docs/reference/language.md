@@ -214,7 +214,9 @@ The compiler applies these alias rules:
 - Functions of one name, or methods of one receiver, may also differ by the types of their other parameters:
   `Pair.mul(self: Pair, b: Pair)` beside `Pair.mul(self: Pair, b: f64)`, `scale(a: Pair, b: f64)` beside
   `scale(a: f64, b: Pair)`. The argument types choose when the program is compiled; one of fixed types comes before a
-  generic one, which serves the rest. Two with the same parameter types are E_DUPLICATE.
+  generic one, which serves the rest. Two with the same parameter types are E_DUPLICATE. An operator on a record chooses
+  the same way by both operands: `t * 0.5` is `Tensor.mul(self, b: f64)`, `0.5 * t` is `f64.mul(self, b: Tensor)`. A
+  method of a type may come from any module that names the type (`f64.mul` beside the built-in `*`).
 - A test of a generic's type arguments is decided when the generic is specialized: `if (T extends Ordered)`,
   `if (T === f32)`, `T !== U`, and `&&`, `||` and `!` of them. Each instance keeps the arm it takes; the other arm is
   not checked, so it may use what only its types have (`T.label()` where T is Named). A generic's one JavaScript body
