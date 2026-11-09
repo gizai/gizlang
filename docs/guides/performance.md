@@ -121,6 +121,10 @@ reports instruction changes by kind over all the code, including kernels without
 `instructions` and `ops` describe the hot loop. Read `code` and `source` to
 check whether both sides of a comparison use SASS, PTX or LLVM IR.
 
+Source snapshots contain the code selected for compilation, including a `GIZLANG_GPU_SOURCES` override.
+The SASS cache names its PTX content hash in a header; a changed PTX or a cache without that header is rebuilt
+before analysis.
+
 Every command but `report` prints one JSON envelope, and its exit code is 0 or that of its error (2 usage, 3
 regression, 4 data, 5 not found, 6 unsupported, 7 the program failed):
 
