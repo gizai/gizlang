@@ -1292,8 +1292,11 @@ static void unlock_channel(Channel *channel) { if (channel->crossing) pthread_mu
  * (three channel calls a value; 0 matches no local id). */
 static GIZLANG_TLS uint32_t own_tag;
 
+/* KEY is the text of the value's type, which a unit holds once: the same pointer is the same type. Another unit's copy
+ * is compared whole (a reply type's text was 3% of a GizWeb page's CPU, memcmp at each channel call). */
 static int matches(Channel *channel, const char *key, int64_t key_length) {
-    return !key || (key_length == channel->key_length && !memcmp(key, channel->key, (size_t)key_length));
+    return !key || key == channel->key
+        || (key_length == channel->key_length && !memcmp(key, channel->key, (size_t)key_length));
 }
 /* What an id of a channel released at close finds: a closed, empty channel. Its slot may serve a newer channel
  * by now, so the id stays closed however long it is kept, and the table needs no rule for which ids are still
