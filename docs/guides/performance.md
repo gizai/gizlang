@@ -25,6 +25,8 @@ phase, a narrower `--focus`, a query of the records.
 Generated frame names are resolved from the executable's program table and 64 KiB name windows. Symbolication does
 not read the complete executable into memory. Keep a workload's memory scope inside `giz profile run` when the profile
 reader itself needs a different limit; the recorded workload still runs under its own limit.
+Comparisons require at least one eligible warm run on each side. A side with only excluded cold runs is an error,
+never a zero-cost measurement.
 
 ## Record a session
 
