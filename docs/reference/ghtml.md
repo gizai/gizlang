@@ -152,7 +152,7 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
 ## 5. Tables and queries
 
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
-the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.length` and `tbl.total()` the total.
+the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.first(n)` the first N rows for a bounded list, and `tbl.length`/`tbl.total()` the total.
 
 `tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into SQL with typed
 parameters; the page values enter as parameters, never as text. A condition has `row.field` compared with a value of the page
