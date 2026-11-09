@@ -64,7 +64,13 @@ A developer gets a release in one of two ways:
 `giz upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
 the release signature and the SHA-256 of each file. Then it moves the active version.
 
-The maintainers make each release from `main`. The tools make a candidate from the source and the pinned native
+The maintainers make each release from `main`. Each new toolchain program link runs twice before its result enters
+the linked artifact cache. Different bytes, a failed link or a missing output refuse construction. Object files may
+be reused. The native-module gate separately generates the SDK interface twice without an interface cache and compares
+the bytes. These checks complement the compiler's seed bootstrap fixed point; they do not prove every native payload
+or archive reproducible.
+
+The tools make a candidate from the source and the pinned native
 inputs (LLVM, the sysroot, and OpenSSL for the ssl module of the shipped CPython). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
 the release metadata is signed, an installer is bound to the signature, and the catalog lists the release. The
 [private native release construction](#private-native-release-construction) section gives the construction contract.
