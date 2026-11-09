@@ -56,6 +56,13 @@ as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
 Each value is the best of 3 rounds. A second set of 3 rounds on the same machine is in each row's note, and the
 difference between the two sets is the spread. The TPC-H SF1 table also includes PostgreSQL 16.
 
+The full ClickBench driver (`bench/db/clickbench/official.giz`) records no result unless every query has three finite
+times, load time and data size are present, and the concurrent run reports positive QPS and zero errors. Its untimed
+answer check adds output columns as tie breakers to the original ordering, with explicit NULL ordering, before LIMIT
+and OFFSET. It compares typed CSV cells against DuckDB: integers, decimals and text exactly, and finite floats within
+1e-12 absolute or 1e-9 relative error. NULL and empty text are distinct. The timed queries remain ClickBench's originals.
+TPC-H and ClickBench share that comparison in `bench/db/answer.giz`. A local result does not submit a benchmark.
+
 :::bench{suite="db/clickbench"}
 :::
 
