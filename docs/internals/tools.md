@@ -250,6 +250,9 @@ The server implements the
   declared, with the type the compiler inferred for a local whose type is not written (the last inlay hints); an
   imported module by its specifier and the comment at its top;
 - definition lookup and references; document highlights: the uses of the name at the cursor in its own file;
+- call hierarchy: prepare a source function, then list its incoming or outgoing calls in the checked program. The
+  compiler's call targets preserve import aliases, generic templates and recursion; sites to the same function are
+  grouped. Function values without a known call target are not guessed. An edit invalidates old hierarchy items;
 - code lenses: Run and Debug above `main` of a program file (not a test file), with the commands `gizlang.runFile` and
   `gizlang.debugFile` and the document URI as their argument;
 - linked editing of a tag's name and its end tag in a `.ghtml` file; `gizlang/place` gives what a position of a
