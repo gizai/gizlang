@@ -16,7 +16,7 @@ light and dark, with a keyboard and a screen reader, and under every accessibili
 
 ```text
  tokens        web/theme/base.json, dark.json      --color-accent, --text-sm, --radius-lg, --spacing
-   │           a brand or a tenant: an overlay of a few tokens
+   │           built-in presets (ocean, emerald, amber, rose) or a brand overlay of a few tokens
    ▼
  parts         web/components/ui.css, *.ghtml      .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
    │           cascade layer `components`
