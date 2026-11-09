@@ -22,7 +22,10 @@ where a `number` is expected (an argument, a return, an assignment, or beside a 
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
 truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
 fraction or a `number`, and a class field `n = 0` that a method returns as a `number`. `%` of numbers is the
-remainder, as in TypeScript. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault).
+remainder, as in TypeScript. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault);
+in a .ts file `a ** b` of an integer is the number's power, as in JavaScript (`2 ** 53 + 1` is 2^53). There a Uint8Array
+element is a number both ways: `const n: number = b[i]`, `b[i] / 16` divides to a fraction, and `b[i] = n` drops a
+fraction (a value outside 0-255 is a fault).
 Overflow and bad indexes stop the program: they are faults, not values. `===` compares content: scalars, strings, and
 the fields of records, unions and Vecs. `===` on class instances (`Ref` values) compares identity. Records with hidden fields, views and functions have no `===`.
 
