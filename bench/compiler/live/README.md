@@ -2,6 +2,21 @@
 
 Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 
+## Generation lifetime and memory
+
+`bin/giz run --fast bench/compiler/live/lifetimes.giz native 256 REPORT` publishes 257 generations while a request
+checks one table across task yields, joins, an OS thread and a parallel section. A call of generation 1 stays held
+until halfway through the edits. The `jit` argument runs the same program on the LLVM engine. Each observed generation
+reports process RSS. The optional report preserves the publication and reclamation log. Correct values and safe
+retention are assertions; the printed memory growth is evidence, not a passing memory bound or an hours-long test.
+
+On Linux x86-64, 2026-11-10, a consumed thread previously kept its record and generation pin until its spawner ended.
+After retiring it through the scheduler, 257 native generations took 56.664 s and 1,339,990 calls, with final RSS
+27,381,760 bytes instead of 483,160,064. The LLVM run took 63.854 s and 938,945 calls, ending at 112,209,920 bytes
+instead of 524,718,080. Generation 1 was reclaimed after its held call ended. RSS still grew: the means at generations
+224–256 exceed those at 32–64 by about 18.4 MB native and 41.7 MB JIT. The static libc's dlclose retains mapped objects;
+the JIT's residual growth also needs separate investigation. These results do not close the memory acceptance gate.
+
 ## The real Todo app
 
 `bin/giz bench/compiler/live/todo.giz 3` starts `bin/giz live examples/todo/app.ts` with an in-memory database and a
