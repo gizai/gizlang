@@ -95,6 +95,7 @@ These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
 | `GIZLANG_ROOT`, `GIZLANG_STACK` | The checkout, and a second checkout whose `tests/` `giz test` runs with this toolchain. |
 | `GIZLANG_COMPILER`, `GIZLANG_COMPILER_ID`, `GIZLANG_COMPILER_KEY`, `GIZLANG_RUNTIME_ID`, `GIZLANG_RUNTIME_ABI` | The compiler and runtime that `bin/giz` built, and the keys of the cache entries that they make. |
 | `GIZLANG_BUILD`, `GIZLANG_BUILD_LEVEL`, `GIZLANG_RUNTIME_STATIC` | The build folder of the checkout (the default is `build/`), the optimization level of a run, and `1` to link the runtime statically. |
+| `GIZLANG_LIVE_JIT`, `GIZLANG_JIT_LIBRARY` | `giz live --engine jit` sets them: `1` makes each live generation an object that the host loads in memory with LLVM, and the path of the LLVM shared library it uses (the default is the one beside the toolchain's clang). |
 | `GIZLANG_LIVE_TESTS`, `GIZLANG_LIVE_UNITS` | `1` to run the tests of each live generation in `--fast` mode, and the units that a live host already has. |
 | `GIZLANG_LLM_PROBE` | Any value prints probe step rows, generation timing and token statistics during LLM engine execution. |
 | `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated allowed origins for OmniVoice `text_stream_url` (e.g. `https://llm.example.org,http://127.0.0.1:8080`). The streaming endpoint rejects unlisted origins by default. |
