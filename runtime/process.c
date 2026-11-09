@@ -51,11 +51,15 @@ int gizlang_process_lifeline(int descriptors[2]) { (void)descriptors; errno = EN
 int gizlang_process_guard(int descriptor,int cancellation,int group) { (void)descriptor; (void)cancellation; (void)group; errno = ENOSYS; return -1; }
 #else
 int gizlang_process_lifeline(int descriptors[2]) {
+#if defined(__linux__)
+    return pipe2(descriptors,O_CLOEXEC);
+#else
     if(pipe(descriptors))return -1;
     if(fcntl(descriptors[0],F_SETFD,FD_CLOEXEC)<0||fcntl(descriptors[1],F_SETFD,FD_CLOEXEC)<0){
         int error=errno;close(descriptors[0]);close(descriptors[1]);errno=error;return -1;
     }
     return 0;
+#endif
 }
 /* One pipe-lifetime poll owner. A forked group guard may leave when its leader
  * dies. An in-process waiter has no external target: it signals itself at EOF. */
