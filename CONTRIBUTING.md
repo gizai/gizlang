@@ -1,76 +1,73 @@
 # Contributing to Gizlang
 
-Thank you for helping. Bug reports, fixes, tests and documentation are all welcome.
+Thank you for contributing to Gizlang. Bug reports, root-cause fixes, tests, benchmarks, and documentation improvements are all welcome.
 
 ## Before you start
 
-- **A bug:** open an [issue](https://github.com/gizai/gizlang/issues/new/choose) with the smallest program that shows it,
-  what you expected and what happened, and the output of `giz version`.
-- **A small fix** (a bug, a wrong document, a missing test): send a pull request directly.
-- **A larger change** (a language feature, a new SDK module, a change of a public API): open a
-  [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml) first, so that we agree on the design
-  before you write it ([GOVERNANCE.md](GOVERNANCE.md)).
+- **A bug:** open an [issue](https://github.com/gizai/gizlang/issues/new/choose) with the smallest `.giz` program that reproduces it, what you expected vs. what happened, and the output of `giz version`.
+- **A focused fix** (a bug fix, a documentation correction, a missing regression test): send a pull request directly.
+- **A larger change** (a language feature, a new SDK module, a change to a public API or wire/on-disk format): open a [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml) first so the design and ownership are agreed before implementation ([GOVERNANCE.md](GOVERNANCE.md)).
+
+## Repository architecture and package map
+
+Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack shared concepts and [docs/internals/repository.md](docs/internals/repository.md) for the package dependency graph (`structure/packages`), single-owner concepts (`structure/concepts`), and code ownership (`structure/owners`). Every package directory has its own `README.md`:
+
+- Core toolchain: [compiler](compiler/README.md), [runtime](runtime/README.md), [sdk](sdk/README.md), [tools](tools/README.md)
+- Data & storage: [model](model/README.md), [db](db/README.md), [fs](fs/README.md)
+- Compute & hardware: [ai](ai/README.md), [hw](hw/README.md)
+- Web, UI & polyglot VM: [web](web/README.md), [browser](browser/README.md), [apps](apps/README.md), [vm](vm/README.md), [desk](desk/README.md)
 
 ## Build and test
 
-On Ubuntu or Debian, install the build tools first:
-`sudo apt install clang cmake xz-utils curl libssl-dev libsqlite3-dev`.
-Clone the whole history (`git clone https://github.com/gizai/gizlang`, not `--depth 1`): the compiler is built from
-the SDK of the commit that `compiler/sdk.pin` names. On a clean Ubuntu 24.04 the bootstrap takes about 70 s.
+On Ubuntu 24.04 or Debian 12+, install the host build prerequisites:
 
 ```sh
-bin/giz bootstrap                  # once, and after each change of compiler/
-bin/giz check FILE.giz             # errors with source lines, then the tests the edit affects
-bin/giz test FILE.test.giz         # one test file
-bin/giz test NAME                  # the cases and suites under tests/NAME
+sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
 ```
 
-`bin/giz` is a shell script. Its first run builds the compiler into `build/gizlang` and the command line
-(`tools/cli`). Every command then runs that command line. The shared cache `~/.cache/gizlang` keeps compilers and
-tools for each source key, so another checkout on the same machine does not build them again.
-[How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) maps a checkout to an
-installed release. You do not build a release: the maintainers make each release from `main`.
+Clone the full repository history (`git clone https://github.com/gizai/gizlang`, without `--depth 1`): `bin/giz` builds the bootstrap compiler against the SDK blobs pinned in `compiler/sdk.pin`.
 
-Run the tests of what you changed before you push. Test data that is not in git (`tests/data.lock`) comes by hash
-from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on the first test run. A behavior change
-comes with its test in `tests/` ([tests/README](tests/README.md)). Describe current behavior and distinguish
-type-checking, executed examples, hardware checks and deployment evidence.
+```sh
+bin/giz bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
+bin/giz check FILE.giz             # type-check FILE.giz and run impacted tests
+bin/giz test FILE.test.giz         # run a single test file
+bin/giz test NAME                  # run all cases and scenario suites under tests/NAME
+bin/giz fmt FILE.giz               # apply canonical formatting and semantics-checked modernizations
+bin/giz structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
+bin/giz test docs                  # verify documentation links, anchors, error codes, settings, SQL catalog, and examples
+```
 
-## Documentation
+`bin/giz` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
-- `docs/quickstart.md` owns installation; `docs/learning.md` gives short examples of the stack.
-- A guide under `docs/guides/` owns a user task. Add its direct link to `README.md`, `docs/README.md` and the
-  GizStack documentation menu when that site publishes the guide. Existing checks enforce guide discovery.
-- Generated reference pages own API declarations and command options. `docs/internals/` owns implementation
-  details. A library README explains its source layout and links to user guides.
-- Extend the existing guide before creating another one. Compute, training and generative model usage belong to
-  `docs/guides/compute.md`, language models to `docs/guides/llm.md`; agent control belongs to `docs/guides/agent.md`.
-- Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact source example, and a
-  `text output` fence for checked output. Label partial integration fragments. Shell, SQL, model and device
-  workflows require their owning scenario tests; formatting a code block does not execute it.
+Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
 
-Run `bin/giz test docs` for code-host links, guide discovery, source examples and documentation checks. Site
-changes also run the GizStack `tests/stack/site` suite, which checks routes, aliases, menu discovery and rendering.
+## Documentation contract
 
-## The rules of the code
+Follow [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md):
 
-[AGENTS.md](AGENTS.md) has them, for people and coding agents alike. In short:
+- `docs/quickstart.md` owns installation; `docs/learning.md` owns the guided platform tour and links to `docs/labs/`.
+- Each page under `docs/guides/` owns a user task and must be linked from both `README.md` and `docs/README.md`.
+- `docs/reference/` owns exact language, GHTML, SQL, and environment variable specifications. Every compiler diagnostic (`E_*`, `W_*`), environment variable (`GIZ*`), and SQL function is verified against the source tree by `bin/giz test docs`.
+- `docs/internals/` owns architecture invariants and implementation details; `docs/operations/` owns measured benchmark results and release changelogs.
+- Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact repository file excerpt, and a `text output` fence for verified program output.
 
-- Extend the module that owns a subject; do not add a second way to do the same thing.
-- Remove before you add. The same value with less code is better.
-- Tools, tests and scripts are Gizlang.
-- Code, comments and documents are in short, plain English.
+## Engineering rules
 
-## Sign your commits (DCO)
+[AGENTS.md](AGENTS.md) defines the mandatory engineering rules for humans and coding agents:
 
-Every commit carries a `Signed-off-by` line, which certifies the
-[Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or have the right to
-submit it under the license of the files it touches. `git commit -s` adds it. Contributions are under the Apache License 2.0
-of this repository ([LICENSE](LICENSE)), and contributions to `desk/` are under the GNU AGPL v3 ([desk/LICENSE](desk/LICENSE)).
-Each source file names its license in an SPDX header and `REUSE.toml` covers the rest ([REUSE](https://reuse.software)).
+- **One owner, one copy:** extend the module that owns a concept (`structure/concepts`); never introduce a duplicate helper or parallel subsystem.
+- **One path:** when replacing a mechanism or format, remove the legacy path in the same change.
+- **Typed errors (`T throws E`):** functions that can fail declare `T throws E` and `throw`; do not introduce new functions returning `Result<T, E>`.
+- **Event-driven coordination:** synchronize asynchronous work on `Task.Cell` or channels rather than polling loops.
+- **English-only sources:** all code, comments, commit messages, and documentation are written in concise English.
 
-## Review
+## License headers (REUSE) and DCO sign-off
 
-A maintainer answers a pull request within a few days, and runs the full suite before the merge. We may ask for
-changes, or make small ones
-ourselves before we merge. A pull request that waits for its author for 30 days is closed; reopen it any time.
+Every commit must carry a `Signed-off-by` line certifying the [Developer Certificate of Origin](https://developercertificate.org) (`git commit -s`).
+
+- Repository code is licensed under Apache-2.0 ([LICENSE](LICENSE)), except `desk/` and `tests/desk/` which are licensed under AGPL-3.0-only ([desk/LICENSE](desk/LICENSE)).
+- Every source file (`.giz`, `.ghtml`, `.c`, `.h`), `*.test.giz`, and `run.giz` starts with the SPDX header of its directory; `REUSE.toml` covers documentation, configuration, and golden fixtures.
+
+## Pull request review
+
+A maintainer reviews pull requests and runs the full CI gate ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Keep each pull request focused on a single cohesive change, with a subject line of at most 72 characters and a `Changelog: ...` trailer for user-visible changes.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* Classic BPF, as seccomp takes it (include/uapi/linux/filter.h and bpf_common.h). */
 #include <libc.h>
 struct sock_filter { uint16_t code; uint8_t jt, jf; uint32_t k; };

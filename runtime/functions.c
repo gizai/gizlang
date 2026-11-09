@@ -347,9 +347,19 @@ typedef struct Job { struct Job *next; char hash[FUNCTION_HASH_BYTES]; char *sou
 static Job *queued, *queued_last;
 static int compiling;
 
+static void forget_pending(const char *hash) {
+    Pending **at = &pending;
+    while (*at) {
+        if (memcmp((*at)->hash, hash, FUNCTION_HASH_BYTES) == 0) {
+            Pending *victim = *at; *at = victim->next; free(victim); return;
+        }
+        at = &(*at)->next;
+    }
+}
 static int64_t remember(const char *hash, int64_t entry) {
     Loaded *made = malloc(sizeof *made);
     if (made) { memcpy(made->hash, hash, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made; }
+    forget_pending(hash);
     return entry;
 }
 static void *compile_jobs(void *argument) {
@@ -389,6 +399,7 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     memcpy(mark->hash, word, FUNCTION_HASH_BYTES); mark->next = pending; pending = mark;
     memcpy(job->hash, word, FUNCTION_HASH_BYTES); memcpy(copy, (const char *)(uintptr_t)source, (size_t)source_length);
     job->source = copy; job->length = (size_t)source_length; job->next = NULL;
+    Job *previous_last = queued_last;
     if (queued_last) queued_last->next = job; else queued = job;
     queued_last = job;
     if (!compiling) {
@@ -396,7 +407,12 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
         pthread_attr_init(&attributes); pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         compiling = pthread_create(&thread, &attributes, compile_jobs, NULL) == 0;
         pthread_attr_destroy(&attributes);
-        if (!compiling) { queued = queued_last = NULL; free(copy); free(job); }
+        if (!compiling) {
+            if (previous_last) { previous_last->next = NULL; queued_last = previous_last; }
+            else { queued = queued_last = NULL; }
+            pending = mark->next; free(mark);
+            free(copy); free(job);
+        }
     }
     pthread_mutex_unlock(&loaded_lock);
     return 0;

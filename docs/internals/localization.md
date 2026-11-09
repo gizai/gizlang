@@ -63,7 +63,7 @@ A count chooses its sentence with `plural` and a case per CLDR category of Engli
 ```
 
 is the message `.input {$count :number} .match $count =0 {{No messages}} one {{{$count} message}} * {{{$count} messages}}`. A translation
-names the categories of its own language: Korean `.match $count * {{메시지 {$count}개}}`, Polish adds `few` and `many`. An exact
+names the categories of its own language: a language without singular/plural inflection uses `.match $count * {{...}}`, while Polish adds `few` and `many`. An exact
 count wins over a category; `*` takes the rest and is required.
 
 **Where text is translated.** A message is translated where a locale is in scope:
@@ -84,8 +84,8 @@ message to its translation, `""` for one not yet translated.
 
 ```json
 {
-  "Hello {#b}{$name}{/b}, you have {$count} new messages.": "{#b}{$name}{/b}님, 새 메시지가 {$count}개 있습니다.",
-  "Search": "검색"
+  "Hello {#b}{$name}{/b}, you have {$count} new messages.": "Bonjour {#b}{$name}{/b}, vous avez {$count} nouveaux messages.",
+  "Search": "Rechercher"
 }
 ```
 
@@ -108,7 +108,7 @@ with a Korean catalog compiles to
 
 ```
 const _k = locale.slot(["ko"]);
-… <p title={_k === 1 ? "개수" : "Count"}>{_k === 1 ? <><b>{n}</b>{"개"}</> : <>You have <b>{n}</b> items.</>}</p>
+… <p title={_k === 1 ? "Nombre" : "Count"}>{_k === 1 ? <><b>{n}</b>{" éléments"}</> : <>You have <b>{n}</b> items.</>}</p>
 ```
 
 - `_k` is the place of the request's locale among the file's catalogs (`Locale.slot`), computed once per page or component call.
@@ -134,7 +134,7 @@ A site of pages speaks English and the language of each catalog beside its pages
 - The head lists `<link rel="alternate" hreflang>` for each language and `x-default`.
 - Root-relative `href` and `action` links of a page, and of its live patches, point to the same language (`/pricing` in a Korean page is
   `/ko/pricing`). A link with `hreflang` (the picker's), a file (`/logo.svg`) and `/_giz/…` stay.
-- `<LanguagePicker {locale} {languages} path={request.path}/>` (gizweb) lists each language in itself (한국어, English, 日本語) with
+- `<LanguagePicker {locale} {languages} path={request.path}/>` (gizweb) lists each language in its native autonym (English, Français, 日本語) with
   `lang` and `hreflang`, marking the current one with `aria-current`.
 
 ## 6. Cost

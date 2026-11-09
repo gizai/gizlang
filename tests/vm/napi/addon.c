@@ -19,6 +19,8 @@ typedef struct napi_deferred__ *napi_deferred;
 typedef struct napi_async_work__ *napi_async_work;
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef void (*napi_finalize)(napi_env, void *, void *);
+napi_status napi_set_instance_data(napi_env, void *, napi_finalize, void *);
+napi_status napi_get_instance_data(napi_env, void **);
 typedef struct {
     const char *utf8name; napi_value name; napi_callback method, getter, setter; napi_value value; int attributes; void *data;
 } napi_property_descriptor;
@@ -184,7 +186,19 @@ static napi_value sum(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+static int instance_finalized;
+static void instance_finalizer(napi_env env, void *data, void *hint) { instance_finalized++; }
+
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+    /* Node replaces instance data without invoking the old finalizer. */
+    void *instance = NULL;
+    napi_set_instance_data(env, &instance_finalized, instance_finalizer, NULL);
+    napi_set_instance_data(env, exports, NULL, NULL);
+    napi_get_instance_data(env, &instance);
+    if (instance_finalized || instance != exports) {
+        napi_throw_error(env, "E_INSTANCE", "instance data was finalized during replacement");
+        return NULL;
+    }
     napi_property_descriptor props[] = {
         { "add", NULL, add, NULL, NULL, NULL, napi_enumerable, NULL },
         { "greet", NULL, greet, NULL, NULL, NULL, napi_enumerable, NULL },

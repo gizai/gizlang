@@ -31,8 +31,7 @@ static void exhausted(void) { fputs("gizlang: cpython: the host has no memory le
 static void *must(void *p) { if (!p) exhausted(); return p; }
 
 /* ---- the gizlang runtime's stack switch, given by the VM (vm/pycapi.giz gizpython_bind) */
-typedef void (*SwitchFn)(void **from, void *to);
-typedef void (*PrepareFn)(void **sp, void *stack, size_t size, void (*entry)(void));
+#include "coroutine.h"
 static SwitchFn switch_to; static PrepareFn stack_prepare;
 
 /* ---- messages: a growing buffer out, a cursor in */
@@ -53,7 +52,11 @@ static uint8_t in_u8(In *i) { return i->at < i->length ? i->data[i->at++] : 0; }
 static uint32_t in_u32(In *i) { uint32_t v = 0; if (i->at + 4 <= i->length) memcpy(&v, i->data + i->at, 4); i->at += 4; return v; }
 static int64_t in_i64(In *i) { int64_t v = 0; if (i->at + 8 <= i->length) memcpy(&v, i->data + i->at, 8); i->at += 8; return v; }
 static double in_f64(In *i) { double v = 0; if (i->at + 8 <= i->length) memcpy(&v, i->data + i->at, 8); i->at += 8; return v; }
-static const char *in_text(In *i, size_t *n) { *n = in_u32(i); const char *p = (const char *)i->data + i->at; i->at += *n; return p; }
+static const char *in_text(In *i, size_t *n) {
+    *n = in_u32(i);
+    if (i->at > i->length || *n > i->length - i->at) { *n = 0; i->at = i->length; return ""; }
+    const char *p = (const char *)i->data + i->at; i->at += *n; return p;
+}
 
 /* ---- the ops of both directions (vm/pycapi.giz capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
@@ -69,7 +72,6 @@ enum { F_CALL = 1, F_ITER = 2, F_NEXT = 4, F_LEN = 8, F_GETITEM = 16, F_SETITEM 
        F_BOOL = 256, F_NUMBER = 512, F_INDEX = 1024, F_INT = 2048, F_FLOAT = 4096, F_UNHASHABLE = 8192, F_FSPATH = 16384 };
 
 /* ---- coroutines: each entry runs on its own stack, so a request can switch back to the gizlang side */
-enum { STACK_BYTES = 8 << 20 };
 typedef struct Co {
     void *sp, *caller_sp, *stack;
     uint32_t id;
@@ -88,9 +90,7 @@ static Co *co_new(void) {
     if (c) co_free = c->next_free;
     else {
         c = must(calloc(1, sizeof(Co)));
-        c->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (c->stack == MAP_FAILED) exhausted();
-        mprotect(c->stack, 4096, PROT_NONE);
+        c->stack = coroutine_stack_alloc(exhausted);
         coroutines = must(realloc(coroutines, (co_count + 1) * sizeof(Co *))); c->id = co_count; coroutines[co_count++] = c;
     }
     c->done = 0; c->out.length = 0;
@@ -101,7 +101,7 @@ static void co_yield(void) { Co *c = co_current; switch_to(&c->sp, c->caller_sp)
 
 /* ---- handles: what stands for a gizlang object here, and the CPython objects with a mirror there */
 typedef struct { int64_t key; int64_t value; } Slot;
-typedef struct { Slot *slots; size_t used, mask; } Table;
+typedef struct { Slot *slots; size_t used, live, mask; } Table;
 static void table_put(Table *t, int64_t key, int64_t value);
 static int64_t table_get(Table *t, int64_t key) {
     if (!t->slots) return 0;
@@ -111,17 +111,23 @@ static int64_t table_get(Table *t, int64_t key) {
     }
 }
 static void table_grow(Table *t) {
-    size_t size = t->slots ? (t->mask + 1) * 2 : 64;
-    Table n = { must(calloc(size, sizeof(Slot))), 0, size - 1 };
+    size_t current = t->slots ? (t->mask + 1) : 0;
+    size_t size = !current ? 64 : (t->live + 1) * 2 > current ? current * 2 : current;
+    Table n = { must(calloc(size, sizeof(Slot))), 0, 0, size - 1 };
     if (t->slots) { for (size_t i = 0; i <= t->mask; i++) if (t->slots[i].key && t->slots[i].value) table_put(&n, t->slots[i].key, t->slots[i].value); free(t->slots); }
     *t = n;
 }
-/* A 0 value deletes (the slot stays as a tombstone, keeping probe chains). */
+/* A 0 value deletes (the slot stays as a tombstone, keeping probe chains; table_grow purges tombstones). */
 static void table_put(Table *t, int64_t key, int64_t value) {
     if (!t->slots || (t->used + 1) * 4 > (t->mask + 1) * 3) table_grow(t);
     for (size_t i = (size_t)((uint64_t)key * 0x9E3779B97F4A7C15ULL) & t->mask;; i = (i + 1) & t->mask) {
-        if (t->slots[i].key == key) { t->slots[i].value = value; return; }
-        if (!t->slots[i].key) { if (!value) return; t->slots[i].key = key; t->slots[i].value = value; t->used++; return; }
+        if (t->slots[i].key == key) {
+            if (!t->slots[i].value && value) t->live++;
+            else if (t->slots[i].value && !value) t->live--;
+            t->slots[i].value = value;
+            return;
+        }
+        if (!t->slots[i].key) { if (!value) return; t->slots[i].key = key; t->slots[i].value = value; t->used++; t->live++; return; }
     }
 }
 static Table proxies;    /* handle -> the object standing for it here (borrowed; a type is held) */
@@ -276,6 +282,7 @@ static void m_dealloc(PyObject *o) {
 static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) {
     Py_ssize_t n = PyTuple_GET_SIZE(bases);
     PyObject *fixed = PyTuple_New(n);
+    if (!fixed) return NULL;
     for (Py_ssize_t i = 0; i < n; i++) {   /* a metaclass: its mirror is a GizType */
         PyObject *b = PyTuple_GET_ITEM(bases, i); if (b == (PyObject *)&PyType_Type) b = (PyObject *)GizType;
         PyTuple_SET_ITEM(fixed, i, Py_NewRef(b));
@@ -321,10 +328,11 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
     else SLOT(Py_tp_dealloc, m_dealloc);
 #undef SLOT
     slots[k].slot = 0; slots[k].pfunc = NULL;
-    PyType_Spec spec = { strdup(name), 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
+    char *dup = must(strdup(name));
+    PyType_Spec spec = { dup, 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
     PyObject *t = PyType_FromMetaclass(GizType, NULL, &spec, fixed);
     Py_DECREF(fixed);
-    if (!t) return NULL;
+    if (!t) { free(dup); return NULL; }
     Extra *x = extra_of(t); x->solid = solid; x->forwarding = forwarding;
     return t;
 }

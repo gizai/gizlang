@@ -282,7 +282,7 @@ function main(): void {
     console.log(string(ready));
     console.log(name + " has " + string(name.length) + " characters");
     console.log(string(raw.length));
-    console.log(string("한글".length) + " " + string("한글".byteLength));
+    console.log(string("\u{D55C}\u{AE00}".length) + " " + string("\u{D55C}\u{AE00}".byteLength));
 }
 ```
 
