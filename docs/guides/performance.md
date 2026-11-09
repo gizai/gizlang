@@ -112,6 +112,13 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 
 ## Ask the profile
 
+`kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
+recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
+Its `staticCode` counts the instructions, global and shared memory operations, and workgroup barriers in all kept
+code, including the prologue and epilogue that a loop-only comparison misses. These are static counts, not executed
+instruction counters: branches, unrolling and loop trip counts change how many run. Read `code` and `source` to
+check whether both sides of a comparison use SASS, PTX or LLVM IR.
+
 Every command but `report` prints one JSON envelope, and its exit code is 0 or that of its error (2 usage, 3
 regression, 4 data, 5 not found, 6 unsupported, 7 the program failed):
 
