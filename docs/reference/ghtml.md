@@ -200,7 +200,7 @@ table whose cells of the fields that are not the key are bound controls, as `val
 field through the Gate, and a field that another person changed meanwhile is a conflict. Without script the editable grid is a form;
 with the `giz-grid` element, which every Pages app serves ([components](https://github.com/gizai/gizlang/blob/main/web/components/README.md#library-elements)),
 the table is a view (`/_view/NAME`, web/view.giz): the database sorts, filters, groups, pivots and charts every row, and an edit, a
-paste or a fill is one transaction of the view. A page with a design writes its own markup.
+paste or a fill is one transaction of the view ([examples/web/workspace](../../examples/web/workspace) provides a full runnable showcase). A page with a design writes its own markup.
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
 `curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader.
