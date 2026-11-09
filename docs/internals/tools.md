@@ -69,6 +69,8 @@ the linked artifact cache. Different bytes, a failed link or a missing output re
 be reused. The native-module gate separately generates the SDK interface twice without an interface cache and compares
 the bytes. These checks complement the compiler's seed bootstrap fixed point; they do not prove every native payload
 or archive reproducible.
+Windows native links omit the current PE timestamp. The repeat-link gate compares the executable bytes, including
+their headers, so constructing the same program across a clock tick cannot change that field.
 
 The tools make a candidate from the source and the pinned native
 inputs (LLVM, the sysroot, and OpenSSL for the ssl module of the shipped CPython). The candidate must pass on a clean Ubuntu 22.04 with no network. Then
