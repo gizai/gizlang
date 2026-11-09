@@ -50,7 +50,8 @@ void __gizlang_exit_observe(int64_t exited) { (void)exited; }
 #include <stdint.h>
 /* Windows: the thread's marked bytes live in the program, which generated code reads and writes directly
  * (compiler/ownership.giz). A thread-local variable cannot be imported from a DLL, so the runtime DLL reaches it
- * through this exported address (memory.h gizlang_win32_marked); without it the DLL could not settle shares. */
-__thread int64_t gizlang_marked_bytes;
+ * through this exported address (memory.h gizlang_win32_marked); without it the DLL could not settle shares. Weak: a
+ * program that links the runtime in (compiler-runtime.o) has the runtime's own definition (memory.giz markedBytes). */
+__attribute__((weak)) __thread int64_t gizlang_marked_bytes;
 __declspec(dllexport) int64_t *gizlang_marked_bytes_address(void) { return &gizlang_marked_bytes; }
 #endif
