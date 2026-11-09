@@ -187,7 +187,7 @@ the waits by what they waited for. Its views:
 | `--flame` | A text flame graph, outermost first, each callee under its caller with its share (`--least PERMILLE` leaves out smaller frames; 5 by default). |
 | `--focus NAME` | Only the stacks that hold a function whose name contains NAME, with its callers and callees. |
 | `--phase NAME` | Only the phases named NAME. It combines with every view, and with `top`. |
-| `--from MS`, `--to MS` | Only the part from MS to MS after the first record, as `query` takes them. They combine with `--phase` and with every view, `top`, `gpu`, `explain`, `critical-path`, `timeline` and `export`. |
+| `--from MS`, `--to MS` | Only the part from MS to MS after the first record, as `query` takes them. They combine with `--phase` and with every view, `top`, `gpu`, `explain`, `critical-path`, `timeline` and `export`. Critical-path targets stay within the selected windows; repeated phases retain separate windows and each window's last task. |
 
 ## Spans
 
