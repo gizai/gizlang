@@ -473,6 +473,7 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
     if (!copy) { *status = GIZLANG_FAULT_MEMORY; return; }
     gizlang_tls_describe(status, context, engine->id, (int64_t)(uintptr_t)copy, length);
     if (!*status) *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, length};
+    else gizlang_buffer_free(context, copy);
 }
 /* Credentials keep their PEM bytes, and each handshake parses them in its own World: an engine is a World's value. A
  * handshake holds a reference to the bytes it started with, so a replacement never alters it. The bytes are the chain,

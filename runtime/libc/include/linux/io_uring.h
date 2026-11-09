@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* The kernel's io_uring records (include/uapi/linux/io_uring.h), the same on every CPU. */
 #include <libc.h>
 struct io_uring_sqe {

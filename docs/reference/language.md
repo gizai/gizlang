@@ -927,7 +927,7 @@ Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 - `graphemes(text): Vec<string>`: extended grapheme clusters (one emoji family, one flag).
 - `slug(text): string`: a fragment id or address. It lowercases the NFC form and keeps letters, marks
   and digits (General_Category L, M, N). Each run of other scalars becomes one `-`. There is no `-` at
-  either end. A text without letters or digits gives `""`. Example: `slug("한글 API_2!")` is `"한글-api-2"`.
+  either end. A text without letters or digits gives `""`. Example: `slug("Café API_2!")` is `"café-api-2"`.
 - `isEmoji(grapheme: string): bool`: true for exactly one RGI emoji. It accepts basic emoji
   and the listed keycap, flag, tag, modifier and ZWJ sequences.
 
@@ -1516,8 +1516,8 @@ it runs:
   error.
 - `Tokenizer.encode(text, limit)` gives the ids and the type ids. A `limit` of 0 uses the truncation of the file.
   The special tokens of the template stay when the text is cut.
-- `splitter(kind)` gives the langchain text splitter `character`, `recursive_character`, `python`, `markdown` or
-  `latex` (langchain defaults: size 4000, overlap 200). `Splitter.split(text)` gives the chunks.
+- GizDB provides text chunking through `pgml.chunk` with `character`, `recursive_character`, `python`, `markdown` or
+  `latex` splitters (defaults: size 4000, overlap 200). See [SQL ML](../internals/sql-ml.md).
 
 ### `gizlang/hub`
 

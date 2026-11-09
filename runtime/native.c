@@ -163,7 +163,7 @@ void gizlang_native_read(int32_t *status, Gizlang_Context *ctx, int64_t address,
 }
 int64_t gizlang_native_write(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t address, int64_t length) {
     (void)ctx;
-    if (length && !target) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (length < 0 || (length && (!target || !address))) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
     if (length) memcpy((void *)(uintptr_t)target, (const void *)(uintptr_t)address, (size_t)length);
     return 0;
 }
@@ -283,7 +283,7 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
  * moved without a bytes value between. */
 int64_t gizlang_native_write_f32(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t address, int64_t count) {
     (void)ctx;
-    if (count && !target) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (count < 0 || count > INT64_MAX / 4 || (count && (!target || !address))) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
     if (count) memcpy((void *)(uintptr_t)target, (const void *)(uintptr_t)address, (size_t)count * 4);
     return 0;
 }

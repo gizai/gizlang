@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* The C library's own, from the compiler's macros: clang's stdint.h, in a hosted build, includes the system's. */
 #ifndef GIZLANG_STDINT_H
 #define GIZLANG_STDINT_H

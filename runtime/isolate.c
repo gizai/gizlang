@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include "memory.h"
 
@@ -245,9 +246,11 @@ static int confine(const char *code, int input, int output) {
     if (mount(here, here, NULL, MS_BIND, NULL) || chdir(here)) return -1;
     if (mount(NULL, here, NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL)) return -1;
     if (code) {
-        /* CODE, inside the folder: executable, and read-only from inside. */
+        /* CODE, inside the folder: a real directory (never a symlink), executable, and read-only from inside. */
         char path[8200];
+        struct stat st;
         snprintf(path, sizeof(path), "%s/%s", here, code);
+        if (lstat(path, &st) || !S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
         if (mount(path, path, NULL, MS_BIND, NULL)) return -1;
         if (mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL)) return -1;
     }
@@ -275,7 +278,7 @@ void gizlang_isolate_if_asked(const char *code, int input, int output) {
     if (!asked || strcmp(asked, "1")) return;
 #if defined(__linux__)
     /* Only a folder below the working directory: an absolute or upward CODE would make outside files executable. */
-    if (code && (!code[0] || code[0] == '/' || strstr(code, ".."))) { fprintf(stderr, "gizlang: the isolated code folder must be a name under the working directory\n"); exit(71); }
+    if (code && (!code[0] || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "gizlang: the isolated code folder must be a name under the working directory\n"); exit(71); }
     if (confine(code, input, output) == 0) { unsetenv("GIZLANG_ISOLATE"); unsetenv("GIZLANG_ISOLATE_CODE"); return; }
     fprintf(stderr, "gizlang: cannot isolate this process: %s\n", strerror(errno));
 #else
@@ -377,11 +380,12 @@ void gizlang_confine_if_asked(void) {
  * A child that dies leaves no process behind: gizlang_limits_remove kills them. */
 #if defined(__linux__)
 static char limits_base[4096];
+static pthread_mutex_t limits_lock = PTHREAD_MUTEX_INITIALIZER;
 /* The spawner's own cgroup, once made a parent: its processes move to a leaf
  * ("self"), since cgroup v2 enables controllers for children only in a cgroup
  * without processes of its own. */
 static int limits_prepare(void) {
-    if (limits_base[0]) return 0;
+    if (__atomic_load_n(&limits_base[0], __ATOMIC_ACQUIRE)) return 0;
     char base[4096], leaf[4200];
     if (gizlang_cgroup_folder(base, sizeof(base))) { errno = ENOTSUP; return -1; }
     snprintf(leaf, sizeof(leaf), "%s/cgroup.subtree_control", base);
@@ -399,7 +403,8 @@ static int limits_prepare(void) {
         while (fgets(pid, sizeof(pid), members)) { pid[strcspn(pid, "\n")] = 0; write_file(self, pid); }
         fclose(members);
     }
-    snprintf(limits_base, sizeof(limits_base), "%s", base);
+    snprintf(limits_base + 1, sizeof(limits_base) - 1, "%s", base + 1);
+    __atomic_store_n(&limits_base[0], base[0], __ATOMIC_RELEASE);
     return 0;
 }
 static int limit_file(const char *dir, const char *name, const char *value) {
@@ -413,8 +418,12 @@ int gizlang_limits_create(int64_t memory, int64_t millicores, int64_t processes,
 #if defined(__linux__)
     static unsigned long sequence;
     if (memory < 0 || millicores < 0 || processes < 0) { errno = EINVAL; return -1; }
-    if (limits_prepare()) return -1;
-    snprintf(path, size, "%s/child-%ld-%lu", limits_base, (long)getpid(), ++sequence);
+    pthread_mutex_lock(&limits_lock);
+    int prepared = limits_prepare();
+    pthread_mutex_unlock(&limits_lock);
+    if (prepared) return -1;
+    unsigned long seq = __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
+    snprintf(path, size, "%s/child-%ld-%lu", limits_base, (long)getpid(), seq);
     if (mkdir(path, 0755)) return -1;
     char value[64];
     int failed = 0;

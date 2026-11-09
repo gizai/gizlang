@@ -42,6 +42,7 @@ Each lab is a complete walkthrough that you can run.
 
 | Area | Pages |
 | --- | --- |
+| Platform and repository architecture | [GizStack platform](internals/platform.md), [repository structure](internals/repository.md) |
 | Compiler and language runtime | [Compiler](internals/compiler.md), [runtime](internals/runtime.md), [VM](internals/vm.md) |
 | System and tools | [System](internals/system.md), [tools](internals/tools.md), [memory](internals/memory.md) |
 | Web and database | [Web](internals/web.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |

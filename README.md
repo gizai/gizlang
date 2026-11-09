@@ -58,22 +58,21 @@ The toolchain runs on Linux x86-64 with glibc 2.35 or later, including WSL 2. Se
 | Use your Giz account from the command line | [Giz account](docs/guides/giz-account.md) |
 | Run a complete example | [Labs](docs/labs/) |
 
-For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For compiler,
-runtime, database, storage or web implementation details, use [Internals](docs/README.md#internals). Measured results
+For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For platform concepts, package boundaries, and compiler, runtime, database, storage or web implementation details, use [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md), and [Internals](docs/README.md#internals). Measured results
 belong to [Operations](docs/operations/benchmarks.md); they are never product guarantees.
 
 ## What is included
 
-| Area | Provides |
-| --- | --- |
-| Language and runtime | Native compilation, fixed-width values, typed errors, tasks, effects and live code updates |
-| Development tools | `giz init`, `run`, `live`, `check`, `test`, `fmt`, `build`, LSP, debugger and packages |
-| GizDB | Transactions, analytics, SQL, vector search, key-value protocol and change streams |
-| GizWeb | Server-rendered pages, typed routes, forms, actions, authentication and live views |
-| GizFS | Files, objects, block volumes, snapshots and replicated storage |
-| GizAI and GizHW | Tensors, kernels, classical ML, language/image/video models and device access |
-| Agent platform | Typed tools, model selection, MCP/A2A connections, approvals and execution limits |
-| Interoperability | JavaScript/TypeScript and Python VM support, plus C/C++ calls |
+| Area | Packages | Provides |
+| --- | --- | --- |
+| Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
+| Development tools | [`tools`](tools/README.md) | `giz init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
+| Data model and GizDB | [`model`](model/README.md) · [`db`](db/README.md) | Typed schemas and policies, MVCC transactions, columnar analytics, multi-dialect SQL, HNSW vector search, Redis/KV protocol, `pgml` and change streams |
+| GizWeb, browser and apps | [`web`](web/README.md) · [`browser`](browser/README.md) · [`apps`](apps/README.md) | `.ghtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, HTML5/CSS engine and Wayland desktop shell |
+| GizFS | [`fs`](fs/README.md) | Raft-replicated storage ranges, POSIX files, S3 objects, snapshot block volumes, FUSE/ublk mounts and Reed-Solomon erasure coding |
+| GizAI and GizHW | [`ai`](ai/README.md) · [`hw`](hw/README.md) | Tensors, autograd, CUDA/Vulkan/Metal GPU kernels, classical ML, LLM/diffusion/video/speech models and hardware telemetry |
+| Agent workspace | [`desk`](desk/README.md) | GizDesk workspace, durable agent runs, typed tools, MCP/A2A connections, Incus computer cells, Drive and Data Studio |
+| Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libgizpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libgiznapi`) coroutine bridges |
 
 ## Build from source
 

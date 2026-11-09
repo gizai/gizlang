@@ -40,6 +40,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Compute, images and video | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
 | Language models: run, serve, convert, tune, measure | [`guides/llm.md`](guides/llm.md) | [`bench/ai/llm/README.md`](https://github.com/gizai/gizlang/blob/main/bench/ai/llm/README.md), [`internals/compute.md`](internals/compute.md) |
 | Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
+| Platform concepts and repository structure | [`internals/platform.md`](internals/platform.md), [`internals/repository.md`](internals/repository.md) | [`internals/tools.md`](internals/tools.md) |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.giz`) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |

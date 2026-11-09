@@ -77,8 +77,7 @@ typedef struct napi_async_work__ {
 #define NAPI_AUTO_LENGTH SIZE_MAX
 
 /* ---- the gizlang runtime's stack switch, given by the VM (giznapi_bind) */
-typedef void (*SwitchFn)(void **from, void *to);
-typedef void (*PrepareFn)(void **sp, void *stack, size_t size, void (*entry)(void));
+#include "coroutine.h"
 static SwitchFn switch_to; static PrepareFn stack_prepare;
 
 /* ---- requests: vm/node/napi.giz reads them at these offsets: op 0, a[i] 8 + 8i, status 72, r[i] 80 + 8i. A done
@@ -97,7 +96,6 @@ enum {
 enum { CALL_VALUE, CALL_FINALIZE, CALL_COMPLETE };
 
 /* ---- coroutines */
-enum { STACK_BYTES = 8 << 20 };
 typedef struct Co {
     void *sp, *caller_sp, *stack;
     Request request;
@@ -135,8 +133,7 @@ NAPI_EXPORT Request *giznapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t 
     if (c) co_free = c->next_free;
     else {
         c = must(calloc(1, sizeof(Co)));
-        c->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (c->stack == MAP_FAILED) exhausted();
+        c->stack = coroutine_stack_alloc(exhausted);
     }
     c->fn = fn; c->kind = kind; c->a = a; c->b = b;
     stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
@@ -356,10 +353,11 @@ static napi_status utf8_of(napi_value v, char **text, size_t *n) {
 /* The code point at TEXT[*I], moving *I past it. */
 static uint32_t decoded(const unsigned char *t, size_t n, size_t *i) {
     uint32_t c = t[(*i)++];
+    if (c >= 0xF8) return 0xFFFD;
     int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
     c &= more == 3 ? 0x07 : more == 2 ? 0x0F : more == 1 ? 0x1F : 0x7F;
     while (more-- > 0 && *i < n) c = (c << 6) | (t[(*i)++] & 0x3F);
-    return c;
+    return c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) ? 0xFFFD : c;
 }
 NAPI_EXPORT napi_status napi_get_value_string_latin1(napi_env env, napi_value v, char *buf, size_t size, size_t *r) {
     char *text; size_t n;
@@ -499,23 +497,45 @@ NAPI_EXPORT napi_status napi_define_class(
     *r = (napi_value)out;
     return s;
 }
-/* A wrap's finalizer never runs: the VM keeps no weak references. The reference it may give is strong. */
+/* Registered finalizers for wrapped objects and externals: removed by napi_remove_wrap or run at teardown. */
+typedef struct Finalizer { struct Finalizer *next; void *data; napi_finalize fin; void *hint; int active; } Finalizer;
+static Finalizer *finalizers;
+static Finalizer *add_finalizer(void *data, napi_finalize fin, void *hint) {
+    Finalizer *f = must(calloc(1, sizeof(Finalizer)));
+    f->data = data; f->fin = fin; f->hint = hint; f->active = 1;
+    f->next = finalizers; finalizers = f;
+    return f;
+}
 NAPI_EXPORT napi_status napi_wrap(napi_env env, napi_value o, void *native, napi_finalize fin, void *hint, napi_ref *r) {
-    napi_status s = ask(OP_WRAP, V(o), V(native), 0, 0, 0, 0, NULL);
-    if (s != napi_ok || !r) return s;
+    /* The wrap owns its registration: native data may be shared by other wraps or externals. */
+    Finalizer *f = add_finalizer(native, fin, hint);
+    napi_status s = ask(OP_WRAP, V(o), V(f), 0, 0, 0, 0, NULL);
+    if (s != napi_ok) { finalizers = f->next; free(f); return s; }
+    if (!r) return s;
     int64_t ref = 0;
     s = ask(OP_REFERENCE, V(o), 0, 0, 0, 0, 0, &ref);
     *r = (napi_ref)ref;
     return s;
 }
 NAPI_EXPORT napi_status napi_unwrap(napi_env env, napi_value o, void **r) {
-    int64_t out = 0; napi_status s = ask(OP_UNWRAP, V(o), 0, 0, 0, 0, 0, &out); if (r) *r = (void *)out; return s;
+    int64_t out = 0;
+    napi_status s = ask(OP_UNWRAP, V(o), 0, 0, 0, 0, 0, &out);
+    if (s == napi_ok && !out) return done(napi_invalid_arg);
+    if (r) *r = out ? ((Finalizer *)out)->data : NULL;
+    return s;
 }
 NAPI_EXPORT napi_status napi_remove_wrap(napi_env env, napi_value o, void **r) {
-    int64_t out = 0; napi_status s = ask(OP_UNWRAP, V(o), 1, 0, 0, 0, 0, &out); if (r) *r = (void *)out; return s;
+    int64_t out = 0;
+    napi_status s = ask(OP_UNWRAP, V(o), 1, 0, 0, 0, 0, &out);
+    if (s == napi_ok && !out) return done(napi_invalid_arg);
+    if (s == napi_ok) ((Finalizer *)out)->active = 0;
+    if (r) *r = out ? ((Finalizer *)out)->data : NULL;
+    return s;
 }
 NAPI_EXPORT napi_status napi_create_external(napi_env env, void *data, napi_finalize fin, void *hint, napi_value *r) {
-    return ask_value(OP_EXTERNAL, V(data), 0, 0, r);
+    napi_status s = ask_value(OP_EXTERNAL, V(data), 0, 0, r);
+    if (s == napi_ok && fin) add_finalizer(data, fin, hint);
+    return s;
 }
 NAPI_EXPORT napi_status napi_get_value_external(napi_env env, napi_value v, void **r) {
     int64_t out = 0; napi_status s = ask(OP_EXTERNAL_VALUE, V(v), 0, 0, 0, 0, 0, &out); if (r) *r = (void *)out; return s;
@@ -598,8 +618,11 @@ NAPI_EXPORT napi_status napi_get_node_version(napi_env env, const napi_node_vers
     return done(napi_ok);
 }
 static void *instance_data;
+static napi_finalize instance_fin;
+static void *instance_hint;
 NAPI_EXPORT napi_status napi_set_instance_data(napi_env env, void *data, napi_finalize fin, void *hint) {
-    instance_data = data;
+    /* Replacing instance data transfers the old value back to the addon without finalizing it. */
+    instance_data = data; instance_fin = fin; instance_hint = hint;
     return done(napi_ok);
 }
 NAPI_EXPORT napi_status napi_get_instance_data(napi_env env, void **r) { if (r) *r = instance_data; return done(napi_ok); }
@@ -609,9 +632,44 @@ NAPI_EXPORT napi_status napi_adjust_external_memory(napi_env env, int64_t change
     if (r) *r = total;
     return done(napi_ok);
 }
-/* Cleanup hooks run at exit in Node; the VM exits without them, as a process killed would. */
-NAPI_EXPORT napi_status napi_add_env_cleanup_hook(napi_env env, void (*fn)(void *), void *arg) { return done(napi_ok); }
-NAPI_EXPORT napi_status napi_remove_env_cleanup_hook(napi_env env, void (*fn)(void *), void *arg) { return done(napi_ok); }
+typedef struct CleanupHook { struct CleanupHook *next; void (*fn)(void *); void *arg; } CleanupHook;
+static CleanupHook *cleanup_hooks;
+NAPI_EXPORT napi_status napi_add_env_cleanup_hook(napi_env env, void (*fn)(void *), void *arg) {
+    if (!fn) return done(napi_invalid_arg);
+    for (CleanupHook *h = cleanup_hooks; h; h = h->next) {
+        if (h->fn == fn && h->arg == arg) return done(napi_invalid_arg);
+    }
+    CleanupHook *h = must(calloc(1, sizeof(CleanupHook)));
+    h->fn = fn; h->arg = arg; h->next = cleanup_hooks; cleanup_hooks = h;
+    return done(napi_ok);
+}
+NAPI_EXPORT napi_status napi_remove_env_cleanup_hook(napi_env env, void (*fn)(void *), void *arg) {
+    CleanupHook **at = &cleanup_hooks;
+    while (*at) {
+        if ((*at)->fn == fn && (*at)->arg == arg) {
+            CleanupHook * victim = *at; *at = victim->next; free(victim);
+            return done(napi_ok);
+        }
+        at = &(*at)->next;
+    }
+    return done(napi_invalid_arg);
+}
+__attribute__((destructor)) static void giznapi_teardown(void) {
+    while (cleanup_hooks) {
+        CleanupHook *h = cleanup_hooks; cleanup_hooks = h->next;
+        h->fn(h->arg); free(h);
+    }
+    while (finalizers) {
+        Finalizer *f = finalizers; finalizers = f->next;
+        if (f->active && f->fin) f->fin(env_of(), f->data, f->hint);
+        free(f);
+    }
+    if (instance_fin) {
+        napi_finalize fin = instance_fin; void *data = instance_data; void *hint = instance_hint;
+        instance_fin = NULL; instance_data = NULL; instance_hint = NULL;
+        fin(env_of(), data, hint);
+    }
+}
 NAPI_EXPORT void napi_fatal_error(const char *where, size_t wn, const char *message, size_t mn) {
     fprintf(stderr, "FATAL ERROR: %.*s %.*s\n", (int)text_length(where ? where : "", wn), where ? where : "",
             (int)text_length(message ? message : "", mn), message ? message : "");

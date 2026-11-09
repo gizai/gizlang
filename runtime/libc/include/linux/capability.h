@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 /* capget and capset's records (include/uapi/linux/capability.h). */
 #include <libc.h>
 #define _LINUX_CAPABILITY_VERSION_3 0x20080522

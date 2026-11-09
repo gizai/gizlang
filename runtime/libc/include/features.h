@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <libc.h>
 /* Code built against glibc (libstdc++'s headers) tests its version: the library keeps glibc 2.35's ABI. */
 #define __GLIBC__ 2
