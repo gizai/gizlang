@@ -66,15 +66,23 @@ A file has at most one `<script>`, before the markup. Its statements are:
 | `import …`, `type …`, `export type …` | Module code. |
 | `prop name: Type;` | A prop of a component. `prop size: string = "m";` has a default (a literal or an expression of the file) that a caller may leave out, in any package: the prop is an optional field of `Props`, and the component fills the default. |
 | `let name = value;` | State (a string, `i64`, `f64` or `bool`). Route files only. `@url` after the value keeps it in the address (`?name=value`), `@local` in the browser, `@cookie` in a cookie; see §4. |
-| `const t = table<T>("order");` | A table of the page: `T` is a `@Model.Table` type, the string is its `ORDER BY`. Route files only. |
+| `const t = table<T>("order");` | A table of the page: `T` is a `@Model.Table` type, the string is its `ORDER BY`. Route files only. In TypeScript files, `table(Todo, "order")` uses the schema value. In `.giz` files (such as API endpoints), `table` is not a keyword; use `props.context.table<T>("order")` or `Table.table<T>(props.context, "order")`. |
 | `const d = expr;` | Derived when `expr` uses a name of the page (it is computed again in each render), else a module constant. |
 | `function f(…) { … }` | A function. One that assigns state or writes a table is an *action*: see §4. |
 
 Any other statement is an error that says it belongs in a function. A component keeps no state, table or event: the page keeps
 them and passes props. A layout keeps its own, beside its page's in the one form `#_g` (an app shell: a conversation beside every
 page). Its state names differ from its pages' names. Its events run after the page has rendered, so a part of the page that
-reads a table the event wrote shows the change with the live update. `me`, `params`, `request`, `locale` and `error` are names that a
-route file has; an action function reads them too (the address a message was written at).
+reads a table the event wrote shows the change with the live update.
+
+The compiler provides ambient variables in route files and action functions:
+- `me`: The authenticated identity (`Option<Security.Identity>`), or `"public"` when unauthenticated.
+- `params`: Dynamic route parameters (`Http.Params`), with `get(name)` and `integer(name)`.
+- `request`: The incoming HTTP request (`Http.Request`).
+- `form`: The submitted form parameters (`Http.Params`).
+- `locale`: The negotiated language of the request (`Locale`), from `gizlang/locale`.
+- `languages`: The supported languages of the site (`Vec<Locale>`).
+- `error`: The validation rejection message or action failure reason (`string`), displayed in `<output role="alert">{error}</output>`.
 
 ## 3. Markup
 
@@ -144,7 +152,7 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
 ## 5. Tables and queries
 
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
-the grants allow. `tbl.rows()` is every row (`each={t of todos}`), `tbl.length` and `tbl.count()` the total.
+the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.length` and `tbl.total()` the total.
 
 `tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into SQL with typed
 parameters; the page values enter as parameters, never as text. A condition has `row.field` compared with a value of the page
@@ -152,6 +160,16 @@ parameters; the page values enter as parameters, never as text. A condition has 
 typeahead `match` (every word, prefixes, typos, Hangul initials, the other keyboard layout), best first unless the `where` has an `order`.
 `a.matches(v) || b.matches(v)` with one value searches both fields as one (BM25F: each index's weight times its score).
 Anything else is a build error that names the line; a silent scan of rows in memory is a slow path nobody sees.
+
+**Single-pass render memoization.** When a page references identical count expressions multiple times during one render pass (such as in the `<title>`, header, and status chip), `Table.count` memoizes the result by its query key (`context.meter.counted`). The SQL query executes only once; subsequent evaluations return immediately from in-memory cache with zero query overhead.
+
+**Execution at scale.** Filtered queries and counts push down completely to the storage layer:
+- On **GizDB**, boolean flags are stored as compact bit-packed columnar vectors (1 bit per row; 1 million booleans require ~122 KB). Filter counts evaluate via SIMD POPCNT vector instructions (`countSelectedRows`) without gathering row records into memory. Zone maps skip unmatching 64K-row morsels entirely.
+- On external SQL stores (SQLite, PostgreSQL), conditions leverage B-Tree indexes for index-only scans.
+
+**Database-to-server notification protocol.** The database notifies the application of committed mutations without external message brokers:
+- **GizDB (native in-process)**: The storage actor updates WAL commit positions and wakes waiting subscriber cells (`Task.Cell`) via in-memory atomic sequence signals (0 ms latency).
+- **External stores (SQLite, PostgreSQL)**: Writes append change notices (`topic`, `key`, `gone`) to the durable `@Model.Table("feed")` table within the same transaction (`Relay.publish`). In-process subscribers wake immediately via `_pulse`. Multi-worker processes poll the lightweight log boundaries (`SELECT min(position), max(position) FROM feed`) every 25 ms (`POLL_MS`) without full table scans.
 
 A table is live: the page carries `data-sub`, the page's live channel (one WebSocket at `/_s`) follows the table, and a change by anyone reaches
 the page as the least that changed. The build puts a range (`<!--g:ID-->…<!--/g:ID-->`) around each part whose own code reads a table: a hole, an element with a reading
@@ -305,10 +323,23 @@ and comes before `listen`:
 
 `app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
 
-A route file has `params` (the `[name]` values; `[...name]` takes the rest of the address, `docs/[...path].ghtml` answers `/docs/a/b`), `request` (the `Http.Request`) and `me` (the actor) as names; `<slot/>` in a layout is the page inside it. A folder in parentheses, `(shop)/`, groups pages under its `_layout.ghtml` and adds nothing to their address. A folder's `_middleware.giz` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response: a redirect to sign in, a 403. A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first
-`<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder
-without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except
-`_layout.ghtml`), a capital letter first, and other file types are no page.
+A route folder establishes file-system routing:
+
+| Pattern | Route address | Description |
+| --- | --- | --- |
+| `index.ghtml` | `/` | The root page of the directory |
+| `[slug].ghtml` | `/{slug}` | Dynamic route parameter; read via `params.get("slug")` |
+| `[...path].ghtml` | `/{path...}` | Catch-all route; `docs/[...path].ghtml` matches `/docs/a/b/c` |
+| `(group)/` | (none) | Route group; scopes `_layout.ghtml` without affecting URL path |
+| `_layout.ghtml` | (none) | Layout wrapping child pages; child renders at `<slot/>` |
+| `_middleware.giz` | (none) | Route middleware; exports `before(props): Option<Http.Response>` |
+| `api/[id].giz` | `/api/{id}` | Endpoint handling any method: `export function handle(props)` |
+| `404.ghtml` | (none) | Custom not-found error page (status 404) |
+| `about.md` | `/about` | Markdown document rendered within layouts |
+| `raw.html` | `/raw` | Static HTML served as written |
+| `Card.ghtml` | (none) | Component; imported automatically by capitalized name |
+
+A folder's `_middleware.giz` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response (a redirect or 403 status). A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except `_layout.ghtml`), a capital letter first, and other file types are not pages.
 
 ## 8. Compiled by the CLI
 
