@@ -22,6 +22,10 @@ numbers and how to reproduce them are in [Benchmarks](../operations/benchmarks.m
 When two attempts at the same failure do not find its cause, stop guessing. Get more visibility first: a span, a
 phase, a narrower `--focus`, a query of the records.
 
+Generated frame names are resolved from the executable's program table and 64 KiB name windows. Symbolication does
+not read the complete executable into memory. Keep a workload's memory scope inside `giz profile run` when the profile
+reader itself needs a different limit; the recorded workload still runs under its own limit.
+
 ## Record a session
 
 ```sh
