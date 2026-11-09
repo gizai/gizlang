@@ -8,6 +8,11 @@ git owns the bytes). The compiler has one entry, `compile(input: bytes, w: Mutab
 It changes source, a canonical graph or a package into LLVM IR or a diagnostic. The compiler's main
 (`runtime/compiler.giz`, Gizlang in the runtime package) only reads files, allocates the workspace and writes the result.
 
+`--emit-target CPU-OS INPUT -o OUTPUT` (or `--emit-target-package`) emits a normal process with an explicit machine
+target, using the same `CPU-OS` names as `--emit-runtime-package`. The CLI passes a static Linux build's CPU here
+before linking. An `@Asm` operation selects that CPU's annotation; a missing variant or an untargeted hosted call
+executes a trap. Unsupported instructions never become undefined behavior that can erase the caller's effects.
+
 ## Contents
 
 1. [Pipeline](#pipeline)
