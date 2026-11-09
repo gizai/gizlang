@@ -1435,20 +1435,21 @@ import {run} from "gizai/tile/launch";
 
 /** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
 export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
-    return run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], (p: Tile.Program): void => {
+    return run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], [a, b, c], (p: Tile.Program): void => {
         const i = p.id(0); const j = p.id(1);
-        const A = p.read(a, [128, 32]); const B = p.read(b, [32, 128]);
+        const A = p.read(0, [128, 32]); const B = p.read(1, [32, 128]);
         const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
             (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
-        p.write(c, [128, 128]).put(acc.relu(), [i, j]);
+        p.write(2, [128, 128]).put(acc.relu(), [i, j]);
     })[0];
 }
 ```
 
-- `run(grid, body)`: `body` once per grid point (1 to 3 sizes, axis 0 fastest). It returns the tensors written, in
+- `run(grid, tensors, body)`: `body` once per grid point (1 to 3 sizes, axis 0 fastest); `read` and `write` name a
+  tensor by its index in `tensors`. It returns the tensors written, in
   the order of `write`. All tensors of a launch are on the host or on one GPU.
 - `Program`: `id(axis)`, `count(axis)`, `int(n)`, `k(x)`, `zeros(shape)`, `full(shape, x)`, `iota(shape, axis)`,
-  `read(t, block)`, `write(t, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`, `warps(n)`.
+  `read(index, block)`, `write(index, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`, `warps(n)`.
 - `Tile`: a 1-d or 2-d block whose sizes are powers of two (at most 65536 elements); a 1-d tile is the row [1, C].
   It computes in F32 and keeps the storage type of its values (`dtype`). `add sub mul div maximum minimum` broadcast
   as numpy does; `lt le gt ge eq ne` give masks for `select`, `and`, `or`, `not`; `neg abs exp log sqrt rsqrt
