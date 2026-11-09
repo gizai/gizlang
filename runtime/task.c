@@ -1348,11 +1348,18 @@ static void wake_channel(Channel *channel) {
         }
         return;
     }
-    /* Each waiter leaves the list as it is signalled, so it knows a signal is
-     * coming; the signal is sent under the lock, before it can close it. */
-    while (channel->waiters) {
-        Waiter *waiter = channel->waiters; channel->waiters = waiter->next;
-        waiter->next = NULL; waiter->listed = 0; gizlang_io_signal(waiter->signal);
+    /* As on a local channel, each queued value is reserved for the oldest receiver and only it is signalled: when every
+     * waiter woke to race for the value, a receive that came later often won, and a pool's waits had a p99 8x its p50.
+     * Each waiter leaves the list as it is signalled, so it knows a signal is coming; the signal is sent under the
+     * lock, before it can close it. */
+    Waiter **link = &channel->waiters;
+    while (*link) {
+        Waiter *waiter = *link;
+        if (waiter->receiving && channel->open) {
+            if (channel->count == channel->reserved) { link = &waiter->next; continue; }
+            channel->reserved++; waiter->handed = 1;
+        }
+        *link = waiter->next; waiter->next = NULL; waiter->listed = 0; gizlang_io_signal(waiter->signal);
     }
 }
 static void signalled(void *user, Gizlang_IOResult result) {
@@ -1381,13 +1388,20 @@ static int32_t wait_local(Gizlang_Context *context, Channel *channel, Waiter *se
     return status;
 }
 /* Park until the channel changes, or STOP (when given) is set by another wake of the task (gizlang_cell_wait's timer); 0,
- * or the fault (11, 12 or 13). A crossing channel is unlocked while parked and locked again after. */
-static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, const int *stop) {
-    Waiter self = {gizlang_task_current(context), channel->waiters, NULL, 1, 0, 0, 0};
-    if (!channel->crossing) return wait_local(context, channel, &self, 0);
+ * or the fault (11, 12 or 13). A crossing channel is unlocked while parked and locked again after. A RECEIVING waiter
+ * queues last and wakes with a value reserved for it, HANDED; one that ends with a fault gives it to the next. */
+static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, const int *stop, int receiving, int *handed) {
+    Waiter self = {gizlang_task_current(context), NULL, NULL, 1, 0, receiving, 0};
+    if (!channel->crossing) {
+        int32_t status = wait_local(context, channel, &self, receiving);
+        if (handed) *handed = self.handed;
+        return status;
+    }
     Gizlang_Scheduler *scheduler = of(context);
     if (gizlang_services_signal_open(scheduler->world, 0, signalled, &self, &self.signal)) return GIZLANG_FAULT_MEMORY;
-    channel->waiters = &self;
+    Waiter **last = &channel->waiters;
+    while (*last) last = &(*last)->next;
+    *last = &self;
     pthread_mutex_unlock(&channel->lock);
     int32_t status = 0;
     while (!self.fired && !status && !(stop && *stop)) {
@@ -1406,9 +1420,11 @@ static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, co
         while (!self.fired) park_task(scheduler, 0);
     }
     pthread_mutex_lock(&channel->lock);
+    if (status && self.handed) { self.handed = 0; channel->reserved--; wake_channel(channel); }
+    if (handed) *handed = self.handed;
     return status;
 }
-static int32_t wait_channel(Gizlang_Context *context, Channel *channel) { return wait_channel_until(context, channel, NULL); }
+static int32_t wait_channel(Gizlang_Context *context, Channel *channel) { return wait_channel_until(context, channel, NULL, 0, NULL); }
 static void retire_channel(Gizlang_Context *context, Channel *channel);
 static void free_slot(Channel *channel);
 static void release_channel(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
@@ -1596,7 +1612,7 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
     }
     int32_t fault = 0;
     while (!fault && !sleep.fired && channel->open && channel->generation == generation && (int64_t)channel->version == seen)
-        fault = wait_channel_until(context, channel, &sleep.fired);
+        fault = wait_channel_until(context, channel, &sleep.fired, 0, NULL);
     int64_t version = (int64_t)channel->version; unlock_channel(channel);
     /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
     if (timer && !sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
@@ -1675,10 +1691,13 @@ int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *read
         *ready = channel->count > channel->reserved; channel->reserved += (uint64_t)*ready;
         return 0;
     }
-    while (channel->open && channel->count == channel->reserved) {
-        int32_t status = wait_channel(context, channel);
+    /* Behind receivers already queued, as on a local channel. */
+    while (channel->open && (receiver_queued(channel) || channel->count == channel->reserved)) {
+        int handed = 0;
+        int32_t status = wait_channel_until(context, channel, NULL, 1, &handed);
         if (status) { unlock_channel(channel); return status; }
         if (channel->generation != generation) { unlock_channel(channel); return 0; }
+        if (handed) { *ready = 1; unlock_channel(channel); return 0; }
     }
     *ready = channel->count > channel->reserved; channel->reserved += (uint64_t)*ready;
     unlock_channel(channel); return 0;
