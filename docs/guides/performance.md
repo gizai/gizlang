@@ -98,11 +98,12 @@ What a run records:
   page tables and holds the lock the program's `mmap` waits for, so it comes no sooner than 100 times its own cost after
   the last one. The pages each sample's thread touched first (minor faults) and waited for the disk for (major faults);
   and a malloc block per 512 KiB given on average with its stack and its free, so the sums are unbiased.
-- **Quality.** At exit each process records its CPU time, the recorder's own (its sampler thread, its signal handler and
+- **Quality.** At exit each process records its CPU time, the recorder's own (image preservation, its sampler thread, its signal handler and
   its events), what was lost or cut, its exit status, and the cores `Task.cores()` gave it beside those its affinity and
   quota allow and the machine has. Each file a process runs code from is kept once in `GIZLANG_PROFILE_FILES` (relative
   to the profile's folder; `files` by default, a session's `files` for all its runs), so a program deleted or rebuilt
-  after the run is still named.
+  after the run is still named. Images are preserved before events start, so a slow initial copy cannot fill the event
+  rings while holding the recorder's writer lock. This preparation adds startup time and counts as recorder overhead.
 
 The recorder's cost is measured on each thread's CPU clock and reported in `quality.overheadPpm`. On 16 CPUs, with the
 same work split over 1 to 256 threads, the CPU with and without recording differed by less than the runs did (5%); 1000
