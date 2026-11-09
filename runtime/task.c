@@ -300,6 +300,7 @@ struct Gizlang_Scheduler {
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
+    struct Thread *retired_threads;  /* joined thread boxes wait until their result has been moved out, too */
     char *joined;  /* the report of the fault the last join returned, until Task.join takes it (gizlang_task_fault_report) */
     /* Stacks of finished tasks kept for the next spawns (guard page
      * included): a spawn then costs no mmap, guard or page faults (12 µs a
@@ -708,6 +709,7 @@ static void retire(Gizlang_Scheduler *scheduler, Gizlang_Task *task) {
     release_slot(scheduler, task);
     task->sibling = scheduler->retired; task->previous_sibling = NULL; scheduler->retired = task;
 }
+static void free_retired_threads(Gizlang_Scheduler *scheduler);
 static void free_retired(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *task = scheduler->retired; scheduler->retired = NULL;
     while (task) {
@@ -716,6 +718,7 @@ static void free_retired(Gizlang_Scheduler *scheduler) {
         if (task->joiners) { task->sibling = scheduler->retired; scheduler->retired = task; } else forget(scheduler, task);
         task = next;
     }
+    free_retired_threads(scheduler);
 }
 /* Structured end of a task: cancel and await every unfinished child. */
 static void finish_children(Gizlang_Scheduler *scheduler, Gizlang_Task *self) {
@@ -1071,7 +1074,7 @@ typedef struct Thread {
     const Gizlang_ValueLayout *result_layout;
     const char *key; int64_t key_length;
     const char *site;          /* where its closure is (gizlang_task_spawn's SITE) */
-    int32_t fault; int ran, ended, taken, charged;
+    int32_t fault; int ran, ended, taken, charged, retired, joiners;
     char *report;              /* its fault's report (gizlang_fault_text), until a join takes it or its spawner ends */
     _Atomic int finished;      /* released by the OS thread after fault, held, ran and the box */
     int64_t held;              /* net bytes it left allocated (its result, values it sent), charged to the spawner */
@@ -1187,6 +1190,22 @@ static void thread_at_end(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
     for (Thread **link = &threads; *link; link = &(*link)->next) if (*link == thread) { *link = thread->next; break; }
     gizlang_live_unpin(thread->live_generation); free(thread->box); free(thread);
 }
+/* A consumed thread no longer belongs to its spawner's end. Keep its box until the next task call, as for Task.take. */
+static void retire_thread(Gizlang_Scheduler *scheduler,Thread *thread) {
+    if(thread->retired)return;
+    thread->retired=1;gizlang_task_undefer(&thread->defer);
+    for(Thread **link=&threads;*link;link=&(*link)->next)if(*link==thread){*link=thread->next;break;}
+    thread->next=scheduler->retired_threads;scheduler->retired_threads=thread;
+}
+static void free_retired_threads(Gizlang_Scheduler *scheduler) {
+    Thread *thread=scheduler->retired_threads;scheduler->retired_threads=NULL;
+    while(thread){
+        Thread *next=thread->next;
+        if(thread->joiners){thread->next=scheduler->retired_threads;scheduler->retired_threads=thread;}
+        else thread_at_end(scheduler->context,&thread->defer);
+        thread=next;
+    }
+}
 int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gizlang_TaskDrop drop, uint64_t box_size,
                              const Gizlang_ValueLayout *result, const Gizlang_ValueLayout *closure_layout,
                              const char *key, int64_t key_length, const void *closure, uint64_t closure_size,
@@ -1194,6 +1213,7 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
     Gizlang_Scheduler *scheduler = of(context); *id = 0;
     if (!scheduler) return GIZLANG_FAULT_TASK;
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
+    free_retired(scheduler);
     int32_t transferred = closure_layout?gizlang_value_transfer(closure_layout, closure):0;
     if (transferred) return transferred;
     Thread *thread = calloc(1, sizeof(*thread));
@@ -1220,20 +1240,27 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
 }
 int32_t gizlang_thread_join(Gizlang_Context *context, int64_t id, int64_t *fault) {
     Gizlang_Scheduler *scheduler = of(context); *fault = 0;
+    if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
     if (!thread) return GIZLANG_FAULT_TASK;
+    thread->joiners++;
     int32_t status = await_thread(scheduler, thread, 1);
+    thread->joiners--;
     if (status) return status;
     *fault = thread->fault;
-    if (thread->fault) { free(scheduler->joined); scheduler->joined = thread->report; thread->report = NULL; }
+    if (thread->fault) {
+        free(scheduler->joined); scheduler->joined = thread->report; thread->report = NULL;
+        retire_thread(scheduler,thread);
+    }
     return 0;
 }
 int32_t gizlang_thread_take(Gizlang_Context *context, int64_t id, const char *key, int64_t key_length, void **box) {
     Gizlang_Scheduler *scheduler = of(context); *box = NULL;
+    if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
     if (!thread || !thread->ended || thread->fault || thread->taken) return GIZLANG_FAULT_TASK;
     if (key_length != thread->key_length || memcmp(key, thread->key, (size_t)key_length)) return GIZLANG_FAULT_TASK;
-    thread->taken = 1; *box = thread->box; return 0;
+    thread->taken = 1; *box = thread->box; retire_thread(scheduler,thread); return 0;
 }
 
 /* Channels: bounded FIFO queues of one value type between tasks. A value is
