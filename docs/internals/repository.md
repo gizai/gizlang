@@ -55,6 +55,9 @@ The table below is generated and verified by `bin/giz structure --doc` from `str
 | `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @gizai/maintainers | every package | `tests/db/stored.giz`, `tests/web/pages/.routes`, `tests/web/i18n/pages/.routes` |
 | `bench` | `bench/` | Benchmarks against other languages and systems | @gizai/maintainers | every package | none |
 | `examples` | `examples/` | Programs that must build and run | @gizai/docs | every package | `examples/*/model.giz`, `examples/comments/acl.giz`, `examples/comments/store.giz` |
+| `stack` | `stack/`, `tools/stack/` | gizstack.com: public site, docs site, console, Giz Apps, and the release tools that publish builds (candidate, publish) | @gizai/maintainers | `release`, `desk`, `web`, `db`, `model`, `fs`, `ai`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk`, `compiler`, `runtime`, `cli`, `distribution`, `fleet` | `stack/ops/registry.giz`, `stack/checkout.giz` |
+| `ontology` | `packages/` | Ontology packages (accounting, supply chain, org): records, Actions, Policies and metrics that a Space installs | @gizai/maintainers | `release`, `db`, `model`, `fs`, `sdk-net`, `sdk`, `compiler`, `runtime` | `packages/ontology/*/actions.giz`, `packages/ontology/*/model.giz`, `packages/ontology/*/model.gen.giz`, `packages/ontology/*/actions.gen.giz` |
+| `fleet` | `tools/fleet/` | The fleet tools of the build hosts (queue, warm, watch, worktrees); base is the one module the stack release reads | @gizai/tools | `cli`, `sdk-net`, `sdk-format`, `sdk`, `compiler`, `runtime` | `tools/fleet/base.giz` |
 
 <!-- /structure:packages -->
 
@@ -92,6 +95,9 @@ desk -> web, db, model, fs, ai, sdk-sql, sdk-net, sdk-format, sdk
 tests -> every package (public modules; a mirrored package in full)
 bench -> every package (public modules; a mirrored package in full)
 examples -> every package (public modules; a mirrored package in full)
+stack -> release, desk, web, db, model, fs, ai, sdk-sql, sdk-net, sdk-format, sdk, compiler, runtime, cli, distribution, fleet
+ontology -> release, db, model, fs, sdk-net, sdk, compiler, runtime
+fleet -> cli, sdk-net, sdk-format, sdk, compiler, runtime
 ```
 
 <!-- /structure:direction -->
