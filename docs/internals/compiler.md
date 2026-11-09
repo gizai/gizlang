@@ -707,6 +707,18 @@ A fast `live` host builds each generation through its resident compiler (`tools/
 CLI sends `move` with the generation's package, an `edit` for each file that changed since the last generation and for
 the entry, and `emit`. When it cannot, the generation is emitted whole, which also explains a failure.
 
+The live worker owns one private compiler-input folder per host, separate from its raw source snapshot. It refreshes
+only changed generated files before a compiler request and never shares this mutable folder with the optimizer. The
+optimizer reads the generation's retained raw snapshot and makes its own immutable compiler input. A worker's scratch
+input needs no disk durability; immutable inputs in the shared store keep their atomic, durable publication.
+
+GHTML emits a page's content revision as a function, and the route calls it when making the site. A text edit then
+changes function bodies only; a module constant containing the revision would force a whole resident check.
+
+The profiler names `live generation`, `live prepare`, `live compiler input`, `live emit`, `live link` and each
+`resident` request. The `resident incremental` counter says whether the compiler accepted that request incrementally;
+the word `resident` in the generation log alone does not mean its edit was incremental.
+
 Test: `tests/compiler/resident`.
 
 ## Stable names
