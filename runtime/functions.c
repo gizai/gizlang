@@ -39,6 +39,7 @@
 #define UNIT_ABSOLUTE(path) ((path)[0] == '/')
 #endif
 #include "runtime.h"
+#include "process.h"
 #include "replay.h"
 
 extern char **environ;
@@ -194,8 +195,8 @@ static int compile_unit(char *path, const char *hash, const char *source, size_t
  * drops its errors: a probe of a program that may not be the CLI (GizOS's /bin/giz is its package manager) printed them. */
 static int run_cli(const char *cli, const char *word, const char *source, size_t length, int idle, int quiet, char *out, size_t capacity) {
     int input[2], output[2];
-    if (pipe(input) != 0) return 0;
-    if (pipe(output) != 0) { close(input[0]); close(input[1]); return 0; }
+    if (gizlang_process_lifeline(input) != 0) return 0;
+    if (gizlang_process_lifeline(output) != 0) { close(input[0]); close(input[1]); return 0; }
     posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, input[0], 0); posix_spawn_file_actions_adddup2(&actions, output[1], 1);
     posix_spawn_file_actions_addclose(&actions, input[1]); posix_spawn_file_actions_addclose(&actions, output[0]);
