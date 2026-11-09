@@ -83,7 +83,7 @@ The server answers from the compiler, for `.giz` files and for the script and `{
   components a page may use and the directives of a tag. Signature help in calls.
 - Rename of a declaration and its uses, checked by the compiler; formatting as `giz fmt`.
 - Semantic highlighting, folding, inlay hints of the types of locals, and document and workspace symbols.
-- Run and Debug code lenses above `main`, and linked editing of a tag's name and its end tag.
+- Run and Debug code lenses above `main`, Run all tests above a test file's first test, and linked editing of a tag's name and its end tag.
 
 In VS Code, the HTML and CSS of a `.ghtml` file also get the editor's own HTML and CSS features, and Emmet.
 
