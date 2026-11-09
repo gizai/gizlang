@@ -116,7 +116,9 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
 Its `staticCode` counts the instructions, global and shared memory operations, and workgroup barriers in all kept
 code, including the prologue and epilogue that a loop-only comparison misses. These are static counts, not executed
-instruction counters: branches, unrolling and loop trip counts change how many run. Read `code` and `source` to
+instruction counters: branches, unrolling and loop trip counts change how many run. A kernel comparison's `whole`
+reports instruction changes by kind over all the code, including kernels without loops; its top-level
+`instructions` and `ops` describe the hot loop. Read `code` and `source` to
 check whether both sides of a comparison use SASS, PTX or LLVM IR.
 
 Every command but `report` prints one JSON envelope, and its exit code is 0 or that of its error (2 usage, 3
