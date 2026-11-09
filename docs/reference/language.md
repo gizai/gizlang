@@ -1324,13 +1324,15 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
 - Make a tensor with `tensor(shape, values)`, `fromData(shape, f32s)`, `full`, `zeros`,
   `ones`, `scalar` or `arange`.
 - Examine it with `reshape` (one `-1` is inferred), `transpose` (2-d), `get`, `size` and `rank`.
-- Element-wise `add`, `sub`, `mul`, `div`, `maximum`, `minimum` and `greater` broadcast as
+- Element-wise `add`, `sub`, `mul`, `div` (the operators `+ - * /`, with a tensor or a number on either side),
+  `maximum` and `minimum` broadcast as
   NumPy does.
 - `neg`, `abs`, `sqrt`, `square`, `exp`, `log`, `tanh`, `sigmoid`, `relu`, `gelu` and `geluErf` take
   one tensor. `exp`, `log` and `tanh` use Cephes polynomials. `gelu` uses the tanh approximation, and `geluErf`
   the erf form (torch's default) with Eigen's f32 erf.
-- `lazy(t)` records such a chain. `eval()` runs it fused: one pass over the output in blocks,
-  on every core when it is large, with no intermediate tensors.
+- A host result of these is pending until it is read (`evaluated()` is false): the next one joins its chain, and the
+  first read runs it fused: one pass over the output in blocks,
+  on every core when it is large, with no intermediate tensors. `lazy(t)` builds a chain by hand.
 - `sum(policy)`, `mean` and `max` reduce every element to an `f64`. `Reduction.strict()` adds in `f64` lanes
   (exact for integer data below 2^53). `deterministic()` and `fast()` add in `f32` lanes.
   Each policy splits at fixed offsets, so a sum never depends on the core count.
