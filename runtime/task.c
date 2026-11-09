@@ -26,11 +26,12 @@
 #include <unistd.h>
 
 GIZLANG_TLS void *gizlang_live_generation;
+void **gizlang_live_slot(void) { return &gizlang_live_generation; }
 static _Atomic(void *) live_publication;
 void *gizlang_live_snapshot(void) {
     return atomic_load_explicit(&live_publication,memory_order_acquire);
 }
-/* Who holds a publication (runtime/live.c frees one only when nobody does, gizlang_live_held). Every publication
+/* Who holds a publication (runtime/live.giz frees one only when nobody does, gizlang_live_held). Every publication
  * begins with this count: the holders outside a running activation (a task's, thread's or parallel section's pin, and
  * the table a parked task resumes with). A running activation's table is its thread's gizlang_live_generation, which
  * gizlang_live_held reads directly; the frames below it hold only that table or their task's pin. */
@@ -1623,7 +1624,7 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
     if (fault) { *status = fault; return 0; }
     return version;
 }
-/* A live host's revision (runtime/live.c): one more for each publication and each rejected build. Tasks that wait for
+/* A live host's revision (runtime/live.giz): one more for each publication and each rejected build. Tasks that wait for
  * it (sdk/core/live.giz changed: a development page's channel) park on a loop signal each, as a crossing channel's
  * waiters do, so a publication wakes them at once and an idle page takes no CPU. */
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;

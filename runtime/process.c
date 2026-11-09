@@ -36,6 +36,13 @@
 #include <uv.h>
 
 static const Gizlang_ServiceLimits process_limits=GIZLANG_PROCESS_LIMITS;
+/* The environment a live host gives its builds (runtime/live.giz). MinGW names it _environ, a macro of a call. */
+#ifdef _WIN32
+char **gizlang_process_environment(void) { return _environ; }
+#else
+extern char **environ;
+char **gizlang_process_environment(void) { return environ; }
+#endif
 enum { PROCESS_GUARD_POLL_MS=1000 };
 
 #ifdef _WIN32

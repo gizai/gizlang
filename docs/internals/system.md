@@ -774,7 +774,7 @@ outside when it is spawned isolated.
 - Only the forked host, which loads generations and runs the program, is confined.
 - Its work folder must be inside `cwd`. It is the only folder from which the host can execute
   files, and it is read-only there. Thus the host runs only code that its builder wrote
-  (`runtime/live.c`).
+  (`runtime/live.giz`).
 
 ### Resource limits
 
@@ -932,7 +932,7 @@ When a generation changes the type of the state, the stored value moves into a n
   never dropped silently.
 - A deployed host (`giz live --accept`, [CLI guide](../guides/command-line.md#deploy-to-a-live-host))
   keeps every field: it refuses a change that drops one. The bind fails, the stored value stays,
-  and the generation that asked is withdrawn (`runtime/state.c`, `runtime/live.c`).
+  and the generation that asked is withdrawn (`runtime/state.c`, `runtime/live.giz`).
 
 `Live.generation()` is the number of the newest generation (1, 2, ...; 0 outside a live host). A program that
 keeps a value made at its start compares it to see that a new generation took over. `Live.made(make)` keeps what a
@@ -946,7 +946,7 @@ result types, names included. Thus a call that already runs in old code continue
 code, and never receives a value of a changed type. A lambda is replaced the same way: its key is
 its function's name, its place among that function's lambdas of the same types, and its layout,
 captures included. A closure that an older generation made and still holds (a server's handler,
-a callback) runs its lambda's newest code at its next call (`runtime/live.c` gizlang_live_closure).
+a callback) runs its lambda's newest code at its next call (`runtime/live.giz` gizlang_live_closure).
 Called outside a live call, a closure does not hold its table: a closure that runs a server's loop
 for the life of its thread serves each request with the newest generation. A lambda whose captures or types changed is a new one: the closures made before keep the old code.
 

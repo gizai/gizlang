@@ -478,6 +478,11 @@ always tests a change.
 
 The live host keeps one builder worker resident. A warm edit reuses its package closure and resident compiler; a worker failure retries the generation with a fresh CLI and keeps the previous generation serving. Publication is atomic at the complete-generation boundary, so a signature, type, global, initialization or route change cannot mix layouts from different generations.
 
+`giz live --engine jit FILE` (Linux) loads each generation's checked IR in memory with LLVM instead of linking a
+shared object, and optimizes it in the background as the native engine does. It uses the LLVM shared library of the
+toolchain's clang, or `GIZLANG_JIT_LIBRARY`. Types, values and generations are the same on both engines; a deployed
+host (`--accept`) uses the native engine.
+
 `tick.giz`:
 
 ```typescript gizlang

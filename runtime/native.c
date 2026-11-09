@@ -73,7 +73,7 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
 }
 /* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
  * libraries that defines it, which stays open; 0 when none does. TEXT holds the library names, then the function's
- * name, each ended by a zero byte. An isolated live host calls it before it is confined (runtime/live.c preload). */
+ * name, each ended by a zero byte. An isolated live host calls it before it is confined (runtime/live.giz preload). */
 void *gizlang_native_find(const char *text) {
     const char *name = text + strlen(text) + 1;
     for (const char *at = text; *at;) {
