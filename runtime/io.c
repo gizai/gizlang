@@ -453,7 +453,7 @@ int32_t gizlang_io_timer(Gizlang_IO *runtime,uint64_t delay,uint64_t world,Gizla
     *output=operation;return 0;
 }
 #ifndef _WIN32
-/* A forked child (live.c, compiler.giz) has none of the parent's pool threads, and the lock may be held by one of
+/* A forked child (live.giz, compiler.giz) has none of the parent's pool threads, and the lock may be held by one of
  * them: the child starts an empty pool, or its first blocking call waits forever. */
 static void pool_forked(void){uv_mutex_init(&pool_lock);uv_cond_init(&pool_ready);pool_head=pool_tail=NULL;pool_threads=pool_idle=pool_queued=0;}
 #endif
