@@ -2,6 +2,58 @@
 
 Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 
+## The real Todo app
+
+`bin/giz bench/compiler/live/todo.giz 3` starts `bin/giz live examples/todo/app.ts` with an in-memory database and a
+free port, edits the real `examples/todo/pages/index.ghtml`, waits for the first HTTP response containing each new
+heading, and restores the original bytes. Run it alone: another Todo host would compile these same edits too. The
+benchmark refuses a concurrent edit of the page. It waits for background optimization between samples, outside the
+timed save-to-response span. The reported startup includes optimization and is not time to the first listening socket.
+
+Record with `bin/giz profile run --repeat 3 -- bin/giz bench/compiler/live/todo.giz 1`. Use `explain` and `query` with
+`--target 'span:live generation'` or `--target 'span:live compiler input'`. The benchmark's `todo save to response`
+span measures the observer; its sleep samples are HTTP polling, not a sleep in the compiler. An optional second
+argument selects a built CLI for an alternating A/B without changing the checkout. It also selects that CLI's GHTML
+cache identity; mixing an old generator with a new cache is not a valid comparison.
+
+On 2026-11-09, Linux x86_64, 16 CPUs, an alternating three-run comparison measured:
+
+| Saved heading to first new HTTP response | Before | After |
+| --- | --- | --- |
+| Best of 3 | 640 ms | 548 ms |
+| Median of 3 | 683 ms | 549 ms |
+| All 3 samples | 640, 683, 742 ms | 814, 549, 548 ms |
+
+These are profiled runs on a shared machine, not an idle-host latency guarantee. The session-wide `compare` includes
+startup and optimization; its interval includes zero and does not establish a statistically significant total-run
+speedup. Record more isolated samples before making a percentile claim. Live hosts and workers stopped by the harness
+can lack end records; inspect the profiler's quality warnings rather than treating the whole session as complete.
+
+The changes remove two causes, without bypassing checks:
+
+- The compiler's private input no longer publishes a new durable tree for each edit. Recorded cold input preparation
+  reached 420-534 ms, including `syncfs` and directory syncs; the private input took 18-25 ms in the corresponding smoke
+  runs, and 23-25 ms in the final warm runs. Ordinary immutable inputs retain durable publication.
+- A page revision is a function body instead of a changing module constant. A recorded resident edit changed from
+  157 ms with a whole-check fallback to 30 ms with `resident incremental=1`. The content hash is still computed from
+  the complete page, so stale forms still fail their revision check.
+
+Remaining warm costs in the final runs were about 90-102 ms preparation, 149-150 ms compiler input/edit/emit combined,
+and 255-273 ms object compilation and linking. Publication took 1 ms. Thus removing watcher delay alone cannot reach
+50 ms. The next measured questions are library-tree validation on each edit, the approximately 100 ms resident IR
+emit, and why an edit still compiles base/data code and links a complete shared object. A replacement must preserve
+generation pinning, state migration, stale-form admission and old-code service after a failed edit. No sub-50-ms result
+is established here.
+
+A separate browser check kept the Todo tab open and observed its heading with `MutationObserver`. One unprofiled
+save reached HTTP in 828 ms and the browser in 834 ms; restoring the source restored the open page too. Its preparation
+phase was 399 ms on the shared host, so this is evidence of automatic browser propagation, not an idle-host median.
+
+Separately, `bin/giz profile run --repeat 3 --until listening -- env DATABASE_URL=:memory: PORT=0 bin/giz live
+examples/todo/app.ts` measured time to the first listening socket: 2920, 1328 and 1320 ms. These are `readyNs`, not the
+session's wall time, which includes the recorder's shutdown. Warm startup was about 1.32 s; a missing toolchain or
+library cache is a separate build cost.
+
 ## Builds of one edit
 
 - The unoptimized build is compiled in units, keyed by their sources and the interface of the
