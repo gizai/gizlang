@@ -936,7 +936,11 @@ declaration (`name`, `kind`, byte span, inferred `effects`, `doc`, `annotations`
 result), the source `hash` and `checked`, for scripts. A program that does not check still has an outline, for the
 editor; its `checked` is false, and `giz codec` refuses it.
 
-The outline also has checked `files`, `symbols`, `bindings` and `definitions`:
+The outline also has checked `files`, `symbols`, `bindings`, `calls` and `definitions`:
+
+- `calls` records a direct call's `caller` and `target` as indexes into `symbols`, and its file-relative `location`.
+  Targets and enclosing functions come from the checker's effect graph; generic instances name their source
+  templates. The list is empty for a program that did not check. Calls in toolchain library bodies are excluded.
 
 - `declarations`, hashes and transport byte spans keep their edit meaning.
 - Each symbol has a file-relative `location` and `name_location`; a function with a body has `body`, the place of its `{`.
