@@ -862,7 +862,8 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
   - the names and signatures (with inferred effects) of its functions;
   - the source text that they come from (the function of a closure, the template of an instance);
   - the signatures of the functions that they call;
-  - the shared interface: native declarations, types, interfaces and constants.
+  - the shared interface: native declarations, types, interfaces and constants. Enums retain their members and
+    values in the interface so clients can use both the type and its value namespace.
 - Thus a signature edit rebuilds the units of the function and of its callers. A body edit
   that changes inferred effects also rebuilds the units of its callers.
 - `giz live` lists the keys that it has compiled in a last source line. The compiler then

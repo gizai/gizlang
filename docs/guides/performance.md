@@ -40,7 +40,9 @@ giz profile start -- ./server --port 8080        # record a server that outlives
 giz profile start --paused -- ./server           # ... recording only from `attach` on
 giz profile attach latest                        # (and `pause`)
 giz profile stop latest                          # end the recording, then the program (--keep: not the program)
-giz profile status latest | list | gc
+giz profile status latest                        # recording state and every process
+giz profile list                                 # recorded sessions
+giz profile gc --days 7                          # collect old sessions
 ```
 
 A session is a private folder (mode 0700) under `$GIZLANG_PROFILE_DIR/ID`, by default `$GIZLANG_CACHE/profile/ID`:
@@ -54,6 +56,12 @@ so. Each new session first removes the sessions that ended 7 days ago and ends t
 
 A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
 GIZLANG_WORKERS=4 ./server`. Every Gizlang program reads it, so on `giz` it would fork `giz` itself.
+
+| Session command | Result |
+| --- | --- |
+| `status S` | Session state, whether its program lives, and each recorded process's end, samples and losses. |
+| `list` | Sessions, newest first, with their commands, runs and state. |
+| `gc [--days N]` | Remove ended sessions older than N days (7 by default) and end older recordings still running. |
 
 What a run records:
 
@@ -113,7 +121,7 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 
 ## Ask the profile
 
-`kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
+`resource S gpu --kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
 recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
 Its `staticCode` counts the instructions, global and shared memory operations, and workgroup barriers in all kept
 code, including the prologue and epilogue that a loop-only comparison misses. These are static counts, not executed
@@ -126,11 +134,11 @@ Source snapshots contain the code selected for compilation, including a `GIZLANG
 The SASS cache names its PTX content hash in a header; a changed PTX or a cache without that header is rebuilt
 before analysis.
 
-Every command but `report` prints one JSON envelope, and its exit code is 0 or that of its error (2 usage, 3
+Every command prints one JSON envelope (`--text` renders the same answer for a person), and its exit code is 0 or that of its error (2 usage, 3
 regression, 4 data, 5 not found, 6 unsupported, 7 the program failed):
 
 ```json
-{"schema":"gizlang.profile/1","command":"explain","ok":true,"session":"20261107-153012-ab12",
+{"schema":"gizlang.profile/2","command":"explain","ok":true,"session":"20261107-153012-ab12",
  "quality":{"complete":true,"processes":3,"ended":3,"coverage":97,"samples":2210,"events":18321,"lost":0,
             "overheadPpm":14000,"warnings":[]},
  "data":[...],"page":{"cursor":"100","more":true},"next":["giz profile critical-path 20261107-153012-ab12"]}
@@ -143,51 +151,49 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 
 | Command | Answers |
 | --- | --- |
-| `explain S [--target T]` | The causes, largest first. Each has what removing it saves at most (`costNs`, `lowNs`..`highNs`), how sure that is (measured, sampled, estimated), its evidence (record ids), a falsifiable hypothesis, the experiment that tests it, and the commands that look closer. |
+| `explain S [--target T]` | Rows of `{run, cause}`, largest cost first. Each cause has what removing it saves at most (`costNs`, `lowNs`..`highNs`), how sure that is (measured, sampled, estimated), its evidence (record ids), a falsifiable hypothesis, the experiment that tests it, and the commands that look closer. |
 | `critical-path S [--target T]` | The chain of work that set the target's end: each stretch's kind (cpu, queue: runnable but its thread ran other work, io, pool: waiting for a pool thread, dispatch, signal, sleep, gpu, blocked, spawn, unknown; inside a child: the path of its own recording when it is Gizlang, else child-cpu, child-queue and child-wait, measured from its scheduler counters at each 10 ms look, and child where no look covers it), its time, task, what it was and its records; the time of each kind; and over many targets (the runs of a repeated session, each its own target, or the spans of a route) their p50, p90, p95 and p99 and each kind's p50, p95 and p99 (`spread`). |
 | `query S [--kind K] [--where F=V] [--from MS] [--to MS] [--sort S]` | The records: runs, wakes, spawns, io, spans, kernels, waits, tcp, acks and the rest, filtered (`=`, `!=`, `>`, `<`, `>=`, `<=`, `~` holds) and paged. `--jsonl` gives a row a line. |
 | `top S [--measure cpu\|wall\|memory\|heap\|leak\|device] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). With `--focus F` it also lists who called F and what F called, each with its share (`--depth N`: every function within N calls under F, once a stack). `--per OPS` adds the cost of one operation: OPS is a count, `span:TEXT` or `mark:TEXT` (GizDB makes a span of each statement, so `--per span:SELECT` gives the CPU of one SELECT). `leak` ranks the code whose malloc blocks a process never freed before it ended. |
-| `flame S` | Folded stacks with their weight (`report S --flame` draws them as text). |
-| `io S` | Each kind of I/O operation (file read, fdatasync, ...; by the kernel's ring or the pool apart), the time pool operations waited for a pool thread, each process's bytes and the share the page cache served, and each device's busy share and queue. |
-| `net S` | Each socket operation, TLS handshake and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
-| `gpu S` | The kernels, graph replays and copies by name, the kernels and replays by the span that submitted them (`llm decode`, `llm prefill`, a request), the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most, the clock mapping's error, and each kernel's rates (`rates`: TOP/s and GB/s of the work its launches declared). |
-| `kernels S [--kernel TEXT] [--against S2] [--against-kernel TEXT2]` | Each GPU kernel the runs kept, by GPU time: launches, mean time, registers, spilled (local) bytes, workgroup memory, workgroups at once on a unit and the units, its code, and its hot loop (the most matrix instructions, then fused multiply-adds, then instructions) with its instructions by kind, its global loads a turn (`loads`) and the most of them in flight (`inFlight`: issued and not yet read, across the branch back too; one or two leave memory idle while each load waits); and what each `tune` measured, each choice's fastest run and the one taken. `--kernel` gives every loop of the matching kernels. `--against` compares the hot loop of a kernel of another session (or, with `--against-kernel`, another kernel) with this one's, by kind of instruction: what a code change did to the loop. On NVIDIA the loops are machine code (SASS): the PTX compiled by `ptxas -O3` for its target and read by `nvdisasm`, where a CUDA toolkit is on PATH, in `CUDA_HOME` or under `/usr/local/cuda*` on the host that reads the session (kept as `NAME-HASH.sass`). It is the driver's compiler; a toolkit of another version may schedule a little differently. Without a toolkit the loops are the PTX, which the driver still unrolls and schedules (`code` says which). |
-| `memory S` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, how long freed blocks lived by function, and the device buffers held at their most by stack. |
+| `flame S` | Folded stacks with their weight; `--text` prints a stack table. |
+| `resource S io` | Each kind of I/O operation (file read, fdatasync, ...; by the kernel's ring or the pool apart), the time pool operations waited for a pool thread, each process's bytes and the share the page cache served, and each device's busy share and queue. `children` groups child programs by run count, summed and overlapping wall ns, peak concurrency and longest invocation. |
+| `resource S net` | Each socket operation, TLS handshake and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
+| `resource S gpu` | The kernels, graph replays and copies by name, the kernels and replays by the span that submitted them (`llm decode`, `llm prefill`, a request), the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most, the clock mapping's error, and each kernel's rates (`rates`: TOP/s and GB/s of the work its launches declared). |
+| `resource S gpu --kernels [--kernel TEXT] [--against S2] [--against-kernel TEXT2]` | Each GPU kernel the runs kept, by GPU time: launches, mean time, registers, spilled (local) bytes, workgroup memory, workgroups at once on a unit and the units, its code, and its hot loop (the most matrix instructions, then fused multiply-adds, then instructions) with its instructions by kind, its global loads a turn (`loads`) and the most of them in flight (`inFlight`: issued and not yet read, across the branch back too; one or two leave memory idle while each load waits); and what each `tune` measured, each choice's fastest run and the one taken. `--kernel` gives every loop of the matching kernels. `--against` compares the hot loop of a kernel of another session (or, with `--against-kernel`, another kernel) with this one's, by kind of instruction: what a code change did to the loop. On NVIDIA the loops are machine code (SASS): the PTX compiled by `ptxas -O3` for its target and read by `nvdisasm`, where a CUDA toolkit is on PATH, in `CUDA_HOME` or under `/usr/local/cuda*` on the host that reads the session (kept as `NAME-HASH.sass`). It is the driver's compiler; a toolkit of another version may schedule a little differently. Without a toolkit the loops are the PTX, which the driver still unrolls and schedules (`code` says which). |
+| `resource S memory` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, how long freed blocks lived by function, and the device buffers held at their most by stack. |
 | `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O, file and network operations in flight, GPU busy, the largest resident reading and the hottest function. `resident` is absent when that slice has no memory reading. GPU busy is wall time covered by at least one recorded device interval, with overlapping streams counted once. File/network counts include work without a named span; they describe concurrent operations, not device utilization. The next-page command preserves the bucket, run and time filters. |
 | `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, each side's median, p95 and p99, the runs far from the rest (beyond 3.5 median absolute deviations, with the command that reads them), and each function's change. `--phase`, `--from`, `--to` and span `--target` select the same time windows as other views, for both `compare` and `regress`; wall time is their union, excluding gaps and counting overlaps once. Cold-cache and other-process evidence still describes the whole recording. A run is cold by its evidence, never by its place: most of its reads came from a device (`/proc/self/io`), or it is a first run beyond 3.5 median absolute deviations of the others; cold runs are compared apart, each with its reason (`coldBefore`, `coldAfter`). Each run records the machine around it (load, CPUs, clock, governor, the CPU the machine was busy), and a run during which other processes used more than half a CPU is named (`disturbedBefore`, `disturbedAfter`). With one run a side, the interval is the sampling noise alone, and says so. |
 | `regress BASE NEW --fail-if PCT` | Exit 3 when the measure grew by more than PCT percent with its whole interval: a check for a script or CI. |
 | `export S --format chrome\|pprof\|otlp\|folded\|jsonl [--redact] [--out FILE]` | A Chrome trace (Perfetto opens it: tasks, I/O, spans and GPU streams on their tracks), a gzipped pprof profile of the samples (`go tool pprof`, and every tool that reads pprof; `--measure` picks its value), OpenTelemetry traces as OTLP JSON (the spans, I/O, children and GPU work, under the trace of the root span), folded stacks, or the records as JSON lines. `--redact` leaves out every text; `--out -` writes the file to standard output and the envelope to standard error. |
-| `report S [VIEW]` | The text views for a person (below). |
+| `phases S` | Each phase's process, start and wall ns, CPU and wait microseconds, faulted bytes and resident bytes at its start and most. A missing resident reading is absent. |
 
 A target (`--target`) is `process:N` (a process's whole run; process 0 by default), `span:TEXT` (every span whose name
 holds TEXT: each HTTP request of a route, each statement), or a span's record id. A span target narrows every view
 to the time of those spans in their process: `top S --target "span:db select SELECT sum"` is the CPU of those GizDB
 statements, with no times copied by hand. `--run N` reads run N of a
-session alone (1 is the cold run). Every row of a group (`io`, `net`, `gpu`) has its count, total, p50, p95, p99, the
+session alone (1 is the first run; coldness comes from evidence). An invalid run is a usage error. Every row of a resource group has its count, total, p50, p95, p99, the
 longest, the bytes, the most in flight at once and the ids of its slowest records, for `query`.
 
 The loop of an agent: `run` or `start`, `explain`, read the first cause's evidence with `query` and `critical-path`,
 change the code as its experiment says, `run` again, then `compare` the two sessions.
 
-### Text views
+### Text and selection
 
-`giz profile report S` prints, for a person, the quality lines, the largest bottlenecks, then the functions by CPU and
-the waits by what they waited for. Its views:
+Append `--text` to the view you need: `explain S --text`, `top S --measure wall --text`,
+`resource S memory --text`, `timeline S --bucket 20 --text`, or `phases S --text`. Text renders the
+same envelope: data, units, quality, warnings, evidence and next commands. It does no analysis of its own.
+`--text` cannot combine with `--jsonl` or `--out -`, which are streaming formats.
 
-| Option | Shows |
-| --- | --- |
-| `--wall` | The functions by wall time: each wait is a sample of its wall time ("wait: lock" on its stack). |
-| `--timeline MS` | Busy threads by MS of wall time, where most samples stopped, and who waited. |
-| `--phases` | Each phase: its start, wall ms, CPU ms, wait ms, the MB its threads faulted in, and its resident MB. |
-| `--memory` | Resident MB over time with the phases, the owners at the most, then the functions that faulted the memory in. |
-| `--faults` | The functions by the MB they faulted in. |
-| `--heap` | The functions by the malloc MB they held when the process held the most. |
-| `--leak` | The functions by the malloc MB that a process never freed before it ended. |
-| `--device` | The functions by the device MB of the `gizhw/gpu` buffers they held when the process held the most: what to cut so that a larger request fits the card. |
-| `--flame` | A text flame graph, outermost first, each callee under its caller with its share (`--least PERMILLE` leaves out smaller frames; 5 by default). |
-| `--focus NAME` | Only the stacks that hold a function whose name contains NAME, with its callers and callees. |
-| `--phase NAME` | Only the phases named NAME. It combines with every view, and with `top`. |
-| `--from MS`, `--to MS` | Only the part from MS to MS after the first record, as `query` takes them. They combine with `--phase` and with every view, `top`, `gpu`, `explain`, `critical-path`, `timeline` and `export`. Critical-path targets stay within the selected windows; repeated phases retain separate windows and each window's last task. |
+`--phase NAME`, `--target T`, `--from MS` and `--to MS` select the data before a view computes its answer.
+Time is relative to the recording's first record. Use `--run N` to inspect a particular run; views sum the
+selected recordings by default. The causal commands analyze each run separately: `critical-path` reports a
+latency distribution and `explain` labels every cause with its run. Their quality covers all selected runs.
+A repeated phase keeps separate windows, each ending at its own last task. A wait or event crossing a window
+counts by its part inside it. Unknown flags, phases, targets, sort orders and run numbers fail explicitly.
+
+GPU timing and code share one entry: `resource S gpu` for recorded work, `resource S gpu --kernels`
+for kept code and tuning, then `--kernel TEXT` or `--against S2` to inspect or compare kernels.
+Code inspection covers the selected runs' kept kernels; phase and time filters apply to recorded work only.
 
 ## Spans
 
@@ -234,7 +240,7 @@ export function main(sys: System): i64 {
 }
 ```
 
-`giz profile report S --phases` then gives each phase its time and memory, and `--phase report` restricts `top` and
+`giz profile phases S` then gives each phase its time and memory, and `--phase report` restricts `top` and
 every view to it. A wait, a child or an event that crosses a phase's start or end counts in it by the part inside it.
 A phase name that no process marked is an error, with the names that were marked. The GizBrowser command line marks
 `load`, `render`, `draw` and `repaint` (the late pictures).
@@ -243,9 +249,9 @@ A phase name that no process marked is an error, with the names that were marked
 
 Three questions, three answers:
 
-- **How much, and when?** `report S --memory` shows the resident MB over time and the most. Outside a profile, `sys.usage()`
+- **How much, and when?** `timeline S` shows resident bytes over time; `resource S memory` shows each process's peak and end. Outside a profile, `sys.usage()`
   gives a process's resident and peak bytes.
-- **Who holds it?** `--memory` lists the owners when the process was most resident, by proportional resident bytes:
+- **Who holds it?** `resource S memory` lists the owners when the process was most resident, by proportional resident bytes:
 
   | Owner | What it is |
   | --- | --- |
@@ -258,12 +264,29 @@ Three questions, three answers:
 
   `Memory.census(top)` (`gizlang/memory`) splits the runtime's part further: its heap objects by type and its blocks by
   size class. A fault at the memory limit prints it.
-- **Who made it grow?** `report S --faults`, and the end of `--memory`, rank the functions by the memory they touched first.
+- **Who made it grow?** `top S --measure memory` ranks the functions by the memory they touched first.
 - **Who holds the `malloc` part?** `top S --measure heap` ranks the code that asked for the blocks held at the most.
 
 To find a program's real working set, lower its limit until it fails: `GIZLANG_MEMORY_LIMIT=150000000 PROGRAM`. Under a
 limit, the allocator gives back what it keeps before it refuses. A run that passes at a limit far below its usual peak
 held memory that it did not need.
+
+## Instrumentation API
+
+`gizlang/profile` exposes the whole instrumentation surface:
+
+| API | Purpose |
+| --- | --- |
+| `recording()`, `kernels()` | Whether recording is active, and whether individual GPU graph kernels must be timed. |
+| `now()`, `newId()`, `current()` | Monotonic ns, a process-local event id (0 when off), and the running task's span id. |
+| `phase(name)`, `label(at, size, name)` | Name a phase or a mapped memory range. Memory labels require Linux named anonymous mappings. |
+| `begin(name)`, `join(name, parent)` | Start a span, locally or under another process's 16-hex-digit span id. |
+| `Span.end()`, `Span.finish(bytes, status, resource)` | End a span and restore its parent; optionally record its result. End nested spans in reverse order. |
+| `mark(name)`, `counter(name, value)` | Record an instant or a named integer measurement. |
+| `traceSpan()`, `traceId()` | The running span's 16 hex digits (empty without one) and this process's 32-hex-digit trace id. |
+| `guest(vm, links, depth, room, exits, callee, info, kind, doubles)` | Install a VM stack layout for the calling thread's samples; return the previous VM address. Pass 0 to clear it. |
+| `guestName(info, name)`, `guestCode(at, size, name)` | Name a guest function's metadata and its compiled code range. |
+| `event(kind, start, end, span, parent, resource, bytes, status, a, b, text)` | Emit a wire event for an integration such as GPU work. Use the exported event constants; do not copy wire numbers. |
 
 ## Measure a change
 
@@ -336,7 +359,12 @@ Most past gains came from a few habits. The mechanisms are documented in
 - NUMA placement is the pages on each node, not which node each thread ran on. Memory bandwidth is not measured: it
   needs the uncore counters of perf.
 - Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
-  (a C library lock) is the 10 ms wchan estimate.- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
+  (a C library lock) is the 10 ms wchan estimate.
+- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
-The recorder is `runtime/profile.giz`. The format and its reader are `tools/perf/format.giz`, the sessions
-`tools/perf/session.giz` and the causal analysis `tools/perf/analysis.giz`: a tool of your own can import them.
+The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes have one declaration,
+`sdk/core/profile-format.giz`, shared by the recorder, C hooks, SDK and reader.
+`tools/perf/format.giz` decodes it; `metrics.giz` owns selection and sample measurements; `analysis.giz`
+owns causal diagnosis and resource views; `session.giz` owns recording lifecycle and envelopes.
+`display.giz` renders answers without reading a recording. Source lines use the host's `addr2line`;
+symbol names use `nm`. `capabilities` reports these dependencies.
