@@ -224,6 +224,8 @@ Verification:
 ### Live code swap
 
 - One publication shows the complete function table.
+- Units register all current definitions, including cached ones. A new table does not inherit deleted definitions.
+  An old caller uses its own definition when the pinned table has no matching ABI, while keeping that table's call scope.
 - Named dispatch and indirect callable invocation pin one table for their execution boundary.
 - The scheduler saves the table across suspension, and gives it to spawned tasks and threads.
 - Pure parallel workers inherit it without a World and without a change to their allocation budget.
@@ -231,9 +233,10 @@ Verification:
 - `Live.generation()` reads the newest publication. A page stamps it (`data-generation`), and a development page that is older than the one the host announces fetches itself again.
 - The live builder compares each source's identity, size and modification and change times, including missing sources and source directories. Deletion, atomic replacement, preserved modification times and new routes therefore invalidate the build. Each host owns its build diagnostics. On Linux it holds its CLI executable open, so a tool rebuild can unlink that path without disabling edits.
   It checks source identity before waiting for an event, including after watch setup and each build, so an edit in those gaps is observed.
-- Dispatch tables are reclaimed when no activation holds them. Executable modules belong to the process World,
-  because closures, constants and layouts can outlive the table that first published them. They close after the World,
-  including its tasks and state. A long live session retains its published modules until then.
+- Dispatch tables are reclaimed when no activation holds them. Each table leases its generation's module.
+  The loader closes a module when its lease count is zero. Constants,
+  callable boxes, heap descriptors and asynchronous records hold leases through their existing ownership lifetimes.
+  The original entry holds its module until its World closes, even when request scopes use newer tables.
 - The builder waits in one `poll` with no timeout: inotify on the source folders, and a pidfd each for the host, its parent and the optimizer. Only Windows, and a system without inotify or pidfd, wakes on a timer.
 - One `live-worker` CLI builds every generation of a host: it keeps its environment, its found library units and its resident compiler's connection between edits. The host does not watch the toolchain libraries (`web/`, `db/`, ...): an edit of one takes a new host. A request is one line on its standard input, its answer one line on descriptor 3; what it prints goes to the build's log. The builder watches its pidfd too, because a compiler it started holds the socket open. A worker that ends during a build is started again once for the same edit, and the log says how it ended.
 - `Live.changed(seen, ms)` parks a task until the host's revision is not `seen`. Each publication and each rejected edit change it. A development page's channel answers its `giz:dev` topic with it (`web/app.giz` `development`), so an edit reaches the page at once, and an open page costs nothing between edits.

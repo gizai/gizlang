@@ -694,6 +694,7 @@ static void forget(Gizlang_Scheduler *scheduler, Gizlang_Task *child) {
     /* A task that never ran still holds its pin (and a parked one its table). */
     gizlang_live_unpin(child->live_base);
     if (child->live_parked) gizlang_live_unpin(child->live_generation);
+    gizlang_value_code_release(child->closure_layout);
     free(child);
 }
 static void forget_children(Gizlang_Scheduler *scheduler, Gizlang_Task *parent) {
@@ -855,6 +856,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
     task->memory_scope = gizlang_memory_scope;
     task->result_layout = result; task->closure_layout = closure; task->closure_offset = closure_offset;
+    gizlang_value_code_retain(closure);
     if (closure && scheduler->heap)
         gizlang_heap_hold(scheduler->heap, &task->closure_hold, closure, (char *)task->box + closure_offset);
     task->slot = scheduler->free_count ? scheduler->free_slots[--scheduler->free_count] : scheduler->next_id++ - 1;
@@ -1072,6 +1074,7 @@ typedef struct Thread {
     int64_t id;
     Gizlang_ThreadRun run; Gizlang_TaskDrop drop; void *box;
     void *live_generation;
+    const Gizlang_ValueLayout *code_layout;
     const Gizlang_ValueLayout *result_layout;
     const char *key; int64_t key_length;
     const char *site;          /* where its closure is (gizlang_task_spawn's SITE) */
@@ -1189,6 +1192,7 @@ static void thread_at_end(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
     if (thread->report) { fflush(stdout); fputs(thread->report, stderr); free(thread->report); }
     if (!thread->taken) thread->drop(context, thread->box, thread->ran == 2 ? GIZLANG_TASK_DROP_RESULT : thread->ran == 1 ? GIZLANG_TASK_DROP_EMPTY : GIZLANG_TASK_DROP_CLOSURE);
     for (Thread **link = &threads; *link; link = &(*link)->next) if (*link == thread) { *link = thread->next; break; }
+    gizlang_value_code_release(thread->code_layout);
     gizlang_live_unpin(thread->live_generation); free(thread->box); free(thread);
 }
 /* A consumed thread no longer belongs to its spawner's end. Keep its box until the next task call, as for Task.take. */
@@ -1226,6 +1230,7 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
     if (gizlang_services_signal_open(scheduler->world, 0, thread_ended, thread, &thread->signal)) {
         gizlang_live_unpin(thread->live_generation); free(box); free(thread); return GIZLANG_FAULT_MEMORY;   /* the caller drops its closure */
     }
+    thread->code_layout = closure_layout; gizlang_value_code_retain(closure_layout);
     thread->id = atomic_fetch_add(&thread_ids, 1) + 1;
     if (gizlang_profile_on) {
         gizlang_profile_task = profile_of(scheduler->current);
@@ -1477,6 +1482,7 @@ static void retire_channel(Gizlang_Context *context, Channel *channel) {
     /* A reused slot starts a new cell: its version counts that cell's stores only (Cell.version, Cell.wait). */
     free(channel->items); channel->items = NULL; channel->count = channel->reserved = 0; channel->version = 0;
     free(channel->holds); channel->holds = NULL;
+    gizlang_value_code_release(channel->managed); channel->managed = NULL;
     channel->closed_ends &= ~(1ull << (channel->generation & 63)); channel->live = 0; channel->generation++; channel->waiters = NULL;
 }
 /* Puts a retired CHANNEL's slot on its table's free list. */
@@ -1553,6 +1559,7 @@ int32_t gizlang_channel_create(Gizlang_Context *context, int64_t capacity, const
     channel->key = key; channel->key_length = key_length; channel->size = item; channel->capacity = (uint64_t)capacity;
     channel->head = channel->count = channel->reserved = 0; channel->waiters = NULL;
     channel->items = items; channel->drop = drop; channel->mark = crossing ? mark : NULL; channel->holds = holds; channel->managed = managed;
+    gizlang_value_code_retain(managed);
     channel->defer.run = release_channel; gizlang_task_defer(context, &channel->defer);
     if (!own_tag) own_tag = gizlang_thread_tag();
     uint64_t minted = crossing ? 0 : own_tag;
