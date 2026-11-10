@@ -91,6 +91,8 @@ The compiler provides ambient variables in route files and action functions:
 - Directives are attributes, in `.giz` markup too ([LANGUAGE](language.md#directives)): `if={c}`, `else-if={c}`, `else`,
   `each={x of xs}` or `each={x, i of xs}` with `key={k}` (not written),
   `class:name={c}`. On one element `each` runs first and `if` runs for each item.
+  A keyed iteration whose body is one element gives that element its DOM identity during live updates, including
+  iterations over computed arrays. Changing the key replaces the element and its local input state.
 - `<template>` groups without an element: `<template if={c}>`, `<template match={v}><template case={Pattern(x)}>…`,
   `<template const={x = expr}/>`, `<template html={expr}/>`, and `<template fn="name(a: T)" export>…</template>` (a function of the file).
 - A capital name is a component: `<Card title="x">…</Card>`. `<slot/>` is the children. A child with `slot="title"` (`<h2 slot="title">…</h2>`) is the content of `<slot name="title"/>` in the component, and `<slot/>` then holds the rest. A component needs no `import`: `Card.ghtml` is found in the folder
