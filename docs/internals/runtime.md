@@ -29,7 +29,7 @@ runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
 | `census.c` | Allocation-free memory census formatting, including the report after a memory-limit fault. Its fixed arrays and C callback sink work in the native and Wasm runtime. |
 | `io.c` | The only event loop, on pinned libuv 1.53.1 (commit `eb497c58`). Timers, files, TCP connect, listen and accept, DNS, cancellation tokens. |
 | `fs.c` | Files scoped by capability: attenuating grants, directory-relative opens that do not follow links, file size and time, directory creation, remove and list. |
-| `text.c` | Console output (with the console grant of the call). |
+| `text.c` | Console output (with the console grant of the call) and the shared checked C-string boundary. Native byte and f32 copies use `text.giz`, with one width-aware count check and the existing buffer allocator. |
 | `base64.c` | Base64. It is freestanding: the native and the Wasm runtime both link it. Refer to [Base64 in C](#base64-in-c). |
 | `isolate.c` | A process spawned `isolated` confines itself at start: namespaces, its folder as root, no capabilities, seccomp, no new machine code. |
 | `machine.c` | `gizlang/machine`, the one owner of the host's CPU facts: the instruction-set features, capped at the `cpu.giz` level (no AVX-512 under `GIZLANG_CPU=v3`), the CPUs of the process's affinity, each cache instance and the CPUs that share it, and the memory nodes. It reads them once a process (sysfs on Linux, sysctl on macOS). |

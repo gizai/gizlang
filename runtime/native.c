@@ -106,13 +106,13 @@ void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *)
     return NULL;
 }
 typedef uint64_t W;
-/* FUNCTION called with the little-endian words of ARGUMENTS (at most 16);
+/* FUNCTION called with the little-endian words of ARGUMENTS (at most 20);
  * its integer result, or 0 for a void function. Status 3 for more words. */
 int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t function, int64_t address, int64_t length) {
     (void)ctx;
-    if (!function || length % 8 || length / 8 > NATIVE_ARGUMENTS) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (!function || length < 0 || length % 8 || length / 8 > NATIVE_ARGUMENTS || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
     W a[NATIVE_ARGUMENTS] = {0};
-    memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
+    if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
     void *f = (void *)(uintptr_t)function;
     /* Extra words are ignored by a callee taking fewer, so every call passes 20. */
     return (int64_t)((W(*)(W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W))f)(
@@ -124,10 +124,10 @@ int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t funct
  * -ENOSYS off Linux. Status 3 for more words. */
 int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t number, int64_t address, int64_t length) {
     (void)ctx;
-    if (length % 8 || length / 8 > 6) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (length < 0 || length % 8 || length / 8 > 6 || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
 #if defined(__linux__)
     W a[6] = {0};
-    memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
+    if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
     long result = syscall((long)number, (long)a[0], (long)a[1], (long)a[2], (long)a[3], (long)a[4], (long)a[5]);
     return result < 0 ? -(int64_t)errno : result;
 #else
@@ -152,28 +152,6 @@ int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t addre
 #else
     free((void *)(uintptr_t)address);
 #endif
-    return 0;
-}
-/* LENGTH bytes at ADDRESS as a new bytes value. */
-void gizlang_native_read(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length, Gizlang_OwnedSlice *out) {
-    out->address = 0; out->length = 0;
-    if (length < 0 || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return; }
-    if (!length) return;
-    void *data = gizlang_buffer_allocate(ctx, (uint64_t)length);
-    if (!data) { *status = GIZLANG_FAULT_MEMORY; return; }
-    memcpy(data, (const void *)(uintptr_t)address, (size_t)length);
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, length};
-}
-int64_t gizlang_native_write(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t address, int64_t length) {
-    (void)ctx;
-    if (length < 0 || (length && (!target || !address))) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
-    if (length) memcpy((void *)(uintptr_t)target, (const void *)(uintptr_t)address, (size_t)length);
-    return 0;
-}
-int64_t gizlang_native_copy(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t source, int64_t length) {
-    (void)ctx;
-    if (length < 0 || (length && (!target || !source))) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
-    if (length) memmove((void *)(uintptr_t)target, (const void *)(uintptr_t)source, (size_t)length);
     return 0;
 }
 /* Writes the cache lines of LENGTH bytes at ADDRESS back to memory and drops them, for a device that does not snoop the
@@ -281,25 +259,6 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
     while (ordered) { Released *next = ordered->next; words[i++] = ordered->release; words[i++] = ordered->a; words[i++] = ordered->b; free(ordered); ordered = next; }
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)words, count * 24};
 }
-/* The f32 items of DATA (a Vec<f32>: address, count) copied to TARGET, and
- * COUNT f32 items at ADDRESS as a new Vec<f32>: a device buffer's contents
- * moved without a bytes value between. */
-int64_t gizlang_native_write_f32(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t address, int64_t count) {
-    (void)ctx;
-    if (count < 0 || count > INT64_MAX / 4 || (count && (!target || !address))) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
-    if (count) memcpy((void *)(uintptr_t)target, (const void *)(uintptr_t)address, (size_t)count * 4);
-    return 0;
-}
-void gizlang_native_read_f32(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t count, Gizlang_OwnedSlice *out) {
-    out->address = 0; out->length = 0;
-    if (count < 0 || count > INT64_MAX / 4 || (count && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return; }
-    if (!count) return;
-    void *data = gizlang_buffer_allocate(ctx, (uint64_t)count * 4);
-    if (!data) { *status = GIZLANG_FAULT_MEMORY; return; }
-    memcpy(data, (const void *)(uintptr_t)address, (size_t)count * 4);
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, count};
-}
-
 /* C callbacks for a library that calls back on the caller's thread (NVDEC's
  * parser, a window's procedure): a fixed pool of functions of up to four integer
  * words, int f(void *user, void *arg) for most. A slot
