@@ -1481,7 +1481,8 @@ export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i6
   are what may change the trace, never a captured value. It returns the tensors written, in the order of `write`.
   All tensors of a launch are on the host or on one GPU; `runAt` takes raw GPU arrays.
 - `Program`: `id(axis)`, `count(axis)`, `int(n)`, `k(x)`, `zeros(shape)`, `full(shape, x)`, `iota(shape, axis)`,
-  `read(index, block)`, `write(index, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`, `warps(n)`.
+  `read(index, block)`, `write(index, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`. `kernel(body, schedule)` takes a `Schedule`
+  (`warps` 1 to 16, `stages` 1 to 4, 0 to let the compiler choose): how it runs, never what it computes.
 - `Tile`: a 1-d or 2-d block whose sizes are powers of two (at most 65536 elements); a 1-d tile is the row [1, C].
   It computes in F32 and keeps the storage type of its values (`dtype`). `add sub mul div maximum minimum` broadcast
   as numpy does; `lt le gt ge eq ne` give masks for `select`, `and`, `or`, `not`; `neg abs exp log sqrt rsqrt
@@ -1492,7 +1493,7 @@ export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i6
 - `Index`: `add sub mul div rem minimum maximum` and `k(n)`; `value()` is the index as a [1, 1] tile.
 - `dot` of F16 or BF16 operands of one type runs on matrix cores where `hasMma`; `acc.add(a.dot(b))` accumulates
   there. Other operands use an exact F32 FMA product.
-- `tune(configs, grid, body)` keeps the fastest configuration per GPU and tensor shapes. `source(grid, storage,
+- `TileKernel.tune(grid, tensors, args, schedules)` keeps the fastest schedule per GPU and shape class. `source(grid, storage,
   kind, arch, warps, body)` returns the PTX or AMDGPU LLVM a launch would run, with no GPU.
 - The CPU gives a GPU's bits: reductions are the same pairwise tree, and an F32 `dot` the same FMA chain in k order
   (matrix-core products excepted).
