@@ -36,7 +36,7 @@ fails with fault 11 on the thread that asks (the table below).
 | A type's walks | `Gizlang_HeapType` `retain`, `drop`, `trace` (compiler, may be null) | The heap calls the type's own walk when it is set, else it walks the layout. |
 | Ownership across tasks | `runtime/task.c` | Tasks of one World share its heap. A suspended task's frames are parked, and still roots. |
 | Ownership across threads | `gizlang_value_transfer`, crossing channels, `Task.cell`, `Task.thread` | A value crosses only with no Ref in it. Its buffers are marked shared. Each thread has its own World and heap. |
-| Live swap | `runtime/state.c` | A named state binding is a hold. A new type migrates field by field, matched by key. |
+| Live swap | `runtime/state.giz` | A named state binding is a hold. A new type migrates field by field, matched by key. |
 | External resources | `runtime/resources.giz` | One handle table of files, sockets and processes. Its resource and borrow arrays grow with used slots, up to the configured limits. A handle has a generation and an owner World. Release is explicit. A World with open resources refuses teardown. Heap objects have no finalizers. |
 | Objects of a guest language (JS, Python) | The VM's own generational collector (`vm/heap.giz`) | [VM](vm.md). |
 

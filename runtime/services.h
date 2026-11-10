@@ -72,11 +72,11 @@ Gizlang_Heap *gizlang_world_services_heap(Gizlang_WorldServices *);
 /* Resolve only a currently bound native call context; NULL is an unbound or
  * wrong-thread context. Does not retain storage beyond the caller's activation. */
 Gizlang_WorldServices *gizlang_services_context(Gizlang_Context *);
-/* The heap of the World CONTEXT is the active call of, or NULL: what refs.c
+/* The heap of the World CONTEXT is the active call of, or NULL: what heap.giz
  * reaches. services.c defines it natively and wasm.c on Wasm. */
 Gizlang_Heap *gizlang_services_heap(Gizlang_Context *);
 /* The census (Memory.census) of the context's World, TOP rows a part, through SINK, from static storage: what a
- * memory-limit fault report prints after its stack, when the heap ran out (refs.c). One caller at a time. */
+ * memory-limit fault report prints after its stack, when the heap ran out (census.c). One caller at a time. */
 void gizlang_memory_census_fault(Gizlang_Context *,int64_t top,int (*sink)(void *user,const char *bytes,size_t n),void *user);
 /* Memory operations bind through that exact context, not a per-language heap.
  * Every operation checks the object's exact schema (Gizlang_HeapType).

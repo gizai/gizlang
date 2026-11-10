@@ -5,8 +5,7 @@
  * memory and the console (bare.h): Wasm (wasm.c). It keeps the native ABI (64-bit pointers, the context's word
  * offsets), so the same IR compiles for native and Wasm. Single threaded: blocks come from the runtime's allocator
  * (memory.giz) over the host's memory, and tasks, threads and I/O are not provided yet. Shared with
- * the native runtime: the runtime package, and Refs over one World's heap (refs.c, heap.c,
- * resources.c, value_layout.c), which build against the headers of runtime/libc. */
+ * the native runtime: the runtime package's heap, resources and value modules, plus the fault census in census.c. */
 #include "bare.h"
 #include "process.h"
 #include "services.h"
@@ -34,34 +33,6 @@ void *memchr(const void *s, int c, size_t n) {
     for (; n; n--, p++) if (*p == (unsigned char)c) return (void *)p;
     return 0;
 }
-void *memmem(const void *haystack, size_t length, const void *needle, size_t needle_length) {
-    const unsigned char *h = haystack;
-    if (!needle_length) return (void *)h;
-    for (size_t i = 0; i + needle_length <= length; i++) if (!memcmp(h + i, needle, needle_length)) return (void *)(h + i);
-    return 0;
-}
-static void swap(unsigned char *x, unsigned char *y, size_t size) {
-    for (size_t i = 0; i < size; i++) { unsigned char c = x[i]; x[i] = y[i]; y[i] = c; }
-}
-static void sift(unsigned char *a, size_t root, size_t end, size_t size, int (*compare)(const void *, const void *)) {
-    for (;;) {
-        size_t child = 2 * root + 1;
-        if (child >= end) return;
-        if (child + 1 < end && compare(a + child * size, a + (child + 1) * size) < 0) child++;
-        if (compare(a + root * size, a + child * size) >= 0) return;
-        swap(a + root * size, a + child * size, size);
-        root = child;
-    }
-}
-/* A heapsort: equal keys may come out in another order than the native qsort gives them; the census sorts by one key. */
-void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *)) {
-    unsigned char *a = base;
-    for (size_t root = count / 2; root-- > 0;) sift(a, root, count, size, compare);
-    for (size_t end = count; end > 1; end--) {
-        swap(a, a + (end - 1) * size, size);
-        sift(a, 0, end - 1, size, compare);
-    }
-}
 /* 128-bit products (i64 overflow checks, mul_high), from 32-bit halves so the
  * compiler does not call this again. */
 typedef unsigned __int128 u128;
@@ -76,7 +47,7 @@ u128 __multi3(u128 a, u128 b) {
     return ((u128)high << 64) | low;
 }
 
-/* The C library's allocation for the heap (heap.c, resources.c): a block of the runtime's allocator (memory.giz)
+/* The C library's allocation for the heap and resources: a block of the runtime's allocator (memory.giz)
  * with its size in a 16-byte header, keeping 16-byte alignment. */
 enum { HEADER = 16 };
 void *malloc(size_t size) {
@@ -133,7 +104,7 @@ static void fault(int32_t status) {
 }
 /* The one World and the context code runs in: a process main opens and
  * closes it; host calls (gizlang_call) open it once and keep it, so state
- * bound by name (gizlang/live, state.c) lives from one call to the next. */
+ * bound by name (gizlang/live, state.giz) lives from one call to the next. */
 static Gizlang_Resources *resources;
 static Gizlang_Heap *world_heap;
 Gizlang_Context gizlang_bare_context, *gizlang_bare_running;
@@ -148,7 +119,7 @@ int32_t gizlang_bare_open(void) {
     gizlang_bare_context.grants = GIZLANG_GRANT_CONSOLE; gizlang_bare_context.memory_remaining = gizlang_memory_limit();
     return 0;
 }
-/* Closing: named state is released (state.c), then a World still holding
+/* Closing: named state is released (state.giz), then a World still holding
  * anything is busy, a fault as process.c reports it. */
 static int32_t close_world(void) {
     gizlang_live_release(world_heap);

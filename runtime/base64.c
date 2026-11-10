@@ -10,7 +10,7 @@
  * 24 bytes to 32 characters per step with AVX2 when the CPU has it
  * (W. Muła and D. Lemire, "Faster Base64 Encoding and Decoding Using AVX2
  * Instructions", 2018; the decoder's lookup tables are aklomp/base64's), else
- * a table per byte. A SIMD codec is a primitive: Gizlang has no vector types.
+ * a table per byte.
  * Decoding rejects any other character, a length not a multiple of four and
  * padding anywhere but the last one or two characters; bits left over by
  * padding are not checked (as JavaScript's atob). */
