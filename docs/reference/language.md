@@ -664,8 +664,9 @@ function describe(n: i64): string {
   `() => f()` for a Result argument, Task.Reply between tasks.
 - Three forms on a throwing call do not warn, as `??` is a form on an Option: `f().valueOr(x)` is the value or x,
   `f().mapErr(g)` throws `g(e)` for a failure e, and `f()!` is the value or a fault. Each is written on the call itself.
-- In a function that throws, `x.dispose()` or `x.close()` after a statement whose call can throw warns (W_CLEANUP_SKIPPED):
-  a throw skips it. Write `using x = ...`, or the cleanup in a `finally`.
+- In a function that throws, `x.dispose()`, `x.close()` or `Task.close(x)` after a statement whose call can throw warns
+  (W_CLEANUP_SKIPPED): a throw skips it. Write `using x = ...`, or the cleanup in a `finally`. So does `Memory.store(b, v)`
+  of a `v` from `Memory.load(b)` or `Memory.take(b)` (W_STOREBACK_SKIPPED): store it in a `finally`.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
@@ -2172,7 +2173,7 @@ to this table.
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
-| `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second is a `dispose()` or `close()`, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
+| `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
 
 
 ### Run-time faults
