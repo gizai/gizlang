@@ -373,7 +373,7 @@ The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes h
 `tools/perf/format.giz` decodes it; `metrics.giz` owns selection and sample measurements; `analysis.giz`
 owns causal diagnosis and resource views; `session.giz` owns recording lifecycle and envelopes.
 `display.giz` renders answers without reading a recording. Source lines use the host's `addr2line`;
-symbol names use `nm`. `capabilities` reports these dependencies.
+symbol names use `nm`. `capabilities` reports whether source-line resolution through `addr2line` is available.
 Release packaging follows the reader's imports and preserves their relative paths under
 `share/gizlang/profile`, including the CLI command table. The packed reader runs without checkout sources.
 `export --redact` replaces recorded stack names with stable anonymous names in folded and pprof exports;
