@@ -474,8 +474,9 @@ Each `case` covers one kind, one time. A `switch` that covers every kind needs n
 - A function type can declare `throws`: `(q: Q) => R throws E`, or `=> void throws E`. A call through such a value
   propagates its error, as a call of a function that declares `: R throws E` does. Its value is the same as one of
   `(q: Q) => Result<R, E>`, so each goes where the other is expected. An arrow with no result type where a throwing
-  type is expected throws too: `return v` gives ok(v). Where that type is a generic one (`make: () => T throws E`), a
-  parameterless arrow whose body is one `return v` (or `return try v`) takes v's type for T. A `throw` in an arrow returns the error only when the arrow
+  type is expected throws too: `return v` gives ok(v). Where that type is a generic one (`work: (c: C) => T throws E`),
+  an arrow whose body is one `return v` (or `return try v`) takes v's type for T once its parameters have theirs, and
+  takes E from the argument that fixes it (`with(n, (c) => c.id * 10, toMine)`). A `throw` in an arrow returns the error only when the arrow
   declares `throws`: `(q): R throws E => { ... }`.
 - A function type that returns a function type can be grouped, as in TypeScript: `(a: A) => ((b: B) => R) effects
   {fail}`. A row after the group is the row of the outer function type. Without the group it is the row of the inner one.
