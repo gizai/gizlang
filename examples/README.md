@@ -1,6 +1,7 @@
 # Examples
 
-One concept, one example. Each recipe runs alone and uses only public modules. Its header comment says the goal, what
+One concept, one example. Each recipe runs alone and uses only public modules. Each shows the way we recommend today: a land that
+changes how a thing is best written changes its recipe too. Its header comment says the goal, what
 to read first, the command, what it needs and what to read next; its `// expect:` lines are its exact output.
 `giz test` runs each recipe and compares its output with those lines, and `tests/examples` checks that every example
 builds with no warning. Run the commands from the root of a checkout.
