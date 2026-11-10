@@ -43,9 +43,12 @@ normal build admission and prepares the cached program without copying an output
 Program preparation captures compiler input once for its key and compilation. Its SDK archive includes the reached
 SDK modules and their dependencies. Library artifacts contain position-independent objects, interfaces and relative
 link metadata, keyed independently of the cache location. Missing library folders are fetched together as checked
-compressed archives. All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap
-reads its protocol scripts from the same store owner. A shared consumer links those objects locally with relative loader references; a static consumer
-neither builds nor transfers the shared links.
+compressed archives. Library identities include the compiler, target, code generation flags and reached sources;
+changes to CLI scheduling or store transport do not invalidate them. A shared consumer links those objects locally
+with relative loader references; a static consumer neither builds nor transfers the shared links.
+All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap reads its protocol
+scripts from the same store owner. Generation emission checks and compiles live code once; preparation does not run
+a separate whole-source check. Cached programs execute without taking a compilation slot.
 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
 can be regenerated after a crash. User data retains durable publication by default.
