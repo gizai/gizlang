@@ -192,6 +192,9 @@ selected recordings by default. The causal commands analyze each run separately:
 latency distribution and `explain` labels every cause with its run. Their quality covers all selected runs.
 A repeated phase keeps separate windows, each ending at its own last task. A wait or event crossing a window
 counts by its part inside it. Unknown flags, phases, targets, sort orders and run numbers fail explicitly.
+Each flag is accepted only by the commands that use it, as declared in the CLI command table. For example,
+`top --where`, `status --run` and `explain --cursor` are usage errors. Stack export options (`--measure`,
+`--focus`) require `--format folded` or `pprof`; `run --fail-if` needs a baseline or an alternate command.
 
 GPU timing and code share one entry: `resource S gpu` for recorded work, `resource S gpu --kernels`
 for kept code and tuning, then `--kernel TEXT` or `--against S2` to inspect or compare kernels.
