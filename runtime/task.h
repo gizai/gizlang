@@ -73,6 +73,7 @@ int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *);
 /* Task.turn: a count that changes each time a task of this thread leaves the CPU. */
 int64_t gizlang_task_turn(int32_t *status, Gizlang_Context *);
 int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *, int64_t id, int64_t milliseconds);
+int64_t gizlang_channel_wait_within(int32_t *status, Gizlang_Context *, int64_t id, int64_t milliseconds);
 
 /* For runtime adapters (I/O, channels): block the current task until another
  * party wakes it. Returns 12 if the task was cancelled while waiting; the
