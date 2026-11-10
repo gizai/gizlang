@@ -872,9 +872,15 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
   `$GIZLANG_CACHE/units/kKEY-COMPILER-O0.o` again for listed units, and caches the other units
   by content. `$GIZLANG_CACHE` is `~/.cache/gizlang` by default, one store for each machine.
   The key also includes the sources of the compiler and the runtime, and the target (`compiler_id`).
+- Both live engines use this split, the unit keys and the dependency lists. For `--engine jit`, the CLI writes a
+  manifest of cached objects and missing units. The host compiles only those misses through LLVM's target machine,
+  atomically caches their relocatable objects, and loads the objects into a separate ORC namespace per generation.
+  Its cache level includes the selected LLVM library and the JIT implementation. Indirect TLS keeps JIT objects
+  separate from native objects. No whole-generation IR module is compiled by ORC on symbol lookup.
 
 `tests/tools/units/run.giz` is the contract: for all kinds of edits, an unchanged key means
 byte-identical IR, and a partial generation emits the same units as a full generation.
+`tests/tools/live-jit/run.giz` checks cached edits, rejected edits, old literals and HTTP serving across native optimization.
 
 ### Shared caches
 
