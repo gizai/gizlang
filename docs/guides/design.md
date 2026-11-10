@@ -18,7 +18,7 @@ light and dark, with a keyboard and a screen reader, and under every accessibili
  tokens        web/theme/base.json, dark.json      --color-accent, --text-sm, --radius-lg, --spacing
    │           built-in presets (ocean, emerald, amber, rose) or a brand overlay of a few tokens
    ▼
- parts         web/components/ui.css, *.ghtml      .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
+ parts         web/components/{controls,ui}.css    .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
    │           cascade layer `components`
    ▼
  screens       your .ghtml files                   which parts, in which order, with what data
@@ -171,6 +171,8 @@ inputs).
 | `ui-form` | `<form class="ui-form">` of `<label>Name<input/></label>` | A stacked form. Every input, select and textarea gets the control look. |
 | `inline` | `<form class="inline">` | A form on one line, for filters and search. It wraps when narrow. |
 | `ui-field` | the `Field` component, or `<label class="ui-field">` | A label, a hint and the line for the field's problem. |
+| `ui-control` | an input, select or textarea outside a form layout | The same native control as a form field. Excludes checkboxes, radios, ranges, files and colors. |
+| `ui-toolbar` | a `div` of labeled controls and actions | View settings and record navigation; wraps at the available width. |
 | `ui-check` | the `Check` component | A checkbox and its text on one line. |
 | `ui-button` | `<button>` or `<a>`; `pri`, `ghost`, `danger`, `ic` (an icon only) | `aria-pressed="true"` makes a toggle. |
 | `ui-actions` | a `div` or `nav` of buttons | A row of actions that wraps. |
@@ -180,6 +182,17 @@ The components with more than one element are `Field`, `DateField`, `Check`, `Ch
 and `Chart`. Their props and markup are in [the components reference](https://github.com/gizai/gizlang/blob/main/web/components/README.md#form-and-interaction-controls).
 Documentation and site parts (`Callout`, `Tabs`, `SiteHeader`, `DocsLayout`, …) are there too, and so are the
 agent parts (`ChatWorkspace`, `ChatMessage`, the composer).
+
+Document controls and the grid's shadow controls use the same `web/components/controls.css`.
+`uiComponents()` includes it for pages; `gridScript()` embeds it for the grid. Both read the host's theme tokens.
+Grid views use `ui-toolbar` for their settings and navigation, with the same focus, disabled and touch rules as forms.
+Keep the grid at its container's width: its own scroller handles wide data, while its controls wrap.
+
+The workspace example, in dark mode and at 390 px in light mode:
+
+![Timeline settings use the page's control styles in dark mode](../images/design/grid-timeline.png)
+
+![The same settings wrap within the phone viewport](../images/design/grid-timeline-phone.png)
 
 ## Tokens
 
