@@ -329,7 +329,7 @@ and comes before `listen`:
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
 | `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own window reaches it there and no other program sees a port (`gizapps/window`) |
 
-`app.handler(sys)` is the handler that `listen` serves, for a test: it answers a request with no server.
+`Http.whole(app.hosted(sys).answer)` answers a request as `listen` serves it, for a test, with no server.
 
 A route folder establishes file-system routing:
 
