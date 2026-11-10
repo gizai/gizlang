@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "services.h"
+#include "memory.h"
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Memory.census: lines of text, the largest first in each part. The World's Ref objects by type (a type by the
+ * printable runs of its key: its names), then the allocator's blocks of all threads by size class, the pages that hold
+ * them, and the blocks past the largest class. A census is for finding where memory went, not for a hot path: it walks
+ * every object and page. It allocates nothing itself: a memory-limit fault report prints it after the stack
+ * (gizlang_memory_census_fault), when the heap is what ran out. Its text goes to a sink a fixed buffer at a time. */
+typedef int (*CensusSink)(void *user, const char *bytes, size_t n);
+typedef struct { char data[1024]; size_t used; int failed; CensusSink sink; void *user; } CensusText;
+static void census_flush(CensusText *text) {
+    if (text->used && !text->failed && !text->sink(text->user, text->data, text->used)) text->failed = 1;
+    text->used = 0;
+}
+static void census_put(CensusText *text, const char *bytes, size_t n) {
+    while (n && !text->failed) {
+        if (text->used == sizeof(text->data)) census_flush(text);
+        size_t k = sizeof(text->data) - text->used; if (k > n) k = n;
+        memcpy(text->data + text->used, bytes, k); text->used += k; bytes += k; n -= k;
+    }
+}
+static void census_number(CensusText *text, unsigned long long value) {
+    char digits[24]; size_t at = sizeof(digits);
+    do { digits[--at] = (char)('0' + value % 10); value /= 10; } while (value);
+    census_put(text, digits + at, sizeof(digits) - at);
+}
+static void census_pointer(CensusText *text, const void *pointer) {
+    char digits[2 * sizeof(void *)]; size_t at = sizeof(digits); uintptr_t value = (uintptr_t)pointer;
+    do { digits[--at] = "0123456789abcdef"[value & 15]; value >>= 4; } while (value);
+    census_put(text, "0x", 2); census_put(text, digits + at, sizeof(digits) - at);
+}
+/* The Wasm C library has no stdio, so census_say formats only the %c, %llu and %p its callers use. */
+static void census_say(CensusText *text, const char *format, ...) {
+    va_list args; va_start(args, format);
+    for (; *format && !text->failed; format++) {
+        if (*format != '%') { census_put(text, format, 1); continue; }
+        format++;
+        if (*format == 'c') { char c = (char)va_arg(args, int); census_put(text, &c, 1); }
+        else if (*format == 'p') census_pointer(text, va_arg(args, const void *));
+        else if (format[0] == 'l' && format[1] == 'l' && format[2] == 'u') { format += 2; census_number(text, va_arg(args, unsigned long long)); }
+        else { text->failed = 1; break; }
+    }
+    va_end(args);
+}
+/* The objects by type, in a table of fixed size: types past it count as one row of no name. */
+enum { CENSUS_TYPES = 1024 };
+typedef struct { const Gizlang_HeapType *type; uint64_t count, bytes; } CensusRow;
+typedef struct { CensusRow rows[CENSUS_TYPES]; CensusRow other; } CensusTypes;
+static void census_count(void *user, const Gizlang_HeapType *type, uint64_t bytes) {
+    CensusTypes *types = user; uint64_t at = ((uintptr_t)type >> 4) % CENSUS_TYPES;
+    for (unsigned probe = 0; probe < CENSUS_TYPES; probe++, at = (at + 1) % CENSUS_TYPES) {
+        CensusRow *row = &types->rows[at];
+        if (!row->count) row->type = type;
+        if (row->type == type) { row->count++; row->bytes += bytes; return; }
+    }
+    types->other.count++; types->other.bytes += bytes;
+}
+/* The row of ROWS[from, n) with the most bytes swapped to FROM; 0 when none has any. A selection, not qsort: the
+ * C library's qsort may allocate. */
+static int census_largest(CensusRow *rows, uint64_t from, uint64_t n) {
+    uint64_t best = from;
+    for (uint64_t i = from + 1; i < n; i++) if (rows[i].bytes > rows[best].bytes) best = i;
+    if (from >= n || !rows[best].bytes) return 0;
+    CensusRow swap = rows[from]; rows[from] = rows[best]; rows[best] = swap; return 1;
+}
+/* A type by the names in its key: a key is 64-bit words, a name one word per byte (compiler/heaptype.giz heapKeyBytes);
+ * the names (identifier bytes) are joined by dots. */
+static void census_type_name(CensusText *text, const Gizlang_HeapType *type) {
+    int any = 0, inside = 0; uint64_t words = type && type->key ? type->key_size / 8 : 0;
+    for (uint64_t at = 0; at < words; at++) {
+        int64_t word; memcpy(&word, type->key + at * 8, 8);
+        int named = (word >= 48 && word <= 57) || (word >= 65 && word <= 90) || (word >= 97 && word <= 122) || word == 95 || word == 36;
+        if (named && !inside && any) census_say(text, ".");
+        if (named) { census_say(text, "%c", (int)word); any = 1; }
+        inside = named;
+    }
+    if (!any) census_say(text, "%p", (const void *)type);
+}
+/* The census of HEAP (none: the blocks only), TOP rows a part, into TEXT; TYPES is the caller's zeroed table. */
+static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, CensusTypes *types) {
+    if (heap) gizlang_heap_visit(heap, census_count, types);
+    census_say(text, "objects %llu bytes %llu\n", (unsigned long long)(heap ? gizlang_heap_live_objects(heap) : 0),
+               (unsigned long long)(heap ? gizlang_heap_live_bytes(heap) : 0));
+    for (uint64_t i = 0; (int64_t)i < top && census_largest(types->rows, i, CENSUS_TYPES); i++) {
+        census_say(text, "object %llu %llu ", (unsigned long long)types->rows[i].count, (unsigned long long)types->rows[i].bytes);
+        census_type_name(text, types->rows[i].type); census_say(text, "\n");
+    }
+    if (types->other.count)
+        census_say(text, "object %llu %llu other\n", (unsigned long long)types->other.count, (unsigned long long)types->other.bytes);
+    Gizlang_BlockCensus blocks; gizlang_block_census(&blocks);
+    CensusRow classes[GIZLANG_BLOCK_CLASSES]; uint64_t total = 0, count = 0;
+    for (unsigned i = 0; i < GIZLANG_BLOCK_CLASSES; i++) {
+        classes[i] = (CensusRow){(const Gizlang_HeapType *)(uintptr_t)blocks.size[i], blocks.count[i], blocks.bytes[i]};
+        total += blocks.bytes[i]; count += blocks.count[i];
+    }
+    census_say(text, "blocks %llu bytes %llu pages %llu empty %llu released %llu\n", (unsigned long long)count,
+               (unsigned long long)total, (unsigned long long)blocks.used_pages, (unsigned long long)blocks.empty_pages,
+               (unsigned long long)blocks.released_pages);
+    for (uint64_t i = 0; (int64_t)i < top && census_largest(classes, i, GIZLANG_BLOCK_CLASSES); i++)
+        census_say(text, "block %llu %llu %llu\n", (unsigned long long)classes[i].count, (unsigned long long)classes[i].bytes,
+                   (unsigned long long)(uintptr_t)classes[i].type);
+    census_say(text, "large %llu bytes %llu kept %llu\n", (unsigned long long)blocks.large_count,
+               (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes);
+    census_flush(text);
+}
+typedef struct { char *data; size_t used, size; } CensusGrown;
+static int census_grow(void *user, const char *bytes, size_t n) {
+    CensusGrown *grown = user;
+    if (grown->used + n > grown->size) {
+        size_t size = grown->size ? grown->size : 4096; while (size < grown->used + n) size *= 2;
+        char *data = realloc(grown->data, size); if (!data) return 0;
+        grown->data = data; grown->size = size;
+    }
+    memcpy(grown->data + grown->used, bytes, n); grown->used += n; return 1;
+}
+void gizlang_memory_census(int32_t *status, Gizlang_Context *context, int64_t top, Gizlang_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    CensusGrown grown = {0};
+    CensusText text = {.sink = census_grow, .user = &grown};
+    CensusTypes *types = calloc(1, sizeof(*types));
+    if (types) census_write(&text, gizlang_services_heap(context), top, types);
+    free(types);
+    if (!types || text.failed || !grown.data) { free(grown.data); *status = GIZLANG_FAULT_MEMORY; return; }
+    void *data = gizlang_buffer_allocate(context, (int64_t)grown.used);
+    if (!data && grown.used) { free(grown.data); *status = GIZLANG_FAULT_MEMORY; return; }
+    memcpy(data, grown.data, grown.used); free(grown.data);
+    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)grown.used};
+}
+/* The census of CONTEXT's World after a memory-limit fault's stack (process.c gizlang_fault_report), TOP rows a part,
+ * from static storage: the heap is what ran out. One caller at a time. */
+void gizlang_memory_census_fault(Gizlang_Context *context, int64_t top, int (*sink)(void *user, const char *bytes, size_t n), void *user) {
+    static CensusTypes types; static CensusText text;
+    memset(&types, 0, sizeof(types)); memset(&text, 0, sizeof(text));
+    text.sink = sink; text.user = user;
+    census_write(&text, gizlang_services_heap(context), top, &types);
+}

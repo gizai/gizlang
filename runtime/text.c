@@ -13,6 +13,13 @@
 #include "win32.h"
 #endif
 
+/* The one native C-string boundary: a bounded copy, with no embedded NUL. */
+char *gizlang_cstring(char *out, size_t capacity, uint64_t address, int64_t length) {
+    if (length < 0 || (uint64_t)length >= capacity) return NULL;
+    if (length) memcpy(out, (const void *)(uintptr_t)address, (size_t)length);
+    out[length] = 0; return memchr(out, 0, (size_t)length) ? NULL : out;
+}
+
 /* A reader that closed the console (`giz work list | head -1`) ends the program as SIGPIPE ends a
  * Unix filter: no fault (R006 was printed for every such pipe). Other write errors stay R006. */
 static int32_t console_failed(void) {

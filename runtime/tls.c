@@ -515,7 +515,7 @@ int64_t gizlang_tls_alias(int32_t *status, Gizlang_Context *context, int64_t cre
     if (name_length <= 0 || name_length > 253) return UV_EINVAL;
     char *pattern = malloc((size_t)name_length + 1);
     if (!pattern) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    memcpy(pattern, (const void *)(uintptr_t)name_address, (size_t)name_length); pattern[name_length] = 0;
+    if (!gizlang_cstring(pattern, (size_t)name_length + 1, (uint64_t)name_address, name_length)) { free(pattern); return UV_EINVAL; }
     pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Credentials *target = credentials_head; while (target && target->id != other) target = target->next;
@@ -656,8 +656,8 @@ void gizlang_tls_identity(int32_t *status, Gizlang_Context *context, int64_t cre
     out->address = 0; out->length = 0;
     Pem *pem = NULL;
     if (name_length == 0) pem = pem_of(status, credentials);
-    else if (name_length < 256) {
-        char name[256]; memcpy(name, (const void *)(uintptr_t)name_address, (size_t)name_length); name[name_length] = 0;
+    else {
+        char name[256]; if (!gizlang_cstring(name, sizeof name, (uint64_t)name_address, name_length)) return;
         pthread_once(&engines_once, engines_init); pem = pem_alias(credentials, name);
     }
     if (!pem) return;

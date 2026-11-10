@@ -415,11 +415,18 @@ multiplication. Typed reads, writes and atomics reject a different pointee type.
 instead of silently truncating. `PhysicalAddress` values have separate load/store methods for DMA pointer fields.
 These views do not own an allocation or establish borrow lifetimes; they do not prevent use after an owner frees it.
 
+Their ordinary reads and writes are non-volatile. The optimizer may combine repeated reads; use an MMIO region for
+device registers, and atomic operations for memory shared between threads.
+
 `MmioRegion<Device>` is a separate register mapping. `unsafeMmio<Device>(rawAddress, byteCount)` establishes its
 checked bounds; the caller still establishes device ownership, mapping/cache attributes, register permissions and
 lifetime. `mmioRead8/16/32/64` and `mmioWrite8/16/32/64` check alignment, range and narrow write width and use the
 compiler's volatile target primitives. Normal memory reads, writes and atomics do not accept an MMIO region, and
 different device types do not implicitly convert. Device-specific barriers and side effects remain the driver's job.
+
+The raw atomic loads and stores of `gizlang/target` cover 8, 16, 32 and 64 bits. A load's order is 0 (relaxed),
+2 (acquire, the default) or 5 (sequentially consistent); a store's is 0, 3 (release, the default) or 5.
+An invalid order traps before accessing memory. Addresses must have the natural alignment of their storage width.
 
 ## Statements and expressions
 

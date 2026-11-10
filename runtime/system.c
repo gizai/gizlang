@@ -399,13 +399,6 @@ static void owned(Gizlang_Context *context, int32_t *status, const void *data, i
     if (!copy) { *status = GIZLANG_FAULT_MEMORY; return; }
     memcpy(copy, data, (size_t)length); out->address = (uint64_t)(uintptr_t)copy; out->length = length;
 }
-/* A string argument as NUL-terminated text, or NULL when it holds a NUL or is too long. */
-static const char *terminated(char *text, size_t capacity, int64_t address, int64_t length) {
-    if (length < 0 || (size_t)length >= capacity) return NULL;
-    if (length) memcpy(text, (const void *)(uintptr_t)address, (size_t)length);
-    text[length] = 0; return memchr(text, 0, (size_t)length) ? NULL : text;
-}
-
 int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
     Stream *stream = gizlang_task_current(context) ? create(context, status, SYSTEM) : NULL;
     if (!stream) { if (!*status) *status = GIZLANG_FAULT_TASK; return 0; }
@@ -419,7 +412,7 @@ int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) { retu
 int64_t gizlang_system_directory(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[GIZLANG_FS_PATH_BYTES];
-    if (!terminated(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
+    if (!gizlang_cstring(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return uv_translate_sys_error(errno);
     Gizlang_FSCap capability = 0;
@@ -671,7 +664,7 @@ void gizlang_system_argument(int32_t *status, Gizlang_Context *context, int64_t 
 static const char *variable(int32_t *status, int64_t system, int64_t address, int64_t length) {
     static GIZLANG_TLS char name[GIZLANG_FS_PATH_BYTES];
     if (!find(status, system, 1u << SYSTEM)) return NULL;
-    const char *text = terminated(name, sizeof(name), address, length);
+    const char *text = gizlang_cstring(name, sizeof(name), address, length);
     if (!text) return NULL;
     const char *value = getenv(text);
     char seen[2 * GIZLANG_FS_PATH_BYTES + 2]; int n = snprintf(seen, sizeof(seen), value ? "%s=%s" : "%s", text, value ? value : "");
@@ -732,7 +725,7 @@ int64_t gizlang_system_open_path(int32_t *status, Gizlang_Context *context, int6
     if (!find(status, system, 1u << SYSTEM)) return 0;
     if (mode <= 0 || mode > GIZLANG_FS_OPEN_MASK) return GIZLANG_FS_PATH;
     char path[GIZLANG_FS_PATH_BYTES];
-    if (!terminated(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
+    if (!gizlang_cstring(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
     Gizlang_File file = 0;
     int32_t error = gizlang_services_fs_open_path(context->world_services, path, (uint32_t)length, (uint32_t)mode, &file);
     if (error) return error;
@@ -1708,7 +1701,7 @@ int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *context, int64
 /* A name or numeric address as numeric addresses (64-byte slots); *count of them. */
 static int32_t resolve(Gizlang_Context *context, int32_t *status, int64_t address, int64_t length, char numeric[GIZLANG_RESOLVE_MAX * 64], int64_t *count) {
     char host[DNS_HOST_CAPACITY]; *count = 0;
-    if (!terminated(host, sizeof(host), address, length) || !length) return UV_EINVAL;
+    if (!gizlang_cstring(host, sizeof(host), address, length) || !length) return UV_EINVAL;
     /* A numeric address (no zone) is its own answer: getaddrinfo runs on a pool thread (io.c), and each UDP datagram to
      * a numeric host waited for one. Other forms (127.1, fe80::1%eth0) still go to getaddrinfo. */
     struct sockaddr_in6 parsed; memset(&parsed, 0, sizeof(parsed));
@@ -1845,7 +1838,7 @@ int64_t gizlang_system_listen(int32_t *status, Gizlang_Context *context, int64_t
 int64_t gizlang_system_listen_unix(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[108];
-    if (length < 1 || !terminated(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
+    if (length < 1 || !gizlang_cstring(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
     Stream *stream = create(context, status, LISTENER);
     if (!stream) return 0;
     stream->tcp = gizlang_services_unix_create(context->world_services);
@@ -1857,7 +1850,7 @@ int64_t gizlang_system_listen_unix(int32_t *status, Gizlang_Context *context, in
 int64_t gizlang_system_connect_unix(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[108];
-    if (length < 1 || !terminated(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
+    if (length < 1 || !gizlang_cstring(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
     Stream *stream = create(context, status, TCP_STREAM);
     if (!stream) return 0;
     stream->tcp = gizlang_services_unix_create(context->world_services);
@@ -2280,7 +2273,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     char **args=NULL,**adds=NULL,**env=NULL;
     int64_t result=UV_ENOMEM;
     if(!program||!cwd||!argdata||!envdata)goto done;
-    if(!terminated(program,(size_t)pl+1,pa,pl)||!pl||!terminated(cwd,(size_t)cl+1,ca,cl)){result=UV_EINVAL;goto done;}
+    if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl||!gizlang_cstring(cwd,(size_t)cl+1,ca,cl)){result=UV_EINVAL;goto done;}
     if(al)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
     if(el)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
     args=unpack(argdata,(size_t)al,1);adds=unpack(envdata,(size_t)el,0);
@@ -2366,7 +2359,7 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     char *program=malloc((size_t)pl+1),*argdata=malloc((size_t)al+1),*envdata=malloc((size_t)el+1);
     char **args=NULL,**adds=NULL,**env=NULL;int64_t result=UV_ENOMEM;
     if(!program||!argdata||!envdata)goto done;
-    if(!terminated(program,(size_t)pl+1,pa,pl)||!pl){result=UV_EINVAL;goto done;}
+    if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl){result=UV_EINVAL;goto done;}
     if(al)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
     if(el)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
     args=unpack(argdata,(size_t)al,1);adds=unpack(envdata,(size_t)el,0);
@@ -2591,7 +2584,7 @@ void gizlang_system_path_info(int32_t *status,Gizlang_Context *context,int64_t s
     (void)context;memset(out,0,sizeof(*out));
     if(!find(status,system,1u<<SYSTEM)){*status=0;out->error=UV_EBADF;return;}
     char path[GIZLANG_FS_PATH_BYTES];
-    if(!terminated(path,sizeof(path),address,length)||!path[0]){out->error=UV_EINVAL;return;}
+    if(!gizlang_cstring(path,sizeof(path),address,length)||!path[0]){out->error=UV_EINVAL;return;}
     int64_t info[4]={0};out->error=gizlang_fs_stat_path(path,(size_t)length,info);
     out->size=info[0];out->modified=info[1];out->kind=info[2];out->mode=info[3];
 }
@@ -2734,7 +2727,7 @@ void gizlang_system_executable_path(int32_t *status,Gizlang_Context *context,int
 void gizlang_system_real_path(int32_t *status,Gizlang_Context *context,int64_t system,int64_t address,int64_t length,SystemPath *out){
     memset(out,0,sizeof(*out));if(!find(status,system,1u<<SYSTEM))return;
     char path[GIZLANG_FS_PATH_BYTES];
-    if(!length||!terminated(path,sizeof(path),address,length)){out->error=UV_EINVAL;return;}
+    if(!length||!gizlang_cstring(path,sizeof(path),address,length)){out->error=UV_EINVAL;return;}
     char *resolved=realpath(path,NULL);
     if(!resolved){out->error=uv_translate_sys_error(errno);return;}
     const size_t size=strnlen(resolved,GIZLANG_FS_PATH_BYTES);
@@ -2868,7 +2861,7 @@ void gizlang_system_credentials(int32_t *status, Gizlang_Context *context, int64
 /* System.userId: the id of the user (GROUP 0) or group (GROUP 1) named NAME, or a negative code. */
 int64_t gizlang_system_user_id(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length, int64_t group) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
-    char name[256]; if (!terminated(name, sizeof name, address, length)) return UV_EINVAL;
+    char name[256]; if (!gizlang_cstring(name, sizeof name, address, length)) return UV_EINVAL;
 #if defined(_WIN32)
     (void)group; return UV_ENOSYS;
 #else
@@ -2903,7 +2896,7 @@ int64_t gizlang_system_set_groups(int32_t *status, Gizlang_Context *context, int
 }
 int64_t gizlang_system_init_groups(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length, int64_t group) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
-    char name[256]; if (!terminated(name, sizeof name, address, length)) return UV_EINVAL;
+    char name[256]; if (!gizlang_cstring(name, sizeof name, address, length)) return UV_EINVAL;
 #if defined(_WIN32)
     (void)group; return UV_ENOSYS;
 #else

@@ -20,6 +20,8 @@
 /* An owned string, bytes or Vec value. A nonzero address points at data that
  * follows a Gizlang_BufferHeader; address 0 is the empty value. */
 typedef struct { uint64_t address; int64_t length; } Gizlang_OwnedSlice;
+/* A bounded NUL-terminated copy, or NULL for an invalid length or embedded NUL. */
+char *gizlang_cstring(char *out, size_t capacity, uint64_t address, int64_t length);
 /* count > 0 is the number of owners (generated code updates it); count < 0
  * marks an immortal buffer that is never freed (literals, host input). */
 typedef struct { int64_t count; int64_t capacity; } Gizlang_BufferHeader;
@@ -113,16 +115,8 @@ int gizlang_live_replace(void *expected, void *publication);
  * compiles run at normal priority (a test runner sets it). */
 int64_t gizlang_function_compile_ns(void);
 extern int gizlang_function_compile_foreground;
-/* Set by a deployed live host (runtime/live.c): a named state change that
- * would lose a field is refused (runtime/state.c), and this withdraws the
- * generation that asked for it. NULL elsewhere. */
-extern void (*gizlang_live_refuse)(void);
-/* Set by a live host: the number of its newest published generation (runtime/state.c gizlang_live_number). NULL elsewhere. */
-extern int64_t (*gizlang_live_numbering)(void);
 /* Wakes every task in Live.changed (runtime/task.c): a live host calls it at each publication and rejected build. */
 void gizlang_live_notify(void);
-/* Set by a live host: the file that holds the diagnostics of its newest failed build (runtime/state.c gizlang_live_build_error). */
-extern const char *gizlang_live_failure;
 /* The CPUs this process may run on, at least 1 (machine.c). */
 int64_t gizlang_machine_cpus(void);
 /* gizlang_machine_cpus, lowered by the cgroup quota on Linux (parallel.c). */

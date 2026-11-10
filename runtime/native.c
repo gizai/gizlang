@@ -29,9 +29,12 @@
 enum { NATIVE_ARGUMENTS = 20 };
 
 static char *terminated(const void *address, int64_t length, char *small, size_t room) {
+    if (length < 0) return NULL;
     char *text = (size_t)length < room ? small : malloc((size_t)length + 1);
     if (!text) return NULL;
-    memcpy(text, address, (size_t)length); text[length] = 0;
+    if (!gizlang_cstring(text, text == small ? room : (size_t)length + 1, (uint64_t)(uintptr_t)address, length)) {
+        if (text != small) free(text); return NULL;
+    }
     return text;
 }
 /* Why the last gizlang_native_open or gizlang_native_symbol of this thread failed, as the loader said (dlerror): the

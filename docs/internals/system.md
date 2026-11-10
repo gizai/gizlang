@@ -117,7 +117,7 @@ function main(sys: System): void {
   is a crossing channel with one slot: a store replaces it, and a load copies it.
 - A load costs approximately 11 ns.
 
-`Atomic` is one `i64` that every task of every thread changes. The operations use C11 `<stdatomic.h>`. They do not
+`Atomic` is one `i64` that every task of every thread changes. The Gizlang runtime uses LLVM atomics with C11's orders. They do not
 wait and do not allocate. Each one takes an optional memory order, sequentially consistent (`"seqCst"`) by default:
 a load `"relaxed"`, `"acquire"` or `"seqCst"`, a store `"relaxed"`, `"release"` or `"seqCst"`, and `fetchAdd` and
 `compareExchange` any of these or `"acqRel"` (`counter.fetchAdd(1, "relaxed")`). The types `LoadOrder`, `StoreOrder`
@@ -948,7 +948,7 @@ When a generation changes the type of the state, the stored value moves into a n
   never dropped silently.
 - A deployed host (`giz live --accept`, [CLI guide](../guides/command-line.md#deploy-to-a-live-host))
   keeps every field: it refuses a change that drops one. The bind fails, the stored value stays,
-  and the generation that asked is withdrawn (`runtime/state.c`, `runtime/live.giz`).
+  and the generation that asked is withdrawn (`runtime/state.giz`, `runtime/live.giz`).
 
 `Live.generation()` is the number of the newest generation (1, 2, ...; 0 outside a live host). A program that
 keeps a value made at its start compares it to see that a new generation took over. `Live.made(make)` keeps what a

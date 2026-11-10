@@ -15,7 +15,7 @@ typedef uint64_t Gizlang_Ref;
  * every Ref edge) and its physical key (compiler/llvm.giz heapKeyType).
  * Typed access compares the key bytes; no integer type id exists. fields are
  * the key ranges of the top-level record fields in layout order, so live
- * migration (state.c) never parses the key grammar. Compiler-emitted,
+ * migration (state.giz) never parses the key grammar. Compiler-emitted,
  * immutable and alive for as long as any object of the type. */
 typedef struct { uint64_t name,name_end,type,type_end; } Gizlang_HeapFieldSpan;
 GIZLANG_ABI_ASSERT(sizeof(Gizlang_HeapFieldSpan)==32,"heap field span ABI mismatch");
