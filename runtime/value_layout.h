@@ -30,6 +30,9 @@ struct Gizlang_ValueLayout {
     /* Present when kind's high bit is set: the live executable module's lease cell. */
     void **code_owner;
 };
+/* runtime/value.giz reads these words at L_FIELDS, L_TAG and L_OWNER (compiler/heaptype.giz emits them): keep the three equal. */
+GIZLANG_ABI_ASSERT(sizeof(Gizlang_ValueLayout)==56&&offsetof(Gizlang_ValueLayout,fields)==24,"value layout ABI mismatch");
+GIZLANG_ABI_ASSERT(offsetof(Gizlang_ValueLayout,tag_offset)==40&&offsetof(Gizlang_ValueLayout,code_owner)==48,"value layout ABI mismatch");
 static inline uint32_t gizlang_value_kind(const Gizlang_ValueLayout *layout) { return layout->kind & 0x7fffffffu; }
 enum {GIZLANG_VALUE_SCALAR=1,GIZLANG_VALUE_REF=2,GIZLANG_VALUE_BYTES=3,
       GIZLANG_VALUE_VECTOR=4,GIZLANG_VALUE_PRODUCT=5,GIZLANG_VALUE_VARIANT=6,
