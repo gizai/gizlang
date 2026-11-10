@@ -2396,10 +2396,20 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     /* A profiled process's sampler runs until execvp: a SIGPROF it sends meanwhile, at SIG_DFL, ended the program
      * (exit 155 under tools/perf/profile.giz). Ignored, it is dropped; a profiled new program installs its own handler. */
     const int sampled=gizlang_profiling();
+    char profile_parent[96];gizlang_profile_parent_entry(gizlang_profile_task,profile_parent,sizeof(profile_parent));
+    if(profile_parent[0]){
+        size_t count=0;while(env[count])count++;
+        char **extended=realloc(env,(count+2)*sizeof(*env));if(!extended)goto done;env=extended;
+        size_t at=0;while(at<count&&strncmp(env[at],"GIZLANG_PROFILE_PARENT=",22))at++;
+        env[at]=profile_parent;if(at==count)env[at+1]=NULL;
+    }
+    gizlang_profile_exec();
     for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,sampled&&sig==SIGPROF?SIG_IGN:SIG_DFL);}
     pthread_sigmask(SIG_SETMASK,&none,NULL);
+    char **previous_environment=environ;
     gizlang_inputs_spawn(program,NULL,env);environ=env;execvp(program,args);
     result=-errno;
+    environ=previous_environment;
 #endif
 done:
     free(program);free(argdata);free(envdata);free(args);free(adds);free(env);return result;

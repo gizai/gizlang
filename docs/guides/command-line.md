@@ -440,7 +440,7 @@ Hello, Eve.
 | `--store` | Build into the machine store only, with no output file. |
 | `--wasm` | A wasm64 module. |
 
-`giz run FILE` (and running a `.giz` file directly) is optimized without waiting: it runs the optimized program when the store has it; otherwise it runs a -O0 build at once and builds the optimized one in the background, which the next run takes. `run --release` waits for the optimized build; `run --fast` always takes -O0.
+`giz run FILE` (and running a `.giz` file directly) reuses one fast (-O0) program. It prepares only the SDK modules and library objects its dependency closure needs. `run --release` builds and runs the optimized program explicitly; `run --fast` also selects -O0.
 
 - The build directory is `$GIZLANG_CACHE/build` for an installed toolchain
   ([environment variables](#environment-variables)).

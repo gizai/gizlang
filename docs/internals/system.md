@@ -271,6 +271,9 @@ the environment and defaults again.
   that are not directories, and symbolic link loops as different errors.
 - `sys.makeDirectories(path)` creates parent directories. It does not collapse symbolic links
   and `..` lexically.
+- Atomic file replacement, copying and immutable tree publication accept `durable = false` for rebuildable caches.
+  This preserves staging, exclusive creation, cleanup and rename while omitting file and directory syncs. The default
+  remains durable. `sys.makeDirectories(path, false)` likewise omits directory syncs.
 - `sys.removeTree(path)` and `dir.removeTree(relativePath)` remove children through the
   directory capability. They never follow child links. A missing tree is already removed.
   File system roots and dot roots are refused.
