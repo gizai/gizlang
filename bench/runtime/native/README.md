@@ -6,3 +6,7 @@ Sizes cover small buffers and memory throughput. This does not measure device tr
 
 Run `../compare.giz BEFORE AFTER BYTES` on the benchmark CPUs. The shared comparator warms both binaries, alternates
 three trials, checks row and metric identities, and reports all trials and each case's best time.
+
+`flush.giz` measures cache maintenance of empty, small and large spans at three alignments. Its argument is the byte
+budget, with at least one operation per case. It checks the memory after each case. Compare its release binaries with
+the same comparator. Cache writeback completion on a real device needs that device's own acceptance test.

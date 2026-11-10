@@ -437,6 +437,12 @@ success permits only relaxed failure, acquire or acquire-release also permits ac
 three. The default failure order (-1) takes the success order's load part. `machine_fence` takes the same orders as
 read-modify-write; a relaxed fence does nothing. These operations share the same invalid-order trap contract.
 
+`machine_cacheFlush(address)` cleans and invalidates one cache line (`clflush` on x86-64, `dc civac` on AArch64).
+Complete a sequence with `machine_cacheSync()` (`mfence` or `dsb sy`). This device-memory operation is separate from
+atomic ordering and MMIO. `machine_cacheType()` reads AArch64's CTR_EL0; bits 19:16 give log2 of the data line size in
+four-byte words. The caller establishes mapped addresses and instruction availability, including OS permission on Arm.
+`Native.flush` validates its range and handles line iteration; an empty range touches no address.
+
 ## Statements and expressions
 
 ### Bindings and assignment
