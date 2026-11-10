@@ -15,7 +15,7 @@
 
 /* The one native C-string boundary: a bounded copy, with no embedded NUL. */
 char *gizlang_cstring(char *out, size_t capacity, uint64_t address, int64_t length) {
-    if (length < 0 || (uint64_t)length >= capacity) return NULL;
+    if (!out || length < 0 || (uint64_t)length >= capacity || (length && !address)) return NULL;
     if (length) memcpy(out, (const void *)(uintptr_t)address, (size_t)length);
     out[length] = 0; return memchr(out, 0, (size_t)length) ? NULL : out;
 }
