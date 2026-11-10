@@ -428,6 +428,13 @@ The raw atomic loads and stores of `gizlang/target` cover 8, 16, 32 and 64 bits.
 2 (acquire, the default) or 5 (sequentially consistent); a store's is 0, 3 (release, the default) or 5.
 An invalid order traps before accessing memory. Addresses must have the natural alignment of their storage width.
 
+`machine_fetchAdd`, `machine_swap` and `machine_compareExchange` also have 8, 16 and 32-bit forms. They truncate inputs
+to the storage width and zero-extend the old value. Their optional order is 0, 2, 3, 4 (acquire-release) or 5 (default).
+Compare-exchange takes a separate failure order (0, 2 or 5), which must be no stronger than success: a relaxed or release
+success permits only relaxed failure, acquire or acquire-release also permits acquire failure, and seqCst permits all
+three. The default failure order (-1) takes the success order's load part. `machine_fence` takes the same orders as
+read-modify-write; a relaxed fence does nothing. These operations share the same invalid-order trap contract.
+
 ## Statements and expressions
 
 ### Bindings and assignment
