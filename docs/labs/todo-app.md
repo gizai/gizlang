@@ -5,7 +5,7 @@ description: "Build a collaborative Todo application with GizWeb: a typed model,
 
 In this lab you build a Todo application that two browser tabs share. A change in one tab shows in the other at once.
 You need the toolchain from the [Quickstart](../quickstart.md). The source is
-[`examples/todo/`](https://github.com/gizai/gizlang/tree/main/examples/todo/), and `tests/web/todo.test.giz` tests it.
+[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/), and `tests/web/todo.test.giz` tests it.
 
 ## Make the project
 
@@ -29,7 +29,7 @@ my-todo-app/
 
 `model.ts` declares one table, as a type and its schema value:
 
-```typescript file="examples/todo/model.ts"
+```typescript file="examples/apps/todo/model.ts"
 import { schema, key, text, flag } from "gizweb";
 
 /** A thing to do. The key is made when the row is added and sorts by time. */
@@ -81,14 +81,14 @@ The markup reads and writes that state:
 - `each`, with `key`, makes one item for each record. A checkbox `checked={t.done}` writes the field back.
 - `onclick={todos.remove(t)}` removes the record.
 
-The [whole page](https://github.com/gizai/gizlang/blob/main/examples/todo/pages/index.ghtml) also has the
+The [whole page](https://github.com/gizai/gizlang/blob/main/examples/apps/todo/pages/index.ghtml) also has the
 header, the filter, the empty state and its own layout. The [GizWeb guide](../guides/web.md) explains each form.
 
 ## Serve it
 
 `app.ts` starts the application:
 
-```typescript file="examples/todo/app.ts"
+```typescript file="examples/apps/todo/app.ts"
 // A live todo app over a typed table: the page reads and writes Todo rows, the form checks the table's rules, and every
 // open tab shows a change by itself. Run it with no build: `node app.ts` or `bun app.ts`, then open
 // http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names

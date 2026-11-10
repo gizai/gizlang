@@ -54,7 +54,7 @@ The table below is generated and verified by `bin/giz structure --doc` from `str
 | `desk` | `desk/` | GizDesk (`gizdesk`): the open-source agent workspace, durable runs, actions, connections and standalone app | @gizai/desk | `web`, `db`, `model`, `fs`, `ai`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `desk/model.giz`, `desk/actions.giz`, `desk/agent.giz`, `desk/execution.giz`, `desk/runs.giz`, `desk/triggers.giz`, `desk/site.giz`, `desk/ml.giz`, `desk/character.giz`, `desk/data.giz`, `desk/computer/*.giz`, `desk/drive/*.giz`, `desk/drive/view.ghtml`, `desk/components/*.ghtml` |
 | `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @gizai/maintainers | every package | `tests/db/stored.giz`, `tests/web/pages/.routes`, `tests/web/i18n/pages/.routes` |
 | `bench` | `bench/` | Benchmarks against other languages and systems | @gizai/maintainers | every package | none |
-| `examples` | `examples/` | Programs that must build and run | @gizai/docs | every package | `examples/*/model.giz`, `examples/comments/acl.giz`, `examples/comments/store.giz` |
+| `examples` | `examples/` | Programs that must build and run | @gizai/docs | every package | `examples/apps/_merge/comments/model.giz`, `examples/apps/_merge/comments/acl.giz`, `examples/apps/_merge/comments/store.giz` |
 
 <!-- /structure:packages -->
 

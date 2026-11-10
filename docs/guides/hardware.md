@@ -9,20 +9,8 @@ separate: seeing a GPU or NPU does not prove that a model can execute on it.
 ## Inspect the machine
 
 Start with `giz doctor`. It reports the toolchain, system requirements, available GPUs and setup problems.
-This program reads the platform and hardware-monitor sensors exposed by the operating system:
-
-```typescript gizlang file="examples/tour/devices.giz"
-// gizhw: the machine's devices and sensors, read from the operating system.
-import {System} from "gizlang/system";
-import * as Device from "gizhw/device";
-
-function main(sys: System): void {
-    console.log(Device.platform(sys));
-    for (const s of Device.sensors(sys).valueOr([])) { console.log(`${s.device} ${s.channel} ${s.value}`); }
-}
-```
-
-Save it as `devices.giz` and run `giz devices.giz`. Its output depends on the host. Containers may expose no sensors.
+[`examples/systems/devices.giz`](https://github.com/gizai/gizlang/blob/main/examples/systems/devices.giz) reads the platform and the hardware-monitor sensors
+that the operating system shows: `giz examples/systems/devices.giz`. Its output depends on the host. Containers may expose no sensors.
 An empty list is not a claim that the host has no devices.
 
 ## Choose an API

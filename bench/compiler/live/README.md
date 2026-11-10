@@ -32,8 +32,8 @@ the same 256-edit gate failed with 38,791,821 bytes of warm RSS growth, even wit
 
 ## The real Todo app
 
-`bin/giz bench/compiler/live/todo.giz 3` starts `bin/giz live examples/todo/app.ts` with an in-memory database and a
-free port, edits the real `examples/todo/pages/index.ghtml`, waits for the first HTTP response containing each new
+`bin/giz bench/compiler/live/todo.giz 3` starts `bin/giz live examples/apps/todo/app.ts` with an in-memory database and a
+free port, edits the real `examples/apps/todo/pages/index.ghtml`, waits for the first HTTP response containing each new
 heading, and restores the original bytes. Run it alone: another Todo host would compile these same edits too. The
 benchmark refuses a concurrent edit of the page. It waits for background optimization between samples, outside the
 timed save-to-response span. The reported startup includes optimization and is not time to the first listening socket.
@@ -78,7 +78,7 @@ save reached HTTP in 828 ms and the browser in 834 ms; restoring the source rest
 phase was 399 ms on the shared host, so this is evidence of automatic browser propagation, not an idle-host median.
 
 Separately, `bin/giz profile run --repeat 3 --until listening -- env DATABASE_URL=:memory: PORT=0 bin/giz live
-examples/todo/app.ts` measured time to the first listening socket: 2920, 1328 and 1320 ms. These are `readyNs`, not the
+examples/apps/todo/app.ts` measured time to the first listening socket: 2920, 1328 and 1320 ms. These are `readyNs`, not the
 session's wall time, which includes the recorder's shutdown. Warm startup was about 1.32 s; a missing toolchain or
 library cache is a separate build cost.
 

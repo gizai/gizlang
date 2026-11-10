@@ -8,7 +8,7 @@ Choose the page that matches your goal.
 | Section | Use it for | Entry point |
 | --- | --- | --- |
 | Quickstart | Install Gizlang, then run, test and build a first program | [Quickstart](quickstart.md) |
-| Learn | Follow a path by role, tour the platform and complete a lab | [Learn Gizlang](learning.md) |
+| Learn | Follow a path by role, run the examples and complete a lab | [Learn Gizlang](learning.md) |
 | Guides | Complete one task, from an empty folder to a result | [Guides](#guides) |
 | Reference | Look up an exact rule of the language, SQL, a setting, a command or a declaration | [Reference](reference/README.md) |
 | Internals | Change the compiler, runtime, database, storage or web stack | [Internals](#internals) |
