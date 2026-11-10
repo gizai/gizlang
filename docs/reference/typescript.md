@@ -145,7 +145,9 @@ Tests joined by `&&`, `||` and `!` narrow too. In `a.kind === "ok" && a.value > 
 `let` narrows too, because no assignment can run there. An `if` block narrows only a `const` or parameter.
 
 In a `.ts` file, `p.f !== undefined` narrows the optional field `p.f` (or `p.f.g`) to its value: in the `if` block and in
-the tests after it in `&&`, unless the block assigns the field or a part of its path.
+the tests after it in `&&`, unless the block assigns the field or a part of its path. As in TypeScript, a call in the
+block does not end the narrowing. Each narrowed read is checked when it runs: if a call or another name cleared the
+field, the read fails with `R004`, where Node would go on with `undefined`.
 
 A `while (true)` (or `for (;;)`) with no `break` does not end, so a function needs no `return` after it.
 
@@ -345,8 +347,9 @@ it as native code ([GHTML §10](ghtml.md#10-on-node-bun-deno-and-giz) for a GizW
 `.ts` file import each other. A `.ts` file that imports an npm package is a bridge to npm, which runs on the
 JavaScript engine ([JavaScript and Python](../guides/javascript-python.md#using-npm-and-pip-packages)).
 
-A `.ts` file holds TypeScript syntax only, so a host strips its types and runs it. A form whose result on Node or Bun
-would differ from its result here is `E_TYPESCRIPT`, and the message names the fix:
+A `.ts` file holds TypeScript syntax only, so a host strips its types and runs it. The forms below are refused with
+`E_TYPESCRIPT`, whose message names the fix. Strings keep Gizlang's whole-character rule above: ranges and string-valued
+unit reads can differ from Node and Bun when their boundary splits a surrogate pair.
 
 | In a `.giz` file | In a `.ts` file |
 | --- | --- |
