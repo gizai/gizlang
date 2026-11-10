@@ -193,7 +193,7 @@ shape, values)` gives the reference of a row, to grant on it.
 ```
 const mine = Data.as(db, "acme", Security.Principal.person("kim"), now)!;
 Data.provision(mine, [Model.shape<Project>()]);     // tables, Policy tables, kim owns the table
-const rows = Data.rows(mine, Model.findRows(shape).startsWith("name", "A").order("name").limit(25))!;
+const rows = Data.find(mine, Model.find<Project>().filter((it) => it.name.startsWith("A")).sorted((it) => it.name).limit(25))!;
 Data.create(mine, shape, values); Data.update(mine, shape, values); Data.remove(mine, shape, key);
 ```
 
