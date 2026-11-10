@@ -146,6 +146,15 @@ const byState = Data.summarize(db, Model.find<Order>(), (o) => ({ state: o.state
 `Data.summarize` makes one record of the lambda's type for each group. A field that is no aggregate (`state`) groups
 the records. With no such field, the result is one record. The find's order and limit apply to the records it makes.
 
+`Model.Frame<R>` is the same read named for analysis: the filter, the sort, the page size and DISTINCT compose into
+one lazy read, and the whole read lowers into one tree when it runs, before an engine sees it. `distinct()` folds
+equal whole rows into one, with NULLs equal among them, as SQL reads them: it has a meaning on a relation whose whole
+rows can be equal, beyond a unique key.
+
+```
+const every = Data.find(db, Model.find<Order>().distinct().sorted((o) => o.cents, true).limit(10))!;
+```
+
 ## Name the actions of an app
 
 An action is a function of the app's context and an input record. It gives a record or a rejection. The
