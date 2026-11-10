@@ -37,9 +37,6 @@ Check the VM's documented compatibility before moving an existing application.
 | A realtime service | Live views that follow the database |
 | `next build && next start` | `giz build` and one process for each CPU |
 
-The same comments app on both: {{bench.web-app.startup.gizlang}} against {{bench.web-app.startup.nextjs}} to the first page, {{bench.web-app.rps.gizlang}}
-against {{bench.web-app.rps.nextjs}} on one CPU ([benchmarks](../operations/benchmarks.md)).
-
 ## From PostgreSQL
 
 :::status{of="gizdb-server"}

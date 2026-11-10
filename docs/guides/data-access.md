@@ -432,24 +432,11 @@ Database roles and RLS are a separate defense when the provider supports them.
 ## Live changes from database to browser
 
 **Live is supported, but it depends on how writes reach the database.**
-A live view is not created by `DATABASE_URL` alone. A page must follow records and
-serve its subscription route; see [GizWeb live updates](web.md#live-updates).
-
-1. Register `Data.follow(sys, db, find)` (a `Model.find<T>()` of the rows) **before** reading the rows. The
-   returned position covers changes committed between registration and the first render.
-2. Put `Web.live(out, topic, position)` attributes on the HTML element being followed.
-3. Register `Web.subscriptions` and answer with `Web.subscribed`. Recheck the caller's
-   authorization before computing patches.
-4. Render changed keys with a keyed `Html.Patch`. A lost watch or a `whole` invalidation
-   requires re-reading the page or result set, not replaying an old patch.
-5. Call `Data.unfollow`, or `Watch.dispose`, when the subscriber leaves.
-
-The browser kernel maintains a page subscription channel at `/_s` (WebSocket when used);
-server-side `Web.subscribed` also exposes a long-poll subscription route. Keyed patches
-update only changed DOM elements and keep unrelated inputs and focus. See the working
-[comments application](https://github.com/gizai/gizlang/tree/main/examples/apps/_merge/comments):
-`main.giz` installs the subscription route, `store.giz` opens follows, and
-`view.ghtml` writes keyed patches.
+A live view is not created by `DATABASE_URL` alone. A Pages app follows each table read of a page
+before it reads the rows, and judges the reader's grants again on each change; see
+[GizWeb live updates](web.md#live-updates). The browser kernel keeps one channel at `/_s` (a WebSocket, else a long
+poll). Keyed patches update only the changed DOM elements and keep unrelated inputs and focus. A lost watch makes
+the page read its rows again. [Atlas](https://github.com/gizai/gizlang/tree/main/examples/apps/atlas) is a working app.
 
 ### GizDB native watches
 

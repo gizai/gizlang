@@ -26,10 +26,8 @@ the READMEs under `bench/` read that file and never copy a number from it.
 
 ### Web: a whole app against Next.js and Rust + React
 
-The same app on GizWeb and on each comparison stack, with the same pages, actions, session token and data.
-
-:::bench{suite="web/app"}
-:::
+The same app on GizWeb and on each comparison stack, with the same pages, actions, session token and data. The
+comments app against Next.js was measured on a low-level API that is removed; it comes back as a Pages twin.
 
 :::bench{suite="web/todos"}
 :::
@@ -145,7 +143,6 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | Suite | Compared with | Needs |
 | --- | --- | --- |
 | `tools/firstrun`, `compiler/live` | — | nothing |
-| `web/app` | Next.js 16 | Node.js; `npm ci && npx next build` in `bench/web/app/next` |
 | `web/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
 | `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
