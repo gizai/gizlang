@@ -35,6 +35,19 @@ the Gizlang command line, `tools/cli/main.giz`, for every command.
 A source checkout and an installed release hold the same pieces. A checkout builds them on first use. A release ships
 them built.
 
+Source tools link once against their host C library. Portable static tools belong to release construction; a source
+command does not relink its CLI or compiler against the Gizlang C library. Source execution prepares one fast program
+and starts no detached release build. `run --release` explicitly selects the optimized path.
+
+Program preparation captures compiler input once for its key and compilation. Its SDK archive includes the reached
+SDK modules and their dependencies. Library artifacts contain position-independent objects, interfaces and relative
+link metadata, keyed independently of the cache location. Missing library folders are fetched together as checked
+compressed archives. A shared consumer links those objects locally with relative loader references; a static consumer
+neither builds nor transfers the shared links.
+
+Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
+can be regenerated after a crash. User data retains durable publication by default.
+
 | Piece | Source checkout | Installed release (`~/.giz/versions/ID`) |
 | --- | --- | --- |
 | Entry | `bin/giz`, a POSIX shell script | `bin/giz`, the launcher of the active version (`~/.giz/active-toolchain`) |

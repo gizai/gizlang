@@ -54,6 +54,8 @@ void gizlang_profile_thread(void);
 void gizlang_profile_parent_entry(uint64_t span, char *out, size_t size);
 /* Whether this process records (system.c: an exec ignores SIGPROF then). */
 int gizlang_profiling(void);
+/* Complete this process image before exec replaces it. */
+void gizlang_profile_exec(void);
 void gizlang_profile_if_asked(void);
 void gizlang_profile_forked(void);
 void gizlang_profile_name(const void *at, uint64_t size, const char *name);

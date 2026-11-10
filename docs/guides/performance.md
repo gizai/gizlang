@@ -49,7 +49,9 @@ A session is a private folder (mode 0700) under `$GIZLANG_PROFILE_DIR/ID`, by de
 `session.json`, a folder for each run, the program's output in `output.log`, and a file for each process (mode 0600:
 stacks and arguments may be private). `latest` names the newest. A session's runs record every process the program
 starts (`GIZLANG_PROFILE=DIR/%p`): a test runner, the compiler, workers, servers it starts, also through a program that
-is not Gizlang (`env`, a shell). `--limit-bytes N` stops a process's recording at N bytes (1 GiB by default), and says
+is not Gizlang (`env`, a shell). Each recording adds its start time and instance to the PID filename, preserving
+successive program images across `exec`. CPU totals cover each image separately; causal paths retain the predecessor.
+`--limit-bytes N` stops a process's recording at N bytes (1 GiB by default), and says
 so. Each new session first removes the sessions that ended 7 days ago and ends the recording of older running ones;
 `gc --days N` does it now. While `run` runs, each finished run prints a progress line to standard error
 (`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`); standard output holds the envelope alone.
@@ -194,6 +196,7 @@ counts by its part inside it. Unknown flags, phases, targets, sort orders and ru
 GPU timing and code share one entry: `resource S gpu` for recorded work, `resource S gpu --kernels`
 for kept code and tuning, then `--kernel TEXT` or `--against S2` to inspect or compare kernels.
 Code inspection covers the selected runs' kept kernels; phase and time filters apply to recorded work only.
+Combining `--kernels` with those filters is a usage error. `--kernel` and `--against` require `--kernels`.
 
 ## Spans
 
@@ -368,3 +371,7 @@ The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes h
 owns causal diagnosis and resource views; `session.giz` owns recording lifecycle and envelopes.
 `display.giz` renders answers without reading a recording. Source lines use the host's `addr2line`;
 symbol names use `nm`. `capabilities` reports these dependencies.
+Release packaging follows the reader's imports and preserves their relative paths under
+`share/gizlang/profile`, including the CLI command table. The packed reader runs without checkout sources.
+`export --redact` replaces recorded stack names with stable anonymous names in folded and pprof exports;
+weights and call structure remain available.
