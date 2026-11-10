@@ -330,6 +330,8 @@ static void profile_submit(Gizlang_IOOp *operation){
     operation->profile_task=gizlang_profile_task;operation->profile_parent=gizlang_profile_span;
     operation->profile_start=gizlang_profile_ns();gizlang_profile_submitted=operation->profile_id;
 }
+/* 2048 in an event's kind: the stream is a pipe (a child's output, a Unix socket), not TCP. */
+static int64_t profile_piped(Gizlang_TCP *tcp){return tcp&&((uv_handle_t *)&tcp->pipe)->type==UV_NAMED_PIPE?2048:0;}
 static int profile_descriptor(Gizlang_TCP *tcp,Gizlang_UDP *udp,int fd){
     uv_os_fd_t descriptor;
     if(tcp&&!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor))return (int)descriptor;
@@ -344,8 +346,9 @@ static void profile_complete(Gizlang_IOOp *operation){
     /* An accept's connection is the new socket's. */
     if(operation->kind==7&&!operation->status&&operation->accepted&&*operation->accepted)fd=profile_descriptor(*operation->accepted,NULL,fd);
     const uint64_t task=gizlang_profile_task;gizlang_profile_task=operation->profile_task;
-    /* a: the kind, 256 when the kernel's ring ran it, 512 when a pool thread did (b is then its wait in the queue). */
-    const int64_t how=(int64_t)operation->kind|(operation->ringed?256:0)|(operation->profile_ran?512:0);
+    /* a: the kind, 256 when the kernel's ring ran it, 512 when a pool thread did (b is then its wait in the queue),
+     * 2048 for a pipe. */
+    const int64_t how=(int64_t)operation->kind|(operation->ringed?256:0)|(operation->profile_ran?512:0)|profile_piped(operation->tcp);
     const int64_t queued=operation->profile_ran?(int64_t)(operation->profile_ran-operation->profile_start):0;
     const size_t named=operation->kind==8?strlen(profile_host):0;
     gizlang_profile_event(PROFILE_IO,operation->profile_start,now,operation->profile_id,operation->profile_parent,fd,
@@ -361,7 +364,7 @@ static void profile_flow(Gizlang_TCP *tcp,int kind,uint64_t *since,uint64_t *byt
     if(!*count||(now&&now-*since<1000000))return;
     const uint64_t end=now?now:gizlang_profile_ns();
     gizlang_profile_event(PROFILE_IO,*since,end,0,gizlang_profile_span,profile_descriptor(tcp,NULL,-1),(int64_t)*bytes,0,
-        kind|1024,(int64_t)*count,NULL,0);
+        kind|1024|profile_piped(tcp),(int64_t)*count,NULL,0);
     *bytes=*count=0;
 }
 static void complete(Gizlang_IOOp *operation) {
