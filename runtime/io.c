@@ -1398,11 +1398,13 @@ struct Gizlang_ChildProcess {
     uint64_t profile_id,profile_parent,profile_task;  /* its id in the profile, and the span and task that started it */
     char program[160];          /* its base name and the base names of its last three arguments (the input and output) */
 };
-/* The profile's name of a child: PROGRAM's base name and the base names of its last three ARGS, as `clang unit-e67.ll -o
- * x.o.tmp`, so a long compile names its unit. */
+/* The profile's name of a child: PROGRAM's base name, its first argument when there are more than four (a command's
+ * verb: `giz build main.giz -o app` was `giz main.giz -o app`), and the base names of its last three ARGS, as `clang
+ * unit-e67.ll -o x.o.tmp`, so a long compile names its unit. */
 static void child_what(char *out,size_t size,const char *program,char **args){
     const char *base=strrchr(program,'/');int at=snprintf(out,size,"%s",base?base+1:program);
     int count=0;while(args&&args[count])count++;
+    if(count>4&&at>=0&&(size_t)at<size&&args[1][0]!='-'&&!strchr(args[1],'/'))at+=snprintf(out+at,size-at," %s",args[1]);
     for(int i=count>4?count-3:1;i<count&&at>=0&&(size_t)at<size;i++){
         const char *word=strrchr(args[i],'/');at+=snprintf(out+at,size-at," %s",word?word+1:args[i]);
     }
