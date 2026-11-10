@@ -161,8 +161,8 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
 the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.first(n)` the first N rows for a bounded list, and `tbl.length`/`tbl.total()` the total.
 
-`tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into SQL with typed
-parameters; the page values enter as parameters, never as text. A condition has `row.field` compared with a value of the page
+`tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into the model's typed
+query tree (gizlang/expr); each page value is a slot of its field's type, never SQL text. A condition has `row.field` compared with a value of the page
 (`===`, `!==`, `<`, `<=`, `>`, `>=`), `&&`, `||`, `!`, a boolean field, and `row.field.includes(v)`, `.startsWith(v)`, `.endsWith(v)`, and `row.field.matches(v)` for a `@Model.Search` field: a
 typeahead `match` (every word, prefixes, typos, Hangul initials, the other keyboard layout), best first unless the `where` has an `order`.
 `a.matches(v) || b.matches(v)` with one value searches both fields as one (BM25F: each index's weight times its score).
@@ -406,7 +406,7 @@ script is TypeScript, and these forms differ from Gizlang's:
   `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`). A page makes the
   tables it shows when they are missing.
 - `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)` and `tbl.removeWhere(row => cond)` are queries,
-  as on giz: the compiler makes the condition SQL, and the database filters, orders and limits, so a page reads only
+  as on giz: the compiler makes the condition a typed tree, and the database filters, orders and limits, so a page reads only
   the rows it shows. The order may be any text of the page; `row.field.matches(value)` is `includes`.
 - A rule of a field refuses a form with status 422 and the reason in the field's slot; a bound field that another tab
   changed meanwhile is a 409 conflict. A handler refuses the same way with `throw rejected(new Map([["text", "Too
