@@ -37,7 +37,8 @@ them built.
 
 Source tools link once against their host C library. Portable static tools belong to release construction; a source
 command does not relink its CLI or compiler against the Gizlang C library. Source execution prepares one fast program
-and starts no detached release build. `run --release` explicitly selects the optimized path.
+and starts no detached release build. `run --release` explicitly selects the optimized path. `build --store` uses
+normal build admission and prepares the cached program without copying an output file.
 
 Program preparation captures compiler input once for its key and compilation. Its SDK archive includes the reached
 SDK modules and their dependencies. Library artifacts contain position-independent objects, interfaces and relative
