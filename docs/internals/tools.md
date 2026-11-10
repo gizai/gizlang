@@ -47,7 +47,9 @@ compressed archives. Library identities include the compiler, target, code gener
 changes to CLI scheduling or store transport do not invalidate them. A shared consumer links those objects locally
 with relative loader references; a static consumer neither builds nor transfers the shared links.
 All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap reads its protocol
-scripts from the same store owner. Generation emission checks and compiles live code once; preparation does not run
+scripts from the same store owner. Files and folders share one upload path: it stages immutable links, then packs
+folders and transfers them in the background. Compression never holds the SDK or library build lock.
+Generation emission checks and compiles live code once; preparation does not run
 a separate whole-source check. Cached programs execute without taking a compilation slot.
 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They

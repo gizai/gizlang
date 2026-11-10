@@ -733,6 +733,8 @@ Test: `tests/compiler/resident`.
 
 The parser records the first and last lexical token of each source declaration in the
 numeric index owner (`names.recordSourceRange`, `W_SOURCE_RANGES`).
+Debug sites use the lexer's recorded line before moving the source cursor. Only lowering-created tokens need to
+count crossed bytes; emitted code can visit source positions in either order.
 
 - Content hashes, meaning hashes and declaration edit spans use that range.
 - Lexical tokens added after synthetic documentation tokens do not change the range and

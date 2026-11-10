@@ -76,7 +76,10 @@ offsets or through `__tls_get_addr`; its initial image is copied into each runni
 one locale is C.UTF-8 (`libc/locale.giz`), with glibc's `locale_t` layout that libstdc++ reads. `regexec`
 (`libc/regex.giz`) gives the leftmost match that a greedy backtracking search finds first, which is not always POSIX's
 longest, and `regcomp` refuses back-references. Rounding stays to nearest, and `fetestexcept` reports no flag.
-program that loads kernel units also exports `gizlang_*` to them.
+A program that loads kernel units also exports `gizlang_*` to them. Both live hosts export the kernel toolchain
+guard through the same link policy as native programs (`tools/cli/build.giz` `kernelLoading`). A source host uses
+its prebuilt compiler's SDK interface key; a release host uses its release key. Without this guard, a compiled unit
+fails to load and the database uses its interpreter.
 Feature checks read CPUID (`cpu.giz`
 `gizlang_cpu_has`), so the link needs no compiler-rt. `gizlang/tls` runs the
 Gizlang TLS 1.3 engines of `sdk/net/tls.giz` (X25519 and P-256, with a HelloRetryRequest; AES-128-GCM and
@@ -231,7 +234,7 @@ Verification:
 - Pure parallel workers inherit it without a World and without a change to their allocation budget.
 - Dispatch restores the previous token before a fault propagates.
 - `Live.generation()` reads the newest publication. A page stamps it (`data-generation`), and a development page that is older than the one the host announces fetches itself again.
-- The live builder compares each source's identity, size and modification and change times, including missing sources and source directories. Deletion, atomic replacement, preserved modification times and new routes therefore invalidate the build. Each host owns its build diagnostics. On Linux it holds its CLI executable open, so a tool rebuild can unlink that path without disabling edits.
+- The live builder compares each source's identity, size and modification and change times, including missing sources and source directories. Deletion, atomic replacement, preserved modification times and new routes therefore invalidate the build. Each host owns its build diagnostics. On Linux the CLI pins its executable before replacing itself with the host, so a tool rebuild can unlink that path during preparation or later edits.
   It checks source identity before waiting for an event, including after watch setup and each build, so an edit in those gaps is observed.
 - Dispatch tables are reclaimed when no activation holds them. Each table leases its generation's module.
   The loader closes a module when its lease count is zero. Constants,
