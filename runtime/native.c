@@ -154,24 +154,6 @@ int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t addre
 #endif
     return 0;
 }
-/* Writes the cache lines of LENGTH bytes at ADDRESS back to memory and drops them, for a device that does not snoop the
- * CPU caches (the NPU reads what memory holds): clflush and a fence on x86, dc civac and a barrier on Arm. */
-int64_t gizlang_native_flush(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length) {
-    (void)ctx;
-    if (length < 0 || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
-    uintptr_t at = (uintptr_t)address & ~(uintptr_t)63, end = (uintptr_t)address + (uintptr_t)length;
-#if defined(__x86_64__) || defined(__i386__)
-    for (; at < end; at += 64) __builtin_ia32_clflush((const void *)at);
-    __builtin_ia32_mfence();
-#elif defined(__aarch64__)
-    for (; at < end; at += 64) __asm__ volatile("dc civac, %0" : : "r"(at) : "memory");
-    __asm__ volatile("dsb sy" : : : "memory");
-#else
-    (void)at; (void)end;
-#endif
-    return 0;
-}
-
 /* A CPU kernel run on every core: void kernel(const uint64_t *arguments,
  * int64_t begin, int64_t end) over [0, count) in chunks of GRAIN, on
  * Task.parallel's one pool (runtime/parallel.c). */
@@ -181,8 +163,8 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, int32_t (*run)(Gizlang_Context *,
 static int32_t run_chunk(Gizlang_Context *ctx, void *shared, int64_t index, void *cell) {
     (void)ctx; (void)cell;
     Launch *launch = shared;
-    int64_t begin = index * launch->grain, end = begin + launch->grain;
-    if (end > launch->count) end = launch->count;
+    int64_t begin = index * launch->grain, left = launch->count - begin;
+    int64_t end = left < launch->grain ? launch->count : begin + launch->grain;
     launch->kernel(launch->arguments, begin, end);
     return 0;
 }
@@ -190,7 +172,7 @@ int64_t gizlang_native_parallel(int32_t *status, Gizlang_Context *ctx, int64_t k
     if (!kernel || count < 0 || grain <= 0) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
     if (!count) return 0;
     Launch launch = { (Kernel)(uintptr_t)kernel, (const uint64_t *)(uintptr_t)arguments, count, grain };
-    int64_t chunks = (count + grain - 1) / grain;
+    int64_t chunks = 1 + (count - 1) / grain;
     if (chunks == 1) { launch.kernel(launch.arguments, 0, count); return 0; }
     int32_t failed = gizlang_parallel(ctx, run_chunk, &launch, chunks, NULL, 0);
     if (failed) *status = failed;
