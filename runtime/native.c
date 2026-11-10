@@ -231,14 +231,24 @@ int64_t gizlang_native_queue(int32_t *status, Gizlang_Context *ctx) {
 void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     if (!queue) return;
-    Released *list = atomic_exchange(&((Queue *)(uintptr_t)queue)->head, NULL), *ordered = NULL;
+    Queue *pending = (Queue *)(uintptr_t)queue;
+    Released *list = atomic_exchange(&pending->head, NULL);
     int64_t count = 0;
-    while (list) { Released *next = list->next; list->next = ordered; ordered = list; list = next; count++; }
+    for (Released *at = list; at; at = at->next) count++;
     if (!count) return;
     W *words = gizlang_buffer_allocate(ctx, (uint64_t)count * 24);
-    if (!words) { *status = GIZLANG_FAULT_MEMORY; while (ordered) { Released *next = ordered->next; free(ordered); ordered = next; } return; }
-    int64_t i = 0;
-    while (ordered) { Released *next = ordered->next; words[i++] = ordered->release; words[i++] = ordered->a; words[i++] = ordered->b; free(ordered); ordered = next; }
+    if (!words) {
+        /* Keep older releases behind any concurrently queued ones; a failed drain gives up no ownership. */
+        for (;;) {
+            Released *newer = atomic_exchange(&pending->head, NULL);
+            if (newer) { Released *tail = newer; while (tail->next) tail = tail->next; tail->next = list; list = newer; }
+            Released *empty = NULL;
+            if (atomic_compare_exchange_strong(&pending->head, &empty, list)) break;
+        }
+        *status = GIZLANG_FAULT_MEMORY; return;
+    }
+    int64_t i = count * 3;
+    while (list) { Released *next = list->next; i -= 3; words[i] = list->release; words[i + 1] = list->a; words[i + 2] = list->b; free(list); list = next; }
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)words, count * 24};
 }
 /* C callbacks for a library that calls back on the caller's thread (NVDEC's

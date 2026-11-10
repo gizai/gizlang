@@ -51,6 +51,7 @@ u128 __multi3(u128 a, u128 b) {
  * with its size in a 16-byte header, keeping 16-byte alignment. */
 enum { HEADER = 16 };
 void *malloc(size_t size) {
+    if (size > (size_t)-1 - HEADER) return 0;
     uint64_t *block = gizlang_block_alloc((uint64_t)size + HEADER);
     if (!block) return 0;
     block[0] = (uint64_t)size + HEADER; return block + 2;
@@ -63,6 +64,7 @@ void *calloc(size_t count, size_t size) {
     return data;
 }
 void *realloc(void *data, size_t size) {
+    if (size > (size_t)-1 - HEADER) return 0;
     if (!data) return malloc(size);
     uint64_t *block = (uint64_t *)data - 2;
     uint64_t *moved = gizlang_block_resize(block, block[0], (uint64_t)size + HEADER);

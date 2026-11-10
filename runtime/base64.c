@@ -18,7 +18,8 @@ typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_Coded;
 static const char base64_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 #if defined(__x86_64__)
 #include <immintrin.h>
-__attribute__((target("avx2"))) static int64_t base64_encode_avx2(const uint8_t *in, int64_t n, char *out, int64_t *produced) {
+/* Keep hot loops aligned when validation changes the size of their caller. */
+__attribute__((target("avx2"), aligned(64))) static int64_t base64_encode_avx2(const uint8_t *in, int64_t n, char *out, int64_t *produced) {
     int64_t i = 0, o = 0;
     const __m256i shuffle = _mm256_set_epi8(10, 11, 9, 10, 7, 8, 6, 7, 4, 5, 3, 4, 1, 2, 0, 1,
                                             10, 11, 9, 10, 7, 8, 6, 7, 4, 5, 3, 4, 1, 2, 0, 1);
@@ -41,7 +42,7 @@ __attribute__((target("avx2"))) static int64_t base64_encode_avx2(const uint8_t 
 }
 /* Whole blocks of 32 valid characters; stops before the last four (padding)
  * and at the first block holding anything else. Writes 32 bytes per 24. */
-__attribute__((target("avx2"))) static int64_t base64_decode_avx2(const uint8_t *in, int64_t n, uint8_t *out, int64_t *produced) {
+__attribute__((target("avx2"), aligned(64))) static int64_t base64_decode_avx2(const uint8_t *in, int64_t n, uint8_t *out, int64_t *produced) {
     const __m256i lo_table = _mm256_setr_epi8(0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A,
                                               0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A);
     const __m256i hi_table = _mm256_setr_epi8(0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
@@ -70,6 +71,7 @@ static int base64_avx2(void) { static GIZLANG_TLS int known = -1; if (known < 0)
 #endif
 void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
     memset(result, 0, sizeof(*result));
+    if (n < 0 || n > INT64_MAX / 4 * 3 || (n && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;
     int64_t length = (n + 2) / 3 * 4;
@@ -93,6 +95,7 @@ void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t a
 }
 void gizlang_text_base64_decode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
     memset(result, 0, sizeof(*result));
+    if (n < 0 || (n && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return; }
     if (n % 4) { result->error = 1; return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;
