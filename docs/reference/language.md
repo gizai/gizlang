@@ -642,9 +642,12 @@ function describe(n: i64): string {
     or `return r;` in a function that returns a `Result`), or as `try r`, `r!` or `r.unwrap()` where the value is not
     an `Option`;
   - the value of a lambda whose result type its `return`s give: a lambda cannot throw (`Task.spawn(() => read())`).
-  A method that `T` lacks and `Result` has reads it too: `f().valueOr(x)`, `f().mapErr(g)`, `f()!`. A call
-  through a function value or an interface method throws when its type declares `T throws E`
+  A method that `T` lacks and `Result` has reads it too (`f().isOk()`). A call through a function value or an interface method throws when its type declares `T throws E`
   (`take(self: Self, n: i64): i64 throws string;`); one that declares a `Result` returns it.
+- Each of these readings warns (W_RESULT_VALUE) and names its rewrite: try/catch, try/finally or `using`, a thunk
+  `() => f()` for a Result argument, Task.Reply between tasks.
+- Three forms on a throwing call do not warn, as `??` is a form on an Option: `f().valueOr(x)` is the value or x,
+  `f().mapErr(g)` throws `g(e)` for a failure e, and `f()!` is the value or a fault. Each is written on the call itself.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
