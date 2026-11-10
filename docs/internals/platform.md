@@ -48,5 +48,15 @@ The table below is generated and verified by `bin/giz structure --doc` from `str
 | `SQL identifier` | `sdk/core/text.giz` | One SQL delimited identifier: the name quoted, with its embedded quotes doubled | `quoteIdentifier` |
 | `Hex` | `sdk/core/text.giz` | Lowercase hexadecimal of bytes, and its strict decoder | `hexEncode`, `hexDecode` |
 | `Aggregate names` | `model/sql/aggnames.giz` | Which SQL function names are aggregates: the parser, the binder and the catalog checks read them here | `isAggregate`, `isAggregateCall` |
+| `Integer parsing` | `sdk/core/text.giz` | Strict decimal and radix integer parsing: each text is ok, invalid or overflow, never a guess | `parseI64`, `parseRadix` |
+| `Date and time format` | `sdk/core/time.giz` | A time as text in a format string, and the reverse: formatTime and parseTime of the one time module | `formatTime`, `parseTime` |
+| `HTTP date` | `sdk/net/http.giz` | The HTTP date of RFC 9110 (IMF-fixdate, RFC 850 and asctime): one writer and one parser | `httpDate`, `parseHttpDate` |
+| `Expression SQL` | `model/sql/render.giz` | A syntax tree printed as SQL text of a dialect, with the values bound as parameters | `mutation`, `bound`, `boundMutation`, `expressionText`, `boundCondition` |
+| `HTML text` | `sdk/format/html.giz` | The Html value, and the escaping of text and attribute values that every HTML writer shares | `Html`, `escape`, `unescape` |
+| `HTML parser` | `browser/html.giz` | HTML bytes to a Document in one pass, and the serializer back to HTML | `documentSource`, `documentEncoding`, `serialize` |
+| `CSS sheet` | `browser/css.giz` | CSS text to a Sheet: rules with their selectors, declarations and media conditions | `Declaration`, `Rule`, `declarations` |
+| `CSS tokens` | `browser/syntax.giz` | CSS Syntax 3 tokens: the one tokenizer, and the token walks that the later stages share | `Token`, `tokenize` |
+| `CSS selector` | `browser/selector.giz` | Selectors (Selectors Level 4) compiled once to flat parts, and matched against the document | `Selector`, `parseList`, `matches`, `query`, `matchesText` |
+| `DOM` | `browser/dom.giz` | The document as flat columns of nodes and atoms, with the input edits and text steps of a page | `Edit`, `Step` |
 
 <!-- /structure:concepts -->
