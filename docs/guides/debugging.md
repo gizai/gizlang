@@ -19,7 +19,7 @@ writes them.
 | Why does it fail here, with these values? | `giz debug` with a breakpoint, or with no breakpoint: [it stops at the fault](#stops-at-faults) |
 | Where did a fault come from, after the fact? | The fault report on standard error: each frame, its line and the innermost frame's arguments |
 | A run that fails only sometimes | `giz run --record LOG`, then `giz run --replay LOG` replays the same inputs ([command line](command-line.md#record-and-replay)) |
-| Why is it slow? | [`giz profile`](performance.md); `top --measure device` for GPU kernels |
+| Why is it slow? | [`giz profile`](performance.md); `resource SESSION gpu` for GPU timing, `resource SESSION gpu --kernels` for kernel code, and `top SESSION --measure device` for device buffer allocations |
 | What did a GPU kernel compile to? | `GIZLANG_GPU_SOURCES=FOLDER` keeps each kernel's source; an edited copy there runs instead ([settings](../reference/settings.md)) |
 
 ## Start a session
