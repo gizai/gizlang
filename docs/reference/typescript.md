@@ -17,7 +17,9 @@ statements at the top level of a file run in order as its `main`; such a file ha
 
 **Types.** `i64` and `f64` (`number` is `f64`), `u64`, `bool`, `string`, `bytes`, `Vec<T>`
 (`T[]`). A `string` is UTF-8. Its `.length` and its indexes count UTF-16 code units, as in TypeScript; `s.byteLength` and the
-`byte*` members count bytes. The one implicit conversion is an integer
+`byte*` members count bytes. A string never holds half of a surrogate pair: for `"😀"` (two units) `charAt(1)`,
+`slice(0, 1)` and `slice(1)` are `""` where TypeScript gives a lone surrogate, `split("")` gives one item, not two, and
+`"x".padStart(2, "😀")` is `"x"`. `length` (2), `charCodeAt` and `indexOf` give TypeScript's numbers. The one implicit conversion is an integer
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
 truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
@@ -261,7 +263,7 @@ method, with no annotation, and compiles to a direct call.
   `merge`; `new Set<K>()` with `add`, `has`, `delete`, `size` and `values`. `new Map([[k, v], ...])` and
   `new Set([a, b])` start with those items, and `[...s]` spreads a Set (or a Map's values) as it spreads a Vec.
   `new Map()` takes its type arguments from the type expected. `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`.
-- `Array.from(x)` makes a Vec of a Vec, a Set or a Map's values, and `Array.from({ length: n }, (_, i) => f(i))` makes
+- `Array.from(x)` makes a Vec of a Vec, a Set, a Map's values or a string's characters (as `for...of` reads them), and `Array.from({ length: n }, (_, i) => f(i))` makes
   `n` items.
 - A regex literal `/a+b/u` is a gizlang/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
   import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
