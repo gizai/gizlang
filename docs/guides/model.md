@@ -63,73 +63,13 @@ The Shape is the one type source:
 
 ## Try the model in one file
 
-This program uses a record type with no web app. It reads the Shape, makes the table for SQLite, checks a form
-with three problems, turns a record into a row and the row into JSON, and flattens a record to words and back.
-It is `examples/cli/orders.giz`, and a test checks its output.
-
-```typescript gizlang file="examples/cli/orders.giz"
-// A model without a web app: one record type is the table, the form check, the stored row and the JSON.
-// The program reads the type while it runs (`Model.shape`, `Memory.describe`), so no file is generated.
-// Run: giz examples/cli/orders.giz
-import * as Model from "gizmodel/model";
-import * as Memory from "gizlang/memory";
-import {dialectOf} from "gizmodel/sql/types/dialect";
-
-/** An order of a customer. */
-@Model.Table("orders") @Model.Submit("Save")
-type Order = {
-    @Model.Key
-    id: i64;
-    @Model.Values("open,paid,void") @Model.Label("State")
-    state: string;
-    @Model.Min(0)
-    cents: i64;
-    note: Option<string>;
-};
-
-function main(): void {
-    // The Shape: read once from the declaration, its annotations included.
-    const shape = Model.shape<Order>();
-    console.log(`${shape.name} is table ${shape.table!} with ${shape.fields.length} fields`);
-
-    // The table, for each SQL engine.
-    for (const statement of Model.ddl(shape, dialectOf("sqlite"))!) { console.log(statement); }
-
-    // A form: every problem comes back in one rejection.
-    const bad = Model.noFields().with("id", "1").with("state", "lost").with("cents", "-5");
-    try {
-        void try Model.read(shape, bad);
-        console.log("accepted");
-    } catch (rejection) {
-        for (const problem of rejection.problems) { console.log(problem.message); }
-    }
-
-    // A record becomes a stored row and comes back; the JSON is made from the row.
-    const order: Order = { id: 7, state: "paid", cents: 1250, note: "gift" };
-    const row = Model.rowOf<Order>(shape, order);
-    console.log(string(Model.json(shape, row)));
-    const back = Model.valueOf<Order>(shape, Model.valuesOf<Order>(shape, order));
-    console.log(`${back.state} ${back.cents}`);
-
-    // Any record flattens to words and back, with no generated code.
-    const again = Memory.unflatten<Order>(Memory.flatten(order));
-    console.log(`${again.id}`);
-}
-```
-
-```text output
-Order is table orders with 4 fields
-CREATE TABLE IF NOT EXISTS "orders" ("id" INTEGER NOT NULL, "state" TEXT NOT NULL, "cents" INTEGER NOT NULL, "note" TEXT, PRIMARY KEY ("id")) WITHOUT ROWID
-State: Choose an allowed value.
-cents: 0 is the minimum.
-{"id":7,"state":"paid","cents":1250,"note":"gift"}
-paid 1250
-7
-```
+[`examples/data/model.giz`](https://github.com/gizai/gizlang/blob/main/examples/data/model.giz) uses a record type with no web app. It reads the Shape,
+makes the table for SQLite, checks a form with two problems, and turns a record into a row and the row into JSON:
+`giz examples/data/model.giz`. Its `// expect:` lines are its output, and a test checks them.
 
 The program reads the type while it runs. `Memory.describe<T>()` (`gizlang/memory`) gives the declaration of a type
 with its docs and annotations, `Model.shape<T>()` builds the Shape from it, and `Memory.flatten` and
-`Memory.unflatten<T>` turn any record into words and back. Nothing is generated, so a change of the type is a
+`Memory.unflatten<T>` turn any record into words and back (`examples/systems/memory.giz`). Nothing is generated, so a change of the type is a
 change of the Shape on the next build.
 
 ## Query by lambdas

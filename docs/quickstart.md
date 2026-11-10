@@ -51,7 +51,7 @@ cd hello
 | `main.test.giz` | Its test |
 | `package.json` | The entry file and the toolchain version |
 
-`giz init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, and `--template visits` a web server over SQL.
+`giz init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
 
 ## 3. Run it
 
@@ -129,7 +129,7 @@ After the first program, choose the shortest path to a useful result.
 
 | Goal | Next page | Result |
 | --- | --- | --- |
-| See the platform quickly | [Learning and examples](learning.md#platform-tour) | Run one example for each major subsystem |
+| See the platform quickly | [Learning and examples](learning.md#examples) | Run one recipe for each concept |
 | Learn the language | [Language guide](guides/language.md) | Write typed native programs |
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [GizWeb guide](guides/web.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |

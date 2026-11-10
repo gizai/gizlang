@@ -47,7 +47,7 @@ what each control changes, and which condition is a database query. There are no
 ```
 
 `create={todos}` adds a row whose fields are the named inputs. `value={filter}` is two-way, and `checked={t.done}` writes the row.
-The model is a schema value (examples/todo/model.ts). Its `text({ min: 1, max: 80 })` holds the rules of the
+The model is a schema value (examples/apps/todo/model.ts). Its `text({ min: 1, max: 80 })` holds the rules of the
 form: a refusal is answered with status 422 and the reason in `<output role="alert">`.
 
 ## 2. Three kinds of file
@@ -202,7 +202,7 @@ table whose cells of the fields that are not the key are bound controls, as `val
 field through the Gate, and a field that another person changed meanwhile is a conflict. Without script the editable grid is a form;
 with the `giz-grid` element, which every Pages app serves ([components](https://github.com/gizai/gizlang/blob/main/web/components/README.md#library-elements)),
 the table is a view (`/_view/NAME`, web/view.giz): the database sorts, filters, groups, pivots and charts every row, and an edit, a
-paste or a fill is one transaction of the view ([examples/web/workspace](https://github.com/gizai/gizlang/tree/main/examples/web/workspace) provides a full runnable showcase). A page with a design writes its own markup.
+paste or a fill is one transaction of the view ([examples/apps/atlas](https://github.com/gizai/gizlang/tree/main/examples/apps/atlas) provides a full runnable showcase). A page with a design writes its own markup.
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
 `curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader.
@@ -373,7 +373,7 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
 `bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One source of GizWeb serves it on each of them:
 the `.giz` framework, which `giz publish --npm` generates as ES modules. `giz app.ts` runs the same files as native code
-(below). [examples/todo](https://github.com/gizai/gizlang/tree/main/examples/todo/) is such an app:
+(below). [examples/apps/todo](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/) is such an app:
 
 ```
 app.ts          import { app } from "gizweb"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
@@ -419,7 +419,7 @@ script is TypeScript, and these forms differ from Gizlang's:
 - `listen` first compiles the `.ghtml` files and the routes of `pages/` with the GHTML compiler, which the `gizweb`
   package carries as JavaScript, to modules in `.gizweb/` beside the app; an app's `.gitignore` holds `.gizweb/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
-  password (`examples/web/notes`). The Gate, the agent tools and the catalogs are the same on every runtime: the
+  password (`examples/apps/_merge/notes`). The Gate, the agent tools and the catalogs are the same on every runtime: the
   framework is one source.
 
 On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizWeb is

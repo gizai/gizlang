@@ -19,7 +19,7 @@ pages, and it passes the words and the actions to the components.
 ## Run a complete sign-in app
 
 After [installing the toolchain](../quickstart.md), copy the
-[notes example](https://github.com/gizai/gizlang/tree/main/examples/web/notes) into an empty project folder. Its
+[notes example](https://github.com/gizai/gizlang/tree/main/examples/apps/_merge/notes) into an empty project folder. Its
 `app.ts` turns sign-in on when a password and a stable session secret are set:
 
 ```sh

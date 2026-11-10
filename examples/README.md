@@ -1,4 +1,53 @@
 # Examples
 
-Complete applications that must build and run (`tests/examples`). The list, and what each shows, is in
-[the examples guide](../docs/learning.md).
+One concept, one example. Each recipe runs alone and uses only public modules. Its header comment says the goal, what
+to read first, the command, what it needs and what to read next; its `// expect:` lines are its exact output.
+`giz test` runs each recipe and compares its output with those lines, and `tests/examples` checks that every example
+builds with no warning. Run the commands from the root of a checkout.
+
+| Concept | Path | Run | You learn |
+| --- | --- | --- | --- |
+| Hello and a first test | [start](start) | `giz examples/start/main.giz` | `giz init` copies it |
+| Records, unions, interfaces, generics | [language/types.giz](language/types.giz) | `giz examples/language/types.giz` | The type system |
+| Errors: `throws`, try/catch/finally, `valueOr`, `mapErr`, `!`, Option | [language/errors.giz](language/errors.giz) | `giz examples/language/errors.giz` | How failure flows |
+| Calling TypeScript and Python | [language/polyglot](language/polyglot) | `giz examples/language/polyglot/main.giz` | Imports of `.ts` and `.py` |
+| Files, arguments, exit codes | [runtime/files.giz](runtime/files.giz) | `giz examples/runtime/files.giz examples/runtime/words.txt` | A command-line tool |
+| Parallel tasks | [runtime/parallel.giz](runtime/parallel.giz) | `giz examples/runtime/parallel.giz` | `Task.parallel` |
+| Channels and replies | [runtime/channel.giz](runtime/channel.giz) | `giz examples/runtime/channel.giz` | `Task.channel`, `Task.Reply` |
+| Cancellation and time limits | [runtime/cancel.giz](runtime/cancel.giz) | `giz examples/runtime/cancel.giz` | `Task.cancel`, `Task.within` |
+| GizDB and SQL | [data/sql.giz](data/sql.giz) | `giz examples/data/sql.giz` | A database in the program |
+| A model: Shape, table, form, JSON | [data/model.giz](data/model.giz) | `giz examples/data/model.giz` | One type, many uses |
+| Typed reads: Find, Frame, `select` | [data/find.giz](data/find.giz) | `giz examples/data/find.giz` | Queries checked by the compiler |
+| Transactions | [data/transaction.giz](data/transaction.giz) | `giz examples/data/transaction.giz` | All or nothing |
+| Permissions | [data/permissions.giz](data/permissions.giz) | `giz examples/data/permissions.giz` | Grants, roles, agents |
+| GizFS objects | [data/objects.giz](data/objects.giz) | `giz examples/data/objects.giz` | Buckets and objects |
+| An API service | [web/service](web/service) | `giz examples/web/service/app.ts` | One handler over SQL (`--template visits`) |
+| HTTP below GizWeb | [web/http](web/http) | `giz examples/web/http/main.giz` | Routes, markup, forms |
+| Tensors | [ai/tensors.giz](ai/tensors.giz) | `giz examples/ai/tensors.giz` | `gizai/tensor` |
+| Autodiff | [ai/autodiff.giz](ai/autodiff.giz) | `giz examples/ai/autodiff.giz` | Gradients and descent |
+| A Tile kernel, CPU and GPU | [ai/kernel.giz](ai/kernel.giz) | `giz examples/ai/kernel.giz` | `kernel(body)` and `run` |
+| Train, evaluate, save, infer | [ai/train.giz](ai/train.giz) | `giz examples/ai/train.giz` | `gizai/ml` |
+| A local language model | [ai/llm.giz](ai/llm.giz) | `giz examples/ai/llm.giz` (needs the model) | `gizai/ai` |
+| An agent with a typed tool | [ai/agent.giz](ai/agent.giz) | `giz examples/ai/agent.giz` | `gizai/agent` |
+| Devices and sensors | [systems/devices.giz](systems/devices.giz) | `giz examples/systems/devices.giz` | `gizhw` |
+| Calling C | [systems/ffi.giz](systems/ffi.giz) | `giz examples/systems/ffi.giz` | `declare function` |
+| Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
+| A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizWeb (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
+| The complete reference app | [apps/atlas](apps/atlas) | `giz examples/apps/atlas/main.giz` | Grid, admin, chart, tools |
+
+`apps/_merge` holds the notes, pages and comments apps until Atlas has their features.
+
+## The command line on these recipes
+
+- **Run:** `giz FILE` builds the file fast (-O0, cached) and runs it; `giz run --release FILE` runs the optimized
+  program.
+- **Live:** `giz live examples/apps/todo/app.ts` serves the app and loads each saved edit into the running process
+  (with LLVM's JIT on Linux); an open tab shows the change. `giz live examples/start/main.giz` reruns a program.
+- **Check:** `giz check examples/data/find.giz` gives the errors and warnings in seconds, then runs the tests the edit
+  affects.
+- **Test:** `giz test examples/start/main.test.giz` runs the tests of one file.
+- **Build:** `giz build examples/runtime/files.giz -o wordcount` makes one executable.
+- **Profile:** `giz profile run -- giz examples/runtime/parallel.giz`, then `giz profile explain`
+  ([performance](../docs/guides/performance.md)).
+- **Debug:** `giz debug examples/language/errors.giz` stops at a fault and shows the values
+  ([debugging](../docs/guides/debugging.md)).

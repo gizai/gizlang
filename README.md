@@ -29,7 +29,7 @@ Todo application template:
 npm install -g @gizai/cli
 giz init my-app --template todo
 cd my-app
-giz live main.giz
+giz live app.ts
 ```
 
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The

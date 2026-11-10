@@ -8,7 +8,7 @@ shape. Thus you do not need to add a new test to a list.
 
 | Kind | Shape | What it checks |
 |---|---|---|
-| Golden case | `X.giz`, a package folder `X/` or `X.gizgraph`, beside `X.expected`; or `X.giz` alone with a `// expect: TEXT` line (after its SPDX header, if any), where TEXT is the whole output | What the language accepts, rejects and prints. The golden contains `ok`, `error CODE`, the output, or `runtime RNNN`. The canonical projection of a `.giz` case must also be a fixed point that prints the same output at -O2. |
+| Golden case | `X.giz`, a package folder `X/` or `X.gizgraph`, beside `X.expected`; or `X.giz` alone with `// expect: TEXT` lines in its leading comment (after its SPDX header, if any), one line of the output each | What the language accepts, rejects and prints. The golden contains `ok`, `error CODE`, the output, or `runtime RNNN`. The canonical projection of a `.giz` case must also be a fixed point that prints the same output at -O2. |
 | Test file | `NAME.test.giz` | vitest tests, `test("name", () => { ... })`, that check values with `expect`. A failed expectation shows why, with a diff. Only a test that the compiler certifies as pure can use a passing meaning hash again. Tests with effects run again. |
 | Scenario suite | A folder with `run.giz` | A tool or system from end to end. A failure ends it with `sys.exit(1)`, `Suite.fail` or a non-zero result of `main` (its exit status). It passes when it exits with 0. A pass is reused while every input it observed is unchanged: the runner as built, each library unit it loads, each file it read, listed or inspected and each variable it read (the runtime notes them, `GIZLANG_INPUTS`). A Gizlang program a suite starts notes its inputs too, and clang and lld count by their files; a run that started any other program (sh, git, node), connected past its own listeners, resolved a name, or wrote a file it had read, always runs again, and every suite runs at least once a UTC day. Suites share `tools/harness.giz`. The other files of a suite are its fixtures. |
 
@@ -24,7 +24,7 @@ shape. Thus you do not need to add a new test to a list.
 | `tools/NAME/` | Each command: `bind`, `codec`, `edit`, `faults`, `levels` (portable CPU levels), `live`, `lsp`, `repl`, `scripts`, `stable`, `units`, `wasm`. |
 | `db/` | GizDB and the PostgreSQL protocol (`sdk/postgres/cluster/` runs the client against a real server). `db/execution/`, `db/kafka/` and `db/replication/` are nested scenario suites that the runner finds independently. |
 | `web/` | The web platform. `stack/` tests GizStack from end to end. `web/browser/` runs its journeys in a real browser, on desktop and phone, through the DevTools protocol (`cdp.giz`). |
-| `examples/` | That each official program in `examples/` checks and prints what it should, and that each page that shows an example file shows it as it is. |
+| `examples/` | That each official program in `examples/` builds with no warning and the apps pass their tests. `giz test` also runs each recipe of `examples/` as a golden case: its `// expect:` lines. |
 | `docs/` | That each runnable example of the docs prints what its page says. |
 | `bench/` | That the benchmarks still build and agree. |
 
