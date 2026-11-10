@@ -1444,38 +1444,41 @@ the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#
 ```typescript gizlang
 import * as T from "gizai/tensor/core";
 import * as Tile from "gizai/tile/ir";
-import {run} from "gizai/tile/launch";
+import {kernel} from "gizai/tile/launch";
 
-/** relu(a b) into c: a is [m, k], b is [k, n] and c is [m, n]. */
+/** relu(a b): a is [m, k], b is [k, n], c ([m, n]) receives it. */
+const PRODUCT_RELU = kernel((p: Tile.Program, args: Vec<f64>): void => {
+    const i = p.id(0); const j = p.id(1);
+    const A = p.read(0, [128, 32]); const B = p.read(1, [32, 128]);
+    const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
+        (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
+    p.write(2, [128, 128]).put(acc.relu(), [i, j]);
+});
 export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
-    return run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], [a, b, c], (p: Tile.Program): void => {
-        const i = p.id(0); const j = p.id(1);
-        const A = p.read(0, [128, 32]); const B = p.read(1, [32, 128]);
-        const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
-            (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
-        p.write(2, [128, 128]).put(acc.relu(), [i, j]);
-    })[0];
+    return PRODUCT_RELU.run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], [a, b, c])[0];
 }
 ```
 
-- `run(grid, tensors, body)`: `body` once per grid point (1 to 3 sizes, axis 0 fastest); `read` and `write` name a
-  tensor by its index in `tensors`. It returns the tensors written, in
-  the order of `write`. All tensors of a launch are on the host or on one GPU.
+- `kernel(body)` makes a kernel value (a module constant); `K.run(grid, tensors, args)` runs `body` once per grid
+  point (1 to 3 sizes, axis 0 fastest). `read` and `write` name a tensor by its index in `tensors`; `args` (numbers)
+  are what may change the trace, never a captured value. It returns the tensors written, in the order of `write`.
+  All tensors of a launch are on the host or on one GPU; `runAt` takes raw GPU arrays.
 - `Program`: `id(axis)`, `count(axis)`, `int(n)`, `k(x)`, `zeros(shape)`, `full(shape, x)`, `iota(shape, axis)`,
   `read(index, block)`, `write(index, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`, `warps(n)`.
 - `Tile`: a 1-d or 2-d block whose sizes are powers of two (at most 65536 elements); a 1-d tile is the row [1, C].
   It computes in F32 and keeps the storage type of its values (`dtype`). `add sub mul div maximum minimum` broadcast
   as numpy does; `lt le gt ge eq ne` give masks for `select`, `and`, `or`, `not`; `neg abs exp log sqrt rsqrt
-  sigmoid tanh gelu geluErf relu floor`; `sum(axis)`, `max(axis)`, `min(axis)` keep the axis as size 1; `dot`;
+  sigmoid tanh gelu geluErf relu floor sin rint`; `sum(axis)`, `max(axis)`, `min(axis)` keep the axis as size 1; `dot`;
   `transpose`; `to(dtype)` rounds to F32, F16, BF16 or FP8. `k(x)` is a constant in the tile's program.
 - `In.at(coords)` (from `read`) loads the block at block coordinates, `window(offsets)` at element offsets; `Out.put` and
-  `putWindow` store. Out-of-range elements read 0 and are not written. `blocks(axis)` and `dim(axis)` are `Index`es.
+  `putWindow` store, with an optional mask of elements to write. Out-of-range elements read 0 and are not written. `blocks(axis)` and `dim(axis)` are `Index`es.
 - `Index`: `add sub mul div rem minimum maximum` and `k(n)`; `value()` is the index as a [1, 1] tile.
 - `dot` of F16 or BF16 operands of one type runs on matrix cores where `hasMma`; `acc.add(a.dot(b))` accumulates
   there. Other operands use an exact F32 FMA product.
 - `tune(configs, grid, body)` keeps the fastest configuration per GPU and tensor shapes. `source(grid, storage,
   kind, arch, warps, body)` returns the PTX or AMDGPU LLVM a launch would run, with no GPU.
-- Elementwise results equal the CPU's bit for bit. Reductions and `dot` add in an order that depends on the device.
+- The CPU gives a GPU's bits: reductions are the same pairwise tree, and an F32 `dot` the same FMA chain in k order
+  (matrix-core products excepted).
 
 ### `gizai/grad` and `gizai/nn`
 
