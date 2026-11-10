@@ -34,9 +34,8 @@ builds with no warning. Run the commands from the root of a checkout.
 | Calling C | [systems/ffi.giz](systems/ffi.giz) | `giz examples/systems/ffi.giz` | `declare function` |
 | Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
 | A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizWeb (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
-| The complete reference app | [apps/atlas](apps/atlas) | `giz examples/apps/atlas/main.giz` | Grid, admin, chart, tools |
+| The complete reference app | [apps/atlas](apps/atlas) | `giz examples/apps/atlas/main.giz` | Grid, admin, chart, tools, sign-in, per-deal grants, an Action form, a dynamic route, a Markdown page |
 
-`apps/_merge` holds the notes, pages and comments apps until Atlas has their features.
 
 ## The command line on these recipes
 

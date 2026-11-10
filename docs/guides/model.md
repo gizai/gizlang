@@ -110,23 +110,26 @@ type Renamed = { id: i64; name: string; };
 function rename(s: Session, input: Rename): Renamed throws Model.Rejection {
     return { id: input.id, name: input.name };
 }
-export function actions(): Vec<Model.Action<Session>> {
-    return [Model.action<Session, Rename, Renamed>("rename", "Rename a record.", rename)];
-}
+const renaming = Model.action<Session, Rename, Renamed>("rename", "Rename a record.", rename);
+export function actions(): Vec<Model.AnyAction<Session>> { return [renaming.any]; }
 function main(): void {
     const s: Session = { actor: "kim" };
     const out = Model.dispatch(actions(), s, "rename", true, Model.noFields().with("id", "3").with("name", "Bo"));
     match (out) { Model.Outcome.done(json) => { console.log(string(json)); } Model.Outcome.rejected(r) => { console.log(r.message); } Model.Outcome.unknown() => { console.log("unknown"); } }
     console.log(string(Model.handlers(actions()).length));
+    console.log(renaming.call(s, { id: 4, name: "Al" }).name);
 }
 ```
 
 ```text output
 {"id":3,"name":"Bo"}
 1
+Al
 ```
 
-- `Model.handlers(actions())` gives the form and tool descriptions of the registry for `Web.shell` and `Web.actions`.
+- `Model.action` gives the typed Action: `call` runs it in server code with a typed input, and `any` is its entry in a
+  registry, which a page's form, an agent's tool and the JSON API reach by its handler id.
+- `Model.handlers(actions())` gives the form and tool descriptions of the registry for `Web.shell`.
 - `Model.dispatch(actions(), session, id, bare, fields)` runs one action with the fields of a form or a JSON body, and
   answers with an `Outcome`. A name that is not in the registry gives `Outcome.unknown`.
 - Build the registry inside a task that uses it: an action closure cannot be captured by `Task.thread`.

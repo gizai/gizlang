@@ -122,6 +122,11 @@ and does not send the write again; a form without the kernel goes back to the pa
 Route guards run for both ordinary and live rendering. The initial HTML opens no watch; the kernel requests its
 live snapshot explicitly, so a browser with scripts disabled holds no watch lease.
 
+- `<form action={a}>` (a form with no `method`) calls the app's own Action `a` (`Model.action`, listed by `.actions`) with
+  the form's named controls as its input. The compiler checks each control's name and kind against the input record. The
+  Action runs as the person of the page through the same handler as its tool, in the event's transaction.
+- `removeWhere` and the other writes by a condition are calls of server code (an event or an Action's body), never a tool:
+  a condition does not cross the wire. An app that wants one reachable by tools writes a named Action that calls it.
 - `onclick` goes on a `<button>`; `onsubmit` and `create={table}` go on a `<form>`. The value is a call (`todos.remove(t)`), a
   function name or statements separated by `;`. A button inside an `each` knows its row.
 - A function that assigns state or writes a table (or calls one) gets the names it uses as extra parameters and returns nothing.
@@ -419,7 +424,7 @@ script is TypeScript, and these forms differ from Gizlang's:
 - `listen` first compiles the `.ghtml` files and the routes of `pages/` with the GHTML compiler, which the `gizweb`
   package carries as JavaScript, to modules in `.gizweb/` beside the app; an app's `.gitignore` holds `.gizweb/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
-  password (`examples/apps/_merge/notes`). The Gate, the agent tools and the catalogs are the same on every runtime: the
+  password (`examples/apps/atlas`). The Gate, the agent tools and the catalogs are the same on every runtime: the
   framework is one source.
 
 On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizWeb is
