@@ -39,7 +39,6 @@ values; the app writes no SQL text.
 ```typescript gizlang
 import * as Model from "gizmodel/model";
 import * as Data from "gizmodel/data";
-import {Value} from "gizmodel/value";
 
 /** A saved note. */
 @Model.Table("notes")
@@ -47,7 +46,7 @@ export type Note = { @Model.Key id: string; title: string; body: string; };
 
 /** The notes with the title TITLE. */
 export function titled(db: Data.Db, title: string): Vec<Note> {
-    return Data.find(db, Model.find<Note>().equal("title", Value.text(title)))!;
+    return Data.find(db, Model.find<Note>().filter((it) => it.title === title))!;
 }
 ```
 
@@ -254,7 +253,7 @@ export function main(sys: System): void {
     db.exec("INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false) ON CONFLICT (id) DO NOTHING")!;
 
     // A typed read: the open tasks from id 1, Task records out.
-    const open = Model.find<Task>().equal("done", Value.boolean(false)).atLeast("id", Value.int(1)).order("id");
+    const open = Model.find<Task>().filter((it) => it.done === false && it.id >= 1).sorted((it) => it.id);
     for (const task of Store.records(db, open)!) {
         console.log(string(task.id) + " " + task.title + " done=" + string(task.done));
     }
