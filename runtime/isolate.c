@@ -42,6 +42,7 @@
 #include <stddef.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -381,13 +382,30 @@ void gizlang_confine_if_asked(void) {
 #if defined(__linux__)
 static char limits_base[4096];
 static pthread_mutex_t limits_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Whether cgroup DIR is ours to divide: it or a cgroup above it carries systemd's delegate mark (Delegate=yes), or a
+ * user's manager gave it to this user by owner. A cgroup that is not (an `incus exec` runs in the container's `.lxc`,
+ * which lxc then could not attach to: every later exec failed) is never changed: the limit is refused (EPERM). */
+static int limits_delegated(const char *dir) {
+    char up[4096], mark[8]; struct stat st;
+    if (geteuid() != 0 && stat(dir, &st) == 0 && st.st_uid == geteuid()) return 1;
+    snprintf(up, sizeof(up), "%s", dir);
+    for (char *slash; strlen(up) > strlen("/sys/fs/cgroup"); *slash = 0) {
+        if (getxattr(up, "trusted.delegate", mark, sizeof(mark)) > 0 || getxattr(up, "user.delegate", mark, sizeof(mark)) > 0) return 1;
+        if (!(slash = strrchr(up, '/'))) break;
+    }
+    return 0;
+}
 /* The spawner's own cgroup, once made a parent: its processes move to a leaf
  * ("self"), since cgroup v2 enables controllers for children only in a cgroup
- * without processes of its own. */
+ * without processes of its own. A spawner already in such a leaf (a child of one, or a later run) divides its parent:
+ * a "self" in a "self" would nest one more each run (64 deep on a host, 11/10). */
 static int limits_prepare(void) {
     if (__atomic_load_n(&limits_base[0], __ATOMIC_ACQUIRE)) return 0;
     char base[4096], leaf[4200];
     if (gizlang_cgroup_folder(base, sizeof(base))) { errno = ENOTSUP; return -1; }
+    size_t length = strlen(base);
+    if (length > 5 && strcmp(base + length - 5, "/self") == 0) base[length - 5] = 0;
+    if (!limits_delegated(base)) { errno = EPERM; return -1; }
     snprintf(leaf, sizeof(leaf), "%s/cgroup.subtree_control", base);
     /* Every process in it moves (the service's others too); one started
      * meanwhile is moved on the next round. */
