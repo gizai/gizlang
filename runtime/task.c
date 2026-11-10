@@ -1735,6 +1735,33 @@ int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *read
     *ready = channel->count > channel->reserved; channel->reserved += (uint64_t)*ready;
     unlock_channel(channel); return 0;
 }
+/* Task.Reply.wait: gizlang_channel_wait that gives up once MILLISECONDS pass (none when negative): 1 with a value
+ * reserved for the caller, 0 at the deadline or once the channel is closed and empty. The deadline is a timer of the
+ * waiter, not a task: Task.within's helper task cost 1.3 us of a 69 ns answer (tests/sdk/task/reply). */
+int64_t gizlang_channel_wait_within(int32_t *status, Gizlang_Context *context, int64_t id, int64_t milliseconds) {
+    Gizlang_Scheduler *scheduler = of(context);
+    Channel *channel = scheduler ? channel_of(id, NULL, 0) : NULL;
+    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    uint32_t generation = channel->generation;
+    Sleeper sleep = {scheduler->current, milliseconds == 0}; Gizlang_IOOp *timer = NULL;
+    int32_t fault = 0; int handed = 0;
+    while (!fault && !handed && !sleep.fired && channel->open && channel->generation == generation
+           && (receiver_queued(channel) || channel->count == channel->reserved)) {
+        if (!timer && milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
+            fault = GIZLANG_FAULT_TASK; break;
+        }
+        fault = wait_channel_until(context, channel, &sleep.fired, 1, &handed);
+    }
+    int64_t ready = handed;
+    if (!ready && !fault && channel->generation == generation && !receiver_queued(channel)) {
+        ready = channel->count > channel->reserved; channel->reserved += (uint64_t)ready;
+    }
+    unlock_channel(channel);
+    /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
+    if (timer && !sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+    if (fault) *status = fault;
+    return ready;
+}
 /* A kept copy made of this thread's own buffers (Task.Cell.loadLocal): the value is encoded into one scratch
  * buffer and decoded into fresh buffers this thread owns, and the shared copy is dropped. A shared buffer's count
  * changes atomically on every dup and drop (compiler/ownership.giz), so threads that keep copying parts of one shared

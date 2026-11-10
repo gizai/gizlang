@@ -55,6 +55,18 @@ export async function gizlang_cell_wait(id, seen, milliseconds) {
     return c.version;
 }
 
+// Task.Reply.wait: 1 when a value waits, 0 once MILLISECONDS pass (none when negative) or the channel is closed and empty.
+export async function gizlang_channel_wait_within(id, milliseconds) {
+    const c = runtime.channelOf(id); if (c === undefined) { throw new runtime.Fault("R014", "used after it ended or closed"); }
+    const until = milliseconds < 0 ? Infinity : performance.now() + milliseconds;
+    while (c.items.length === 0 && !c.closed) {
+        const left = until - performance.now();
+        if (left <= 0) break;
+        await runtime.nextChange(c, Number.isFinite(left) ? left : -1);
+    }
+    return c.items.length > 0 ? 1 : 0;
+}
+
 const atomics = []; const named = new Map();
 export function gizlang_atomic_create(initial) { atomics.push(initial); return atomics.length; }
 export function gizlang_atomic_global(name) {
