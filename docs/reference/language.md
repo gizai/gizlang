@@ -245,9 +245,11 @@ The compiler applies these alias rules:
 
 - A namespace is a static binding. It is not a value.
 - A `namespace N { ... }` may hold a namespace. One inside another is local to it, as a class's namespace is.
-- A call `x.m()` finds a receiver function only in the modules that the file imports, directly or
-  through them. `import {} from "./more.giz";` imports a module only for its receiver functions,
-  such as the methods that it adds to a type of another module.
+- A type's own methods are the receiver functions of its module and of the modules of its folder that its module
+  imports (`import {} from "./more.giz";` imports a module only for them). They work wherever a value of the type is.
+  Any other receiver function is an extension: a call `x.m()` to one needs an import of its module in the calling file,
+  else `W_METHOD_IMPORT`. Two methods of one name on one type in a file are `W_METHOD_TWICE`. The prelude's are seen everywhere.
+- Modules may import each other in a cycle. A cycle of constant initializers that read each other is `E_CONSTANT`.
 - `import ... from "gizlang/memory"` selects an SDK module.
 - A package may pin the sha256 of each own source in the `gizlang` section of `package.json`. A pinned
   source must match its pin (`E_PACKAGE_INTEGRITY`). An unpinned one is read as it is: its folder's owner
@@ -2152,7 +2154,7 @@ to this table.
 | `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang/http`). |
 | `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or pin problem. | Fix `package.json`, then run `giz pin` to write the pins again. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
-| `E_CONSTANT` | A module constant or annotation argument is not one literal. | Write the value as a number, bool, string or bytes literal, or compute it in a function. |
+| `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |
 | `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
 | `E_ENTRY` | An invalid entry point. | Declare `function main(sys: System): i64` (or `void`) in the file you run. |
 | `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Invalid canonical graph input, or a memory operation the target does not support. | These come from tools that write the graph. Report them with the input. |
@@ -2164,6 +2166,7 @@ to this table.
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
 | `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second is a `dispose()` or `close()`, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
+| `W_METHOD_IMPORT`, `W_METHOD_TWICE` | Warnings until their sites are fixed (see Modules). The first is a call to an extension whose module the file does not import: it resolves only because another file loads it. The second is two methods of one name on one type in a file: the call takes the first. | Import the named module, or import it from the type's module to make the method one of its own; remove or rename one method. |
 
 
 ### Run-time faults
