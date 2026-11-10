@@ -180,6 +180,8 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - Each send to a channel adds one to its version: a cell's stores (`Cell.version`). `Cell.wait(seen, ms)` parks the task
   on the cell's waiter list with a timer, until the version is not `seen`, the cell closes or the time passes (no limit when negative). A store
   from any thread wakes it, so a loop that waits for another task's progress does not poll.
+  Cancellation returns -1 once for cleanup. The task's next cell wait faults with code 12, even if it reads a fresh
+  version or waits on another cell; a wrapper cannot turn cancellation into a polling loop.
 
 ### Pure parallel frames
 
