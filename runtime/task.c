@@ -257,6 +257,7 @@ struct Gizlang_Task {
     Gizlang_Task *next_ready, *waiters, *next_waiter;
     TaskState state;
     int started, cancelled, finishing, deadlocked, taken;
+    int cell_cancelled;  /* Cell.wait has returned -1 for this task: its next wait must end it. */
     int joiners;  /* tasks parked in await_done on it: a retired record waits for them */
     int replay_woken;  /* a replayed batch woke it (replay.h): its sleep's timer fired */
     int32_t fault;
@@ -1628,9 +1629,10 @@ int64_t gizlang_cell_version(int32_t *status, Gizlang_Context *context, int64_t 
  * delays it. */
 int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id, int64_t seen, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
-    /* A cancelled task gets -1 once, so it can release what it holds (fs/store.giz's put gate); a wait again from -1 is
-     * the cancellation's fault, as before: a loop that ignores -1 ends instead of spinning. */
-    if (seen == -1 && scheduler && gizlang_task_cancelled(scheduler->current)) { *status = GIZLANG_FAULT_CANCELLED; return 0; }
+    /* Give cleanup one return, then fault even when a wrapper reloads the version or changes cells. */
+    if (scheduler && gizlang_task_cancelled(scheduler->current) && (seen == -1 || scheduler->current->cell_cancelled)) {
+        *status = GIZLANG_FAULT_CANCELLED; return 0;
+    }
     Channel *channel = channel_of(id, NULL, 0);
     if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
     uint32_t generation = channel->generation;
@@ -1647,7 +1649,7 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
     int64_t version = (int64_t)channel->version; unlock_channel(channel);
     /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
     if (timer && !sleep.fired) { gizlang_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
-    if (fault == GIZLANG_FAULT_CANCELLED) return -1;
+    if (fault == GIZLANG_FAULT_CANCELLED) { scheduler->current->cell_cancelled = 1; return -1; }
     if (fault) { *status = fault; return 0; }
     return version;
 }
