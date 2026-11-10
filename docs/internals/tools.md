@@ -46,6 +46,10 @@ link metadata, keyed independently of the cache location. Missing library folder
 compressed archives. Library identities include the compiler, target, code generation flags and reached sources;
 changes to CLI scheduling or store transport do not invalidate them. A shared consumer links those objects locally
 with relative loader references; a static consumer neither builds nor transfers the shared links.
+The SDK interface and its source bundle are prepared once per compiler and SDK. ABI queries and kernel compilation
+use that interface alone. Native archives name their IR in the unit store; only a release link fetches that IR
+and prepares its ThinLTO bitcode.
+The JIT host uses the system C library and does not prepare the static C runtime.
 All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap reads its protocol
 scripts from the same store owner. Files and folders share one upload path: it stages immutable links, then packs
 folders and transfers them in the background. Compression never holds the SDK or library build lock.
