@@ -47,5 +47,6 @@ The table below is generated and verified by `bin/giz structure --doc` from `str
 | `Program link` | `tools/cli/build.giz` | Linking IR and objects into an executable for one target and profile | `linkParts`, `optimizedLink` |
 | `SQL identifier` | `sdk/core/text.giz` | One SQL delimited identifier: the name quoted, with its embedded quotes doubled | `quoteIdentifier` |
 | `Hex` | `sdk/core/text.giz` | Lowercase hexadecimal of bytes, and its strict decoder | `hexEncode`, `hexDecode` |
+| `Aggregate names` | `model/sql/aggnames.giz` | Which SQL function names are aggregates: the parser, the binder and the catalog checks read them here | `isAggregate`, `isAggregateCall` |
 
 <!-- /structure:concepts -->
