@@ -27,7 +27,10 @@ struct Gizlang_ValueLayout {
     const Gizlang_ValueField *fields;
     const Gizlang_ValueLayout *element;
     size_t tag_offset;
+    /* Present when kind's high bit is set: the live executable module's lease cell. */
+    void **code_owner;
 };
+static inline uint32_t gizlang_value_kind(const Gizlang_ValueLayout *layout) { return layout->kind & 0x7fffffffu; }
 enum {GIZLANG_VALUE_SCALAR=1,GIZLANG_VALUE_REF=2,GIZLANG_VALUE_BYTES=3,
       GIZLANG_VALUE_VECTOR=4,GIZLANG_VALUE_PRODUCT=5,GIZLANG_VALUE_VARIANT=6,
       GIZLANG_VALUE_CALLABLE=7,GIZLANG_VALUE_BOXED=8};
@@ -57,6 +60,8 @@ enum {GIZLANG_VALUE_ARGUMENT=-40401,GIZLANG_VALUE_LIMIT=-40402,
 /* One more owner of VALUE's buffers, as generated dup gives (no copy): a
  * later write to either copy copies what it changes (copy on write). */
 void gizlang_value_retain(const Gizlang_ValueLayout *,const void *value);
+void *gizlang_value_code_retain(const Gizlang_ValueLayout *);
+void gizlang_value_code_release(const Gizlang_ValueLayout *);
 /* VALUE's owner gives it up, as generated drop does: a buffer it held last is
  * freed, crediting CONTEXT's budget (none when NULL). VALUE is zeroed. */
 void gizlang_value_drop(const Gizlang_ValueLayout *,void *value,Gizlang_Context *context);

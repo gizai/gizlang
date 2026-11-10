@@ -8,14 +8,27 @@ Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 checks one table across task yields, joins, an OS thread and a parallel section. A call of generation 1 stays held
 until halfway through the edits. The `jit` argument runs the same program on the LLVM engine. Each observed generation
 reports process RSS. The optional report preserves the publication and reclamation log. Correct values and safe
-retention are assertions; the printed memory growth is evidence, not a passing memory bound or an hours-long test.
+retention are assertions. JIT runs of at least 128 edits also require the late RSS mean to exceed the early mean by
+at most 8 MiB. At 256 edits, those windows are generations 192–256 and 64–127. This is a repeated-edit regression gate,
+not an hours-long test.
 
-On Linux x86-64, 2026-11-10, a consumed thread previously kept its record and generation pin until its spawner ended.
-After retiring it through the scheduler, 257 native generations took 56.664 s and 1,339,990 calls, with final RSS
-27,381,760 bytes instead of 483,160,064. The LLVM run took 63.854 s and 938,945 calls, ending at 112,209,920 bytes
-instead of 524,718,080. Generation 1 was reclaimed after its held call ended. RSS still grew: the means at generations
-224–256 exceed those at 32–64 by about 18.4 MB native and 41.7 MB JIT. The static libc's dlclose retains mapped objects;
-the JIT's residual growth also needs separate investigation. These results do not close the memory acceptance gate.
+The loader releases a generation after its table and escaped values release it. ORC uses SectionMemoryManager:
+LLVM 18's default JITLink memory manager leaves mappings with no deallocation actions behind. Resource and borrow
+tables grow with their used slots, so each short-lived thread World does not zero its full configured capacity.
+`tests/tools/live-jit` also keeps old literals, vectors, closures and Ref layouts across 32 edits, releases them,
+and requires at most eight loaded modules while definitions are added and deleted.
+
+Linux x86-64 with LLVM 18.1.3, 2026-11-10, 256 edits per run:
+
+| Run | Elapsed | Final RSS (bytes) | Warm RSS growth (bytes) | Peak loaded modules |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 151.528 s | 49,741,824 | 302,886 | 3 |
+| 2 | 36.992 s | 42,602,496 | 99,802 | 3 |
+| 3 | 38.008 s | 42,921,984 | -6,776 | 3 |
+
+All three passed. The best of three was 36.992 s and 1,246,697 calls. The first run overlapped the test suites on
+the shared host; these timings are not an isolated speed comparison. Before the linker and resource-table fixes,
+the same 256-edit gate failed with 38,791,821 bytes of warm RSS growth, even with only three loaded modules.
 
 ## The real Todo app
 

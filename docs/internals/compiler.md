@@ -220,7 +220,8 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   when nothing in the loop can share it.
 - **Layout.** The cases of a union share storage, and dup and drop look only at the active case. A record of more
   than six words passes by pointer; a local or an element passes where it is.
-- **Constants.** A Vec literal of constants is an immortal global, like a string literal.
+- **Constants.** A Vec literal of constants is a static global, like a string literal. In live code, an owned
+  reference leases its module. Capture-free function values use the same counted static-buffer protocol.
 - **Inlining.** A program or a test program is one module whose functions are internal. A runtime operation is split into a small inline
   common case and an out-of-line rest (`concat`, `push`).
 
@@ -877,6 +878,8 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
   atomically caches their relocatable objects, and loads the objects into a separate ORC namespace per generation.
   Its cache level includes the selected LLVM library and the JIT implementation. Indirect TLS keeps JIT objects
   separate from native objects. No whole-generation IR module is compiled by ORC on symbol lookup.
+  ORC uses RTDyld's SectionMemoryManager, which releases every mapped section when a generation closes.
+  LLVM 18's default JITLink memory manager skips allocations with no deallocation actions.
 
 `tests/tools/units/run.giz` is the contract: for all kinds of edits, an unchanged key means
 byte-identical IR, and a partial generation emits the same units as a full generation.
