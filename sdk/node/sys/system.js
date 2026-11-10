@@ -989,7 +989,8 @@ export function gizlang_system_file_lock_wait(file) { throw new Error("not yet o
 export function gizlang_system_temporary(system) { throw new Error("not yet on node: gizlang_system_temporary"); }
 export function gizlang_system_temporary_path(dir) { throw new Error("not yet on node: gizlang_system_temporary_path"); }
 export function gizlang_system_executable_path(system) { throw new Error("not yet on node: gizlang_system_executable_path"); }
-export function gizlang_source_named() { throw new Error("not yet on node: gizlang_source_named"); }
+// The program's source is the file node, bun or deno runs (app.ts), as GIZLANG_SOURCE names it for `giz app.ts`.
+export function gizlang_source_named() { return process.argv[1] ?? ""; }
 export function gizlang_system_argument_count(system) { throw new Error("not yet on node: gizlang_system_argument_count"); }
 export function gizlang_system_argument(system, index) { throw new Error("not yet on node: gizlang_system_argument"); }
 // A path by the ambient System (System.open): the modes and refusals of a granted directory's open, with no root.
