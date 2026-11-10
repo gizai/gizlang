@@ -167,7 +167,9 @@ Rules:
   `migrate`). `Model.prepared(find, [])` is the same read as a `Query.Prepared`, which runs on each Source: `Access.native(connection, id)` (GizDB) and
   `Source.database(database, id)` for any `Sql.Database` of `gizlang/sql`: SQLite, PostgreSQL, and on giz ODBC (SQLite and MySQL
   drivers are tested). `Source.semantics(dialect)` gives the
-  collation, time zone and NULL typing of `postgres`, `sqlite` and `mysql`.
+  collation, time zone and NULL typing of `postgres`, `sqlite` and `mysql`. A source that reads a database the
+  SQLite driver serves pages a stepped read (`Sql.Database.reader`: the rows walk one at a time, no whole answer
+  kept); the drivers whose answer comes as one read refuse the reader, and a caller narrows the query instead.
 - A watch needs a change log. GizDB gives one (`source.watch`). A SQLite or PostgreSQL client
   source refuses the watch as a missing capability. A watched query has no `ORDER BY`.
 
