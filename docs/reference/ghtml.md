@@ -218,8 +218,9 @@ again. A watch shared by pages with one query needs a feed in Data and is not bu
 `tbl.where(row => cond, { order: "text desc", limit: 5 })` reads the first rows of that order (`order` is a literal of field names, `limit` a
 value of the page). `tbl.removeWhere(row => cond)` deletes every row that the condition selects, as the person may, and stops at the first refusal.
 
-`<form create={tbl}>` posts the fields named by its inputs (`name="text"` is the field `text` of `T`); the key is made by the page
-and sorts by time.
+`<form create={tbl}>` posts the fields named by its inputs (`name="text"` is the field `text` of `T`) to the table's add tool
+`add_T`, as `<form action>` posts to its Action; the compiler checks each name against `T`. The key is made and sorts by
+time. `add`, `set`, `remove`, the form and the tools `add_T`, `update_T` and `remove_T` take one write path.
 
 A refused write keeps its own status: 422 for what the model refuses, 409 for a change that lost to another, 403 and 404 for the Gate. A read
 that the database failed is not an empty list: the request answers 500 with the table and the reason. `server-timing` on each page answer
