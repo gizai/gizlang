@@ -648,6 +648,8 @@ function describe(n: i64): string {
   `() => f()` for a Result argument, Task.Reply between tasks.
 - Three forms on a throwing call do not warn, as `??` is a form on an Option: `f().valueOr(x)` is the value or x,
   `f().mapErr(g)` throws `g(e)` for a failure e, and `f()!` is the value or a fault. Each is written on the call itself.
+- In a function that throws, `x.dispose()` or `x.close()` after a statement whose call can throw warns (W_CLEANUP_SKIPPED):
+  a throw skips it. Write `using x = ...`, or the cleanup in a `finally`.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
