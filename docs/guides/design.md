@@ -116,9 +116,9 @@ import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
-function main(sys: System): i64 {
+function main(): i64 {
     const theme = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), false)!;
-    return Local.app(sys, site).theme(theme).listen(8080);
+    return Local.app(site).theme(theme).listen(8080);
 }
 ```
 

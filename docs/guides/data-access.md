@@ -93,9 +93,9 @@ function task(row: Vec<Value>): Task throws DbError {
     return Task(try Typed.integerCodec().decode(row[0]), try Typed.textCodec().decode(row[1]), try Typed.integerCodec().decode(row[2]));
 }
 
-function main(sys: System): void {
+function main(): void {
     const dir = sys.temporaryDir()!;
-    const db = Access.local(sys, dir, "guide", 67108864)!;
+    const db = Access.local(dir, "guide", 67108864)!;
     const c = db.connection;
     c.write(parse("CREATE TABLE tasks(id BIGINT PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL, revision BIGINT NOT NULL)")!, [])!;
     const rows = [[Value.int(1), Value.text("Write the guide"), Value.boolean(false), Value.int(0)],
@@ -188,9 +188,9 @@ import {Option} from "gizlang/core";
 import * as Embedded from "gizdb/local";
 import * as Store from "gizmodel/store";
 
-export function main(sys: System): void {
-    const served = Embedded.serve("app-data", sys)!;
-    const db = Store.open("app-data", sys)!;
+export function main(): void {
+    const served = Embedded.serve("app-data")!;
+    const db = Store.open("app-data")!;
     db.exec("CREATE TABLE IF NOT EXISTS notes (id INT PRIMARY KEY, body TEXT)")!;
     db.query("INSERT INTO notes (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
         [Option.some("1"), Option.some("hello")])!;
@@ -245,9 +245,9 @@ import * as Model from "gizmodel/model";
 @Model.Table("task")
 type Task = { @Model.Key id: i64; title: string; done: bool; };
 
-export function main(sys: System): void {
-    const served = Embedded.serve("typed-data", sys)!;
-    const db = Store.open("typed-data", sys)!;
+export function main(): void {
+    const served = Embedded.serve("typed-data")!;
+    const db = Store.open("typed-data")!;
     // Store.migrate creates or changes the table so that it agrees with the record type.
     Store.migrate(db, Model.shape<Task>())!;
     db.exec("INSERT INTO task VALUES (1, 'Plan', true), (2, 'Build', false), (3, 'Ship', false) ON CONFLICT (id) DO NOTHING")!;
@@ -313,8 +313,8 @@ import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
 import * as Store from "gizmodel/store";
 
-export function main(sys: System): void {
-    const db = Store.open(sys.environment("DATABASE_URL")!, sys)!;
+export function main(): void {
+    const db = Store.open(sys.environment("DATABASE_URL")!)!;
     const result = db.query("SELECT name FROM users WHERE id = $1", [Option.some("1")])!;
     for (const row of result.rows) { console.log(row[0] ?? "NULL"); }
     db.dispose();
@@ -337,8 +337,8 @@ import * as Sql from "gizlang/sql";
 import * as Source from "gizmodel/source";
 import {System} from "gizlang/system";
 
-function customers(sys: System): void {
-    const database = Sql.open(sys.environment("DATABASE_URL")!, sys)!;
+function customers(): void {
+    const database = Sql.open(sys.environment("DATABASE_URL")!)!;
     const source = Source.database(database, "customers");
     // Run a Query.Prepared on source. Close the database when the work is done.
     database.dispose();
@@ -374,8 +374,8 @@ import {System} from "gizlang/system";
 import * as Sql from "gizlang/sql";
 import * as Source from "gizmodel/source";
 
-export function main(sys: System): void {
-    const database = Sql.open(`odbc:Dialect=mysql;${sys.environment("ODBC_DSN")!}`, sys)!;
+export function main(): void {
+    const database = Sql.open(`odbc:Dialect=mysql;${sys.environment("ODBC_DSN")!}`)!;
     const source = Source.database(database, "items");
     console.log(source.identity);
     database.dispose();
@@ -392,7 +392,7 @@ provides a separate Oracle TNS client, not a general `DATABASE_URL=oracle://` ad
 ### Documents, files and HTTP data
 
 `Source.document(identity, slots, json)` exposes a JSON array as typed rows.
-`Source.httpJson(sys, host, port, request, identity, slots, bodyBytes)` reads a JSON
+`Source.httpJson(host, port, request, identity, slots, bodyBytes)` reads a JSON
 response and applies a bounded body limit (at most 16 MiB); it does not follow redirects.
 `fileSource` (`gizdb/sql/source`) reads supported file formats through a directory, pattern, format and
 resource budget. These adapters do not provide SQL transactions or native change logs.
@@ -455,7 +455,7 @@ read [GizDB live SQL](data.md#follow-live-query-results) for offsets and `GZ001`
 ### Live from external PostgreSQL or SQLite
 
 `Data.connect(store, engine, feed, name)` uses a `Relay` when it is given no engine (`Embedded.serve` gives
-one to the process that serves a folder). Construct one with `Relay.relay(sys, store, keep)`, as
+one to the process that serves a folder). Construct one with `Relay.relay(store, keep)`, as
 `web/pages.giz` does. Relay creates `feed` and `feed_history` tables and writes
 change notices **in the same transaction** as the DAL data mutation. This works for
 writes performed through the DAL and for code which publishes the corresponding notice.

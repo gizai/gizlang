@@ -236,7 +236,7 @@ program is not profiled, `phase` costs one test.
 import {System} from "gizlang/system";
 import {phase} from "gizlang/profile";
 
-export function main(sys: System): i64 {
+export function main(): i64 {
     phase("parse");
     let total = 0;
     for (let i = 0; i < 1000; i += 1) { total += i; }

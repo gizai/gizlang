@@ -20,7 +20,7 @@ Use `compiledRegistry(version)`. It sends GET requests to
 It sends no identifying headers. It refuses redirects.
 Responses are bounded: 1 GiB for units and 16 MiB for revocations.
 
-Call `obtain(sys, store, registry, key, integrity, license, trusted)`.
+Call `obtain(store, registry, key, integrity, license, trusted)`.
 Get integrity from the original locked source. After the revocation check,
 a machine-store hit returns `store`. A permissive package can use a remote
 unit. A 200 must have a matching key, source integrity and file hashes,
@@ -52,7 +52,7 @@ Install forces a check. Other calls refresh at most daily.
 The saved list keeps its signature.
 One store lock serializes refresh, download and publication.
 
-`install(sys, project, lock, fetcher, sourceStore, npmRegistry,
+`install(project, lock, fetcher, sourceStore, npmRegistry,
 compiledRegistry, trusted)` checks revocations before it installs sources.
 The source fetcher enforces SRI and bounded HTTPS redirects.
 It sends one request at a time, at least 100 ms apart.

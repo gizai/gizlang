@@ -186,10 +186,10 @@ changed table and renders nothing but those ranges, so a count, a title and an e
 condition of the list and the state of the page), and the answer is those rows with their place and the keys that left. A list with a `limit`, or
 whose rows read another table, is one range. The browser keeps the nodes that match (focus, selection, scroll) and changes the rest. A page that
 cannot be told (the notice was lost, or a read failed) is fetched again.
-GizDB is the default store; `Pages.hosted(sys, db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
+GizDB is the default store; `Pages.hosted(db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
-`Local.app(sys, site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
+`Local.app(site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
 secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
@@ -257,10 +257,10 @@ import * as Tokens from "gizweb/tokens";
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
 
 /** Serves the site on port 8080, with the style sheet of the Tailwind classes that its files use. */
-export function serve(sys: System, brand: string): i64 {
+export function serve(brand: string): i64 {
     const tokens = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), true)!;   // the default theme and the brand: @theme
-    const css = Tailwind.stylesheet(sys, ["pages"], tokens, "")!;
-    return Local.app(sys, site).theme(css).listen(8080);
+    const css = Tailwind.stylesheet(["pages"], tokens, "")!;
+    return Local.app(site).theme(css).listen(8080);
 }
 ```
 
@@ -305,8 +305,8 @@ import * as Local from "gizdb/app";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
-function main(sys: System): i64 {
-    return Local.app(sys, site, tables()).listen(8080);
+function main(): i64 {
+    return Local.app(site, tables()).listen(8080);
 }
 ```
 
@@ -315,7 +315,7 @@ module's `start()`. The CLI compiles the modules it reaches to JavaScript, its s
 (`node/sys/AREA.js` beside each `sys/` folder), and links the declarations that `start` needs into one function, with
 no import and no Node module (`tools/cli/browserscript.giz`). GizWeb's page client is the `.script` of `web/client`.
 
-`Local.app(sys, site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
+`Local.app(site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
 
 | Step | What it adds |
@@ -329,7 +329,7 @@ and comes before `listen`:
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
 | `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own window reaches it there and no other program sees a port (`gizapps/window`) |
 
-`Http.whole(app.hosted(sys).answer)` answers a request as `listen` serves it, for a test, with no server.
+`Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 
 A route folder establishes file-system routing:
 

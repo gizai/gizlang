@@ -29,7 +29,7 @@ import * as Task from "gizlang/task";
 function fib(n: i64): i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
 function countLines(dir: Dir, path: string): i64 { return string(dir.readFile(path)!).split("\n").length; }
 
-function main(sys: System): void {
+function main(): void {
     const a = Task.spawn(() => { return fib(20); });
     const b = Task.spawn(() => { Task.sleep(5); return "done"; });
     const total = Task.join(a);   // Result<i64, Task.Fault>
@@ -37,7 +37,7 @@ function main(sys: System): void {
     Task.spawn(() => { Task.send(lines, "hello"); Task.close(lines); return 0; });
     const first = Task.receive(lines);   // Option<string>
     const rows = Task.parallel(4, (band: i64): Vec<f64> => { return [f64(band)]; });
-    const counted = Task.thread((own: System): i64 => { return countLines(own.files()!, "big.log"); });
+    const counted = Task.thread((): i64 => { return countLines(sys.files()!, "big.log"); });
     const many = counted.join();   // Result<i64, Task.Fault>
     console.log(`${total!} ${first ?? ""} ${rows.length} ${Task.join(b)!} ${many!}`);
 }
@@ -186,7 +186,7 @@ Memory budget:
 
 ### Threads
 
-`thread((sys: System) => {...})` runs work on its own OS thread, in its own World: its own
+`thread(() => {...})` runs work on its own OS thread, in its own World: its own
 event loop, tasks, handles and memory budget. `sys` is its own root `System`, as a process
 `main` gets.
 
@@ -208,7 +208,7 @@ event loop, tasks, handles and memory budget. `sys` is its own root `System`, as
 
 ## System
 
-The authority of a program over the outside world comes as one value: `main(sys: System)`
+The authority of a program over the outside world comes as one value: `main()`
 from `gizlang/system`. All other authority comes from it, and the program passes it on
 explicitly. These types have private fields. Thus library code cannot forge them, and cannot
 reach anything that it was not given. A helper takes the narrowest value it needs, such as a
@@ -456,7 +456,7 @@ import {System, Stream, IoError} from "gizlang/system";
 import * as Tls from "gizlang/tls";
 
 /** A TLS stream to example.com. */
-export function secure(sys: System): Stream throws IoError {
+export function secure(): Stream throws IoError {
     return try Tls.client(try sys.connect("example.com", 443), "example.com");
 }
 ```
@@ -465,8 +465,8 @@ export function secure(sys: System): Stream throws IoError {
 | --- | --- |
 | `Tls.client(stream, host)` | Verifies the server against the trusted roots of the system, and checks that its certificate names `host`. |
 | `Tls.clientTrusting(stream, host, pem)` | Trusts only the given certificates. It refuses an empty explicit authority. |
-| `Tls.credentials(sys, chainPath, keyPath)` | Reads absolute PEM paths and validates the chain and private key. Returns shared `Credentials`. |
-| `Tls.credentialsOf(sys, chain, key)` | The same from PEM values, such as a certificate that `gizlang/acme` issued. `reload` has no files to read for them. |
+| `Tls.credentials(chainPath, keyPath)` | Reads absolute PEM paths and validates the chain and private key. Returns shared `Credentials`. |
+| `Tls.credentialsOf(chain, key)` | The same from PEM values, such as a certificate that `gizlang/acme` issued. `reload` has no files to read for them. |
 | `credentials.replace(chain, key)` | Validates PEM bytes, then swaps the TLS context atomically. A failed replacement keeps the current context. |
 | `credentials.reload()` | Reads the configured files and replaces the context. |
 | `Tls.server(stream, credentials)` | Secures any accepted byte stream with the current credentials. |
@@ -547,7 +547,7 @@ does this for `Web.listen`. Turn it on only for a port that nothing but a balanc
 
 ### One reactor for each core
 
-`serveThreads(sys, count, work)` runs `work(own, i)` for `i` in `0..count`: index 0 on the calling thread, the others on
+`serveThreads(count, work)` runs `work(own, i)` for `i` in `0..count`: index 0 on the calling thread, the others on
 threads of their own (`Task.thread`), each with its own `System`, `Ready` set and memory. Each call listens on the same port with
 `listenShared`, and the kernel spreads the connections among them. This is the way for a server of any protocol, not only HTTP:
 
@@ -556,14 +556,14 @@ import {System, IoError, serveThreads} from "gizlang/system";
 import * as Task from "gizlang/task";
 import * as Http from "gizlang/http";
 
-function handlerOf(own: System): (request: Http.Request) => Http.Response {
+function handlerOf(): (request: Http.Request) => Http.Response {
     return (request: Http.Request): Http.Response => { return Http.text(200, "hello"); };
 }
-function main(sys: System): void throws IoError {
+function main(): void throws IoError {
     const port = 8080;
-    const ended = serveThreads(sys, Task.cores(), (own: System, i: i64): i64 throws IoError => {
-        const listener = own.listenShared("0.0.0.0", port);
-        return Http.serve(listener, handlerOf(own));   // or your own loop over ready(), accept and wait
+    const ended = serveThreads(Task.cores(), (i: i64): i64 throws IoError => {
+        const listener = sys.listenShared("0.0.0.0", port);
+        return Http.serve(listener, handlerOf());   // or your sys loop over ready(), accept and wait
     });
     console.log(`${ended} requests`);
 }
@@ -577,13 +577,13 @@ function main(sys: System): void throws IoError {
 
 ### Which servers are alive (`gizlang/mesh`)
 
-`Mesh.join(sys, id, host, port, meta, seeds, intervalMs, holdMs)` makes this process a node of a service. Each interval it exchanges
+`Mesh.join(id, host, port, meta, seeds, intervalMs, holdMs)` makes this process a node of a service. Each interval it exchanges
 its view with every node it knows (and the seeds) in one short TCP connection. A node not heard of for `holdMs` is dead.
 
 - `mesh.alive()` lists the live members, this node first.
 - `mesh.owner(key)` is the live member with the highest hash of (member, key) (rendezvous hashing). A join or a leave moves
   only the keys of that member, and all nodes with the same view agree.
-- `mesh.leave(sys)` stops answering and probing, and tells each member, which drops the node at once. Close the listener of the service first: the requests it answers still finish.
+- `mesh.leave()` stops answering and probing, and tells each member, which drops the node at once. Close the listener of the service first: the requests it answers still finish.
 - `Http.Balancer.follow(mesh.alive())` makes the live members the upstreams of a balancer, at the port in their `meta`. `tests/sdk/http/cluster` is a service of three servers where one leaves and no request is lost.
 - `meta` is one word that the node tells the others, such as the port of its service. A mesh belongs to the thread that made it.
 
@@ -647,7 +647,7 @@ capability cannot export broader access.
 ```typescript gizlang
 import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang/system";
 
-export function runBoth(sys: System): i64 throws IoError {
+export function runBoth(): i64 throws IoError {
     const output = try sys.run("printf", ["hello %s", "world"]);
     const defaults = spawnOptions();
     const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
@@ -682,7 +682,7 @@ A program reads process signals as a stream in a task. It does not install handl
 ```typescript gizlang
 import {System, TERM, INT, HUP} from "gizlang/system";
 
-function main(sys: System): void {
+function main(): void {
     const signals = sys.signals([TERM, INT, HUP])!;
     // ... start the server tasks ...
     const first = signals.next()!;   // the task waits here
@@ -831,12 +831,12 @@ import {System} from "gizlang/system";
 import * as Vm from "gizvm";
 import {Value} from "gizvm";
 
-function base(sys: System, path: string): string throws string {
-    return Vm.javascript(sys).load("node:path").call("basename", [Value.text(path)]).toText();
+function base(path: string): string throws string {
+    return Vm.javascript().load("node:path").call("basename", [Value.text(path)]).toText();
 }
 ```
 
-- `Vm.javascript(sys)` and `Vm.python(sys)` open the realm of the language. A process has
+- `Vm.javascript()` and `Vm.python()` open the realm of the language. A process has
   one of each. The first open starts it. TypeScript runs in the JavaScript realm.
 - `Realm.load(SPEC)` gives a module, which loads once. JavaScript resolves SPEC as Node does
   from the working folder (`node:path`, a package in `node_modules`, `./lib.ts`). Python
@@ -853,7 +853,7 @@ function base(sys: System, path: string): string throws string {
 - Tasks enter a realm one at a time. Each task's stack is scanned by the VM's collector.
 - A `declare function` from a runtime module (`from "node:path"`) is `E_MODULE`.
 - `tests/vm/embed/main.giz` covers these rules.
-- `Vm.web(sys)` opens the Web realm: JavaScript as a page runs it, with no Node lib and no Node
+- `Vm.web()` opens the Web realm: JavaScript as a page runs it, with no Node lib and no Node
   global. The host gives it its platform: `Realm.install(BIND)` calls BIND with the host API
   (`gizvm/host`), where the host makes the window, the DOM and the other globals of its
   scripts. `Realm.script(NAME, SOURCE)` runs a classic script at global scope, then its jobs.
@@ -864,7 +864,7 @@ function base(sys: System, path: string): string throws string {
   script from a host function, as a page runs one it inserts. GizBrowser
   (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it. A `giz://NAME` module URL
   resolves as an http(s) one: it is a GizBrowser app's own site.
-- `Vm.newWeb(sys)` opens a Web realm for a new document, beside the documents that live (the
+- `Vm.newWeb()` opens a Web realm for a new document, beside the documents that live (the
   tabs of a window, an app's bar). Each takes the next free heap slot, so nothing of one document
   reaches another. `Realm.close()` ends one: its state stops and its heap memory goes back to the
   system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
@@ -980,7 +980,7 @@ stays in your code: you read the numbers you know and skip the rest.
 
 `gizlang/grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
 TLS that chose h2. A handler gets the request and its messages, sends replies with `replies.send` as it makes them, and returns a
-`Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A client is `Grpc.dial(sys, host, port)` (or `Grpc.use` on
+`Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A client is `Grpc.dial(host, port)` (or `Grpc.use` on
 a TLS stream) and `channel.call(path, messages, metadata)`, which sends the request messages and returns all replies: unary,
 client-streaming and server-streaming calls fit. A call whose requests and replies depend on each other while it runs is not
 supported. Messages are not compressed. `Http.openH2` is the HTTP/2 client under it.
@@ -1000,8 +1000,8 @@ run in QUIC mode (`Tls.quicClient`, `Credentials.quicServer`, RFC 9001): they ca
 session id or ChangeCipherSpec, and hand their handshake bytes and secrets to the connection per encryption level. Packets are
 protected with AES-128-GCM or ChaCha20-Poly1305 and their headers with AES or ChaCha20; a peer's key update is followed. Losses,
 probe timeouts and the congestion window (NewReno) follow RFC 9002 in `gizlang/recovery`, a record of plain numbers that any
-transport can keep. `Quic.listen(sys, credentials, host, port, protocols)` gives an `Endpoint`: `accept()` returns each connection
-whose handshake is done, and `Connection.acceptStream()` each stream its peer opens. `Quic.connect(sys, host, port, name, roots,
+transport can keep. `Quic.listen(credentials, host, port, protocols)` gives an `Endpoint`: `accept()` returns each connection
+whose handshake is done, and `Connection.acceptStream()` each stream its peer opens. `Quic.connect(host, port, name, roots,
 protocols)` returns a client connection once its handshake is done. A `Stream` reads with `read()` (empty at its end; it throws
 `StreamError` with the peer's code after a reset) and writes with `write(data, last)`, which waits while 1 MiB is still unsent.
 An endpoint has a task that reads datagrams and one that runs the timers; a connection's state is one value that each step takes
@@ -1012,8 +1012,8 @@ reader; a connection idle for 30 s ends.
 
 ### HTTP/3
 
-`gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`. `Http3.open(sys, credentials, host, port)` listens on UDP (host `""`
-is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(sys, reply, head)`
+`gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`. `Http3.open(credentials, host, port)` listens on UDP (host `""`
+is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(reply, head)`
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
