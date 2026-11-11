@@ -303,6 +303,7 @@ struct Gizlang_Scheduler {
      * joins it) has no task that waits for the thread. */
     _Atomic int64_t joining;
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
+    int64_t cpu_waited;  /* cpu_wait_ns of the thread at the last long slice (held) */
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
     struct Thread *retired_threads;  /* joined thread boxes wait until their result has been moved out, too */
@@ -495,6 +496,32 @@ static int64_t delayed(Gizlang_Scheduler *scheduler, int counted) {
     return atomic_load_explicit(&scheduler->alive, memory_order_relaxed) + 1 - counted
         - atomic_load_explicit(&scheduler->joining, memory_order_relaxed);
 }
+/* What begins a line this runtime writes on standard error: the erase of a line that redraws in place there
+ * (gizlang/progress sets System.LIVE_LINE), so the line takes its place and the next redraw comes below it. */
+int64_t gizlang_atomic_global(int32_t *status, void *context, int64_t text, int64_t length);
+static const char *over_live(void) {
+    static const char name[] = "gizlang-live-line";
+    static _Atomic int64_t found;
+    int64_t cell = atomic_load_explicit(&found, memory_order_relaxed);
+    if (!cell) {
+        int32_t status = 0;
+        cell = gizlang_atomic_global(&status, NULL, (int64_t)(intptr_t)name, (int64_t)sizeof name - 1);
+        atomic_store_explicit(&found, cell, memory_order_relaxed);
+    }
+    return cell && atomic_load((_Atomic int64_t *)(intptr_t)cell) ? "\r\x1b[2K" : "";
+}
+/* The nanoseconds this thread has waited for a CPU since it began (Linux: the second number of its schedstat), or -1.
+ * Read only for a slice that is long already. */
+static int64_t cpu_wait_ns(void) {
+#ifdef __linux__
+    FILE *file = fopen("/proc/thread-self/schedstat", "re");
+    long long ran = 0, waited = -1;
+    if (file) { if (fscanf(file, "%lld %lld", &ran, &waited) != 2) waited = -1; fclose(file); }
+    return waited;
+#else
+    return -1;
+#endif
+}
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
@@ -504,8 +531,16 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     if (delayed(scheduler, self == &scheduler->root || self->state != TASK_DONE) <= 0) return;
     int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
     if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
-    fprintf(stderr, "gizlang: task %lld (%s) held its thread for %lld ms while other tasks waited: a loop in it must suspend "
-        "(Task.pause, Task.sleep, a receive)\n", (long long)self->id, site_of(self), (long long)(now - at));
+    /* The time the kernel kept the thread off a CPU is not the task's: on a loaded machine every task of a server
+     * "held its thread" for 100 to 600 ms (a desktop under builds, 2026-11-11). The wait counted is the thread's since its
+     * last long slice, at most this slice: a hold after many short delayed slices can pass unsaid once. */
+    int64_t waited = cpu_wait_ns(), off = 0;
+    if (waited >= 0) { off = (waited - scheduler->cpu_waited) / 1000000; scheduler->cpu_waited = waited; }
+    if (off < 0) off = 0;
+    if (off > now - at) off = now - at;
+    if (now - at - off < HELD_REPORT_MS) return;
+    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms while other tasks waited: a loop in it must suspend "
+        "(Task.pause, Task.sleep, a receive)\n", over_live(), (long long)self->id, site_of(self), (long long)(now - at - off));
 }
 static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {
     atomic_store_explicit(&scheduler->slice_at, now, memory_order_relaxed);
@@ -530,9 +565,9 @@ static void *watch_loop(void *unused) {
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
             if (delayed(each, 1) <= 0 || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
-            fprintf(stderr, "gizlang: task %lld (%s) has held its thread for %lld ms and still runs: the other tasks of its "
+            fprintf(stderr, "%sgizlang: task %lld (%s) has held its thread for %lld ms and still runs: the other tasks of its "
                 "World wait (a loop in it must suspend: Task.pause)\n",
-                (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
+                over_live(), (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
                 atomic_load_explicit(&each->running_site, memory_order_relaxed) ? atomic_load_explicit(&each->running_site, memory_order_relaxed) : "main",
                 (long long)(now - at));
         }

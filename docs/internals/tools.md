@@ -10,6 +10,11 @@ and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) 
 All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler and the C runtime), then runs
 the Gizlang command line, `tools/cli/main.giz`, for every command.
 
+A step of `bin/giz` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
+one) shows from its first moment: on a terminal a line that redraws in the form of `gizlang/progress`, which leaves
+`✓ built the compiler in 34 s`; in a log (a pipe, `TERM=dumb`, `GIZLANG_PROGRESS=plain`) one line for the compiler and
+for a wait.
+
 - A compiler edit starts from the build folder's last compiler, which is a fixed point of the previous sources.
 - If that compiler emits the same IR, it is linked again. If not, the new IR is linked, and that compiler must compile
   its sources to the same IR (or link once more and do so).
