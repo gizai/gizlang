@@ -14,8 +14,8 @@ machine-readable output for AI agents. Editors and debuggers have their own guid
 
 ## Before you start
 
-Run `giz help`. It prints what Gizlang is, the ten commands you use first, examples and the docs address, and exits
-with status 0. `giz` with no arguments does the same, and `giz help --all` lists every command by group.
+Run `giz help`. It prints what Gizlang is, every command by group, examples and the docs address, and exits with
+status 0. `giz` with no arguments does the same. The repository's own commands are listed only in a source checkout.
 
 ```sh
 giz help

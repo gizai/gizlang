@@ -108,8 +108,8 @@ the name, aliases, flags, operands, summary, examples, exit codes, the JSON outp
 access (public, private or internal). These all come from it:
 
 - Dispatch. `gizlang` runs only a command in the table. An unknown command exits with status 2.
-- `giz help` lists the commands by group; `giz help --all` adds the commands that work on this repository. `giz help
-  COMMAND` and `giz COMMAND --help` show one command.
+- `giz help` lists every command by group (the repository's own only in a source checkout). `giz help COMMAND` and
+  `giz COMMAND --help` show one command.
 - `giz completion bash`.
 - `giz capabilities` (`gizlang.capabilities.v1`).
 - The `commands` of `giz doc --json`, and thus the command page of the site.
