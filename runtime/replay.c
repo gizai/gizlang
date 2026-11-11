@@ -211,7 +211,8 @@ void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env) 
     /* A child without the variable notes nothing: what it reads is unknown. */
     const char *search=NULL;int carried=!env;
     if(env){size_t own=strlen(inputs_path);for(char *const *e=env;*e;e++){
-        if(!strncmp(*e,"GIZLANG_INPUTS=",15))carried=!strcmp(*e+15,inputs_path)&&strlen(*e+15)==own;
+        /* The same log, or one beside it (LOG.NAME): its starter joins it to this one (tools/cli/test.giz joinLog). */
+        if(!strncmp(*e,"GIZLANG_INPUTS=",15))carried=!strncmp(*e+15,inputs_path,own)&&((*e)[15+own]==0||(*e)[15+own]=='.');
         if(!strncmp(*e,"PATH=",5))search=*e+5;
     }}else search=getenv("PATH");
     if(!carried){gizlang_inputs_note('x',-1,program,strlen(program));return;}
