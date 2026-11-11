@@ -48,6 +48,9 @@ const KEEP_MS: i64 = 86400000;
 
 /** A model the worker serves, with its operation ("video.generate"). */
 export type Model = { id: string; operation: string; };
+/** A route of an inline worker (Config.inline): it runs on the executor's thread, so it may hold the executor's values
+ * (queues, Refs). */
+export type LocalRoute = (request: Http.Request, accepting: bool) => Option<Http.ReplyPlan> effects {io, fail, read, write, console};
 /** The worker: its models, the jobs it holds at once, the folder of its jobs, and the paths of its streamed routes. */
 export type Config = {
     models: Vec<Model>; capacity: i64; state: string; streams?: Vec<string>;
@@ -56,6 +59,11 @@ export type Config = {
     loadedModels?: Task.Cell<Vec<string>>;
     // The worker waits on this channel when it has no job: a route that hands the executor work sends on it.
     wake?: Task.Channel<i64>;
+    // The server runs as a task of the executor's thread, not on a thread of its own, with the LocalRoute that
+    // `start` is given: it answers when the executor waits, pauses or reports (`report`).
+    inline?: bool;
+    // The most bytes of the body of a POST that the route answers (none: Http.MOST_BODY).
+    mostBody?: i64;
 };
 /** A request of a streamed route: its path and body, and where the pieces of its reply go. */
 export type Live = { path: string; body: bytes; events: Task.Channel<bytes>; };
@@ -91,6 +99,10 @@ export type Record = {
     completed: i64;
     acknowledged: bool;
     cancel: bool;
+    // The time each stage before the present one took ("NAME MS, " each) and when the present one began: the
+    // journal's line of a job's end (stagesOf). In memory only.
+    stages?: string;
+    stageAt?: i64;
 };
 /** What the server's thread and the executor share: the jobs (changed only under `lock`), whether intake is open, the
  * wake-up of the executor, the counts of finished jobs and their milliseconds, the port the server took (0 until it
@@ -109,14 +121,19 @@ export type State = {
     authorization: string;
 };
 /** A started worker: its state, the server's thread and its port. */
-export type Worker = { state: State; server: Task.Thread<i64>; port: i64; };
+export type Worker = {
+    state: State; server: Vec<Task.Thread<i64>>; port: i64;
+    // What runs at each `report` of a job, on the executor's thread: the turns of what else it serves meanwhile.
+    turn: Ref<Vec<() => void>>;
+};
 
 /** Serves `config`'s models on host:port (0: a free port, Worker.port) on an OS thread of its own, so it answers while
  * a job runs. The caller runs the jobs that `next` gives, on its own thread with the models it keeps loaded, tells
  * their progress to `report` and their end to `finish`, and ends with `stop`. Each /v1/ request must carry
  * `authorization` as its Authorization header unless it is "". */
 export function start(
-    sys: System, host: string, port: i64, config: Config, authorization: string = ""
+    sys: System, host: string, port: i64, config: Config, authorization: string = "",
+    local: Option<LocalRoute> = undefined
 ): Worker throws string {
     try { sys.makeDirectories(config.state); } catch (e) { throw `${config.state}: ${e.message()}`; }
     const s: State = { sys: sys, config: config, authorization: authorization, jobs: Task.cell<Vec<Record>>(
@@ -134,42 +151,60 @@ export function start(
         busyMs: Task.atomic(0),
         port: Task.lasting<i64>(0),
         closing: Task.lasting<i64>(0) };
-    const server = Task.thread((at: System): i64 => {
-        const t: State = { sys: at, config: s.config, jobs: s.jobs, lock: s.lock, accepting: s.accepting, wake: s.wake, live: s.live, done: s.done, failed: s.failed,
-            aborted: s.aborted, busyMs: s.busyMs, port: s.port, closing: s.closing, authorization: s.authorization };
-        let listening: Option<Listener> = undefined;
-        try { listening = at.listen(host, port); } catch { t.port.store(-1); }
-        if (listening !== undefined) {
-            const listener = listening;
-            t.port.store(listener.port());
-            Task.spawn((): i64 => {
-                let seen = t.closing.version(); while (t.closing.load() === 0) { seen = t.closing.wait(seen, -1); }
-                listener.dispose();
-                return 0;
-            });
-            try {
-                Http.serveStreamed(listener, (request: Http.Request): Http.ReplyPlan => {
-                    return answer(t, request);
-                },
-                    (request: Http.Request): Option<Http.ExchangeHandler> => {
-                        if (
-                            request.method !== "POST" || Http.pathOf(request) !== "/v1/jobs" || !allowed(t, request)
-                        ) {
-                            return undefined;
-                        }
+    let server: Vec<Task.Thread<i64>> = [];
+    if (config.inline ?? false) {
+        Task.spawn((): i64 => front(s, host, port, local));
+    } else {
+        server.push(Task.thread((at: System): i64 => {
+            const t: State = { sys: at, config: s.config, jobs: s.jobs, lock: s.lock, accepting: s.accepting, wake: s.wake, live: s.live, done: s.done, failed: s.failed,
+                aborted: s.aborted, busyMs: s.busyMs, port: s.port, closing: s.closing, authorization: s.authorization };
+            const none: Option<LocalRoute> = undefined;
+            return front(t, host, port, none);
+        }));
+    }
+    let seen = s.port.version(); while (s.port.load() === 0) { seen = s.port.wait(seen, -1); }
+    if (s.port.load() < 0) { for (const t of server) { try { t.join(); } catch {} } throw `cannot listen on ${host}:${port}`; }
+    const none: Vec<() => void> = [];
+    return { state: s, server: server, port: s.port.load(), turn: Memory.create(none) };
+}
+/** The worker's server on host:port until `t` closes: its port in t.port (-1: it cannot listen). */
+function front(t: State, host: string, port: i64, local: Option<LocalRoute>): i64 {
+    let listening: Option<Listener> = undefined;
+    // The reason goes to the journal: a refused port and a host out of locked memory read alike without it.
+    try { listening = t.sys.listen(host, port); }
+    catch (e) { console.log(`listen on ${host}:${port}: ${e.message()}`); t.port.store(-1); }
+    if (listening !== undefined) {
+        const listener = listening;
+        t.port.store(listener.port());
+        Task.spawn((): i64 => {
+            let seen = t.closing.version(); while (t.closing.load() === 0) { seen = t.closing.wait(seen, -1); }
+            listener.dispose();
+            return 0;
+        });
+        const most = t.config.mostBody ?? 0;
+        try {
+            Http.serveStreamed(listener, (request: Http.Request): Http.ReplyPlan => {
+                return answer(t, request, local);
+            },
+                (request: Http.Request): Option<Http.ExchangeHandler> => {
+                    if (request.method !== "POST" || !allowed(t, request)) { return undefined; }
+                    if (Http.pathOf(request) === "/v1/jobs") {
                         return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
                             return submit(t, exchange);
                         });
-                });
-            } catch {}
-        }
-        Task.close(t.wake);
-        Task.close(t.live);
-        return 0;
-    });
-    let seen = s.port.version(); while (s.port.load() === 0) { seen = s.port.wait(seen, -1); }
-    if (s.port.load() < 0) { try { server.join(); } catch {} throw `cannot listen on ${host}:${port}`; }
-    return { state: s, server: server, port: s.port.load() };
+                    }
+                    if (most <= 0 || t.config.route === undefined && local === undefined) { return undefined; }
+                    // A routed request's body, up to the route's own bound (a chat's pictures come inlined).
+                    return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                        exchange.acceptBody();
+                        return Http.play(answer(t, exchange.whole(most), local), exchange);
+                    });
+            });
+        } catch {}
+    }
+    Task.close(t.wake);
+    Task.close(t.live);
+    return 0;
 }
 /** The next job to run, now processing; it waits for one. None once the worker stops. A streamed request that comes
  * meanwhile ends at once without a reply (`serve` answers them). */
@@ -205,7 +240,10 @@ function waited(w: Worker, busy: bool = false, polled: bool = false): Next {
         }
         forget(s);
         if (busy) { return { work: [], live: [] }; }
-        if (Task.receive(s.wake) === undefined || polled) { return { work: [], live: [] }; }
+        // A closed wake-up stops the worker.
+        const woken = Task.receive(s.wake);
+        if (woken === undefined) { s.closing.store(1); }
+        if (woken === undefined || polled) { return { work: [], live: [] }; }
     }
 }
 /** The oldest streamed request that waits, if any: a long job takes them between its parts. */
@@ -215,7 +253,12 @@ export function sendLive(l: Live, piece: bytes): bool { return piece.length > 0 
 /** Ends the reply of `l`. */
 export function endLive(l: Live): void { try { Task.respond(l.events, b""); } catch {} }
 /** Keeps the progress of `work`; false once giz cancelled it, when the caller stops it and finishes it with any failure. */
-export function report(w: Worker, work: Work, p: Progress): bool { return update(w.state, work.id, p); }
+export function report(w: Worker, work: Work, p: Progress): bool {
+    for (const turn of Memory.load(w.turn)) { turn(); }
+    // An inline server answers here: a job that reports each step keeps the worker's requests served.
+    if (w.state.config.inline ?? false) { Task.pause(); }
+    return update(w.state, work.id, p);
+}
 /** Publishes a completed preview in the job's folder through the same durable job and file contract. */
 export function preview(w: Worker, work: Work, name: string): bool {
     if (name === "" || name.includes("/") || name.includes("..")) { return false; }
@@ -237,7 +280,7 @@ export function finish(w: Worker, work: Work, result: Result<Vec<string>, Failur
     }
 }
 /** Stops the server (requests in flight finish) and waits for its thread; `next` then gives none. */
-export function stop(w: Worker): void { w.state.closing.store(1); try { w.server.join(); } catch {} }
+export function stop(w: Worker): void { w.state.closing.store(1); for (const t of w.server) { try { t.join(); } catch {} } }
 /** A failure of the job's own input: WORKER_INVALID_INPUT, status 400. */
 export function invalid(message: string): Failure {
     return { code: WORKER_INVALID_INPUT, message: message, status: 400 };
@@ -295,6 +338,9 @@ export type Executor<M> = {
     route?: (request: Http.Request, accepting: bool) => Option<Http.ReplyPlan> effects {io, fail};
     activeCount?: Task.Atomic;
     loadedModels?: Task.Cell<Vec<string>>;
+    // A route on the executor's thread: the worker's server is inline (Config.inline). Config.mostBody.
+    local?: LocalRoute;
+    mostBody?: i64;
 };
 /** An executor with nothing after a job and no streamed routes. */
 export function executor<M>(run: (m: mut M, w: Worker, work: Work) => Vec<string> throws Failure): Executor<M> {
@@ -308,14 +354,17 @@ export function serve<M>(
     sys: System, name: string, host: string, port: i64, config: Config, engine: Ref<M>, e: Executor<M>
 ): i64 throws string {
     const serving: Config = {
-        ...config, route: e.route, externalActive: e.activeCount, loadedModels: e.loadedModels, wake: e.wake
+        ...config, route: e.route, externalActive: e.activeCount, loadedModels: e.loadedModels, wake: e.wake,
+        inline: e.local !== undefined, mostBody: e.mostBody
     };
-    const w = try start(sys, host, port, serving, (sys.environment("GIZ_WORKER_AUTHORIZATION") ?? "").trim());
+    const w = try start(sys, host, port, serving, (sys.environment("GIZ_WORKER_AUTHORIZATION") ?? "").trim(), e.local);
     console.log(`serving ${name} on ${w.port}`);
     while (true) {
         let m = Memory.take(engine);
         const poller = e.poll;
         const busy = poller !== undefined && poller!(m, w);
+        // A busy poller of an inline server lets the server's tasks run between its turns.
+        if (busy && e.local !== undefined) { Task.pause(); }
         const n = waited(w, busy, poller !== undefined);
         if (n.live.length > 0) { e.live(m, w, n.live[0]); Memory.store(engine, m); continue; }
         if (n.work.length === 0) {
@@ -331,7 +380,7 @@ export function serve<M>(
         try { names = e.run(m, w, work); } catch (f) { failure = f; }
         // Each job's end is in the journal too: giz acknowledges a job and its folder goes with it.
         if (failure === undefined) {
-            console.log(`job ${work.id} (${work.model}) done in ${Task.now() - began} ms`);
+            console.log(`job ${work.id} (${work.model}) done in ${Task.now() - began} ms${stagesOf(w.state, work.id)}`);
         } else {
             console.log(
                 `job ${work.id} (${work.model}) failed in ${Task.now() - began} ms: `
@@ -395,11 +444,27 @@ function update(s: State, id: string, p: Progress): bool {
     let jobs = taken(s); let going = false;
     for (const i of range(0, jobs.length)) {
         if (jobs[i].id !== id) { continue; }
+        if (jobs[i].stage !== p.stage) {
+            const now = Task.now(); const at = jobs[i].stageAt;
+            if (at !== undefined) { jobs[i].stages = `${jobs[i].stages ?? ""}${jobs[i].stage} ${now - at}, `; }
+            jobs[i].stageAt = now;
+        }
         jobs[i].stage = p.stage; jobs[i].step = p.step; jobs[i].total = p.total; jobs[i].remaining = p.remaining;
         going = !jobs[i].cancel;
     }
     put(s, jobs);
     return going;
+}
+/** Where the time of job `id` went: " (STAGE MS, STAGE MS)" by the stages its executor reported, the last one to
+ * now; "" for a job that reported none. A slower build shows here which stage is slower. */
+function stagesOf(s: State, id: string): string {
+    let jobs = taken(s); let out = "";
+    for (const r of jobs) {
+        const at = r.stageAt;
+        if (r.id === id && at !== undefined) { out = ` (${r.stages ?? ""}${r.stage} ${Task.now() - at})`; }
+    }
+    put(s, jobs);
+    return out;
 }
 /** Removes the finished jobs that giz has not acknowledged in KEEP_MS, with their folders. */
 function forget(s: State): void {
@@ -546,12 +611,22 @@ function fields(r: Record, now: i64): Fields {
             { kind: "boolean", value: r.acknowledged }] };
 }
 /** The answers but job submission (submit). */
-function answer(s: State, request: Http.Request): Http.ReplyPlan {
+function answer(s: State, request: Http.Request, local: Option<LocalRoute>): Http.ReplyPlan {
     const path = Http.pathOf(request); const m = request.method;
     if (!allowed(s, request)) {
         return json(
             401, { kind: "object", keys: ["detail"], values: [{ kind: "string", value: "Unauthorized" }] }
         ).plan();
+    }
+    // The route comes first: what it answers is its own (an API's model list, its metrics); the rest is the worker's.
+    if (local !== undefined) {
+        const reply = local(request, s.accepting.load() === 1);
+        if (reply !== undefined) { return reply; }
+    }
+    const route = s.config.route;
+    if (route !== undefined) {
+        const reply = route(request, s.accepting.load() === 1);
+        if (reply !== undefined) { return reply; }
     }
     if (m === "GET" && path === "/v1/health") {
         return json(
@@ -605,11 +680,6 @@ function answer(s: State, request: Http.Request): Http.ReplyPlan {
         }
         if (m === "DELETE" && parts.length === 4) { return found(s, id, "cancel"); }
         if (m === "POST" && parts.length === 5 && parts[4] === "ack") { return found(s, id, "ack"); }
-    }
-    const route = s.config.route;
-    if (route !== undefined) {
-        const reply = route(request, s.accepting.load() === 1);
-        if (reply !== undefined) { return reply; }
     }
     return problem(404, "", "Not Found").plan();
 }
