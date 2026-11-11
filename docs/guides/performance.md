@@ -47,7 +47,7 @@ giz profile gc --days 7                          # collect old sessions
 
 A session is a private folder (mode 0700) under `$GIZLANG_PROFILE_DIR/ID`, by default `$GIZLANG_CACHE/profile/ID`:
 `session.json`, a folder for each run, the program's output in `output.log`, and a file for each process (mode 0600:
-stacks and arguments may be private). `latest` names the newest. A session's runs record every process the program
+stacks and arguments may be private). `latest` names the newest, and a view with no session reads it. A session's runs record every process the program
 starts (`GIZLANG_PROFILE=DIR/%p`): a test runner, the compiler, workers, servers it starts, also through a program that
 is not Gizlang (`env`, a shell). Each recording adds its start time and instance to the PID filename, preserving
 successive program images across `exec`. CPU totals cover each image separately; causal paths retain the predecessor.
