@@ -67,7 +67,6 @@ Make a folder `hello` with these three files.
 `main.giz`:
 
 ```typescript gizlang title="main.giz"
-import {System} from "gizlang/system";
 import {greeting} from "./greet.giz";
 
 function main(): void {

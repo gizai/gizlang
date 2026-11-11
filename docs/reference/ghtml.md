@@ -246,7 +246,6 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
 ```typescript gizlang
-import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
 import * as Local from "gizdb/app";
@@ -299,7 +298,6 @@ The module `.tables` of a folder is written the same way: `tables()` is the Shap
 names no page and no table by hand:
 
 ```
-import {System} from "gizlang/system";
 import * as Pages from "gizweb/pages";
 import * as Local from "gizdb/app";
 import {site} from "./pages/.routes";

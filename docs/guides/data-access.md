@@ -78,7 +78,6 @@ This program makes a table, queries it with a typed query, updates a row with an
 revision and rolls a transaction back.
 
 ```typescript gizlang
-import {System} from "gizlang/system";
 import {Result} from "gizlang/core";
 import * as Access from "gizdb/access";
 import * as Typed from "gizmodel/typed";
@@ -183,7 +182,6 @@ connections fail once the server stops. It also accepts `.db` (SQLite), `:memory
 `postgres://USER:PASSWORD@HOST:PORT/DATABASE` locations, with the same `Sql.Database` API.
 
 ```typescript gizlang title="app-data.giz"
-import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
 import * as Embedded from "gizdb/local";
 import * as Store from "gizmodel/store";
@@ -235,7 +233,6 @@ application that only checks and converts values does not link the database:
 Make `typed.giz`:
 
 ```typescript gizlang title="typed.giz"
-import {System} from "gizlang/system";
 import {Value} from "gizmodel/value";
 import * as Embedded from "gizdb/local";
 import * as Store from "gizmodel/store";
@@ -309,7 +306,6 @@ export DATABASE_URL='postgres://app:secret@db.example.com:5432/app?sslmode=verif
 ```
 
 ```typescript gizlang title="external-postgres.giz"
-import {System} from "gizlang/system";
 import {Option} from "gizlang/core";
 import * as Store from "gizmodel/store";
 
@@ -335,7 +331,6 @@ For a typed Source on the same database:
 ```typescript gizlang
 import * as Sql from "gizlang/sql";
 import * as Source from "gizmodel/source";
-import {System} from "gizlang/system";
 
 function customers(): void {
     const database = Sql.open(sys.environment("DATABASE_URL")!)!;
@@ -370,7 +365,6 @@ installed database-specific driver. `mysql://USER:PASSWORD@HOST:PORT/DATABASE` u
 `Dialect=NAME;` and then the driver's own connection string. ODBC is not on Node. A MySQL/MariaDB example:
 
 ```typescript gizlang
-import {System} from "gizlang/system";
 import * as Sql from "gizlang/sql";
 import * as Source from "gizmodel/source";
 
