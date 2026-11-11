@@ -431,7 +431,8 @@ function main(): void {
 - An arrow function `(x: T): R => { ... }` is a closure.
 - A function type `(x: T) => R` is a value type. A parameter, a result, a field or a `Vec` element can have it.
 - A closure captures a `const` by value. A `let` that it names is shared: the closure and the code around it see each
-  other's changes, as in TypeScript.
+  other's changes, as in TypeScript. A call that changes it and then throws leaves it as the call changed it. A
+  statement's call takes it as a `mut` argument; a call deeper in an expression takes a copy that you assign back.
 
 ```typescript gizlang
 function main(): void {
