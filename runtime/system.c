@@ -404,8 +404,18 @@ int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
     if (!stream) { if (!*status) *status = GIZLANG_FAULT_TASK; return 0; }
     return handle_of(stream);
 }
-/* The same root for TypeScript's globals (gizlang/node ambient): its own name, as the entry declares the root's. */
-int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) { return gizlang_system_root(status, context); }
+/* The System of this thread's World, which the name `sys` reads (gizlang/system ambient): one handle a World, made at
+ * its first use and held by the World, not by the task that asked first. */
+static GIZLANG_TLS int64_t ambient_root;
+int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) {
+    (void)context;
+    if (!ambient_root) {
+        Stream *stream = create(NULL, status, SYSTEM);
+        if (!stream) { if (!*status) *status = GIZLANG_FAULT_MEMORY; return 0; }
+        ambient_root = handle_of(stream);
+    }
+    return ambient_root;
+}
 /* A directory, relative to the working directory or absolute, with read,
  * write, create and truncate rights: System holds the process's authority,
  * and what it hands out is confined below the directory (docs/internals/system.md). */

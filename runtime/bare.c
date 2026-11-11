@@ -157,6 +157,7 @@ int gizlang_run_main(Gizlang_Entry entry, int32_t kind, int argc, char **argv) {
 /* System, as far as a bare host gives it: the arguments, the clock, random bytes, the environment and exit. The root is
  * one handle, which nothing releases. */
 int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 1; }
+int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return 1; }
 int64_t gizlang_system_argument_count(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)status; (void)context; (void)system; return gizlang_entry_arguments();
 }
