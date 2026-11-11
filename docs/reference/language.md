@@ -2178,7 +2178,7 @@ to this table.
 | `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Gizlang has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.giz` ([TYPESCRIPT](typescript.md)). |
 | `E_MUST_USE` | An expression statement drops a record or union marked `@mustUse`. | Bind, return or pass the value to a consumer. |
 | `E_ESCAPE` | A closure captures a view or a `mut` parameter, which it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
-| `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. A `let` that a closure captures is a cell: pass a copy as `mut` and assign it back. |
+| `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. A `let` that a closure captures is a cell: a call that is a statement, a `const`'s value or a returned value takes it as `mut`; deeper in an expression, pass a copy as `mut` and assign it back. |
 | `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
 | `E_RETURN` | A path does not return, or returns the wrong kind of value. | Return on every path, with the declared type. |
 | `E_MATCH` | A `switch` does not have exactly one `case` for each kind of its union. | Add the missing case, or remove the repeated one. |
