@@ -153,7 +153,7 @@ needs no SDK sources. Packages and registries are in the [package guide](../guid
 ## REPL
 
 `giz repl` (`tools/repl/main.giz`) keeps one program for the session. Each entry is checked and run as part of it.
-Statements run in `main(sys: System)`, after the earlier statements of the session. The earlier statements run again
+Statements run in `main()`, after the earlier statements of the session. The earlier statements run again
 with their output hidden, so their bindings stay visible. The [command-line guide](../guides/command-line.md#the-repl)
 has its commands.
 
@@ -471,7 +471,7 @@ Rules:
 
 Environment and output:
 
-- `Common.environment(sys, true)` stays the one owner of the root, build, cache, compiler and
+- `Common.environment(true)` stays the one owner of the root, build, cache, compiler and
   CLI identities.
 - Construction requires `distribution.none`, an explicit source root that agrees, absolute
   tool, cache and build paths, and existing private output parents.
@@ -529,7 +529,7 @@ public release keys.
   gives admission and construction to their owners.
 - The output must not exist. It must be outside the source and the candidate, and separate
   from all request inputs.
-- Both operations use `Common.environment(sys, true)` and the same request parser and path admission.
+- Both operations use `Common.environment(true)` and the same request parser and path admission.
 
 A successful installer output is machine JSON with `operation:"installer"`,
 `status:"constructed"`, `signed:false`, `verified:false`, and
@@ -542,7 +542,7 @@ A successful installer output is machine JSON with `operation:"installer"`,
 
 ### Installer trust
 
-`Builder.constructInstaller(sys, env, binding, candidate, signedMetadata, output)` authenticates the
+`Builder.constructInstaller(env, binding, candidate, signedMetadata, output)` authenticates the
 exact signed envelope through `Installer.admitted`. It compares the canonical `Release.metadata`
 identity with the constructed candidate.
 

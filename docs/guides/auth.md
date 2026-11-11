@@ -79,7 +79,7 @@ The rest of this guide is the `Auth` module itself, for an app that writes its o
 ```ts
 const site: Auth.Site<Ctx> = {
     prefix: "/auth", home: "/", origin: "https://notes.example", title: "Notes", password: false, secret,
-    db: (c) => c.db, sys: (c) => c.sys, shell: (c) => c.shell,
+    db: (c) => c.db, sys: (c) => sys, shell: (c) => c.shell,
     mail: (c, to, link) => send(c, to, "Your sign-in link", link),
 };
 routes.push(...Auth.routes(site));
@@ -110,13 +110,13 @@ before serving.
 
 ## Accounts and passwords
 
-- `Auth.signUp(sys, db, email, name, password, now)` makes an account. An empty password
+- `Auth.signUp(db, email, name, password, now)` makes an account. An empty password
   makes an account that signs in by link, by passkey or by provider only.
-- `Auth.signIn(sys, db, email, password)` checks a password. A failed sign-in gives the same
+- `Auth.signIn(db, email, password)` checks a password. A failed sign-in gives the same
   message whether the address exists or not. The store counts the failures of an address, so
   every process sees them: after 10 within 15 minutes, `signIn` refuses that address with a
   429 and `Auth.SIGN_IN_PAUSED` until the window ends. A right password clears the count.
-- `Auth.linkFor(sys, db, email, purpose, now)` makes a one-use proof for `verify`, `login`
+- `Auth.linkFor(db, email, purpose, now)` makes a one-use proof for `verify`, `login`
   or `reset`, and returns the raw value to send by mail. The database keeps its digest.
 - `Auth.verifyMailbox`, `Auth.signInWithLink` and `Auth.resetPassword` use a proof. A reset
   also ends every session of the person, and it gives the person, to sign in.
@@ -127,7 +127,7 @@ before serving.
 
 ## Sessions and devices
 
-- `Auth.startSession(sys, db, person, label, now)` makes a session and returns its token.
+- `Auth.startSession(db, person, label, now)` makes a session and returns its token.
   Set it as the cookie named `Auth.COOKIE` (`__Host-s`).
 - `Auth.current(db, secret, request, now)` reads the cookie or a bearer token. It answers
   the person, or nothing for a session that is revoked, expired or signed out.
@@ -148,9 +148,9 @@ before serving.
 of people who are not owners. Only an owner changes an owner, and a team keeps at least one
 owner.
 
-- `Auth.Teams.create(sys, db, person, name, reserved, now)` makes a team, with the founder as
+- `Auth.Teams.create(db, person, name, reserved, now)` makes a team, with the founder as
   its owner.
-- `Auth.Teams.invite(sys, db, actor, team, role, now)` returns the raw invitation once. The
+- `Auth.Teams.invite(db, actor, team, role, now)` returns the raw invitation once. The
   database keeps its digest. `Auth.Teams.invited(db, raw, now)` names its team while it works, and
   `Auth.Teams.join(db, person, raw, now)` accepts it, once.
 - `Auth.Gate.allows(member, needed)` answers the one policy a route checks. Pass it the member row
@@ -158,14 +158,14 @@ owner.
 
 ## API tokens
 
-- `Auth.newApiToken(sys, db, person, name, expires, now)` returns the token once. Show it
+- `Auth.newApiToken(db, person, name, expires, now)` returns the token once. Show it
   with a `Tokens` component when `fresh` is set; the app never shows it again.
 - `Auth.tokensOf(db, person)` lists the tokens. A row names its token by `digest`, and
   `Auth.revokeApiToken(db, person, digest, now)` revokes one.
 
 ## Passkeys
 
-- `Auth.Passkey.challenge(sys, secret, now)` makes the challenge for a ceremony. It lasts five
+- `Auth.Passkey.challenge(secret, now)` makes the challenge for a ceremony. It lasts five
   minutes and keeps no table: its time and random bytes are sealed with an HMAC under the app
   secret.
 - `Auth.addPasskey(...)` checks an attestation (`none` or self-attested `packed`) and stores
@@ -183,19 +183,19 @@ owner.
 gizweb's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
 OpenID nonce.
 
-- `OAuth.start(sys, secret, provider, callback, next)` returns the URL to send the browser to
+- `OAuth.start(secret, provider, callback, next)` returns the URL to send the browser to
   and the cookie to set with `OAuth.setCookie`. The cookie is signed with the app secret and
   lasts ten minutes.
 - On the callback, `OAuth.flowOf(secret, cookie, provider, state)` checks the cookie and the
   state. The cookie is single use: clear it whatever the answer.
 - `OAuth.started(secret, cookie)` reads a flow this browser started, its signature checked,
   before the provider answers: a page reads where the sign-in goes after.
-- `OAuth.exchange(sys, provider, callback, code, flow)` exchanges the code on the server and
+- `OAuth.exchange(provider, callback, code, flow)` exchanges the code on the server and
   returns the `Identity` the provider vouches for. A provider with an ID token (OpenID
   Connect) gives its subject and verified email in that token. GitHub gives them from its
   profile and its primary verified email. The identity also holds the provider's access token
   and the time it ends, for an app that calls the provider's API as the person.
-- `Auth.signInWithIdentity(sys, db, identity, now)` finds the person. A linked subject is its
+- `Auth.signInWithIdentity(db, identity, now)` finds the person. A linked subject is its
   person. Otherwise a verified account of the address is linked; an unverified one is taken
   over, as the mailbox owner, with its password and sessions ended; a new address makes an
   account. The link is kept, so a person can sign in with several providers.
@@ -240,11 +240,11 @@ the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEA
 `web/auth/totp.giz` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
 that common authenticator apps make.
 
-- `start(sys, db, person, now)` makes a new secret, in base32, for the app to show. It is off
+- `start(db, person, now)` makes a new secret, in base32, for the app to show. It is off
   until `confirm(db, person, code, now)` checks a code of it. A person who has it on must turn
   it off first.
 - A code is accepted once per step: a code of a step that was used already is refused.
-- `newBackupCode(sys, db, person)` returns a backup code once; only its digest is kept, and it
+- `newBackupCode(db, person)` returns a backup code once; only its digest is kept, and it
   signs in once. `disable(db, person)` turns the sign-in off.
 - `challenge(key, person, now)` makes the second step's challenge, good for five minutes;
   `complete(db, key, challenge, code, now)` checks the code or the backup code and returns the
@@ -257,18 +257,18 @@ The routes and the second page are the app's. `Auth.signIn` checks the password 
 `web/auth/oidc.giz` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
 an ID token (ES256), an access token and a refresh token that rotates on each use. The config
 is the JSON file that `GIZSTACK_OIDC` names; `OidcConfig` is its shape. The app reads it once with
-`Oidc.load(sys, path)`, which also reads the key file the config names (the greatest `kid` signs,
+`Oidc.load(path)`, which also reads the key file the config names (the greatest `kid` signs,
 and every key is published).
 
 - `Oidc.discovery(issuer)` and `Oidc.jwks(issuer)` are the documents the app serves at
   `/.well-known/openid-configuration` and `/.well-known/jwks.json`.
-- `Oidc.authorize(sys, db, issuer, ask, now)` makes a one-use code for the person the app has
+- `Oidc.authorize(db, issuer, ask, now)` makes a one-use code for the person the app has
   signed in. It returns the redirect address with the code. An unknown client or redirect
   address is refused, and nothing is sent to that address.
-- `oidcToken(sys, db, issuer, req, now)` answers the token request: the `authorization_code` or the
+- `oidcToken(db, issuer, req, now)` answers the token request: the `authorization_code` or the
   `refresh_token` grant. A public client (`secretDigest` "") sends no secret; every client uses PKCE.
 - `oidcUserinfo(db, token, now)` reads the claims of an access token from `oidcToken`.
-- `Oidc.register(sys, db, body, now)` registers a public client from a dynamic client registration
+- `Oidc.register(db, body, now)` registers a public client from a dynamic client registration
   request (RFC 7591), as an MCP client does: its name and redirect addresses (HTTPS, or HTTP to this
   computer). It answers the registration; the client then uses PKCE and sends no secret. A registered
   client needs no `openid` scope. The discovery document names `/oauth/register`.
@@ -277,7 +277,7 @@ and every key is published).
 
 A refresh session of another sign-in system moves as the SHA-256 (hex) of its refresh cookie, not
 the cookie. `importCarried(db, refreshToken, person, now, expires)` keeps one. At a request that
-carries the `refreshToken` cookie, `adoptRefresh(sys, db, refreshToken, now)` gives a new session
+carries the `refreshToken` cookie, `adoptRefresh(db, refreshToken, now)` gives a new session
 of the person, once: the row is used up in the same step. The caller sets the session cookie and
 clears `refreshToken`. A person signed out after the import gets nothing.
 
@@ -285,7 +285,7 @@ clears `refreshToken`. A person signed out after the import gets nothing.
 
 `OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
 `Auth.Oidc` and `Auth.Password` are the files of `web/auth/`. An app that stores its own account
-rows in its own transaction hashes a new password with `Auth.Password.credential(sys, password)`
+rows in its own transaction hashes a new password with `Auth.Password.credential(password)`
 and checks one with `Auth.Password.matches`, so every new hash is Argon2id.
 
 ## Components

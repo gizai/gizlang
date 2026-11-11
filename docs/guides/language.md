@@ -885,7 +885,7 @@ Fault 2 is division by zero.
 
 ## Files and the network
 
-A program gets access to the outside world through one value: `main(sys: System)`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
+A program gets access to the outside world through one value: `main()`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
 A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
 
 ```typescript gizlang
@@ -899,7 +899,7 @@ function saveAndCount(dir: Dir, name: string): i64 throws IoError {
     return text.split("\n").length - 1;
 }
 
-function main(sys: System): void {
+function main(): void {
     const args = sys.arguments();
     console.log("arguments: " + string(args.length));
     try {
@@ -934,7 +934,7 @@ A TCP server and a client in one program:
 import {System, IoError} from "gizlang/system";
 import * as Task from "gizlang/task";
 
-function ping(sys: System, port: i64): void {
+function ping(port: i64): void {
     try {
         const stream = try sys.connect("127.0.0.1", port);
         stream.write(utf8("ping"));
@@ -944,10 +944,10 @@ function ping(sys: System, port: i64): void {
     }
 }
 
-function serveOne(sys: System): string throws IoError {
+function serveOne(): string throws IoError {
     const listener = try sys.listen("127.0.0.1", 0);
     const port = listener.port();
-    const client = Task.spawn(() => { ping(sys, port); return 0; });
+    const client = Task.spawn(() => { ping(port); return 0; });
     const conn = try listener.accept();
     const data = try conn.readAll();
     conn.dispose();
@@ -956,9 +956,9 @@ function serveOne(sys: System): string throws IoError {
     return string(data);
 }
 
-function main(sys: System): void {
+function main(): void {
     try {
-        console.log("server got: " + serveOne(sys));
+        console.log("server got: " + serveOne());
     } catch (e) {
         console.log("io error: " + e.message());
     }

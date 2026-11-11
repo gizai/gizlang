@@ -276,7 +276,7 @@ The compiler applies these alias rules:
 - A new major version is a new name.
 - npm resolves `npm:NAME@SPEC` items. `giz get` runs `npm install` in `DIR`. npm records
   them in the `dependencies` and lock file of that `package.json`, and installs them in
-  `DIR/node_modules`, where `Vm.javascript(sys).load("NAME")` finds them
+  `DIR/node_modules`, where `Vm.javascript().load("NAME")` finds them
   ([SYSTEM](../internals/system.md#javascript-and-python)).
 
 ## Comments, docs, annotations and aliases
@@ -993,7 +993,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open`, `aes128GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. Both are Gizlang and run in constant time; AES-GCM is bitsliced. |
 | `x25519`, `x25519Base` | Key agreement. Callers must reject an all-zero shared secret. |
 | `ed25519PublicKey`, `ed25519Sign`, `ed25519Verify` | Signatures. |
-| `p256Key(sys)`, `p256PublicKey(key32)` | Generate a P-256 private scalar from OS random bytes. Export its public point as 64-byte `x || y`. |
+| `p256Key()`, `p256PublicKey(key32)` | Generate a P-256 private scalar from OS random bytes. Export its public point as 64-byte `x || y`. |
 | `es256Sign(key32, message)`, `es256Verify(publicKey64, message, signature64)` | ECDSA P-256 with SHA-256. Signing uses RFC 6979. The signature is 32-byte `r || s`, as ES256 requires. |
 | `rsaVerify(modulus, exponent, hash, digest, signature, pss)`, `p384Verify(publicKey96, digest, signature96)`, `p256VerifyDigest` | RSASSA-PKCS1-v1_5 or RSASSA-PSS over a digest by `hashOf(hash, data)`; ECDSA P-384 and P-256 over a digest. |
 | `rsaPssSign(key, hash, digest, salt)`, `privateKeyOf(pem)` | RSASSA-PSS by an RSAPrivateKey (DER) in time that depends only on the key size; the first P-256, Ed25519 or RSA private key of a PEM text. |
@@ -1029,9 +1029,9 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 
 | Function | Meaning |
 | --- | --- |
-| `certificate(sys, dir, directoryUrl, domains, contact)` | Returns `Result<Certificate, AcmeError>`. Uses the stored certificate while more than one third of its lifetime remains. Otherwise, orders and stores a new certificate. |
+| `certificate(dir, directoryUrl, domains, contact)` | Returns `Result<Certificate, AcmeError>`. Uses the stored certificate while more than one third of its lifetime remains. Otherwise, orders and stores a new certificate. |
 | `challenge(dir, request)` | HTTP-01 handler. Mount it at `/.well-known/acme-challenge/` on public HTTP port 80 before requesting a certificate. Unknown tokens give 404. |
-| `renew(sys, dir, directoryUrl, domains, contact, credentials)` | Starts a task. It renews at two thirds of the certificate lifetime and replaces the shared TLS credentials. Join or monitor the task to receive errors. |
+| `renew(dir, directoryUrl, domains, contact, credentials)` | Starts a task. It renews at two thirds of the certificate lifetime and replaces the shared TLS credentials. Join or monitor the task to receive errors. |
 | `jws(key, kid, nonce, url, payload)` | Flattened ES256 JWS. An empty `kid` uses `jwk`. An empty payload is POST-as-GET. |
 | `retryAfter(headers, now)` | Reads delta seconds or an HTTP date. Refuses a wait longer than 30 seconds. |
 
@@ -1098,8 +1098,13 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 
 ### `gizlang/system` summary
 
-A `System` value gives `time()` (the wall clock) and `entropy()` (an unpredictable seed). No
-other code reads either of them. It also gives:
+The name `sys` is the `System` of the World that runs the code: its files, clock, processes and network. Every
+function reads it by that name, with no import and no parameter: `sys.readFile(path)`, `sys.time()`. A thread
+(`Task.thread`) runs in a World of its own, so `sys` in its body is that thread's System. A function that does I/O has
+the effect `io`; a row without it proves that the function reaches no file, clock or network.
+
+`sys` gives `time()` (the wall clock) and `entropy()` (an unpredictable seed). No other code reads either of them. It
+also gives:
 
 - `stdin()`, `stdout()` and `stderr()`: the standard streams.
 - `spawn(program, args, options)`: starts a child process.
@@ -1222,9 +1227,9 @@ an app's preferences, a service's configuration.
   `expect` (the path has not changed after that revision; 0: it is absent), all or nothing, durable when it answers.
   `changes(prefix, after)` gives each path changed after a revision once, at its last change; a reader too far behind
   gets the prefix whole (`reset`).
-- `serve(sys, state, listener, stop, admit)` answers JSON-RPC 2.0 lines on a unix-domain socket: get, list, commit,
+- `serve(state, listener, stop, admit)` answers JSON-RPC 2.0 lines on a unix-domain socket: get, list, commit,
   watch and revision, each path through `admit` with the peer's credentials. Commits that arrive together share one
-  flush. `connect(sys, socket)` is its client; `gizdb state` its command line.
+  flush. `connect(socket)` is its client; `gizdb state` its command line.
 
 
 ### `gizlang/metrics`
@@ -1412,7 +1417,7 @@ Random tensors come from keys, not from a hidden state:
 
 `gizhw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
 
-- `open(sys): Option<Gpu>` tries AMD first, then NVIDIA.
+- `open(): Option<Gpu>` tries AMD first, then NVIDIA.
   - AMD: ROCm `libamdhip64`. Kernels are LLVM IR that `libamd_comgr` compiles in the process.
   - NVIDIA: `libcuda`. Kernels are PTX that the driver compiles.
 - `GIZLANG_DEVICE=hip`, `cuda` or `cpu` selects the device. With `gpu`, `hip` or `cuda`, `open` faults when
@@ -1555,14 +1560,14 @@ it runs:
 
 ### `gizlang/hub`
 
-- `hub(sys, path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder(sys)` is the shared
+- `hub(path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder()` is the shared
   folder `$GIZLANG_CACHE/huggingface`.
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
   from huggingface.co (with `$HF_TOKEN`).
 
 ### `gizlang/openai`
 
-- `modelApi(sys)` is the client of a model API: `$AI_URL` (OpenRouter when it is unset), `$AI_API_KEY`, `$AI_MODEL` and
+- `modelApi()` is the client of a model API: `$AI_URL` (OpenRouter when it is unset), `$AI_API_KEY`, `$AI_MODEL` and
   `$AI_API`, its wire. A `Wire` is `chat` (chat completions), `responses` (OpenAI's Responses API), `anthropic`
   (Anthropic's Messages API) or `gemini` (Gemini's streamGenerateContent). An API's address includes its version.
 - One request form, OpenAI's chat completions with OpenRouter's `reasoning` and `reasoning_details`, goes out on each
@@ -1580,9 +1585,9 @@ it runs:
 
 ### `gizlang/signin`
 
-- The Giz sign-in that `giz auth login` saves: `credentials(sys, base, rejected)` gives a bearer token,
-  `gizstackApi(sys, pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
-  `signedIn(sys)` whether there is one.
+- The Giz sign-in that `giz auth login` saves: `credentials(base, rejected)` gives a bearer token,
+  `gizstackApi(pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
+  `signedIn()` whether there is one.
 
 ### `gizlang/mail`
 
@@ -1591,7 +1596,7 @@ it runs:
   API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
 - `mailer(url)` checks and parses it (`NOT_CONFIGURED` is what a program says when it has none). Its SES requests are
   signed by `gizlang/crypto`'s `sigV4Key`/`sigV4Sign`, the one SigV4 that `gizfs/s3` also uses.
-- `send(sys, mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
+- `send(mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
   id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
   (Resend's idempotency key).
 - `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
@@ -1604,7 +1609,7 @@ it runs:
   array (`ay`) keeps its bytes whole in `data`. `marshal` and `unmarshalAll(data, at, signature)` align from the
   message's start; `lookup(dict, key)` reads an `a{sv}`.
 - `call`, `signal`, `reply` and `error` make a `Message`; `encode(message, serial)` and `decode(data)` are its bytes.
-- `connect(sys, address)` opens a `unix:path=` bus address, authenticates with EXTERNAL and says Hello (`bus.name` is
+- `connect(address)` opens a `unix:path=` bus address, authenticates with EXTERNAL and says Hello (`bus.name` is
   the unique name). `bus.request(call)` waits for the call's return and throws an error reply as `NAME: TEXT`;
   `bus.next()` is the next call or signal to serve; `bus.own(name)` owns a well-known name; `bus.listen(rule)` adds a
   match rule; `bus.send(message)` sends without waiting.
@@ -1796,7 +1801,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
 - `gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`, the QUIC of Gizlang, with the same handler and reply plans as HTTP/2;
   see [HTTP/3](../internals/system.md#http-3).
 - `webSocket(request, protocol, session)` answers a WebSocket opening (RFC 6455) on HTTP/1.1 with
-  101 and runs `session(socket)`; any other request gets 426. `openWebSocket(sys, stream, host,
+  101 and runs `session(socket)`; any other request gets 426. `openWebSocket(stream, host,
   path, headers)` opens one as a client. `socket.receive()` gives the next `Message` (text or
   data, fragments joined, at most `MOST_MESSAGE` bytes) and answers ping; `send`, `sendBytes`,
   `ping` and `close(code, reason)` write. A frame that breaks the protocol closes with 1002, bad
@@ -1880,7 +1885,7 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   Use that connection only for that work. The work returns `Result<T, E>`. Its error reaches
   the caller unchanged. `failure` converts the `PgError` of BEGIN or COMMIT to `E`.
 - `close()` ends the connection.
-- `pool(sys, options, size)` opens `size` connections that tasks share. `pool.with(work, failure)`
+- `pool(options, size)` opens `size` connections that tasks share. `pool.with(work, failure)`
   lends one connection to work that returns `Result<T, E>`. `failure` converts the `PgError` of
   a failed loan to `E`. It waits while all connections are lent. When the work leaves a
   connection closed, busy or in a transaction, the next loan opens it again.
@@ -1983,8 +1988,8 @@ node and entry identities, for a directory inside `Ref` state.
 
 A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `gizlang/test`, at the top of a
 file or in a `describe` group ([command line](../guides/command-line.md#test-a-program)). A test passes when it returns
-without a fault and with every buffer freed. A test that needs files, the network or a clock takes the System of its
-World, as `main` does: `test("reads its file", (sys: System) => { ... })`.
+without a fault and with every buffer freed. A test that needs files, the network or a clock reads `sys`, as any
+function does.
 
 `expect(actual)` and its matchers check values. A failed expectation faults inside itself. The failure says why, as
 vitest does, with a diff of the two values and the line of the test:
@@ -2168,7 +2173,7 @@ to this table.
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |
 | `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
-| `E_ENTRY` | An invalid entry point. | Declare `function main(sys: System): i64` (or `void`) in the file you run. |
+| `E_ENTRY` | An invalid entry point. | Declare `function main(): i64` (or `void`) in the file you run. |
 | `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Invalid canonical graph input, or a memory operation the target does not support. | These come from tools that write the graph. Report them with the input. |
 | `E_CONFLICT` | An edit request whose base is not the source it was applied to. | Read the file again and send the edit on its current text. |
 | `E_SYS_PRIVATE` | A program or library imports a sys module (`gizlang/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`gizlang/system`, `gizlang/math`, ...). |

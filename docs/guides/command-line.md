@@ -70,7 +70,7 @@ Make a folder `hello` with these three files.
 import {System} from "gizlang/system";
 import {greeting} from "./greet.giz";
 
-function main(sys: System): void {
+function main(): void {
     const args = sys.arguments();
     let name = "world";
     if (args.length > 0) { name = args[0]; }
@@ -252,7 +252,7 @@ describe("lists", () => {
 - `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` (or `suite`) group.
   The name `giz test` shows is the groups' names and the test's, joined by ` > `, as vitest shows it.
 - A test that reads files, opens sockets or reads the clock takes the System of its World, as `main` does:
-  `test("saves", (sys: System) => { ... })`. A test with no parameter gets no authority but the console.
+  `test("saves", () => { ... })`. A test with no parameter gets no authority but the console.
 - A group holds tests, groups, hooks and statements its tests share (`let db = open();`). The hooks `beforeAll`,
   `beforeEach`, `afterEach` and `afterAll` run at the top of a file or in a group. The before hooks run from the
   outermost group; the after hooks run from the innermost, also after a `return`.
