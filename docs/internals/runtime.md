@@ -155,7 +155,7 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
   replay (`replay.c`) delivers wakes at the same points.
 - A task suspends at `Task.pause`, `Task.sleep`, `Task.join`, a channel send to a full channel or receive from an empty
   one, `Cell.wait`, a stream read, write, connect or accept, a child process wait, and a file read or write that misses
-  the cache. GizDB follows (`Data.changed`) wait on a cell or a channel, so they suspend too.
+  the cache. GizDB follows (`db.changed`) wait on a cell or a channel, so they suspend too.
 - A task holds its World's thread through computation, a call of a native function (SQLite, `Native.call`) and a
   cached file read. Work that takes long goes to `Task.thread` (its own thread and World) or `Task.parallel`.
 - In a process that listens (its clients wait), when a task held the thread for 100 ms or more while other tasks or
