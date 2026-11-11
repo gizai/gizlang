@@ -1074,10 +1074,10 @@ int64_t gizlang_task_turn(int32_t *status, Gizlang_Context *context) {
 }
 /* Nanoseconds on the monotonic clock, not replayed: JavaScript's performance.now and process.hrtime (sdk/core/task.giz nanos). */
 int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *context) {
-    (void)status; (void)context; return gizlang_clock_ns();
+    (void)status; (void)context; gizlang_inputs_unseen("clock"); return gizlang_clock_ns();
 }
 int32_t gizlang_task_now(Gizlang_Context *context, int64_t *milliseconds) {
-    *milliseconds = gizlang_replay_clock(context, gizlang_clock_ns() / 1000000); return 0;
+    gizlang_inputs_unseen("clock"); *milliseconds = gizlang_replay_clock(context, gizlang_clock_ns() / 1000000); return 0;
 }
 
 int32_t gizlang_scheduler_finish(Gizlang_Context *context) {

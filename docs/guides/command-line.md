@@ -332,7 +332,8 @@ test:
   test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
 - A test that passed is not run again (`cached`) while its meaning and each input its run observed are unchanged:
   the files it read, listed or inspected, the variables it read and the Gizlang programs it started. A test that
-  started another program, or reached past its own process on the network, always runs. A cached test that is not
+  started another program, reached past its own process on the network, read a clock or a random number, or
+  loaded a foreign library always runs. A cached test that is not
   pure runs again once a day.
 - `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
   matches, as vitest does: a name is its `describe` labels and its own label, joined by spaces. The others count as

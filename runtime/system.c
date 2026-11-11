@@ -436,6 +436,7 @@ int64_t gizlang_system_directory(int32_t *status, Gizlang_Context *context, int6
 /* The wall clock in milliseconds since 1970-01-01 UTC. */
 int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    gizlang_inputs_unseen("time");
     struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
@@ -644,6 +645,7 @@ void gizlang_system_random_bytes(int32_t *status, Gizlang_Context *context,
         int64_t system, int64_t count, Gizlang_RandomBytes *out) {
     memset(out, 0, sizeof(*out));
     if (!find(status, system, 1u << SYSTEM)) return;
+    gizlang_inputs_unseen("random");
     if (count < 0) { out->error = UV_EINVAL; return; }
     if (!count) return;
     void *data = gizlang_buffer_allocate(context, (uint64_t)count);
