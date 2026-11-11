@@ -1751,7 +1751,10 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
 - A `Pool` keeps HTTP/1.1 client connections alive and reuses them for each origin (scheme,
   host and port). `pool(system, options)` dials plain HTTP. `Tls.pool(system, options)` and
   `Tls.poolTrusting(system, options, authority)` also dial HTTPS. A reused HTTPS connection
-  keeps its TLS session, thus it does no new handshake.
+  keeps its TLS session, thus it does no new handshake. With `options.h2` (off in `poolDefaults()`), a
+  `gizlang/tls` pool offers HTTP/2 in the TLS handshake (ALPN): an https origin that chooses it gets all its
+  requests as calls on one connection, and the responses read as on HTTP/1.1. The task that makes such a pool
+  owns its HTTP/2 connections.
 - `pool.open(origin, request)` and `pool.fetch(origin, request)` send a request on an idle
   connection of the origin, or on a new one. When the body of the response is read to its
   end, the connection goes back to the pool. `pool.dispose()` closes the idle connections and

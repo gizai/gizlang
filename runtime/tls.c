@@ -95,7 +95,7 @@ bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error);
 #endif
 ENGINE_ENTRY int64_t gizlang_tls_begin(int32_t *, Gizlang_Context *, int64_t host, int64_t host_length, int64_t authority,
                           int64_t authority_length, int64_t system, int64_t system_length, int64_t now, int64_t random,
-                          int64_t unchecked);
+                          int64_t unchecked, int64_t protocols, int64_t protocols_length);
 ENGINE_ENTRY int64_t gizlang_tls_accept(int32_t *, Gizlang_Context *, int64_t chain, int64_t chain_length, int64_t key,
                            int64_t key_length, int64_t staple, int64_t staple_length, int64_t random, int64_t named);
 ENGINE_ENTRY int64_t gizlang_tls_name(int32_t *, Gizlang_Context *, int64_t id, int64_t into, int64_t limit);
@@ -426,9 +426,11 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     return 0;
 }
 static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address,
-                             int64_t host_length, int64_t authority, int64_t authority_length, int64_t unchecked) {
+                             int64_t host_length, int64_t authority, int64_t authority_length, int64_t unchecked,
+                             int64_t protocols, int64_t protocols_length) {
     // A checked client needs a name; an unchecked one may send none (SNI only).
     if (host_length < !unchecked || host_length > 255 || authority_length < 0 || authority_length > MOST_AUTHORITY_BYTES
+        || protocols_length < 0 || protocols_length > 255
         || memchr((const void *)(uintptr_t)host_address, 0, (size_t)host_length)) return UV_EINVAL;
     pthread_once(&engines_once, engines_init);
     engines_drain(status, context);
@@ -450,18 +452,21 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
 #endif
     engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
-                                   (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged);
+                                   (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged, protocols,
+                                   protocols_length);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : GIZLANG_TLS_VERIFY - 20; }
     engine->world = gizlang_tls_mark(status, context);
     return engine_start(status, context, handle, engine, 0, (const char *)(uintptr_t)host_address, (size_t)host_length);
 }
 int64_t gizlang_tls_client(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t host_address, int64_t host_length,
-                           int64_t authority, int64_t authority_length) {
-    return engine_client(status, context, handle, host_address, host_length, authority, authority_length, 0);
+                           int64_t authority, int64_t authority_length, int64_t protocols, int64_t protocols_length) {
+    return engine_client(status, context, handle, host_address, host_length, authority, authority_length, 0, protocols,
+                         protocols_length);
 }
 int64_t gizlang_tls_client_unchecked(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t name_address, int64_t name_length,
-                                     int64_t authority, int64_t authority_length) {
-    return engine_client(status, context, handle, name_address, name_length, authority, authority_length, 1);
+                                     int64_t authority, int64_t authority_length, int64_t protocols, int64_t protocols_length) {
+    return engine_client(status, context, handle, name_address, name_length, authority, authority_length, 1, protocols,
+                         protocols_length);
 }
 void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t handle, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
