@@ -334,7 +334,7 @@ static Gizlang_Scheduler *of(Gizlang_Context *context) {
 #define GIZLANG_STACK_FLAGS 0
 #endif
 static size_t stack_bytes(void) {
-    const char *text = getenv("GIZLANG_TASK_STACK");
+    const char *text = gizlang_inputs_getenv("GIZLANG_TASK_STACK");
     long long value = text ? strtoll(text, NULL, 10) : 0;
     return value >= TASK_STACK_MIN_BYTES ? (size_t)value : (size_t)TASK_STACK_DEFAULT_BYTES;
 }

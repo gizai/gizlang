@@ -47,6 +47,8 @@ void gizlang_inputs_note(char kind,int dir,const char *path,size_t length);
 void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env);
 /* The library at PATH about to be loaded: `r` its file, or `x` when PATH is not absolute. */
 void gizlang_inputs_library(const char *path);
+/* The variable NAME as the runtime reads it for its own behavior, noted as `e` like a program's own read. */
+const char *gizlang_inputs_getenv(const char *name);
 /* An isolated process gives up the inputs file and the replay log before it confines itself (runtime/isolate.c
  * descriptors): what it reads is its own folder, made by the parent that noted its program, and a log outside cannot
  * be reached after the pivot (a replay stops with 76). Kept, a descriptor closes with the rest and its number goes to
