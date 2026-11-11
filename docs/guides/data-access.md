@@ -116,7 +116,7 @@ a constant compared with it is read as a time.
 | `db.count(q)`, `db.sum(q, (r) => r.cents)` | `i64` |
 | `db.stream(q, (batch) => true)` | Reads a batch of typed columns at a time; `false` stops the read. The memory of a read is one batch |
 | `db.insert(record, existing?)`, `db.insertAll(records, existing?)` | Rows written. `existing` is `refuse` (the default), `keep`, `replace` or `add` |
-| `db.save(record)` | Writes the record over the stored one of its key |
+| `db.save(record, expected?)` | Writes the record over the stored one of its key. A `@Model.Version` field, or `expected` (the record as it was read), makes a write over a changed record a conflict (409) |
 | `db.update((r: R) => test, (r) => ({ field: value }))` | Rows changed. The second lambda makes the fields to set |
 | `db.remove((r: R) => test)` | Rows removed |
 | `db.transaction((tx) => { ... })` | `tx` is a `Db` inside one transaction; the lambda's value is the answer; an error undoes all. `tx.lock(name)` makes the transactions of one subject run in turn (SQL stores) |
@@ -150,7 +150,8 @@ it gives a `Db` whose every verb the Gate judges (`gizmodel/gate`, `gizmodel/pol
 - `scoped.trusted()` is the same `Db` without the caller, for the host's own work (a worker's claim, an audit line).
 
 GizWeb's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`, `keys`,
-`createRow`, `createRows`, `saveRow`, `patchRow`, `removeRow`, `hasRow`.
+`createRow`, `createRows`, `saveRow`, `patchRow`, `removeRow`, `hasRow`. Code that has the record type uses `insert` and
+`save`.
 
 ## Live changes
 
