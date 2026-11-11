@@ -1566,10 +1566,12 @@ it runs:
 - The events go to the sink of the World. With none set, it is `terminal`: on a terminal one line that redraws in place
   (a spinner, a bar, the amount, the rate, the time left), drawn by a thread of its own so that it moves while the
   World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
-  when it ends. `NO_COLOR` turns the colors off.
+  when it ends. `NO_COLOR` turns the colors off. The line fits the width of the terminal: the numbers stay, the bar gets
+  shorter, then the middle of the label gives way.
 - `to(sink)` sends the events of a World elsewhere: an app gives each to its page (`format(e)` is the event as one
   line). The models of an app (`gizai/studio`) send them to the conversation that waits, as "status" pieces.
-- `System.printError` erases a line that redraws before it writes, so a diagnostic never mixes with it.
+- `System.printError` and the lines of the runtime erase a line that redraws before they write, so a diagnostic never
+  mixes with it.
 
 ### `gizlang/hub`
 
