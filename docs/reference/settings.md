@@ -1,114 +1,231 @@
 ---
-description: Every environment variable that Gizlang, its libraries and its tools read, with its effect and the page that explains it.
+description: Every environment variable that Gizlang, its libraries and its tools read, with its effect.
 ---
 # Settings
 
-Gizlang has no configuration file of its own. A program, a library or the `giz` command reads the settings below from
-the environment. A project's own settings are in its `package.json` ([the manifest](../guides/packages.md#declare-the-manifest)).
+A program, a library or the `giz` command reads the settings below from the environment. A setting has one name, its
+environment variable; a flag is for what one command line does. `giz env` prints each setting with its value,
+`giz env NAME` one in full, and `giz help COMMAND` those that change a command. A project's own settings are in its
+`package.json` ([the manifest](../guides/packages.md#declare-the-manifest)).
 
-The docs suite (`tests/docs`) fails when the code reads a variable that this page does not list.
+The tables are written from the table of the command line (`tools/cli/settings.giz`). The docs suite (`tests/docs`)
+fails when the code reads a variable that the table does not have.
+
+<!-- structure:settings -->
 
 ## Install and toolchain
 
-| Variable | Effect | More |
+| Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZ_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is `~/.giz`. | [Quickstart](../quickstart.md) |
-| `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over `gizlang.version` of `package.json`. | [Quickstart](../quickstart.md#keep-the-toolchain-current) |
-| `GIZ_ACCESS_TOKEN` | The access token of the gizstack.com preview, for the installer, `giz upgrade` and package reads. The default is the file `~/.config/gizstack/access-token`. It is sent to gizstack.com only. | |
-| `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which `giz update` runs. | |
+| `GIZ_ACCESS_TOKEN` | Access token of the gizstack.com private preview, for the installer, giz upgrade and package reads; unset, it comes from ~/.config/gizstack/access-token. | upgrade |
+| `GIZ_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is ~/.giz. | upgrade |
+| `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over gizlang.version of package.json. |  |
 
-## Build, cache and packages
+## Build, cache and store
 
-| Variable | Effect | More |
+| Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZLANG_CACHE` | The store of compiled units, test passes, executables and fetched models. The default is `$XDG_CACHE_HOME/gizlang`, else `~/.cache/gizlang`. | [Command line](../guides/command-line.md#environment-variables) |
-| `GIZLANG_CACHE_GB` | The size past which the hourly pass removes the least recently used cache files. The default is 150, at most half of the disk. | [Command line](../guides/command-line.md#environment-variables) |
-| `GIZLANG_SHARED_CACHE`, `GIZLANG_TRUSTED_KEYS` | A store of units, executables and test passes that other machines built, and the Ed25519 keys whose signatures you accept. | [Command line](../guides/command-line.md#environment-variables) |
-| `GIZLANG_SIGNING_KEY` | A file with a 32-byte Ed25519 seed. The machine signs what it builds with it. | [Command line](../guides/command-line.md#environment-variables) |
-| `GIZLANG_STORE`, `GIZLANG_STORE_GB` | A build store that machines share (`ssh://HOST/PATH` or a folder; `off` for none), and its size in GiB (default 150). | [Compiler](../internals/compiler.md) |
-| `GIZLANG_REGISTRY` | The package registry: a folder, or an HTTP or HTTPS URL. The default is `https://gizstack.com/packages`. | [Packages](../guides/packages.md#choose-a-registry) |
-| `GIZLANG_REGISTRY_TOKEN`, `GIZLANG_REGISTRY_ORG`, `GIZLANG_REGISTRY_VISIBILITY` | The bearer token, the organization and the visibility (`public` or `private`) of a remote publication. | [Packages](../guides/packages.md#publish-a-package) |
-| `GIZLANG_TAILWIND` | The Tailwind compiler to run, instead of the pinned one that the cache fetches. | [Markup](ghtml.md) |
-| `GIZLANG_TESTDATA_PUBLIC` | The public store of the test data that `tests/data.lock` names. The default is the gizlang-testdata repository on GitHub. | [Command line](../guides/command-line.md) |
-| `GIZLANG_NODE_LIB` | The folder of Node's `lib/` for the VM, instead of the copy in the cache. | [VM](../internals/vm.md) |
-| `GIZLANG_CLANG` | The `clang` that compiles LLVM IR. The default is the one of the toolchain. | [Tools](../internals/tools.md) |
-| `GIZLANG_HOST_LLVM` | For a macOS release built on Linux: the folder of the host LLVM tools. | [Tools](../internals/tools.md) |
-| `GIZLANG_WINDOWS_TOOLS` | For a Windows build (`giz build --target x86_64-pc-windows-gnu`): the WORK folder of `tools/native/payload.giz build x86_64-pc-windows-gnu`, with `llvm-mingw/`. | [Tools](../internals/tools.md) |
-| `GIZLANG_WINDOWS_RUNTIME` | For a Windows build: `OUT/x86_64-pc-windows-gnu` of that build (the runtime and the libraries). | [Tools](../internals/tools.md) |
+| `GIZLANG_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
+| `GIZLANG_BUILD_LEVEL` | Optimization level of builds, -O0, -O1 or -O2; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
+| `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
+| `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
+| `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
+| `GIZLANG_COMPILER_SDK` | "current" builds the compiler from sdk/ as it is, and unset, it is built from the SDK that compiler/sdk.pin names. | build, check, run, test, live |
+| `GIZLANG_JIT_LIBRARY` | Path of the LLVM shared library that the live JIT loads, by default the libLLVM.so of the toolchain's clang. | live |
+| `GIZLANG_LIBUV_ARCHIVE` | Local libuv source archive used instead of a download, which must match the pinned hash; by default the cache copy is fetched when missing. | build, check, run, test, live |
+| `GIZLANG_NODE_LIB` | The folder of Node's lib/ for the VM, instead of the copy in the cache. | program |
+| `GIZLANG_NOTICES` | Set to off to hide the tool's progress lines, such as waits and SDK builds; by default the lines are shown. | build, test |
+| `GIZLANG_RUNTIME_STATIC` | Set to 1 to link the runtime statically, so a program runs on a machine without the toolchain; on Linux, the default is shared. | build, test |
+| `GIZLANG_SHARED_CACHE` | Folder of units and executables that other machines built, used when their signature is trusted; unset, there is no shared store. | build, check, run, test, live |
+| `GIZLANG_SIGNING_KEY` | File with a 32-byte Ed25519 seed; the machine signs what it builds for a shared store, and deploy signs with it. | build, check, run, test, live |
+| `GIZLANG_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none, and by default the first line of ~/.config/gizlang/store. | build, check, run, test, live |
+| `GIZLANG_STORE_GB` | Size of the build store in GB, past which the least recently used entries go; by default 150. | build, check, run, test, live |
+| `GIZLANG_STORE_WAIT` | Set to 1 to wait until a compiler is sent to the build store before the command goes on; by default the send runs in the background. | build, check, run, test, live |
+| `GIZLANG_TAILWIND` | Path of a Tailwind executable to run instead of the pinned compiler that the cache fetches. | program |
+| `GIZLANG_TRUSTED_KEYS` | Comma-separated hex Ed25519 public keys whose signatures a shared cache file must carry. Unset: no shared file is used. | build, check, run, test, live |
+| `GIZLANG_WINDOWS_RUNTIME` | For a Windows build: the OUT/x86_64-pc-windows-gnu folder of the runtime and libraries. Both Windows variables are needed, or the build fails with exit 2. | build |
+| `GIZLANG_WINDOWS_TOOLS` | For a Windows build: the work folder of tools/native/payload.giz that holds llvm-mingw. Both Windows variables are needed, or the build fails with exit 2. | build |
+
+## Tests
+
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZLANG_BROWSER` | Chromium that browser tests drive; unset, it is the newest headless shell in ~/.cache/ms-playwright. | test |
+| `GIZLANG_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/gizlang-ci. | ci |
+| `GIZLANG_FARM_MIN_SECONDS` | Shortest suite, in seconds, that goes to a farm run host; unset, it is 120. | test |
+| `GIZLANG_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
+| `GIZLANG_NO_FARM` | Any non-empty value keeps test programs off the run hosts, which by default take them when the slots file lists any run host. | test |
+| `GIZLANG_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
+| `GIZLANG_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the gizlang-testdata repository on GitHub. | data, test |
+| `GIZLANG_TESTDATA_STORE` | Folder or https base URL that holds test data objects missing from the cache; by default ~/gizlang-testdata if it exists, else the public store. | data, test |
+
+## Build slots and hosts
+
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZLANG_CPUS` | CPU list that every giz command runs on; unset, bin/giz uses the cpus= of the local slot in the slots file, else all CPUs. | build, test |
+| `GIZLANG_LOCAL` | Set to 1 to run a test or build -o on this machine's local slots, at most two at once, instead of a fleet build host. | build, test |
+| `GIZLANG_MEMORY_MAX` | Memory limit of each giz command's scope, with no swap, so that a process over it ends alone; the default is 8G. | build, test |
+| `GIZLANG_NEEDS` | Hosts a command needs, as KIND N (bench, wan, load or gpu); it gets them all at once or waits, and by default it needs none. | build, test |
+| `GIZLANG_REMOTE_MAX_SEC` | Longest time in seconds that a remote shell command may run before its scope stops it; by default 14400, or 4 hours. | build, test |
+| `GIZLANG_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
+| `GIZLANG_SLOTS` | Number of local build slots, used when the slots file has no local line; by default 2. | build, test |
+| `GIZLANG_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/gizlang/slots. | build, test |
+| `GIZLANG_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/gizlang-slots. | build, test |
+| `GIZLANG_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
+| `GIZLANG_WORKTREES` | The folder of the team worktrees (ROOT/NAME/gizlang); build, test and run first sync them to origin/main. Unset: ~/workspace/teams. | build, test |
 
 ## Programs at run time
 
-| Variable | Effect | More |
+| Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process: a count, or a number with KB, MB, GB, TB (powers of 1000) or KiB, MiB, GiB, TiB, such as `7GB` or `0.5GiB`. Another form ends the program (exit 70) with a line that names it. The default is 80% of the memory of the machine or of its cgroup. Past it, the program faults with R011. | [Runtime](../internals/runtime.md) |
-| `GIZLANG_THREADS` | The number of threads of parallel loops and tasks. The default is one for each CPU of the affinity and quota. | [System](../internals/system.md) |
-| `GIZLANG_WORKERS`, `GIZLANG_WORKER` | `N` or `auto`: run `main` in N processes that share the listening sockets. Each worker has `GIZLANG_WORKER` set. | [System](../internals/system.md#worker-processes) |
-| `GIZLANG_TASK_STACK` | The bytes of the stack of each task. Smaller values than the minimum are ignored. | [Runtime](../internals/runtime.md) |
-| `GIZLANG_CPU` | `x86-64`, `v3` or `v4`: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | [Language](language.md) |
-| `GIZLANG_DEVICE` | `cpu`, `cuda`, `hip` or `metal`: the device of tensors and kernels. | [Compute](../internals/compute.md) |
-| `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles (PTX, or LLVM IR on AMD); an edited copy there (`NAME-HASH.edited.ptx`) runs in its place; `NAME-HASH.usage` holds its registers, local bytes, workgroup memory and occupancy, `NAME-HASH.costs` what its code does a turn by loop (loads by size, stores, compares, barriers), and `tune-HASH.txt` what each tune measured. Unset in a run that records a profile, it is `kernels` beside the recording (`giz profile resource SESSION gpu --kernels`). | [Language](language.md) |
-| `GIZLANG_PROFILE`, `GIZLANG_PROFILE_HZ`, `GIZLANG_PROFILE_LIMIT`, `GIZLANG_PROFILE_START`, `GIZLANG_PROFILE_COUNTERS`, `GIZLANG_PROFILE_FILES`, `GIZLANG_PROFILE_DIR` | A file (`%p` expands to the process ID; the recorder appends its start time and image instance, so an exec keeps its predecessor's file) that receives the profile of each program and compiler process (samples, tasks, I/O, spans, GPU work, memory and the rest; mode 0600); the samples per second of each thread's CPU time (default 997; at most the kernel's tick rate); the bytes at which a file stops (1 GiB); `paused` to start paused (a `control` file beside the profile takes `record`, `pause` and `end`); and `0` to leave the CPU counters off; the folder, relative to the profile's, where the files a process runs code from are kept (`files`). `giz profile run` and `start` set them for a command and keep the files as a session, in `GIZLANG_PROFILE_DIR` (default `$GIZLANG_CACHE/profile`). | [Performance](../guides/performance.md) |
-| `GIZLANG_PROFILE_GPU`, `GIZLANG_PROFILE_PARENT` | `kernels`: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). The span of the process that started this one (`INSTANCE:SPAN` in hex), which a profiled process sets for its children so their records join its span. | [Performance](../guides/performance.md) |
-| `GIZLANG_RECORD`, `GIZLANG_REPLAY` | Set by `--record LOG` and `--replay LOG`: the log of the inputs of the run. | [Command line](../guides/command-line.md#record-and-replay) |
-| `GIZLANG_GC_STRESS` | Any value but `0` collects at each allocation of a Ref, to find a missing root. | [Memory](../internals/memory.md) |
-| `GIZLANG_ISOLATE`, `GIZLANG_ISOLATE_CODE`, `GIZLANG_HANDED`, `GIZLANG_CGROUP` | Set by a program that starts a confined child: confine it, the folder whose files it may run, the descriptors that it gets, and the cgroup that it enters. | [System](../internals/system.md) |
-| `GIZLANG_CONFINE_READ`, `GIZLANG_CONFINE_WRITE` | Set by a program that starts a child for untrusted content (a browser's renderer): the paths, separated by `:`, that the child may read and write (Landlock, where the kernel has it). The child also gets no_new_privs and a seccomp filter. | [System](../internals/system.md) |
-| `GIZLANG_IPC`, `GIZLANG_SCRIPT` | Set by the VM for a Node child process: framed IPC on its channel, and the script that a fork runs. | [VM](../internals/vm.md) |
+| `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
+| `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
+| `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles; an edited copy there runs in its place. In a profiled run, the default is kernels beside the recording. | program |
+| `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
+| `GIZLANG_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
+| `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program |
+| `GIZLANG_PROFILE_DIR` | Folder that holds the profile sessions of giz profile, one private folder each; by default it is the profile folder in the cache. | profile |
+| `GIZLANG_PROFILE_FILES` | The folder, relative to the profile's, that keeps the files a process runs code from. The default is files. | program |
+| `GIZLANG_PROFILE_GPU` | kernels: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). | program |
+| `GIZLANG_PROFILE_HZ` | Samples per second of each thread's CPU time, at most 10000; by default 997. | program |
+| `GIZLANG_PROFILE_LIMIT` | The bytes at which a profile file stops. The default is 1 GiB. | program |
+| `GIZLANG_PROFILE_START` | paused starts the recording paused; the control file beside the profile takes record, pause and end. | program |
+| `GIZLANG_TASK_STACK` | Bytes of stack for each task; values under 64 KiB are ignored, and by default each task gets 8 MiB. | program |
+| `GIZLANG_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
+| `GIZLANG_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
+| `GIZ_ADMIN` | The user who manages the thread of the comments example. | program |
+| `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that gizlang/webrtc opens. Unset: libdatachannel.so.0.24. | program |
 
-## Libraries
+## Storage and database
 
-| Variable | Effect | More |
+| Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZDB_PASSWORD` | The password that the GizDB server asks for. The same as `--password`. | [GizDB server](../guides/gizdb-server.md) |
-| `GIZDB_STATE_SOCKET` | The socket of the typed state service that `gizdb state` talks to. The same as `--socket`. | [Database](../internals/database.md) |
-| `GIZDB_MODELS`, `GIZDB_MODELS_ALLOW`, `GIZDB_MODELS_LIMIT` | The models folder of SQL ML functions, the model names that may be fetched, and the bytes that they may hold. | [SQL ML](../guides/ml.md) |
-| `GIZ_STORAGE_NODES`, `GIZ_STORAGE_CREDENTIAL`, `GIZ_STORAGE_SITE` | For a GizFS client: the nodes of the range, the issued credential, and the site to read from first. | [Storage](../guides/storage.md) |
-| `GIZ_STORAGE_BUCKET_ACCESS`, `GIZ_STORAGE_BUCKET_SECRET`, `GIZ_STORAGE_BUCKET_REGION`, `GIZ_STORAGE_BUCKET_VIRTUAL` | For a GizFS node that keeps its bytes in an S3 bucket: the access key, the secret key, the region (default `us-east-1`), and `1` for virtual-hosted bucket addresses. | [Storage](../guides/storage.md) |
-| `GIZ_STORAGE_KEY`, `GIZ_STORAGE_HISTORY`, `GIZ_STORAGE_RESTORE_KEY`, `GIZ_STORAGE_VOTERS` | For a GizFS node: the master key, the name of the range, the key of a backup to restore, and the IDs of the nodes that vote (comma separated). | [Storage range](../guides/storage-range.md) |
-| `GIZ_STORAGE_TLS_CHAIN`, `GIZ_STORAGE_TLS_KEY` | The certificate chain and the key of a GizFS node. | [Storage range](../guides/storage-range.md) |
-| `GIZ_STORAGE_SCRUB_INTERVAL_MS`, `GIZ_STORAGE_SCRUB_BYTES_PER_SECOND` | How often a node reads its stored data again to find damage, and how fast. The defaults are 30 s and 8 MiB/s. | [Storage range](../guides/storage-range.md) |
-| `GIZ_STORAGE_CACHE_BYTES`, `GIZ_STORAGE_NETWORK_MEMORY_BYTES` | The read cache of a node (default: part of the free space, at most 64 GiB) and the memory of its transfers in flight. | [Storage internals](../internals/storage.md) |
-| `GIZ_STORAGE_EC_AFTER_MS`, `GIZ_STORAGE_GC_EXCLUSIVE` | The age at which copies become erasure-coded stripes (negative: never), and `1` to run garbage collection only with exclusive access. | [Storage internals](../internals/storage.md) |
-| `GIZ_S3_ENDPOINT`, `GIZ_S3_REGION`, `GIZ_S3_ACCESS`, `GIZ_S3_SECRET` | For `giz storage s3`: the gateway, its region, and the access key and secret. | [Storage](../guides/storage.md) |
-| `GIZ_S3_ENDPOINT_HOST`, `GIZ_S3_TLS_CHAIN`, `GIZ_S3_TLS_KEY`, `GIZ_S3_NATIVE_CREDENTIAL`, `GIZ_S3_CAPABILITY_KEY`, `GIZ_S3_MEASURE` | For the S3 gateway: its host name, certificate chain and key, the credential that it uses on the range, the key of its signed capabilities, and `1` to log the bytes of each operation. | [Storage internals](../internals/storage.md) |
-| `GIZ_AI_API_KEY` | The API key that `giz ai serve` asks each request for, when `--api-key` is not given. | [Language models](../guides/llm.md#serve-the-openai-api) |
-| `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that `gizlang/webrtc` opens. The default is `libdatachannel.so.0.24`. | |
-| `GIZ_ADMIN` | The user who manages the thread of the comments example. | |
+| `GIZDB_PASSWORD` | Superuser password of the GizDB server, used when --password is not given; unset, the server starts only on 127.0.0.1 unless --trust-all yes is given. | program |
+| `GIZDB_STATE_SOCKET` | Socket of the typed state service that gizdb state uses, when --socket is not given; unset, gizdb state fails with an error. | program |
+| `GIZ_S3_ACCESS` | The S3 access key ID, used with GIZ_S3_SECRET by the gateway and by presign. | storage |
+| `GIZ_S3_CAPABILITY_KEY` | Hex key of 32 bytes or more that signs capabilities. Unset: the gateway refuses capability reads. | storage |
+| `GIZ_S3_ENDPOINT` | The gateway address, scheme and host, such as https://s3.example.com. Required by presign. | storage |
+| `GIZ_S3_ENDPOINT_HOST` | The exact lowercase Host name, with its port if any, that the S3 gateway accepts for path-style and virtual-host requests. | storage |
+| `GIZ_S3_MEASURE` | 1 logs the bytes, peak memory and resident memory of each S3 operation. Unset: nothing is logged. | storage |
+| `GIZ_S3_NATIVE_CREDENTIAL` | The issued storage credential, of the same tenant, that the S3 gateway uses on the range. Required by storage gateway. | storage |
+| `GIZ_S3_REGION` | The region of the S3 gateway, such as us-east-1, used to sign presigned URLs. Required by presign. | storage |
+| `GIZ_S3_SECRET` | The S3 secret key for GIZ_S3_ACCESS: 16 to 256 bytes for the gateway. Required by the gateway and by presign. | storage |
+| `GIZ_S3_TLS_CHAIN` | The PEM certificate chain of the S3 gateway. Set it with GIZ_S3_TLS_KEY, or set neither. Unset: no TLS. | storage |
+| `GIZ_S3_TLS_KEY` | The PEM private key of the S3 gateway. Set it with GIZ_S3_TLS_CHAIN, or set neither. Unset: no TLS. | storage |
+| `GIZ_STORAGE_BUCKET_ACCESS` | The access key of the S3 bucket behind a node's --disks URL; needed with the secret key. | storage |
+| `GIZ_STORAGE_BUCKET_REGION` | The region of the bucket. Unset: us-east-1. | storage |
+| `GIZ_STORAGE_BUCKET_SECRET` | The secret key of that bucket. Required with GIZ_STORAGE_BUCKET_ACCESS; it never goes on a command line. | storage |
+| `GIZ_STORAGE_BUCKET_VIRTUAL` | 1 uses virtual-host bucket addresses. Unset, or any other value: path-style addresses. | storage |
+| `GIZ_STORAGE_CACHE_BYTES` | The size in bytes of a node's cache of blobs it does not own. Unset: a tenth of free disk space, at most 64 GiB. | storage |
+| `GIZ_STORAGE_CREDENTIAL` | The issued credential of a client: one base64 line with the tenant, UID, GID and key. Required by client commands. | storage |
+| `GIZ_STORAGE_EC_AFTER_MS` | The age in milliseconds after which unchanged files become erasure-coded stripes; negative turns stripes off. Unset: one day. | storage |
+| `GIZ_STORAGE_GC_EXCLUSIVE` | 1 declares that every root of the shared storage is counted, so garbage collection may run; unset, collection is off. | storage |
+| `GIZ_STORAGE_HISTORY` | The name of the range, 1 to 128 bytes, the same on every node. Required by node start. | storage |
+| `GIZ_STORAGE_KEY` | The master key of the range, at least 32 bytes; only node hosts have it. Required by node start and node issue. | storage |
+| `GIZ_STORAGE_NETWORK_MEMORY_BYTES` | The memory budget of a node in bytes, from 1 MiB to 8 GiB. Unset: a quarter of the host memory, at most 8 GiB. | storage |
+| `GIZ_STORAGE_NODES` | The nodes of the range, as ID,HOST,PORT,PROVIDER,SITE,INCARNATION entries separated by semicolons. Required by client commands. | storage |
+| `GIZ_STORAGE_RESTORE_KEY` | The source key of the backup bundle RESTORE in the node's folder; node start restores from it. Unset: no restore. | storage |
+| `GIZ_STORAGE_SCRUB_BYTES_PER_SECOND` | The most bytes per second that the automatic scrub repairs, from 64 KiB to 64 MiB. Unset: 8 MiB. | storage |
+| `GIZ_STORAGE_SCRUB_INTERVAL_MS` | The time in milliseconds between automatic scrubs of a node's data, from 1000 to 3600000. Unset: 30000 (30 s). | storage |
+| `GIZ_STORAGE_SITE` | The site of this client. Its reads go first to nodes of that site. Unset: no site. | storage |
+| `GIZ_STORAGE_TLS_CHAIN` | The PEM certificate chain of a node; with GIZ_STORAGE_TLS_KEY it gives TLS between nodes and clients. Unset: no TLS. | storage |
+| `GIZ_STORAGE_TLS_KEY` | The PEM private key of a node, used with GIZ_STORAGE_TLS_CHAIN. Unset: no TLS. | storage |
+| `GIZ_STORAGE_VOTERS` | The IDs of the nodes that vote, comma separated. Unset: a joining node votes with the other nodes it was given. | storage |
+
+## Models
+
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZDB_MODELS` | Folder of the models for SQL ML functions; none turns models off, and unset or empty uses the huggingface folder in the cache. | program |
+| `GIZDB_MODELS_ALLOW` | Comma list of model repositories (owner/name or owner/) that the server may download; unset, any model may be downloaded. | program |
+| `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
+| `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
+| `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated origins that OmniVoice text streams may use; unlisted origins are rejected. | program |
+| `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given; unset, requests need no key. | ai |
+| `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
 
 ## Giz and GizStack accounts
 
-| Variable | Effect | More |
+| Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZ_TOKEN`, `GIZSTACK_TOKEN` | A token to use instead of a sign-in, for CI. | [Giz account](../guides/giz-account.md) |
-| `GIZSTACK_URL` | The GizStack deployment of `giz deploy` and the AI gateway. The default is `https://gizstack.com`. | |
-| `GIZ_CONFIG` | The file that keeps the sign-in. The default is `~/.config/giz/credentials.json`. | [Giz account](../guides/giz-account.md) |
-| `GIZ_URL`, `GIZ_ORGANIZATION` | The Giz deployment and the organization to work in. | [Giz account](../guides/giz-account.md) |
-| `GIZ_ORG` | The team of a Computer for `giz ssh-proxy`. | [Giz account](../guides/giz-account.md) |
-| `GIZ_WORKER_AUTHORIZATION` | The authorization that a worker sends when it connects. | |
+| `GIZSTACK_TOKEN` | A GizStack token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
+| `GIZSTACK_URL` | The GizStack address for deploy, api, ssh-proxy and the AI gateway. Unset: https://gizstack.com. | ai, api, deploy, ssh-proxy |
+| `GIZ_CONFIG` | File that keeps the sign-in; unset, it is ~/.config/giz/credentials.json. | auth |
+| `GIZ_ORG` | The team, by id or slug, of the Giz Computer that ssh-proxy reaches. Unset: your personal team. | ssh-proxy |
+| `GIZ_ORGANIZATION` | The organization to work in. | auth |
+| `GIZ_TOKEN` | A token to use instead of a sign-in, for CI. GIZSTACK_TOKEN is read first. Unset: the saved sign-in is used. | ai, api, deploy, ssh-proxy |
+| `GIZ_URL` | The Giz deployment to work in. | auth |
 
-## Developing Gizlang
+## Packages and releases
 
-These are for a Gizlang checkout. `bin/giz` and `giz test` set most of them.
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZLANG_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
+| `GIZLANG_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://gizstack.com/packages. | get, publish |
+| `GIZLANG_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |
+| `GIZLANG_REGISTRY_TOKEN` | Bearer token for an HTTPS registry, used for publish and package reads; a token with plain HTTP stops the command. | get, publish |
+| `GIZLANG_REGISTRY_VISIBILITY` | Visibility of a published package on an HTTPS registry, public or private; publish requires it. | publish |
 
-| Variable | Effect |
-| --- | --- |
-| `GIZLANG_ROOT`, `GIZLANG_STACK` | The checkout, and a second checkout whose `tests/` `giz test` runs with this toolchain. |
-| `GIZLANG_COMPILER`, `GIZLANG_COMPILER_ID`, `GIZLANG_COMPILER_KEY`, `GIZLANG_RUNTIME_ID`, `GIZLANG_RUNTIME_ABI` | The compiler and runtime that `bin/giz` built, and the keys of the cache entries that they make. |
-| `GIZLANG_BUILD`, `GIZLANG_BUILD_LEVEL`, `GIZLANG_RUNTIME_STATIC` | The build folder of the checkout (the default is `build/`), the optimization level of a run, and `1` to link the runtime statically. |
-| `GIZLANG_LIVE_JIT`, `GIZLANG_JIT_LIBRARY` | `giz live --engine jit` sets them: `1` makes each live generation an object that the host loads in memory with LLVM, and the path of the LLVM shared library it uses (the default is the one beside the toolchain's clang). |
-| `GIZLANG_LIVE_TESTS`, `GIZLANG_LIVE_UNITS` | `1` to run the tests of each live generation in `--fast` mode, and the units that a live host already has. |
-| `GIZLANG_LLM_PROBE` | Any value prints probe step rows, generation timing and token statistics during LLM engine execution. |
-| `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated allowed origins for OmniVoice `text_stream_url` (e.g. `https://llm.example.org,http://127.0.0.1:8080`). The streaming endpoint rejects unlisted origins by default. |
-| `GIZLANG_COLLECT`, `GIZLANG_INPUTS` | The folder that a warm-up run writes kernel sources to, and the file that notes the inputs a test observed. |
-| `GIZLANG_SOURCE` | The source file that `giz run` and `giz test` built the program from, so that a fault trace names its lines. The program takes it away at start, so the programs it starts do not inherit it. |
-| `GIZLANG_CI` | The folder of the CI runner. The default is `~/.cache/gizlang-ci`. |
-| `GIZLANG_CLI_PROGRAM` | The binary of the `giz` command that `bin/giz` built. Its name keys the cache entries that its own rules make. |
-| `GIZLANG_SLOT`, `GIZLANG_SLOT_CLASS`, `GIZLANG_SLOTS`, `GIZLANG_SLOTS_DIR`, `GIZLANG_SLOTS_CONFIG` | The build slots: the slot of this run, its class, the local slot count, the slot folder, and the file of remote build hosts. |
-| `GIZLANG_LOCAL` | `1` runs a `test` or `build -o` on this machine's local slots, at most two at once, instead of waiting for a fleet build host. |
-| `GIZLANG_NOTICES` | `off` hides the lines about the tool's own progress (a wait, a build of the SDK or a library, what the store gave). `giz test` sets it for what a suite runs. |
-| `GIZLANG_CAPS`, `GIZLANG_NEEDS_GROUP`, `GIZLANG_EXECUTION_SLICE`, `GIZLANG_MEMORY_MAX` | The capabilities of the test host, the `needs` sets of one part of a split run, the systemd slice and the memory limit of a test. |
-| `GIZLANG_FARM_SPOOL`, `GIZLANG_FARM_SLOTS`, `GIZLANG_FARM_RUN`, `GIZLANG_FARM_SHIPS`, `GIZLANG_FARM_MIN_SECONDS`, `GIZLANG_SHARD` | Tests that run on other hosts: the spool, its lanes, a run on a farm host, the data paths that it gets, the shortest suite that goes there, and the shard `I/N` of one program. |
-| `GIZLANG_BROWSER` | The Chromium that browser tests drive. The default is the newest headless shell in `~/.cache/ms-playwright`. |
-| `GIZLANG_BENCH_SUITES`, `GIZLANG_BENCH_RESULTS`, `GIZLANG_BENCH_RECORD`, `GIZLANG_BENCH_BUILD`, `GIZLANG_CLI` | Benchmarks: the suites folder, the results folder, a folder to record raw runs, the build being measured, and the `giz` command to run. |
-| `GIZLANG_BENCH_MACHINE` | Benchmarks: the machine a row names, for runs recorded on another machine. Without it, a row names this machine. |
-| `GIZLANG_BENCH_TREE`, `GIZLANG_BENCH_LINES`, `GIZLANG_BENCH_REPORTED` | Benchmarks: `clean` or `changed-HASH` (the hash of the uncommitted diff) for the checkout measured; the lines file a measure writes (a head, then its `bench` lines); the lines file a `record` merges, written on another machine. A record refuses a file whose commit is not on origin/main; a row of a changed tree names the build `COMMIT+changed-HASH`. |
+## Benchmarks
+
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZLANG_BENCH_MACHINE` | Machine name that a benchmark row records, for runs made on another machine; unset, a row names this machine. | bench |
+| `GIZLANG_BENCH_REPORTED` | Lines file that a benchmark host wrote on another machine, which bench record merges instead of measuring here; unset, record measures here. | bench |
+
+## Set by the toolchain for its own processes
+
+| Variable | Effect | Read by |
+| --- | --- | --- |
+| `GIZLANG_BENCH_BUILD` | Commit of the build that a benchmark run measures, set by giz bench for its suite programs. | bench |
+| `GIZLANG_BENCH_LINES` | File where a benchmark measure writes its lines for bench record to merge, set by giz bench for a local record. | bench |
+| `GIZLANG_BENCH_RECORD` | Folder where bench record writes published results, set by giz bench for a record only; empty means record refuses to run. | bench |
+| `GIZLANG_BENCH_RESULTS` | Folder of the published benchmark results, set by giz bench; unset, it is bench/results in the checkout. | bench |
+| `GIZLANG_BENCH_SUITES` | Folder that holds the benchmark suites, set by giz bench; unset, it is bench in the checkout. | bench |
+| `GIZLANG_BENCH_TREE` | State of the measured tree, clean or changed-HASH for uncommitted edits, set by giz bench for its suite programs. | bench |
+| `GIZLANG_CAPS` | Capabilities of the test host from its slots file, set by bin/giz for a placed test; unset, no test needs are checked. | test |
+| `GIZLANG_CGROUP` | Cgroup path that a child started with resource limits enters before its code runs; the runtime sets it, not a person. | program |
+| `GIZLANG_CHECKED` | Set by bin/giz on the calls it makes itself, so the inner call skips checks that the outer call already did. |  |
+| `GIZLANG_CLI` | The giz command that a program runs to compile its kernel units; bin/giz sets it, and unset, the giz beside the program is used. | program |
+| `GIZLANG_CLI_PROGRAM` | Binary of the giz command that bin/giz built; its name keys the cache entries that its rules make, set by bin/giz for its children. | build, run, test |
+| `GIZLANG_COLLECT` | Folder where a build --warmup run writes the kernel sources it meets, set by giz for the program it runs. | build |
+| `GIZLANG_COMPILER` | Compiler binary that bin/giz built, which the CLI and test suites run; set by bin/giz, and a suite run without it fails. |  |
+| `GIZLANG_COMPILER_ID` | Identity of the compiler and runtime that bin/giz built, used in cache keys and test pass names; set by bin/giz for its children. |  |
+| `GIZLANG_COMPILER_KEY` | Key of the compiler's cache entries: what its output depends on; set by bin/giz for its children. |  |
+| `GIZLANG_CONFINE_READ` | Paths, separated by colons, that a confined child may read; a program sets it for a child that runs untrusted content. | program |
+| `GIZLANG_CONFINE_WRITE` | Paths, separated by colons, that a confined child may write; a program sets it for a child that runs untrusted content. | program |
+| `GIZLANG_DESKTOP` | Set to 1 by bin/giz on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
+| `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/giz and ci for their children; unset, no slice is used. | ci, test |
+| `GIZLANG_FARM_RUN` | Set to 1 for a test that runs on a farm run host, where this machine's paths do not exist; giz test sets it. | test |
+| `GIZLANG_FARM_SHIPS` | Newline-separated root-relative data paths that a farm run host receives with its test; giz test sets it. | test |
+| `GIZLANG_FARM_SLOTS` | Number of run slots that a remote build host has for tests, set by bin/giz; unset, a local run has no farm lanes. | test |
+| `GIZLANG_FARM_SPOOL` | Folder on a remote build host that its farm pump watches for tests to run, set by bin/giz; unset, there is no farm. | test |
+| `GIZLANG_GC_STRESS` | Any value but 0 collects at each Ref allocation to find a missing root; giz test sets it to 1, and unset means off. | test |
+| `GIZLANG_HANDED` | Number of descriptors handed to this process, counted from descriptor 3 up; the spawner sets it, not a person. | program |
+| `GIZLANG_HOSTS` | Build hosts that bin/giz reserved for this command, and cleaned up after it; set by bin/giz, so the command is not placed again. | build, test |
+| `GIZLANG_INPUTS` | File where a test records the inputs that its process and programs observe, for replay; the test runner sets it, and unset records nothing. | test |
+| `GIZLANG_IPC` | Set by the VM for a Node child process: framed IPC on its channel. | program |
+| `GIZLANG_ISOLATE` | Set to 1 by a spawner for a child that must confine itself; the child clears it once it is confined. | program |
+| `GIZLANG_ISOLATE_CODE` | Folder under the working directory where the spawner wrote the child's loadable units; the child clears it once it is confined. | program |
+| `GIZLANG_LIVE_JIT` | Set to 1 by giz live --engine jit, so each live generation is an object that the host loads into memory with LLVM. | live |
+| `GIZLANG_LIVE_UNITS` | Set by giz live: the units that a live host already has. | live |
+| `GIZLANG_NEEDS_GROUP` | Set by a split test run to the needs sets that its part runs, separated by semicolons; unset, every test runs. | test |
+| `GIZLANG_PROFILE_PARENT` | The span of the process that started this one, which a profiled process sets for its children so their records join its span. | program |
+| `GIZLANG_RECORD` | Set by giz run --record LOG, so that the program writes each I/O result and task wake-up, in order, to that file. | run |
+| `GIZLANG_REPLAY` | Set by giz run --replay LOG, so that the program runs with no I/O and gets each logged result back, in order. | run |
+| `GIZLANG_ROOT` | The checkout that the running toolchain and its tools read; bin/giz sets it for each command it starts. |  |
+| `GIZLANG_RUNTIME_ABI` | The cache key of the runtime headers, C flags and libuv pin; bin/giz sets it for its commands, and computes it when unset. |  |
+| `GIZLANG_RUNTIME_ID` | Build id of the runtime C sources; bin/giz sets it for its commands, and computes it when unset. |  |
+| `GIZLANG_SCOPED` | Set to 1 once a giz command runs in a memory scope, so that a nested command does not start another. |  |
+| `GIZLANG_SCRIPT` | Set by the VM for a Node child process: the script that a fork runs. | program |
+| `GIZLANG_SHARD` | Shard I/N of a farmed program, set by giz farm; the test262 harness then runs only the cases at positions I, I+N, and so on. | program |
+| `GIZLANG_SLOT` | The build slot this run holds, such as local-0; the toolchain sets it for its child commands, so they take no second slot. |  |
+| `GIZLANG_SOURCE` | Source file that giz run or giz test built the program from, so a fault names its lines; the program removes it at start. | run, test |
+| `GIZLANG_SYNCED` | Set to 1 once bin/giz has synced the paired checkouts for this run, so a nested command does not sync again. | build, run, test |
+| `GIZLANG_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
+| `GIZLANG_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
+| `GIZPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
+| `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which giz upgrade runs. | upgrade |
+
+<!-- /structure:settings -->

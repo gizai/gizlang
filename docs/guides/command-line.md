@@ -604,14 +604,9 @@ An entry continues on the next line while a bracket or a string is open.
 
 ## Environment variables
 
-| Variable | Effect |
-| --- | --- |
-| `GIZLANG_CACHE` | The store of compiled units, test passes and executables. The default is `$XDG_CACHE_HOME/gizlang`, else `$HOME/.cache/gizlang`. One store serves all projects on the machine. Once an hour a command removes what nobody used for seven days, then the least recently used files past `GIZLANG_CACHE_GB` (default 150, at most half of its disk). |
-| `GIZLANG_REGISTRY` | The package registry: a folder, or an HTTP or HTTPS URL. The default is `https://gizstack.com/packages`. |
-| `GIZLANG_REGISTRY_TOKEN` | The bearer token for an HTTPS registry. Not sent over plain HTTP. |
-| `GIZLANG_REGISTRY_ORG`, `GIZLANG_REGISTRY_VISIBILITY` | The organization and the visibility (`public` or `private`) of a remote publication. |
-| `GIZLANG_SHARED_CACHE`, `GIZLANG_TRUSTED_KEYS` | A shared store of units and executables that other machines built, and the hex Ed25519 public keys (comma separated) whose signatures you accept. A file without a trusted signature is not used. |
-| `GIZLANG_SIGNING_KEY` | A file with a 32-byte Ed25519 seed. The machine signs what it builds, for a shared store. |
+A setting has one name, its environment variable. A flag is for what one command line does; a setting is for what a
+machine or a shell session is. `giz env` prints every setting with its value, `giz env NAME` one in full, and
+`giz help COMMAND` those that change COMMAND. [Settings](../reference/settings.md) is the same table.
 
 To set the cache for one command:
 
