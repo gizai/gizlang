@@ -144,7 +144,7 @@ export async function gizlang_tls_server(stream, credentials, lazy) {
 }
 // A client secures its stream to NAME: checked (its certificate must chain to AUTHORITY, or the bundled roots when none, and name
 // the host), or unchecked (the verdict stays in the session, and SNI goes out with NAME when it is a name).
-async function connect(stream, name, authority, unchecked) {
+async function connect(stream, name, authority, unchecked, protocols) {
     const entry = handleOf(stream, TCP);
     const length = Buffer.byteLength(name);
     if (length < (unchecked ? 0 : 1) || length > MOST_HOST_BYTES || name.includes("\0") || authority.length > MOST_AUTHORITY_BYTES) {
@@ -156,6 +156,7 @@ async function connect(stream, name, authority, unchecked) {
         servername: name === "" ? undefined : name,
         ca,
         rejectUnauthorized: !unchecked,
+        ALPNProtocols: protocols === "" ? undefined : protocols.split(","),
     }));
     entry.servername = name;
     entry.secured = secured;
@@ -163,11 +164,11 @@ async function connect(stream, name, authority, unchecked) {
     if (code !== 0) { entry.secured = undefined; }
     return code;
 }
-export async function gizlang_tls_client(stream, host, authority) {
-    return connect(stream, host, authority, false);
+export async function gizlang_tls_client(stream, host, authority, protocols) {
+    return connect(stream, host, authority, false, protocols);
 }
-export async function gizlang_tls_client_unchecked(stream, name, authority) {
-    return connect(stream, name, authority, true);
+export async function gizlang_tls_client_unchecked(stream, name, authority, protocols) {
+    return connect(stream, name, authority, true, protocols);
 }
 
 // The peer's certificate as the session's lines: its names, the subject and the issuer, and its fields, as sdk/net/tls.giz reads them.
@@ -195,6 +196,7 @@ export async function gizlang_tls_session(stream) {
     const lines = [
         ["protocol", protocol], ["cipher", cipher.name ?? ""], ["standardName", cipher.standardName ?? ""],
         ["servername", servername], ["verify", String(verify)], ["verifyText", VERIFY_TEXT[verify] ?? "ok"],
+        ["alpn", secured.alpnProtocol || ""],
     ];
     if (!secured.isServer) { lines.push(...peerLines(secured)); }
     return new TextEncoder().encode(lines.map(([name, value]) => `${name}\t${value}\n`).join(""));
@@ -205,10 +207,10 @@ export async function gizlang_tls_session(stream) {
 export function gizlang_tls_ocsp_staple(credentials, response, chain) { throw new Error("not yet on node: gizlang_tls_ocsp_staple"); }
 
 // The sys module wrappers: the same work as the natives they call (sdk/sys/tls.giz).
-export async function client(stream, host, authority) { return gizlang_tls_client(stream, host, authority); }
+export async function client(stream, host, authority, protocols) { return gizlang_tls_client(stream, host, authority, protocols); }
 export async function server(stream, credentials, lazy) { return gizlang_tls_server(stream, credentials, lazy); }
 // The engine callbacks of runtime/tls.c pass addresses, which mean nothing on node: each one is a throw, with its arity.
-export function gizlang_tls_begin(host, hostLength, authority, authorityLength, system, systemLength, now, random, unchecked) { throw new Error("not on node: gizlang_tls_begin"); }
+export function gizlang_tls_begin(host, hostLength, authority, authorityLength, system, systemLength, now, random, unchecked, protocols, protocolsLength) { throw new Error("not on node: gizlang_tls_begin"); }
 export function gizlang_tls_accept(chain, chainLength, key, keyLength, staple, stapleLength, random, named) { throw new Error("not on node: gizlang_tls_accept"); }
 export function gizlang_tls_name(id, into, limit) { throw new Error("not on node: gizlang_tls_name"); }
 export function gizlang_tls_choose(id, chain, chainLength, key, keyLength, staple, stapleLength) { throw new Error("not on node: gizlang_tls_choose"); }
