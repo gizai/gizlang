@@ -2175,6 +2175,7 @@ to this table.
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
 | `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
+| `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
 
 
 ### Run-time faults
