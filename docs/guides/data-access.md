@@ -157,9 +157,20 @@ GizWeb's forms and grids have a `Shape` and no type. They use the row verbs of t
 `db.watch(q)` follows the records that `q` selects. Open it before you read them.
 
 ```typescript gizlang
-let watch = db.watch(Query.from<Task>().filter((t) => !t.done))!;
-const change = watch.wait(30000)!;      // { keys, whole, lost }
-watch.dispose()!;
+import * as Model from "gizmodel/model";
+import * as Query from "gizmodel/query";
+import * as Data from "gizmodel/data";
+
+@Model.Table("tasks")
+type Task = { @Model.Key id: string; title: string; done: bool; };
+
+function main(): void {
+    const db = Data.open(":memory:")!;
+    db.install([Model.shape<Task>()])!;
+    let watch = db.watch(Query.from<Task>().filter((t) => !t.done))!;
+    const change = watch.wait(30000)!;      // { keys, whole, lost }
+    watch.dispose()!;
+}
 ```
 
 - `keys` holds the keys of the rows that came, went or changed. `whole` means "read the selection again".
