@@ -266,7 +266,7 @@ export function main(): i64 {
 `giz profile phases S` then gives each phase its time and memory, and `--phase report` restricts `top` and
 every view to it. A wait, a child or an event that crosses a phase's start or end counts in it by the part inside it.
 A phase name that no process marked is an error, with the names that were marked. The GizBrowser command line marks
-`load`, `render`, `draw` and `repaint` (the late pictures).
+`load`, `render` (which waits for the pictures) and `draw`.
 
 ## Memory
 
