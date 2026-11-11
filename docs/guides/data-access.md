@@ -11,8 +11,8 @@ This guide owns **data access**. [Model your data](model.md) defines records, va
 
 Data access has two values and nothing else to learn:
 
-- A **`Query<R>`** says *what* to read. It is a typed value and holds no connection. `Query.from<R>()` starts one.
-- A **`Db`** says *where and as whom*. `Data.open` makes one, and every verb is a method of it.
+- A **`Query<R>`** says *what* to read, and answers it: `db.from<R>()` starts one on a `Db`, the operators narrow it, and `rows()`, `first()`, `one()`, `count()` read it. `Query.from<R>()` starts one that holds no `Db`; `q.on(db)` gives it one.
+- A **`Db`** says *where and as whom*. `Data.open` makes one. It starts the reads and holds the writes.
 
 The same `Query` and the same verbs run on GizDB, PostgreSQL, SQLite and ODBC databases. The verbs mean the same
 on a trusted `Db`, on a scoped `Db` (`db.as`) and inside a transaction.
@@ -21,7 +21,6 @@ on a trusted `Db`, on a scoped `Db` (`db.as`) and inside a transaction.
 
 ```typescript gizlang title="tasks.giz"
 import * as Model from "gizmodel/model";
-import * as Query from "gizmodel/query";
 import * as Data from "gizmodel/data";
 
 @Model.Table("tasks")
@@ -32,16 +31,16 @@ function main(): void {
     db.install([Model.shape<Task>()])!;
     db.insert({ id: "1", title: "Milk", done: false, owner: "kim", tries: 0, rev: 0 } satisfies Task)!;
 
-    const open = Query.from<Task>().filter((t) => !t.done).sorted((t) => t.title);
-    for (const t of db.rows(open)!) { console.log(t.title); }
+    const open = db.from<Task>().filter((t) => !t.done).sorted((t) => t.title);
+    for (const t of open.rows()!) { console.log(t.title); }
 
-    db.update((t: Task) => t.owner === "kim", (t) => ({ tries: t.tries + 1 }))!;
+    db.from<Task>().filter((t) => t.owner === "kim").update((t) => ({ tries: t.tries + 1 }))!;
 
-    let task = db.one(Query.from<Task>().filter((t) => t.id === "1"))!;
+    let task = db.from<Task>().filter((t) => t.id === "1").one()!;
     task.done = true;
     db.save(task)!;                       // a stale `rev` is a conflict (409)
 
-    db.remove((t: Task) => t.done)!;
+    db.from<Task>().filter((t) => t.done).remove()!;
     db.dispose()!;
 }
 ```
@@ -106,33 +105,42 @@ A lambda holds field reads, comparisons, `&&`, `||`, `!`, arithmetic, `??`, null
 `includes`, and constants of type `i64`, `f64`, `bool`, `string` and `Dec`. A time field is an `i64` in the record;
 a constant compared with it is read as a time.
 
+## The answers of a Query
+
+A `Query` that holds a `Db` answers. Each answer means the same on a trusted `Db`, a scoped one and in a transaction.
+
+| Answer | Gives |
+| --- | --- |
+| `q.rows()` | `Vec<R>` |
+| `q.first()` | `Option<R>` |
+| `q.one()` | `R`; none is a 404 |
+| `q.count()`, `q.sum((r) => r.cents)` | `i64` |
+| `q.stream((batch) => true)` | Reads a batch of typed columns at a time; `false` stops the read. The memory of a read is one batch |
+| `q.watch()` | A `Watch`: `wait(ms)` answers when the selection changes |
+| `q.update((r) => ({ field: value }))` | Rows changed. The lambda makes the fields to set, each over the stored record |
+| `q.remove()` | Rows removed |
+| `q.on(db)` | The same read on another `Db` (a scoped one, a transaction) |
+
 ## Db: the verbs
 
 | Verb | Answer |
 | --- | --- |
-| `db.rows(q)` | `Vec<R>` |
-| `db.first(q)` | `Option<R>` |
-| `db.one(q)` | `R`; none is a 404 |
-| `db.count(q)`, `db.sum(q, (r) => r.cents)` | `i64` |
-| `db.stream(q, (batch) => true)` | Reads a batch of typed columns at a time; `false` stops the read. The memory of a read is one batch |
+| `db.from<R>()` | A `Query<R>` of every record of `R`, held by this `Db` |
 | `db.insert(record, existing?)`, `db.insertAll(records, existing?)` | Rows written. `existing` is `refuse` (the default), `keep`, `replace` or `add` |
 | `db.save(record, expected?)` | Writes the record over the stored one of its key. A `@Model.Version` field, or `expected` (the record as it was read), makes a write over a changed record a conflict (409) |
-| `db.update((r: R) => test, (r) => ({ field: value }))` | Rows changed. The second lambda makes the fields to set |
-| `db.remove((r: R) => test)` | Rows removed |
 | `db.transaction((tx) => { ... })` | `tx` is a `Db` inside one transaction; the lambda's value is the answer; an error undoes all. `tx.lock(name)` makes the transactions of one subject run in turn (SQL stores) |
-| `db.watch(q)` | A `Watch`: `wait(ms)` answers when the selection changes |
 | `db.sql(text, params)`, `db.script(text)` | Raw SQL on a SQL store, for a tool: one statement with parameters, or a script of statements |
 | `db.install(shapes)` | Makes the tables and indexes that are not there and adds missing columns |
 | `db.inSchema(name)`, `db.as(space, principal)`, `db.version()`, `db.dispose()` | The same records in a schema; as a caller; the data version; the end |
 
 Three rules keep writes safe:
 
-- **A write takes a condition, not a query.** `update` and `remove` take a lambda on the stored type, so a
-  projection, a summary or a page cannot reach a write.
+- **A write needs a condition on stored records.** `update` and `remove` of a `Query` without a `filter`, of a page (`skip`, `limit`, `distinct`), of a
+  projection, a summary or a union are refused: nothing is written.
 - **The optimistic lock is a declaration.** Mark one `i64` field `@Model.Version`. `save` writes only while the
   stored count is the record's, and adds one to it. A record that another writer saved is a 409; a record that is
   not there is a 404.
-- **One error.** Every verb throws `Model.Rejection`. Its `kind()` is `"missing"`, `"conflict"`, `"denied"`,
+- **One error.** Every verb and answer throws `Model.Rejection`. Its `kind()` is `"missing"`, `"conflict"`, `"denied"`,
   `"invalid"`, `"tooLarge"` or `"failed"`; `message` is for people. GizWeb turns it into the response by its `status`.
 
 ## Scope data access to the caller
@@ -155,11 +163,10 @@ GizWeb's forms and grids have a `Shape` and no type. They use the row verbs of t
 
 ## Live changes
 
-`db.watch(q)` follows the records that `q` selects. Open it before you read them.
+`q.watch()` follows the records that `q` selects. Open it before you read them.
 
 ```typescript gizlang
 import * as Model from "gizmodel/model";
-import * as Query from "gizmodel/query";
 import * as Data from "gizmodel/data";
 
 @Model.Table("tasks")
@@ -168,7 +175,7 @@ type Task = { @Model.Key id: string; title: string; done: bool; };
 function main(): void {
     const db = Data.open(":memory:")!;
     db.install([Model.shape<Task>()])!;
-    let watch = db.watch(Query.from<Task>().filter((t) => !t.done))!;
+    let watch = db.from<Task>().filter((t) => !t.done).watch()!;
     const change = watch.wait(30000)!;      // { keys, whole, lost }
     watch.dispose()!;
 }

@@ -80,8 +80,8 @@ captures is read when the query is made.
 ```
 import {count, sum} from "gizlang/expr";
 type ByState = { state: string; n: i64; cents: i64; };
-const big = db.rows(Query.from<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10))!;
-const byState = db.rows(Query.from<Order>().summarize((o): ByState => ({ state: o.state, n: count(), cents: sum(o.cents) })))!;
+const big = db.from<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10).rows()!;
+const byState = db.from<Order>().summarize((o): ByState => ({ state: o.state, n: count(), cents: sum(o.cents) })).rows()!;
 ```
 
 `summarize` makes one record of the lambda's type for each group. A field that is no aggregate (`state`) groups
@@ -93,7 +93,7 @@ into one, with NULLs equal among them, as SQL reads them: it has a meaning on a 
 equal, beyond a unique key.
 
 ```
-const every = db.rows(Query.from<Order>().distinct().sorted((o) => o.cents, true).limit(10))!;
+const every = db.from<Order>().distinct().sorted((o) => o.cents, true).limit(10).rows()!;
 ```
 
 ## Name the actions of an app
@@ -200,7 +200,7 @@ shape, values)` gives the reference of a row, to grant on it.
 ```
 const mine = db.as("acme", Security.Principal.person("kim"), now)!;
 mine.install([Model.shape<Project>()])!;            // tables, Policy tables, kim owns the table
-const rows = mine.rows(Query.from<Project>().filter((it) => it.name.startsWith("A")).sorted((it) => it.name).limit(25))!;
+const rows = mine.from<Project>().filter((it) => it.name.startsWith("A")).sorted((it) => it.name).limit(25).rows()!;
 mine.createRow(shape, values)!; mine.saveRow(shape, values)!; mine.removeRow(shape, key)!;
 ```
 
