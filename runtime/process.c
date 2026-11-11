@@ -7,6 +7,7 @@
  * came back. */
 #include "process.h"
 #include "profile.h"
+#include "replay.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -574,6 +575,9 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
     gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;gizlang_test_snapshots_length=0;
+    /* What this process notes from here to the next such line is this test's: `giz test` keeps a pass by the inputs of
+     * its own test (tools/cli/test.giz testLogs). */
+    {char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);gizlang_inputs_note('t',-1,mark,(size_t)n);}
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);

@@ -803,6 +803,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `thinlto/` | the code that lld made from ThinLTO parts | the LLVM key of each module and its imports |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
+| `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPath`) | its code, the toolchain, the runtime and GC stress |
 | `compilers/`, `tools/` | the compiler and the toolchain programs ([Shared caches](#shared-caches)) | their sources |
 
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
