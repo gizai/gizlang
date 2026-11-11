@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+// The browser's HTTP cache (RFC 9111), a private one: the answers of plain GETs, kept in memory and, when a host opens
+// a folder, in files. The network (net.giz) asks it at each hop of a request and is its only user. An answer is kept
+// under the site of the page that asked and its URL, so one site never reads what another stored. A kept answer is
+// used while it is fresh, and asked again with its validators (If-None-Match, If-Modified-Since) when it is not: a 304
+// renews it. Bodies are kept decoded (the content coding is undone once), and both stores have a budget.
+import * as Http from "gizlang/http";
+import {IoError, WRITE, CREATE, TRUNCATE} from "gizlang/system";
+import {sha256} from "gizlang/crypto";
+import {hexEncode, parseInt} from "gizlang/text";
+
+/** A kept answer: its status, its headers (without the content coding, which is undone) and its content; the values the
+ * request had for the headers its Vary names (name, value pairs); when it was asked and when it came (ms since the
+ * epoch); and the turn of its last use in memory. */
+export type Stored = { status: i64; headers: Vec<Http.Header>; body: bytes; vary: Vec<string>; asked: i64; at: i64; used: i64; };
+
+/** The most bytes of content kept in memory, and the largest answer kept there. */
+const MEMORY_BUDGET = 64 << 20;
+const MEMORY_ENTRY = 4 << 20;
+/** The most bytes kept in files, the largest answer kept there, and how far a trim goes below the budget. */
+const DISK_BUDGET = 256 << 20;
+const DISK_ENTRY = 16 << 20;
+const DISK_KEEP = 192 << 20;
+/** An answer with a Last-Modified and no lifetime of its own is fresh for a tenth of its age, at most a day (RFC 9111
+ * 4.2.2). */
+const HEURISTIC_MOST = 86400000;
+/** The first line of a file of the cache: a file of another form is not read. */
+const FORM = "gizcache 1";
+
+/** The value of the Cache-Control directive NAME of HEADERS: "" for one with no value, none when it is absent. */
+export function directive(headers: Vec<Http.Header>, name: string): Option<string> {
+    for (const h of headers) {
+        if (h.name.toLowerCase() !== "cache-control") { continue; }
+        for (const part of h.value.split(",")) {
+            const text = part.trim();
+            const eq = text.indexOf("=");
+            const key = (eq < 0 ? text : text.slice(0, eq)).trim().toLowerCase();
+            if (key !== name) { continue; }
+            if (eq < 0) { return ""; }
+            let value = text.slice(eq + 1).trim();
+            if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) { value = value.slice(1, value.length - 1); }
+            return value;
+        }
+    }
+    return undefined;
+}
+/** How long an answer with HEADERS that came at AT is fresh, in ms: its max-age, else its Expires after its Date, else
+ * a tenth of its age since Last-Modified; 0 when it says none of them. */
+function lifetime(headers: Vec<Http.Header>, at: i64): i64 {
+    const age = directive(headers, "max-age");
+    if (age !== undefined) { const seconds = parseInt(age!) ?? 0; return seconds > 0 ? seconds * 1000 : 0; }
+    const date = Http.parseHttpDate(Http.header(headers, "date") ?? "", at) ?? at;
+    const expires = Http.header(headers, "expires");
+    if (expires !== undefined) {
+        const until = Http.parseHttpDate(expires!, at);
+        return until !== undefined && until! > date ? until! - date : 0;
+    }
+    const modified = Http.parseHttpDate(Http.header(headers, "last-modified") ?? "", at);
+    if (modified === undefined || modified! >= date) { return 0; }
+    const tenth = (date - modified!) / 10;
+    return tenth > HEURISTIC_MOST ? HEURISTIC_MOST : tenth;
+}
+/** Whether the kept answer S may be used at NOW without asking its server: it does not say no-cache, and its age (the
+ * Age it came with, the time its request took, and the time since) is below its lifetime. */
+export function fresh(s: Stored, now: i64): bool {
+    if (directive(s.headers, "no-cache") !== undefined) { return false; }
+    const came = (parseInt(Http.header(s.headers, "age") ?? "") ?? 0) * 1000;
+    const age = came + (s.at - s.asked) + (now - s.at);
+    return directive(s.headers, "immutable") !== undefined ? age >= 0 : age >= 0 && age < lifetime(s.headers, s.at);
+}
+/** The headers that ask a server whether the kept answer S still stands; none when S has no validator. */
+export function conditions(s: Stored): Vec<Http.Header> {
+    let out: Vec<Http.Header> = [];
+    const tag = Http.header(s.headers, "etag");
+    if (tag !== undefined) { out.push({ name: "If-None-Match", value: tag! }); }
+    const modified = Http.header(s.headers, "last-modified");
+    if (modified !== undefined) { out.push({ name: "If-Modified-Since", value: modified! }); }
+    return out;
+}
+/** Whether an answer of STATUS with HEADERS is kept: a status a cache may keep without being told (200, 203, 301, 308,
+ * 404, 410), not marked no-store, not varying by everything, and with a lifetime or a validator (one with neither is
+ * never used). */
+function keeps(status: i64, headers: Vec<Http.Header>, at: i64): bool {
+    if (status !== 200 && status !== 203 && status !== 301 && status !== 308 && status !== 404 && status !== 410) { return false; }
+    if (directive(headers, "no-store") !== undefined) { return false; }
+    if ((Http.header(headers, "vary") ?? "").trim() === "*") { return false; }
+    return lifetime(headers, at) > 0 || directive(headers, "immutable") !== undefined
+        || Http.header(headers, "etag") !== undefined || Http.header(headers, "last-modified") !== undefined;
+}
+/** The values FIELDS (a request's headers) has for the headers that the answer's HEADERS name in Vary, as name, value
+ * pairs with lower-case names. */
+function varied(headers: Vec<Http.Header>, fields: Vec<Http.Header>): Vec<string> {
+    let out: Vec<string> = [];
+    for (const name of (Http.header(headers, "vary") ?? "").split(",")) {
+        const key = name.trim().toLowerCase();
+        if (key === "") { continue; }
+        out.push(key); out.push(Http.header(fields, key) ?? "");
+    }
+    return out;
+}
+
+export class Cache {
+    /** The kept answers in memory by key, and the bytes of their content. */
+    entries: Map<string, Stored> = new Map();
+    held: i64 = 0;
+    turn: i64 = 0;
+    /** The folder of the files ("": none, memory only), and the bytes they hold as far as this process knows (-1: not
+     * counted yet). */
+    folder: string = "";
+    stored: i64 = -1;
+    constructor() {}
+    /** Keeps answers in files of FOLDER too, which is made when it is missing; false when it cannot be. */
+    open(folder: string): bool {
+        try { sys.makeDirectories(folder); } catch (why: IoError) { return false; }
+        this.folder = folder;
+        return true;
+    }
+    /** The key of the answer to a GET of URL for a page of SITE. A newline is in neither. */
+    key(site: string, url: string): string { return `${site}\n${url}`; }
+    /** The kept answer of KEY for a request with FIELDS, from memory or else from its file; none when there is none or
+     * the request differs in a header the answer varies by. */
+    lookup(key: string, fields: Vec<Http.Header>): Option<Stored> {
+        let found = this.entries.get(key);
+        if (found === undefined && this.folder !== "") {
+            found = this.read(key);
+            if (found !== undefined) { this.remember(key, found!); }
+        }
+        if (found === undefined) { return undefined; }
+        const s = found!;
+        for (let i = 0; i + 1 < s.vary.length; i += 2) { if ((Http.header(fields, s.vary[i]) ?? "") !== s.vary[i + 1]) { return undefined; } }
+        this.turn += 1;
+        // Only an answer memory holds has a turn there: one too large for it is read from its file each time.
+        if (this.entries.has(key)) { this.entries.set(key, { ...s, used: this.turn }); }
+        return s;
+    }
+    /** Keeps the answer of STATUS with HEADERS and the content BODY for KEY, asked with FIELDS at ASKED and in at NOW,
+     * when it may be kept (keeps); an answer that may not be drops what was kept for KEY. */
+    store(key: string, fields: Vec<Http.Header>, status: i64, headers: Vec<Http.Header>, body: bytes, asked: i64, now: i64): void {
+        if (!keeps(status, headers, now)) { this.drop(key); return; }
+        this.turn += 1;
+        const s: Stored = { status, headers, body, vary: varied(headers, fields), asked, at: now, used: this.turn };
+        this.remember(key, s);
+        this.write(key, s);
+    }
+    /** The kept answer S of KEY after its server said it still stands (a 304 with HEADERS, asked at ASKED, in at NOW):
+     * the 304's headers replace S's of the same name, and its times start again. */
+    renewed(key: string, s: Stored, headers: Vec<Http.Header>, asked: i64, now: i64): Stored {
+        let merged: Vec<Http.Header> = [];
+        for (const h of s.headers) { if (Http.header(headers, h.name.toLowerCase()) === undefined) { merged.push(h); } }
+        for (const h of headers) {
+            const name = h.name.toLowerCase();
+            // The 304 has no content: its length and coding say nothing of the kept one.
+            if (name !== "content-length" && name !== "content-encoding" && name !== "transfer-encoding") { merged.push(h); }
+        }
+        this.turn += 1;
+        const next: Stored = { ...s, headers: merged, asked, at: now, used: this.turn };
+        this.remember(key, next);
+        this.write(key, next);
+        return next;
+    }
+    /** Forgets the answer of KEY, in memory and in its file. */
+    drop(key: string): void {
+        const had = this.entries.get(key);
+        if (had !== undefined) { this.held -= had!.body.length; this.entries.delete(key); }
+        if (this.folder !== "") { try { sys.unlink(this.path(key)); } catch (gone: IoError) {} }
+    }
+    /** Holds S for KEY in memory, and lets the least recently used answers go while the budget is passed. */
+    private remember(key: string, s: Stored): void {
+        const had = this.entries.get(key);
+        if (had !== undefined) { this.held -= had!.body.length; this.entries.delete(key); }
+        if (s.body.length > MEMORY_ENTRY) { return; }
+        this.entries.set(key, s);
+        this.held += s.body.length;
+        while (this.held > MEMORY_BUDGET) {
+            let oldest = ""; let least = this.turn + 1;
+            for (const [k, e] of this.entries) { if (e.used < least && k !== key) { least = e.used; oldest = k; } }
+            if (oldest === "") { break; }
+            this.held -= this.entries.get(oldest)!.body.length;
+            this.entries.delete(oldest);
+        }
+    }
+    /** The file of KEY: its name is the key's SHA-256, so no URL names a path. */
+    private path(key: string): string { return `${this.folder}/${hexEncode(sha256(utf8(key)))}`; }
+    /** The answer in KEY's file; none when there is no file, or it is of another form or of another key. */
+    private read(key: string): Option<Stored> {
+        let data: bytes = b"";
+        try { data = sys.readFile(this.path(key)); } catch (none: IoError) { return undefined; }
+        const end = data.indexOf(b"\n\n", 0);
+        if (end < 0) { return undefined; }
+        const lines = string(data.slice(0, end)).split("\n");
+        if (lines.length < 4 || lines[0] !== FORM || `${lines[2]}\n${lines[3]}` !== key) { return undefined; }
+        const numbers = lines[1].split(" ");
+        if (numbers.length !== 4) { return undefined; }
+        const length = parseInt(numbers[3]) ?? -1;
+        // A file cut short (a write that did not end) holds no answer.
+        if (length < 0 || end + 2 + length !== data.length) { return undefined; }
+        let headers: Vec<Http.Header> = []; let vary: Vec<string> = [];
+        for (let i = 4; i < lines.length; i += 1) {
+            const tab = lines[i].indexOf("\t");
+            if (tab < 2) { continue; }
+            const name = lines[i].slice(2, tab); const value = lines[i].slice(tab + 1);
+            if (lines[i].startsWith("H ")) { headers.push({ name, value }); } else if (lines[i].startsWith("V ")) { vary.push(name); vary.push(value); }
+        }
+        return { status: parseInt(numbers[0]) ?? 0, headers, body: data.slice(end + 2, data.length), vary,
+            asked: parseInt(numbers[1]) ?? 0, at: parseInt(numbers[2]) ?? 0, used: 0 };
+    }
+    /** Writes S to KEY's file, whole or not at all (a rename), then trims the folder when it passed its budget. */
+    private write(key: string, s: Stored): void {
+        if (this.folder === "" || s.body.length > DISK_ENTRY) { return; }
+        // The key's two parts are lines 3 and 4; a header's value holds no newline.
+        let head = `${FORM}\n${s.status} ${s.asked} ${s.at} ${s.body.length}\n${key}\n`;
+        for (let i = 0; i + 1 < s.vary.length; i += 2) { head += `V ${s.vary[i]}\t${s.vary[i + 1]}\n`; }
+        for (const h of s.headers) { head += `H ${h.name}\t${h.value.split("\n").join(" ")}\n`; }
+        const path = this.path(key);
+        const part = `${path}.${sys.processId()}`;
+        try {
+            const file = sys.open(part, WRITE | CREATE | TRUNCATE);
+            let data = utf8(head); data += b"\n"; data += s.body;
+            let done = 0;
+            try { while (done < data.length) { done += file.write(data.slice(done, data.length)); } }
+            catch (failed: Error) { done = -1; }
+            file.dispose();
+            if (done < 0) { sys.unlink(part); return; }
+            sys.rename(part, path);
+        } catch (why: IoError) { return; }
+        if (this.stored >= 0) { this.stored += s.body.length + head.length; }
+        if (this.stored < 0 || this.stored > DISK_BUDGET) { this.trim(); }
+    }
+    /** Counts the folder's files, and when they pass the budget removes the oldest until DISK_KEEP are left. */
+    private trim(): void {
+        let names: Vec<string> = []; let sizes: Vec<i64> = []; let times: Vec<i64> = [];
+        let total = 0;
+        try {
+            for (const e of sys.readDir(this.folder)) {
+                try {
+                    const st = sys.stat(`${this.folder}/${e.name}`, false);
+                    names.push(e.name); sizes.push(st.size); times.push(st.mtimeSec);
+                    total += st.size;
+                } catch (gone: IoError) {}
+            }
+        } catch (why: IoError) { return; }
+        const over = total > DISK_BUDGET;
+        while (over && total > DISK_KEEP) {
+            let oldest = -1;
+            for (let i = 0; i < names.length; i += 1) { if (sizes[i] >= 0 && (oldest < 0 || times[i] < times[oldest])) { oldest = i; } }
+            if (oldest < 0) { break; }
+            try { sys.unlink(`${this.folder}/${names[oldest]}`); } catch (gone: IoError) {}
+            total -= sizes[oldest];
+            sizes[oldest] = -1;
+        }
+        this.stored = total;
+    }
+}
