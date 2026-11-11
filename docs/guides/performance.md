@@ -59,6 +59,12 @@ so. Each new session first removes the sessions that ended 7 days ago and ends t
 A host without `giz` records too: start the program there with `GIZLANG_PROFILE=DIR/profile.%p` (and
 `GIZLANG_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
 
+A recorded `giz build` or `giz test` runs on this machine, in one of its local build slots. On a build host, record
+there: `GIZLANG_PROFILE=DIR/%p` goes with the command to the host, and `giz profile explain DIR` in the slot's tree
+reads it. A profile holds Gizlang processes; the launcher (`bin/giz`, a shell script) is not one. When a command is
+slow and its processes are not, time the launcher's steps: `PS4='+ $EPOCHREALTIME ' bash -x bin/giz COMMAND 2> trace`,
+then read the gaps between the lines.
+
 A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
 GIZLANG_WORKERS=4 ./server`. Every Gizlang program reads it, so on `giz` it would fork `giz` itself.
 
