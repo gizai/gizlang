@@ -236,7 +236,8 @@ statuses and a JSON reason. A call must be `application/json`, so a form on anot
 ## 6. Style
 
 `<style>` is scoped: the elements of the file get a class `g-HASH`, and the module exports the scoped CSS as `style`. An element
-that a component writes does not get the class, so a rule reaches it with `:global(SELECTOR)`: `.bar > :global(.ui-menu)`.
+that a component writes does not get the class, so a rule reaches it with `:global(SELECTOR)`: `.bar > :global(.ui-menu)`,
+`.bar > :global(.ui-menu):hover`.
 A scoped rule whose tag, class or id no word of the file names reaches no element. It is an error, so `giz check` shows a
 renamed class, or an element of a child written without `:global`.
 
