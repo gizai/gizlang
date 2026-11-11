@@ -5,7 +5,8 @@ GizModel (`model/`): the application data modeling, policy enforcement, and mult
 ```ts
 import * as Model from "gizmodel/model";
 import * as Policy from "gizmodel/policy";
-import * as Store from "gizmodel/store";
+import * as Data from "gizmodel/data";
+import * as Query from "gizmodel/query";
 ```
 
 ## Layout

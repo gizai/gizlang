@@ -74,25 +74,26 @@ change of the Shape on the next build.
 
 ## Query by lambdas
 
-A find takes lambdas over the record, not column names. Each lambda becomes SQL (`gizlang/expr`). A value that it
+A query takes lambdas over the record, not column names. Each lambda becomes SQL (`gizlang/expr`). A value that it
 captures is read when the query is made.
 
 ```
 import {count, sum} from "gizlang/expr";
-const big = Data.find(db, Model.find<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10))!;
-const byState = Data.summarize(db, Model.find<Order>(), (o) => ({ state: o.state, n: count(), cents: sum(o.cents) }))!;
+type ByState = { state: string; n: i64; cents: i64; };
+const big = db.rows(Query.from<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10))!;
+const byState = db.rows(Query.from<Order>().summarize((o): ByState => ({ state: o.state, n: count(), cents: sum(o.cents) })))!;
 ```
 
-`Data.summarize` makes one record of the lambda's type for each group. A field that is no aggregate (`state`) groups
-the records. With no such field, the result is one record. The find's order and limit apply to the records it makes.
+`summarize` makes one record of the lambda's type for each group. A field that is no aggregate (`state`) groups
+the records. With no such field, the result is one record. The query's order and limit apply to the records it makes.
 
-`Model.Frame<R>` is the same read named for analysis: the filter, the sort, the page size and DISTINCT compose into
-one lazy read, and the whole read lowers into one tree when it runs, before an engine sees it. `distinct()` folds
-equal whole rows into one, with NULLs equal among them, as SQL reads them: it has a meaning on a relation whose whole
-rows can be equal, beyond a unique key.
+Each operator gives a new `Query<R>`. The filter, the sort, the page size and DISTINCT compose into one lazy read,
+and the whole read lowers into one tree when it runs, before an engine sees it. `distinct()` folds equal whole rows
+into one, with NULLs equal among them, as SQL reads them: it has a meaning on a relation whose whole rows can be
+equal, beyond a unique key.
 
 ```
-const every = Data.find(db, Model.find<Order>().distinct().sorted((o) => o.cents, true).limit(10))!;
+const every = db.rows(Query.from<Order>().distinct().sorted((o) => o.cents, true).limit(10))!;
 ```
 
 ## Name the actions of an app
@@ -139,7 +140,7 @@ Al
 
 The [web guide](web.md) builds a whole app on these two functions.
 
-See [Data access](data-access.md#choose-the-right-data-layer) for CRUD, SQL, typed queries
+See [Data access](data-access.md#db-the-verbs) for the verbs, typed queries
 and driver selection. The same Model Shape works with the DAL and web actions.
 
 ## Change the model
@@ -147,7 +148,7 @@ and driver selection. The same Model Shape works with the DAL and web actions.
 A model change is a migration. Do these steps:
 
 1. Change the record type.
-2. Let the schema planner (`Schema.changes`, which `Store.migrate(db, shape)` runs) compare the new Shape
+2. Let the schema planner (`Schema.changes`, which `db.install([shape])` runs) compare the new Shape
    with the table. It gives the schema statements: add a column, widen a type, add an index. It refuses a change that loses
    data, unless you give an explicit contract step.
 3. Put the steps in a `Migrate.Migration` (`gizdb/migrate`): schema steps, data steps
@@ -168,9 +169,9 @@ tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
 | --- | --- |
-| The Shapes of the two tables (`Data.provision` makes them) | `Policy.shapes()` |
+| The Shapes of the two tables (`db.install` makes them) | `Policy.shapes()` |
 | Put records under a parent, in the transaction that inserts them | `Policy.place(nodes, parent)` |
-| Select the records of a subtree (`Model.Find.within(name, descendants(ref), "descendant")`) | `Policy.descendants(ref)` |
+| Select the records of a subtree (`q.within(name, descendants(ref), "descendant")` on a `Query<R>`) | `Policy.descendants(ref)` |
 | Move a record with its subtree (a cycle is refused) | `Policy.move(node, parent)` |
 | Give or remove a role | `Policy.grant(principal, target, role, expires, now, by)`, `Policy.revoke(principal, target)` |
 | Decide for an actor | `Policy.decide(source, actor, target, risk, now)` |
@@ -180,8 +181,8 @@ grant, its person's grant and its ceiling.
 
 ### Judge rows and fields with the Model
 
-The Gate (`model/gate.giz`, used through `Data.as`) applies the Policy to the rows of a Shape, so a page, an API
-call, an agent's tool and a job that use one `Data.Scoped` are judged by one function. A table is the record
+The Gate (`model/gate.giz`, used through `db.as`) applies the Policy to the rows of a Shape, so a page, an API
+call, an agent's tool and a job that use one scoped `Db` are judged by one function. A table is the record
 `SPACE/table/NAME`; a row is `SPACE/NAME/KEY` below it, or below the row that its `@Model.Within` field names. A key
 of a judged Shape is a required text or integer. Any text is a key ("user:1", a URL): a part of other characters than
 letters, digits and `- . _ ~` is held in its reference as `:` and its UTF-8 bytes in hexadecimal. `Gate.record(scope,
@@ -197,15 +198,15 @@ shape, values)` gives the reference of a row, to grant on it.
 | `@Model.Display` on a field | The field that names a record in lists and pickers |
 
 ```
-const mine = Data.as(db, "acme", Security.Principal.person("kim"), now)!;
-Data.provision(mine, [Model.shape<Project>()]);     // tables, Policy tables, kim owns the table
-const rows = Data.find(mine, Model.find<Project>().filter((it) => it.name.startsWith("A")).sorted((it) => it.name).limit(25))!;
-Data.create(mine, shape, values); Data.update(mine, shape, values); Data.remove(mine, shape, key);
+const mine = db.as("acme", Security.Principal.person("kim"), now)!;
+mine.install([Model.shape<Project>()])!;            // tables, Policy tables, kim owns the table
+const rows = mine.rows(Query.from<Project>().filter((it) => it.name.startsWith("A")).sorted((it) => it.name).limit(25))!;
+mine.createRow(shape, values)!; mine.saveRow(shape, values)!; mine.removeRow(shape, key)!;
 ```
 
 A read adds the Policy to the query, so a row the actor may not read is never selected, and a field above its role
-is NULL. A write is decided before it runs and is placed in the Policy in the transaction that inserts it. A
-`Data.Db` without a scope is trusted code; give pages and tools a `Data.Scoped`.
+is NULL. A write is decided before it runs and is placed in the Policy in the transaction that inserts it.
+A `Db` from `Data.open` is trusted code; give pages and tools a scoped one, from `db.as(...)`.
 
 A field may be a record of its own or a list. A nested record is stored as columns prefixed by the field's name
 (`ship: Address` makes `ship_street` and `ship_zip`, and `("to")` on `ship` changes the prefix to `to_`),
@@ -216,7 +217,7 @@ recursive record, an optional record and a list of records are refused with the 
 
 GizWeb renders the rows of a Shape into HTML. A filter is a GET form, so it works without
 JavaScript. Refer to [GizWeb live updates](web.md#live-updates) for DOM patches and
-[Data access live subscriptions](data-access.md#live-changes-from-database-to-browser)
+[Data access live subscriptions](data-access.md#live-changes)
 for how the DAL delivers committed changes.
 
 ## Reference

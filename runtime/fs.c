@@ -621,23 +621,34 @@ int32_t gizlang_fs_set_mode(Gizlang_Resources *resources,Gizlang_FSCap cap,uint6
     return with_directory(resources,cap,world,GIZLANG_FS_WRITE,'w',path,length,mode_entry,&work);
 }
 typedef struct {char from[GIZLANG_FS_PATH_CAPACITY],to[GIZLANG_FS_PATH_CAPACITY];} RenameWork;
-/* The blocking half of a clone, on descriptors already opened under the grants: FICLONE (or, for an immutable file, a
- * hard link), then the clone and its folder made durable. It touches no resource table, so it runs on the I/O pool. */
+/* The blocking half of a clone, on descriptors already opened under the grants: for an immutable file a hard link, else
+ * FICLONE, then the clone and its folder made durable. It touches no resource table, so it runs on the I/O pool.
+ * The hard link goes first: it names the same blocks at once. A clone of a file just written waits until the filesystem
+ * has written it out (ZFS: 0.25 to 8 s for each 1 MB run of a database log, 2026-11-11). */
 typedef struct {int input,output,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable;struct stat original;bool created;int kind;} CloneWork;
 static int32_t clone_work(void *state){
     CloneWork *w=state;int32_t error=0;
-#if defined(__linux__)
-    if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
-#else
-    error=-ENOTSUP;
-#endif
-    if(error&&w->linkable&&(error==-EOPNOTSUPP||error==-ENOTTY||error==-EXDEV||error==-EINVAL)){
-        close(w->output);w->output=-1;
+    if(w->linkable){
         if(unlinkat(w->target_parent,w->target_name,0)<0)error=-errno;
-        else{w->created=false;if(linkat(w->source_parent,w->source_name,w->target_parent,w->target_name,0)<0)error=-errno;
-            else{w->created=true;struct stat linked;if(fstatat(w->target_parent,w->target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+        else{w->created=false;
+            if(linkat(w->source_parent,w->source_name,w->target_parent,w->target_name,0)==0){
+                w->created=true;close(w->output);w->output=-1;struct stat linked;
+                if(fstatat(w->target_parent,w->target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
                 else if(!S_ISREG(linked.st_mode)||linked.st_dev!=w->original.st_dev||linked.st_ino!=w->original.st_ino)error=-ESTALE;
-                else{error=0;w->kind=1;}}}
+                else w->kind=1;
+            }else{
+                /* No link here (another filesystem, a link limit): the clone takes the name again. */
+                int again=openat(w->target_parent,w->target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+                if(again<0)error=-errno;else{close(w->output);w->output=again;w->created=true;}
+            }
+        }
+    }
+    if(!error&&w->kind!=1){
+#if defined(__linux__)
+        if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
+#else
+        error=-ENOTSUP;
+#endif
     }
     if(!error&&w->output>=0){if(fchmod(w->output,w->original.st_mode&0777)<0||fsync(w->output)<0)error=-errno;}
     if(!error&&fsync(w->target_parent)<0)error=-errno;

@@ -11,6 +11,10 @@ deployed. The entries up to 2026-10-20 were written here before the trailers.
 :::changes
 :::
 
+## 2026-11-11
+
+- **Data access has one face.** `Data.open(location, sys, options)` gives a `Data.Db` that holds every verb: `db.rows`, `db.first`, `db.one`, `db.count`, `db.sum`, `db.insert`, `db.save`, `db.update`, `db.remove`, `db.transaction`, `db.watch`, `db.sql` and `db.install`. `Query.from<R>()` gives the typed read `Query<R>`, and `db.as(space, principal)` gives a scoped `Db`. `Find`, `Frame`, `Model.find`, the `Store` record functions, `Data.Scoped` and the `Data` read and write functions (`Data.find`, `Data.write`, ...) are removed; the write specs (`Data.insert`, `Data.changing`, `Data.deleting`) stay. The query tree builder moved from `gizmodel/query` to `gizmodel/sql/tree` (`Tree.field`, `Tree.where`, ...) and is for framework code. `@Model.Version` marks the i64 field that `db.save` checks and increments: that is the optimistic lock.
+
 ## 2026-10-20
 
 - **Image and video generation.** `gizlang/diffusion` runs FLUX.3 klein (text to image, image edits and its prompt upsampler) and MiniMax H3 (text to video with sound, including its 4-bit W4A8 checkpoint as stored) on NVIDIA GPUs with INT8 matrix cores. An H3 request of 832 x 480, 124 frames and 6 steps takes about 31.5 s warm on one 16 GB RTX 4070 Ti SUPER; a FLUX.3 klein step at 1024 x 1024 takes 0.175 s on an RTX 4080 SUPER. `Model.prepare` makes a schedule's tables once for a long-running service. See [Tensors, GPU kernels and AI models](../guides/compute.md#image-and-video-pipelines).

@@ -211,7 +211,7 @@ paste or a fill is one transaction of the view ([examples/apps/atlas](https://gi
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
 `curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader.
-An engine holds 128 cursors (reads and watches). A page whose socket closes ends its watches at once (`Data.unfollow`). A watch that is not
+An engine holds 128 cursors (reads and watches). A page whose socket closes ends its watches at once (`db.unfollow`). A watch that is not
 polled keeps its place for the 60 s lease, until a new cursor needs it: then the watch read longest ago goes, and a page still on it loads
 again. A watch shared by pages with one query needs a feed in Data and is not built.
 

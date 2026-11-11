@@ -97,6 +97,6 @@ A change goes live in about 2 s and open pages keep their state ([Deploy](https:
 | PostgREST, `supabase-js` `.from()` and `.rpc()` | The Data API of a team Database: change the URL and the key ([guide](https://gizstack.com/docs/platform/data-api)) |
 | Row-level security | The same: `GRANT` and `CREATE POLICY` in the Database, or the access Policy in GizWeb |
 | Auth (`signUp`, `signInWithPassword`, `getUser`, `signOut`) | The sign-in service of a team Database (same guide); other flows are not offered |
-| Realtime | GizDB `changes(...)` and GizWeb live views; external PostgreSQL/SQLite writes need a [DAL Relay or CDC bridge](data-access.md#live-from-external-postgresql-or-sqlite). Not the Phoenix protocol |
+| Realtime | GizDB `changes(...)` and GizWeb live views; external PostgreSQL/SQLite writes need a [DAL Relay or CDC bridge](data-access.md#live-changes). Not the Phoenix protocol |
 | Storage | GizStack Storage, with the S3 API |
 | Edge functions | GizWeb apps compiled to WebAssembly |
