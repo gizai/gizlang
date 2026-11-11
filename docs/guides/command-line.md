@@ -330,13 +330,17 @@ test:
 
 - `giz test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
   test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
+- A test that passed is not run again (`cached`) while its meaning and each input its run observed are unchanged:
+  the files it read, listed or inspected, the variables it read and the Gizlang programs it started. A test that
+  started another program, or reached past its own process on the network, always runs. A cached test that is not
+  pure runs again once a day.
 - `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
   matches, as vitest does: a name is its `describe` labels and its own label, joined by spaces. The others count as
   skipped.
 - `expect(value).toMatchSnapshot(hint?)` keeps the value in `__snapshots__/FILE.snap` beside the test file, in
   vitest's format. A run compares the value with the kept one and fails on a difference. A new snapshot is written,
   except in CI (when `CI` is set). `giz test -u` (`--update`) replaces the snapshots that differ and drops the ones that no
-  test takes. A test with a snapshot always runs: it is never cached.
+  test takes. A file whose tests take snapshots always runs them: none of its tests is cached.
 - In a terminal, the marks are in color and each file shows its time.
 - At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
   and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
