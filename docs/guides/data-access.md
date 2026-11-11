@@ -105,6 +105,95 @@ A lambda holds field reads, comparisons, `&&`, `||`, `!`, arithmetic, `??`, null
 `includes`, and constants of type `i64`, `f64`, `bool`, `string` and `Dec`. A time field is an `i64` in the record;
 a constant compared with it is read as a time.
 
+## Joins
+
+A join makes records of a type that you declare. Each field of that type is the field of the same name on one
+side. The condition is one lambda over that type, so it compares fields of both sides with every operator that
+`filter` has: comparisons, `&&`, `||`, `!`, arithmetic, null tests and the text methods.
+
+```typescript gizlang
+import * as Model from "gizmodel/model";
+import * as Data from "gizmodel/data";
+
+@Model.Table("people")
+type Person = { @Model.Key person: i64; name: string; city: string; boss: i64; };
+@Model.Table("orders")
+type Order = { @Model.Key order: i64; buyer: i64; total: i64; };
+
+type Line = { order: i64; total: i64; buyer: i64; person: i64; name: string; };
+type OpenLine = { order: i64; buyer: i64; person: Option<i64>; name: Option<string>; };
+
+function main(): void {
+    const db = Data.open(":memory:")!;
+    db.install([Model.shape<Person>(), Model.shape<Order>()])!;
+    const orders = db.from<Order>();
+    const people = db.from<Person>();
+    const lines = orders.join(people, (j: Line) => j.buyer === j.person && j.total > 5).sorted((j) => j.order).rows()!;
+    const all = orders.leftJoin(people, (j: OpenLine) => j.buyer === j.person).rows()!;   // name is none without a person
+    console.log(`${lines.length} ${all.length}`);
+    db.dispose()!;
+}
+```
+
+| Operator | SQL | knex |
+| --- | --- | --- |
+| `a.join(b, (j: J) => test)` | `a INNER JOIN b ON test` | `join`, `innerJoin`, `on`, `andOn`, `orOn` |
+| `a.leftJoin(b, (j: J) => test)` | `a LEFT JOIN b ON test` | `leftJoin` |
+| `a.rightJoin(b, (j: J) => test)` | `b LEFT JOIN a ON test`: the same rows as `a RIGHT JOIN b` | `rightJoin` |
+| `a.fullJoin(b, (j: J) => test)` | `a FULL JOIN b ON test` | `fullOuterJoin` |
+| `a.crossJoin(b, (j: J) => true)` | `a CROSS JOIN b`. The lambda names `J` and is no condition | `crossJoin` |
+| `a.joinUsing(b, ["id"], (j: J) => true, kind)` | `a JOIN b ON a.id = b.id AND test`; `J` has `id` once. `kind` is `"inner"` (the default), `"left"`, `"right"` or `"full"` | `using` |
+| `a.matched(b, (j: J) => test)` | `a WHERE EXISTS (SELECT 1 FROM b WHERE test)`; the records are of `a` | `whereExists`, `onExists` |
+| `a.unmatched(b, (j: J) => test)` | `a WHERE NOT EXISTS (...)` | `whereNotExists` |
+| `a.within("f", b, "g")`, `a.outside("f", b, "g")` | `a WHERE f IN (SELECT g FROM b)`, `NOT IN` | `whereIn`, `whereNotIn` with a subquery |
+
+The rules of the type `J`:
+
+- A field of an outer side can be none: declare it `Option<T>` (the right side of `leftJoin`, the left side of
+  `rightJoin`, both of `fullJoin`). A field that is not optional there is refused with its name.
+- A name that both sides have is refused. Rename one side first with `select`, or take the name once with
+  `joinUsing`. A self-join is a join with a renamed `select` of the same table:
+  `people.join(people.select((p): Boss => ({ chief: p.person, chiefName: p.name })), (j: Report) => j.boss === j.chief)`.
+- The condition reads the fields of `J` only. Put a field in `J` to compare it, and `select` after the join to
+  drop it.
+- A side is any `Query`: a filtered read, a projection, a summary or another join. It is a subquery of the join.
+  A join is a `Query`: `filter`, `sorted`, `select`, `summarize`, `count`, `sum`, `skip` and `limit` come after it.
+- On a scoped `Db` a join is refused, as a projection is: it has no stored row to judge.
+
+The knex condition helpers are the lambda: `onIn` is `j.a === 1 || j.a === 2`, `onNull` is `j.a === null`,
+`onNotNull` is `j.a !== null`, `onBetween` is `j.a >= low && j.a <= high`.
+
+Left out, and why:
+
+- A scalar subquery in `select` (knex: a subquery as a column). A lambda holds values, not another `Query`. Use a
+  `leftJoin` with a `summarize` of the other side.
+- A raw join (knex `joinRaw`). A join's rows are typed records, and SQL text has no type. `db.sql` runs raw SQL.
+- A lateral join and a join of more than two sides in one call. Join the result of a join again.
+
+## What each engine answers
+
+Every form below gives the same rows on each engine. The tests are `tests/db/data-access/join.test.giz` (SQLite,
+GizDB) and `tests/db/data-access/engines` (PostgreSQL always; the ODBC engines only where `GIZLANG_ODBC` names the
+drivers, which the build hosts do not set).
+
+| Form | GizDB | SQLite | PostgreSQL | SQLite ODBC | MySQL, MariaDB ODBC |
+| --- | --- | --- | --- | --- | --- |
+| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | not run | not run |
+| `startsWith`, `endsWith`, `includes` | yes | yes | yes | not run | not run |
+| `sorted`, `skip`, `limit` | yes | yes | yes | not run | not run |
+| `select`, `summarize`, `count`, `sum` | yes | yes | yes | not run | not run |
+| `union` | yes | yes | yes | not run | not run |
+| `within`, `outside`, `either` | yes | yes | yes | not run | not run |
+| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | not run | not run |
+| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | not run | not run |
+| `fullJoin` | yes | yes | yes | not run | not run |
+| `matched`, `unmatched` | yes | yes | yes | not run | not run |
+| `matching` (full-text) | yes | no: the engine has no BM25 index | no | no | no |
+
+"Not run" means the test is written and no host has the drivers: the cell is unknown, not a yes. Known before a run:
+MySQL and MariaDB have no `FULL JOIN`, and `fullJoin` is not yet rewritten for them (a LEFT join and the unmatched
+rows of the other side give the same rows).
+
 ## The answers of a Query
 
 A `Query` that holds a `Db` answers. Each answer means the same on a trusted `Db`, a scoped one and in a transaction.
