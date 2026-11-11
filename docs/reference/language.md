@@ -817,7 +817,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang/machine` is true. |
 | `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
-| `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). It never faults, also past the end. True. |
+| `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). With a `u64` it is byte `i` at that raw address, as `_mem_load` reads it. It never faults, also past the end. True. |
 
 ```typescript gizlang
 function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
