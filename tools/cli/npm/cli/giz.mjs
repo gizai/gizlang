@@ -492,7 +492,7 @@ async function runCommand(baseUrl, positionals, options) {
     if (command && !gizCommand(command)) {
       throw new CliError(`Unknown command "${command}".`, 'Run: giz --help')
     }
-    return { kind: 'help', value: help(command, options.all === true) }
+    return { kind: 'help', value: help(command) }
   }
   if (command === 'engine' && subcommand === 'run') {
     if (rest[0] !== 'claude') throw new CliError('Only Claude Code is an engine connection.')
@@ -959,7 +959,7 @@ function print(kind, value, json, output = process.stdout) {
   output.write(`${JSON.stringify(value, null, 2)}\n`)
 }
 
-function help(command, all = false) {
+function help(command) {
   if (command === 'uninstall') return `Usage
   giz uninstall [--yes] [--credentials]
 
@@ -1100,7 +1100,7 @@ Usage
 Use giz COMMAND --help for parameters and examples.
 
 Gizlang (giz COMMAND; the toolchain is installed on first use, with its size shown; gizdb runs the database server)
-${gizlangCommands(all)}
+${gizlangCommands()}
   Docs: https://gizstack.com/docs
 
 Global options
@@ -1112,11 +1112,10 @@ Global options
 Docs: https://www.giz.ai/mcp/`
 }
 
-// The toolchain's commands by group, as its own help shows them, from the generated table (toolchain.mjs GROUPS), so the
-// list needs no download. Its Repository group serves a Gizlang checkout and shows only with --all. No line starts with
-// "  giz ": gizCommand reads those as giz.ai's.
-function gizlangCommands(all) {
-  return GROUPS.filter((group) => all || group.name !== 'Repository').map((group) => `  ${group.name}:\n` +
+// The toolchain's public commands by group, as its own help shows them, from the generated table (toolchain.mjs GROUPS),
+// so the list needs no download. No line starts with "  giz ": gizCommand reads those as giz.ai's.
+function gizlangCommands() {
+  return GROUPS.map((group) => `  ${group.name}:\n` +
     group.commands.map((command) => `    ${command.synopsis.padEnd(30)} ${command.summary}`).join('\n')).join('\n')
 }
 
