@@ -559,17 +559,17 @@ import * as Http from "gizlang/http";
 function handlerOf(own: System): (request: Http.Request) => Http.Response {
     return (request: Http.Request): Http.Response => { return Http.text(200, "hello"); };
 }
-function main(sys: System): void {
+function main(sys: System): void throws IoError {
     const port = 8080;
-    const ended = serveThreads(sys, Task.cores(), (own: System, i: i64): Result<i64, IoError> => {
-        const listener = own.listenShared("0.0.0.0", port)!;
+    const ended = serveThreads(sys, Task.cores(), (own: System, i: i64): i64 throws IoError => {
+        const listener = own.listenShared("0.0.0.0", port);
         return Http.serve(listener, handlerOf(own));   // or your own loop over ready(), accept and wait
     });
-    console.log(`${ended!} requests`);
+    console.log(`${ended} requests`);
 }
 ```
 
-- It returns the sum of the counts, or the first error. A thread that faults is `IO_FAILURE`.
+- It returns the sum of the counts, or throws the first error. A thread that faults is `IO_FAILURE`.
 - Make the handler (and any connection to a database) inside `work`, for each thread. A `Ref` or a handle of one thread is not
   reachable from another one. State that every thread sees lives in a database.
 - A listener handed to the process (`sys.handed`) is index 0's, so it must be made with `listenShared`: the other threads join its port.
