@@ -79,6 +79,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
 | `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles; an edited copy there runs in its place. In a profiled run, the default is kernels beside the recording. | program |

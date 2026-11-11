@@ -161,7 +161,8 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - In a process that listens (its clients wait), when a task held the thread for 100 ms or more while other tasks or
   I/O waited, the scheduler names it on stderr at its next suspension (`task.c` held). A loop that never suspends
   reaches no suspension: once its World has spawned a task, a watchdog thread names a task that still runs after 1 s
-  while other tasks of its World exist (`task.c` watch). Its World still waits for it. A tool that listens to no one
+  while other tasks of its World wait for it (`task.c` watch). Its World still waits for it. A task that joins another
+  task waits for that task, not for the thread: a worker thread that runs each job in a task and joins it gets no line. A tool that listens to no one
   (the CLI computing beside a child's pipe) delays no client, so it gets no line. Both lines name the task by its id
   and where its code is: the function of its closure with FILE:LINE (`task 3 (serve closure (app.giz:40))`), the
   closure of a thread's root, or `main`.

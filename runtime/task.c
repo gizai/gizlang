@@ -298,6 +298,10 @@ struct Gizlang_Scheduler {
     _Atomic int64_t slice_at, running;
     _Atomic(const char *) running_site;  /* the running task's site, for the watchdog */
     _Atomic int64_t alive;  /* spawned tasks not done: with none, the root delays no other task */
+    /* Tasks parked in a join of another task. Such a task waits for that task alone, so the running task delays it only
+     * through the task it joins: a World whose other tasks all join (a worker thread that runs each job in a task and
+     * joins it) has no task that waits for the thread. */
+    _Atomic int64_t joining;
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
@@ -485,11 +489,19 @@ static _Atomic int64_t listening;
 void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
 /* Where a task's code is: its closure's site, or main for the process's root. */
 static const char *site_of(const Gizlang_Task *task) { return task->site ? task->site : "main"; }
+/* The tasks of the World that the running task delays: every live task and the root, without the running one (COUNTED:
+ * it is still among them) and without those that only join another task. */
+static int64_t delayed(Gizlang_Scheduler *scheduler, int counted) {
+    return atomic_load_explicit(&scheduler->alive, memory_order_relaxed) + 1 - counted
+        - atomic_load_explicit(&scheduler->joining, memory_order_relaxed);
+}
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
     /* A root with no live task (a Task.thread worker blocking on its disk) holds a thread no other task can use. */
     if (self == &scheduler->root && atomic_load_explicit(&scheduler->alive, memory_order_relaxed) == 0) return;
+    /* A task that ended left the live ones; its joiners are counted as joining until they run. */
+    if (delayed(scheduler, self == &scheduler->root || self->state != TASK_DONE) <= 0) return;
     int others = scheduler->ready && (scheduler->ready != self || self->next_ready);
     if (!others && !gizlang_services_io_pending(scheduler->services, 0)) return;
     fprintf(stderr, "gizlang: task %lld (%s) held its thread for %lld ms while other tasks waited: a loop in it must suspend "
@@ -501,8 +513,8 @@ static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_
     atomic_store_explicit(&scheduler->running_site, site_of(task), memory_order_relaxed);
 }
 /* The watchdog: a thread that names a task which still holds its thread after WATCH_HELD_MS while other tasks of its
- * World exist. held names only a task that reaches a switch, and a loop that never suspends reaches none. A World is
- * watched from its first spawn: one task alone delays no other. */
+ * World wait for it (delayed). held names only a task that reaches a switch, and a loop that never suspends reaches none.
+ * A World is watched from its first spawn: one task alone delays no other. */
 #define WATCH_HELD_MS 1000
 static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t watch_once = PTHREAD_ONCE_INIT;
@@ -516,7 +528,7 @@ static void *watch_loop(void *unused) {
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
-            if (!atomic_load_explicit(&each->alive, memory_order_relaxed) || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
+            if (delayed(each, 1) <= 0 || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
             fprintf(stderr, "gizlang: task %lld (%s) has held its thread for %lld ms and still runs: the other tasks of its "
                 "World wait (a loop in it must suspend: Task.pause)\n",
@@ -657,7 +669,9 @@ static int32_t await_done(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int 
     while (task->state != TASK_DONE) {
         self->next_waiter = task->waiters; task->waiters = self;
         if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_JOIN; gizlang_profile_resource = (int64_t)profile_of(task); }
-        task->joiners++; int32_t status = park_task(scheduler, cancellable); task->joiners--;
+        task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
+        int32_t status = park_task(scheduler, cancellable);
+        atomic_fetch_sub_explicit(&scheduler->joining, 1, memory_order_relaxed); task->joiners--;
         if (status) { unwait(task, self); return status; }
     }
     return 0;
@@ -1002,7 +1016,9 @@ int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int6
         while (task->state != TASK_DONE && !sleep.fired && !fault) {
             self->next_waiter = task->waiters; task->waiters = self;
             if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_JOIN; gizlang_profile_resource = (int64_t)profile_of(task); }
-            task->joiners++; fault = park_task(scheduler, 1); task->joiners--;
+            task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
+            fault = park_task(scheduler, 1);
+            atomic_fetch_sub_explicit(&scheduler->joining, 1, memory_order_relaxed); task->joiners--;
             /* Woken by the timer or a cancel, not by its end (wake_waiters empties the list): leave the list. */
             if (task->state != TASK_DONE) unwait(task, self);
         }
