@@ -13,6 +13,7 @@ deployed. The entries up to 2026-10-20 were written here before the trailers.
 
 ## 2026-11-11
 
+- **A typed Query joins.** `join`, `leftJoin`, `rightJoin`, `fullJoin`, `crossJoin`, `joinUsing`, `matched` and `unmatched` make records of a declared type, with one lambda over that type as the condition. A number parameter of a SQLite query names its type, so a comparison with a computed value is right.
 - **Data access has one face.** `Data.open(location, sys, options)` gives a `Data.Db` that starts every read (`db.from<R>()`, a `Query<R>` that answers with `rows`, `first`, `one`, `count`, `sum`, `stream` and `watch`) and holds every write: `db.insert`, `db.save`, `db.update`, `db.remove`, `db.transaction`, `db.sql` and `db.install`. `Query.from<R>()` gives the typed read `Query<R>`, and `db.as(space, principal)` gives a scoped `Db`. `Find`, `Frame`, `Model.find`, the `Store` record functions, `Data.Scoped` and the `Data` read and write functions (`Data.find`, `Data.write`, ...) are removed; the write specs (`Data.insert`, `Data.changing`, `Data.deleting`) stay. The query tree builder moved from `gizmodel/query` to `gizmodel/sql/tree` (`Tree.field`, `Tree.where`, ...) and is for framework code. `@Model.Version` marks the i64 field that `db.save` checks and increments: that is the optimistic lock.
 
 ## 2026-10-20
