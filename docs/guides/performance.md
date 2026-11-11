@@ -56,6 +56,9 @@ so. Each new session first removes the sessions that ended 7 days ago and ends t
 `gc --days N` does it now. While `run` runs, each finished run prints a progress line to standard error
 (`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`); standard output holds the envelope alone.
 
+A host without `giz` records too: start the program there with `GIZLANG_PROFILE=DIR/profile.%p` (and
+`GIZLANG_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
+
 A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
 GIZLANG_WORKERS=4 ./server`. Every Gizlang program reads it, so on `giz` it would fork `giz` itself.
 
@@ -93,10 +96,16 @@ What a run records:
   replay is one record; with `GIZLANG_PROFILE_GPU=kernels`, `Gpu.profiling` is on, and a program that records only when it is off (gizai's
   engine) runs its kernels one by one, each timed (slower: for where the time goes, not for how fast). Each kernel's
   code (PTX, LLVM IR) is kept beside the recording with its registers, spilled bytes, workgroup memory and the
-  workgroups that fit on a unit at once, and each tune keeps every choice's time (`kernels`).
+  workgroups that fit on a unit at once, and each tune keeps every choice's time (`kernels`). The measuring of a
+  kernel's choices and each compilation are the spans `gpu tune` and `gpu compile`: `explain` sums them as the cause
+  `gpu:first-run`, the time a process pays once, which a process that learned the kept choices does not. Its cause
+  `gpu:kernels` names the kernels with the largest share of the GPU's time, each with its TOP/s.
 - **Spans.** Code names its requests and steps with `gizlang/profile` (below). An HTTP server makes a span of each
   request and joins the caller's span from its `traceparent`; an HTTP client sends its running span. GizDB makes a span
   of each statement, and the LLM engine of each prefill and decode step.
+- **Phases.** A worker (`gizlang/worker`) marks each stage a job reports as a phase, and `idle` at its end; `giz ai`
+  marks the stages of its image, video and object commands. `phases S` gives each stage's time, and `--phase
+  generating` restricts every view, the GPU's too.
 - **Processes.** Each process writes its own file with a random instance id; a child names the span that started it,
   so the processes of a run form one graph. Two workers of one program never mix.
 - **Waits.** A thread off the CPU for 10 ms or more: what it waited for and the stack it waited in, an estimate from the
