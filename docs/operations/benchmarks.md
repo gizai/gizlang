@@ -73,6 +73,15 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.giz`. A local res
 :::bench{suite="db/olap"}
 :::
 
+### GizDB: typed records in a program
+
+One million typed records go in through `Db.insertAll` and come back through `Query`, with the engine in the program's
+process, in memory and on disk. Polars and DuckDB do the same work in Python
+([README](https://github.com/gizai/gizlang/blob/main/bench/db/records/README.md)).
+
+:::bench{suite="db/records"}
+:::
+
 ### GizDB: transactions and durability
 
 :::bench{suite="db/pgbench"}
@@ -147,6 +156,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
 | `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/giz bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
+| `db/records` | Polars, DuckDB (Python) | `RECORDS_PYTHON`: a CPython with `polars`, `duckdb` and `numpy` |
 | `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
 | `db/reliability` | — | `GIZDB` (a built server) and `CRASH_DIR` (a folder on a real disk) |
 | `db/kv` | Redis, Valkey | `redis-server`, `valkey-server`, `redis-benchmark` |
