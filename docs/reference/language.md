@@ -1565,7 +1565,7 @@ it runs:
   stays. `say(line)` is a line of no work.
 - The events go to the sink of the World. With none set, it is `terminal`: on a terminal one line that redraws in place
   (a spinner, a bar, the amount, the rate, the time left), drawn by a thread of its own so that it moves while the
-  World computes; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
+  World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
   when it ends. `NO_COLOR` turns the colors off.
 - `to(sink)` sends the events of a World elsewhere: an app gives each to its page (`format(e)` is the event as one
   line). The models of an app (`gizai/studio`) send them to the conversation that waits, as "status" pieces.
@@ -1576,7 +1576,8 @@ it runs:
 - `hub(path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder()` is the shared
   folder `$GIZLANG_CACHE/huggingface`.
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
-  from huggingface.co (with `$HF_TOKEN`). A download of more than 10 MB is a work of `gizlang/progress`.
+  from huggingface.co (with `$HF_TOKEN`). A download of more than 10 MB is a work of `gizlang/progress`,
+  and one that stops keeps its part (`FILE.part`): the next download asks only for the rest.
 
 ### `gizlang/openai`
 
