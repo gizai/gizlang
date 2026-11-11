@@ -563,7 +563,7 @@ function main(): void throws IoError {
     const port = 8080;
     const ended = serveThreads(Task.cores(), (i: i64): i64 throws IoError => {
         const listener = sys.listenShared("0.0.0.0", port);
-        return Http.serve(listener, handlerOf());   // or your sys loop over ready(), accept and wait
+        return Http.serve(listener, handlerOf());   // or your own loop over ready(), accept and wait
     });
     console.log(`${ended} requests`);
 }
