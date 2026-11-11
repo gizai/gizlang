@@ -245,7 +245,6 @@ A program names the parts of its run with `gizlang/profile`. A phase lasts until
 program is not profiled, `phase` costs one test.
 
 ```gizlang
-import {System} from "gizlang/system";
 import {phase} from "gizlang/profile";
 
 export function main(): i64 {

@@ -107,7 +107,6 @@ the two cards side by side.
 `main.giz` puts the brand over the default theme and serves the site:
 
 ```typescript gizlang title="main.giz"
-import {System} from "gizlang/system";
 import * as Web from "gizweb";
 import * as Pages from "gizweb/pages";
 import * as Local from "gizdb/app";

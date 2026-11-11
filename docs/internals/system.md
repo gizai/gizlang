@@ -827,7 +827,6 @@ A program calls JavaScript, TypeScript and Python in its own process through the
 `gizvm` (`vm/main.giz`). The VM runs them ([VM](vm.md)). No other process starts.
 
 ```typescript
-import {System} from "gizlang/system";
 import * as Vm from "gizvm";
 import {Value} from "gizvm";
 
