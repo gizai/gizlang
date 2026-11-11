@@ -49,6 +49,9 @@ void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env);
 void gizlang_inputs_library(const char *path);
 /* The variable NAME as the runtime reads it for its own behavior, noted as `e` like a program's own read. */
 const char *gizlang_inputs_getenv(const char *name);
+/* A clock or a random number this process read (WHAT says which): `n`, once a test. No file holds what it gave, so a
+ * test that read one keeps no pass (tools/cli/test.giz recordedInputs). */
+void gizlang_inputs_unseen(const char *what);
 /* An isolated process gives up the inputs file and the replay log before it confines itself (runtime/isolate.c
  * descriptors): what it reads is its own folder, made by the parent that noted its program, and a log outside cannot
  * be reached after the pivot (a replay stops with 76). Kept, a descriptor closes with the rest and its number goes to

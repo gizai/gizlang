@@ -181,8 +181,15 @@ __attribute__((constructor)) static void inputs_start(void) {
     gizlang_inputs_note('g',-1,exe,(size_t)n);
 }
 /* One write of the whole line, so lines of two threads or processes do not mix (O_APPEND). */
+/* Whether this process noted a clock or a random number since its last test began: one note a test is enough. */
+static int unseen_noted;
+void gizlang_inputs_unseen(const char *what) {
+    if(inputs_fd<0||unseen_noted)return;
+    unseen_noted=1;gizlang_inputs_note('n',-1,what,strlen(what));
+}
 void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
     if(inputs_fd<0)return;
+    if(kind=='t')unseen_noted=0;
     char line[2*4096+40];size_t at=(size_t)snprintf(line,64,"%c %ld ",kind,(long)getpid());
     if(length>4096)length=4096;
     if(strchr("rliwu",kind)&&!(length&&path[0]=='/')){
