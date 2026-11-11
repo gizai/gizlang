@@ -27,8 +27,9 @@ your change needs.
 - **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
-- **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang. When Gizlang lacks something or is slow, fix the
-  language, SDK or compiler with a reproduction rather than working around it.
+- **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang, one-off conversion and analysis scripts too. Do not
+  use Perl, Python or another script language, except for a special purpose such as a comparison with it. When Gizlang
+  lacks something or is slow, fix the language, SDK or compiler with a reproduction rather than working around it.
 
 ## Writing
 
