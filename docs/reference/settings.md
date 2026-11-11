@@ -38,7 +38,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_RUNTIME_STATIC` | Set to 1 to link the runtime statically, so a program runs on a machine without the toolchain; on Linux, the default is shared. | build, test |
 | `GIZLANG_SHARED_CACHE` | Folder of units and executables that other machines built, used when their signature is trusted; unset, there is no shared store. | build, check, run, test, live |
 | `GIZLANG_SIGNING_KEY` | File with a 32-byte Ed25519 seed; the machine signs what it builds for a shared store, and deploy signs with it. | build, check, run, test, live |
-| `GIZLANG_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none, and by default the first line of ~/.config/gizlang/store. | build, check, run, test, live |
+| `GIZLANG_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none. Unset: no store. A machine saves it with giz env -w. | build, check, run, test, live |
 | `GIZLANG_STORE_GB` | Size of the build store in GB, past which the least recently used entries go; by default 150. | build, check, run, test, live |
 | `GIZLANG_STORE_WAIT` | Set to 1 to wait until a compiler is sent to the build store before the command goes on; by default the send runs in the background. | build, check, run, test, live |
 | `GIZLANG_TAILWIND` | Path of a Tailwind executable to run instead of the pinned compiler that the cache fetches. | program |
@@ -227,5 +227,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `GIZPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which giz upgrade runs. | upgrade |
+| `GIZLANG_ENV` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 
 <!-- /structure:settings -->
