@@ -30,6 +30,7 @@
  * caller alone. */
 #include "runtime.h"
 #include "profile.h"
+#include "replay.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -320,7 +321,7 @@ int64_t gizlang_cpus(void) {
     int64_t found = atomic_load_explicit(&cpus_found, memory_order_relaxed);
     if (found) return found;
     int64_t n = gizlang_cpus_allowed();
-    const char *text = getenv("GIZLANG_THREADS");
+    const char *text = gizlang_inputs_getenv("GIZLANG_THREADS"); /* an input of what runs: a pass under one count is not one under another */
     if (text) { char *end; long long wanted = strtoll(text, &end, 10); if (*end == 0 && wanted >= 1 && wanted < n) n = wanted; }
     atomic_store_explicit(&cpus_found, n, memory_order_relaxed);
     return n;

@@ -80,7 +80,7 @@ static int units_folder(char *path) {
 #ifdef _WIN32
     const char *xdg = getenv("LOCALAPPDATA");  /* System.cacheFolder: LOCALAPPDATA/gizlang on Windows */
 #else
-    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *xdg = gizlang_inputs_getenv("XDG_CACHE_HOME");
 #endif
     int n;
     if (cache && *cache) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/functions", cache);

@@ -229,6 +229,11 @@ void gizlang_replay_confined(void) {
     if(gizlang_replay_mode==GIZLANG_REPLAY_REPLAY)diverged("an isolated process cannot read its log");
     if(log_fd>=0){gizlang_replay_mode=GIZLANG_REPLAY_OFF;close(log_fd);log_fd=-1;}
 }
+const char *gizlang_inputs_getenv(const char *name) {
+    const char *value=getenv(name);
+    if(inputs_fd>=0){char seen[512];int n=snprintf(seen,sizeof seen,value?"%s=%.400s":"%s",name,value?value:"");gizlang_inputs_note('e',-1,seen,(size_t)n);}
+    return value;
+}
 void gizlang_inputs_library(const char *path) {
     if(inputs_fd<0)return;
     if(path&&path[0]=='/')gizlang_inputs_note('r',-1,path,strlen(path));else gizlang_inputs_note('x',-1,path?path:"library",path?strlen(path):7);

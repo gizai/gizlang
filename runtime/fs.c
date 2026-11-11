@@ -753,7 +753,7 @@ int32_t gizlang_fs_sub(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t w
 /* A private directory's destructor is the same callback used by World teardown. */
 int32_t gizlang_fs_temporary(Gizlang_Resources *resources,uint64_t world,Gizlang_FSCap *out,char path[GIZLANG_TEMPORARY_PATH]) {
     /* A caller's TMPDIR confines compiler/test scratch to its build area. */
-    *out=0;const char *folder=getenv("TMPDIR");
+    *out=0;const char *folder=gizlang_inputs_getenv("TMPDIR");
 #ifdef _WIN32
     /* The user's temporary folder (TEMP), as an absolute path with a drive. */
     char system_folder[GIZLANG_TEMPORARY_PATH];

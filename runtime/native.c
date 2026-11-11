@@ -57,7 +57,8 @@ int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t addre
     (void)status; (void)ctx;
     char small[256]; char *path = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
     if (!path) return 0;
-    if (length) gizlang_inputs_library(path);
+    /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.giz recordedInputs). */
+    if (length) gizlang_inputs_note('x', -1, path, strlen(path));
     void *library = dlopen(length ? path : NULL, RTLD_NOW | RTLD_LOCAL);
     if (!library) native_failed("the library does not load");
     if (path != small) free(path);
