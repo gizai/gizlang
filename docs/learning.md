@@ -23,7 +23,7 @@ complete the labs. Each step links to the page that owns its subject.
 - Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [GizWeb](guides/web.md), [real-time Todo lab](labs/todo-app.md).
 - Volume 3, GizDB: [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md), [SQL](reference/sql.md), [database internals](internals/database.md).
 - Volume 4, agents and generative systems: [Agents](guides/agent.md), [GizDesk](guides/desk.md), [GizDesk workspace lab](labs/gizdesk.md).
-- Volume 5, machine learning and hardware: [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md), [compute internals](internals/compute.md), [SQL ML](internals/sql-ml.md).
+- Volume 5, machine learning and hardware: [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md), [compute internals](internals/compute.md), [27B model on an RTX 5090 lab](labs/qwen-27b-rtx5090.md), [SQL ML](internals/sql-ml.md).
 - Volume 6, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [storage](internals/storage.md), [localization](internals/localization.md).
 - Volume 7, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](operations/changelog.md).
 
