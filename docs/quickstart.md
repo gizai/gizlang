@@ -23,8 +23,16 @@ The npm package is the `giz` command line of giz.ai and GizStack. It holds no to
   Python program downloads CPython (about 56 MB unpacked).
 - Later commands start at once. Scripts and editors can run `~/.giz/bin/giz` directly, as the VS Code extension does. No administrator account and no other build tools are necessary.
 
-If npm answers `EACCES` (Node from apt installs global packages as root), give npm a folder of your own once:
-`npm config set prefix ~/.local`, with `~/.local/bin` on your PATH, or install Node with [nvm](https://github.com/nvm-sh/nvm).
+Two things go wrong with the Node.js of a Linux distribution (`apt install nodejs npm`):
+
+- **It is too old.** Ubuntu 24.04 has Node.js 18, and `giz` then says that it needs 20.12 or later. Install a current
+  one with [nvm](https://github.com/nvm-sh/nvm): `nvm install --lts`, then `npm install -g @gizai/cli` again.
+- **npm answers `EACCES`**, because it installs global packages as root. With nvm this does not happen. With a system
+  Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
+  on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
+
+Without Node.js, the install script gives the same toolchain (the `giz` and `gizdb` commands of Gizlang, without the
+giz.ai commands of the npm package): `curl -fsSL https://gizstack.com/install | sh`.
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
