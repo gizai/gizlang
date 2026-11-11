@@ -1116,7 +1116,7 @@ Docs: https://www.giz.ai/mcp/`
 // so the list needs no download. No line starts with "  giz ": gizCommand reads those as giz.ai's.
 function gizlangCommands() {
   return GROUPS.map((group) => `  ${group.name}:\n` +
-    group.commands.map((command) => `    ${command.synopsis.padEnd(30)} ${command.summary}`).join('\n')).join('\n')
+    group.commands.map((command) => `    ${command.name.padEnd(13)} ${command.summary}`).join('\n')).join('\n')
 }
 
 // Removes the toolchain's folder and nothing else: a folder without the toolchain's program is refused.
