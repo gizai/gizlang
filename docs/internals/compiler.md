@@ -804,6 +804,8 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
 | `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPath`) | its code, the toolchain, the runtime and GC stress |
+| `outcomes/KIND-KEY.why` | why that run keeps no pass (`refused`): the note that refused it | the same key |
+| `outcomes/made-KEY` | the digest of a suite's runner as built, so an unchanged suite finds its pass before a check or a build (`suiteMade`) | the toolchain, the runtime, the library units' files, the runner's sources and the programs the suite owns |
 | `compilers/`, `tools/` | the compiler and the toolchain programs ([Shared caches](#shared-caches)) | their sources |
 
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
