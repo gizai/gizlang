@@ -802,6 +802,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
 | `thinlto/` | the code that lld made from ThinLTO parts | the LLVM key of each module and its imports |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
+| `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
 | `compilers/`, `tools/` | the compiler and the toolchain programs ([Shared caches](#shared-caches)) | their sources |
 
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
