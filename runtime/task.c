@@ -304,6 +304,7 @@ struct Gizlang_Scheduler {
     _Atomic int64_t joining;
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
     int64_t cpu_waited;  /* cpu_wait_ns of the thread at the last long slice (held) */
+    int64_t cpu_at_ms, cpu_ns; /* the thread's CPU time, read at the first slice of the millisecond cpu_at_ms (begin_slice) */
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
     Gizlang_Task *retired;  /* records to free at the next task call (their result was just moved out) */
     struct Thread *retired_threads;  /* joined thread boxes wait until their result has been moved out, too */
@@ -522,6 +523,12 @@ static int64_t cpu_wait_ns(void) {
     return -1;
 #endif
 }
+/* The nanoseconds of CPU this thread has used. */
+static int64_t cpu_used_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
@@ -539,11 +546,18 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     if (off < 0) off = 0;
     if (off > now - at) off = now - at;
     if (now - at - off < HELD_REPORT_MS) return;
-    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms while other tasks waited: a loop in it must suspend "
-        "(Task.pause, Task.sleep, a receive)\n", over_live(), (long long)self->id, site_of(self), (long long)(now - at - off));
+    /* What the slice was: computing, or blocked in the kernel (a file, a lock, memory). The CPU time is since the
+     * first slice of the millisecond this one began in. */
+    int64_t ran = (cpu_used_ns() - scheduler->cpu_ns) / 1000000;
+    if (ran > now - at - off) ran = now - at - off;
+    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms (%lld ms computing, %lld ms blocked in the kernel) while other tasks waited: a loop in it must suspend "
+        "(Task.pause, Task.sleep, a receive)\n", over_live(), (long long)self->id, site_of(self), (long long)(now - at - off),
+        (long long)ran, (long long)(now - at - off - ran));
 }
 static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {
     atomic_store_explicit(&scheduler->slice_at, now, memory_order_relaxed);
+    /* One read a millisecond at most: a read for each switch would cost more than the switch. */
+    if (now != scheduler->cpu_at_ms) { scheduler->cpu_at_ms = now; scheduler->cpu_ns = cpu_used_ns(); }
     atomic_store_explicit(&scheduler->running, task->id, memory_order_relaxed);
     atomic_store_explicit(&scheduler->running_site, site_of(task), memory_order_relaxed);
 }
