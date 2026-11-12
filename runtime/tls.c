@@ -168,9 +168,10 @@ static Engine *released;
 static pthread_mutex_t engines_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t engines_once = PTHREAD_ONCE_INIT;
 /* The system's roots, read once per process: Gizlang parses them once per World. PEM text, or DER certificates one
- * after another (the Windows ROOT store). macOS has none here: SecTrust decides (darwin_judge). */
-static char *system_roots; static int64_t system_roots_length;
-#if !defined(_WIN32) && !defined(__APPLE__)
+ * after another (the Windows ROOT store). macOS has them only from SSL_CERT_FILE or SSL_CERT_DIR (roots_named); else
+ * SecTrust decides (darwin_judge). */
+static char *system_roots; static int64_t system_roots_length; static int roots_named;
+#ifndef _WIN32
 /* Appends the file at PATH to the roots: how many bytes it added. */
 static int64_t roots_file(const char *path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -211,19 +212,22 @@ static void engines_init(void) {
         system_roots_length += at->cbCertEncoded;
     }
     if (store) CertCloseStore(store, 0);
-#elif !defined(__APPLE__)
-    // SSL_CERT_FILE or SSL_CERT_DIR wins, as with OpenSSL; else the first bundle the distribution has.
+#else
+    // SSL_CERT_FILE or SSL_CERT_DIR wins, as with OpenSSL, on macOS too; else the first bundle the distribution has,
+    // and on macOS the system's own judgment.
     const char *file = getenv("SSL_CERT_FILE"), *folder = getenv("SSL_CERT_DIR");
     if (file || folder) {
         if (file) roots_file(file);
         if (folder) roots_folder(folder);
-        return;
+        roots_named = 1; return;
     }
+#ifndef __APPLE__
     static const char *const bundles[] = {
         "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
         "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem",
     };
     for (size_t at = 0; at < sizeof bundles / sizeof bundles[0] && !roots_file(bundles[at]); at++) {}
+#endif
 #endif
 }
 static int64_t engine_flush(int32_t *status, Gizlang_Context *context, Engine *engine, int64_t handle) {
@@ -446,8 +450,9 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     engine->unchecked = unchecked;
     int64_t judged = unchecked;
 #ifdef __APPLE__
-    // Without an authority, SecTrust judges the server once the handshake is done; the engine checks all but its chain.
-    engine->native = authority_length == 0; judged = unchecked || engine->native;
+    // Without an authority or named roots, SecTrust judges the server once the handshake is done; the engine checks all
+    // but its chain.
+    engine->native = authority_length == 0 && !roots_named; judged = unchecked || engine->native;
     memcpy(engine->host, (const void *)(uintptr_t)host_address, (size_t)host_length); engine->host[host_length] = 0;
 #endif
     engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,

@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <limits.h>
 #endif
 #include <stdio.h>
 #include <stdbool.h>
@@ -38,6 +39,7 @@
 #elif defined(__APPLE__)
 #include <sys/xattr.h>
 #include <sys/socket.h>
+#include <sys/mount.h>
 #endif
 #if defined(__APPLE__)
 #define XATTR_OPTIONS ,0,0
@@ -296,9 +298,177 @@ int32_t gizlang_fs_set_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,
 /* A watch on a folder's entries: an inotify descriptor with a watch on the folder (opened without following links,
  * then named by its /proc/self/fd link, so the watch stays inside the grant). INTO, when not -1, is an inotify
  * descriptor the watch is added to (its number goes to WD); else a new descriptor goes to FD. */
+#if defined(__APPLE__)
+#include <sys/event.h>
+#include <pthread.h>
+/* macOS has no inotify. A watch is a thread that waits in kqueue on each folder it watches and on each file in them,
+ * and writes Linux's struct inotify_event records into a socket whose other end is the watch's descriptor
+ * (sdk/core/system.giz Watch.events). A folder's change (NOTE_WRITE) lists it again against the last listing, both
+ * sorted by name: an entry gone is a delete, a new one a create (a new file also CLOSE_WRITE: its bytes came before its
+ * watch), so a move is a delete and a create. A file written is MODIFY and CLOSE_WRITE. The thread ends when every copy
+ * of the other end is closed. A watch is found by that end's inode: the stream holds a duplicate of it. */
+enum { WATCH_FOLDERS = 256, WATCH_FILES = 4096 };
+enum { IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CREATE = 256, IN_DELETE = 512, IN_DELETE_SELF = 1024,
+       IN_MOVE_SELF = 2048, IN_IGNORED = 32768, IN_ISDIR = 0x40000000 };
+typedef struct { char *name; ino_t inode; int fd; bool folder; } WatchedEntry;
+typedef struct { int fd; WatchedEntry *entries; int count; } WatchedFolder;
+typedef struct DarwinWatch {
+    int queue, out, files; dev_t device; ino_t inode; pthread_mutex_t lock; int used;
+    WatchedFolder folders[WATCH_FOLDERS]; struct DarwinWatch *next;
+} DarwinWatch;
+static DarwinWatch *darwin_watches; static pthread_mutex_t darwin_watches_lock=PTHREAD_MUTEX_INITIALIZER;
+/* One event of folder WD (its index + 1), with NAME (NULL: the folder itself). The write waits for room: a record cut
+ * short would misframe every one after it. */
+static void watch_event(DarwinWatch *w,int wd,uint32_t mask,const char *name){
+    size_t length=name?strlen(name):0,padded=length?(length+4)&~(size_t)3:0;
+    uint8_t record[16+260];int32_t head[4]={wd,(int32_t)mask,0,(int32_t)padded};
+    memcpy(record,head,16);memset(record+16,0,padded);memcpy(record+16,name?name:"",length);
+    if(write(w->out,record,16+padded)<0){}
+}
+static int entry_order(const void *a,const void *b){return strcmp(((const WatchedEntry *)a)->name,((const WatchedEntry *)b)->name);}
+/* FOLDER's entries now, sorted by name, or -1. */
+static int watch_list(int folder,WatchedEntry **out){
+    *out=NULL;int fd=openat(folder,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);if(fd<0)return -1;
+    DIR *d=fdopendir(fd);if(!d){close(fd);return -1;}
+    int count=0,room=0;WatchedEntry *list=NULL;struct dirent *e;
+    while((e=readdir(d))){
+        if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+        if(count==room){room=room?room*2:32;WatchedEntry *grown=realloc(list,(size_t)room*sizeof *list);if(!grown)break;list=grown;}
+        list[count]=(WatchedEntry){strdup(e->d_name),e->d_ino,-1,e->d_type==DT_DIR};
+        if(list[count].name)count++;
+    }
+    closedir(d);if(count)qsort(list,(size_t)count,sizeof *list,entry_order);*out=list;return count;
+}
+/* A file of folder WD watched for its writes, while the watch holds fewer than WATCH_FILES. */
+static void watch_file(DarwinWatch *w,int wd,WatchedEntry *e){
+    if(e->folder||w->files>=WATCH_FILES)return;
+    int fd=openat(w->folders[wd-1].fd,e->name,O_EVTONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return;
+    struct kevent change;EV_SET(&change,fd,EVFILT_VNODE,EV_ADD|EV_CLEAR,NOTE_WRITE|NOTE_EXTEND|NOTE_ATTRIB,0,(void *)(intptr_t)-wd);
+    if(kevent(w->queue,&change,1,NULL,0,NULL)<0){close(fd);return;}
+    e->fd=fd;w->files++;
+}
+static void watch_forget(DarwinWatch *w,WatchedEntry *e){if(e->fd>=0){close(e->fd);w->files--;}free(e->name);}
+static void watch_refresh(DarwinWatch *w,int wd){
+    WatchedFolder *f=&w->folders[wd-1];WatchedEntry *now=NULL;int count=watch_list(f->fd,&now);if(count<0)return;
+    int i=0,k=0;
+    while(i<f->count||k<count){
+        int order=i==f->count?1:k==count?-1:strcmp(f->entries[i].name,now[k].name);
+        if(order==0&&f->entries[i].inode==now[k].inode){now[k].fd=f->entries[i].fd;f->entries[i].fd=-1;free(f->entries[i].name);i++;k++;continue;}
+        if(order<=0){watch_event(w,wd,IN_DELETE|(f->entries[i].folder?IN_ISDIR:0),f->entries[i].name);watch_forget(w,&f->entries[i]);i++;}
+        if(order>=0){
+            watch_event(w,wd,IN_CREATE|(now[k].folder?IN_ISDIR:0),now[k].name);
+            if(!now[k].folder)watch_event(w,wd,IN_CLOSE_WRITE,now[k].name);
+            watch_file(w,wd,&now[k]);k++;
+        }
+    }
+    free(f->entries);f->entries=now;f->count=count;
+}
+static void watch_close_folder(DarwinWatch *w,int wd){
+    WatchedFolder *f=&w->folders[wd-1];
+    for(int i=0;i<f->count;i++)watch_forget(w,&f->entries[i]);
+    free(f->entries);f->entries=NULL;f->count=0;if(f->fd>=0)close(f->fd);f->fd=-1;
+}
+static void *watch_run(void *argument){
+    DarwinWatch *w=argument;struct kevent got[64];bool open=true;
+    while(open){
+        int n=kevent(w->queue,NULL,0,got,64,NULL);if(n<0){if(errno==EINTR)continue;break;}
+        pthread_mutex_lock(&w->lock);
+        for(int i=0;i<n;i++){
+            if(got[i].filter==EVFILT_READ){if(got[i].flags&EV_EOF)open=false;continue;}
+            intptr_t tag=(intptr_t)got[i].udata;int wd=(int)(tag>0?tag:-tag);
+            if(wd<1||wd>w->used||w->folders[wd-1].fd<0)continue;
+            WatchedFolder *f=&w->folders[wd-1];uint32_t notes=got[i].fflags;
+            if(tag<0){
+                for(int k=0;k<f->count;k++)if(f->entries[k].fd==(int)got[i].ident){
+                    if(notes&(NOTE_WRITE|NOTE_EXTEND))watch_event(w,wd,IN_MODIFY|IN_CLOSE_WRITE,f->entries[k].name);
+                    if(notes&NOTE_ATTRIB)watch_event(w,wd,IN_ATTRIB,f->entries[k].name);
+                    break;
+                }
+                continue;
+            }
+            if(notes&(NOTE_DELETE|NOTE_REVOKE)){
+                watch_event(w,wd,IN_DELETE_SELF,NULL);watch_event(w,wd,IN_IGNORED,NULL);watch_close_folder(w,wd);continue;
+            }
+            if(notes&NOTE_RENAME)watch_event(w,wd,IN_MOVE_SELF,NULL);
+            if(notes&NOTE_WRITE)watch_refresh(w,wd);
+            if(notes&NOTE_ATTRIB)watch_event(w,wd,IN_ATTRIB,NULL);
+        }
+        pthread_mutex_unlock(&w->lock);
+    }
+    pthread_mutex_lock(&darwin_watches_lock);
+    for(DarwinWatch **at=&darwin_watches;*at;at=&(*at)->next)if(*at==w){*at=w->next;break;}
+    pthread_mutex_unlock(&darwin_watches_lock);
+    for(int wd=1;wd<=w->used;wd++)watch_close_folder(w,wd);
+    close(w->queue);close(w->out);pthread_mutex_destroy(&w->lock);free(w);
+    return NULL;
+}
+/* FOLDER (taken) as the next folder of W: its number, or a negative errno. */
+static int watch_folder(DarwinWatch *w,int folder){
+    pthread_mutex_lock(&w->lock);
+    struct stat seen;int wd=-ENOSPC;
+    if(fstat(folder,&seen)<0)wd=-errno;
+    for(int k=1;wd==-ENOSPC&&k<=w->used;k++){
+        struct stat other;if(w->folders[k-1].fd>=0&&!fstat(w->folders[k-1].fd,&other)&&other.st_ino==seen.st_ino&&other.st_dev==seen.st_dev)wd=k;
+    }
+    if(wd>0){close(folder);pthread_mutex_unlock(&w->lock);return wd;}
+    if(wd==-ENOSPC&&w->used<WATCH_FOLDERS){
+        wd=++w->used;w->folders[wd-1]=(WatchedFolder){folder,NULL,0};
+        struct kevent change;EV_SET(&change,folder,EVFILT_VNODE,EV_ADD|EV_CLEAR,NOTE_WRITE|NOTE_DELETE|NOTE_RENAME|NOTE_REVOKE|NOTE_ATTRIB,0,(void *)(intptr_t)wd);
+        if(kevent(w->queue,&change,1,NULL,0,NULL)<0){wd=-errno;w->used--;}
+        else{
+            int count=watch_list(folder,&w->folders[wd-1].entries);w->folders[wd-1].count=count<0?0:count;
+            for(int i=0;i<w->folders[wd-1].count;i++)watch_file(w,wd,&w->folders[wd-1].entries[i]);
+        }
+    }
+    if(wd<0)close(folder);
+    pthread_mutex_unlock(&w->lock);return wd;
+}
+/* A new watch of FOLDER (taken): the descriptor its events are read from, or a negative errno. */
+static int watch_open(int folder){
+    DarwinWatch *w=calloc(1,sizeof *w);int ends[2];if(!w){close(folder);return -ENOMEM;}
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,ends)<0){int error=-errno;free(w);close(folder);return error;}
+    w->queue=kqueue();w->out=ends[0];pthread_mutex_init(&w->lock,NULL);
+    struct stat end;struct kevent change;EV_SET(&change,ends[0],EVFILT_READ,EV_ADD,0,0,NULL);
+    int error=w->queue<0||fstat(ends[1],&end)||kevent(w->queue,&change,1,NULL,0,NULL)<0?-errno:0;
+    for(int i=0;i<2&&!error;i++)if(fcntl(ends[i],F_SETFD,FD_CLOEXEC)<0)error=-errno;
+    /* Room for a burst of events while the reader adds a folder (watch_add waits for the lock a full write holds). */
+    int on=1,room=1<<20;if(!error&&setsockopt(ends[0],SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on)<0)error=-errno;
+    if(!error)setsockopt(ends[0],SOL_SOCKET,SO_SNDBUF,&room,sizeof room);
+    if(!error){w->device=end.st_dev;w->inode=end.st_ino;int wd=watch_folder(w,folder);folder=-1;if(wd<0)error=wd;}
+    pthread_t thread;
+    if(!error){
+        pthread_mutex_lock(&darwin_watches_lock);w->next=darwin_watches;darwin_watches=w;pthread_mutex_unlock(&darwin_watches_lock);
+        if(pthread_create(&thread,NULL,watch_run,w)){close(ends[1]);return -EAGAIN;}  /* the thread's EOF ends it */
+        pthread_detach(thread);return ends[1];
+    }
+    if(folder>=0)close(folder);
+    for(int wd=1;wd<=w->used;wd++)watch_close_folder(w,wd);
+    if(w->queue>=0)close(w->queue);close(ends[0]);close(ends[1]);pthread_mutex_destroy(&w->lock);free(w);return error;
+}
+/* FOLDER (taken) added to the watch whose descriptor INTO is a copy of: its number, or a negative errno. */
+static int watch_add(int into,int folder){
+    struct stat end;if(fstat(into,&end)<0){int error=-errno;close(folder);return error;}
+    pthread_mutex_lock(&darwin_watches_lock);DarwinWatch *w=darwin_watches;
+    while(w&&!(w->inode==end.st_ino&&w->device==end.st_dev))w=w->next;
+    int wd=w?watch_folder(w,folder):-EINVAL;if(!w)close(folder);
+    pthread_mutex_unlock(&darwin_watches_lock);return wd;
+}
+#endif
 typedef struct {PathWork path;bool root;int fd;int into;int wd;} WatchWork;
 static int32_t watch_entry(int root,void *state){
-#if defined(__linux__)
+#if defined(__APPLE__)
+    WatchWork *work=state;int target=-1;
+    if(work->root)target=openat(root,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    else{
+        char *name=NULL;int parent=open_parent(root,work->path.path,&name);if(parent<0)return parent;
+        target=openat(parent,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);int error=target<0?-errno:0;close(parent);
+        if(error)return error;
+    }
+    if(target<0)return -errno;
+    if(work->into>=0){int wd=watch_add(work->into,target);if(wd<0)return wd;work->wd=wd;return 0;}
+    int fd=watch_open(target);if(fd<0)return fd;
+    work->fd=fd;return 0;
+#elif defined(__linux__)
     WatchWork *work=state;int target=-1;
     if(work->root)target=fcntl(root,F_DUPFD_CLOEXEC,0);
     else{
@@ -796,6 +966,8 @@ int32_t gizlang_fs_temporary(Gizlang_Resources *resources,uint64_t world,Gizlang
     if(length<3||folder[1]!=':'||length+sizeof("/gizlang-XXXXXX")>GIZLANG_TEMPORARY_PATH)return GIZLANG_FS_PATH;
 #else
     if(!folder||!*folder)folder="/tmp";
+    /* The folder without links: a grant's paths follow none (open_parent), and macOS's is below the link /var. */
+    char resolved[PATH_MAX];if(realpath(folder,resolved))folder=resolved;
     size_t length=strlen(folder);while(length>1&&folder[length-1]=='/')length--;
     if(folder[0]!='/'||length+sizeof("/gizlang-XXXXXX")>GIZLANG_TEMPORARY_PATH)return GIZLANG_FS_PATH;
 #endif
@@ -838,6 +1010,11 @@ int32_t gizlang_fs_stage(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t
  * (compiler/checker.giz runtimeSymbol). */
 int32_t giz_posix_errno(void) { return errno; }
 void giz_posix_clear_errno(void) { errno = 0; }
+#if defined(__APPLE__)
+/* glibc's name of errno's address, as win32.c gives it on Windows: an SDK object that a macOS program carries but does
+ * not run (the Wayland client of gizlang/window) names it in the Linux branch of runtime/os.giz errorNumber. */
+int *__errno_location(void) { return __error(); }
+#endif
 #if defined(__APPLE__) || defined(_WIN32)
 static void posix_put32(uint8_t *out, int at, uint32_t value) { memcpy(out + at, &value, 4); }
 static void posix_put64(uint8_t *out, int at, uint64_t value) { memcpy(out + at, &value, 8); }
@@ -894,6 +1071,30 @@ int32_t giz_posix_stat_fd(int32_t fd, uint8_t *out) {
 #else
     (void)fd; (void)out; errno = ENOSYS; return -1;
 #endif
+}
+/* statfs(2) of PATH into OUT (120 bytes) as Linux's struct: type, bsize, blocks, bfree, bavail, files and ffree first,
+ * 64-bit words (sdk/sys/system.giz statFileSystem). macOS's struct is another layout of 2,168 bytes: read into OUT, its
+ * mount paths wrote past it, over the heap. */
+int32_t giz_posix_statfs(const char *path, uint8_t *out) {
+#if defined(__linux__)
+    return (int32_t)syscall(SYS_statfs, path, out);
+#elif defined(__APPLE__)
+    struct statfs fs;
+    if (statfs(path, &fs) < 0) return -1;
+    uint64_t words[7] = {fs.f_type, fs.f_bsize, fs.f_blocks, fs.f_bfree, fs.f_bavail, fs.f_files, fs.f_ffree};
+    memcpy(out, words, sizeof words); return 0;
+#elif defined(_WIN32)
+    return statfs(path, out);
+#else
+    (void)path; (void)out; errno = ENOSYS; return -1;
+#endif
+}
+/* The next entry of folder DIR: its name, with its d_type in KIND[0]; NULL at the end or on a failure (errno). The
+ * SDK reads no struct dirent by offset: macOS's d_type and d_name sit 2 bytes later than Linux's. */
+const char *giz_posix_readdir(DIR *dir, uint8_t *kind) {
+    struct dirent *entry = readdir(dir);
+    if (!entry) return NULL;
+    kind[0] = entry->d_type; return entry->d_name;
 }
 /* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's and Windows' differ. Windows
  * (win32.h) has no terminal, close-on-exec (no descriptor is inherited) or synchronous-write flags. */

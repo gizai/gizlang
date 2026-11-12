@@ -13,6 +13,10 @@ typedef int64_t (*Gizlang_Entry)(int32_t *status,Gizlang_Context *context);
 typedef struct { Gizlang_Services *services; Gizlang_WorldServices *world; Gizlang_Scheduler *scheduler; int exit_on_fault; } Gizlang_Process;
 typedef struct { const char *name; uint64_t fingerprint; Gizlang_Entry run; } Gizlang_Test;
 
+/* The platform's number of the language's signal ID (Linux's numbers, sdk/core/system.giz HUP..WINCH), -1 for none;
+ * and the language's id of the platform's signal (a child's that ended it). macOS's differ (USR1 is 30, 10 is BUS). */
+int gizlang_signal_platform(int64_t id);
+int64_t gizlang_signal_id(int platform);
 /* gizlang_cpus_allowed (runtime.h), lowered by GIZLANG_THREADS (parallel.c). */
 int64_t gizlang_cpus(void);
 /* RUN(ARGUMENT) on a thread of the one OS thread pool (parallel.c); RUN returns nonzero when that thread must exit. */
