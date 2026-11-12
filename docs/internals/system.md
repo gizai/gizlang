@@ -88,7 +88,8 @@ function main(): void {
   handles still give fault 14.
 - `reply<T, E>()` is one answer from another task, which may fail. The worker calls `r.answer(() => work())` or
   `r.fail(e)`, as `respond` does. The caller's `r.wait(ms)` gives the value, throws the failure, or gives none after
-  `ms`. `using r = reply<T, E>()` disposes it, so a late answer is dropped.
+  `ms`. `using r = reply<T, E>()` disposes it, so a late answer is dropped. `crossingReply` takes the answer of a
+  task of another thread.
 - Two types carry a value or a failure between tasks, each with one job. A `Promise<T, E>` is the outcome of a
   task's own body (`async`, `await`). A `Reply<T, E>` is the outcome that one task settles for another (a worker for
   its caller).
