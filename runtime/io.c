@@ -1401,7 +1401,12 @@ struct Gizlang_ChildProcess {
     uint64_t started;           /* uv_hrtime (CLOCK_MONOTONIC) at spawn, for the profile's child record */
     uint64_t profile_id,profile_parent,profile_task;  /* its id in the profile, and the span and task that started it */
     char program[160];          /* its base name and the base names of its last three arguments (the input and output) */
+    char *places;               /* Windows: a confined child's GIZLANG_CONFINE_READ, whose labels a kill leaves behind */
+    int killed;                 /* gizlang_io_process_kill was called */
 };
+#ifdef _WIN32
+int gizlang_confine_release(const char *places);  /* isolate.c */
+#endif
 /* The profile's name of a child: PROGRAM's base name, its first argument when there are more than four (a command's
  * verb: `giz build main.giz -o app` was `giz main.giz -o app`), and the base names of its last three ARGS, as `clang
  * unit-e67.ll -o x.o.tmp`, so a long compile names its unit. */
@@ -1417,13 +1422,17 @@ static void process_closed(uv_handle_t *handle) {
     Gizlang_ChildProcess *process=handle->data;
     process->runtime->pending--;process->runtime->handles--;
     if(process->callback)process->callback(process->user,process->result);
-    free(process);
+    free(process->places);free(process);
 }
 static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     Gizlang_ChildProcess *process=handle->data;
     gizlang_profile_child(handle->pid,process->program,process->started,process->profile_id,process->profile_parent,
         process->profile_task,signal?-(int64_t)signal:code);
     process->result=(Gizlang_IOResult){signal,0,code,process->world};
+#ifdef _WIN32
+    /* A killed confined child could not take its Low labels away (isolate.c confined_low): this process does. */
+    if(process->killed&&process->places)(void)gizlang_confine_release(process->places);
+#endif
     uv_close((uv_handle_t *)handle,process_closed);
 }
 /* Set by a Gizlang main (process.c exec_child): its children start through it and die with it. A library in another
@@ -1464,12 +1473,15 @@ static int self_executable(char self[PATH_MAX]) {
     return access(self,X_OK)==0;
 }
 #endif
-/* Whether ENV (none: this process's) asks for a confined child (GIZLANG_CONFINE_READ or GIZLANG_CONFINE_WRITE, isolate.c). */
-static int confined_env(char **env){
-    extern char **environ;
-    for(char **entry=env?env:environ;entry&&*entry;entry++)
-        if(!strncmp(*entry,"GIZLANG_CONFINE_READ=",21)||!strncmp(*entry,"GIZLANG_CONFINE_WRITE=",22))return 1;
-    return 0;
+/* Whether ENV (none: this process's) asks for a confined child (GIZLANG_CONFINE_READ or GIZLANG_CONFINE_WRITE,
+ * isolate.c), with its GIZLANG_CONFINE_READ in *READS (none: NULL). */
+static int confined_env(char **env,const char **reads){
+    extern char **environ;int confined=0;*reads=NULL;
+    for(char **entry=env?env:environ;entry&&*entry;entry++){
+        if(!strncmp(*entry,"GIZLANG_CONFINE_READ=",21)){confined=1;*reads=*entry+21;}
+        else if(!strncmp(*entry,"GIZLANG_CONFINE_WRITE=",22))confined=1;
+    }
+    return confined;
 }
 #ifdef _WIN32
 /* Node runs a shell command as `cmd.exe /d /s /c "COMMAND"` with windowsVerbatimArguments: those quotes are cmd's,
@@ -1539,7 +1551,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     char **wrapped=NULL;
     /* A confined child starts as this executable, which confines itself and then becomes or starts PROGRAM (isolate.c):
      * it never starts unconfined. */
-    const int confine=confined_env(options.env);
+    const char *reads=NULL;const int confine=confined_env(options.env,&reads);(void)reads;
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
     if(confine&&(detached||!args||!args[0]||!self_executable(self))){free(traced);free(process);return UV_EPERM;}
@@ -1561,6 +1573,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
         wrapped[0]=self;wrapped[1]="gizlang:confined-child";wrapped[2]=(char *)program;
         memcpy(wrapped+3,args+1,(count-1)*sizeof(char *));
         options.file=self;options.args=wrapped;
+        if(reads&&*reads&&!(process->places=_strdup(reads))){free(wrapped);free(traced);free(process);return UV_ENOMEM;}
     }
 #endif
     error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);free(traced);
@@ -1574,5 +1587,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
 }
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *process,int signal) {
     int error=process?owner(process->runtime):GIZLANG_IO_ARGUMENT;
-    return error?error:uv_process_kill(&process->handle,signal);
+    if(error)return error;
+    process->killed=1;
+    return uv_process_kill(&process->handle,signal);
 }

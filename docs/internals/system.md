@@ -738,26 +738,37 @@ The implementation is `runtime/isolate.c`.
 
 ### Confinement
 
-A child that runs untrusted content but needs the network, such as a browser's renderer
-(`browser/renderer.giz`) or an agent's command ([Agent isolation](agent-isolation.md)), is
-started with these variables. A child that a Gizlang program starts, whatever its program, starts
-as the runtime's own executable first (`runtime/io.c`): that step confines itself, then becomes
-the program (Linux, macOS) or starts it (Windows), so the child never runs unconfined. A Gizlang
-program started with them by another program confines itself before any of its code runs, while
-it has one thread. The variables are removed, so what the child starts is confined the same way
-but not told so.
+`confined: Confinement(reads, writes, network)` confines a child that runs untrusted content but
+needs the network, such as a browser's renderer (`browser/renderer.giz`) or an agent's command
+([Agent isolation](agent-isolation.md)). It works for every program, not only a Gizlang one.
 
-| Variable | Meaning |
+```giz
+let o = spawnOptions();
+o.cwd = work;
+o.confined = { reads: ["/"], writes: [work, "/tmp"], network: false };
+const ran = sys.ranBounded("/bin/sh", ["-lc", "make"], o, undefined, { milliseconds: 60000, outputBytes: 1048576 });
+```
+
+| Field | Meaning |
 | --- | --- |
-| `GIZLANG_CONFINE_READ` | Paths that the child may read and execute (Linux). On Windows, the folders whose Low label is taken away before and after the child, so that only the write paths are labeled while it runs. Separated by `:`, by `;` on Windows. |
-| `GIZLANG_CONFINE_WRITE` | Paths that the child may also write, make, remove and control. |
-| `GIZLANG_CONFINE_NETWORK=0` | The child reaches no network. |
+| `reads` | Paths that the child may read and execute (Linux). On macOS and Windows every file is read; on Windows these are the folders whose Low label is taken away before and after the child, so that only `writes` are labeled while it runs. |
+| `writes` | Paths that the child may also write, make, remove and control. On Windows `%LOCALAPPDATA%\Temp\Low` is added and named by `TEMP` and `TMP`, as a Low process writes no other temporary folder. |
+| `network` | False: the child reaches no network. |
+
+`System.spawn` passes them as the internal variables `GIZLANG_CONFINE_READ`, `_WRITE` and
+`_NETWORK` ([settings](../reference/settings.md)), which it takes out of `environment`. The child
+starts as the runtime's own executable first (`runtime/io.c`): that step confines itself, then
+becomes the program (Linux, macOS) or starts it (Windows), so the child never runs unconfined. A
+child that cannot start that way is refused (`EPERM`). A Gizlang program started with the
+variables by another program confines itself before any of its code runs, while it has one
+thread. The variables are removed, so what the child starts is confined the same way but not told
+so.
 
 | System | Files | Network off | Other rules |
 | --- | --- | --- | --- |
 | Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock, and GizOS, leave files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
 | macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. Reads are not limited. | The profile refuses IP connections in and out. | |
-| Windows | The child starts again (or starts the command) at Low integrity, in a job that ends with its first step, and ends with its status. The read folders lose their Low label; each write folder is labeled Low, inherited below it; after the child the read folders lose it again. So a Low process writes only in the write folders. Reads are not limited. | Not available: the network stays. | A child stopped in the middle leaves its labels until the next confined child in those folders (the Desk starts one at once). Two commands at once in one folder: the first to end takes the label away from the other, which then cannot write there (it fails safe). |
+| Windows | The child starts again (or starts the command) at Low integrity, in a job that ends with its first step, and ends with its status. The read folders lose their Low label; each write folder is labeled Low, inherited below it; after the child the read folders lose it again. So a Low process writes only in the write folders. Reads are not limited. | Not available: the network stays. | When the parent kills the child, the parent takes the labels away (`runtime/io.c`). Two commands at once in one folder: the first to end takes the label away from the other, which then cannot write there (it fails safe). |
 
 If the child cannot be confined it exits with 71 without running; if the command does not
 start, with 127. A browser's renderer reads the system's folders, its program's folder, the
