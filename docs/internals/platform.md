@@ -17,7 +17,7 @@ Gizlang provides a vertically integrated native software stack where language se
 | Layer | Canonical Package | Responsibility | Primary Internal Reference |
 | --- | --- | --- | --- |
 | Language & Compiler | `compiler`, `compiler-driver` | Lexing, parsing, ownership/effect checking, LLVM IR emission, and sub-100ms live incremental rebuilds | [Compiler internals](compiler.md) |
-| Runtime & OS | `runtime`, `sdk` | Generational precise heap, task scheduler, `io_uring`/libuv I/O, freestanding C library, and Linux namespace/Landlock isolation | [Runtime](runtime.md), [Memory](memory.md), [System](system.md) |
+| Runtime & OS | `runtime`, `sdk` | Generational precise heap, task scheduler, `io_uring`/libuv I/O, freestanding C library, and per-process isolation and confinement | [Runtime](runtime.md), [Memory](memory.md), [System](system.md) |
 | Hardware & Compute | `hw`, `ai` | CPU/cache topology, CUDA/Vulkan/Metal GPU kernels, tensor autograd, LLM/diffusion inference, and classical ML | [Compute internals](compute.md), [Hardware guide](../guides/hardware.md) |
 | Storage Engine | `fs` | Raft-replicated storage ranges, Reed-Solomon erasure coding, content-addressed blobs, S3 gateway, and FUSE/ublk mounts | [Storage internals](storage.md) |
 | Data & Query Engine | `model`, `db`, `db-ml` | Typed relational/document/KV/vector engine, PostgreSQL wire protocol, HNSW vector search, and in-database ML (`pgml`) | [Database internals](database.md), [SQL ML](sql-ml.md) |

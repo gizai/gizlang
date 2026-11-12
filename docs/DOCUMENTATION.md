@@ -42,6 +42,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Agents and GizDesk | [`guides/agent.md`](guides/agent.md), [`guides/desk.md`](guides/desk.md) | `learning.md` labs |
 | Platform concepts and repository structure | [`internals/platform.md`](internals/platform.md), [`internals/repository.md`](internals/repository.md) | [`internals/tools.md`](internals/tools.md) |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
+| Agent isolation: places, scopes, access levels, approvals, confined commands | [`internals/agent-isolation.md`](internals/agent-isolation.md) | [`internals/system.md`](internals/system.md#confinement), [`guides/desk.md`](guides/desk.md), `desk/README.md` |
 | Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.giz`) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |
 | Data safety guarantees | [`operations/data-safety.md`](operations/data-safety.md) | `tests/db/replication`, `tests/db/faults` |
