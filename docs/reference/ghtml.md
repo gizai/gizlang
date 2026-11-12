@@ -322,7 +322,7 @@ and comes before `listen`:
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
 | `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizweb/admin`) |
 | `.signIn(Pages.People(…))` | Many people, signed in by gizweb Auth (§5); `app.account(email, name, password)` makes the owner's account |
-| `.actions(list)` | The app's own actions (`Model.action`), beside the five tools of each table |
+| `.actions(made)` | The app's own actions (`Model.action`), beside the five tools of each table; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
@@ -331,7 +331,7 @@ and comes before `listen`:
 `Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 
 `listen` calls the rows of `.mount`, `.person` and `.actions` on each of its threads, so they hold no state of the
-caller's thread. A server that hosts the app in its own one thread uses `app.hosting()`: its `.mount` and `.person` may
+caller's thread. A server that hosts the app in its own one thread uses `app.hosting()`: its `.mount`, `.person` and `.actionsIn` may
 hold that thread's state (a Ref, the server's records), and `.hosted()` gives the `answer`, `uploads` and `shell` to
 serve.
 
