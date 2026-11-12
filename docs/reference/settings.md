@@ -82,8 +82,8 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
+| `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there (gdb --args PROGRAM, run, bt). | program |
 | `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles; an edited copy there runs in its place. In a profiled run, the default is kernels beside the recording. | program |
-| `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there with the stack as it was (`gdb --args PROGRAM`, `run`, `bt`); without one the system ends the program and can write a core. | program |
 | `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `GIZLANG_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program |
