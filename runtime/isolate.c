@@ -85,10 +85,11 @@ static const long refused[] = {
 };
 
 /* TENANT adds the rules of an isolated tenant: sockets other than unix and IPv4, and new machine code, are refused. A
- * confined process (gizlang_confine_if_asked) keeps both: a renderer reaches the network and may compile code. */
-static int filter(int tenant) {
+ * confined process (gizlang_confine_if_asked) keeps both: a renderer reaches the network and may compile code. OFFLINE
+ * (a confined process asked for no network) refuses IPv4 and IPv6 sockets. */
+static int filter(int tenant, int offline) {
 #ifndef ISOLATE_ARCH
-    (void)tenant;
+    (void)tenant; (void)offline;
     return -1;
 #else
     enum { COUNT = sizeof(refused) / sizeof(refused[0]) };
@@ -108,6 +109,15 @@ static int filter(int tenant) {
     for (int i = 0; i < COUNT; i++) {
         program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)refused[i], 0, 1);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    }
+    if (offline && !tenant) {
+        /* socket(AF_INET or AF_INET6, ...) fails with EACCES; every other family, and every other call, goes on. */
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 5);
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0);
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0);
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA));
     }
     /* Only pathname unix sockets can add a capability after confinement.
      * Handed TCP listeners and their accepted sockets need no socket call. IPv4
@@ -267,7 +277,7 @@ static int confine(const char *code, int input, int output) {
     struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
     struct __user_cap_data_struct none[2] = {{0}};
     if (syscall(SYS_capset, &header, none)) return -1;
-    if (filter(1)) return -1;
+    if (filter(1, 0)) return -1;
     return separate();
 }
 #endif
@@ -290,17 +300,27 @@ void gizlang_isolate_if_asked(const char *code, int input, int output) {
     exit(71);
 }
 
-/* A confined process: a program that runs untrusted content but keeps the network, such as a browser's renderer. It
- * is started with GIZLANG_CONFINE_READ and GIZLANG_CONFINE_WRITE, each a list of paths separated by ':', and confines
- * itself while it still has one thread, since Landlock binds only the calling thread and the threads it makes later:
+/* A confined process: a program that runs untrusted content, such as a browser's renderer or the commands an agent
+ * runs for a person. It is started with GIZLANG_CONFINE_READ and GIZLANG_CONFINE_WRITE, each a list of paths separated
+ * by ':' (';' on Windows), and GIZLANG_CONFINE_NETWORK=0 when it may not reach the network, and confines itself before
+ * any of its code runs; what it starts is confined the same way:
  *
- * - files (Landlock, where the kernel has it): only below the READ paths, read and executed, and below the WRITE paths,
- *   also written, made, removed and controlled (ioctl). Nothing else, such as the user's home, is reached. A path that
- *   does not exist is skipped. A kernel without Landlock (before Linux 5.13, and GizOS) leaves files as they were;
- * - no_new_privs, and the seccomp filter of an isolated tenant without its socket and machine-code rules: no tracing
- *   or reading another process, no namespaces or mounts, no bpf, perf, userfaultfd, keyrings or io_uring.
+ * - Linux: files (Landlock, where the kernel has it): only below the READ paths, read and executed, and below the WRITE
+ *   paths, also written, made, removed and controlled (ioctl). Nothing else, such as the user's home, is reached. A
+ *   path that does not exist is skipped. A kernel without Landlock (before Linux 5.13, and GizOS) leaves files as they
+ *   were. no_new_privs, and the seccomp filter of an isolated tenant without its socket and machine-code rules: no
+ *   tracing or reading another process, no namespaces or mounts, no bpf, perf, userfaultfd, keyrings or io_uring; and,
+ *   offline, no IPv4 or IPv6 socket;
+ * - macOS: a sandbox profile (sandbox_init): files are written only below the WRITE paths, the temporary folders and
+ *   the terminal devices; offline, no IP connection is made or taken. Files are read everywhere;
+ * - Windows: the process starts itself again at Low integrity and ends with its status, so it writes only where Low
+ *   may: each WRITE folder is labeled Low first (inherited by what is below it). Files are read everywhere, and the
+ *   network stays.
  *
- * If the filter cannot be set the process exits with status 71 and runs nothing. */
+ * With GIZLANG_CONFINE_COMMAND=1 the process runs none of its own code: confined, it starts its arguments (the first
+ * the program, found on PATH) in its place (Windows: at Low integrity, ending with its status), so any Gizlang program
+ * runs a command confined by starting itself again (desk/places.giz). If it cannot be confined, or the command does not
+ * start, the process exits with status 71 or 127 and runs nothing. */
 #if defined(__linux__)
 #define LANDLOCK_EXECUTE (1ull << 0)
 #define LANDLOCK_WRITE_FILE (1ull << 1)
@@ -396,17 +416,163 @@ void gizlang_refuse_calls_if_asked(void) {
     fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS: this system cannot refuse calls\n");
     _exit(71);
 }
-void gizlang_confine_if_asked(void) {
+#if defined(__APPLE__)
+#include <sandbox.h>
+/* PATH as an SBPL string literal, appended to OUT (of SIZE): quotes and backslashes escaped. 0, or -1 when it does not fit. */
+static int sbpl_quoted(char *out, size_t size, const char *path, size_t length) {
+    size_t at = strlen(out);
+    if (at + 2 * length + 3 >= size) return -1;
+    out[at++] = '"';
+    for (size_t i = 0; i < length; i++) {
+        if (path[i] == '"' || path[i] == '\\') out[at++] = '\\';
+        out[at++] = path[i];
+    }
+    out[at++] = '"'; out[at] = 0;
+    return 0;
+}
+static int sandboxed(const char *writes, int offline) {
+    static char profile[65536];
+    snprintf(profile, sizeof(profile), "(version 1)(allow default)(deny file-write*)(allow file-write* "
+        "(subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\") (literal \"/dev/zero\") "
+        "(literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (literal \"/dev/dtracehelper\")");
+    for (const char *at = writes; at && *at;) {
+        const char *end = strchr(at, ':'); size_t length = end ? (size_t)(end - at) : strlen(at);
+        if (length > 0) {
+            if (strlen(profile) + 10 >= sizeof(profile)) return -1;
+            strcat(profile, " (subpath ");
+            if (sbpl_quoted(profile, sizeof(profile) - 2, at, length)) return -1;
+            strcat(profile, ")");
+        }
+        at = end ? end + 1 : NULL;
+    }
+    strcat(profile, ")");
+    if (offline) {
+        if (strlen(profile) + 80 >= sizeof(profile)) return -1;
+        strcat(profile, "(deny network-outbound (remote ip))(deny network-inbound (local ip))");
+    }
+    char *error = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    int failed = sandbox_init(profile, 0, &error);
+    if (error) sandbox_free_error(error);
+#pragma clang diagnostic pop
+    return failed ? -1 : 0;
+}
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#include <sddl.h>
+#include <aclapi.h>
+/* WRITE (';'-separated) labeled Low, inherited below each folder: a process at Low integrity may write there. */
+static int low_labels(const char *writes) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &descriptor, NULL)) return -1;
+    PACL sacl = NULL; BOOL present = FALSE, defaulted = FALSE;
+    int failed = !GetSecurityDescriptorSacl(descriptor, &present, &sacl, &defaulted);
+    for (const char *at = writes; !failed && at && *at;) {
+        const char *end = strchr(at, ';'); size_t length = end ? (size_t)(end - at) : strlen(at);
+        if (length > 0 && length < 4096) {
+            wchar_t wide[4096];
+            int n = MultiByteToWideChar(CP_UTF8, 0, at, (int)length, wide, 4095);
+            if (n > 0) {
+                wide[n] = 0;
+                DWORD done = SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, sacl);
+                if (done != ERROR_SUCCESS && done != ERROR_FILE_NOT_FOUND && done != ERROR_PATH_NOT_FOUND) failed = 1;
+            }
+        }
+        at = end ? end + 1 : NULL;
+    }
+    LocalFree(descriptor);
+    return failed ? -1 : 0;
+}
+/* LINE at Low integrity, with this program's streams and environment; its exit status, or -1 when it could not start. */
+static int run_low(const wchar_t *command) {
+    HANDLE token = NULL, low = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &token)) return -1;
+    BOOL duplicated = DuplicateTokenEx(token, 0, NULL, SecurityImpersonation, TokenPrimary, &low);
+    CloseHandle(token);
+    if (!duplicated) return -1;
+    PSID sid = NULL;
+    if (!ConvertStringSidToSidW(L"S-1-16-4096", &sid)) { CloseHandle(low); return -1; }
+    TOKEN_MANDATORY_LABEL label; label.Label.Attributes = SE_GROUP_INTEGRITY; label.Label.Sid = sid;
+    BOOL set = SetTokenInformation(low, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(sid));
+    LocalFree(sid);
+    if (!set) { CloseHandle(low); return -1; }
+    STARTUPINFOW start; memset(&start, 0, sizeof(start)); start.cb = sizeof(start);
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = GetStdHandle(STD_INPUT_HANDLE); start.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION made; memset(&made, 0, sizeof(made));
+    wchar_t *line = _wcsdup(command);
+    BOOL started = line && CreateProcessAsUserW(low, NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &made);
+    free(line); CloseHandle(low);
+    if (!started) return -1;
+    CloseHandle(made.hThread);
+    WaitForSingleObject(made.hProcess, INFINITE);
+    DWORD status = 1; GetExitCodeProcess(made.hProcess, &status); CloseHandle(made.hProcess);
+    return (int)status;
+}
+#endif
+#if defined(_WIN32)
+/* The command line after its first word (the program), as the C runtime splits words. */
+static const wchar_t *after_program(const wchar_t *line) {
+    int quoted = 0;
+    for (; *line && (quoted || (*line != L' ' && *line != L'\t')); line++) { if (*line == L'"') quoted = !quoted; }
+    while (*line == L' ' || *line == L'\t') line++;
+    return line;
+}
+#endif
+#if !defined(_WIN32)
+/* ARGV[1] with the rest in place of this process, once it is confined; status 127 when it does not start. */
+static void command_in_place(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "gizlang: a confined command names no program\n"); exit(127); }
+    fflush(NULL);
+    execvp(argv[1], argv + 1);
+    fprintf(stderr, "gizlang: %s: %s\n", argv[1], strerror(errno));
+    exit(127);
+}
+#endif
+void gizlang_confine_if_asked(int argc, char **argv) {
     const char *reads = getenv("GIZLANG_CONFINE_READ"); const char *writes = getenv("GIZLANG_CONFINE_WRITE");
     if (!reads && !writes) return;
+    const char *network = getenv("GIZLANG_CONFINE_NETWORK");
+    int offline = network && strcmp(network, "0") == 0;
+    const char *asked = getenv("GIZLANG_CONFINE_COMMAND");
+    int command = asked && strcmp(asked, "1") == 0;
 #if defined(__linux__)
-    if (landlock(reads, writes) >= 0 && filter(0) == 0) {
-        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE");
+    if (landlock(reads, writes) >= 0 && filter(0, offline) == 0) {
+        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
+        unsetenv("GIZLANG_CONFINE_COMMAND");
+        if (command) command_in_place(argc, argv);
         return;
     }
     fprintf(stderr, "gizlang: cannot confine this process: %s\n", strerror(errno));
+#elif defined(__APPLE__)
+    (void)reads;
+    if (sandboxed(writes, offline) == 0) {
+        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
+        unsetenv("GIZLANG_CONFINE_COMMAND");
+        if (command) command_in_place(argc, argv);
+        return;
+    }
+    fprintf(stderr, "gizlang: cannot confine this process: the sandbox profile was refused\n");
+#elif defined(_WIN32)
+    (void)reads; (void)offline; (void)argc; (void)argv;
+    const char *low = getenv("GIZLANG_CONFINE_LOW");
+    /* _putenv changes the C library's environment and the system's, which a started program inherits. */
+    _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE=");
+    _putenv("GIZLANG_CONFINE_NETWORK="); _putenv("GIZLANG_CONFINE_COMMAND="); _putenv("GIZLANG_CONFINE_LOW=");
+    if (low && strcmp(low, "1") == 0) return;  /* this program again, at Low integrity */
+    if (low_labels(writes) == 0) {
+        const wchar_t *line = GetCommandLineW();
+        if (!command) _putenv("GIZLANG_CONFINE_LOW=1");
+        int status = run_low(command ? after_program(line) : line);
+        if (status >= 0) exit(status);
+    }
+    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
 #else
-    fprintf(stderr, "gizlang: cannot confine this process: only Linux can\n");
+    (void)reads; (void)writes; (void)offline;
+    fprintf(stderr, "gizlang: cannot confine this process on this system\n");
 #endif
     exit(71);
 }
