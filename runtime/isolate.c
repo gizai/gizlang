@@ -537,6 +537,9 @@ static const wchar_t *after_word(const wchar_t *line) {
     while (*line == L' ' || *line == L'\t') line++;
     return line;
 }
+/* PLACES (';'-separated) without a Low label: what the parent of a confined child that it killed does, as the child's
+ * first step could not (io.c process_exited). 0, or -1. */
+int gizlang_confine_release(const char *places) { return labeled(places, L"S:"); }
 /* LINE at Low integrity, confined to the variables: READ (the places of the scope) without a label before and after it,
  * so no label that an earlier command left lets it write, and none stays; WRITE labeled Low while it runs. Its status;
  * on failure the program ends with 71. A command killed in the middle leaves its labels to the next one. */
