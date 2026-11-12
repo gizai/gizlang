@@ -155,7 +155,9 @@ module reaches it only through a function of its module (`E_MODULE`). The state 
 
 A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang/task's `Promise<T, never>` at once,
 and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
-thrown ([TypeScript](typescript.md)).
+thrown ([TypeScript](typescript.md)). The result may be written as `T`: `async function f(): T throws E` is
+`async function f(): Promise<T, E>`, and `await f()` throws E. This is how a body that can fail runs as a task: its
+failure comes to whoever awaits it.
 
 ### Functions
 
