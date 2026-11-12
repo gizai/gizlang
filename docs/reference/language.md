@@ -245,8 +245,6 @@ The compiler applies these alias rules:
 
 - A namespace is a static binding. It is not a value.
 - A `namespace N { ... }` may hold a namespace. One inside another is local to it, as a class's namespace is.
-- The code of a `namespace N { ... }` sees the scope that holds it, as in TypeScript: a function in it names the
-  module's own types and functions.
 - A type's own methods are the receiver functions of its module and of the modules of its folder that its module
   imports (`import {} from "./more.giz";` imports a module only for them). They work wherever a value of the type is.
   Any other receiver function is an extension: a call `x.m()` to one needs an import of its module in the calling file,
