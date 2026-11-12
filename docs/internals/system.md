@@ -749,7 +749,7 @@ but not told so.
 
 | Variable | Meaning |
 | --- | --- |
-| `GIZLANG_CONFINE_READ` | Paths that the child may read and execute (Linux). Separated by `:`, by `;` on Windows. |
+| `GIZLANG_CONFINE_READ` | Paths that the child may read and execute (Linux). On Windows, the folders whose Low label is taken away before and after the child, so that only the write paths are labeled while it runs. Separated by `:`, by `;` on Windows. |
 | `GIZLANG_CONFINE_WRITE` | Paths that the child may also write, make, remove and control. |
 | `GIZLANG_CONFINE_NETWORK=0` | The child reaches no network. |
 
@@ -757,7 +757,7 @@ but not told so.
 | --- | --- | --- | --- |
 | Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock, and GizOS, leave files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
 | macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. Reads are not limited. | The profile refuses IP connections in and out. | |
-| Windows | The child starts again (or starts the command) at Low integrity and ends with its status. Each write folder is labeled Low first, inherited below it, so a Low process writes only there and in `%LOCALAPPDATA%\Temp\Low`. Reads are not limited. | Not available: the network stays. | |
+| Windows | The child starts again (or starts the command) at Low integrity, in a job that ends with its first step, and ends with its status. The read folders lose their Low label; each write folder is labeled Low, inherited below it; after the child the read folders lose it again. So a Low process writes only in the write folders. Reads are not limited. | Not available: the network stays. | A child stopped in the middle leaves its labels until the next confined child in those folders (the Desk starts one at once). Two commands at once in one folder: the first to end takes the label away from the other, which then cannot write there (it fails safe). |
 
 If the child cannot be confined it exits with 71 without running; if the command does not
 start, with 127. A browser's renderer reads the system's folders, its program's folder, the
