@@ -85,6 +85,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there (gdb --args PROGRAM, run, bt). | program |
 | `GIZLANG_REFUSE_CALLS` | NAME[:ERRNO],...: the kernel refuses each named system call of the program and its children with ERRNO (12 when not given), so a test walks a refusal that otherwise comes only under load (io_uring_setup:24). Names: io_uring_setup, clone3, clone, openat, socket, connect, accept4, mmap, epoll_create1, eventfd2, pipe2, memfd_create, fsync, fdatasync, ftruncate, fallocate, or a call's number. Linux on x86-64 and AArch64; elsewhere, and for an unknown name, the program ends with status 71. | program |
 | `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles; an edited copy there runs in its place. In a profiled run, the default is kernels beside the recording. | program |
+| `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there with the stack as it was (`gdb --args PROGRAM`, `run`, `bt`); without one the system ends the program and can write a core. | program |
 | `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `GIZLANG_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program |
@@ -196,7 +197,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_COMPILER` | Compiler binary that bin/giz built, which the CLI and test suites run; set by bin/giz, and a suite run without it fails. |  |
 | `GIZLANG_COMPILER_ID` | Identity of the compiler and runtime that bin/giz built, used in cache keys and test pass names; set by bin/giz for its children. |  |
 | `GIZLANG_COMPILER_KEY` | Key of the compiler's cache entries: what its output depends on; set by bin/giz for its children. |  |
-| `GIZLANG_CONFINE_COMMAND` | 1: a confined child runs none of its own code and starts its arguments in its place, confined (an agent's command). | program |
 | `GIZLANG_CONFINE_LOW` | 1 on Windows: this child is the confined program started again at Low integrity; the runtime sets it, not a person. | program |
 | `GIZLANG_CONFINE_NETWORK` | 0: a confined child reaches no network (no IPv4 or IPv6 socket on Linux; no IP connection on macOS). | program |
 | `GIZLANG_CONFINE_READ` | Paths, separated by colons (semicolons on Windows), that a confined child may read on Linux; a program sets it for a child that runs untrusted content. | program |
