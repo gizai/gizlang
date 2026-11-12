@@ -15,7 +15,7 @@ working where GizStack speaks their protocol: PostgreSQL, Redis, S3 and Kafka.
 | `tsc --noEmit` | `giz check main.giz` |
 | Prettier | `giz fmt` |
 | `node --watch`, nodemon | `giz live main.giz`, which also keeps state |
-| `throw` and `try` | `Result` and `try`. A failure is a value. |
+| `throw` and `try` | `throw` in a function that declares `T throws E`, caught by `try { } catch (e) { }` ([errors](../reference/language.md#errors)). |
 | `async`, promises | Tasks and channels (`gizlang/task`) |
 | `http.createServer`, `Bun.serve` | `Http.serve` (`gizlang/http`) |
 | `fetch` | `gizlang/http` and `gizlang/tls` |
