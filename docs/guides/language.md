@@ -260,7 +260,7 @@ Change `18` back to `17`.
   that changed.
 
 You wrote a program with an object type, an array, a loop, error handling and tests. The tour that follows shows more
-of the language: fixed-size integers (`i64`, `u64`), `Vec`, and errors as values (`Result`) when you need them.
+of the language: fixed-size integers (`i64`, `u64`), `Vec`, and typed errors (`throws`) when you need them.
 
 ---
 
@@ -427,7 +427,7 @@ function main(): void {
 3
 ```
 
-- Declare a function with `function name(param: Type): Result`.
+- Declare a function with `function name(param: Type): R`, or `: R throws E` when it can fail.
 - An arrow function `(x: T): R => { ... }` is a closure.
 - A function type `(x: T) => R` is a value type. A parameter, a result, a field or a `Vec` element can have it.
 - A closure captures a `const` by value. A `let` that it names is shared: the closure and the code around it see each

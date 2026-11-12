@@ -32,14 +32,14 @@ function countLines(dir: Dir, path: string): i64 { return string(dir.readFile(pa
 function main(): void {
     const a = Task.spawn(() => { return fib(20); });
     const b = Task.spawn(() => { Task.sleep(5); return "done"; });
-    const total = Task.join(a);   // Result<i64, Task.Fault>
+    const total = Task.join(a)!;   // i64
     const lines = Task.channel<string>(16);
     Task.spawn(() => { Task.send(lines, "hello"); Task.close(lines); return 0; });
     const first = Task.receive(lines);   // Option<string>
     const rows = Task.parallel(4, (band: i64): Vec<f64> => { return [f64(band)]; });
     const counted = Task.thread((): i64 => { return countLines(sys.files()!, "big.log"); });
-    const many = counted.join();   // Result<i64, Task.Fault>
-    console.log(`${total!} ${first ?? ""} ${rows.length} ${Task.join(b)!} ${many!}`);
+    const many = counted.join()!;   // i64
+    console.log(`${total} ${first ?? ""} ${rows.length} ${Task.join(b)!} ${many}`);
 }
 ```
 
@@ -51,7 +51,7 @@ function main(): void {
 | --- | --- |
 | `spawn(() => {...})` | Starts a task. Returns `Task<T>`. |
 | `zip(a, b)` | Starts two tasks, joins both, and returns a typed `Pair` or a `Fault`. |
-| `join(t)` | Waits for the task. Gives `Result<T, Fault>`. The value can be taken one time. |
+| `join(t)` | Waits for the task. Gives `T`, or throws `Fault`. The value can be taken one time. |
 | `sleep(ms)` | Suspends the calling task. |
 | `pause()` | Lets the other ready tasks run. |
 | `now()` | Reads a monotonic clock. |
@@ -63,7 +63,7 @@ function main(): void {
 - A task never lives longer than the task that spawned it. When the work of a task returns,
   its children that are not joined are cancelled, and the task waits for them. The same is
   true for the process `main`.
-- A fault ends only its own task. The parent sees it as `Result.err`.
+- A fault ends only its own task. The parent sees it as a `Fault` that `join` throws.
 - Spawn has the effects `{io, fail}`. The effects of the closure belong to the task that spawns it.
 - Tasks take turns: one runs until it suspends ([RUNTIME: Tasks](runtime.md#tasks)). Choose by the work:
   waiting on I/O or on other tasks is a `spawn`; computing on many cores with no I/O is `Task.parallel`; long or
@@ -195,7 +195,7 @@ Memory budget:
 event loop, tasks, handles and memory budget. `sys` is its own root `System`, as a process
 `main` gets.
 
-- It gives `Thread<T>`. `t.join()` waits for `Result<T, Fault>`, and suspends only the
+- It gives `Thread<T>`. `t.join()` waits, gives `T`, or throws `Fault`, and suspends only the
   calling task.
 - What the closure captures is marked shared, as for `parallel`. The thread can allocate and
   use `Ref` values inside its own World.
@@ -229,7 +229,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | `sys.arguments()`, `sys.environment(name)` | The command line and the environment. |
 | `sys.time()` | Wall-clock milliseconds since 1970. |
 | `sys.entropy()` | An unpredictable 64-bit seed. |
-| `sys.randomBytes(n)` | `Result<bytes, IoError>`: `n` secure bytes from the OS (`getentropy`; `BCryptGenRandom` on Windows), for keys and nonces. Zero gives empty bytes. A negative length gives `IoError`. An OS failure gives no partial result. |
+| `sys.randomBytes(n)` | `bytes`, or throws `IoError`: `n` secure bytes from the OS (`getentropy`; `BCryptGenRandom` on Windows), for keys and nonces. Zero gives empty bytes. A negative length gives `IoError`. An OS failure gives no partial result. |
 | `sys.usage()` | Process measurements. Refer to [Usage](#usage). |
 | `sys.stdin()`, `sys.stdout()`, `sys.stderr()` | Standard streams. Refer to [Processes](#processes-and-standard-streams). |
 | `sys.printError(line)` | Writes `line` and a newline on standard error, for diagnostics. |
@@ -245,7 +245,7 @@ function count(dir: Dir): i64 throws IoError {
 
 ### Usage
 
-`sys.usage(): Result<Usage, IoError>` observes Linux process RSS, peak RSS, user and system
+`sys.usage(): Usage throws IoError` observes Linux process RSS, peak RSS, user and system
 CPU microseconds, and physical disk bytes, from `getrusage` and `/proc`.
 
 - The optional cgroup v2 observation includes current memory, CPU microseconds and disk bytes
@@ -271,7 +271,7 @@ the environment and defaults again.
 - `sys.absolute(path)` returns an absolute path unchanged. It reads a relative path against
   `currentDirectory()`. The path does not have to exist.
 - `sys.realPath(path)` resolves an existing path in the namespace of the process.
-- They return `Result<string, IoError>`. They refuse invalid UTF-8 and paths that are too long.
+- They return `string`, or throw `IoError`. They refuse invalid UTF-8 and paths that are too long.
 - The OS resolver returns its path and error together. It keeps missing paths, components
   that are not directories, and symbolic link loops as different errors.
 - `sys.makeDirectories(path)` creates parent directories. It does not collapse symbolic links
@@ -357,7 +357,7 @@ No operation normalizes malformed paths or permits `..` or absolute paths.
 
 ### Directory cursors
 
-`dir.entries(path): Result<DirectoryEntries, IoError>` opens a confined directory cursor.
+`dir.entries(path): DirectoryEntries throws IoError` opens a confined directory cursor.
 
 - `read(limit)` accepts 1 to 4096. It returns a maximum of that number of names. An empty
   result means the end.
@@ -416,7 +416,7 @@ A `Stream` is a file or a connection.
 
 ### Errors and ownership
 
-- Failures that the program must handle return `Result.err(IoError)`. Its `message()` names the cause.
+- Failures that the program must handle are `IoError` values that the call throws. Its `message()` names the cause.
 - `NOT_FOUND`, `DENIED`, `BAD_PATH` and `TIMED_OUT` name the codes that a caller can tell apart.
 - Every handle belongs to the task that opened it, and closes when that task ends. A use of a
   closed handle is fault 14.
@@ -606,7 +606,7 @@ its view with every node it knows (and the seeds) in one short TCP connection. A
 
 ### Standard streams
 
-`sys.stdin()`, `sys.stdout()` and `sys.stderr()` give `Result<Stream, IoError>`.
+`sys.stdin()`, `sys.stdout()` and `sys.stderr()` give `Stream`, or throw `IoError`.
 
 - Reads, also from piped stdin, suspend only the calling task.
 - When you close one, its capability closes. The standard descriptor of the process stays
@@ -614,7 +614,7 @@ its view with every node it knows (and the seeds) in one short TCP connection. A
 
 ### Spawn
 
-`sys.spawn(program, args, options)` finds `program` in `PATH` and gives `Result<Child, IoError>`.
+`sys.spawn(program, args, options)` finds `program` in `PATH` and gives `Child`, or throws `IoError`.
 Arguments are passed literally, without a shell.
 
 A child ends with the process that started it, also when that process is killed (`SIGKILL`, out of memory). The
@@ -669,16 +669,16 @@ A `Child` has:
 
 - `stdin()`, `stdout()` and `stderr()` as `Option<Stream>`. Only piped streams are present.
 - `pid()`.
-- `wait(): Result<ExitStatus, IoError>`. A wait suspends only its caller, and you can repeat
+- `wait(): ExitStatus throws IoError`. A wait suspends only its caller, and you can repeat
   it. `ExitStatus.code(n)` is a normal exit. `ExitStatus.signal(n)` is a signal that ended the child.
-- `kill(signal): Result<bool, IoError>`.
+- `kill(signal): bool throws IoError`.
 - `close()`: kills and reaps a child that still runs.
 
 The child and its pipes belong to the task that spawned them. When that task ends, it kills
 and reaps a child that still runs.
 
 `sys.run(program, args)` is written in Gizlang over spawn and tasks. It ignores stdin, drains
-both output pipes concurrently, closes them, and returns `Result<Output, IoError>` with
+both output pipes concurrently, closes them, and gives `Output`, or throws `IoError`, with
 `status`, `stdout` bytes and `stderr` bytes.
 
 ### Signals
@@ -696,11 +696,11 @@ function main(): void {
 }
 ```
 
-- `sys.signals(ids)` gives `Result<Signals, IoError>`. The ids are the Linux signal numbers (`HUP`, `INT`,
+- `sys.signals(ids)` gives `Signals`, or throws `IoError`. The ids are the Linux signal numbers (`HUP`, `INT`,
   `QUIT`, `USR1`, `USR2`, `TERM`, `WINCH` are named; the runtime maps them on other platforms): every signal a
   handler can catch except `CHLD` (child processes use it) and the faults `ILL`, `BUS`, `FPE` and `SEGV`.
   Another id gives `EINVAL`. On Windows only `INT` and `TERM` come.
-- `next(): Result<i64, IoError>` gives the next signal that the program has not read yet. It
+- `next(): i64 throws IoError` gives the next signal that the program has not read yet. It
   suspends only its caller. A signal that comes when no task reads is kept for the next read.
   If the same signal comes two times before a read, the program can see it only one time,
   because the kernel keeps one pending signal of each kind.

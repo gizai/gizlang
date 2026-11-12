@@ -229,7 +229,7 @@ the meaning of a file. `--check` lists the files that are not formatted and exit
 `giz codec FILE TYPE...` prints JSON functions for the named record types of FILE, and for
 the records that they contain (`tools/codec/main.giz`).
 
-- For each named type: `encodeT(value): string` and `decodeT(text): Result<T, JsonError>`.
+- For each named type: `encodeT(value): string` and `decodeT(text): T throws JsonError`.
 - For all types: `writeT` and `readT`, on the writer and pull reader of `gizlang/json`.
 
 Fields can be:
