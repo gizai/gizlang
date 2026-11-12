@@ -740,16 +740,18 @@ The implementation is `runtime/isolate.c`.
 
 A child that runs untrusted content but needs the network, such as a browser's renderer
 (`browser/renderer.giz`) or an agent's command ([Agent isolation](agent-isolation.md)), is
-started with these variables. The runtime reads them before any of the child's code runs, while
-it has one thread, and removes them, so what the child starts is confined the same way but not
-told so.
+started with these variables. A child that a Gizlang program starts, whatever its program, starts
+as the runtime's own executable first (`runtime/io.c`): that step confines itself, then becomes
+the program (Linux, macOS) or starts it (Windows), so the child never runs unconfined. A Gizlang
+program started with them by another program confines itself before any of its code runs, while
+it has one thread. The variables are removed, so what the child starts is confined the same way
+but not told so.
 
 | Variable | Meaning |
 | --- | --- |
 | `GIZLANG_CONFINE_READ` | Paths that the child may read and execute (Linux). Separated by `:`, by `;` on Windows. |
 | `GIZLANG_CONFINE_WRITE` | Paths that the child may also write, make, remove and control. |
 | `GIZLANG_CONFINE_NETWORK=0` | The child reaches no network. |
-| `GIZLANG_CONFINE_COMMAND=1` | The child runs none of its own code: confined, it starts its arguments in its place (the first is the program, found on `PATH`). |
 
 | System | Files | Network off | Other rules |
 | --- | --- | --- | --- |

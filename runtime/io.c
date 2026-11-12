@@ -1464,6 +1464,13 @@ static int self_executable(char self[PATH_MAX]) {
     return access(self,X_OK)==0;
 }
 #endif
+/* Whether ENV (none: this process's) asks for a confined child (GIZLANG_CONFINE_READ or GIZLANG_CONFINE_WRITE, isolate.c). */
+static int confined_env(char **env){
+    extern char **environ;
+    for(char **entry=env?env:environ;entry&&*entry;entry++)
+        if(!strncmp(*entry,"GIZLANG_CONFINE_READ=",21)||!strncmp(*entry,"GIZLANG_CONFINE_WRITE=",22))return 1;
+    return 0;
+}
 #ifdef _WIN32
 /* Node runs a shell command as `cmd.exe /d /s /c "COMMAND"` with windowsVerbatimArguments: those quotes are cmd's,
  * and libuv's quoting of each argument would quote them again, so cmd ran nothing. */
@@ -1530,13 +1537,29 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     if(detached)options.flags|=UV_PROCESS_DETACHED;
     process->handle.data=process;
     char **wrapped=NULL;
+    /* A confined child starts as this executable, which confines itself and then becomes or starts PROGRAM (isolate.c):
+     * it never starts unconfined. */
+    const int confine=confined_env(options.env);
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
-    if(gizlang_spawn_dies_with_parent&&!detached&&args&&args[0]&&self_executable(self)){
+    if(confine&&(detached||!args||!args[0]||!self_executable(self))){free(traced);free(process);return UV_EPERM;}
+    if((gizlang_spawn_dies_with_parent||confine)&&!detached&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
         wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
         snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",(long)getpid());
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
+        options.file=self;options.args=wrapped;
+    }
+#elif defined(_WIN32)
+    wchar_t wide[MAX_PATH];char self[MAX_PATH*3];
+    if(confine){
+        DWORD length=GetModuleFileNameW(NULL,wide,MAX_PATH);
+        size_t count=0;while(args&&args[count])count++;
+        if(detached||count==0||length==0||length>=MAX_PATH
+            ||!WideCharToMultiByte(CP_UTF8,0,wide,-1,self,sizeof self,NULL,NULL)){free(traced);free(process);return UV_EPERM;}
+        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
+        wrapped[0]=self;wrapped[1]="gizlang:confined-child";wrapped[2]=(char *)program;
+        memcpy(wrapped+3,args+1,(count-1)*sizeof(char *));
         options.file=self;options.args=wrapped;
     }
 #endif

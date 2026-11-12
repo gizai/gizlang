@@ -317,10 +317,10 @@ void gizlang_isolate_if_asked(const char *code, int input, int output) {
  *   may: each WRITE folder is labeled Low first (inherited by what is below it). Files are read everywhere, and the
  *   network stays.
  *
- * With GIZLANG_CONFINE_COMMAND=1 the process runs none of its own code: confined, it starts its arguments (the first
- * the program, found on PATH) in its place (Windows: at Low integrity, ending with its status), so any Gizlang program
- * runs a command confined by starting itself again (desk/places.giz). If it cannot be confined, or the command does not
- * start, the process exits with status 71 or 127 and runs nothing. */
+ * A child that a Gizlang program starts with these variables, whatever its program, is confined before its program
+ * starts: the start goes through this executable first (io.c gizlang_io_spawn; process.c exec_child on Linux and
+ * macOS, confined_child below on Windows), which confines itself and then becomes, or starts, the program. If it cannot
+ * be confined, or the program does not start, it exits with status 71 or 127 and runs nothing. */
 #if defined(__linux__)
 #define LANDLOCK_EXECUTE (1ull << 0)
 #define LANDLOCK_WRITE_FILE (1ull << 1)
@@ -514,36 +514,39 @@ static int run_low(const wchar_t *command) {
 }
 #endif
 #if defined(_WIN32)
-/* The command line after its first word (the program), as the C runtime splits words. */
-static const wchar_t *after_program(const wchar_t *line) {
+/* The command line after its first word, as the C runtime splits words. */
+static const wchar_t *after_word(const wchar_t *line) {
     int quoted = 0;
     for (; *line && (quoted || (*line != L' ' && *line != L'\t')); line++) { if (*line == L'"') quoted = !quoted; }
     while (*line == L' ' || *line == L'\t') line++;
     return line;
 }
-#endif
-#if !defined(_WIN32)
-/* ARGV[1] with the rest in place of this process, once it is confined; status 127 when it does not start. */
-static void command_in_place(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "gizlang: a confined command names no program\n"); exit(127); }
-    fflush(NULL);
-    execvp(argv[1], argv + 1);
-    fprintf(stderr, "gizlang: %s: %s\n", argv[1], strerror(errno));
-    exit(127);
+/* The first step of a child that gizlang_io_spawn starts confined on Windows: this executable, as `SELF
+ * gizlang:confined-child PROGRAM ARGS...`. It labels the write folders Low, starts PROGRAM with its arguments at Low
+ * integrity, and ends with its status, before any other code of this executable runs. */
+__attribute__((constructor(101))) static void confined_child(void) {
+    if (__argc < 3 || strcmp(__argv[1], "gizlang:confined-child") != 0) return;
+    const char *got = getenv("GIZLANG_CONFINE_WRITE");
+    char *writes = got ? _strdup(got) : NULL;
+    _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE="); _putenv("GIZLANG_CONFINE_NETWORK=");
+    if (low_labels(writes) == 0) {
+        int status = run_low(after_word(after_word(GetCommandLineW())));
+        if (status >= 0) exit(status);
+        fprintf(stderr, "gizlang: %s: Windows error %lu\n", __argv[2], (unsigned long)GetLastError());
+        exit(127);
+    }
+    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
+    exit(71);
 }
 #endif
-void gizlang_confine_if_asked(int argc, char **argv) {
+void gizlang_confine_if_asked(void) {
     const char *reads = getenv("GIZLANG_CONFINE_READ"); const char *writes = getenv("GIZLANG_CONFINE_WRITE");
     if (!reads && !writes) return;
     const char *network = getenv("GIZLANG_CONFINE_NETWORK");
     int offline = network && strcmp(network, "0") == 0;
-    const char *asked = getenv("GIZLANG_CONFINE_COMMAND");
-    int command = asked && strcmp(asked, "1") == 0;
 #if defined(__linux__)
     if (landlock(reads, writes) >= 0 && filter(0, offline) == 0) {
         unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
-        unsetenv("GIZLANG_CONFINE_COMMAND");
-        if (command) command_in_place(argc, argv);
         return;
     }
     fprintf(stderr, "gizlang: cannot confine this process: %s\n", strerror(errno));
@@ -551,22 +554,21 @@ void gizlang_confine_if_asked(int argc, char **argv) {
     (void)reads;
     if (sandboxed(writes, offline) == 0) {
         unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
-        unsetenv("GIZLANG_CONFINE_COMMAND");
-        if (command) command_in_place(argc, argv);
         return;
     }
     fprintf(stderr, "gizlang: cannot confine this process: the sandbox profile was refused\n");
 #elif defined(_WIN32)
-    (void)reads; (void)offline; (void)argc; (void)argv;
+    (void)reads; (void)offline;
+    /* A program started with the variables by another program: it starts itself again at Low integrity. */
     const char *low = getenv("GIZLANG_CONFINE_LOW");
+    char *kept = writes ? _strdup(writes) : NULL;
     /* _putenv changes the C library's environment and the system's, which a started program inherits. */
     _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE=");
-    _putenv("GIZLANG_CONFINE_NETWORK="); _putenv("GIZLANG_CONFINE_COMMAND="); _putenv("GIZLANG_CONFINE_LOW=");
+    _putenv("GIZLANG_CONFINE_NETWORK="); _putenv("GIZLANG_CONFINE_LOW=");
     if (low && strcmp(low, "1") == 0) return;  /* this program again, at Low integrity */
-    if (low_labels(writes) == 0) {
-        const wchar_t *line = GetCommandLineW();
-        if (!command) _putenv("GIZLANG_CONFINE_LOW=1");
-        int status = run_low(command ? after_program(line) : line);
+    if (low_labels(kept) == 0) {
+        _putenv("GIZLANG_CONFINE_LOW=1");
+        int status = run_low(GetCommandLineW());
         if (status >= 0) exit(status);
     }
     fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
