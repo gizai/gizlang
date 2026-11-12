@@ -8,6 +8,8 @@
 #include "process.h"
 #include "profile.h"
 #include "replay.h"
+#include "task.h"
+#include "heap.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -338,10 +340,10 @@ static const char *const internal_kind[6][8]={
     {"has a layout that is not valid","is too large or too deep","has a variant tag out of range",0,0,0,0,0},
     {"got an argument that is not valid","belongs to another thread","is busy","is at its limit","belongs to another World","has no memory","is bound to no World",0}};
 static const char *internal_name(int32_t status) {
-    static GIZLANG_TLS char name[256];
+    static GIZLANG_TLS char name[640];
     const int code=-status-40000,family=code/100,kind=code%100;
     if(status>=0||code<0||family>5||kind<1||kind>8||!internal_kind[family][kind-1])return "fault";
-    snprintf(name,sizeof(name),"%s %s",internal_family[family],internal_kind[family][kind-1]);
+    snprintf(name,sizeof(name),"%s %s%s",internal_family[family],internal_kind[family][kind-1],status==GIZLANG_HEAP_BUSY?gizlang_task_holder():"");
     return name;
 }
 /* What each fault is, after its code on the report's first line (docs/reference/language.md). */

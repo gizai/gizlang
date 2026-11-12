@@ -111,6 +111,9 @@ static Gizlang_Resources *resources;
 static Gizlang_Heap *world_heap;
 Gizlang_Context gizlang_bare_context, *gizlang_bare_running;
 Gizlang_Heap *gizlang_services_heap(Gizlang_Context *at) { return at && at == gizlang_bare_running ? world_heap : 0; }
+/* No tasks here: a taken Ref is the one program's (heap.giz take). */
+int64_t gizlang_task_taker(void) { return 1; }
+void gizlang_task_busy(int64_t mark) { (void)mark; }
 int32_t gizlang_bare_open(void) {
     if (world_heap) return 0;
     Gizlang_ServiceLimits limits = GIZLANG_PROCESS_LIMITS;

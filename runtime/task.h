@@ -88,6 +88,10 @@ int32_t gizlang_task_park(Gizlang_Context *);
 void gizlang_task_settle(Gizlang_Context *);
 /* Runs WORK(STATE), which can block in the kernel, off a thread that has another task to run (task.c). */
 int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state);
+/* The taker mark of a Ref taken now, the mark a busy answer met, and the text that names its task (R-40203). */
+int64_t gizlang_task_taker(void);
+void gizlang_task_busy(int64_t mark);
+const char *gizlang_task_holder(void);
 void gizlang_task_wake(Gizlang_Task *);
 int gizlang_task_cancelled(Gizlang_Task *);
 /* Work that runs when the current task ends, after its children, newest
