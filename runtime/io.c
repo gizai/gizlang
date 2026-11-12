@@ -8,6 +8,7 @@
 #include "io.h"
 #include "memory.h"
 #include "replay.h"
+#include "process.h"
 #include "profile.h"
 #include <uv.h>
 #include <stdatomic.h>
@@ -474,7 +475,7 @@ static void pool_finish(Gizlang_IOOp *operation){
     uv_async_send(&runtime->pool_async);
 }
 static void pool_worker(void *unused){
-    (void)unused;gizlang_profile_thread();uv_mutex_lock(&pool_lock);
+    (void)unused;gizlang_signal_stack();gizlang_profile_thread();uv_mutex_lock(&pool_lock);
     for(;;){
         if(!pool_head){
             pool_idle++;int waited=uv_cond_timedwait(&pool_ready,&pool_lock,(uint64_t)POOL_IDLE_MS*1000000);pool_idle--;

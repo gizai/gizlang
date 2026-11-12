@@ -31,6 +31,7 @@
 #include "runtime.h"
 #include "profile.h"
 #include "replay.h"
+#include "process.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -221,6 +222,7 @@ static void pool_loop(uint64_t seen) {
     }
 }
 static void *pool_main(void *before) {
+    gizlang_signal_stack();
     gizlang_profile_thread();
     pthread_mutex_lock(&lock);
     pool_loop((uint64_t)(uintptr_t)before);
@@ -228,6 +230,7 @@ static void *pool_main(void *before) {
     return NULL;
 }
 static void *job_main(void *first) {
+    gizlang_signal_stack();
     gizlang_profile_thread();
     pthread_mutex_lock(&lock);
     pool++;

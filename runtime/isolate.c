@@ -353,6 +353,49 @@ static int landlock(const char *reads, const char *writes) {
     return failed ? -1 : 0;
 }
 #endif
+/* GIZLANG_REFUSE_CALLS=NAME[:ERRNO],...: the kernel refuses each named system call of this process and its children
+ * with ERRNO (12, ENOMEM, when not given), so a test walks the path of a refusal that otherwise comes only under load:
+ * a thread's io_uring ring was refused only when six test programs ran at once, and the path after it ended the
+ * server. NAME is one of refusable[] or a call's number. The filter is the kernel's: it sees every call, whoever
+ * makes it, and a program without the variable pays nothing. A name it does not know ends the program (status 71). */
+void gizlang_refuse_calls_if_asked(void) {
+    const char *asked = getenv("GIZLANG_REFUSE_CALLS");
+    if (!asked || !*asked) return;
+#if defined(__linux__) && defined(ISOLATE_ARCH)
+    static const struct { const char *name; long number; } refusable[] = {
+        {"io_uring_setup", 425}, {"clone3", 435}, {"openat", SYS_openat}, {"socket", SYS_socket}, {"connect", SYS_connect},
+        {"accept4", SYS_accept4}, {"mmap", SYS_mmap}, {"epoll_create1", SYS_epoll_create1}, {"eventfd2", SYS_eventfd2},
+        {"pipe2", SYS_pipe2}, {"memfd_create", SYS_memfd_create}, {"fsync", SYS_fsync}, {"fdatasync", SYS_fdatasync},
+        {"ftruncate", SYS_ftruncate}, {"fallocate", SYS_fallocate}, {"clone", SYS_clone},
+    };
+    struct sock_filter program[4 + 2 * 32 + 1]; int n = 0;
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ISOLATE_ARCH, 1, 0);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    int count = 0;
+    for (const char *at = asked; *at && count < 32; count++) {
+        size_t size = strcspn(at, ":,"); long number = -1; long error = ENOMEM;
+        if (size && at[0] >= '0' && at[0] <= '9') number = strtol(at, NULL, 10);
+        for (unsigned i = 0; number < 0 && i < sizeof(refusable) / sizeof(refusable[0]); i++)
+            if (strlen(refusable[i].name) == size && !strncmp(refusable[i].name, at, size)) number = refusable[i].number;
+        at += size;
+        if (*at == ':') { error = strtol(at + 1, NULL, 10); at += 1 + strcspn(at + 1, ","); }
+        if (number < 0 || error <= 0 || error > 4095 || (*at && *at != ',')) {
+            fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS=%s names a system call or an error number this runtime does not know\n", asked);
+            _exit(71);
+        }
+        if (*at == ',') at++;
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)number, 0, 1);
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((unsigned)error & SECCOMP_RET_DATA));
+    }
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog fprog = { (unsigned short)n, program };
+    if (!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog)) return;
+#endif
+    fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS: this system cannot refuse calls\n");
+    _exit(71);
+}
 void gizlang_confine_if_asked(void) {
     const char *reads = getenv("GIZLANG_CONFINE_READ"); const char *writes = getenv("GIZLANG_CONFINE_WRITE");
     if (!reads && !writes) return;

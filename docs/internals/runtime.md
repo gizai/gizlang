@@ -98,6 +98,17 @@ aliases stops after the ClientHello until `runtime/tls.c` gives it the credentia
 OCSP answer of `Credentials.staple` to its certificate. `gizlang/quic` runs the same engines in QUIC mode and reads the
 credentials of a name through `gizlang_tls_identity`.
 
+The C library's own code reads memory as bits. A word a C program stored is any 64 bits (a pointer, a mark such as
+`(void *)-1`, a negative number), so the layer reads one with `machineWord` (`libc/core.giz`), never with a checked
+conversion (`i64(load64(...))` ends the process for a word with its top bit set). When a check of the layer's code does
+fail, the compiler's fault function calls the layer's `__fault_hook` (`libc/start.giz`), which prints
+`gizlang: fault N in the runtime's C library layer at FUNCTION (FILE:LINE)` before the trap. A signal that ends the
+process is reported by `signal_report` (`process.c`) on a stack of its own (`gizlang_signal_stack`, set for the main
+thread and the pool threads): the signal, the stopped code and its callers by frame pointer, named from the symbol
+table of the object's file, and the running task. The signal then acts as the system's default does, so the exit
+status and the core are the same. `GIZLANG_REFUSE_CALLS` (`isolate.c`) makes the kernel refuse named system calls, for
+a test of a path that a refusal takes.
+
 ### Wasm
 
 Besides a process `main`, the Wasm layer runs host calls. Each entry-module function

@@ -92,6 +92,8 @@ int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state);
 int64_t gizlang_task_taker(void);
 void gizlang_task_busy(int64_t mark);
 const char *gizlang_task_holder(void);
+/* The calling thread's running task into TEXT, `main` or `task N (SITE)`; empty where no scheduler runs. */
+void gizlang_task_running(char *text, size_t size);
 void gizlang_task_wake(Gizlang_Task *);
 int gizlang_task_cancelled(Gizlang_Task *);
 /* Work that runs when the current task ends, after its children, newest
