@@ -174,7 +174,7 @@ new message is added with an empty translation, a key no file shows is removed, 
 
 ## Formatter
 
-`giz fmt [--check | --bytes] FILE...` lays out each line by its bracket depth: 4 spaces for each
+`giz fmt [--check | --bytes | --rule NAME] FILE...` lays out each line by its bracket depth: 4 spaces for each
 level, and one more level for a continued statement. It puts spaces between tokens by rule:
 
 - after `,` `;` `:`;
@@ -218,7 +218,10 @@ round's check. A file whose bytes a check with the same compiler and CLI found m
 under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda head. A check takes no build
 slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
 `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
-`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. Neither the push gate nor a land needs
+`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--rule result-try` makes only one too,
+to its fixed point: the statement `match (CALL) { Result.ok(v) => { A } Result.err(e) => { B } }` of a call that throws
+becomes `try { const v = CALL; A } catch (e) { B }` (where A can fail, B always leaves and A reads no v, A goes after
+the try); a match that cannot be that stays as written, and no other line changes. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
 `fmt --tree ROOT... [-- AREA...]` applies the Result→throws rule to exported functions: a census reads the facts of
