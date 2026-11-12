@@ -191,13 +191,20 @@ export type Rows = {
     command: string;
     affected: i64;
 };
-type State = { stream: Stream; buffer: bytes; at: i64; busy: bool; closed: bool; status: u64; transaction: bool; };
+/** What the task that holds the connection owns: the bytes read and not used yet, and the flags its exchange sets. One
+ * task takes it for an exchange or a read and stores it back; no other task reads it meanwhile (Connection._busy). */
+type State = { buffer: bytes; at: i64; closed: bool; status: u64; transaction: bool; };
+/** Connection._busy: no holder, an exchange (exec, query, a pipeline), or a reader (receive). */
+const FREE: i64 = 0;
+const OPERATION: i64 = 1;
+const READER: i64 = 2;
 /** A statement this connection prepared: its server name and result columns with their type OIDs. */
 type Prepared = { name: string; columns: Vec<string>; types: Vec<i64>; };
 /** The connection's prepared statements by SQL, and the number of the next name. */
 type Statements = { bySql: Map<string, Prepared>; next: i64; };
-/** A connection to a PostgreSQL server. */
-export type Connection = { _state: Ref<State>; _statements: Ref<Statements>; };
+/** A connection to a PostgreSQL server. The stream is its own field: another task writes to it (send) or ends it
+ * (streamOf, dispose) while one task waits in a read, and reads no state for that. */
+export type Connection = { _stream: Stream; _busy: Ref<i64>; _state: Ref<State>; _statements: Ref<Statements>; };
 type Frame = { tag: u64; data: bytes; };
 type Cursor = { data: bytes; at: i64; };
 const MAX_MESSAGE: i64 = 67108864;
@@ -376,23 +383,23 @@ function write(stream: Stream, data: bytes): bool throws PgError {
     if (n !== data.length) { throw failure("short protocol write"); }
     return true;
 }
-function fill(s: mut State, need: i64): bool throws PgError {
+function fill(s: mut State, stream: Stream, need: i64): bool throws PgError {
     while (s.buffer.length - s.at < need) {
         if (s.at > 0) { s.buffer = s.buffer.slice(s.at, s.buffer.length); s.at = 0; }
         let part: bytes;
-        try { part = s.stream.read(65536); } catch (e) { throw io(e); }
+        try { part = stream.read(65536); } catch (e) { throw io(e); }
         if (part.length === 0) { throw failure("connection ended inside protocol exchange"); }
         if (s.buffer.length === 0) { s.buffer = part; } else { s.buffer += part; }
     }
     return true;
 }
 /** Reuses the receive buffer; one payload copy per frame, one per returned text. */
-function frame(s: mut State): Frame throws PgError {
-    fill(s, 5);
+function frame(s: mut State, stream: Stream): Frame throws PgError {
+    fill(s, stream, 5);
     const tag = s.buffer[s.at];
     const n = i64(s.buffer.readU32BE(s.at + 1));
     if (n < 4 || n > MAX_MESSAGE) { throw failure("invalid protocol frame length"); }
-    fill(s, n + 1);
+    fill(s, stream, n + 1);
     const body = s.buffer.slice(s.at + 5, s.at + n + 1); s.at += n + 1;
     return { tag, data: body };
 }
@@ -562,14 +569,14 @@ export function Auth.step(
     }
     throw failure(`unsupported PostgreSQL authentication ${method}`);
 }
-function authenticate(s: mut State, options: Options): bool throws PgError {
+function authenticate(s: mut State, stream: Stream, options: Options): bool throws PgError {
     let auth = new Auth();
     while (true) {
-        const f = frame(s);
+        const f = frame(s, stream);
         if (f.tag === ERROR_RESPONSE) { throw serverError(f.data); }
         if (f.tag === AUTHENTICATION) {
             const body = auth.step(options.user, options.password, f.data);
-            if (body !== undefined) { password(s.stream, body); }
+            if (body !== undefined) { password(stream, body); }
         } else if (f.tag === READY_FOR_QUERY) {
             if (!auth.done()) { throw failure("ReadyForQuery before authentication"); }
             return ready(s, f.data);
@@ -595,16 +602,16 @@ export function connect(options: Options): Connection throws PgError {
         try { secured(stream, options.host, options.tls!); } catch (e) { stream.dispose(); throw e; }
     }
     let s: State = {
-        stream, buffer: b"", at: 0, busy: false, closed: false, status: TRANSACTION_IDLE, transaction: false
+        buffer: b"", at: 0, closed: false, status: TRANSACTION_IDLE, transaction: false
     };
     let names = ["user", "database", "client_encoding"]; let values = [options.user, options.database, "UTF8"];
     const replication = options.replication;
     if (replication !== undefined) { names.push("replication"); values.push(replication); }
     const startup = startupMessage(names, values);
     try { write(stream, startup); } catch (e) { stream.dispose(); throw e; }
-    try { authenticate(s, options); } catch (e) { stream.dispose(); throw e; } try { stream.timeout(0); } catch {}
+    try { authenticate(s, stream, options); } catch (e) { stream.dispose(); throw e; } try { stream.timeout(0); } catch {}
     const statements: Statements = { bySql: new Map<string, Prepared>(), next: 0 };
-    return { _state: Memory.create(s), _statements: Memory.create(statements) };
+    return { _stream: stream, _busy: Memory.create(FREE), _state: Memory.create(s), _statements: Memory.create(statements) };
 }
 /** A protocol message as it travels: its tag (0 for a startup message, which has none) and its body. */
 export type Message = { tag: u64; data: bytes; };
@@ -613,56 +620,77 @@ export type Message = { tag: u64; data: bytes; };
  * (a replication stream, COPY TO STDOUT read piece by piece). */
 export function attach(stream: Stream): Connection {
     const s: State = {
-        stream, buffer: b"", at: 0, busy: false, closed: false, status: TRANSACTION_IDLE, transaction: false
+        buffer: b"", at: 0, closed: false, status: TRANSACTION_IDLE, transaction: false
     };
     const statements: Statements = { bySql: new Map<string, Prepared>(), next: 0 };
-    return { _state: Memory.create(s), _statements: Memory.create(statements) };
+    return { _stream: stream, _busy: Memory.create(FREE), _state: Memory.create(s), _statements: Memory.create(statements) };
 }
-/** The next message the other side sent, whatever it is: the caller follows the protocol. */
+/** Claims the connection's state for HOLDER in one step, so two tasks cannot both pass: the second gets the error,
+ * which it can catch. The holder takes the state and stores it back, then frees the claim (released). */
+function claim(self: Connection, holder: i64): void throws PgError {
+    const got = Memory.update(self._busy, (held: mut i64): bool => {
+        if (held !== FREE) { return false; }
+        held = holder; return true;
+    });
+    if (!got) { throw failure("connection has an operation in progress"); }
+}
+/** The holder's end: its state back in the connection, then the claim free. */
+function released(self: Connection, s: State): void { Memory.store(self._state, s); Memory.store(self._busy, FREE); }
+/** The next message the other side sent, whatever it is: the caller follows the protocol. The reader holds the state
+ * while it waits: another task ends the read by the stream (streamOf, dispose), and this task marks the end. */
 export function Connection.receive(self: Connection): Message throws PgError {
-    let s = Memory.load(self._state);
-    if (s.closed) { throw failure("connection is closed"); }
+    claim(self, READER);
+    let s = Memory.take(self._state);
     try {
-        const f = frame(s);
-        Memory.store(self._state, s);
-        return { tag: f.tag, data: f.data };
-    } catch (e) { s.closed = true; Memory.store(self._state, s); throw e; }
+        if (s.closed) { throw failure("connection is closed"); }
+        try { const f = frame(s, self._stream); return { tag: f.tag, data: f.data }; } catch (e) { s.closed = true; throw e; }
+    } finally { released(self, s); }
 }
 /** The startup message of a client of an attached connection: its length, then the rest. */
 export function Connection.receiveStartup(self: Connection): bytes throws PgError {
-    let s = Memory.load(self._state);
-    fill(s, 4);
-    const n = i64(s.buffer.readU32BE(s.at));
-    if (n < 8 || n > 10000) { throw failure("invalid startup message length"); }
-    fill(s, n);
-    const body = s.buffer.slice(s.at + 4, s.at + n); s.at += n;
-    Memory.store(self._state, s);
-    return body;
+    claim(self, READER);
+    let s = Memory.take(self._state);
+    try {
+        fill(s, self._stream, 4);
+        const n = i64(s.buffer.readU32BE(s.at));
+        if (n < 8 || n > 10000) { throw failure("invalid startup message length"); }
+        fill(s, self._stream, n);
+        const body = s.buffer.slice(s.at + 4, s.at + n); s.at += n;
+        return body;
+    } finally { released(self, s); }
 }
-/** Sends one message: TAG and BODY, or with TAG 0 the bytes of BODY as they are. */
+/** Sends one message: TAG and BODY, or with TAG 0 the bytes of BODY as they are. It reads no state, so a writer may
+ * send while a reader of the same connection waits; a write to an ended stream fails. */
 export function Connection.send(self: Connection, tag: u64, body: bytes): bool throws PgError {
-    const s = Memory.load(self._state);
-    if (s.closed) { throw failure("connection is closed"); }
-    if (tag === 0u) { return write(s.stream, body); }
+    if (tag === 0u) { return write(self._stream, body); }
     let out = b"";
     writeMessage(out, tag, body);
-    return write(s.stream, out);
+    return write(self._stream, out);
 }
 /** The stream of the connection: for a caller that ends it from another task (`dispose` of it wakes a blocked read). */
-export function streamOf(connection: Connection): Stream { return Memory.load(connection._state).stream; }
+export function streamOf(connection: Connection): Stream { return connection._stream; }
 /** The server's error as a PgError, from the body of an ErrorResponse. */
 export function errorOf(data: bytes): PgError throws PgError { return serverError(data); }
 /** Limits how long each read or write of the connection may wait, in milliseconds (0 waits forever, the start): a
  * call that waits longer fails, and the connection should then be closed (Stream.timeout). */
 export function Connection.timeout(self: Connection, milliseconds: i64): i64 throws PgError {
-    const s = Memory.load(self._state);
-    try { const n = s.stream.timeout(milliseconds); return n; } catch (e) { throw io(e); }
+    try { const n = self._stream.timeout(milliseconds); return n; } catch (e) { throw io(e); }
 }
-/** Sends Terminate and closes the connection. It does nothing after the first call. */
+/** Closes the connection. It does nothing after the first call, and nothing while an exchange runs. While a reader
+ * waits (receive) it goes by the stream alone: the stream ends, the reader wakes with the end and marks the
+ * connection closed, as only the holder writes the state. */
 export function Connection.dispose(self: Connection): bool {
-    let s = Memory.load(self._state);
-    if (s.closed || s.busy) { return false; }
-    s.closed = true; Memory.store(self._state, s); return s.stream.dispose();
+    const holder = Memory.update(self._busy, (held: mut i64): i64 => {
+        const was = held;
+        if (was === FREE) { held = OPERATION; }
+        return was;
+    });
+    if (holder === OPERATION) { return false; }
+    if (holder === READER) { return self._stream.dispose(); }
+    let s = Memory.take(self._state);
+    const first = !s.closed; s.closed = true;
+    released(self, s);
+    return first ? self._stream.dispose() : false;
 }
 /** The names and type OIDs of a RowDescription, in one Rows without rows. */
 function columns(data: bytes): Rows throws PgError {
@@ -699,12 +727,12 @@ function affected(tag: string): i64 {
 /** What a COPY FROM STDIN of a script reads: rows held in memory, a stream read to its end, or nothing (the COPY fails at the server). */
 type CopyFrom = | { kind: "held"; data: bytes; } | { kind: "read"; from: Stream; } | { kind: "none"; };
 /** A COPY FROM STDIN reads `input`; the rows of a COPY TO STDOUT are its lines, in one column `copy`. */
-function receive(s: mut State, known: Prepared, input: CopyFrom): Vec<Rows> throws PgError {
+function receive(s: mut State, stream: Stream, known: Prepared, input: CopyFrom): Vec<Rows> throws PgError {
     let all: Vec<Rows> = [];
     let current: Rows = { columns: known.columns, types: known.types, rows: [], command: "", affected: 0 };
     let error: Option<PgError> = undefined;
     while (true) {
-        const f = response(s, error);
+        const f = response(s, stream, error);
         if (f.tag === ROW_DESCRIPTION) {
             const d = columns(f.data);
             current.columns = d.columns;
@@ -728,7 +756,7 @@ function receive(s: mut State, known: Prepared, input: CopyFrom): Vec<Rows> thro
             ready(s, f.data);
             const e = error;
             if (e !== undefined) { throw e; } else { return all; }
-        } else if (f.tag === COPY_IN_RESPONSE) { copyIn(s.stream, input); }
+        } else if (f.tag === COPY_IN_RESPONSE) { copyIn(stream, input); }
         else if (f.tag === COPY_OUT_RESPONSE) { current.columns = ["copy"]; current.types = [0]; }
         else if (f.tag === COPY_DATA) {
             let c: Cursor = { data: f.data, at: 0 };
@@ -751,27 +779,24 @@ function receive(s: mut State, known: Prepared, input: CopyFrom): Vec<Rows> thro
 }
 /** FATAL errors are followed by EOF instead of ReadyForQuery. Keep their
  * SQLSTATE and fields while closing the unusable transport. */
-function response(s: mut State, error: Option<PgError>): Frame throws PgError {
-    try { const f = frame(s); return f; } catch (e) { s.stream.dispose(); s.closed = true;
+function response(s: mut State, stream: Stream, error: Option<PgError>): Frame throws PgError {
+    try { const f = frame(s, stream); return f; } catch (e) { stream.dispose(); s.closed = true;
         const original = error;
         if (original !== undefined) { throw original; } else { throw e; } }
 }
 /** Sends `data` and reads the answers; `known` are the result columns of a
  * statement executed without Describe (none otherwise). */
 function exchange(self: Connection, data: bytes, known: Prepared, input: CopyFrom): Vec<Rows> throws PgError {
-    let s = Memory.load(self._state);
-    if (s.closed) { throw failure("connection is closed"); }
-    if (s.busy) { throw failure("connection has an operation in progress"); }
-    s.busy = true; Memory.store(self._state, s);
+    claim(self, OPERATION);
+    let s = Memory.take(self._state);
     try {
-        write(s.stream, data);
-        return receive(s, known, input);
+        if (s.closed) { throw failure("connection is closed"); }
+        write(self._stream, data);
+        return receive(s, self._stream, known, input);
     } catch (e) {
-        if (!s.closed && e.sqlstate === "") { s.stream.dispose(); s.closed = true; }
+        if (!s.closed && e.sqlstate === "") { self._stream.dispose(); s.closed = true; }
         throw e;
-    } finally {
-        s.busy = false; Memory.store(self._state, s);
-    }
+    } finally { released(self, s); }
 }
 /** One statement run: `sql` with its text `params`. */
 export type Run = { sql: string; params: Vec<Option<string>>; };
@@ -920,43 +945,49 @@ export function Connection.queryEach(
  * and fails every run not yet answered. */
 export function Connection.pipelined(self: Connection, runs: Vec<Run>): Vec<Result<Rows, PgError>> {
     let answers: Vec<Result<Rows, PgError>> = [];
-    let s = Memory.load(self._state);
     let refused: PgError | undefined = undefined;
-    if (s.closed) { refused = failure("connection is closed"); }
-    else if (s.busy) { refused = failure("connection has an operation in progress"); }
-    else if (runs.length > PIPELINE) { refused = failure("invalid query"); }
+    if (runs.length > PIPELINE) { refused = failure("invalid query"); }
+    else { try { claim(self, OPERATION); } catch (e) { refused = e; } }
     const e2 = refused;
     if (e2 !== undefined) { for (const run of runs) { answers.push(Result.err(e2)); } return answers; }
-    let out = b""; let parsed = new Map<string, Use>(); let named = false; let uses: Vec<Option<Use>> = [];
-    for (const run of runs) {
-        if (!valid(run)) { uses.push(undefined); } else {
-            const use = prepare(self, run.sql, out, parsed, named);
-            if (use.fresh) { parsed.set(run.sql, use); named = named || use.name !== ""; }
-            bindExecute(out, use.name, run.params, use.describe); uses.push(use);
+    let s = Memory.take(self._state);
+    try {
+        if (s.closed) {
+            for (const run of runs) { answers.push(Result.err(failure("connection is closed"))); }
+            return answers;
         }
-    }
-    s.busy = true; Memory.store(self._state, s);
-    let broken: PgError | undefined = undefined;
-    if (out.length > 0) { try { write(s.stream, out); } catch (e) { broken = e; } }
-    for (const i of range(0, runs.length)) {
-        const use2 = uses[i];
-        if (use2 === undefined) { answers.push(Result.err(failure("invalid query"))); } else {
-            const e3 = broken;
-            if (e3 !== undefined) { answers.push(Result.err(e3)); } else {
-                try { const result = receive(s, use2.known, { kind: "none" }); if (result.length !== 1) {
-                    answers.push(Result.err(failure("expected one query result")));
-                }
-                    else {
-                        remember(self, runs[i].sql, use2, result[0]);
-                        answers.push(Result.ok(result[0]));
-                } } catch (e) { if (e.sqlstate === "") { broken = e; } else { forget(self, runs[i].sql, use2, e); }
-                    answers.push(Result.err(e)); }
+        let out = b""; let parsed = new Map<string, Use>(); let named = false; let uses: Vec<Option<Use>> = [];
+        for (const run of runs) {
+            if (!valid(run)) { uses.push(undefined); } else {
+                const use = prepare(self, run.sql, out, parsed, named);
+                if (use.fresh) { parsed.set(run.sql, use); named = named || use.name !== ""; }
+                bindExecute(out, use.name, run.params, use.describe); uses.push(use);
             }
         }
-    }
-    if (broken !== undefined) { if (!s.closed) { s.stream.dispose(); s.closed = true; } }
-    s.busy = false; Memory.store(self._state, s);
-    return answers;
+        let broken: PgError | undefined = undefined;
+        if (out.length > 0) { try { write(self._stream, out); } catch (e) { broken = e; } }
+        for (const i of range(0, runs.length)) {
+            const use2 = uses[i];
+            if (use2 === undefined) { answers.push(Result.err(failure("invalid query"))); } else {
+                const e3 = broken;
+                if (e3 !== undefined) { answers.push(Result.err(e3)); } else {
+                    try {
+                        const result = receive(s, self._stream, use2.known, { kind: "none" });
+                        if (result.length !== 1) { answers.push(Result.err(failure("expected one query result"))); }
+                        else {
+                            remember(self, runs[i].sql, use2, result[0]);
+                            answers.push(Result.ok(result[0]));
+                        }
+                    } catch (e) {
+                        if (e.sqlstate === "") { broken = e; } else { forget(self, runs[i].sql, use2, e); }
+                        answers.push(Result.err(e));
+                    }
+                }
+            }
+        }
+        if (broken !== undefined) { if (!s.closed) { self._stream.dispose(); s.closed = true; } }
+        return answers;
+    } finally { released(self, s); }
 }
 /** The results of each statement of the script SQL, run with the simple query protocol. */
 export function Connection.exec(self: Connection, sql: string): Vec<Rows> throws PgError {
@@ -1029,8 +1060,10 @@ export function Connection.transaction<T, E>(self: Connection, work: (connection
     return value;
 }
 function beginTransaction(self: Connection): bool throws PgError {
+    // A connection that a task holds has no state to read here: it is not idle.
+    if (Memory.load(self._busy) !== FREE) { throw failure("transaction requires an idle connection"); }
     let s = Memory.load(self._state);
-    if (s.closed || s.busy || s.transaction || s.status !== TRANSACTION_IDLE) {
+    if (s.closed || s.transaction || s.status !== TRANSACTION_IDLE) {
         throw failure("transaction requires an idle connection");
     }
     self.exec("BEGIN"); s = Memory.load(self._state); s.transaction = true; Memory.store(self._state, s);
@@ -1119,7 +1152,7 @@ export function pool(options: Options, size: i64): Pool throws PgError {
 }
 /** MADE with its stream given to no task (AWAY), or to the calling task: the pool's openers run in tasks of their own. */
 function handedOver(connection: Connection, away: bool): Connection throws PgError {
-    const stream = Memory.load(connection._state).stream;
+    const stream = connection._stream;
     try { if (away) { stream.detach(); } else { stream.adopt(); } } catch (e) {
         connection.dispose();
         throw failure(`cannot hand over a pool connection: ${e.message()}`);
@@ -1143,7 +1176,7 @@ function acquire(self: Pool): Connection throws PgError {
     const lent = Task.receive(self._idle);
     if (lent !== undefined) {
         let connection = lent;
-        if (Memory.load(connection._state).closed) {
+        if (Memory.load(connection._busy) === FREE && Memory.load(connection._state).closed) {
             try {
                 const fresh = connect(self._options);
                 connection = fresh;
@@ -1156,8 +1189,11 @@ function acquire(self: Pool): Connection throws PgError {
     } else { throw failure("the pool is closed"); }
 }
 function release(self: Pool, connection: Connection): void {
-    const s = Memory.load(connection._state);
-    if (!s.closed && (s.busy || s.transaction || s.status !== TRANSACTION_IDLE)) { connection.dispose(); }
+    // A connection that a task still holds goes back as it is: its state is the holder's, and dispose would do nothing.
+    if (Memory.load(connection._busy) === FREE) {
+        const s = Memory.load(connection._state);
+        if (!s.closed && (s.transaction || s.status !== TRANSACTION_IDLE)) { connection.dispose(); }
+    }
     Task.send(self._idle, connection);
 }
 /** One run of `sql` on a connection of the pool, pipelined with the runs of other tasks (see Pool). It
