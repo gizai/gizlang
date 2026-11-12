@@ -92,7 +92,8 @@ function main(): void {
   task of another thread.
 - Two types carry a value or a failure between tasks, each with one job. A `Promise<T, E>` is the outcome of a
   task's own body (`async`, `await`). A `Reply<T, E>` is the outcome that one task settles for another (a worker for
-  its caller).
+  its caller). `await` makes a fault of the Promise's task this task's fault; `promise.value(onFault)` throws it as the
+  error that `onFault` gives, so a caller that asks many workers goes on. `promise.cancel()` cancels its task.
 - A value costs approximately 13 ns through a plain channel between tasks.
 
 ### Crossing channels and cells
