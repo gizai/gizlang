@@ -683,8 +683,9 @@ function describe(n: i64): string {
   whether the task ended without a fault, and `Task.join(t)!` is its value.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
-  thread, and a replay line). A `Fault` that nothing catches is reported with its message, as a thrown `Error` is. A
-  thread's fault that nothing joined is printed when its spawner ends.
+  thread, and a replay line). `summary()` is the one line for an error message: the code, the name, the reason and
+  the innermost frame (`R004 assertion: n > 0 at f (main.giz:3)`). A `Fault` that nothing catches is reported with its
+  message, as a thrown `Error` is. A thread's fault that nothing joined is printed when its spawner ends.
 - `void f();` runs the call and drops its value, as in TypeScript. A failure of a call that throws is not dropped:
   it goes on to the caller, as in TypeScript. To ignore it, write `try { f(); } catch {}`:
   `try { sys.remove(path); } catch {}` ignores a file that is not there.

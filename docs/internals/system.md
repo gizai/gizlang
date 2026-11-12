@@ -86,6 +86,9 @@ function main(): void {
 - `respond(c, v)` also drops a late response when the task of the recipient has ended, and
   returns false. It cannot send into a slot that is used again. Ordinary sends to stale
   handles still give fault 14.
+- `deliver(c, v)` waits for room as `send` does, to a recipient that may leave: it returns false
+  when the channel is closed or its task has ended, before or while it waits, and never faults.
+  A worker streams the pieces of an answer to its caller this way.
 - `reply<T, E>()` is one answer from another task, which may fail. The worker calls `r.answer(() => work())` or
   `r.fail(e)`, as `respond` does. The caller's `r.wait(ms)` gives the value, throws the failure, or gives none after
   `ms`. `using r = reply<T, E>()` disposes it, so a late answer is dropped. `crossingReply` takes the answer of a
