@@ -427,11 +427,17 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
   ([compiler](compiler.md)), so a function breakpoint there stops at the fault with its locals. The failing function's
   callers call it too as the fault leaves them: a stop whose stack is the last fault stop's without its top frame goes
   on with no report. `setFunctionBreakpoints` of a client keeps this one.
-- A session ends: after 100 stops, at the end of standard input, or after `--timeout` (the debugger is killed).
+- `--attach PID` debugs a running program: `attach` takes the PID, and gdb's `stopped` event of the attach is the first
+  stop. gdb 15 answers `attach` before it knows, and does not report a refusal, so the session checks the process's
+  `TracerPid` after `configurationDone` (`traced`) and says why (`attachFailed`). Without `--break` each thread is
+  reported once, then the session detaches.
+- A session ends: after 100 stops, at the end of standard input, or after `--timeout` (the debugger is killed; with
+  `--attach` it is asked to detach).
 
 `tests/tools/debug` checks the metadata, the binary's DWARF, `giz debug --json` and `--dap` (its values too) against a small adapter
-(`adapter.giz`), and a session for an agent under gdb: requests on standard input, a condition, Gizlang values and the
-stop at a fault. `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
+(`adapter.giz`), a session for an agent under gdb: requests on standard input, a condition, Gizlang values and the
+stop at a fault, and `--attach` (a stop of a program that allows its tracer, and the refusal under `ptrace_scope` 1;
+skipped under 2 and 3). `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
 
 ## Private native release construction
 

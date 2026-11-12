@@ -649,7 +649,7 @@ the output. Refer also to [Gizlang for agents](https://gizstack.com/docs/platfor
 | Identify the toolchain and its operations | `giz capabilities` | JSON (`gizlang.capabilities.v1`) |
 | Get source diagnostics, without tests or execution | `giz check --json FILE` | JSON, or nothing |
 | Run tests and read each result | `giz test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
-| Stop at lines and faults and read the frames and variables | `giz debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE` ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
+| Stop at lines and faults and read the frames and variables | `giz debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE`; `giz debug --attach PID` for a running program ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
 | Read declarations, effects and the source hash | `giz outline --json FILE` | JSON |
 | Change declarations in one checked transaction | `giz edit FILE` (request on standard input) | Report, or JSON (`gizlang.edit`) |
 | Read the declarations about some words | `giz context FILE WORD...` | Source text |
