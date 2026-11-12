@@ -136,13 +136,14 @@ export function paid(status: Status): i64 {
     switch (status.kind) { case "open": { return 0; } case "paid": { return status.amount; } }
 }
 ```
-`status.kind === "paid"` also narrows a `const` or parameter, so `r.value` reads the case:
-- in `if (r.kind === "ok") { ... }`;
-- after `if (r.kind === "err") { return ...; }`, once one case is left (each such `if` rules out its case).
+`status.kind === "paid"` also narrows a `const` or parameter, so `status.amount` reads the case:
+- in `if (status.kind === "paid") { ... }`;
+- after `if (status.kind === "open") { return ...; }`, once one case is left (each such `if` rules out its case).
 
-Tests joined by `&&`, `||` and `!` narrow too. In `a.kind === "ok" && a.value > 0`, the right side sees `a` ok. After
-`if (a.kind === "err" || a.value < 0) { return ...; }`, `a` is ok. Inside one expression (`?:`, `&&`, `||`, `?.`) a
-`let` narrows too, because no assignment can run there. An `if` block narrows only a `const` or parameter.
+Tests joined by `&&`, `||` and `!` narrow too. In `status.kind === "paid" && status.amount > 0`, the right side sees
+`status` paid. After `if (status.kind === "open" || status.amount < 0) { return ...; }`, `status` is paid.
+Inside one expression (`?:`, `&&`, `||`, `?.`) a `let` narrows too, because no assignment can run there.
+An `if` block narrows only a `const` or parameter.
 
 In a `.ts` file, `p.f !== undefined` narrows the optional field `p.f` (or `p.f.g`) to its value: in the `if` block and in
 the tests after it in `&&`, unless the block assigns the field or a part of its path. As in TypeScript, a call in the
@@ -194,7 +195,7 @@ function find(id: string): Option<Line> {
 }
 export function total(id: string): Option<i64> { const o = try find(id); return o.qty; }
 ```
-Use `opt ?? fallback`, `res.valueOr(fallback)` and `x!`. `x!` faults when
+Use `opt ?? fallback`, `f().valueOr(fallback)` for a call that throws, and `x!`. `x!` faults when
 the value is absent.
 
 **Loops**: `for (const x of v)` (`for (let x of v)` when the body assigns `x`), `for (const i of range(0, n))`, `for (let i = 0; i < n; i++)` (a `continue` runs the

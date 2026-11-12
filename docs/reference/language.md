@@ -311,7 +311,7 @@ export type Person = {
  * The person's name, trimmed.
  * @param self - the person
  * @returns the name without surrounding spaces
- * @throws nothing: the Result's err is never made
+ * @throws nothing: the function never throws
  * @example
  * ```
  * @Table("x") // a fence keeps @ lines inside the example
@@ -341,7 +341,7 @@ plain comment.
 | --- | --- |
 | `@param NAME TEXT` | A parameter. An optional `- ` can follow the name. Can repeat. |
 | `@returns TEXT` | The result. |
-| `@throws TEXT` | The meaning of the `err` case of the Result. |
+| `@throws TEXT` | The failure that the function throws, and its meaning. |
 | `@example` | An example. A ```` ``` ```` fence keeps `@` lines inside the example. Can repeat. |
 | `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `giz check` and the LSP. It never makes a build fail. |
 | `@mustUse REASON` | On a record or union type: dropping a value of this nominal type in an expression statement is `E_MUST_USE`. Bind, return or pass the value. Generic instances and calls through function values keep the contract. `void` does not bypass it. |
@@ -505,7 +505,7 @@ Each `case` covers one kind, one time. A `switch` that covers every kind needs n
 - A function type can declare `throws`: `(q: Q) => R throws E`, or `=> void throws E`. A call through such a value
   propagates its error, as a call of a function that declares `: R throws E` does. Its value is the same as one of
   `(q: Q) => Result<R, E>`, so each goes where the other is expected. An arrow with no result type where a throwing
-  type is expected throws too: `return v` gives ok(v). Where that type is a generic one (`work: (c: C) => T throws E`),
+  type is expected throws too: `return v` gives `v`. Where that type is a generic one (`work: (c: C) => T throws E`),
   an arrow whose body is one `return v` (or `return try v`) takes v's type for T once its parameters have theirs, and
   takes E from the argument that fixes it (`with(n, (c) => c.id * 10, toMine)`). A `throw` in an arrow returns the error only when the arrow
   declares `throws`: `(q): R throws E => { ... }`.
@@ -620,9 +620,9 @@ helpers:
 
 ## Errors
 
-A function that can fail says so in its signature: `function half(n: i64): i64 throws string`. It returns a
-`Result<i64, string>`, and its callers take the value (`i64`) of a call: a failure returns from the caller as the
-same failure, so a caller that throws the same type needs no code for it.
+A function that can fail says so in its signature: `function half(n: i64): i64 throws string`. Its callers take the
+value (`i64`) of a call: a failure returns from the caller as the same failure, so a caller that throws the same type
+needs no code for it.
 
 ```typescript gizlang
 function half(n: i64): i64 throws string {
@@ -651,7 +651,7 @@ function describe(n: i64): string {
 - `using x = e;` in a block is `const x = e;` with the rest of the block in `try { ... } finally { x.dispose(); }`, as
   TypeScript 5.2 runs it: `x` is disposed at every exit of the block, and two of them in reverse order. A class names
   the method `[Symbol.dispose]()`, which is its method `dispose`.
-- `return v;` in a function that throws returns `v` as the `ok` case of its `Result`. `: void throws E` returns no value.
+- `return v;` in a function that throws returns `v`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
   (`gizlang: R004 thrown odd 7`), or a record with a `code: i64` field (an `IoError`), by its type, code and system
@@ -660,7 +660,7 @@ function describe(n: i64): string {
 - `main` does not throw, even when it is written `: void throws E`: what it throws ends the program with that fault
   and exit status 1, as an uncaught throw ends a TypeScript program.
 - A call that throws is the `Result` itself where a `Result` is expected:
-  - a typed `const` (`const r: Result<i64, string> = half(n)`), an argument (a generic `Result<T, E>` one too), or a
+  - a typed `const`, an argument (a generic `Result<T, E>` one too), or a
     `return` of a function that returns a `Result`;
   - a `switch` subject whose cases are the cases of `Result`, the operand of `try`, and `f().kind === "err"`;
   - an untyped `const r = half(n)` that the rest of its block reads as a `Result` (`switch (r.kind)` with `case "ok"` or
@@ -683,11 +683,9 @@ function describe(n: i64): string {
   waits.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
-  the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
-  `try Task.join(t)` of a task whose value is a `Result<T, E>` is `T`, and the task's failure goes on to the caller.
-  So is `try r` of `const r = Task.join(t)`; where the code reads `r` as a `Result` (`r.isOk()`, `r.kind === "err"`), it is
-  the join's, whose `err` is the `Fault`, and `switch (r.kind)` reads the task's own `Result`, which has `ok` and `err` cases of its own. A member of the join itself is the join's too: `Task.join(t).isOk()` tells
-  whether the task ended without a fault, and `Task.join(t)!` is its value.
+  the function does not throw `Fault`. In a function that throws `Fault`, `try Task.join(t)` gives the value and passes
+  the failure on. To test whether the task ended without a fault, write `try { Task.join(t); } catch (f) { ... }`.
+  `Task.join(t)!` is its value.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
   thread, and a replay line). `summary()` is the one line for an error message: the code, the name, the reason and
@@ -878,36 +876,32 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
 
 ### `gizlang/core`
 
-- `Result`, `Option`, `valueOr` and `unwrap`. `r.valueOr(y)` gives the value of the `Result` `r`, or `y`. `unwrap`
-  gives the value, or fault R004 that says the error as an uncaught throw does (a string, or an Error's message).
+- `Option`, `valueOr`, `??` and `!`. `f().valueOr(y)` gives the value of the call `f()`, or `y` when it fails. `f()!`
+  gives the value, or faults with R004 and the error text, as an uncaught throw does (a string, or an Error's message).
   `x ?? y` gives the value of the `Option` `x`, or `y`, which runs only when `x` is none.
 - `assert(false)` ends a path, as `return` does.
 
-#### Option and Result methods
+#### Option methods and call forms
 
 **Optional results.** `find` gives an `Option` rather than a -1 index, and `??` takes a missing
 value's fallback lazily. `Task.zip(first, second)` starts two independent tasks and joins both,
 returning a typed pair or Fault.
 
-**Map optional and successful results.** `option.map((value: T) => f(value))`
-returns `Option<U>` without unwrapping. `option.andThen(f)` chains a function
-that returns `Option<U>`; `result.map(f)` changes only the `ok` value and
-preserves `err`. The compiler dispatches `Vec.map` to its vector builtin and other `map` calls to their typed receiver
-methods.
+**Map optional results.** `option.map((value: T) => f(value))` returns `Option<U>` without unwrapping.
+`option.andThen(f)` chains a function that returns `Option<U>`. The compiler dispatches `Vec.map` to its vector builtin
+and other `map` calls to their typed receiver methods.
 
-**Inferred callback results.** For `Option<T>` or `Result<T, E>`, `.map(x => f(x))`
-infers both the `x: T` input and the result type from `f(x)`. Generic callback
-parameters can use the same syntax after earlier call arguments establish their
-types. The compiler keeps effect checking and preserves absent/error branches.
+**Inferred callback results.** For `Option<T>`, `.map(x => f(x))` infers both the `x: T` input and the result type from
+`f(x)`. Generic callback parameters can use the same syntax after earlier call arguments establish their types. The
+compiler keeps effect checking and preserves absent/error branches.
 
 **Callback parameters.** A generic callback parameter bounded by a function type
 (`F extends (value: T) => bool`) gives a lambda its parameter types, and `F` stays the lambda's
 own closure type.
 
-**Composing fallible results.** `result.mapErr(e => message(e))` converts only
-an error. `result.andThen(x => next(x))` chains another `Result` with the same
-error type. `try parser(input).mapErr(e => explanation(e))` propagates a mapped
-error without a temporary default and a two-case `switch`.
+**Composing fallible calls.** `f().mapErr(e => message(e))` converts only the failure of a call.
+`try parser(input).mapErr(e => explanation(e))` propagates a mapped error without a temporary default and a two-case
+`switch`.
 
 ### `gizlang/text`
 
@@ -939,7 +933,7 @@ Functions:
 | `uvarintSize`, `writeUVarint`, `readUVarint(data, offset, bits)` | Unsigned LEB128. |
 | `varintSize`, `writeVarint`, `readVarint` | Zigzag signed LEB128. |
 
-The varint readers return `Result<{value, next}, string>`. They reject truncation, invalid
+The varint readers give `{value, next}`, or throw `string`. They reject truncation, invalid
 offsets and values larger than the declared bit width (1 to 64). They accept existing
 encodings that are not minimal but are in range. Offsets and `next` are byte positions. The
 readers do not allocate a slice and do not silently narrow a value.
@@ -983,7 +977,7 @@ The case methods of `gizlang/text` stay ASCII, for protocol text.
 JavaScript regular expressions, in time linear in the text, as in RE2. There are no
 backreferences and no lookaround.
 
-- `regex(pattern, flags)` gives a `Result<Regex, RegexError>`.
+- `regex(pattern, flags)` gives a `Regex`, or throws `RegexError`.
 - Then use `test`, `matchAt(text, from)` (the spans), `exec(text)` (the texts, as in TypeScript), `matchAll`,
   `count`, `replaceAll` (`$1`, `$&`, `$$`)
   and `split`. Offsets are byte offsets. `m.group(i)` gives a group.
@@ -1044,7 +1038,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 
 | Function | Meaning |
 | --- | --- |
-| `certificate(dir, directoryUrl, domains, contact)` | Returns `Result<Certificate, AcmeError>`. Uses the stored certificate while more than one third of its lifetime remains. Otherwise, orders and stores a new certificate. |
+| `certificate(dir, directoryUrl, domains, contact)` | Returns a `Certificate`, or throws `AcmeError`. Uses the stored certificate while more than one third of its lifetime remains. Otherwise, orders and stores a new certificate. |
 | `challenge(dir, request)` | HTTP-01 handler. Mount it at `/.well-known/acme-challenge/` on public HTTP port 80 before requesting a certificate. Unknown tokens give 404. |
 | `renew(dir, directoryUrl, domains, contact, credentials)` | Starts a task. It renews at two thirds of the certificate lifetime and replaces the shared TLS credentials. The task's value is the error that stopped renewal (`Option<AcmeError>`): join the task to receive it, or cancel it to stop. |
 | `jws(key, kid, nonce, url, payload)` | Flattened ES256 JWS. An empty `kid` uses `jwk`. An empty payload is POST-as-GET. |
@@ -1097,18 +1091,18 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `utc`, `utcMs`, `iso` and `weekday` change milliseconds since 1970 into UTC dates and back,
   as the JavaScript `Date` does.
 - `zone(dir, "Asia/Seoul")` reads a TZif v1 to v3 file relative to a `gizlang/system` `Dir`
-  at the root of the zoneinfo directory. It gives `Result<Zone, TimeError>`. An I/O error
+  at the root of the zoneinfo directory. It gives a `Zone`, or throws `TimeError`. An I/O error
   keeps its `code`.
 - `zone.offset(ms)` is the offset in seconds east of UTC. `zone.local(ms)` is a `DateTime`.
-- `zone.instant(dateTime)` gives a Result with the "compatible" resolution of Temporal: the
-  earlier instant in an overlap, and forward by the gap for a skipped time.
+- `zone.instant(dateTime)` gives the instant, or throws `TimeError`. It uses the "compatible" resolution of Temporal:
+  the earlier instant in an overlap, and forward by the gap for a skipped time.
 - POSIX footer rules continue after the transition table. An empty footer keeps the last offset.
 - Leap-second files are refused, because instants are POSIX milliseconds.
 - `addDays`, `addMonths` and `addYears` operate on a `DateTime`. They keep its clock and
   clamp the ends of months. `daysBetween(from, to)` is the signed difference of civil dates.
   It ignores the clock. Apply `zone.instant` after calendar arithmetic to resolve DST.
 - `zone.iso(ms)` includes an offset, with seconds when necessary.
-- `parseIso(text)` gives `Result<i64, TimeError>` for extended ISO calendar date-times with
+- `parseIso(text)` gives `i64`, or throws `TimeError`, for extended ISO calendar date-times with
   `Z` or `±HH:MM[:SS]`, signed six-digit years, and a maximum of three fraction digits.
 
 ### `gizlang/system` summary
@@ -1135,7 +1129,7 @@ also gives:
 - `temporaryDir()`: a private directory. It is removed on close, or at task or World
   teardown. Its `temporaryPath()` lets child programs use it.
 - `exit(code)`: ends the process without a print of the result of `main`.
-- A POSIX layer with `Result<_, IoError>` (its `code` is the negated errno): descriptors (`openFd`, `readFd`,
+- A POSIX layer that throws `IoError` (its `code` is the negated errno): descriptors (`openFd`, `readFd`,
   `writeFd` with a position or -1 for the cursor, `seekFd`, `syncFd`, `truncateFd`, `closeFd`), metadata
   (`stat(path, follow)`, `statFd`, `statFs`, `access`, `changeMode`, `changeOwner`, `setTimes`), directories
   (`makeDir`, `makeTempDir`, `readDir`, `removeDir`), links (`linkPath`, `symlinkPath`, `readSymlink`,
@@ -1156,7 +1150,7 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
 ### `gizlang/json`
 
 - `Json` holds null, boolean, number, string, array and object (with ordered keys).
-- `parse(text)` gives a `Result` with a `JsonError` offset. `stringify(value)` gives text.
+- `parse(text)` gives `Json`, or throws a `JsonError` with its offset. `stringify(value)` gives text.
   They agree with JavaScript `JSON.parse` and `JSON.stringify`, but a lone surrogate escape
   becomes U+FFFD.
 - The parser copies each unescaped string one time and decodes escaped runs in slices. It
@@ -1260,7 +1254,7 @@ text in the Prometheus exposition format 0.0.4.
 
 - Declare a metric with its label names and every series (its label values):
   `counter(name, help, labels, values)`, `gauge(name, help, labels, values, scale)` and
-  `histogram(name, help, labels, values, bounds, scale)`. The result is `Result<Metric, string>`.
+  `histogram(name, help, labels, values, bounds, scale)`. Each gives a `Metric`, or throws `string`.
 - `metric.at(values)` is the series (an `Option`). Keep it: the lookup is linear.
 - `series.add(n)`, `series.set(v)`, `series.observe(v)` and `series.value()` use `i64` values in
   the base unit. `scale` (a power of ten) is the number of base units in one exposed unit.
@@ -1287,7 +1281,7 @@ An RFC 4180 `reader(data: bytes)`:
 - Loop with `next()`. Then `count()` and `field(i): Option<Field>` give absolute `start` and
   `end` byte ranges without copies. The ranges exclude the outer quotes. `escaped` marks
   doubled quotes.
-- `text(i): Result<string, CsvError>` copies and unescapes when you ask. It rejects invalid UTF-8.
+- `text(i): string throws CsvError` copies and unescapes when you ask. It rejects invalid UTF-8.
 - `number(i): Option<f64>` and `integer(i): Option<i64>` parse whole fields in place
   (`Text.decimalPrefix`). Empty, escaped, missing or invalid numbers give none.
 - LF and CRLF end records. Quoted newlines stay.
@@ -1697,7 +1691,7 @@ Decoders. Two streaming decoders read DEFLATE (RFC 1951, 1950 and 1952) and zstd
   read all frames that the zstd tool writes, `--long=27` included.
 - Push API: `zstdDecoder()` and `inflater(framing)` make decoders with no output limit. Give
   each piece of input to `feed(bytes)`, and call `finish()` after the last piece. Each call
-  returns `Result<bytes, string>`: the output that is ready, or the error message with its
+  gives `bytes`, or throws `string`: the output that is ready, or the error message with its
   input offset. `finish()` returns an error if the stream or frame did not end.
 - Pull API: put input in with `write(bytes)`. Call `close()` after the last input. `read()`
   gives the next output, at most 256 KiB (inflate) or 1 MiB (zstd). It gives 0 bytes when the
@@ -1864,8 +1858,8 @@ one typed handler, not a configuration file.
 | `proxy(pool, upstream, request)` | Forwards, as `proxy_pass` with upstream `keepalive` does: on a kept connection of the `Pool` to the `Origin`. It drops hop-by-hop headers and sends the authority of the upstream as Host. A failure is 502. |
 | `under(path, prefix)` | Routes by whole path segments. |
 | `compressed(request, response)` | Compresses a response with gzip, as the nginx `gzip on` does. |
-| `setCookie(name, value, maxAge, secure): Result<string, string>` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
-| `setCookieAt(path, name, value, maxAge, secure): Result<string, string>` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
+| `setCookie(name, value, maxAge, secure): string throws string` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
+| `setCookieAt(path, name, value, maxAge, secure): string throws string` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
 | `decodeForm`, `query` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
 | `text(status, body)`, `json(status, body)`, `html(status, body)` | A plain text, JSON or HTML answer that no cache keeps (`no-store`). |
 | `bearer(request)` | The token of `Authorization: Bearer`, or `""`. |
@@ -1875,7 +1869,7 @@ one typed handler, not a configuration file.
 
 ##### Form decoding
 
-`decodeForm(encoded): Result<Params, HttpError>` reads `application/x-www-form-urlencoded`
+`decodeForm(encoded): Params throws HttpError` reads `application/x-www-form-urlencoded`
 text. It splits at `&` and at the first `=` in each field. A field without `=` has an empty
 value. It skips empty parts. It changes `+` to a space and decodes percent escapes one time.
 It keeps all names and values in input order, including duplicates and empty names.
@@ -1889,13 +1883,13 @@ It keeps all names and values in input order, including duplicates and empty nam
 The decoder returns `HttpError` with status 400 and code 0 for a malformed percent escape,
 invalid decoded UTF-8 in a name or value, or input above a limit. It returns no partial result.
 
-`query(request): Result<Params, HttpError>` uses `decodeForm` on the text after `?`. A request
+`query(request): Params throws HttpError` uses `decodeForm` on the text after `?`. A request
 without `?` gives empty `Params`. Decode the query one time for each request.
 
 Routing:
 
 - Declare `Route<T>(method, pattern, target)` values. Compile them one time with
-  `router(declarations): Result<Router<T>, string>`.
+  `router(declarations): Router<T> throws string`.
 - `routes.resolve(request)` returns a typed target and `Params`, or an HTTP error response.
   `Params` holds `{name}` segments and a final `*rest`, decoded one time (`get`, `integer`).
 - The specificity of literal, capture and rest segments does not depend on the order of
@@ -1921,22 +1915,22 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   parameters (`none` is NULL). It returns `Rows` with `columns`, `rows` of text options,
   `command` and `affected`.
 - `exec(sql)` runs a script of many statements and returns each result.
-- Both return `Result<..., PgError>`. `PgError` has `sqlstate`, `message`, `detail`, an
+- Both give their value and throw `PgError`. `PgError` has `sqlstate`, `message`, `detail`, an
   optional `position` and the transport `code`.
 - Notices are ignored. Server errors are drained through ReadyForQuery, so the connection
   can be used again.
-- `connection.transaction(work, failure)` commits a successful `Result` or rolls back an error.
-  Use that connection only for that work. The work returns `Result<T, E>`. Its error reaches
+- `connection.transaction(work, failure)` commits when the work returns, or rolls back when it throws.
+  Use that connection only for that work. The work gives `T` and throws `E`. Its error reaches
   the caller unchanged. `failure` converts the `PgError` of BEGIN or COMMIT to `E`.
 - `close()` ends the connection.
 - `pool(options, size)` opens `size` connections that tasks share. `pool.with(work, failure)`
-  lends one connection to work that returns `Result<T, E>`. `failure` converts the `PgError` of
+  lends one connection to work that gives `T` and throws `E`. `failure` converts the `PgError` of
   a failed loan to `E`. It waits while all connections are lent. When the work leaves a
   connection closed, busy or in a transaction, the next loan opens it again.
   `pool.dispose()` waits for the connections and closes them.
 - Decode numbers with `parseI64` and `parseF64` of `gizlang/text`, and PostgreSQL `t`/`f`
   with `boolean(value)`.
-- There is no ORM, no COPY and no TLS.
+- There is no ORM.
 
 ### `gizlang/sql/sqlite`
 
@@ -2003,7 +1997,7 @@ function main(): void {
 ```
 
 - Use `count()`, `capacity()`, `get(index): Option<T>`, `set(index, value): bool`,
-  `append(value): Result<i64, string>` and `pop(): Option<T>`.
+  `append(value): i64 throws string` and `pop(): Option<T>`.
 - To append or remove the tail keeps the preceding indexes. Invalid indexes leave the value
   unchanged.
 - Writes replace bounded vectors of immutable payload carriers along one radix path, with
@@ -2137,7 +2131,8 @@ Use `assert` for a condition that must hold. It is the only contract form: a fai
 - A call through an interface value whose method has no row costs the effects of the
   implementations of that method in the program, not every effect. Thus a `Task.thread` or
   `parallel` body can call such a method when its implementations are pure.
-- A `Task.parallel` body can only fail and allocate. What it calls through values must declare a maximum of
+- A `Task.parallel` body can only fail and allocate. A body that throws makes the call throw its first failure in
+  index order; the call then gives the values (`Vec<T>`). What it calls through values must declare a maximum of
   `{fail, alloc}`.
 - A `Ref` in what a `Task.parallel` body captures, when the call starts, is R014: the workers cannot share the
   caller's heap. The check is of the values, so an `Option<Ref<T>>` field that is `undefined` then crosses.

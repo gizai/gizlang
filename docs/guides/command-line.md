@@ -752,6 +752,6 @@ giz codec types.giz Item
 import {JsonReader, JsonError, reader, writeString, writeInteger, writeNumber} from "gizlang/json";
 …
 export function encodeItem(value: Item): string { let out = b""; writeItem(out, value); return string(out); }
-export function decodeItem(text: string): _JsonCodecCore.Result<Item, JsonError> {
+export function decodeItem(text: string): Item throws JsonError {
 …
 ```
