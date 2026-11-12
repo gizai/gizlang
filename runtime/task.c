@@ -512,6 +512,10 @@ static _Atomic int64_t listening;
 void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
 /* Where a task's code is: its closure's site, or main for the process's root. */
 static const char *site_of(const Gizlang_Task *task) { return task->site ? task->site : "main"; }
+/* The name of the next task this thread spawns: the async function whose call starts it (its frame's name), which the
+ * compiler passes before the call of gizlang/task's wrapper that spawns the task. */
+static GIZLANG_TLS const char *named;
+void gizlang_task_named(const char *frame) { named = frame; }
 /* Where the running task started, when it keeps old code for good: TABLE is its pin, a call's table (it started inside
  * a live call, as the task of an async call does), and no longer the newest. Said once for a task; NULL otherwise.
  * A server loop started by an async call answered with its first generation forever, and nothing said so
@@ -1069,7 +1073,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     prepare_stack(&task->sp, task->stack, task->stack_size);
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
     task->live_generation = task->live_base = gizlang_live_pin(); task->live_noted = 0;
-    task->key = key; task->key_length = key_length; task->site = site;
+    task->key = key; task->key_length = key_length; task->site = named ? named : site; named = NULL;
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
     task->memory_scope = gizlang_memory_scope;
