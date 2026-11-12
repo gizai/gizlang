@@ -800,7 +800,7 @@ another by its manifest name (`"geometry"`). To make a package, add dependencies
 ## Tasks and channels
 
 An `async` function runs as a task: its call gives a Promise at once, and `await` waits for its value
-([details](../reference/typescript.md)). Tasks are the general form. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task.
+([details](../reference/typescript.md)). Tasks are the general form. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task. I/O includes a call that names a path (open, info, make, rename, remove): the other tasks of the thread can run during it, so finish a step on shared state (a `Memory.take` and its store, a check and the make it guards) before such a call.
 
 ```typescript gizlang
 import * as Task from "gizlang/task";

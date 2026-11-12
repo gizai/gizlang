@@ -156,6 +156,11 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - A task suspends at `Task.pause`, `Task.sleep`, `Task.join`, a channel send to a full channel or receive from an empty
   one, `Cell.wait`, a stream read, write, connect or accept, a child process wait, and a file read or write that misses
   the cache. GizDB follows (`db.changed`) wait on a cell or a channel, so they suspend too.
+- A path call (open, info, make, rename, remove, a directory's entries) suspends too in a program that listens, when
+  another task of the thread would wait (`gizlang_task_blocking`, below). So every path call is a point where other
+  tasks of the World run, as a read is: a `Memory.take` held across one is R-40203 for the next task that takes the
+  Ref, and a check-then-make with one between runs twice. Since that change, db/pg/cluster.giz started one database
+  twice and the Desk's access store was taken twice; both held a step open across a path call.
 - A task holds its World's thread through computation, a call of a native function (SQLite, `Native.call`) and a
   cached file read. Work that takes long goes to `Task.thread` (its own thread and World) or `Task.parallel`.
 - In a process that listens (its clients wait), when a task held the thread for 100 ms or more while other tasks or
