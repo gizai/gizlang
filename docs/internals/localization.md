@@ -132,8 +132,9 @@ A site of pages speaks English and the language of each catalog beside its pages
 - Each answer has `Content-Language`; an unprefixed one has `Vary: Accept-Language, Cookie` too. `<html lang dir>` follows the locale
   (`dir="rtl"` for Arabic, Hebrew, Persian, Urdu …), and the kernel updates both on client navigation.
 - The head lists `<link rel="alternate" hreflang>` for each language and `x-default`.
-- Root-relative `href` and `action` links of a page, and of its live patches, point to the same language (`/pricing` in a Korean page is
-  `/ko/pricing`). A link with `hreflang` (the picker's), a file (`/logo.svg`) and `/_giz/…` stay.
+- Root-relative `href` and `action` links of a page, and of its live patches, that name a route of the site point to the same language
+  (`/pricing` in a Korean page is `/ko/pricing`). Any other address (a file, `/_giz/…`, an app's own mount) and a link with `hreflang`
+  (the picker's) stay.
 - `<LanguagePicker {locale} {languages} path={request.path}/>` (gizweb) lists each language in its native autonym (English, Français, 日本語) with
   `lang` and `hreflang`, marking the current one with `aria-current`.
 
