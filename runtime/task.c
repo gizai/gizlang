@@ -651,7 +651,7 @@ static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_
 static pthread_once_t watch_once = PTHREAD_ONCE_INIT;
 static Gizlang_Scheduler *watch_list;
 static void *watch_loop(void *unused) {
-    (void)unused;
+    (void)unused; gizlang_signal_stack();
     for (;;) {
         struct timespec step = {0, 250 * 1000000}; nanosleep(&step, NULL);
         int64_t now = gizlang_clock_ms();

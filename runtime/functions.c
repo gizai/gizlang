@@ -376,7 +376,7 @@ static int64_t remember(const char *hash, int64_t entry) {
     return entry;
 }
 static void *compile_jobs(void *argument) {
-    (void)argument;
+    (void)argument; gizlang_signal_stack();
     for (;;) {
         pthread_mutex_lock(&loaded_lock);
         Job *job = queued;
