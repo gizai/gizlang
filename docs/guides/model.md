@@ -171,7 +171,7 @@ tables. A record inherits the grants of its ancestors.
 | --- | --- |
 | The Shapes of the two tables (`db.install` makes them) | `Policy.shapes()` |
 | Put records under a parent, in the transaction that inserts them | `Policy.place(nodes, parent)` |
-| Select the records of a subtree (`q.within(name, descendants(ref), "descendant")` on a `Query<R>`) | `Policy.descendants(ref)` |
+| Select the records of a subtree, on a `Query<R>` | `q.within(name, Query.from<Policy.AncestryRow>().filter((it) => it.ancestor === ref.text()).values(), "descendant")` |
 | Move a record with its subtree (a cycle is refused) | `Policy.move(node, parent)` |
 | Give or remove a role | `Policy.grant(principal, target, role, expires, now, by)`, `Policy.revoke(principal, target)` |
 | Decide for an actor | `Policy.decide(source, actor, target, risk, now)` |
