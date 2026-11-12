@@ -25,7 +25,8 @@ writes them.
 ## Start a session
 
 `giz debug FILE [ARGS...]` builds FILE for a debugger (`giz build --debug`: unoptimized, with DWARF for its lines,
-functions, arguments and locals) and runs it in a session. These examples use this program:
+functions, arguments and locals) and runs it in a session. `giz debug --attach PID` debugs a program that already runs
+([attach](#attach-to-a-running-program)). These examples use this program:
 
 ```gizlang title="main.giz"
 type Point = { x: i64; y: f64; };
@@ -97,8 +98,16 @@ stops at each place, reports the stop, the value of each `--eval EXPRESSION`, an
 giz debug --json --break main.giz:4 --eval twice main.giz
 ```
 
-Every session ends: after 100 stops it ends the program, and `--timeout SECONDS` ends it after that time. The exit
-status is 0 when the program exits with 0.
+Every session ends: after 100 stops it ends the program, and `--timeout SECONDS` ends it after that time. With `--attach`
+it detaches instead, and the program goes on. The exit status is 0 when the program exits with 0.
+
+### Attach to a running program
+
+`giz debug --attach PID` debugs a program that already runs, instead of building FILE. The debugger reads the binary
+from `/proc/PID/exe`, so build the program with `giz build --debug` first. Without `--break` it stops each thread once,
+reports its frames and values as a stop does, and detaches: the program goes on. With `--break` it is a scripted run,
+as above. On Linux, Yama `ptrace_scope` 1 (a common default) lets a debugger attach only to its own child. Then run the
+program under `giz debug FILE`, or allow attaching until the next boot with `sudo sysctl kernel.yama.ptrace_scope=0`.
 
 ### In an editor
 
