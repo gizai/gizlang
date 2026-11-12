@@ -1604,7 +1604,8 @@ it runs:
 
 - The Giz sign-in that `giz auth login` saves: `credentials(base, rejected)` gives a bearer token,
   `gizstackApi(pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
-  `signedIn()` whether there is one.
+  `signedIn()` whether there is one. `deviceStart(base)` and `deviceFinish(base, device)` sign in with a code the
+  person enters on any device, as `giz auth login --device` does.
 
 ### `gizlang/providers`
 
