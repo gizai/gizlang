@@ -536,7 +536,7 @@ static Pem *pem_of(int32_t *status, int64_t credentials) {
     Pem *pem = at ? at->pem : NULL;
     if (pem) pem->refs++;
     pthread_mutex_unlock(&engines_lock);
-    if (!pem) *status = GIZLANG_FAULT_TASK;
+    if (!pem) *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "the TLS credentials are not there (they were disposed)");
     return pem;
 }
 /* The PEM chain of credentials CREDENTIALS: sdk/net/tls.giz builds and checks their OCSP request and answer. */
@@ -614,7 +614,7 @@ int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64
     pthread_mutex_lock(&engines_lock);
     if (previous) {
         Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
-        if (!at) { pthread_mutex_unlock(&engines_lock); free(pem); *status = GIZLANG_FAULT_TASK; return 0; }
+        if (!at) { pthread_mutex_unlock(&engines_lock); free(pem); *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "the TLS credentials to replace are not there (they were disposed)"); return 0; }
         Pem *old = at->pem; at->pem = pem;
         pthread_mutex_unlock(&engines_lock); pem_release(old); return previous;
     }
@@ -635,7 +635,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     Pem *pem = at ? at->pem : NULL; int64_t named = at && at->aliases;
     if (pem) pem->refs++;
     pthread_mutex_unlock(&engines_lock);
-    if (!pem) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!pem) { *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "the TLS credentials are not there (they were disposed)"); return 0; }
     uint8_t random[64];
     int error = getentropy(random, sizeof random) ? -errno : 0;
     Engine *engine = error ? NULL : calloc(1, sizeof *engine);

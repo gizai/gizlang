@@ -23,7 +23,7 @@ char *gizlang_cstring(char *out, size_t capacity, uint64_t address, int64_t leng
 /* A reader that closed the console (`giz work list | head -1`) ends the program as SIGPIPE ends a
  * Unix filter: no fault (R006 was printed for every such pipe). Other write errors stay R006. */
 static int32_t console_failed(void) {
-    if (errno != EPIPE) return GIZLANG_FAULT_CONSOLE;
+    if (errno != EPIPE) return gizlang_fault_because(GIZLANG_FAULT_CONSOLE, "a write to the console failed");
 #ifndef _WIN32
     signal(SIGPIPE, SIG_DFL);
     raise(SIGPIPE);
@@ -32,7 +32,7 @@ static int32_t console_failed(void) {
 }
 /* A line on standard output (STREAM 1, print) or standard error (2, printError). */
 int32_t gizlang_console_print(Gizlang_Context *ctx,int32_t stream,uint64_t address,int64_t length) {
-    if(!(ctx->grants&GIZLANG_GRANT_CONSOLE))return GIZLANG_FAULT_CONSOLE;
+    if(!(ctx->grants&GIZLANG_GRANT_CONSOLE))return gizlang_fault_because(GIZLANG_FAULT_CONSOLE, "this code may not print: a Task.parallel body and a pure worker have no console");
     FILE *out=stream==2?stderr:stdout;
     if(length&&fwrite((const void *)(uintptr_t)address,1,(size_t)length,out)!=(size_t)length)return console_failed();
     return fputc('\n',out)==EOF?console_failed():0;

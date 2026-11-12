@@ -28,6 +28,19 @@
 #include <sys/syscall.h>
 #endif
 
+/* The reasons of R014 that many calls share (gizlang_fault_because): the fault's name alone has many causes. */
+#define NO_TASKS "tasks do not run in this context (it has no scheduler)"
+#define NO_CHANNEL "the channel or cell is not there: it was closed, or the task that made it ended (Task.lasting keeps one for its thread)"
+#define NO_TIMER "a timer could not start"
+static int32_t refuse(const char *why) { return gizlang_fault_because(GIZLANG_FAULT_TASK, why); }
+/* A value refused at a thread's edge (gizlang_value_transfer gave the reference and the path to it): WHOSE it is, and
+ * SITE, where its closure is (`NAME (FILE:LINE)`), when there is one. */
+static int32_t unsent(const char *whose, const char *site) {
+    gizlang_fault_adding(" of "); gizlang_fault_adding(whose);
+    if (site) { gizlang_fault_adding(" "); gizlang_fault_adding(site); }
+    gizlang_fault_adding(". Fields, cases and elements count from 0.");
+    return GIZLANG_FAULT_TASK;
+}
 GIZLANG_TLS void *gizlang_live_generation;
 void **gizlang_live_slot(void) { return &gizlang_live_generation; }
 static _Atomic(void *) live_publication;
@@ -750,12 +763,12 @@ static int32_t park_task(Gizlang_Scheduler *scheduler, int cancellable) {
     Gizlang_Task *self = scheduler->current;
     if (cancellable && gizlang_task_cancelled(self)) return GIZLANG_FAULT_CANCELLED;
     self->state = TASK_PARKED; schedule(scheduler);
-    if (self->deadlocked) { self->deadlocked = 0; return GIZLANG_FAULT_DEADLOCK; }
+    if (self->deadlocked) { self->deadlocked = 0; return gizlang_fault_because(GIZLANG_FAULT_DEADLOCK, "every task of this thread waits and nothing can wake one: the task waits on a channel, a join or a cell that no running task will fill"); }
     return cancellable && gizlang_task_cancelled(self) ? GIZLANG_FAULT_CANCELLED : 0;
 }
 int32_t gizlang_task_park(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
-    return scheduler ? park_task(scheduler, 1) : GIZLANG_FAULT_TASK;
+    return scheduler ? park_task(scheduler, 1) : refuse(NO_TASKS);
 }
 void gizlang_task_settle(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
@@ -779,7 +792,7 @@ int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state) {
 }
 int32_t gizlang_task_yield(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
-    if (!scheduler) return GIZLANG_FAULT_TASK;
+    if (!scheduler) return refuse(NO_TASKS);
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
     /* Let the loop deliver completions that are already due, then the others run. */
     scheduler->yields++;
@@ -959,7 +972,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
                            void **box, int64_t *id, const char *site) {
     Gizlang_Scheduler *scheduler = of(context);
     *box = NULL; *id = 0;
-    if (!scheduler) return GIZLANG_FAULT_TASK;
+    if (!scheduler) return refuse(NO_TASKS);
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
     free_retired(scheduler);
     if (scheduler->free_count == 0 && scheduler->next_id - 1 >= scheduler->capacity) {
@@ -1035,14 +1048,14 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
 }
 int32_t gizlang_task_join(Gizlang_Context *context, int64_t id, int64_t *fault) {
     Gizlang_Scheduler *scheduler = of(context); *fault = 0;
-    if (!scheduler) return GIZLANG_FAULT_TASK;
+    if (!scheduler) return refuse(NO_TASKS);
     free_retired(scheduler);
     Gizlang_Task *task = lookup(scheduler, id);
-    if (!task || task == scheduler->current) return GIZLANG_FAULT_TASK;
+    if (!task || task == scheduler->current) return refuse("Task.join: the task is not there (a join took it already), or it is the task that joins");
     int32_t status = await_done(scheduler, task, 1);
     if (status) return status;
     /* Another joiner took it meanwhile: it is gone, as a second join finds. */
-    if (task->slot < 0) return GIZLANG_FAULT_TASK;
+    if (task->slot < 0) return refuse("Task.join: another join took the task while this one waited");
     /* A fault is its last use: Task.join takes only a value, and the report goes to this joiner. */
     *fault = task->fault;
     if (task->fault) { free(scheduler->joined); scheduler->joined = task->report; task->report = NULL; retire(scheduler, task); }
@@ -1088,8 +1101,8 @@ int32_t gizlang_task_take(Gizlang_Context *context, int64_t id, const char *key,
     Gizlang_Scheduler *scheduler = of(context); *box = NULL;
     if (scheduler) free_retired(scheduler);
     Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
-    if (!task || task->state != TASK_DONE || task->fault || task->taken) return GIZLANG_FAULT_TASK;
-    if (key_length != task->key_length || memcmp(key, task->key, (size_t)key_length)) return GIZLANG_FAULT_TASK;
+    if (!task || task->state != TASK_DONE || task->fault || task->taken) return refuse("Task.join: the task has no result to take: it has not ended, it faulted, or a join took it already");
+    if (key_length != task->key_length || memcmp(key, task->key, (size_t)key_length)) return refuse("Task.join: the task's result is of another type than this join reads");
     task->taken = 1; gizlang_heap_release_hold(&task->result_hold); *box = task->box;
     retire(scheduler, task);
     return 0;
@@ -1097,7 +1110,7 @@ int32_t gizlang_task_take(Gizlang_Context *context, int64_t id, const char *key,
 int32_t gizlang_task_cancel(Gizlang_Context *context, int64_t id, int64_t *accepted) {
     Gizlang_Scheduler *scheduler = of(context); *accepted = 0;
     Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
-    if (!task) return GIZLANG_FAULT_TASK;
+    if (!task) return refuse("Task.cancel: the task is not there (it ended and a join took it)");
     if (task->state == TASK_DONE || task->cancelled) return 0;
     task->cancelled = 1; *accepted = 1;
     if (task->state == TASK_PARKED && !task->finishing) gizlang_task_wake(task);
@@ -1110,7 +1123,7 @@ static void slept(void *user, Gizlang_IOResult result) {
 }
 int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
-    if (!scheduler) return GIZLANG_FAULT_TASK;
+    if (!scheduler) return refuse(NO_TASKS);
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
     if (gizlang_replay_mode == GIZLANG_REPLAY_REPLAY) {
         /* No timer: the recorded batch that woke it wakes it again, and the
@@ -1125,7 +1138,7 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
     }
     Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *operation = NULL;
     int32_t error = gizlang_services_timer(scheduler->world, milliseconds > 0 ? (uint64_t)milliseconds : 0, slept, &sleep, &operation);
-    if (error) return GIZLANG_FAULT_TASK;
+    if (error) return refuse(NO_TIMER);
     int32_t status = 0;
     while (!sleep.fired) {
         if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_SLEEP; gizlang_profile_resource = milliseconds; }
@@ -1146,12 +1159,12 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
 int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int64_t id, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
     Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
-    if (!task || task == scheduler->current) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!task || task == scheduler->current) { *status = refuse("Task.join: the task is not there (a join took it already), or it is the task that joins"); return 0; }
     if (task->state != TASK_DONE) {
         Gizlang_Task *self = scheduler->current;
         Sleeper sleep = {self, 0}; Gizlang_IOOp *timer = NULL;
         if (gizlang_services_timer(scheduler->world, milliseconds > 0 ? (uint64_t)milliseconds : 0, slept, &sleep, &timer)) {
-            *status = GIZLANG_FAULT_TASK; return 0;
+            *status = refuse(NO_TIMER); return 0;
         }
         int32_t fault = 0;
         while (task->state != TASK_DONE && !sleep.fired && !fault) {
@@ -1175,7 +1188,7 @@ int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int6
  * running task has received nothing, so what it read of the world before still stands for it (sqlite Database.version). */
 int64_t gizlang_task_turn(int32_t *status, Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
-    if (!scheduler) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
     return scheduler->turns;
 }
 /* Nanoseconds on the monotonic clock, not replayed: JavaScript's performance.now and process.hrtime (sdk/core/task.giz nanos). */
@@ -1267,6 +1280,7 @@ static int32_t thread_hook(void *user, Gizlang_Context *context, int phase) {   
     Thread *thread = user; Gizlang_Scheduler *scheduler = of(context);
     if (phase == GIZLANG_THREAD_RESULT) {
         int32_t status = thread->result_layout?gizlang_value_transfer(thread->result_layout, thread->box):0;
+        if (status == GIZLANG_FAULT_TASK) unsent("the result of the thread", thread->site);
         if (status) thread->drop(context, thread->box, GIZLANG_TASK_DROP_RESULT);
         return status;
     }
@@ -1374,11 +1388,11 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
                              const char *key, int64_t key_length, const void *closure, uint64_t closure_size,
                              uint64_t closure_offset, int64_t *id, const char *site) {
     Gizlang_Scheduler *scheduler = of(context); *id = 0;
-    if (!scheduler) return GIZLANG_FAULT_TASK;
+    if (!scheduler) return refuse(NO_TASKS);
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
     free_retired(scheduler);
     int32_t transferred = closure_layout?gizlang_value_transfer(closure_layout, closure):0;
-    if (transferred) return transferred;
+    if (transferred) return transferred == GIZLANG_FAULT_TASK ? unsent("what the closure given to Task.thread captures:", site) : transferred;
     Thread *thread = calloc(1, sizeof(*thread));
     void *box = calloc(1, box_size ? box_size : 1);
     if (!thread || !box) { free(thread); free(box); return GIZLANG_FAULT_MEMORY; }
@@ -1406,7 +1420,7 @@ int32_t gizlang_thread_join(Gizlang_Context *context, int64_t id, int64_t *fault
     Gizlang_Scheduler *scheduler = of(context); *fault = 0;
     if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
-    if (!thread) return GIZLANG_FAULT_TASK;
+    if (!thread) return refuse("Thread.join: the thread is not there (a join took it already)");
     thread->joiners++;
     int32_t status = await_thread(scheduler, thread, 1);
     thread->joiners--;
@@ -1422,8 +1436,8 @@ int32_t gizlang_thread_take(Gizlang_Context *context, int64_t id, const char *ke
     Gizlang_Scheduler *scheduler = of(context); *box = NULL;
     if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
-    if (!thread || !thread->ended || thread->fault || thread->taken) return GIZLANG_FAULT_TASK;
-    if (key_length != thread->key_length || memcmp(key, thread->key, (size_t)key_length)) return GIZLANG_FAULT_TASK;
+    if (!thread || !thread->ended || thread->fault || thread->taken) return refuse("Thread.join: the thread has no result to take: it has not ended, it faulted, or a join took it already");
+    if (key_length != thread->key_length || memcmp(key, thread->key, (size_t)key_length)) return refuse("Thread.join: the thread's result is of another type than this join reads");
     thread->taken = 1; *box = thread->box; retire_thread(scheduler,thread); return 0;
 }
 
@@ -1704,8 +1718,8 @@ int32_t gizlang_channel_create(Gizlang_Context *context, int64_t capacity, const
                                uint64_t size, Gizlang_ChannelDrop drop, const Gizlang_ValueLayout *managed,
                                int64_t crossing, Gizlang_ChannelMark mark, int64_t *id) {
     *id = 0;
-    if (!of(context)) return GIZLANG_FAULT_TASK;
-    if (capacity < 1 || capacity > CHANNEL_MAX_CAPACITY) return GIZLANG_FAULT_ASSERTION;
+    if (!of(context)) return refuse(NO_TASKS);
+    if (capacity < 1 || capacity > CHANNEL_MAX_CAPACITY) return gizlang_fault_because(GIZLANG_FAULT_ASSERTION, "a channel's capacity is under 1 or over the most a channel holds");
     uint64_t item = size ? size : 1;
     unsigned char *items = calloc((size_t)capacity, (size_t)item);
     int retained = !crossing && managed && of(context)->heap;
@@ -1728,11 +1742,11 @@ int32_t gizlang_channel_create(Gizlang_Context *context, int64_t capacity, const
 int32_t gizlang_channel_send(Gizlang_Context *context, int64_t id, const char *key, int64_t key_length, void *value, int64_t mode, Gizlang_ChannelDrop drop, int64_t *sent) {
     *sent = 0;
     Channel *channel = channel_of(id, key, key_length);
-    if (!channel) { drop(context, value); return (mode & GIZLANG_CHANNEL_WEAK) ? 0 : GIZLANG_FAULT_TASK; }
+    if (!channel) { drop(context, value); return (mode & GIZLANG_CHANNEL_WEAK) ? 0 : refuse(NO_CHANNEL); }
     if (channel->crossing && channel->managed && gizlang_value_transfer(channel->managed, value)) {
         unlock_channel(channel);
         drop(context, value);
-        return GIZLANG_FAULT_TASK;
+        return unsent("an item sent on a crossing channel", NULL);
     }
     if ((mode & GIZLANG_CHANNEL_NONBLOCKING) &&
         (!channel->open || (channel->count == channel->capacity && !(mode & GIZLANG_CHANNEL_REPLACE)))) {
@@ -1786,7 +1800,7 @@ int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t 
 /* Task.Cell.version: the stores of cell ID so far (its initial value is the first). */
 int64_t gizlang_cell_version(int32_t *status, Gizlang_Context *context, int64_t id) {
     (void)context; Channel *channel = channel_of(id, NULL, 0);
-    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!channel) { *status = refuse(NO_CHANNEL); return 0; }
     int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
 }
 /* Task.Cell.wait: park until cell ID's version is not SEEN, it is closed, or MILLISECONDS pass (no limit when negative);
@@ -1799,14 +1813,14 @@ int64_t gizlang_cell_wait(int32_t *status, Gizlang_Context *context, int64_t id,
         *status = GIZLANG_FAULT_CANCELLED; return 0;
     }
     Channel *channel = channel_of(id, NULL, 0);
-    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!channel) { *status = refuse(NO_CHANNEL); return 0; }
     uint32_t generation = channel->generation;
     if (!scheduler || !channel->crossing || milliseconds == 0 || !channel->open || (int64_t)channel->version != seen) {
         int64_t version = (int64_t)channel->version; unlock_channel(channel); return version;
     }
     Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *timer = NULL;
     if (milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
-        unlock_channel(channel); *status = GIZLANG_FAULT_TASK; return 0;
+        unlock_channel(channel); *status = refuse(NO_TIMER); return 0;
     }
     int32_t fault = 0;
     while (!fault && !sleep.fired && channel->open && channel->generation == generation && (int64_t)channel->version == seen)
@@ -1842,7 +1856,7 @@ int64_t gizlang_live_wait(int32_t *status, Gizlang_Context *context, int64_t see
     }
     Sleeper sleep = {scheduler->current, 0}; Gizlang_IOOp *timer = NULL;
     if (milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
-        pthread_mutex_unlock(&live_lock); *status = GIZLANG_FAULT_TASK; return 0;
+        pthread_mutex_unlock(&live_lock); *status = refuse(NO_TIMER); return 0;
     }
     Waiter self = {gizlang_task_current(context), live_waiters, NULL, 1, 0, 0, 0};
     if (gizlang_services_signal_open(scheduler->world, 0, signalled, &self, &self.signal)) {
@@ -1875,7 +1889,7 @@ int64_t gizlang_live_wait(int32_t *status, Gizlang_Context *context, int64_t see
 int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *ready) {
     *ready = 0;
     Channel *channel = channel_of(id, NULL, 0);
-    if (!channel) return GIZLANG_FAULT_TASK;
+    if (!channel) return refuse(NO_CHANNEL);
     uint32_t generation = channel->generation;
     if (!channel->crossing) {
         /* Behind receivers already queued, even when a value is queued: it is theirs. */
@@ -1906,14 +1920,14 @@ int32_t gizlang_channel_wait(Gizlang_Context *context, int64_t id, int64_t *read
 int64_t gizlang_channel_wait_within(int32_t *status, Gizlang_Context *context, int64_t id, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
     Channel *channel = scheduler ? channel_of(id, NULL, 0) : NULL;
-    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!channel) { *status = refuse(NO_CHANNEL); return 0; }
     uint32_t generation = channel->generation;
     Sleeper sleep = {scheduler->current, milliseconds == 0}; Gizlang_IOOp *timer = NULL;
     int32_t fault = 0; int handed = 0;
     while (!fault && !handed && !sleep.fired && channel->open && channel->generation == generation
            && (receiver_queued(channel) || channel->count == channel->reserved)) {
         if (!timer && milliseconds > 0 && gizlang_services_timer(scheduler->world, (uint64_t)milliseconds, slept, &sleep, &timer)) {
-            fault = GIZLANG_FAULT_TASK; break;
+            fault = refuse(NO_TIMER); break;
         }
         fault = wait_channel_until(context, channel, &sleep.fired, 1, &handed);
     }
@@ -1948,12 +1962,12 @@ static void localize(Gizlang_Context *context, const Gizlang_ValueLayout *layout
 static int32_t channel_take(Gizlang_Context *context, int64_t id, const char *key, int64_t key_length, void *out,
                              int64_t keep, Gizlang_ChannelMark dup, const Gizlang_ValueLayout *local) {
     Channel *channel = channel_of(id, key, key_length);
-    if (!channel) return GIZLANG_FAULT_TASK;
+    if (!channel) return refuse(NO_CHANNEL);
     /* Keeping: a copy of the oldest value, which stays queued (a capacity-1
      * crossing channel read as a cell, Task.Cell.load); DUP adds its reference
      * under the lock, before a replacing send could drop it. */
     if (keep) {
-        if (channel->count == 0) { unlock_channel(channel); return GIZLANG_FAULT_TASK; }
+        if (channel->count == 0) { unlock_channel(channel); return refuse("Task.Cell.load: the cell holds no value"); }
         const uint64_t size = channel->size;
         memcpy(out, channel->items + channel->head * channel->size, (size_t)channel->size);
         if (dup) dup(out);
@@ -1963,7 +1977,7 @@ static int32_t channel_take(Gizlang_Context *context, int64_t id, const char *ke
     }
     /* A wait reserved it (receive is a wait, then a take with no suspension
      * between): another thread's receive cannot take it first. */
-    if (channel->reserved == 0) { unlock_channel(channel); return GIZLANG_FAULT_TASK; }
+    if (channel->reserved == 0) { unlock_channel(channel); return refuse("a receive took an item no wait had reserved (the runtime's own order was broken)"); }
     channel->reserved--;
     memcpy(out, channel->items + channel->head * channel->size, (size_t)channel->size);
     if (channel->holds) gizlang_heap_release_hold(&channel->holds[channel->head]);
@@ -2010,7 +2024,7 @@ int32_t gizlang_channel_exchange(Gizlang_Context *context, int64_t to, int64_t b
         if (status) return status;
     }
     channel = channel_of(back, key, key_length);
-    if (!channel) { memset(value, 0, (size_t)size); return GIZLANG_FAULT_TASK; }
+    if (!channel) { memset(value, 0, (size_t)size); return refuse(NO_CHANNEL); }
     if (!channel->crossing) {
         uint32_t generation = channel->generation;
         while (channel->open && (receiver_queued(channel) || channel->count == channel->reserved)) {
@@ -2018,24 +2032,24 @@ int32_t gizlang_channel_exchange(Gizlang_Context *context, int64_t to, int64_t b
             int32_t status = wait_local(context, channel, &self, 1);
             if (self.delivered) return status;
             if (status) { memset(value, 0, (size_t)size); return status; }
-            if (channel->generation != generation) { memset(value, 0, (size_t)size); return GIZLANG_FAULT_TASK; }
+            if (channel->generation != generation) { memset(value, 0, (size_t)size); return refuse(NO_CHANNEL); }
             if (self.handed) return channel_take(context, back, key, key_length, value, 0, NULL, NULL);
         }
-        if (channel->count <= channel->reserved) { memset(value, 0, (size_t)size); return GIZLANG_FAULT_TASK; }
+        if (channel->count <= channel->reserved) { memset(value, 0, (size_t)size); return refuse("Task.exchange: no answer came on the channel"); }
         channel->reserved++;
         return channel_take(context, back, key, key_length, value, 0, NULL, NULL);
     }
     unlock_channel(channel);
     int64_t ready = 0;
     int32_t status = gizlang_channel_wait(context, back, &ready);
-    if (status || !ready) { memset(value, 0, (size_t)size); return status ? status : GIZLANG_FAULT_TASK; }
+    if (status || !ready) { memset(value, 0, (size_t)size); return status ? status : refuse("Task.exchange: no answer came on the channel"); }
     return channel_take(context, back, key, key_length, value, 0, NULL, NULL);
 }
 /* Task.tryReceive: reserve a queued value for the take that follows, without waiting; 1, or 0 when none is free (a local
  * channel's queued value belongs to a receiver already parked on it). */
 int64_t gizlang_task_reserve(int32_t *status, Gizlang_Context *context, int64_t id) {
     (void)context; Channel *channel = channel_of(id, NULL, 0);
-    if (!channel) { *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!channel) { *status = refuse(NO_CHANNEL); return 0; }
     int64_t ready = channel->count > channel->reserved && (channel->crossing || !receiver_queued(channel));
     channel->reserved += (uint64_t)ready; unlock_channel(channel); return ready;
 }
@@ -2059,7 +2073,7 @@ int gizlang_channel_unwatch(int64_t id, Gizlang_IOOp *signal) {
 int32_t gizlang_channel_close(Gizlang_Context *context, int64_t id, int64_t *closed) {
     *closed = 0;
     Channel *channel = channel_of(id, NULL, 0);
-    if (!channel) return GIZLANG_FAULT_TASK;
+    if (!channel) return refuse(NO_CHANNEL);
     *closed = channel->open; channel->open = 0; wake_channel(channel);
     release_closed(context, channel); unlock_channel(channel);
     return 0;

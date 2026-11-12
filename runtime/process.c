@@ -107,10 +107,30 @@ int gizlang_process_guard(int descriptor,int cancellation,int group) {
 }
 #endif
 
+/* GIZLANG_FAULT_STOP: a fault stops the program in the frame where it starts, with the stack as it was, by a trap: a
+ * debugger stops there (`gdb --args PROGRAM`, then `bt`), and without one the system ends the program and writes a
+ * core. The report alone comes after the stack unwound; a fault whose cause is in the callers' state needs them. */
+static void fault_stop(void *context,const char *frame){
+    (void)context;fflush(stdout);
+    fprintf(stderr,"gizlang: a fault starts in %s; stopping there (GIZLANG_FAULT_STOP)\n",frame);
+    if(gizlang_thrown_length>=0)fprintf(stderr,"gizlang: %.*s\n",(int)(gizlang_thrown_length<4096?gizlang_thrown_length:4096),gizlang_thrown_text);
+    fflush(stderr);
+#if defined(_WIN32)
+    __debugbreak();
+#elif defined(__x86_64__)||defined(__i386__)
+    __asm__ volatile("int3");   /* the trap is in this frame: raise() adds frames a debugger must leave first */
+#elif defined(__aarch64__)
+    __asm__ volatile("brk #0");
+#else
+    raise(SIGTRAP);
+#endif
+}
 int32_t gizlang_process_open(Gizlang_Process *process) {
     /* Broken standard/child pipes are IoErrors, not process termination.
      * libuv restores default signal dispositions in spawned children. */
     signal(SIGPIPE,SIG_IGN);
+    const char *stop=getenv("GIZLANG_FAULT_STOP");
+    if(stop&&*stop&&strcmp(stop,"0"))gizlang_fault_hook=(int64_t)(intptr_t)fault_stop;
     process->world=NULL;process->scheduler=NULL;process->exit_on_fault=0;process->services=gizlang_services_create_with_limits(&process_limits);
     if(!process->services)return GIZLANG_SERVICES_MEMORY;
     int32_t error=gizlang_world_services_create(process->services,1,&process->world);
@@ -164,7 +184,7 @@ int32_t gizlang_process_thread(Gizlang_ThreadRun run,void *box,int64_t *held,int
         if(!status){
             status=hook(user,&call.context,GIZLANG_THREAD_ENTER);
             /* A faulting thread keeps its report for the joiner (Thread.join), as a task does. */
-            if(!status){status=run(&call.context,box,root);if(status&&status!=GIZLANG_FAULT_CANCELLED)*report=gizlang_fault_text(&call.context,status);if(!status)status=hook(user,&call.context,GIZLANG_THREAD_RESULT);*ran=status?1:2;}
+            if(!status){status=run(&call.context,box,root);if(!status)status=hook(user,&call.context,GIZLANG_THREAD_RESULT);if(status&&status!=GIZLANG_FAULT_CANCELLED)*report=gizlang_fault_text(&call.context,status);*ran=status?1:2;}
             int32_t leaving=hook(user,&call.context,GIZLANG_THREAD_LEAVE);if(!status)status=leaving;
         }
         gizlang_scheduler_finish(&call.context);
@@ -306,6 +326,24 @@ void gizlang_source_named(int32_t *status,Gizlang_Context *context,Gizlang_Owned
     void *data=gizlang_buffer_allocate(context,(uint64_t)length);if(!data){*status=GIZLANG_FAULT_MEMORY;return;}
     memcpy(data,source_name,length);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,(int64_t)length};
 }
+/* The runtime's own errors (io.h, resources.h, heap.h, fs.h, value_layout.h, services.h: -40000 - 100*FAMILY - N), which
+ * a program meets as a fault when a call cannot return them: whose error it is, and what it says. A report said only
+ * "R-40203 fault" for a Ref two tasks took at once (2026-11-12). */
+static const char *const internal_family[6]={"the I/O loop","a handle of the system","a Ref's object","the file system","a value","the World's services"};
+static const char *const internal_kind[6][8]={
+    {"was called from another thread than its own","is busy","is at its limit","got an argument that is not valid","has no memory","has ended",0,0},
+    {"got an argument that is not valid","belongs to another thread","is not there: it was closed","is in use","is at its limit","is of another kind than the call takes","belongs to another World (thread)","is closing"},
+    {"got an argument that is not valid","belongs to another thread's World","is taken and not stored back yet (Memory.take, a writer or a view holds it): two tasks use it at once, or a take is inside a take","is at its limit","has no memory","holds another type than the call reads","is a wrong root for the collector (a compiler or runtime defect)","is not there: the Ref names no live object"},
+    {"may not reach the path","got a path that is not valid","must do the call later",0,0,0,0,0},
+    {"has a layout that is not valid","is too large or too deep","has a variant tag out of range",0,0,0,0,0},
+    {"got an argument that is not valid","belongs to another thread","is busy","is at its limit","belongs to another World","has no memory","is bound to no World",0}};
+static const char *internal_name(int32_t status) {
+    static GIZLANG_TLS char name[256];
+    const int code=-status-40000,family=code/100,kind=code%100;
+    if(status>=0||code<0||family>5||kind<1||kind>8||!internal_kind[family][kind-1])return "fault";
+    snprintf(name,sizeof(name),"%s %s",internal_family[family],internal_kind[family][kind-1]);
+    return name;
+}
 /* What each fault is, after its code on the report's first line (docs/reference/language.md). */
 static const char *fault_name(int32_t status) {
     switch(status){
@@ -314,13 +352,13 @@ static const char *fault_name(int32_t status) {
     case 9:return "stack exhausted";case 10:return "no variant matched";case 11:return "memory limit";
     case 12:return "task cancelled";case 13:return "deadlock";case 14:return "used after it ended or closed";
     case 15:return "no library has the declared function";
-    default:return "fault";
+    default:return internal_name(status);
     }
 }
 /* Task.Fault.name: `R004 assertion failed`, as a report's first line names CODE. */
 void gizlang_fault_named(int32_t *status,Gizlang_Context *context,int64_t code,Gizlang_OwnedSlice *out) {
     out->address=0;out->length=0;
-    char text[96];int length=snprintf(text,sizeof(text),"R%03lld %s",(long long)code,fault_name((int32_t)code));
+    char text[320];int length=snprintf(text,sizeof(text),"R%03lld %s",(long long)code,fault_name((int32_t)code));
     void *data=gizlang_buffer_allocate(context,(uint64_t)length);if(!data){*status=GIZLANG_FAULT_MEMORY;return;}
     memcpy(data,text,(size_t)length);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,length};
 }
@@ -356,6 +394,8 @@ static void write_frame(FILE *out,const char *name,int64_t line) {
 static void write_report(FILE *out,const Gizlang_Context *context,int32_t status) {
     /* An uncaught throw: the frames the error left through, from the `throw` (fault.giz gizlang_error_frame). */
     const int thrown=gizlang_thrown_length>=0&&gizlang_thrown_kind==0;
+    /* A reason of another fault: a caller took that fault and went on. */
+    if(gizlang_thrown_length>=0&&gizlang_thrown_kind==GIZLANG_THROWN_ASSERT&&gizlang_thrown_fault&&gizlang_thrown_fault!=status){gizlang_thrown_length=-1;gizlang_thrown_kind=0;}
     if(gizlang_thrown_length>=0){
         const int kept=gizlang_thrown_length<GIZLANG_THROWN_BYTES?(int)gizlang_thrown_length:GIZLANG_THROWN_BYTES;
         const char *more=gizlang_thrown_length>kept?"...":"";

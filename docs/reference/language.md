@@ -2269,5 +2269,13 @@ large 1000 bytes 266240000 kept 0
 | R011 | Memory limit (`GIZLANG_MEMORY_LIMIT` bytes, default 80% of the machine's memory). |
 | R012 | Task cancelled. |
 | R013 | Deadlock: a task waits for something that nothing can cause. |
-| R014 | A task or handle used after it ended or closed, or a `Ref` in what a `Task.parallel` body captures. |
+| R014 | A task, thread, channel or handle used after it ended or closed, or a reference (an object, a `Ref`) in a value that goes to another thread. |
 | R015 | No library a declaration names (`from "libNAME.so.0 libNAME.dylib"`) is on the system, or none has the function. |
+
+A fault that the runtime starts says its reason after its name: what it refused, and what to do instead. A value
+refused at a thread's edge also says where its reference is, from the reference out (`the reference in field 2 in
+what a function captures of what the closure given to Task.thread captures: NAME (FILE:LINE)`; fields, cases and
+elements count from 0). A code under zero is one of the runtime's own errors, named by whose it is: `R-40203 a Ref's
+object is taken and not stored back yet` is a `Memory.take` of a `Ref` that another task holds. To see the stack and
+the values where a fault starts, run the program with `GIZLANG_FAULT_STOP=1` under a debugger
+([settings](settings.md)).
