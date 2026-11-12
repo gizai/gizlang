@@ -466,13 +466,14 @@ static int sandboxed(const char *writes, int offline) {
 #include <windows.h>
 #include <sddl.h>
 #include <aclapi.h>
-/* WRITE (';'-separated) labeled Low, inherited below each folder: a process at Low integrity may write there. */
-static int low_labels(const char *writes) {
+/* Each of PATHS (';'-separated) labeled as LABEL says, inherited below each folder: L"S:(ML;OICI;NW;;;LW)" labels it
+ * Low, so a process at Low integrity may write there; L"S:" takes the label away (Medium again). */
+static int labeled(const char *paths, const wchar_t *label) {
     PSECURITY_DESCRIPTOR descriptor = NULL;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &descriptor, NULL)) return -1;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(label, SDDL_REVISION_1, &descriptor, NULL)) return -1;
     PACL sacl = NULL; BOOL present = FALSE, defaulted = FALSE;
     int failed = !GetSecurityDescriptorSacl(descriptor, &present, &sacl, &defaulted);
-    for (const char *at = writes; !failed && at && *at;) {
+    for (const char *at = paths; !failed && at && *at;) {
         const char *end = strchr(at, ';'); size_t length = end ? (size_t)(end - at) : strlen(at);
         if (length > 0 && length < 4096) {
             wchar_t wide[4096];
@@ -507,12 +508,24 @@ static int run_low(const wchar_t *command) {
     start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION made; memset(&made, 0, sizeof(made));
     wchar_t *line = _wcsdup(command);
-    BOOL started = line && CreateProcessAsUserW(low, NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &made);
+    /* The command is in a job of its own that ends with this process: a step killed at its time limit ends it too. */
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits; memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        if (job) CloseHandle(job);
+        free(line); CloseHandle(low); return -1;
+    }
+    BOOL started = line && CreateProcessAsUserW(low, NULL, line, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &start, &made);
     free(line); CloseHandle(low);
-    if (!started) return -1;
+    if (!started) { CloseHandle(job); return -1; }
+    if (!AssignProcessToJobObject(job, made.hProcess)) {
+        TerminateProcess(made.hProcess, 1); CloseHandle(made.hThread); CloseHandle(made.hProcess); CloseHandle(job); return -1;
+    }
+    ResumeThread(made.hThread);
     CloseHandle(made.hThread);
     WaitForSingleObject(made.hProcess, INFINITE);
-    DWORD status = 1; GetExitCodeProcess(made.hProcess, &status); CloseHandle(made.hProcess);
+    DWORD status = 1; GetExitCodeProcess(made.hProcess, &status); CloseHandle(made.hProcess); CloseHandle(job);
     return (int)status;
 }
 #endif
@@ -524,22 +537,30 @@ static const wchar_t *after_word(const wchar_t *line) {
     while (*line == L' ' || *line == L'\t') line++;
     return line;
 }
+/* LINE at Low integrity, confined to the variables: READ (the places of the scope) without a label before and after it,
+ * so no label that an earlier command left lets it write, and none stays; WRITE labeled Low while it runs. Its status;
+ * on failure the program ends with 71. A command killed in the middle leaves its labels to the next one. */
+static int confined_low(const char *reads, const char *writes, const wchar_t *line) {
+    if (labeled(reads, L"S:") == 0 && labeled(writes, L"S:(ML;OICI;NW;;;LW)") == 0) {
+        int status = run_low(line);
+        int cleared = labeled(reads, L"S:");
+        if (status >= 0 && cleared == 0) return status;
+        if (status >= 0) { fprintf(stderr, "gizlang: cannot take the Low label away again: Windows error %lu\n", (unsigned long)GetLastError()); return 71; }
+        fprintf(stderr, "gizlang: cannot start the confined program: Windows error %lu\n", (unsigned long)GetLastError());
+        return 127;
+    }
+    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
+    return 71;
+}
 /* The first step of a child that gizlang_io_spawn starts confined on Windows: this executable, as `SELF
  * gizlang:confined-child PROGRAM ARGS...`. It labels the write folders Low, starts PROGRAM with its arguments at Low
  * integrity, and ends with its status, before any other code of this executable runs. */
 __attribute__((constructor(101))) static void confined_child(void) {
     if (__argc < 3 || strcmp(__argv[1], "gizlang:confined-child") != 0) return;
-    const char *got = getenv("GIZLANG_CONFINE_WRITE");
-    char *writes = got ? _strdup(got) : NULL;
+    const char *r = getenv("GIZLANG_CONFINE_READ"); const char *w = getenv("GIZLANG_CONFINE_WRITE");
+    char *reads = r ? _strdup(r) : NULL; char *writes = w ? _strdup(w) : NULL;
     _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE="); _putenv("GIZLANG_CONFINE_NETWORK=");
-    if (low_labels(writes) == 0) {
-        int status = run_low(after_word(after_word(GetCommandLineW())));
-        if (status >= 0) exit(status);
-        fprintf(stderr, "gizlang: %s: Windows error %lu\n", __argv[2], (unsigned long)GetLastError());
-        exit(127);
-    }
-    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
-    exit(71);
+    exit(confined_low(reads, writes, after_word(after_word(GetCommandLineW()))));
 }
 #endif
 void gizlang_confine_if_asked(void) {
@@ -561,20 +582,16 @@ void gizlang_confine_if_asked(void) {
     }
     fprintf(stderr, "gizlang: cannot confine this process: the sandbox profile was refused\n");
 #elif defined(_WIN32)
-    (void)reads; (void)offline;
+    (void)offline;
     /* A program started with the variables by another program: it starts itself again at Low integrity. */
     const char *low = getenv("GIZLANG_CONFINE_LOW");
-    char *kept = writes ? _strdup(writes) : NULL;
+    char *kept = writes ? _strdup(writes) : NULL; char *places = reads ? _strdup(reads) : NULL;
     /* _putenv changes the C library's environment and the system's, which a started program inherits. */
     _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE=");
     _putenv("GIZLANG_CONFINE_NETWORK="); _putenv("GIZLANG_CONFINE_LOW=");
     if (low && strcmp(low, "1") == 0) return;  /* this program again, at Low integrity */
-    if (low_labels(kept) == 0) {
-        _putenv("GIZLANG_CONFINE_LOW=1");
-        int status = run_low(GetCommandLineW());
-        if (status >= 0) exit(status);
-    }
-    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
+    _putenv("GIZLANG_CONFINE_LOW=1");
+    exit(confined_low(places, kept, GetCommandLineW()));
 #else
     (void)reads; (void)writes; (void)offline;
     fprintf(stderr, "gizlang: cannot confine this process on this system\n");
