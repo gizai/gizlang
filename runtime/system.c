@@ -21,6 +21,7 @@
 #include "runtime.h"
 #include "replay.h"
 #include "profile.h"
+#include "process.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -2216,7 +2217,7 @@ int64_t gizlang_system_standard(int32_t *status,Gizlang_Context *context,int64_t
     return handle_of(stream);
 }
 static void child_exited(void *user,Gizlang_IOResult result) {
-    Child *child=user;child->exit_code=result.transferred;child->exit_signal=result.status;
+    Child *child=user;child->exit_code=result.transferred;child->exit_signal=result.status?gizlang_signal_id((int)result.status):0;
     child->exited=1;child->process=NULL;
     if(child->cgroup){gizlang_limits_remove(child->cgroup);free(child->cgroup);child->cgroup=NULL;}
     for(ChildWait *wait=child->child_waiters;wait;wait=wait->next)gizlang_task_wake(wait->task);
@@ -2448,7 +2449,8 @@ int64_t gizlang_system_kill(int32_t *status,Gizlang_Context *context,int64_t sys
     (void)context;
     if(!find(status,system,1u<<SYSTEM))return 0;
     if(pid<INT32_MIN||pid>INT32_MAX||signal<0||signal>INT32_MAX)return UV_EINVAL;
-    return kill((pid_t)pid,(int)signal)==0?0:-errno;
+    int platform=gizlang_signal_platform(signal);if(platform<0)return UV_EINVAL;
+    return kill((pid_t)pid,platform)==0?0:-errno;
 }
 /* Stream.shutdown: ends a connection's write side (the peer reads its end); reads go on. 0, or a negative code. */
 int64_t gizlang_system_shutdown(int32_t *status,Gizlang_Context *context,int64_t handle) {
@@ -2461,7 +2463,8 @@ int64_t gizlang_system_child_kill(int32_t *status,Gizlang_Context *context,int64
     Child *child=stream?stream->child:NULL;if(!child)return 0;
     if(signal<0||signal>INT32_MAX)return UV_EINVAL;
     if(child->exited)return UV_ESRCH;
-    return gizlang_io_process_kill(child->process,(int)signal);
+    int platform=gizlang_signal_platform(signal);if(platform<0)return UV_EINVAL;
+    return gizlang_io_process_kill(child->process,platform);
 }
 
 int64_t gizlang_system_child_status(int32_t *status,Gizlang_Context *context,int64_t handle,bool signal) {

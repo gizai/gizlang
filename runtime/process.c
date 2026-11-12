@@ -26,6 +26,8 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/event.h>
+#include <dlfcn.h>
+#include <sys/ucontext.h>
 #endif
 #include <errno.h>
 #include <pthread.h>
@@ -131,13 +133,21 @@ static void fault_stop(void *context,const char *frame){
     raise(SIGTRAP);
 #endif
 }
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 /* A signal that ends the process says so first. A failed check in runtime code is a trap (SIGILL), and a bad address
  * is SIGSEGV or SIGBUS: without this report a server ended with nothing on standard error and its clients saw only a
  * closed connection. One line names the signal and the code it stopped in, then the callers by their frame pointers
  * and the running task. Names come from the symbol table of the object's file, so a stripped program prints
  * addresses. The handler is off the normal path: it costs nothing until a signal that would end the process anyway.
- * After the report the signal acts as it did before (SA_RESETHAND): the same exit status and core. */
+ * After the report the signal acts as it did before: the same exit status and core. */
+#if defined(__APPLE__)
+/* The loader knows every image of a macOS process, and its exported names; a local function prints as an address. */
+static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
+    Dl_info info;memset(&info,0,sizeof info);
+    if(!dladdr((void *)address,&info)||!info.dli_sname||!info.dli_saddr)return NULL;
+    *offset=address-(uintptr_t)info.dli_saddr;return info.dli_sname;
+}
+#else
 /* The start of the object that holds this code: the base of a program no loader knows (a static one). */
 extern const char __ehdr_start[] __attribute__((weak,visibility("hidden")));
 static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
@@ -175,6 +185,7 @@ static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
     if(best)*offset=address-best_at;
     return best;
 }
+#endif
 static void signal_line(const char *head,uintptr_t address){
     char line[512];uintptr_t offset=0;const char *name=signal_symbol(address,&offset);
     int n=name?snprintf(line,sizeof line,"%s%.300s+0x%llx (0x%llx)\n",head,name,(unsigned long long)offset,(unsigned long long)address)
@@ -183,6 +194,9 @@ static void signal_line(const char *head,uintptr_t address){
     if(n>0&&write(2,line,(size_t)n)<0){}
 }
 static void signal_report(int number,siginfo_t *info,void *machine){
+    /* The signal acts as before from here. Not SA_RESETHAND: macOS keeps the handler of SIGILL (POSIX allows it), and
+     * the re-raise below came back here without end. */
+    signal(number,SIG_DFL);
     const int saved=errno;char line[512];
     const char *name=number==SIGILL?"SIGILL":number==SIGSEGV?"SIGSEGV":number==SIGBUS?"SIGBUS":number==SIGFPE?"SIGFPE":"SIGABRT";
     const char *what=number==SIGILL?"an illegal instruction; a failed check in runtime code traps this way"
@@ -193,7 +207,13 @@ static void signal_report(int number,siginfo_t *info,void *machine){
     if(n>0&&write(2,line,(size_t)n)<0){}
     /* The stopped code's program counter, frame pointer and stack pointer, by their place in the system's ucontext. */
     uintptr_t pc=0,fp=0,sp=0;const uintptr_t *words=(const uintptr_t *)machine;
-#if defined(__x86_64__)
+#if defined(__APPLE__) && defined(__x86_64__)
+    const ucontext_t *context=machine;(void)words;
+    pc=context->uc_mcontext->__ss.__rip;fp=context->uc_mcontext->__ss.__rbp;sp=context->uc_mcontext->__ss.__rsp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    const ucontext_t *context=machine;(void)words;
+    pc=context->uc_mcontext->__ss.__pc;fp=context->uc_mcontext->__ss.__fp;sp=context->uc_mcontext->__ss.__sp;
+#elif defined(__x86_64__)
     pc=words[21];fp=words[15];sp=words[20];
 #elif defined(__aarch64__)
     pc=words[55];fp=words[52];sp=words[54];
@@ -216,7 +236,7 @@ static void signal_report(int number,siginfo_t *info,void *machine){
     if(task[0]){n=snprintf(line,sizeof line,"    in %s\n",task);if(n>0&&write(2,line,(size_t)n)<0){}}
     errno=saved;
     /* A signal another process or raise() sent does not come again by itself. */
-    if(info->si_code<=0)raise(number);
+    if(info->si_code<=0||info->si_code==SI_USER||info->si_code==SI_QUEUE)raise(number);
 }
 /* The calling thread's stack for signal_report: a fault of a full stack has no room on that stack. Each thread the
  * runtime starts calls it; a thread of another library (libuv's own pool) reports on the stack it has. */
@@ -228,7 +248,7 @@ void gizlang_signal_stack(void){
 static void signal_reports(void){
     static const int numbers[]={SIGILL,SIGSEGV,SIGBUS,SIGFPE,SIGABRT};
     struct sigaction action;memset(&action,0,sizeof action);
-    action.sa_sigaction=signal_report;action.sa_flags=SA_SIGINFO|SA_ONSTACK|SA_RESETHAND;sigemptyset(&action.sa_mask);
+    action.sa_sigaction=signal_report;action.sa_flags=SA_SIGINFO|SA_ONSTACK;sigemptyset(&action.sa_mask);
     gizlang_signal_stack();
     for(unsigned i=0;i<sizeof numbers/sizeof numbers[0];i++)sigaction(numbers[i],&action,NULL);
 }
@@ -859,17 +879,18 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
  * foreground-child does so without a try: tap stopped at the first refused one, 10/16), except KILL and STOP, which no
  * handler catches, CHLD, which libuv's uv_spawn handles, and the faults (ILL, BUS, FPE, SEGV): after a handler returns
  * the kernel runs the faulting instruction again, so a counted fault would never end. */
-static int platform_signal(int64_t id) {
+int gizlang_signal_platform(int64_t id) {
 #ifdef _WIN32
-    /* The C runtime raises only these two from a console (Ctrl+C; a close or shutdown ends the process). */
-    return id == 2 ? SIGINT : id == 15 ? SIGTERM : 0;
+    return (int)id;  /* libuv's process kill takes Linux's numbers there (uv-win.h) */
 #else
     switch (id) {
-        case 1: return SIGHUP; case 2: return SIGINT; case 3: return SIGQUIT; case 5: return SIGTRAP; case 6: return SIGABRT;
-        case 10: return SIGUSR1; case 12: return SIGUSR2; case 13: return SIGPIPE; case 14: return SIGALRM; case 15: return SIGTERM;
-        case 18: return SIGCONT; case 20: return SIGTSTP; case 21: return SIGTTIN; case 22: return SIGTTOU; case 23: return SIGURG;
-        case 24: return SIGXCPU; case 25: return SIGXFSZ; case 26: return SIGVTALRM; case 27: return SIGPROF; case 28: return SIGWINCH;
-        case 31: return SIGSYS;
+        case 0: return 0;
+        case 1: return SIGHUP; case 2: return SIGINT; case 3: return SIGQUIT; case 4: return SIGILL; case 5: return SIGTRAP;
+        case 6: return SIGABRT; case 7: return SIGBUS; case 8: return SIGFPE; case 9: return SIGKILL; case 10: return SIGUSR1;
+        case 11: return SIGSEGV; case 12: return SIGUSR2; case 13: return SIGPIPE; case 14: return SIGALRM; case 15: return SIGTERM;
+        case 17: return SIGCHLD; case 18: return SIGCONT; case 19: return SIGSTOP; case 20: return SIGTSTP; case 21: return SIGTTIN;
+        case 22: return SIGTTOU; case 23: return SIGURG; case 24: return SIGXCPU; case 25: return SIGXFSZ; case 26: return SIGVTALRM;
+        case 27: return SIGPROF; case 28: return SIGWINCH; case 31: return SIGSYS;
 #ifdef SIGSTKFLT
         case 16: return SIGSTKFLT;
 #endif
@@ -879,7 +900,22 @@ static int platform_signal(int64_t id) {
 #ifdef SIGPWR
         case 30: return SIGPWR;
 #endif
-        default: return 0;
+        default: return -1;
+    }
+#endif
+}
+int64_t gizlang_signal_id(int platform) {
+    for (int64_t id = 1; id < 32; id++) if (gizlang_signal_platform(id) == platform) return id;
+    return platform;
+}
+static int platform_signal(int64_t id) {
+#ifdef _WIN32
+    /* The C runtime raises only these two from a console (Ctrl+C; a close or shutdown ends the process). */
+    return id == 2 ? SIGINT : id == 15 ? SIGTERM : 0;
+#else
+    switch (id) {
+        case 4: case 7: case 8: case 9: case 11: case 17: case 19: return 0;
+        default: { int platform = gizlang_signal_platform(id); return platform > 0 ? platform : 0; }
     }
 #endif
 }

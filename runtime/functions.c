@@ -48,8 +48,15 @@ enum { FUNCTION_HASH_BYTES = 64, FUNCTION_PATH_CAPACITY = 4096 };
 static const char FUNCTION_ENTRY_SYMBOL[] = "gizlang_function";
 
 typedef struct StaticUnit { const char *hash; void *entry; } StaticUnit;
+#if defined(__APPLE__)
+/* Empty, and replaced by a program's own table at its link. ld64 refuses an undefined weak reference, and dyld refuses
+ * the flat lookup that -U leaves in a program without a table (the live host). */
+const StaticUnit gizlang_function_units[1] __attribute__((weak)) = {{0, 0}};
+const int64_t gizlang_function_unit_count __attribute__((weak)) = 0;
+#else
 extern const StaticUnit gizlang_function_units[] __attribute__((weak));
 extern const int64_t gizlang_function_unit_count __attribute__((weak));
+#endif
 
 static int64_t static_entry(const char *hash) {
     if (!&gizlang_function_unit_count) return 0;

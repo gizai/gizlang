@@ -505,7 +505,8 @@ export function secure(): Stream throws IoError {
 - Linux and other Unix systems: `SSL_CERT_FILE` and `SSL_CERT_DIR` when set, else the first CA bundle the
   distribution has (`/etc/ssl/certs/ca-certificates.crt` and its kin), read once per process, at most 4 MiB.
 - Windows: the certificates of the system ROOT store.
-- macOS (not executed yet): the engine checks the handshake, then `SecTrust` with the SSL policy for the host
+- macOS: `SSL_CERT_FILE` and `SSL_CERT_DIR` when set, as on the other Unix systems. Else the engine checks the
+  handshake, then `SecTrust` with the SSL policy for the host
   judges the server's chain before the program reads a byte. It copies no anchors, and native intermediate fetch is
   off. It takes at most 32 certificates of 65,536 DER bytes each. The evaluation runs on the libuv worker pool, and
   only the calling task waits; a running evaluation cannot be interrupted.
