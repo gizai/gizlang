@@ -668,6 +668,8 @@ function describe(n: i64): string {
 - In a function that throws, `x.dispose()`, `x.close()` or `Task.close(x)` after a statement whose call can throw warns
   (W_CLEANUP_SKIPPED): a throw skips it. Write `using x = ...`, or the cleanup in a `finally`. So does `Memory.store(b, v)`
   of a `v` from `Memory.load(b)` or `Memory.take(b)` (W_STOREBACK_SKIPPED): store it in a `finally`.
+  A `store` of a `v` loaded from the same cell before a call that can wait (one with `io`) puts back what was read
+  before the wait and drops what other tasks changed meanwhile (W_STALE_STORE): load after the wait.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
@@ -2212,7 +2214,7 @@ to this table.
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
-| `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
+| `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED`, `W_STALE_STORE` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
 | `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
 | `W_CAPTURED_STATE` | A warning. A lambda whose captures hold state (a `Ref`, or a function that reads or writes) is given to a function type whose row has no `read`. Such a type promises a value that holds no state, and a thread may take it: add `read` to the type's row, or capture plain data and make the state where the function runs. |
 
