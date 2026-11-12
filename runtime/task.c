@@ -329,6 +329,8 @@ struct Gizlang_Scheduler {
 
 /* The scheduler a new stack finds in gizlang_task_entry. */
 static GIZLANG_TLS Gizlang_Scheduler *starting;
+/* This thread's scheduler, for a runtime call that has no context (gizlang_task_blocking). */
+static GIZLANG_TLS Gizlang_Scheduler *here;
 static Gizlang_Scheduler *of(Gizlang_Context *context) {
     return context ? (Gizlang_Scheduler *)(uintptr_t)context->reserved3 : NULL;
 }
@@ -362,7 +364,7 @@ Gizlang_Scheduler *gizlang_scheduler_create(Gizlang_Services *services, Gizlang_
 }
 
 void gizlang_scheduler_bind(Gizlang_Scheduler *scheduler, Gizlang_Context *context) {
-    scheduler->context = context; context->reserved3 = (int64_t)(uintptr_t)scheduler;
+    scheduler->context = context; context->reserved3 = (int64_t)(uintptr_t)scheduler; here = scheduler;
 }
 static void enqueue(Gizlang_Task *task) {
     Gizlang_Scheduler *scheduler = task->scheduler;
@@ -749,6 +751,22 @@ int32_t gizlang_task_park(Gizlang_Context *context) {
 void gizlang_task_settle(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
     if (scheduler) park_task(scheduler, 0);
+}
+typedef struct { Gizlang_Task *task; int done; int32_t status; } Blocked;
+static void unblocked(void *user, Gizlang_IOResult result) {
+    Blocked *blocked = user; blocked->status = result.status; blocked->done = 1; gizlang_task_wake(blocked->task);
+}
+/* WORK(STATE), a call that can block in the kernel, and its result (a path call: open, stat, mkdir, rename and remove
+ * took 50 to 350 ms each on NFS, 2026-11-12). In a program that listens, a thread with another task that would wait
+ * gives the call to the I/O pool and parks its task, so the others run meanwhile; the task is not cancelled in it,
+ * since WORK reads the caller's frame. Elsewhere the call runs here: a tool's task pays no thread hop. */
+int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state) {
+    Gizlang_Scheduler *scheduler = here;
+    if (!scheduler || atomic_load_explicit(&listening, memory_order_relaxed) <= 0 || delayed(scheduler, 1) <= 0) return work(state);
+    Blocked blocked = {scheduler->current, 0, 0}; Gizlang_IOOp *operation = NULL;
+    if (gizlang_services_work(scheduler->world, work, state, unblocked, &blocked, &operation)) return work(state);
+    while (!blocked.done) park_task(scheduler, 0);
+    return blocked.status;
 }
 int32_t gizlang_task_yield(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
@@ -1185,6 +1203,7 @@ static void unmap_spares(Gizlang_Scheduler *scheduler) {
     scheduler->spares = 0; scheduler->cold = 0;
 }
 void gizlang_scheduler_destroy(Gizlang_Scheduler *scheduler) {
+    if (here == scheduler) here = NULL;
     if (!scheduler) return;
     unwatch(scheduler);
     unmap_spares(scheduler);
