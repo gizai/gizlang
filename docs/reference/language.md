@@ -157,7 +157,10 @@ A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang/t
 and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
 thrown ([TypeScript](typescript.md)). The result may be written as `T`: `async function f(): T throws E` is
 `async function f(): Promise<T, E>`, and `await f()` throws E. This is how a body that can fail runs as a task: its
-failure comes to whoever awaits it.
+failure comes to whoever awaits it. An async call is a wait for its caller: the caller pauses once while the body starts,
+so other tasks run there, as at an `await` (a value loaded before it and stored after it is stale, W_STALE_STORE). A
+Promise is read once: a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
+the rejection thrown, or none when the time ran out, and then the task is cancelled and has ended.
 
 ### Functions
 
@@ -640,7 +643,9 @@ function describe(n: i64): string {
 - `try { ... } finally { ... }` (also after `catch`) runs the `finally` block when the statement ends: after the block
   or the handler, on `return`, `break` and `continue` that leave the statement, and before a failure goes on to the
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
-  (a function that does not throw, with no `try` block around), it is a fault (R004).
+  (a function that does not throw, with no `try` block around), it is a fault (R004). A fault runs no `finally`
+  block, and a cancelled task ends by a fault (12): what must be given back when a task is cancelled is a handle the
+  task owns (the runtime closes it), not a `finally`.
 - `using x = e;` in a block is `const x = e;` with the rest of the block in `try { ... } finally { x.dispose(); }`, as
   TypeScript 5.2 runs it: `x` is disposed at every exit of the block, and two of them in reverse order. A class names
   the method `[Symbol.dispose]()`, which is its method `dispose`.
