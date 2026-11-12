@@ -196,8 +196,11 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_COMPILER` | Compiler binary that bin/giz built, which the CLI and test suites run; set by bin/giz, and a suite run without it fails. |  |
 | `GIZLANG_COMPILER_ID` | Identity of the compiler and runtime that bin/giz built, used in cache keys and test pass names; set by bin/giz for its children. |  |
 | `GIZLANG_COMPILER_KEY` | Key of the compiler's cache entries: what its output depends on; set by bin/giz for its children. |  |
-| `GIZLANG_CONFINE_READ` | Paths, separated by colons, that a confined child may read; a program sets it for a child that runs untrusted content. | program |
-| `GIZLANG_CONFINE_WRITE` | Paths, separated by colons, that a confined child may write; a program sets it for a child that runs untrusted content. | program |
+| `GIZLANG_CONFINE_COMMAND` | 1: a confined child runs none of its own code and starts its arguments in its place, confined (an agent's command). | program |
+| `GIZLANG_CONFINE_LOW` | 1 on Windows: this child is the confined program started again at Low integrity; the runtime sets it, not a person. | program |
+| `GIZLANG_CONFINE_NETWORK` | 0: a confined child reaches no network (no IPv4 or IPv6 socket on Linux; no IP connection on macOS). | program |
+| `GIZLANG_CONFINE_READ` | Paths, separated by colons (semicolons on Windows), that a confined child may read on Linux; a program sets it for a child that runs untrusted content. | program |
+| `GIZLANG_CONFINE_WRITE` | Paths, separated by colons (semicolons on Windows), that a confined child may write; a program sets it for a child that runs untrusted content. | program |
 | `GIZLANG_DESKTOP` | Set to 1 by bin/giz on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
 | `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/giz and ci for their children; unset, no slice is used. | ci, test |
 | `GIZLANG_FARM_RUN` | Set to 1 for a test that runs on a farm run host, where this machine's paths do not exist; giz test sets it. | test |

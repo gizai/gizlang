@@ -606,7 +606,7 @@ static int run_workers(void) {
 #endif
 void gizlang_isolate_if_asked(const char *code, int input, int output);
 void gizlang_limits_enter_if_asked(void);
-void gizlang_confine_if_asked(void);
+void gizlang_confine_if_asked(int argc, char **argv);
 void gizlang_refuse_calls_if_asked(void);
 /* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
@@ -670,8 +670,8 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     /* GIZLANG_ISOLATE_CODE: the folder under its working directory the spawner wrote its loadable units to (the agent's
      * code mode: a JavaScript unit compiled outside), executable and read-only inside; none by default. */
     gizlang_isolate_if_asked(getenv("GIZLANG_ISOLATE_CODE"), -1, -1);  /* before any thread: unshare needs one */
-    gizlang_confine_if_asked();  /* before any thread: Landlock binds only the calling thread */
-    gizlang_refuse_calls_if_asked();
+    gizlang_refuse_calls_if_asked();  /* before the confinement, which may start a command in this process's place */
+    gizlang_confine_if_asked(argc, argv);  /* before any thread: Landlock binds only the calling thread */
     run_workers();
 #if defined(__APPLE__)
     /* macOS starts a process with 256 descriptors, which a server's threads use up before one client comes (GizDB
