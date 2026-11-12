@@ -174,7 +174,7 @@ new message is added with an empty translation, a key no file shows is removed, 
 
 ## Formatter
 
-`giz fmt [--check | --bytes | --rule NAME] FILE...` lays out each line by its bracket depth: 4 spaces for each
+`giz fmt [--check | --bytes] FILE...` lays out each line by its bracket depth: 4 spaces for each
 level, and one more level for a continued statement. It puts spaces between tokens by rule:
 
 - after `,` `;` `:`;
@@ -199,11 +199,9 @@ only where the check finds that it does. A rewrite inside another waits for the 
 | `let o = Option.none<T>()` | `let o: T \| undefined = undefined` | a local with no written type |
 | `join(v, ",")`, `Text.trim(s)` | `v.join(",")`, `s.trim()` | a prelude function that is a method of the first argument's type |
 | `newMap<K, V>()`, `ns.newX()` | `new Map<K, V>()`, `new ns.X()` | a constructor function of a type that the call site names |
-| `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` or a `Result` (`x` alone: an `Option`) |
+| `x.unwrap()` | `x!`, or `x` where `x !== undefined` holds | `x` is an `Option` |
 | `x.isSome()`, `x.isNone()`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
 | `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own) |
-| `f(): Result<T, E> { return Result.ok(x); ... return Result.err(e); }` | `f(): T throws E { return x; ... throw e; }` | `f` is not exported or generic, each call reads the Result (`try`, `!`, a `Result` method, a `match`, or a `Result` that is expected), and no call in its body faults where it would propagate. In a caller that does not throw, `f()!` and `f().unwrap()` become `f()` |
-| `expect(!f().isOk()).toBe(true)`, `expect(f().isOk()).toBe(true)` | `expect(() => f()).toThrow()`, `.not.toThrow()` | `f()` is one call chain |
 | `return x;` after `while (true) {...}` or a return | nothing | the last statement of a function of written type |
 | `x.kind === "some"` | `x !== undefined` | `x` is an `Option` |
 | `"n=" + string(n)` | `` `n=${n}` `` | a string `+` chain on one line with text, a template or `string(x)`, and values |
@@ -218,16 +216,8 @@ round's check. A file whose bytes a check with the same compiler and CLI found m
 under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda head. A check takes no build
 slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
 `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
-`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--rule result-try` makes only one too,
-to its fixed point: the statement `match (CALL) { Result.ok(v) => { A } Result.err(e) => { B } }` of a call that throws
-becomes `try { const v = CALL; A } catch (e) { B }` (where A can fail, B always leaves and A reads no v, A goes after
-the try); a match that cannot be that stays as written, and no other line changes. Neither the push gate nor a land needs
+`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
-
-`fmt --tree ROOT... [-- AREA...]` applies the Result→throws rule to exported functions: a census reads the facts of
-every program under the ROOTs (on build slots when they have the trees), and a function that no program reads in
-another way is rewritten in the files under the AREAs. `--count` prints them, and each kept one with why (`value`,
-`method`, `local` or `fault`) and the line that keeps it. A program that does not check stops the rewrite.
 
 The formatter writes a file only when the lexer of the compiler
  (`--tokens`) finds the same

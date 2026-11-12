@@ -352,8 +352,7 @@ test:
 spaces between tokens. It writes a file only when the tokens stay the same. Thus it cannot
 change the meaning of a file. Before the layout, it rewrites old spellings, such as
 `join(v, s)` and `"n=" + string(n)`, to the modern `v.join(s)` and `` `n=${n}` ``, where the
-checker proves them the same, and removes unused imports. In a test, `expect(!f().isOk()).toBe(true)` becomes
-`expect(() => f()).toThrow()`, and `expect(f().isOk()).toBe(true)` becomes `expect(() => f()).not.toThrow()`.
+checker proves them the same, and removes unused imports.
 
 ```sh
 giz fmt --check messy.giz main.giz greet.giz
@@ -384,19 +383,6 @@ After:
 function twice(x: i64): i64 {
     return x * 2;
 }
-```
-
-`giz fmt` rewrites a `Result<T, E>` function as `T throws E` only when the function is not exported, because the
-callers of an exported function can be in other programs. `giz fmt --tree ROOT...` checks every program under the
-ROOTs (each package, and each `.giz` file outside a package) and rewrites each exported function that no program
-reads in another way: a call that keeps its `Result` ([LANGUAGE](../reference/language.md#errors)), or a local
-that holds the `Result` and goes on as an argument where a `Result` is due. `--count` before the ROOTs lists these
-functions and their count, and changes nothing. `-- AREA...` after the ROOTs limits the rewrite to the files under
-the AREAs. If a program does not check, the command lists it and changes nothing.
-
-```sh
-giz fmt --tree --count . ../app
-giz fmt --tree . ../app -- lib/
 ```
 
 ## Build an executable
