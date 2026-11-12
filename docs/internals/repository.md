@@ -73,7 +73,7 @@ hw -> sdk-format, sdk
 sdk-net -> sdk-format, sdk
 sdk-media -> sdk-net, sdk-format, sdk
 sdk-sql -> sdk-net, sdk
-ai -> hw, sdk-net, sdk-format, sdk
+ai -> model, fs, hw, sdk-net, sdk-format, sdk
 vm -> sdk-sql, sdk-net, sdk
 vm-lua -> sdk
 cli -> release, sdk-net, sdk-format, sdk, compiler
