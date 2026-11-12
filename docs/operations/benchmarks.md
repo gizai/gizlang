@@ -40,6 +40,14 @@ comments app against Next.js was measured on a low-level API that is removed; it
 :::bench{suite="web/http"}
 :::
 
+### Server frameworks
+
+TechEmpower's Express, Fastify and Nest apps, unchanged, under each JavaScript runtime, beside Gizlang's native server
+of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/web/frameworks/README.md)).
+
+:::bench{suite="web/frameworks"}
+:::
+
 ### GizDB: analytics
 
 GizDB against DuckDB 1.5.6 on the same machine, CPUs and rows. A summary value is GizDB's time divided by DuckDB's,
@@ -155,6 +163,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `web/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
 | `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
+| `web/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
 | `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/giz bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
 | `db/records` | Polars, DuckDB (Python) | `RECORDS_PYTHON`: a CPython with `polars`, `duckdb` and `numpy` |
 | `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
