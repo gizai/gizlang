@@ -103,7 +103,7 @@ void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *)
     if (bound) return bound;
     bound = gizlang_native_find(text);
     if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
-    *status = GIZLANG_FAULT_LIBRARY;
+    *status = gizlang_fault_because(GIZLANG_FAULT_LIBRARY, "a native function is not in the libraries the program loaded: "); gizlang_fault_adding(text);
     return NULL;
 }
 typedef uint64_t W;
@@ -111,7 +111,7 @@ typedef uint64_t W;
  * its integer result, or 0 for a void function. Status 3 for more words. */
 int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t function, int64_t address, int64_t length) {
     (void)ctx;
-    if (!function || length < 0 || length % 8 || length / 8 > NATIVE_ARGUMENTS || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (!function || length < 0 || length % 8 || length / 8 > NATIVE_ARGUMENTS || (length && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native call's arguments are not whole words, or are more than it takes"); return 0; }
     W a[NATIVE_ARGUMENTS] = {0};
     if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
     void *f = (void *)(uintptr_t)function;
@@ -125,7 +125,7 @@ int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t funct
  * -ENOSYS off Linux. Status 3 for more words. */
 int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t number, int64_t address, int64_t length) {
     (void)ctx;
-    if (length < 0 || length % 8 || length / 8 > 6 || (length && !address)) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (length < 0 || length % 8 || length / 8 > 6 || (length && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native call's arguments are not whole words, or are more than it takes"); return 0; }
 #if defined(__linux__)
     W a[6] = {0};
     if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
@@ -140,7 +140,7 @@ int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t nu
 /* Raw memory: aligned host blocks a driver or a kernel reads and writes. */
 int64_t gizlang_native_allocate(int32_t *status, Gizlang_Context *ctx, int64_t bytes) {
     (void)ctx;
-    if (bytes < 0) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (bytes < 0) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native allocation of a negative size"); return 0; }
     size_t size = ((size_t)bytes + 63) & ~(size_t)63;
     void *block = aligned_alloc(64, size ? size : 64);
     if (!block) { *status = GIZLANG_FAULT_MEMORY; return 0; }
@@ -170,7 +170,7 @@ static int32_t run_chunk(Gizlang_Context *ctx, void *shared, int64_t index, void
     return 0;
 }
 int64_t gizlang_native_parallel(int32_t *status, Gizlang_Context *ctx, int64_t kernel, int64_t arguments, int64_t count, int64_t grain) {
-    if (!kernel || count < 0 || grain <= 0) { *status = GIZLANG_FAULT_OVERFLOW; return 0; }
+    if (!kernel || count < 0 || grain <= 0) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "Task.parallel over a native kernel: no kernel, a negative count or a grain under 1"); return 0; }
     if (!count) return 0;
     Launch launch = { (Kernel)(uintptr_t)kernel, (const uint64_t *)(uintptr_t)arguments, count, grain };
     int64_t chunks = 1 + (count - 1) / grain;

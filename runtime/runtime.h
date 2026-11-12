@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 #define GIZLANG_ABI_ASSERT static_assert
@@ -95,6 +96,21 @@ extern GIZLANG_TLS int64_t gizlang_thrown_length;
  * gizlang_fault_assert), which the report says after the fault's name. */
 enum { GIZLANG_THROWN_ASSERT = 1, GIZLANG_THROWN_EXPECTATION = 2 };
 extern GIZLANG_TLS int64_t gizlang_thrown_kind;
+/* A fault with its reason, which the report says after the fault's name as it says a failed assert's source
+ * (fault.giz gizlang_fault_reason): what was refused and what to do instead, where the name alone does not say it
+ * ("R014 used after it ended or closed" has many causes). gizlang_fault_more adds to the reason: TEXT, then NUMBER
+ * when it is not negative. Every fault the runtime itself starts gives its reason this way. gizlang_thrown_fault is
+ * the fault a reason belongs to (0: a failed assert's source): the report says a reason only with its own fault. */
+extern GIZLANG_TLS int64_t gizlang_thrown_fault;
+void gizlang_fault_reason(int64_t fault, int64_t address, int64_t length);
+void gizlang_fault_more(int64_t address, int64_t length, int64_t number);
+static inline int32_t gizlang_fault_because(int32_t fault, const char *why) {
+    gizlang_fault_reason(fault, (int64_t)(intptr_t)why, (int64_t)strlen(why)); return fault;
+}
+static inline void gizlang_fault_adding(const char *more) { gizlang_fault_more((int64_t)(intptr_t)more, (int64_t)strlen(more), -1); }
+/* What runs where a fault starts, in its innermost frame, before anything unwinds (fault.giz gizlang_fault_frame):
+ * a function (context, the frame's name), or 0. */
+extern int64_t gizlang_fault_hook;
 /* The path of a thrown error (fault.giz gizlang_error_frame): pairs of a frame's name and file line, and how many
  * frames the error left through; the report of an uncaught throw says the first GIZLANG_ERROR_FRAMES. */
 enum { GIZLANG_ERROR_FRAMES = 16 };

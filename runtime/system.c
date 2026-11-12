@@ -173,7 +173,10 @@ static Stream *find(int32_t *status, int64_t handle, unsigned kinds) {
     if (tag != gizlang_thread_tag()) index = 0;
     Stream *stream = index >= 1 && index <= stream_count ? streams[index - 1] : NULL;
     if (!stream || stream->kind == FREE || stream->generation != generation || !(kinds & (1u << stream->kind))) {
-        *status = GIZLANG_FAULT_TASK; return NULL;
+        *status = gizlang_fault_because(GIZLANG_FAULT_TASK, tag != gizlang_thread_tag()
+            ? "a handle (a file, a socket, a listener, a System) was used in another thread than the one that made it: a handle stays in its thread"
+            : "a handle (a file, a socket, a listener) was used after it was closed, or by a call for another kind of handle");
+        return NULL;
     }
     return stream;
 }
@@ -401,7 +404,7 @@ static void owned(Gizlang_Context *context, int32_t *status, const void *data, i
 }
 int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
     Stream *stream = gizlang_task_current(context) ? create(context, status, SYSTEM) : NULL;
-    if (!stream) { if (!*status) *status = GIZLANG_FAULT_TASK; return 0; }
+    if (!stream) { if (!*status) *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "this context has no task, so it has no System"); return 0; }
     return handle_of(stream);
 }
 /* The System of this thread's World, which the name `sys` reads (gizlang/system ambient): one handle a World, made at
