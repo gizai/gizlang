@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import os from "node:os";
+import util from "node:util";
 import net from "node:net";
 // The channels of the JavaScript runtime: the one queue that channels have (Lang's runtime.js). Not a copy here.
 import * as runtime from "../runtime.js";
@@ -245,6 +246,17 @@ export function gizlang_system_has_environment(system, name) {
 export function gizlang_system_environment(system, name) {
     handleOf(system, SYSTEM);
     return process.env[name] ?? "";
+}
+// The Linux numbers of the error names the SDK tells apart or prints (sdk/core/system.giz), for a host whose errno differs.
+const LINUX = { EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EAGAIN: 11, ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17,
+    EXDEV: 18, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EMFILE: 24, ENOSPC: 28, EPIPE: 32, ENAMETOOLONG: 36, ENOSYS: 38,
+    ENOTEMPTY: 39, ELOOP: 40, EADDRINUSE: 98, ECONNRESET: 104, ENOTCONN: 107, ETIMEDOUT: 110, ECONNREFUSED: 111,
+    ESTALE: 116, ECANCELED: 125 };
+export function gizlang_error_portable(code) {
+    if (process.platform === "linux" || code >= 0) { return code; }
+    let name = "";
+    try { name = util.getSystemErrorName(code); } catch { return code; }
+    return LINUX[name] !== undefined ? -LINUX[name] : code;
 }
 export function gizlang_system_exit(system, code) {
     handleOf(system, SYSTEM);

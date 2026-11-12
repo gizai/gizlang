@@ -21,9 +21,16 @@ Please include:
 - **In scope:** this repository (`compiler`, `runtime`, `sdk`, `db`, `fs`, `web`, `browser`, `vm`, `ai`, `hw`, `desk`, `tools`), released toolchains and `gizdb` binaries, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `*.giz.sh`.
 - **Out of scope:** volumetric denial-of-service against hosted services, social engineering, and automated scanner output without a demonstrable exploit path.
 
-## Security Architecture and Isolation Model
+## Isolation model
 
-- **Process Trust Boundary:** The compiler, LLVM backend, and native C runtime execute with the privileges of the host OS process. Do not run untrusted source code in the same OS process as sensitive credentials or multi-tenant data without OS-level isolation.
-- **Tenant Isolation (`GIZLANG_ISOLATE=1`):** `runtime/isolate.c` confines isolated processes on Linux using unprivileged user, mount, PID, network, IPC, UTS, and cgroup namespaces (`CLONE_NEW*`), `pivot_root` with `MS_NOEXEC`/`MS_NOSUID`/`MS_NODEV` mounts, capability dropping (`capset`), and strict `seccomp-BPF` syscall filters.
-- **Filesystem Confinement (`GIZLANG_CONFINE_READ` / `GIZLANG_CONFINE_WRITE`):** Untrusted content renderers (such as `gizbrowser`) enforce Linux Landlock rulesets (`ABI v1–v5`) combined with `PR_SET_NO_NEW_PRIVS` and `seccomp-BPF`.
-- **Resource Accounting (`SpawnOptions.limits`):** Multi-tenant child processes are placed into dedicated `cgroup v2` leaves enforcing `memory.max`, `memory.swap.max=0`, `cpu.max`, and `pids.max` before user code executes.
+The compiler, the LLVM backend and the native runtime run with the rights of their OS process. Do not run untrusted
+code in a process that holds credentials or the data of several tenants. The isolation that Gizlang gives is per
+process, and each part has one description:
+
+- [Isolation](docs/internals/system.md#isolation): a tenant's process on Linux, in namespaces of its own, its folder as
+  its root, with no capabilities and a seccomp filter.
+- [Confinement](docs/internals/system.md#confinement): a process that runs untrusted content (a browser's renderer, an
+  agent's command), kept to some files and, if asked, off the network, on Linux, macOS and Windows.
+- [Resource limits](docs/internals/system.md#resource-limits): a child's memory, CPU and processes in a cgroup v2.
+- [Agent isolation](docs/internals/agent-isolation.md): what keeps a GizDesk agent to the folders that a person gave
+  it, and what does not.

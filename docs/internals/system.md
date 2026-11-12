@@ -739,25 +739,32 @@ The implementation is `runtime/isolate.c`.
 ### Confinement
 
 A child that runs untrusted content but needs the network, such as a browser's renderer
-(`browser/renderer.giz`), is started with `GIZLANG_CONFINE_READ` and `GIZLANG_CONFINE_WRITE`.
-Each is a list of paths, separated by `:`. Before any of its code runs, while it has one
-thread, the program:
+(`browser/renderer.giz`) or an agent's command ([Agent isolation](agent-isolation.md)), is
+started with these variables. The runtime reads them before any of the child's code runs, while
+it has one thread, and removes them, so what the child starts is confined the same way but not
+told so.
 
-1. Restricts its files with Landlock, where the kernel has it (Linux 5.13 and later). It can
-   read and execute only below the read paths. It can write, make, remove and control (ioctl)
-   only below the write paths. A path that does not exist is skipped. A kernel without Landlock,
-   and GizOS, leave files as they were.
-2. Sets no_new_privs and installs the seccomp filter of [Isolation](#isolation), without its
-   socket and machine-code rules.
+| Variable | Meaning |
+| --- | --- |
+| `GIZLANG_CONFINE_READ` | Paths that the child may read and execute (Linux). Separated by `:`, by `;` on Windows. |
+| `GIZLANG_CONFINE_WRITE` | Paths that the child may also write, make, remove and control. |
+| `GIZLANG_CONFINE_NETWORK=0` | The child reaches no network. |
+| `GIZLANG_CONFINE_COMMAND=1` | The child runs none of its own code: confined, it starts its arguments in its place (the first is the program, found on `PATH`). |
 
-If the filter cannot be set, the child exits with 71 without running. A browser's renderer
-reads the system's folders, its program's folder, the runtime's cache and the fonts, and
-writes only its frame folder, the sound output and the GPU. Of `/dev` it opens only those and
-the null, zero and random devices: no camera, microphone, disk or terminal. When the user lets
-a page use a camera or microphone, the window opens it and hands the renderer the open
-descriptor over a unix socket (descriptor 3, `Native.sendDescriptor` and `receiveDescriptor`).
-The renderer of a `file:` page reads every file outside `/dev`
-(`tests/browser/renderer.test.giz`).
+| System | Files | Network off | Other rules |
+| --- | --- | --- | --- |
+| Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock, and GizOS, leave files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
+| macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. Reads are not limited. | The profile refuses IP connections in and out. | |
+| Windows | The child starts again (or starts the command) at Low integrity and ends with its status. Each write folder is labeled Low first, inherited below it, so a Low process writes only there and in `%LOCALAPPDATA%\Temp\Low`. Reads are not limited. | Not available: the network stays. | |
+
+If the child cannot be confined it exits with 71 without running; if the command does not
+start, with 127. A browser's renderer reads the system's folders, its program's folder, the
+runtime's cache and the fonts, and writes only its frame folder, the sound output and the GPU.
+Of `/dev` it opens only those and the null, zero and random devices: no camera, microphone,
+disk or terminal. When the user lets a page use a camera or microphone, the window opens it and
+hands the renderer the open descriptor over a unix socket (descriptor 3,
+`Native.sendDescriptor` and `receiveDescriptor`). The renderer of a `file:` page reads every
+file outside `/dev` (`tests/browser/renderer.test.giz`).
 
 ### Handed resources
 
@@ -795,7 +802,7 @@ threads. 0 leaves a limit off.
   processes of the spawner move to a leaf `self`.
 - The child moves itself in before any of its code runs. Thus nothing that it forks starts
   outside. If it cannot move in, it exits with 71.
-- When it uses more than its memory, the whole cgroup is killed.
+- When it uses more than its memory, the whole cgroup is killed. It gets no swap (`memory.swap.max` 0).
 - When the child ends, what it left running is killed and the cgroup is removed.
 - A live host's limits are its program's: only the forked host enters them. Its builder and compilers stay outside, so
   a compile that needs more memory or cores than the program has still builds (`tests/tools/isolate`).
