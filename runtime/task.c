@@ -280,6 +280,7 @@ struct Gizlang_Task {
     char *report;  /* its fault's report (gizlang_fault_text) until a join takes it */
     int64_t module_making;  /* module initializers it runs now: what they make is the root's (gizlang_module_making) */
     const char *site;  /* where its closure is, `NAME (FILE:LINE)` (compiler/llvm.giz spawnSite); NULL for main's root */
+    const char *waits;  /* what it is parked in, when the park says (a path call); gizlang_task_holder reads it */
     void *sp, *stack; size_t stack_size;
     Gizlang_TaskRun run; Gizlang_TaskDrop drop; void *box; uint64_t box_size;
     const char *key; int64_t key_length;
@@ -787,8 +788,33 @@ int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state) {
     if (!scheduler || atomic_load_explicit(&listening, memory_order_relaxed) <= 0 || delayed(scheduler, 1) <= 0) return work(state);
     Blocked blocked = {scheduler->current, 0, 0}; Gizlang_IOOp *operation = NULL;
     if (gizlang_services_work(scheduler->world, work, state, unblocked, &blocked, &operation)) return work(state);
+    blocked.task->waits = "parked in a call that names a path";
     while (!blocked.done) park_task(scheduler, 0);
+    blocked.task->waits = NULL;
     return blocked.status;
+}
+/* Who holds a taken Ref. The heap marks a taken object with its taker (1: the root; else the task's slot + 2) and
+ * says whose mark a busy answer met; the fault of that answer (R-40203, process.c) then names the task and what it
+ * does. Without it the report named only the second task: a database started twice and a store taken twice
+ * (2026-11-12) each took a session to trace to the task parked in a path call. */
+static GIZLANG_TLS int64_t busy_mark;
+int64_t gizlang_task_taker(void) {
+    Gizlang_Scheduler *scheduler = here;
+    return scheduler && scheduler->current != &scheduler->root ? scheduler->current->slot + 2 : 1;
+}
+void gizlang_task_busy(int64_t mark) { busy_mark = mark; }
+const char *gizlang_task_holder(void) {
+    static GIZLANG_TLS char text[384];
+    Gizlang_Scheduler *scheduler = here; int64_t mark = busy_mark;
+    busy_mark = 0; text[0] = 0;
+    if (mark <= 0 || !scheduler) return text;
+    Gizlang_Task *task = mark == 1 ? &scheduler->root : mark - 2 < scheduler->capacity ? scheduler->table[mark - 2] : NULL;
+    if (!task || task->slot != (mark == 1 ? task->slot : mark - 2)) { snprintf(text, sizeof(text), "; the task that took it has ended"); return text; }
+    const char *does = task == scheduler->current ? "this task, in a take it has not stored"
+        : task->waits ? task->waits : task->state == TASK_PARKED ? "parked (a read, a join, a sleep or a channel)" : "ready to run";
+    if (mark == 1) snprintf(text, sizeof(text), "; taken by main, %s", does);
+    else snprintf(text, sizeof(text), "; taken by task %lld (%s), %s", (long long)task->id, site_of(task), does);
+    return text;
 }
 int32_t gizlang_task_yield(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
