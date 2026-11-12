@@ -39,7 +39,7 @@ int32_t gizlang_fs_attenuate(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,
  * NUL, empty/dot/dot-dot components, backslashes and paths above 4096 bytes.
  * Every intermediate component is opened relative to its retained parent fd
  * with O_DIRECTORY|O_NOFOLLOW. Files must be regular files; no FIFO/device IO.
- * Open can block on the filesystem; asynchronous path opening is future work.
+ * A path call can block on the file system: it runs where its task waits, not its thread (gizlang_task_blocking).
  * On success the independent File grant survives closing its parent capability.
  * Revocation of a parent does not retroactively revoke delegated open files. */
 int32_t gizlang_fs_open(Gizlang_Resources *,Gizlang_FSCap,uint64_t world,

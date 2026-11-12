@@ -261,6 +261,10 @@ Verification:
   call finds none idle, up to 64 (4 where the cgroup allows fewer than 1024 tasks), and a thread
   ends after 10 s without work. libuv's pool started all of its threads at the first call, so a
   server held 64 threads after one name lookup or truncate.
+- A path call (open, info, make, rename, remove, a read of a directory's entries) blocks in the kernel. In a program
+  that listens, a thread with another task that would wait gives the call to the pool and parks its task
+  (`task.c` `gizlang_task_blocking`); elsewhere it runs on the thread, with no hop (0.6 µs a call there, 4.7 µs
+  through the pool). On NFS such a call took 50 to 350 ms, and every task of the thread waited for it.
 - A created, renamed or removed entry is durable only after `Dir.sync` of its directory.
 - `Dir.syncFilesystem` makes all data written to the file system of a directory durable, with
   the entries of its directories, in one syncfs on the thread pool (sync where there is no

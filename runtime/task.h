@@ -86,6 +86,8 @@ int32_t gizlang_task_park(Gizlang_Context *);
 /* Park without observing cancellation: for settling an operation that was
  * already cancelled. */
 void gizlang_task_settle(Gizlang_Context *);
+/* Runs WORK(STATE), which can block in the kernel, off a thread that has another task to run (task.c). */
+int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state);
 void gizlang_task_wake(Gizlang_Task *);
 int gizlang_task_cancelled(Gizlang_Task *);
 /* Work that runs when the current task ends, after its children, newest
