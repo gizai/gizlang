@@ -146,7 +146,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
 | `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
 | `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated origins that OmniVoice text streams may use; unlisted origins are rejected. | program |
-| `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given; unset, requests need no key. | ai |
+| `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
 
 ## Giz and GizStack accounts
