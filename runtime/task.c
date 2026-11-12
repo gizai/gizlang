@@ -538,7 +538,7 @@ static int64_t cpu_used_ns(void) {
 }
 static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Where thread TID is blocked, as "in NAME" with the file of a read or write: the system call its
- * /proc/self/task/TID/syscall names, or "" when it runs or cannot be read. The watchdog reads it for a slice that is
+ * /proc/self/task/TID/syscall names and the kernel function it sleeps in, or "" when it runs. The watchdog reads it for a slice that is
  * long already (blocked_note), so the notice of a task that held its thread says what it waited in. */
 static void blocked_in(int tid, char *out, size_t capacity) {
     out[0] = 0;
@@ -550,7 +550,16 @@ static void blocked_in(int tid, char *out, size_t capacity) {
     if (!fgets(line, sizeof line, file)) line[0] = 0;
     fclose(file);
     long number = -1; unsigned long first = 0;
-    if (sscanf(line, "%ld %lx", &number, &first) < 1 || number < 0) return;
+    /* The kernel function the thread sleeps in (wchan): a wait outside a system call is a page fault, and its function
+     * says for what (rwsem_down_read_slowpath: the address space's lock; folio_wait_bit_common: a page from a file). */
+    char at[64] = "";
+    snprintf(path, sizeof path, "/proc/self/task/%d/wchan", tid);
+    file = fopen(path, "re");
+    if (file) { if (!fgets(at, sizeof at, file) || !strcmp(at, "0")) at[0] = 0; fclose(file); }
+    if (sscanf(line, "%ld %lx", &number, &first) < 1 || number < 0) {
+        if (at[0]) snprintf(out, capacity, "in a page fault, at the kernel's %s", at);
+        return;
+    }
     const char *name = NULL; int of_file = 0;
     switch (number) {
         case SYS_futex: name = "futex (a lock, or a wait for another thread)"; break;
@@ -573,14 +582,14 @@ static void blocked_in(int tid, char *out, size_t capacity) {
         case SYS_munmap: name = "munmap"; break;
         case SYS_madvise: name = "madvise"; break;
     }
-    if (!name) { snprintf(out, capacity, "in system call %ld", number); return; }
+    char numbered[32]; if (!name) { snprintf(numbered, sizeof numbered, "system call %ld", number); name = numbered; }
     char target[96] = "";
     if (of_file) {
         snprintf(path, sizeof path, "/proc/self/fd/%lu", first);
         const ssize_t n = readlink(path, target, sizeof target - 1);
         target[n > 0 ? n : 0] = 0;
     }
-    if (target[0]) snprintf(out, capacity, "in %s of %s", name, target); else snprintf(out, capacity, "in %s", name);
+    snprintf(out, capacity, "in %s%s%s%s%s%s", name, target[0] ? " of " : "", target, at[0] ? ", at the kernel's " : "", at, "");
 #else
     (void)tid; (void)capacity;
 #endif
