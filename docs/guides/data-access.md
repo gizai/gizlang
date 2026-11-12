@@ -173,21 +173,22 @@ Left out, and why:
 ## What each engine answers
 
 Every form below gives the same rows on each engine. The tests are `tests/db/data-access/join.test.giz` (SQLite,
-GizDB) and `tests/db/data-access/engines` (PostgreSQL always; the ODBC engines only where `GIZLANG_ODBC` names the
-drivers, which the build hosts do not set).
+GizDB) and `tests/db/data-access/engines` (PostgreSQL and the ODBC engines, on a build host with the `odbc`
+capability: `tools/odbc.giz` makes the pinned drivers and MariaDB server there). On MySQL only the model's action
+runs today, not these forms.
 
 | Form | GizDB | SQLite | PostgreSQL | SQLite ODBC | MySQL, MariaDB ODBC |
 | --- | --- | --- | --- | --- | --- |
-| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | not run | not run |
-| `startsWith`, `endsWith`, `includes` | yes | yes | yes | not run | not run |
-| `sorted`, `skip`, `limit` | yes | yes | yes | not run | not run |
-| `select`, `summarize`, `count`, `sum` | yes | yes | yes | not run | not run |
-| `union` | yes | yes | yes | not run | not run |
-| `within`, `outside`, `either` | yes | yes | yes | not run | not run |
-| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | not run | not run |
-| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | not run | not run |
-| `fullJoin` | yes | yes | yes | not run | not run |
-| `matched`, `unmatched` | yes | yes | yes | not run | not run |
+| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | yes | not run |
+| `startsWith`, `endsWith`, `includes` | yes | yes | yes | yes | not run |
+| `sorted`, `skip`, `limit` | yes | yes | yes | yes | not run |
+| `select`, `summarize`, `count`, `sum` | yes | yes | yes | yes | not run |
+| `union` | yes | yes | yes | yes | not run |
+| `within`, `outside`, `either` | yes | yes | yes | yes | not run |
+| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | yes | not run |
+| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | yes | not run |
+| `fullJoin` | yes | yes | yes | yes | not run |
+| `matched`, `unmatched` | yes | yes | yes | yes | not run |
 | `matching` (full-text) | yes | no: the engine has no BM25 index | no | no | no |
 
 "Not run" means the test is written and no host has the drivers: the cell is unknown, not a yes. Known before a run:
