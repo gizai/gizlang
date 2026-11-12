@@ -773,6 +773,17 @@ int32_t gizlang_fs_sub(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t w
     return add_grant(resources,fd,permissions,FS_CAP_KIND,world,output);
 }
 
+/* The blocking half of a temporary folder: the folder made from the template PATH, and descriptors of it and of its
+ * parent (the first LENGTH bytes of PATH). */
+typedef struct {char *path;size_t length;int parent,fd;} TemporaryWork;
+static int32_t make_temporary(void *state){
+    TemporaryWork *w=state;if(!mkdtemp(w->path))return -errno;
+    char parent_path[GIZLANG_TEMPORARY_PATH];memcpy(parent_path,w->path,w->length);parent_path[w->length]=0;
+    w->parent=open(parent_path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    w->fd=w->parent<0?-1:openat(w->parent,w->path+w->length+1,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(w->fd<0){int error=-errno;if(w->parent>=0)close(w->parent);rmdir(w->path);return error;}
+    return 0;
+}
 /* A private directory's destructor is the same callback used by World teardown. */
 int32_t gizlang_fs_temporary(Gizlang_Resources *resources,uint64_t world,Gizlang_FSCap *out,char path[GIZLANG_TEMPORARY_PATH]) {
     /* A caller's TMPDIR confines compiler/test scratch to its build area. */
@@ -792,13 +803,9 @@ int32_t gizlang_fs_temporary(Gizlang_Resources *resources,uint64_t world,Gizlang
 #ifdef _WIN32
     for(size_t i=0;i<length;i++)if(path[i]=='\\')path[i]='/';  /* the SDK's paths separate with / (sdk/core/path.giz) */
 #endif
-    if(!mkdtemp(path))return -errno;
+    TemporaryWork work={path,length,-1,-1};int32_t made=gizlang_task_blocking(make_temporary,&work);if(made)return made;
     gizlang_inputs_note('w',-1,path,strlen(path));
-    char parent_path[GIZLANG_TEMPORARY_PATH];memcpy(parent_path,folder,length);parent_path[length]=0;
-    int parent=open(parent_path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    const char *name=path+length+1;
-    int fd=parent<0?-1:openat(parent,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(fd<0){int error=-errno;if(parent>=0)close(parent);rmdir(path);return error;}
+    int parent=work.parent,fd=work.fd;const char *name=path+length+1;
     FileGrant *grant=malloc(sizeof(*grant));
     if(!grant){close(fd);close(parent);rmdir(path);return GIZLANG_IO_MEMORY;}
     grant->fd=fd;grant->permissions=15;grant->temporary_parent=parent;strcpy(grant->temporary_name,name);
