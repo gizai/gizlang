@@ -16,6 +16,9 @@ your change needs.
   parallel module, a second way or a local copy of a general helper (search first).
 - **One path.** One job has one path: one store, one protocol, one wait, one auth check. A change that adds a path
   removes the old one in the same change. A change that leaves two paths does not land.
+- **Fix the owner, once.** A defect is one of a class. Before the fix, find every site of the same shape. More than one
+  site means copies: make them one owner, then fix there. A fix at one of several like sites, or a retry, a second
+  check or a guard beside the owner, does not land.
 - **One design system.** A screen is a `.ghtml` template of GizWeb's parts (`web/components/`) and tokens (`web/theme/`).
   A product's stylesheet holds only its own layout: no copy of a part, no raw color or size, no inline style. Add a
   missing part to GizWeb.
