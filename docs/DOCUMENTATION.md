@@ -34,7 +34,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Localization of pages | [`guides/web.md`](guides/web.md) (procedure), [`reference/ghtml.md`](reference/ghtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
 | Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`web/components/README.md`](https://github.com/gizai/gizlang/blob/main/web/components/README.md), [`reference/ghtml.md`](reference/ghtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
-| GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`internals/database.md`](internals/database.md) |
+| GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`guides/gizdb-replication.md`](guides/gizdb-replication.md), [`internals/database.md`](internals/database.md) |
 | Search: full text, typeahead and hybrid | [`guides/data.md`](guides/data.md) (SQL), [`guides/web.md`](guides/web.md) (pages) | [`guides/vector.md`](guides/vector.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
 | Compute, images and video | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |

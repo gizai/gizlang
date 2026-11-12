@@ -47,7 +47,7 @@ The toolchain runs on Linux x86-64 with glibc 2.35 or later, including WSL 2. Se
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
 | Build a web application | [GizWeb guide](docs/guides/web.md) · [Design screens](docs/guides/design.md) · [Accounts and sign-in](docs/guides/auth.md) · [GHTML reference](docs/reference/ghtml.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
-| Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) |
+| Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) · [Replication and foreign tables](docs/guides/gizdb-replication.md) |
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |
 | Run models or train ML | [Language models](docs/guides/llm.md) · [Compute and generative AI](docs/guides/compute.md) · [Machine learning](docs/guides/ml.md) |
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |

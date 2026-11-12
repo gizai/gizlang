@@ -29,7 +29,7 @@ Each lab is a complete walkthrough that you can run.
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
 | Build a web application | [GizWeb](guides/web.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
-| Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md) |
+| Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md), [replication, foreign tables and two-phase commit](guides/gizdb-replication.md) |
 | Store files, objects or volumes | [GizFS](guides/storage.md), [operate a storage range](guides/storage-range.md) |
 | Run, serve and tune language models | [Language models](guides/llm.md) |
 | Compute and generate images and video | [Compute and generative AI](guides/compute.md), [hardware and devices](guides/hardware.md) |
