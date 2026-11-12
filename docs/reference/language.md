@@ -161,6 +161,8 @@ failure comes to whoever awaits it. An async call is a wait for its caller: the 
 so other tasks run there, as at an `await` (a value loaded before it and stored after it is stale, W_STALE_STORE). A
 Promise is read once: a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
 the rejection thrown, or none when the time ran out, and then the task is cancelled and has ended.
+The task of an async call belongs to the call that started it: under `giz live` it keeps that call's code
+until it ends. Long-lived work, such as a serve loop, is a `Task.spawn` task whose body does not throw.
 
 ### Functions
 
