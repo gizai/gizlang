@@ -83,7 +83,7 @@ static int lifeline_ended(int descriptor,pid_t parent) {
 }
 typedef struct {int descriptor,cancellation;} ProcessLifeline;
 static void *watch_lifeline(void *value) {
-    ProcessLifeline watch=*(ProcessLifeline *)value;free(value);
+    ProcessLifeline watch=*(ProcessLifeline *)value;free(value);gizlang_signal_stack();
     lifeline_ended(watch.descriptor,0);close(watch.descriptor);
     /* This calling thread is alive in its own process. No reused external
      * PID can become a cancellation target between observation and signal. */
@@ -218,7 +218,8 @@ static void signal_report(int number,siginfo_t *info,void *machine){
     /* A signal another process or raise() sent does not come again by itself. */
     if(info->si_code<=0)raise(number);
 }
-/* The calling thread's stack for signal_report: a fault of a full stack has no room on that stack. */
+/* The calling thread's stack for signal_report: a fault of a full stack has no room on that stack. Each thread the
+ * runtime starts calls it; a thread of another library (libuv's own pool) reports on the stack it has. */
 void gizlang_signal_stack(void){
     static GIZLANG_TLS char room[65536];
     stack_t stack;memset(&stack,0,sizeof stack);stack.ss_sp=room;stack.ss_size=sizeof room;
