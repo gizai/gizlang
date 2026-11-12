@@ -286,7 +286,7 @@ struct Gizlang_Task {
     const char *key; int64_t key_length;
     int64_t stack_floor;
     /* The table it resumes with (held while it is parked: live_parked), and its pin (live_base) until it ends. */
-    void *live_generation, *live_base; int live_parked;
+    void *live_generation, *live_base; int live_parked, live_noted;
     Gizlang_HeapStack roots;
     /* The box's closure (until it has run) and result (until taken), when they hold Refs. */
     const Gizlang_ValueLayout *result_layout, *closure_layout; uint64_t closure_offset;
@@ -512,6 +512,18 @@ static _Atomic int64_t listening;
 void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
 /* Where a task's code is: its closure's site, or main for the process's root. */
 static const char *site_of(const Gizlang_Task *task) { return task->site ? task->site : "main"; }
+/* Where the running task started, when it keeps old code for good: TABLE is its pin, a call's table (it started inside
+ * a live call, as the task of an async call does), and no longer the newest. Said once for a task; NULL otherwise.
+ * A server loop started by an async call answered with its first generation forever, and nothing said so
+ * (web/generation, 2026-11-13). */
+const char *gizlang_live_kept(void *table) {
+    Gizlang_Scheduler *scheduler = here;
+    if (!scheduler || !table || ((uintptr_t)table & 1u) || table == gizlang_live_snapshot()) return NULL;
+    Gizlang_Task *task = scheduler->current;
+    if (task->live_base != table || task->live_noted) return NULL;
+    task->live_noted = 1;
+    return site_of(task);
+}
 /* The tasks of the World that the running task delays: every live task and the root, without the running one (COUNTED:
  * it is still among them) and without those that only join another task. */
 static int64_t delayed(Gizlang_Scheduler *scheduler, int counted) {
@@ -1056,7 +1068,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     }
     prepare_stack(&task->sp, task->stack, task->stack_size);
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
-    task->live_generation = task->live_base = gizlang_live_pin();
+    task->live_generation = task->live_base = gizlang_live_pin(); task->live_noted = 0;
     task->key = key; task->key_length = key_length; task->site = site;
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
