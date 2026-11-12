@@ -16,6 +16,10 @@
 #include <signal.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <dlfcn.h>
+#include <elf.h>
 #include <sys/resource.h>
 #endif
 #if defined(__APPLE__)
@@ -127,12 +131,117 @@ static void fault_stop(void *context,const char *frame){
     raise(SIGTRAP);
 #endif
 }
+#if defined(__linux__)
+/* A signal that ends the process says so first. A failed check in runtime code is a trap (SIGILL), and a bad address
+ * is SIGSEGV or SIGBUS: without this report a server ended with nothing on standard error and its clients saw only a
+ * closed connection. One line names the signal and the code it stopped in, then the callers by their frame pointers
+ * and the running task. Names come from the symbol table of the object's file, so a stripped program prints
+ * addresses. The handler is off the normal path: it costs nothing until a signal that would end the process anyway.
+ * After the report the signal acts as it did before (SA_RESETHAND): the same exit status and core. */
+/* The start of the object that holds this code: the base of a program no loader knows (a static one). */
+extern const char __ehdr_start[] __attribute__((weak,visibility("hidden")));
+static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
+    static char *image;static size_t image_size;static const char *image_name;static uintptr_t image_base;
+    Dl_info info;memset(&info,0,sizeof info);
+    const char *file="/proc/self/exe";uintptr_t base=0;
+    if(dladdr((void *)address,&info)&&info.dli_fbase){base=(uintptr_t)info.dli_fbase;if(info.dli_fname&&info.dli_fname[0]=='/')file=info.dli_fname;}
+    else base=(uintptr_t)__ehdr_start;
+    if(!image||image_base!=base||strcmp(image_name,file)){
+        if(image){munmap(image,image_size);image=NULL;}
+        int fd=open(file,O_RDONLY|O_CLOEXEC);struct stat st;
+        if(fd<0)return NULL;
+        if(fstat(fd,&st)||st.st_size<(off_t)sizeof(Elf64_Ehdr)){close(fd);return NULL;}
+        void *map=mmap(NULL,(size_t)st.st_size,PROT_READ,MAP_PRIVATE,fd,0);close(fd);
+        if(map==MAP_FAILED)return NULL;
+        image=map;image_size=(size_t)st.st_size;image_name=file;image_base=base;
+    }
+    const Elf64_Ehdr *head=(const Elf64_Ehdr *)image;
+    if(memcmp(head->e_ident,"\177ELF",4)||head->e_ident[4]!=2||!head->e_shoff||head->e_shoff+(uint64_t)head->e_shnum*sizeof(Elf64_Shdr)>image_size)return NULL;
+    /* A position-independent object's symbols are offsets from its base; a fixed program's are addresses. */
+    uintptr_t bias=head->e_type==3?base:0;
+    const Elf64_Shdr *sections=(const Elf64_Shdr *)(image+head->e_shoff);const char *best=NULL;uintptr_t best_at=0;
+    for(unsigned i=0;i<head->e_shnum;i++){
+        const Elf64_Shdr *s=&sections[i];
+        if((s->sh_type!=SHT_SYMTAB&&s->sh_type!=SHT_DYNSYM)||s->sh_link>=head->e_shnum||s->sh_offset+s->sh_size>image_size)continue;
+        const Elf64_Shdr *strings=&sections[s->sh_link];
+        if(strings->sh_offset+strings->sh_size>image_size)continue;
+        const Elf64_Sym *symbols=(const Elf64_Sym *)(image+s->sh_offset);size_t count=s->sh_size/sizeof(Elf64_Sym);
+        for(size_t k=0;k<count;k++){
+            if((symbols[k].st_info&15)!=STT_FUNC||!symbols[k].st_value||symbols[k].st_name>=strings->sh_size)continue;
+            uintptr_t at=bias+symbols[k].st_value;
+            if(at<=address&&at>=best_at&&address-at<(symbols[k].st_size?symbols[k].st_size:4096)){best_at=at;best=image+strings->sh_offset+symbols[k].st_name;}
+        }
+    }
+    if(best)*offset=address-best_at;
+    return best;
+}
+static void signal_line(const char *head,uintptr_t address){
+    char line[512];uintptr_t offset=0;const char *name=signal_symbol(address,&offset);
+    int n=name?snprintf(line,sizeof line,"%s%.300s+0x%llx (0x%llx)\n",head,name,(unsigned long long)offset,(unsigned long long)address)
+        :snprintf(line,sizeof line,"%s0x%llx\n",head,(unsigned long long)address);
+    if(n>(int)sizeof line-1)n=(int)sizeof line-1;
+    if(n>0&&write(2,line,(size_t)n)<0){}
+}
+static void signal_report(int number,siginfo_t *info,void *machine){
+    const int saved=errno;char line[512];
+    const char *name=number==SIGILL?"SIGILL":number==SIGSEGV?"SIGSEGV":number==SIGBUS?"SIGBUS":number==SIGFPE?"SIGFPE":"SIGABRT";
+    const char *what=number==SIGILL?"an illegal instruction; a failed check in runtime code traps this way"
+        :number==SIGFPE?"an arithmetic fault":number==SIGABRT?"abort() was called":"an address that is not the program's memory";
+    int n=number==SIGSEGV||number==SIGBUS
+        ?snprintf(line,sizeof line,"gizlang: the process ends by %s: it read or wrote 0x%llx, %s\n",name,(unsigned long long)(uintptr_t)info->si_addr,what)
+        :snprintf(line,sizeof line,"gizlang: the process ends by %s: %s\n",name,what);
+    if(n>0&&write(2,line,(size_t)n)<0){}
+    /* The stopped code's program counter, frame pointer and stack pointer, by their place in the system's ucontext. */
+    uintptr_t pc=0,fp=0,sp=0;const uintptr_t *words=(const uintptr_t *)machine;
+#if defined(__x86_64__)
+    pc=words[21];fp=words[15];sp=words[20];
+#elif defined(__aarch64__)
+    pc=words[55];fp=words[52];sp=words[54];
+#else
+    (void)words;
+#endif
+    if(pc){
+        signal_line("    at ",pc);
+        /* Each frame holds the caller's frame pointer, then the return address. A frame must lie above the last one
+         * and within one stack of it: a broken chain ends the walk, it is not followed. */
+        uintptr_t low=sp;
+        for(int depth=0;depth<24&&fp>=low&&fp-low<((uintptr_t)64<<20)&&!(fp&7);depth++){
+            const uintptr_t *frame=(const uintptr_t *)fp;uintptr_t back=frame[1];
+            if(back<4096)break;
+            signal_line("    at ",back-1);
+            low=fp+16;fp=frame[0];
+        }
+    }
+    char task[256];gizlang_task_running(task,sizeof task);
+    if(task[0]){n=snprintf(line,sizeof line,"    in %s\n",task);if(n>0&&write(2,line,(size_t)n)<0){}}
+    errno=saved;
+    /* A signal another process or raise() sent does not come again by itself. */
+    if(info->si_code<=0)raise(number);
+}
+/* The calling thread's stack for signal_report: a fault of a full stack has no room on that stack. */
+void gizlang_signal_stack(void){
+    static GIZLANG_TLS char room[65536];
+    stack_t stack;memset(&stack,0,sizeof stack);stack.ss_sp=room;stack.ss_size=sizeof room;
+    sigaltstack(&stack,NULL);
+}
+static void signal_reports(void){
+    static const int numbers[]={SIGILL,SIGSEGV,SIGBUS,SIGFPE,SIGABRT};
+    struct sigaction action;memset(&action,0,sizeof action);
+    action.sa_sigaction=signal_report;action.sa_flags=SA_SIGINFO|SA_ONSTACK|SA_RESETHAND;sigemptyset(&action.sa_mask);
+    gizlang_signal_stack();
+    for(unsigned i=0;i<sizeof numbers/sizeof numbers[0];i++)sigaction(numbers[i],&action,NULL);
+}
+#else
+void gizlang_signal_stack(void){}
+static void signal_reports(void){}
+#endif
 int32_t gizlang_process_open(Gizlang_Process *process) {
     /* Broken standard/child pipes are IoErrors, not process termination.
      * libuv restores default signal dispositions in spawned children. */
     signal(SIGPIPE,SIG_IGN);
     const char *stop=getenv("GIZLANG_FAULT_STOP");
-    if(stop&&*stop&&strcmp(stop,"0"))gizlang_fault_hook=(int64_t)(intptr_t)fault_stop;
+    /* With GIZLANG_FAULT_STOP the trap is for a debugger or a core, as the system gives it. */
+    if(stop&&*stop&&strcmp(stop,"0"))gizlang_fault_hook=(int64_t)(intptr_t)fault_stop;else signal_reports();
     process->world=NULL;process->scheduler=NULL;process->exit_on_fault=0;process->services=gizlang_services_create_with_limits(&process_limits);
     if(!process->services)return GIZLANG_SERVICES_MEMORY;
     int32_t error=gizlang_world_services_create(process->services,1,&process->world);
@@ -497,6 +606,7 @@ static int run_workers(void) {
 void gizlang_isolate_if_asked(const char *code, int input, int output);
 void gizlang_limits_enter_if_asked(void);
 void gizlang_confine_if_asked(void);
+void gizlang_refuse_calls_if_asked(void);
 /* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
  * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours
@@ -560,6 +670,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
      * code mode: a JavaScript unit compiled outside), executable and read-only inside; none by default. */
     gizlang_isolate_if_asked(getenv("GIZLANG_ISOLATE_CODE"), -1, -1);  /* before any thread: unshare needs one */
     gizlang_confine_if_asked();  /* before any thread: Landlock binds only the calling thread */
+    gizlang_refuse_calls_if_asked();
     run_workers();
 #if defined(__APPLE__)
     /* macOS starts a process with 256 descriptors, which a server's threads use up before one client comes (GizDB

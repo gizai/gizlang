@@ -803,6 +803,13 @@ int64_t gizlang_task_taker(void) {
     return scheduler && scheduler->current != &scheduler->root ? scheduler->current->slot + 2 : 1;
 }
 void gizlang_task_busy(int64_t mark) { busy_mark = mark; }
+void gizlang_task_running(char *text, size_t size) {
+    Gizlang_Scheduler *scheduler = here;
+    if (size) text[0] = 0;
+    if (!scheduler || !scheduler->current) return;
+    if (scheduler->current == &scheduler->root) snprintf(text, size, "main");
+    else snprintf(text, size, "task %lld (%s)", (long long)scheduler->current->id, site_of(scheduler->current));
+}
 const char *gizlang_task_holder(void) {
     static GIZLANG_TLS char text[384];
     Gizlang_Scheduler *scheduler = here; int64_t mark = busy_mark;

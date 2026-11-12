@@ -26,6 +26,8 @@ int gizlang_pool_run(int (*run)(void *), void *argument);
 int gizlang_process_lifeline(int descriptors[2]);
 int gizlang_process_guard(int descriptor,int cancellation,int group);
 int32_t gizlang_process_open(Gizlang_Process *);
+/* Gives the calling thread a stack for the report of a signal that ends the process (process.c signal_report). */
+void gizlang_signal_stack(void);
 int32_t gizlang_process_close(Gizlang_Process *);
 /* One activation of the process World with the console and the memory
  * limit, running as the root task: tasks it spawned are cancelled and awaited

@@ -2283,6 +2283,10 @@ A fault that the runtime starts says its reason after its name: what it refused,
 refused at a thread's edge also says where its reference is, from the reference out (`the reference in field 2 in
 what a function captures of what the closure given to Task.thread captures: NAME (FILE:LINE)`; fields, cases and
 elements count from 0). A code under zero is one of the runtime's own errors, named by whose it is: `R-40203 a Ref's
-object is taken and not stored back yet` is a `Memory.take` of a `Ref` that another task holds. To see the stack and
+object is taken and not stored back yet` is a `Memory.take` of a `Ref` that another task holds, and the line ends with
+that task and what it waits for (`taken by task 4 (NAME (FILE:LINE)), parked in a call that names a path`). A signal
+that ends the program (SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGABRT) prints `gizlang: the process ends by SIGNAL`, the
+address for a bad read or write, the code it stopped in and its callers (`at NAME+OFFSET`), and the running task; a
+failed check inside the C library layer prints its function and file line first. To see the stack and
 the values where a fault starts, run the program with `GIZLANG_FAULT_STOP=1` under a debugger
 ([settings](settings.md)).
