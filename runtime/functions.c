@@ -246,6 +246,19 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+/* Whether the `giz` at PATH compiles units of this program's toolchain: `giz function --toolchain` names theirs, and
+ * this program defines gizlang_toolchain_KEY (tools/cli/build.giz kernelLoading). One line says when it does not. In a
+ * source checkout GIZLANG_CLI is the launcher, which follows the sources: after they changed under a running program
+ * it compiled each new kernel for the new toolchain, and each unit failed to load with a line of its own. */
+static int same_toolchain(const char *path) {
+    char key[128], symbol[160];
+    if (!run_cli(path, "--toolchain", "", 0, 0, 1, key, sizeof key) || !key[0]) return 0;
+    snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
+    if (dlsym(RTLD_DEFAULT, symbol)) return 1;
+    fprintf(stderr, "gizlang: %s compiles units of toolchain %s, not this program's (its sources changed after this "
+        "program was built: start it again): new kernels run interpreted\n", path, key);
+    return 0;
+}
 /* The `giz` beside this program, when the units it compiles are this program's: `giz function --toolchain` names their
  * toolchain, and this program defines gizlang_toolchain_KEY (tools/cli/build.giz kernelLoading). A release's bin/gizdb
  * run without the launcher (which sets GIZLANG_CLI) ran every new kernel shape on its interpreter. The path of this
@@ -253,6 +266,12 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
 static char sibling[FUNCTION_PATH_CAPACITY];
 static pthread_once_t sibling_once = PTHREAD_ONCE_INIT;
 static void find_sibling(void) {
+    /* GIZLANG_CLI names the compiler; else the `giz` beside this program. Either must be of this program's toolchain. */
+    const char *named = getenv("GIZLANG_CLI");
+    if (named && *named) {
+        if (strlen(named) < sizeof sibling && same_toolchain(named)) memcpy(sibling, named, strlen(named) + 1);
+        return;
+    }
     char path[FUNCTION_PATH_CAPACITY];
 #ifdef _WIN32
     wchar_t wide[FUNCTION_PATH_CAPACITY];
@@ -279,17 +298,10 @@ static void find_sibling(void) {
     memcpy(slash + 1, "giz", 4);
     if (access(path, X_OK) != 0) return;
 #endif
-    char key[128], symbol[160];
-    if (!run_cli(path, "--toolchain", "", 0, 0, 1, key, sizeof key) || !key[0]) return;
-    snprintf(symbol, sizeof symbol, "gizlang_toolchain_%s", key);
-    if (dlsym(RTLD_DEFAULT, symbol)) { memcpy(sibling, path, sizeof path); return; }
-    /* A program copied into another release's folder: without this line its kernels ran interpreted, unseen. */
-    fprintf(stderr, "gizlang: %s compiles units of toolchain %s, not this program's: kernels run interpreted\n", path, key);
+    if (same_toolchain(path)) memcpy(sibling, path, sizeof path);
 }
-/* The compiler of units: GIZLANG_CLI, else the `giz` beside this program (find_sibling); NULL when there is none. */
+/* The compiler of units (find_sibling), of this program's toolchain; NULL when there is none. */
 static const char *unit_cli(void) {
-    const char *cli = getenv("GIZLANG_CLI");
-    if (cli && *cli) return cli;
     pthread_once(&sibling_once, find_sibling);
     return sibling[0] ? sibling : NULL;
 }

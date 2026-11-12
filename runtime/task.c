@@ -24,6 +24,9 @@
 #endif
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 GIZLANG_TLS void *gizlang_live_generation;
 void **gizlang_live_slot(void) { return &gizlang_live_generation; }
@@ -303,6 +306,8 @@ struct Gizlang_Scheduler {
      * joins it) has no task that waits for the thread. */
     _Atomic int64_t joining;
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
+    /* The thread, and what the watchdog saw it blocked in during the slice that began at blocked_at (under watch_lock). */
+    int tid; int64_t blocked_at; char blocked[160];
     int64_t cpu_waited;  /* cpu_wait_ns of the thread at the last long slice (held) */
     int64_t cpu_at_ms, cpu_ns; /* the thread's CPU time, read at the first slice of the millisecond cpu_at_ms (begin_slice) */
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
@@ -529,6 +534,55 @@ static int64_t cpu_used_ns(void) {
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Where thread TID is blocked, as "in NAME" with the file of a read or write: the system call its
+ * /proc/self/task/TID/syscall names, or "" when it runs or cannot be read. The watchdog reads it for a slice that is
+ * long already (blocked_note), so the notice of a task that held its thread says what it waited in. */
+static void blocked_in(int tid, char *out, size_t capacity) {
+    out[0] = 0;
+#ifdef __linux__
+    char path[64], line[160];
+    snprintf(path, sizeof path, "/proc/self/task/%d/syscall", tid);
+    FILE *file = fopen(path, "re");
+    if (!file) return;
+    if (!fgets(line, sizeof line, file)) line[0] = 0;
+    fclose(file);
+    long number = -1; unsigned long first = 0;
+    if (sscanf(line, "%ld %lx", &number, &first) < 1 || number < 0) return;
+    const char *name = NULL; int of_file = 0;
+    switch (number) {
+        case SYS_futex: name = "futex (a lock, or a wait for another thread)"; break;
+        case SYS_wait4: name = "wait4 (a wait for a child process)"; break;
+        case SYS_read: name = "read"; of_file = 1; break;
+        case SYS_write: name = "write"; of_file = 1; break;
+        case SYS_pread64: name = "pread"; of_file = 1; break;
+        case SYS_pwrite64: name = "pwrite"; of_file = 1; break;
+        case SYS_fsync: name = "fsync"; of_file = 1; break;
+        case SYS_fdatasync: name = "fdatasync"; of_file = 1; break;
+        case SYS_ppoll: name = "ppoll"; break;
+        case SYS_epoll_pwait: name = "epoll_pwait"; break;
+        case SYS_io_uring_enter: name = "io_uring_enter"; break;
+        case SYS_clock_nanosleep: name = "clock_nanosleep (a sleep of the thread)"; break;
+        case SYS_nanosleep: name = "nanosleep (a sleep of the thread)"; break;
+        case SYS_connect: name = "connect"; break;
+        case SYS_openat: name = "openat"; break;
+        case SYS_flock: name = "flock (a file lock)"; break;
+        case SYS_mmap: name = "mmap"; break;
+        case SYS_munmap: name = "munmap"; break;
+        case SYS_madvise: name = "madvise"; break;
+    }
+    if (!name) { snprintf(out, capacity, "in system call %ld", number); return; }
+    char target[96] = "";
+    if (of_file) {
+        snprintf(path, sizeof path, "/proc/self/fd/%lu", first);
+        const ssize_t n = readlink(path, target, sizeof target - 1);
+        target[n > 0 ? n : 0] = 0;
+    }
+    if (target[0]) snprintf(out, capacity, "in %s of %s", name, target); else snprintf(out, capacity, "in %s", name);
+#else
+    (void)tid; (void)capacity;
+#endif
+}
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
@@ -550,9 +604,13 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
      * first slice of the millisecond this one began in. */
     int64_t ran = (cpu_used_ns() - scheduler->cpu_ns) / 1000000;
     if (ran > now - at - off) ran = now - at - off;
-    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms (%lld ms computing, %lld ms blocked in the kernel) while other tasks waited: a loop in it must suspend "
+    char seen[176] = "";
+    pthread_mutex_lock(&watch_lock);
+    if (scheduler->blocked_at == at) snprintf(seen, sizeof seen, ": %s", scheduler->blocked);
+    pthread_mutex_unlock(&watch_lock);
+    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms (%lld ms computing, %lld ms blocked in the kernel%s) while other tasks waited: a loop in it must suspend "
         "(Task.pause, Task.sleep, a receive)\n", over_live(), (long long)self->id, site_of(self), (long long)(now - at - off),
-        (long long)ran, (long long)(now - at - off - ran));
+        (long long)ran, (long long)(now - at - off - ran), seen);
 }
 static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {
     atomic_store_explicit(&scheduler->slice_at, now, memory_order_relaxed);
@@ -565,7 +623,6 @@ static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_
  * World wait for it (delayed). held names only a task that reaches a switch, and a loop that never suspends reaches none.
  * A World is watched from its first spawn: one task alone delays no other. */
 #define WATCH_HELD_MS 1000
-static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t watch_once = PTHREAD_ONCE_INIT;
 static Gizlang_Scheduler *watch_list;
 static void *watch_loop(void *unused) {
@@ -576,14 +633,19 @@ static void *watch_loop(void *unused) {
         pthread_mutex_lock(&watch_lock);
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
+            /* A slice long enough to be reported: what its thread is blocked in, seen once (held says it). */
+            if (at <= now && now - at >= HELD_REPORT_MS && each->blocked_at != at) {
+                blocked_in(each->tid, each->blocked, sizeof each->blocked);
+                if (each->blocked[0]) each->blocked_at = at;
+            }
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
             if (delayed(each, 1) <= 0 || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
-            fprintf(stderr, "%sgizlang: task %lld (%s) has held its thread for %lld ms and still runs: the other tasks of its "
+            fprintf(stderr, "%sgizlang: task %lld (%s) has held its thread for %lld ms and still runs%s%s: the other tasks of its "
                 "World wait (a loop in it must suspend: Task.pause)\n",
                 over_live(), (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
                 atomic_load_explicit(&each->running_site, memory_order_relaxed) ? atomic_load_explicit(&each->running_site, memory_order_relaxed) : "main",
-                (long long)(now - at));
+                (long long)(now - at), each->blocked_at == at ? ", blocked " : "", each->blocked_at == at ? each->blocked : "");
         }
         pthread_mutex_unlock(&watch_lock);
     }
@@ -593,6 +655,9 @@ static void watch_start(void) { pthread_t thread; if (!pthread_create(&thread, N
 static void watch(Gizlang_Scheduler *scheduler) {
     if (scheduler->watching) return;
     scheduler->watching = 1; pthread_once(&watch_once, watch_start);
+#ifdef __linux__
+    scheduler->tid = (int)syscall(SYS_gettid);
+#endif
     pthread_mutex_lock(&watch_lock); scheduler->watch_next = watch_list; watch_list = scheduler; pthread_mutex_unlock(&watch_lock);
 }
 static void unwatch(Gizlang_Scheduler *scheduler) {
