@@ -669,7 +669,9 @@ function describe(n: i64): string {
   (W_CLEANUP_SKIPPED): a throw skips it. Write `using x = ...`, or the cleanup in a `finally`. So does `Memory.store(b, v)`
   of a `v` from `Memory.load(b)` or `Memory.take(b)` (W_STOREBACK_SKIPPED): store it in a `finally`.
   A `store` of a `v` loaded from the same cell before a call that can wait (one with `io`) puts back what was read
-  before the wait and drops what other tasks changed meanwhile (W_STALE_STORE): load after the wait.
+  before the wait and drops what other tasks changed meanwhile (W_STALE_STORE): hold the value with `Memory.take`
+  and store it in a `finally`, so a second task faults with R-40203 and its holder; use `Memory.update` when nothing
+  waits.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`, and `try` then applies to the joined value: in a function that throws `E`,
