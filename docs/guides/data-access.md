@@ -174,26 +174,24 @@ Left out, and why:
 
 Every form below gives the same rows on each engine. The tests are `tests/db/data-access/join.test.giz` (SQLite,
 GizDB) and `tests/db/data-access/engines` (PostgreSQL and the ODBC engines, on a build host with the `odbc`
-capability: `tools/odbc.giz` makes the pinned drivers and MariaDB server there). On MySQL only the model's action
-runs today, not these forms.
+capability: `tools/odbc.giz` makes the pinned drivers and MariaDB server there).
 
 | Form | GizDB | SQLite | PostgreSQL | SQLite ODBC | MySQL, MariaDB ODBC |
 | --- | --- | --- | --- | --- | --- |
-| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | yes | not run |
-| `startsWith`, `endsWith`, `includes` | yes | yes | yes | yes | not run |
-| `sorted`, `skip`, `limit` | yes | yes | yes | yes | not run |
-| `select`, `summarize`, `count`, `sum` | yes | yes | yes | yes | not run |
-| `union` | yes | yes | yes | yes | not run |
-| `within`, `outside`, `either` | yes | yes | yes | yes | not run |
-| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | yes | not run |
-| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | yes | not run |
-| `fullJoin` | yes | yes | yes | yes | not run |
-| `matched`, `unmatched` | yes | yes | yes | yes | not run |
+| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | yes | yes |
+| `startsWith`, `endsWith`, `includes` | yes | yes | yes | yes | yes |
+| `sorted`, `skip`, `limit` | yes | yes | yes | yes | yes |
+| `select`, `summarize`, `count`, `sum` | yes | yes | yes | yes | yes |
+| `union` | yes | yes | yes | yes | yes |
+| `within`, `outside`, `either` | yes | yes | yes | yes | yes |
+| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | yes | yes (`joinUsing` not run) |
+| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | yes | yes |
+| `fullJoin` | yes | yes | yes | yes | yes: written as a LEFT join and the unmatched rows of the other side |
+| `matched`, `unmatched` | yes | yes | yes | yes | yes |
 | `matching` (full-text) | yes | no: the engine has no BM25 index | no | no | no |
 
-"Not run" means the test is written and no host has the drivers: the cell is unknown, not a yes. Known before a run:
-MySQL and MariaDB have no `FULL JOIN`, and `fullJoin` is not yet rewritten for them (a LEFT join and the unmatched
-rows of the other side give the same rows).
+MySQL and MariaDB have no `FULL JOIN`. The same rows come from `a LEFT JOIN b`, then the rows of `b` that no row of
+`a` matches. The MySQL column is the run on MariaDB 11.4 through its ODBC connector.
 
 ## The answers of a Query
 
