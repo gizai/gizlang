@@ -330,6 +330,11 @@ and comes before `listen`:
 
 `Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 
+`listen` calls the rows of `.mount`, `.person` and `.actions` on each of its threads, so they hold no state of the
+caller's thread. A server that hosts the app in its own one thread uses `app.hosting()`: its `.mount` and `.person` may
+hold that thread's state (a Ref, the server's records), and `.hosted()` gives the `answer`, `uploads` and `shell` to
+serve.
+
 A route folder establishes file-system routing:
 
 | Pattern | Route address | Description |
