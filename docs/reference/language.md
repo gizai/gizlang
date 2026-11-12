@@ -1582,7 +1582,7 @@ it runs:
   when it ends. `NO_COLOR` turns the colors off. The line fits the width of the terminal: the numbers stay, the bar gets
   shorter, then the middle of the label gives way.
 - `to(sink)` sends the events of a World elsewhere: an app gives each to its page (`format(e)` is the event as one
-  line). The models of an app (`gizai/studio`) send them to the conversation that waits, as "status" pieces.
+  line). The models of an app (`gizdesk/studio`) send them to the conversation that waits, as "status" pieces.
 - `System.printError` and the lines of the runtime erase a line that redraws before they write, so a diagnostic never
   mixes with it.
 
