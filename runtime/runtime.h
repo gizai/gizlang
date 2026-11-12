@@ -95,6 +95,11 @@ extern GIZLANG_TLS int64_t gizlang_thrown_length;
  * gizlang_fault_assert), which the report says after the fault's name. */
 enum { GIZLANG_THROWN_ASSERT = 1, GIZLANG_THROWN_EXPECTATION = 2 };
 extern GIZLANG_TLS int64_t gizlang_thrown_kind;
+/* The path of a thrown error (fault.giz gizlang_error_frame): pairs of a frame's name and file line, and how many
+ * frames the error left through; the report of an uncaught throw says the first GIZLANG_ERROR_FRAMES. */
+enum { GIZLANG_ERROR_FRAMES = 16 };
+extern GIZLANG_TLS int64_t *gizlang_error_trace;
+extern GIZLANG_TLS int64_t gizlang_error_count;
 /* Set by the native runtime: moduleGet's initializer bracket (fault.giz gizlang_module_making). */
 extern void (*gizlang_module_hook)(Gizlang_Context *, int64_t);
 /* The running test's mark, time limit and failed soft expectations (fault.giz gizlang_test_mark, gizlang_test_soft_failed), and the soft messages, which run_test reads. */

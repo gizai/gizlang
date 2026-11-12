@@ -344,7 +344,18 @@ static void print_census(const Gizlang_Context *context){
  *     gizlang: R001 index out of bounds
  *         at inner (a.giz:7) (xs = [1, 2, 3], i = 5)
  *         at main (a.giz:12) */
+/* One frame of a report: `at NAME (FILE:LINE)`, with no line end. */
+static void write_frame(FILE *out,const char *name,int64_t line) {
+    const char *file=name+strlen(name)+1;
+    if(!*file&&source_name)file=source_name;
+    fprintf(out,"    at %s",name);
+    if(*file&&line>0)fprintf(out," (%s:%lld)",file,(long long)line);
+    else if(*file)fprintf(out," (%s)",file);
+    else if(line>0)fprintf(out," (line %lld)",(long long)line);
+}
 static void write_report(FILE *out,const Gizlang_Context *context,int32_t status) {
+    /* An uncaught throw: the frames the error left through, from the `throw` (fault.giz gizlang_error_frame). */
+    const int thrown=gizlang_thrown_length>=0&&gizlang_thrown_kind==0;
     if(gizlang_thrown_length>=0){
         const int kept=gizlang_thrown_length<GIZLANG_THROWN_BYTES?(int)gizlang_thrown_length:GIZLANG_THROWN_BYTES;
         const char *more=gizlang_thrown_length>kept?"...":"";
@@ -353,14 +364,14 @@ static void write_report(FILE *out,const Gizlang_Context *context,int32_t status
         else fprintf(out,"gizlang: R%03d thrown %.*s%s\n",status,kept,gizlang_thrown_text,more);
         gizlang_thrown_length=-1;gizlang_thrown_kind=0;
     } else fprintf(out,"gizlang: R%03d %s\n",status,fault_name(status));
+    if(thrown&&gizlang_error_trace){
+        const int64_t passed=gizlang_error_count<GIZLANG_ERROR_FRAMES?gizlang_error_count:GIZLANG_ERROR_FRAMES;
+        for(int64_t i=0;i<passed;i++){write_frame(out,(const char *)gizlang_error_trace[2*i],gizlang_error_trace[2*i+1]);fputc('\n',out);}
+    }
+    gizlang_error_count=0;
     int64_t shown=context->traced<GIZLANG_TRACE?context->traced:GIZLANG_TRACE;
     for(int64_t i=0;i<shown;i++){
-        const char *file=context->trace[i]+strlen(context->trace[i])+1;
-        if(!*file&&source_name)file=source_name;
-        fprintf(out,"    at %s",context->trace[i]);
-        if(*file&&context->lines[i]>0)fprintf(out," (%s:%lld)",file,(long long)context->lines[i]);
-        else if(*file)fprintf(out," (%s)",file);
-        else if(context->lines[i]>0)fprintf(out," (line %lld)",(long long)context->lines[i]);
+        write_frame(out,context->trace[i],context->lines[i]);
         if(i==0&&context->arguments){fputs(" (",out);write_arguments(out,context,0);fputc(')',out);}
         fputc('\n',out);
     }
