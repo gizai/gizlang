@@ -1606,6 +1606,12 @@ it runs:
   `gizstackApi(pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
   `signedIn()` whether there is one.
 
+### `gizlang/providers`
+
+- The kinds of model provider a program attaches, as one list: `kinds()` and `kind(id)` give each `Kind` (its id,
+  the wire and address of its API, and how one signs in: a key, a subscription sign-in, the Giz account or an
+  address). `models(api)` lists the models an API offers as its wire lists them (OpenAI, Anthropic, Gemini).
+
 ### `gizlang/mail`
 
 - One mailer is one URL: `smtp://USER:PASS@HOST[:587]?from=ADDR` (STARTTLS, required except to a local host),
