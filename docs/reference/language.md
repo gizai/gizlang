@@ -1104,6 +1104,12 @@ function reads it by that name, with no import and no parameter: `sys.readFile(p
 (`Task.thread`) runs in a World of its own, so `sys` in its body is that thread's System. A function that does I/O has
 the effect `io`; a row without it proves that the function reaches no file, clock or network.
 
+A call that does I/O is a point where the other tasks of the thread may run: a read or write of a stream, and also a
+call that names a path (`open`, `info`, `readFile`, `makeDirectories`, `rename`, `remove`, a directory's entries). In
+a program that listens, such a call parks its task while the kernel works. Code that runs beside other tasks keeps no
+half-done step across one: a value from `Memory.take` is stored back before the call, and a check that a file or folder
+is missing is not trusted after it (make it, and take "it exists" as an answer).
+
 `sys` gives `time()` (the wall clock) and `entropy()` (an unpredictable seed). No other code reads either of them. It
 also gives:
 
