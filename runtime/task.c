@@ -704,7 +704,12 @@ static void profile_stop(Gizlang_Task *self) {
     gizlang_profile_task = profile_of(self); self->profile_span = gizlang_profile_span;
     gizlang_profile_stop(self->state == TASK_DONE ? PROFILE_RAN_DONE : self->state == TASK_PARKED ? PROFILE_RAN_PARK : PROFILE_RAN_YIELD);
 }
-static void profile_run(Gizlang_Task *next) { if (gizlang_profile_on) gizlang_profile_run(profile_of(next), next->profile_span); }
+static void profile_run(Gizlang_Task *next) {
+    if (!gizlang_profile_on) return;
+    gizlang_profile_stack_low = next->stack ? (int64_t)(uintptr_t)next->stack : 0;
+    gizlang_profile_stack_high = next->stack ? (int64_t)(uintptr_t)((char *)next->stack + next->stack_size) : 0;
+    gizlang_profile_run(profile_of(next), next->profile_span);
+}
 static void schedule(Gizlang_Scheduler *scheduler) {
     Gizlang_Task *self = scheduler->current; int64_t now = gizlang_clock_ms();
     scheduler->turns++;
@@ -992,7 +997,7 @@ void gizlang_task_entry(void) {
     run_deferred(scheduler, self);
     /* Its frames are gone: its table and pin are free to be reclaimed. */
     live_set(NULL); gizlang_live_unpin(self->live_base); self->live_base = NULL;
-    if (gizlang_profile_on) gizlang_profile_ended(profile_of(self), self->fault);
+    if (gizlang_profile_on) gizlang_profile_ended(profile_of(self), self->fault, self->report);
     self->state = TASK_DONE; wake_waiters(self);
     atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
@@ -1323,7 +1328,7 @@ static int32_t thread_hook(void *user, Gizlang_Context *context, int phase) {   
         thread->world = scheduler;
         scheduler->root.site = thread->site;   /* the thread's root runs its closure */
         scheduler->root.profile_id = thread->profile_id; scheduler->root.profile_span = thread->profile_span;
-        if (gizlang_profile_on) gizlang_profile_run(profile_of(&scheduler->root), thread->profile_span);
+        if (gizlang_profile_on) profile_run(&scheduler->root);
         if (thread->cancel_wanted) scheduler->root.cancelled = 1;
         /* A standing signal: the thread's own deadlocks are still fault 13. */
         else if (gizlang_services_signal_open(scheduler->world, 1, cancel_arrived, thread, &thread->cancel_signal)) thread->cancel_signal = NULL;
@@ -1347,7 +1352,7 @@ static void cancel_thread(Thread *thread) {   /* on the spawner */
 static int32_t run_thread(Thread *thread) {
     int32_t fault = thread->fault = gizlang_process_thread(thread->run, thread->box, &thread->held, &thread->ran, &thread->report, thread_hook, thread);
     if (gizlang_profile_on && thread->profile_id) {
-        gizlang_profile_task = thread->profile_id; gizlang_profile_stop(PROFILE_RAN_DONE); gizlang_profile_ended(thread->profile_id, fault);
+        gizlang_profile_task = thread->profile_id; gizlang_profile_stop(PROFILE_RAN_DONE); gizlang_profile_ended(thread->profile_id, fault, thread->report);
     }
     Gizlang_IOOp *signal = thread->signal;   /* read first: after the store the record is the spawner's */
     atomic_store_explicit(&thread->finished, 1, memory_order_release);

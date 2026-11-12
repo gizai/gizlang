@@ -23,6 +23,9 @@ extern int64_t gizlang_profile_on;
 extern GIZLANG_TLS uint64_t gizlang_profile_task, gizlang_profile_span, gizlang_profile_submitted, gizlang_profile_completing;
 extern GIZLANG_TLS int64_t gizlang_profile_reason;
 extern GIZLANG_TLS int64_t gizlang_profile_resource;
+/* The stack the thread's running task runs on, [low, high), 0 when it is the thread's own: the sampler reads the frames
+ * there with loads, not process_vm_readv, which waits for the memory map's lock (a large mmap or munmap). */
+extern GIZLANG_TLS int64_t gizlang_profile_stack_low, gizlang_profile_stack_high;
 
 /* An id no other task, span or operation of this process has (0 while nothing records). */
 uint64_t gizlang_profile_id(void);
@@ -38,7 +41,7 @@ void gizlang_profile_stop(int ran);
 void gizlang_profile_run(uint64_t task, uint64_t span);
 void gizlang_profile_wake(uint64_t task);
 void gizlang_profile_spawned(uint64_t task, const char *site);
-void gizlang_profile_ended(uint64_t task, int32_t fault);
+void gizlang_profile_ended(uint64_t task, int32_t fault, const char *report);
 /* A socket write of BYTES ended on FD: the sampler records when the peer acknowledged them. */
 void gizlang_profile_sent(int fd, uint64_t bytes);
 /* The TCP_INFO of FD now, as an event (a connection made, accepted or closed). */
