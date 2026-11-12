@@ -417,10 +417,9 @@ void gizlang_refuse_calls_if_asked(void) {
     _exit(71);
 }
 #if defined(__APPLE__)
-/* libsandbox, part of libSystem. Its header is in Apple's SDK only, not in the open-source sysroot that the release
- * cross-build uses (tools/macos/sdk.giz), so this file declares the two calls as sandbox.h does. */
-int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
-void sandbox_free_error(char *errorbuf);
+/* libsandbox, part of libSystem. Apple marks sandbox_init deprecated, but it is the one call that confines a process
+ * without an entitlement. */
+#include <sandbox.h>
 /* PATH as an SBPL string literal, appended to OUT (of SIZE): quotes and backslashes escaped. 0, or -1 when it does not fit. */
 static int sbpl_quoted(char *out, size_t size, const char *path, size_t length) {
     size_t at = strlen(out);

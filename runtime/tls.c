@@ -65,26 +65,11 @@ static void aliases_free(Alias **list){
     while(*list){Alias *gone=*list;*list=gone->next;free(gone->pattern);free(gone);}
 }
 #ifdef __APPLE__
-/* The C interface of CoreFoundation and Security that native trust uses, as Apple documents it. The release SDK stub
- * has no headers of these frameworks; it links them through TBD stubs (tools/macos). */
-typedef const void *CFTypeRef; typedef const struct __CFAllocator *CFAllocatorRef; typedef long CFIndex;
-typedef unsigned char Boolean; typedef int32_t OSStatus; typedef uint32_t CFStringEncoding;
-typedef const struct __CFData *CFDataRef; typedef const struct __CFString *CFStringRef; typedef struct __CFError *CFErrorRef;
-typedef struct __CFArray *CFMutableArrayRef; typedef struct CFArrayCallBacks CFArrayCallBacks;
-typedef struct __SecCertificate *SecCertificateRef; typedef struct __SecPolicy *SecPolicyRef; typedef struct __SecTrust *SecTrustRef;
-#define kCFAllocatorDefault ((CFAllocatorRef)NULL)
-enum { kCFStringEncodingUTF8 = 0x08000100, errSecSuccess = 0 };
-extern const CFArrayCallBacks kCFTypeArrayCallBacks;
-void CFRelease(CFTypeRef value);
-CFDataRef CFDataCreate(CFAllocatorRef allocator, const uint8_t *bytes, CFIndex length);
-CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef allocator, CFIndex capacity, const CFArrayCallBacks *callBacks);
-void CFArrayAppendValue(CFMutableArrayRef array, const void *value);
-CFStringRef CFStringCreateWithCString(CFAllocatorRef allocator, const char *text, CFStringEncoding encoding);
-SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator, CFDataRef data);
-SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname);
-OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates, CFTypeRef policies, SecTrustRef *trust);
-OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef trust, Boolean allowFetch);
-bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error);
+/* Native trust: the Mac's own SDK (a macOS toolchain compiles with the Command Line Tools). */
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/SecCertificate.h>
+#include <Security/SecPolicy.h>
+#include <Security/SecTrust.h>
 #endif
 /* The engine entries of sdk/net/tls.giz. They are weak: the shared runtime holds this file, and a program that does
  * not import gizlang/tls defines none of them (it never calls them either). */
