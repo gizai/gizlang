@@ -424,10 +424,14 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     if (!*status && progress == ENGINE_OPEN && engine->native) {
         int64_t judged = darwin_judge(status, context, engine);
         // A refused chain (GIZLANG_TLS_VERIFY - reason) is the verdict an unchecked client reads (Node's
-        // authorizationError); any other failure ends the handshake.
+        // authorizationError); a checked client's engine answers it with an alert (Engine.judged), sent before the
+        // handshake ends, as the engine's own check does. Any other failure ends the handshake.
         int verdict = judged == 0 || (judged <= GIZLANG_TLS_VERIFY && judged >= GIZLANG_TLS_LAST);
-        if (!*status && engine->unchecked && verdict) gizlang_tls_verdict(status, context, engine->id, judged ? GIZLANG_TLS_VERIFY - judged : 0);
-        else if (!*status && judged) progress = judged;
+        if (!*status && verdict) gizlang_tls_verdict(status, context, engine->id, judged ? GIZLANG_TLS_VERIFY - judged : 0);
+        if (!*status && !engine->unchecked && judged) {
+            if (verdict) (void)engine_flush(status, context, engine, handle);
+            progress = judged;
+        }
     }
 #endif
     if (!*status && progress == ENGINE_OPEN) progress = gizlang_stream_layer(status, handle, &engine_layer, engine);
