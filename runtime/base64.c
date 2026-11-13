@@ -71,7 +71,8 @@ static int base64_avx2(void) { static GIZLANG_TLS int known = -1; if (known < 0)
 #endif
 void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
     memset(result, 0, sizeof(*result));
-    if (n < 0 || n > INT64_MAX / 4 * 3 || (n && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
+    if (!gizlang_span_ok(address, n) || n > INT64_MAX / 4 * 3) {
+        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;
     int64_t length = (n + 2) / 3 * 4;
@@ -95,7 +96,8 @@ void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t a
 }
 void gizlang_text_base64_decode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
     memset(result, 0, sizeof(*result));
-    if (n < 0 || (n && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
+    if (!gizlang_span_ok(address, n)) {
+        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
     if (n % 4) { result->error = 1; return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;

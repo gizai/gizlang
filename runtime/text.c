@@ -15,7 +15,7 @@
 
 /* The one native C-string boundary: a bounded copy, with no embedded NUL. */
 char *gizlang_cstring(char *out, size_t capacity, uint64_t address, int64_t length) {
-    if (!out || length < 0 || (uint64_t)length >= capacity || (length && !address)) return NULL;
+    if (!out || !gizlang_span_ok(address, length) || (uint64_t)length >= capacity) return NULL;
     if (length) memcpy(out, (const void *)(uintptr_t)address, (size_t)length);
     out[length] = 0; return memchr(out, 0, (size_t)length) ? NULL : out;
 }
@@ -34,6 +34,8 @@ static int32_t console_failed(void) {
 int32_t gizlang_console_print(Gizlang_Context *ctx,int32_t stream,uint64_t address,int64_t length) {
     if(!(ctx->grants&GIZLANG_GRANT_CONSOLE))return gizlang_fault_because(GIZLANG_FAULT_CONSOLE, "this code may not print: a Task.parallel body and a pure worker have no console");
     FILE *out=stream==2?stderr:stdout;
+    if(!gizlang_span_ok(address,length))return gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
+        "console text is not a span: negative length or no address");
     if(length&&fwrite((const void *)(uintptr_t)address,1,(size_t)length,out)!=(size_t)length)return console_failed();
     return fputc('\n',out)==EOF?console_failed():0;
 }

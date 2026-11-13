@@ -93,6 +93,7 @@ static void decimal(int32_t stream, uint64_t value, int negative) {
 }
 int32_t gizlang_console_print(Gizlang_Context *ctx, int32_t stream, uint64_t address, int64_t length) {
     if (!(ctx->grants & GIZLANG_GRANT_CONSOLE)) return GIZLANG_FAULT_CONSOLE;
+    if (!gizlang_span_ok(address, length)) return GIZLANG_FAULT_OVERFLOW;
     put(stream, (const void *)(uintptr_t)address, (uint64_t)length);
     put(stream, "\n", 1);
     return 0;
@@ -204,6 +205,7 @@ void gizlang_system_random_bytes(int32_t *status, Gizlang_Context *context, int6
 }
 /* The value of the variable named by LENGTH bytes at ADDRESS, or 0. */
 static const char *variable(int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return 0;
     const char *name = (const char *)(uintptr_t)address;
     for (int64_t index = 0;; index++) {
         const char *entry = (const char *)(uintptr_t)gizlang_entry_environment(index);

@@ -46,9 +46,10 @@ void gizlang_profile_ended(uint64_t task, int32_t fault, const char *report);
 void gizlang_profile_sent(int fd, uint64_t bytes);
 /* The TCP_INFO of FD now, as an event (a connection made, accepted or closed). */
 void gizlang_profile_socket(int fd);
-/* A child this process started under PARENT was reaped: its pid, name, start, exit and its id SPAN (given at its start). */
-void gizlang_profile_child(int64_t pid, const char *program, uint64_t start, uint64_t span, uint64_t parent, uint64_t task,
-                          int64_t status);
+/* A child this process started under PARENT was reaped: its pid, its argv (WORDS tab-separated words, io.c child_argv),
+ * start, exit and its id SPAN (given at its start). */
+void gizlang_profile_child(int64_t pid, const char *argv, int64_t words, uint64_t start, uint64_t span, uint64_t parent,
+                          uint64_t task, int64_t status);
 /* A child this process started (io.c): the sampler reads it and its descendants at each look (PROFILE_KIN). */
 void gizlang_profile_child_started(int64_t pid);
 /* A runtime thread starts (parallel.c, io.c): the sampler gives it its timer now. */

@@ -30,6 +30,7 @@
 
 /* The reasons of R014 that many calls share (gizlang_fault_because): the fault's name alone has many causes. */
 #define NO_TASKS "tasks do not run in this context (it has no scheduler)"
+#define BAD_SPAN "a Gizlang span has a negative length or no address"
 #define NO_CHANNEL "the channel or cell is not there: it was closed, or the task that made it ended (Task.lasting keeps one for its thread)"
 #define NO_TIMER "a timer could not start"
 static int32_t refuse(const char *why) { return gizlang_fault_because(GIZLANG_FAULT_TASK, why); }
@@ -624,6 +625,14 @@ static void blocked_in(int tid, char *out, size_t capacity) {
     (void)tid; (void)capacity;
 #endif
 }
+/* The one notice that a task held its thread: HAS is "has " while the task still runs, DETAIL what it did with
+ * the time. */
+static void held_notice(const char *has, int64_t id, const char *site, int64_t ms, const char *detail) {
+    fprintf(stderr, "%sgizlang: task %lld (%s) %sheld its thread for %lld ms%s "
+        "while the other tasks of its World wait: "
+        "a loop in it must suspend (Task.pause, Task.sleep, a receive)\n", over_live(), (long long)id, site, has,
+        (long long)ms, detail);
+}
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
     if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
@@ -649,9 +658,10 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     pthread_mutex_lock(&watch_lock);
     if (scheduler->blocked_at == at) snprintf(seen, sizeof seen, ": %s", scheduler->blocked);
     pthread_mutex_unlock(&watch_lock);
-    fprintf(stderr, "%sgizlang: task %lld (%s) held its thread for %lld ms (%lld ms computing, %lld ms blocked in the kernel%s) while other tasks waited: a loop in it must suspend "
-        "(Task.pause, Task.sleep, a receive)\n", over_live(), (long long)self->id, site_of(self), (long long)(now - at - off),
-        (long long)ran, (long long)(now - at - off - ran), seen);
+    char detail[320];
+    snprintf(detail, sizeof detail, " (%lld ms computing, %lld ms blocked in the kernel%s)",
+             (long long)ran, (long long)(now - at - off - ran), seen);
+    held_notice("", (long long)self->id, site_of(self), now - at - off, detail);
 }
 static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {
     atomic_store_explicit(&scheduler->slice_at, now, memory_order_relaxed);
@@ -682,11 +692,12 @@ static void *watch_loop(void *unused) {
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
             if (delayed(each, 1) <= 0 || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
-            fprintf(stderr, "%sgizlang: task %lld (%s) has held its thread for %lld ms and still runs%s%s: the other tasks of its "
-                "World wait (a loop in it must suspend: Task.pause)\n",
-                over_live(), (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
-                atomic_load_explicit(&each->running_site, memory_order_relaxed) ? atomic_load_explicit(&each->running_site, memory_order_relaxed) : "main",
-                (long long)(now - at), each->blocked_at == at ? ", blocked " : "", each->blocked_at == at ? each->blocked : "");
+            char detail[320];
+            snprintf(detail, sizeof detail, " and still runs%s%s", each->blocked_at == at ? ", blocked " : "",
+                     each->blocked_at == at ? each->blocked : "");
+            const char *running_site = atomic_load_explicit(&each->running_site, memory_order_relaxed);
+            held_notice("has ", (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
+                running_site ? running_site : "main", now - at, detail);
         }
         pthread_mutex_unlock(&watch_lock);
     }
@@ -1025,6 +1036,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
                            const char *key, int64_t key_length,
                            const Gizlang_ValueLayout *result, const Gizlang_ValueLayout *closure, uint64_t closure_offset,
                            void **box, int64_t *id, const char *site) {
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     Gizlang_Scheduler *scheduler = of(context);
     *box = NULL; *id = 0;
     if (!scheduler) return refuse(NO_TASKS);
@@ -1154,6 +1166,7 @@ int32_t gizlang_memory_budgeted(Gizlang_Context *context, int64_t bytes, Gizlang
 }
 int32_t gizlang_task_take(Gizlang_Context *context, int64_t id, const char *key, int64_t key_length, void **box) {
     Gizlang_Scheduler *scheduler = of(context); *box = NULL;
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     if (scheduler) free_retired(scheduler);
     Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
     if (!task || task->state != TASK_DONE || task->fault || task->taken) return refuse("Task.join: the task has no result to take: it has not ended, it faulted, or a join took it already");
@@ -1442,6 +1455,7 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
                              const Gizlang_ValueLayout *result, const Gizlang_ValueLayout *closure_layout,
                              const char *key, int64_t key_length, const void *closure, uint64_t closure_size,
                              uint64_t closure_offset, int64_t *id, const char *site) {
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     Gizlang_Scheduler *scheduler = of(context); *id = 0;
     if (!scheduler) return refuse(NO_TASKS);
     if (gizlang_task_cancelled(scheduler->current)) return GIZLANG_FAULT_CANCELLED;
@@ -1489,6 +1503,7 @@ int32_t gizlang_thread_join(Gizlang_Context *context, int64_t id, int64_t *fault
 }
 int32_t gizlang_thread_take(Gizlang_Context *context, int64_t id, const char *key, int64_t key_length, void **box) {
     Gizlang_Scheduler *scheduler = of(context); *box = NULL;
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
     if (!thread || !thread->ended || thread->fault || thread->taken) return refuse("Thread.join: the thread has no result to take: it has not ended, it faulted, or a join took it already");
@@ -1772,6 +1787,7 @@ static Channel *new_channel(int crossing) {
 int32_t gizlang_channel_create(Gizlang_Context *context, int64_t capacity, const char *key, int64_t key_length,
                                uint64_t size, Gizlang_ChannelDrop drop, const Gizlang_ValueLayout *managed,
                                int64_t crossing, Gizlang_ChannelMark mark, int64_t *id) {
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     *id = 0;
     if (!of(context)) return refuse(NO_TASKS);
     if (capacity < 1 || capacity > CHANNEL_MAX_CAPACITY) return gizlang_fault_because(GIZLANG_FAULT_ASSERTION, "a channel's capacity is under 1 or over the most a channel holds");
@@ -2059,6 +2075,7 @@ int32_t gizlang_channel_take_local(Gizlang_Context *context, int64_t id, const c
 int32_t gizlang_channel_exchange(Gizlang_Context *context, int64_t to, int64_t back, const char *key, int64_t key_length,
                                  void *value, int64_t size, Gizlang_ChannelDrop drop, int64_t *sent) {
     *sent = 0;
+    if (!gizlang_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     Channel *channel = channel_of(to, key, key_length);
     Waiter **link = NULL;
     if (channel && !channel->crossing && channel->open && channel->count == 0) {

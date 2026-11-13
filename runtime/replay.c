@@ -188,7 +188,7 @@ void gizlang_inputs_unseen(const char *what) {
     unseen_noted=1;gizlang_inputs_note('n',-1,what,strlen(what));
 }
 void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
-    if(inputs_fd<0)return;
+    if(inputs_fd<0||!gizlang_span_ok((uintptr_t)path,(int64_t)length))return;
     if(kind=='t')unseen_noted=0;
     char line[2*4096+40];size_t at=(size_t)snprintf(line,64,"%c %ld ",kind,(long)getpid());
     if(length>4096)length=4096;

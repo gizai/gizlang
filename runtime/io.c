@@ -833,7 +833,7 @@ int32_t gizlang_tcp_stream(Gizlang_TCP *tcp,uint64_t world,Gizlang_TCPAllocate a
 }
 int64_t gizlang_tcp_try_write(Gizlang_TCP *tcp,const void *data,uint64_t size,uint64_t world) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
-    if(!tcp->connected||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
+    if(!tcp->connected||size>UINT_MAX||!gizlang_span_ok((uintptr_t)data,(int64_t)size))return GIZLANG_IO_ARGUMENT;
 #ifndef _WIN32
     /* Straight to the socket, as uv_try_write does after its checks, unless
      * queued writes must leave first: the one system call and no layers. */
@@ -940,6 +940,7 @@ static int32_t start_listening(Gizlang_TCP *tcp,int32_t backlog,int32_t *bound) 
 /* The address of a connected peer as text; a unix socket has none (empty). */
 int32_t gizlang_tcp_peer(Gizlang_TCP *tcp,uint64_t world,char *text,int32_t length) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
+    if(length<1||!gizlang_span_ok((uintptr_t)text,length))return GIZLANG_IO_ARGUMENT;
     text[0]=0;if(tcp->unix_socket)return 0;
     struct sockaddr_storage name;int size=sizeof(name);
     error=uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&name,&size);if(error)return error;
@@ -1092,7 +1093,7 @@ int32_t gizlang_udp_send(Gizlang_UDP *udp,const char *address,uint16_t port,Gizl
 int64_t gizlang_udp_try_send(Gizlang_UDP *udp,const char *address,uint16_t port,const void *data,uint64_t size,uint64_t world) {
     if(address){char t[160];int n=snprintf(t,sizeof(t),"%s:%u",address,(unsigned)port);gizlang_inputs_note('c',-1,t,n<0?0:(size_t)n<sizeof(t)?(size_t)n:sizeof(t)-1);}
     int32_t error=udp_owner(udp,world);if(error)return error;
-    if(!address||!port||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
+    if(!address||!port||size>UINT_MAX||!gizlang_span_ok((uintptr_t)data,(int64_t)size))return GIZLANG_IO_ARGUMENT;
     struct sockaddr_storage storage;
     error=endpoint(address,port,&storage);if(error)return error;
     /* UV_EAGAIN while queued sends must leave first, so datagrams keep their order. */
@@ -1101,7 +1102,8 @@ int64_t gizlang_udp_try_send(Gizlang_UDP *udp,const char *address,uint16_t port,
 }
 int64_t gizlang_udp_try_receive(Gizlang_UDP *udp,void *data,uint64_t size,char *sender,int32_t *sender_port,uint64_t world) {
     int32_t error=udp_owner(udp,world);if(error)return error;
-    if(!udp->bound||!data||!size||!sender||!sender_port||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
+    if(!udp->bound||!size||!gizlang_span_ok((uintptr_t)data,(int64_t)size)||!sender||!sender_port
+        ||size>UINT_MAX)return GIZLANG_IO_ARGUMENT;
     if(udp->receiving)return GIZLANG_IO_BUSY;
 #ifdef _WIN32
     return UV_EAGAIN;
@@ -1400,23 +1402,22 @@ struct Gizlang_ChildProcess {
     Gizlang_IOResult result;
     uint64_t started;           /* uv_hrtime (CLOCK_MONOTONIC) at spawn, for the profile's child record */
     uint64_t profile_id,profile_parent,profile_task;  /* its id in the profile, and the span and task that started it */
-    char program[160];          /* its base name and the base names of its last three arguments (the input and output) */
-    char *places;               /* Windows: a confined child's GIZLANG_CONFINE_READ, whose labels a kill leaves behind */
+    char argv[PROFILE_CHILD_ARGV_BYTES];  /* its argv words as the profile records them (child_argv), profiled runs only */
+    int64_t argv_words;         /* the words in argv */
+    char *places;              /* Windows: a confined child's GIZLANG_CONFINE_READ, whose labels a kill leaves behind */
     int killed;                 /* gizlang_io_process_kill was called */
 };
 #ifdef _WIN32
 int gizlang_confine_release(const char *places);  /* isolate.c */
 #endif
-/* The profile's name of a child: PROGRAM's base name, its first argument when there are more than four (a command's
- * verb: `giz build main.giz -o app` was `giz main.giz -o app`), and the base names of its last three ARGS, as `clang
- * unit-e67.ll -o x.o.tmp`, so a long compile names its unit. */
-static void child_what(char *out,size_t size,const char *program,char **args){
-    const char *base=strrchr(program,'/');int at=snprintf(out,size,"%s",base?base+1:program);
-    int count=0;while(args&&args[count])count++;
-    if(count>4&&at>=0&&(size_t)at<size&&args[1][0]!='-'&&!strchr(args[1],'/'))at+=snprintf(out+at,size-at," %s",args[1]);
-    for(int i=count>4?count-3:1;i<count&&at>=0&&(size_t)at<size;i++){
-        const char *word=strrchr(args[i],'/');at+=snprintf(out+at,size-at," %s",word?word+1:args[i]);
-    }
+/* A child's argv as its profile record names it: the base name of PROGRAM, then each argument after the first, every
+ * word after a tab, cut at SIZE bytes. Returns the words written. Read at spawn: the record keeps the words as started. */
+static int64_t child_argv(char *out,size_t size,const char *program,char **args){
+    const char *base=strrchr(program,'/');
+    size_t used=(size_t)snprintf(out,size,"%s",base?base+1:program);
+    int64_t words=1;
+    for(int i=1;args&&args[i]&&used<size;i++,words++)used+=(size_t)snprintf(out+used,size-used,"\t%s",args[i]);
+    return words;
 }
 static void process_closed(uv_handle_t *handle) {
     Gizlang_ChildProcess *process=handle->data;
@@ -1426,8 +1427,8 @@ static void process_closed(uv_handle_t *handle) {
 }
 static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     Gizlang_ChildProcess *process=handle->data;
-    gizlang_profile_child(handle->pid,process->program,process->started,process->profile_id,process->profile_parent,
-        process->profile_task,signal?-(int64_t)signal:code);
+    gizlang_profile_child(handle->pid,process->argv,process->argv_words,process->started,process->profile_id,
+        process->profile_parent,process->profile_task,signal?-(int64_t)signal:code);
     process->result=(Gizlang_IOResult){signal,0,code,process->world};
 #ifdef _WIN32
     /* A killed confined child could not take its Low labels away (isolate.c confined_low): this process does. */
@@ -1528,13 +1529,14 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     }
     Gizlang_ChildProcess *process=calloc(1,sizeof(*process));if(!process)return UV_ENOMEM;
     process->runtime=runtime;process->world=world;process->callback=callback;process->user=user;
-    process->started=uv_hrtime();child_what(process->program,sizeof process->program,program,args);
+    process->started=uv_hrtime();
     uv_process_options_t options={0};
     options.file=program;options.args=args;options.cwd=cwd;options.env=env;
     /* A recorded child names the span that started it (GIZLANG_PROFILE_PARENT): its profile joins this one's. */
     char **traced=NULL;char parent[96];
     if(gizlang_profile_on&&(process->profile_id=gizlang_profile_id())){
         process->profile_parent=gizlang_profile_span;process->profile_task=gizlang_profile_task;
+        process->argv_words=child_argv(process->argv,sizeof process->argv,program,args);
         gizlang_profile_parent_entry(process->profile_id,parent,sizeof parent);
         extern char **environ;char **from=env?env:environ;size_t count=0;while(from&&from[count])count++;
         if((traced=calloc(count+2,sizeof(char *)))){
@@ -1585,6 +1587,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     if(detached){process->result=(Gizlang_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
     return 0;
 }
+uint64_t gizlang_io_process_profile(Gizlang_ChildProcess *process){return process?process->profile_id:0;}
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *process,int signal) {
     int error=process?owner(process->runtime):GIZLANG_IO_ARGUMENT;
     if(error)return error;

@@ -445,8 +445,9 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
                              int64_t host_length, int64_t authority, int64_t authority_length, int64_t unchecked,
                              int64_t protocols, int64_t protocols_length) {
     // A checked client needs a name; an unchecked one may send none (SNI only).
-    if (host_length < !unchecked || host_length > 255 || authority_length < 0 || authority_length > MOST_AUTHORITY_BYTES
-        || protocols_length < 0 || protocols_length > 255
+    if (!gizlang_span_ok(host_address, host_length) || host_length < !unchecked || host_length > 255
+        || !gizlang_span_ok(authority, authority_length) || authority_length > MOST_AUTHORITY_BYTES
+        || !gizlang_span_ok(protocols, protocols_length) || protocols_length > 255
         || memchr((const void *)(uintptr_t)host_address, 0, (size_t)host_length)) return UV_EINVAL;
     pthread_once(&engines_once, engines_init);
     engines_drain(status, context);
@@ -571,6 +572,7 @@ void gizlang_tls_chain(int32_t *status, Gizlang_Context *context, int64_t creden
 int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length,
                                 int64_t chain, int64_t chain_length) {
     (void)context;
+    if (!gizlang_span_ok(chain, chain_length) || !gizlang_span_ok(address, length)) return UV_EINVAL;
     Pem *pem = pem_of(status, credentials);
     if (!pem) return 0;
     Pem *stapled = NULL;
@@ -622,7 +624,8 @@ static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *
 int64_t gizlang_tls_credentials(int32_t *status, Gizlang_Context *context, int64_t chain_address, int64_t chain_length,
                                 int64_t key_address, int64_t key_length, int64_t previous) {
     pthread_once(&engines_once, engines_init);
-    if (chain_length <= 0 || chain_length > MOST_PEM_BYTES || key_length <= 0 || key_length > MOST_PEM_BYTES) return UV_EINVAL;
+    if (chain_length <= 0 || chain_length > MOST_PEM_BYTES || key_length <= 0 || key_length > MOST_PEM_BYTES
+        || !gizlang_span_ok(chain_address, chain_length) || !gizlang_span_ok(key_address, key_length)) return UV_EINVAL;
     int64_t usable = gizlang_tls_check(status, context, chain_address, chain_length, key_address, key_length);
     if (*status) return 0;
     if (!usable) return UV_EINVAL;
