@@ -96,7 +96,7 @@ ENGINE_ENTRY int64_t gizlang_tls_send(int32_t *, Gizlang_Context *, int64_t id, 
 ENGINE_ENTRY int64_t gizlang_tls_end(int32_t *, Gizlang_Context *, int64_t id, int64_t close);
 ENGINE_ENTRY int64_t gizlang_tls_eof(int32_t *, Gizlang_Context *, int64_t id);
 ENGINE_ENTRY int64_t gizlang_tls_peer(int32_t *, Gizlang_Context *, int64_t id, int64_t index, int64_t into, int64_t limit);
-ENGINE_ENTRY int64_t gizlang_tls_verdict(int32_t *, Gizlang_Context *, int64_t id, int64_t verify);
+ENGINE_ENTRY int64_t gizlang_tls_verdict(int32_t *, Gizlang_Context *, int64_t id, int64_t verify, int64_t checked);
 ENGINE_ENTRY int64_t gizlang_tls_mark(int32_t *, Gizlang_Context *);
 #ifdef _WIN32
 /* A PE runtime DLL can leave no symbol for the program to define, so each call finds its entry once in the program's
@@ -427,7 +427,7 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
         // authorizationError); a checked client's engine answers it with an alert (Engine.judged), sent before the
         // handshake ends, as the engine's own check does. Any other failure ends the handshake.
         int verdict = judged == 0 || (judged <= GIZLANG_TLS_VERIFY && judged >= GIZLANG_TLS_LAST);
-        if (!*status && verdict) gizlang_tls_verdict(status, context, engine->id, judged ? GIZLANG_TLS_VERIFY - judged : 0);
+        if (!*status && verdict) gizlang_tls_verdict(status, context, engine->id, judged ? GIZLANG_TLS_VERIFY - judged : 0, !engine->unchecked);
         if (!*status && !engine->unchecked && judged) {
             if (verdict) (void)engine_flush(status, context, engine, handle);
             progress = judged;
