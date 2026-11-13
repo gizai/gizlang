@@ -758,29 +758,30 @@ static void over(int signal_number) {
  * line, a tab and its NAME last (a vitest test's name has spaces), then the caught output as `| ` lines, go to OUT:
  * `ok|fail FINGERPRINT MILLISECONDS [reason]`, or `skip|todo FINGERPRINT 0` for a test marked so (gizlang/test
  * mark). A test marked to fail passes when it fails and fails when it passes. */
+/* KIND (`t` its start, `d` its end) of TEST in the input log: what this process notes between the two is that test's
+ * (tools/cli/test.giz testLogs), and what it notes after `d` is no test's (macOS and Windows run the tests here). */
+static void note_test(char kind,const Gizlang_Test *test) {
+    char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);gizlang_inputs_note(kind,-1,mark,(size_t)n);
+}
 static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     fflush(stdout);fflush(stderr);
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
     gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;gizlang_test_snapshots_length=0;
-    /* What this process notes from here to the next such line is this test's: `giz test` keeps a pass by the inputs of
-     * its own test (tools/cli/test.giz testLogs). */
-    {char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);gizlang_inputs_note('t',-1,mark,(size_t)n);}
+    note_test('t',test);
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
-    /* OUT is stdout where tests run in this process (macOS): its descriptor 1 now writes to CAUGHT, so the line of a
-     * test over its limit goes to the saved one, or the cli reads no verdict for it. */
-    over_out=fileno(out)==1?saved_out:fileno(out);test_began_ns=gizlang_clock_ns();test_began_cpu_ns=process_cpu_ns();
+    /* OUT is never descriptor 1, which now writes to CAUGHT: each caller gives its own descriptor for the verdicts. */
+    over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_began_cpu_ns=process_cpu_ns();
     test_compiled_ns=gizlang_function_compile_ns();
     signal(SIGALRM,over);alarm(1);
 #endif
     const int64_t compiled_before=gizlang_function_compile_ns();
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
     int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked,0);
-    /* What the runner notes after this is no test's: on macOS and Windows it runs the tests in its own process. */
-    {char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);gizlang_inputs_note('d',-1,mark,(size_t)n);}
+    note_test('d',test);
 #ifndef _WIN32
     alarm(0);
 #endif
@@ -835,10 +836,12 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
 #if defined(_WIN32) || defined(__APPLE__)
     /* No fork: the tests run here, one after another, each in its own World. A macOS child forked without exec
      * cannot reach system services (XPC), so Metal could not compile a kernel there. */
-    FILE *scratch=tmpfile();if(!scratch){perror("tmpfile");return 2;}
+    /* The verdicts go to a copy of stdout: run_test points descriptor 1 at the caught output while a test runs. */
+    FILE *scratch=tmpfile();int verdict=scratch?dup(1):-1;FILE *verdicts=verdict>=0?fdopen(verdict,"w"):NULL;
+    if(!verdicts){perror("tests");return 2;}
     int failed=0;
-    for(int32_t k=0;k<picked;k++){failed+=run_test(stdout,fileno(scratch),&tests[chosen[k]]);fflush(stdout);}
-    fclose(scratch);return failed?1:0;
+    for(int32_t k=0;k<picked;k++){failed+=run_test(verdicts,fileno(scratch),&tests[chosen[k]]);fflush(verdicts);}
+    fclose(verdicts);fclose(scratch);return failed?1:0;
 #else
     int64_t workers=gizlang_cpus();if(workers>picked)workers=picked;if(workers<1)workers=1;
     int pipes[workers][2];pid_t pids[workers];
