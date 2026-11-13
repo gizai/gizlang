@@ -367,6 +367,8 @@ Most past gains came from a few habits. The mechanisms are documented in
 
 ## Limits
 
+- It records on Linux only: each thread is sampled by a timer on its own CPU clock, which other systems lack. On macOS
+  and Windows, `run` and `start` exit 6, and `GIZLANG_PROFILE` writes nothing.
 - The profile shows no kernel stacks and no GPU hardware counters: those need perf, eBPF, CUPTI or rocprofiler, which
   it does not use. `capabilities` lists each feature this host records, how exactly, and what it lacks.
 - It cannot attach to a process that it did not start (`attach PID` exits 6). Start the program with `giz profile
