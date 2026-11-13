@@ -941,8 +941,8 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 - Empty lock files are not removed by executable eviction. They stay in place, so that
   competing lock inodes cannot occur.
 - Warm hits keep their direct path.
-- `tests/tools/scripts/cache_build.giz` checks concurrent compilation, changed keys, failed
-  builders and repair through the CLI suite. It does not measure link speed, and it adds no
+- `tests/tools/cache-builds` checks concurrent compilation, changed keys, failed
+  builders and repair of static Linux programs. It does not measure link speed, and it adds no
   other executable cache.
 
 ## Edits
