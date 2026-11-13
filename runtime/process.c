@@ -503,7 +503,11 @@ static int census_to_stderr(void *user,const char *bytes,size_t n){(void)user;re
 static void print_census(const Gizlang_Context *context){
     static _Atomic int printed;
     if(atomic_exchange(&printed,1))return;
-    fprintf(stderr,"gizlang: census: limit %lld resident %lld\n",(long long)gizlang_memory_limit(),(long long)gizlang_memory_resident());
+    /* The fault's own World too: a request fails when that World's budget is short (bufferTake), also while the
+     * process is far under its limit (a GPU server, 2026-11-13: 75.5 MB refused at 0.8 GB of 33.5 GB). */
+    fprintf(stderr,"gizlang: census: limit %lld resident %lld room %lld budget %lld shared %lld marked %lld\n",
+        (long long)gizlang_memory_limit(),(long long)gizlang_memory_resident(),(long long)gizlang_memory_room(),
+        (long long)context->memory_remaining,(long long)gizlang_shared_bytes,(long long)gizlang_marked_bytes);
     gizlang_memory_census_fault((Gizlang_Context *)context,8,census_to_stderr,NULL);
     fflush(stderr);
 }
