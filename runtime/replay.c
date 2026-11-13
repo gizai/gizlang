@@ -5,6 +5,7 @@
 #include "replay.h"
 #include "services.h"
 #include "task.h"
+#include "process.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,9 +177,9 @@ __attribute__((constructor)) static void inputs_start(void) {
     inputs_path=path;
     inputs_fd=open(path,O_WRONLY|O_APPEND|O_CLOEXEC);
     if(inputs_fd<0){inputs_lost();return;}
-    char exe[4096];ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
-    if(n<=0){inputs_lost();return;}
-    gizlang_inputs_note('g',-1,exe,(size_t)n);
+    char exe[4096];size_t n=gizlang_executable_path(exe,sizeof exe);
+    if(!n){inputs_lost();return;}
+    gizlang_inputs_note('g',-1,exe,n);
 }
 /* One write of the whole line, so lines of two threads or processes do not mix (O_APPEND). */
 /* Whether this process noted a clock or a random number since its last test began: one note a test is enough. */
@@ -193,7 +194,12 @@ void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
     char line[2*4096+40];size_t at=(size_t)snprintf(line,64,"%c %ld ",kind,(long)getpid());
     if(length>4096)length=4096;
     if(strchr("rliwu",kind)&&!(length&&path[0]=='/')){
+        /* The folder of DIR: Linux names it by its /proc link, macOS by F_GETPATH (a buffer of MAXPATHLEN). */
+#if defined(__APPLE__)
+        if(dir>=0){if(fcntl(dir,F_GETPATH,line+at)!=-1)at+=strlen(line+at);}
+#else
         if(dir>=0){char link[32];snprintf(link,sizeof(link),"/proc/self/fd/%d",dir);ssize_t n=readlink(link,line+at,4096);if(n>0)at+=(size_t)n;}
+#endif
         else if(getcwd(line+at,4096))at+=strlen(line+at);
         if(length)line[at++]='/';
     }

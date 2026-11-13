@@ -28,9 +28,6 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 #include <sched.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -269,7 +266,7 @@ static int same_toolchain(const char *path) {
 /* The `giz` beside this program, when the units it compiles are this program's: `giz function --toolchain` names their
  * toolchain, and this program defines gizlang_toolchain_KEY (tools/cli/build.giz kernelLoading). A release's bin/gizdb
  * run without the launcher (which sets GIZLANG_CLI) ran every new kernel shape on its interpreter. The path of this
- * program comes from /proc/self/exe (Linux), _NSGetExecutablePath (macOS) or GetModuleFileName (Windows: giz.exe). */
+ * program is gizlang_executable_path's (process.c); on Windows its sibling is giz.exe. */
 static char sibling[FUNCTION_PATH_CAPACITY];
 static pthread_once_t sibling_once = PTHREAD_ONCE_INIT;
 static void find_sibling(void) {
@@ -280,28 +277,15 @@ static void find_sibling(void) {
         return;
     }
     char path[FUNCTION_PATH_CAPACITY];
+    if (!gizlang_executable_path(path, sizeof path - 8)) return;
 #ifdef _WIN32
-    wchar_t wide[FUNCTION_PATH_CAPACITY];
-    const DWORD length = GetModuleFileNameW(NULL, wide, FUNCTION_PATH_CAPACITY);
-    if (length == 0 || length >= FUNCTION_PATH_CAPACITY) return;
-    if (!WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof path - 8, NULL, NULL)) return;
     char *slash = strrchr(path, '\\');
     if (!slash) return;
     memcpy(slash + 1, "giz.exe", 8);
     if (access(path, 0) != 0) return;
 #else
-#ifdef __linux__
-    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
-    if (n <= 0) return;
-    path[n] = 0;
-#elif defined(__APPLE__)
-    uint32_t size = sizeof path;
-    if (_NSGetExecutablePath(path, &size) != 0) return;
-#else
-    return;
-#endif
     char *slash = strrchr(path, '/');
-    if (!slash || (size_t)(slash - path) + 5 > sizeof path) return;
+    if (!slash) return;
     memcpy(slash + 1, "giz", 4);
     if (access(path, X_OK) != 0) return;
 #endif

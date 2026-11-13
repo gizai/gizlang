@@ -16,6 +16,10 @@ typedef struct { const char *name; uint64_t fingerprint; Gizlang_Entry run; } Gi
 /* The platform's number of the language's signal ID (Linux's numbers, sdk/core/system.giz HUP..WINCH), -1 for none;
  * and the language's id of the platform's signal (a child's that ended it). macOS's differ (USR1 is 30, 10 is BUS). */
 int gizlang_signal_platform(int64_t id);
+/* This process's executable as the system names it, links resolved, NUL-ended in OUT of SIZE bytes: its length, or 0
+ * (errno says why when it is set). The one place each system's way is (/proc/self/exe, _NSGetExecutablePath,
+ * GetModuleFileNameW, in UTF-8 with its backslashes). */
+size_t gizlang_executable_path(char *out,size_t size);
 int64_t gizlang_signal_id(int platform);
 /* gizlang_cpus_allowed (runtime.h), lowered by GIZLANG_THREADS (parallel.c). */
 int64_t gizlang_cpus(void);

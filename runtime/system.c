@@ -48,8 +48,9 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
-#include <mach-o/dyld.h>
 #include <net/if_dl.h>
+#include <sys/un.h>
+#include <sys/ucred.h>
 #elif defined(__linux__)
 #include <netpacket/packet.h>
 #include <sys/sysinfo.h>
@@ -1154,8 +1155,9 @@ int64_t gizlang_system_descriptor(int32_t *status, Gizlang_Context *context, int
     if (!stream || !stream->tcp || gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return -1;
     return fd;
 }
-/* The process at the other end of unix-domain stream HANDLE as it connected (SO_PEERCRED): its uid << 32 | its pid, or a
- * negative code. A server reads who asks from the kernel, not from what the client says. */
+/* The process at the other end of unix-domain stream HANDLE as it connected (Linux SO_PEERCRED, macOS LOCAL_PEERCRED and
+ * LOCAL_PEERPID): its uid << 32 | its pid, or a negative code. A server reads who asks from the kernel, not from what
+ * the client says. */
 int64_t gizlang_system_peer_credentials(int32_t *status, Gizlang_Context *context, int64_t handle) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream) return UV_EBADF;
@@ -1165,6 +1167,11 @@ int64_t gizlang_system_peer_credentials(int32_t *status, Gizlang_Context *contex
     struct ucred cred; socklen_t length = sizeof cred;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length)) return -errno;
     return ((int64_t)cred.uid << 32) | (int64_t)(uint32_t)cred.pid;
+#elif defined(__APPLE__)
+    struct xucred cred; socklen_t length = sizeof cred; pid_t pid = 0; socklen_t size = sizeof pid;
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &length) || getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size))
+        return -errno;
+    return ((int64_t)cred.cr_uid << 32) | (int64_t)(uint32_t)pid;
 #else
     return UV_ENOTSUP;
 #endif
@@ -2140,7 +2147,7 @@ int64_t gizlang_system_sender_port(int32_t *status, Gizlang_Context *context, in
 /* The SDK names Linux's error numbers (sdk/core/system.giz NOT_FOUND, TIMED_OUT, ...). On Linux libuv's codes are
  * those numbers. On macOS libuv's codes are its own -errno, and on Windows they are libuv's (UV_E*, such as -4058)
  * and, from the C runtime's file calls, its -errno. gizlang_error_portable maps each code to the Linux number of its
- * name, where the SDK takes an error (sdk/core/system.giz osError); native_error maps back for uv_strerror. A code of
+ * name, once, where a native returns it (sdk/core/system.giz portable); native_error maps back for uv_strerror. A code of
  * neither kind (Gizlang's own, such as GIZLANG_FS_DENIED) passes unchanged. */
 #if defined(__linux__)
 int64_t gizlang_error_portable(int32_t *status, Gizlang_Context *context, int64_t code) { (void)status; (void)context; return code; }
@@ -2727,23 +2734,9 @@ typedef struct {Gizlang_OwnedSlice path;int64_t error;} SystemPath;
  * and environment are caller-controlled spellings, not installation identity. */
 void gizlang_system_executable_path(int32_t *status,Gizlang_Context *context,int64_t system,SystemPath *out){
     memset(out,0,sizeof(*out));if(!find(status,system,1u<<SYSTEM))return;
-    char path[GIZLANG_FS_PATH_BYTES];size_t size=0;
-#if defined(__linux__)
-    ssize_t n=readlink("/proc/self/exe",path,sizeof(path));
-    if(n<0){out->error=-errno;return;}
-    size=(size_t)n;
-#elif defined(__APPLE__)
-    char found[GIZLANG_FS_PATH_BYTES];uint32_t room=sizeof(found);
-    if(_NSGetExecutablePath(found,&room)!=0){out->error=UV_ENAMETOOLONG;return;}
-    char *resolved=realpath(found,NULL);if(!resolved){out->error=-errno;return;}
-    size=strlen(resolved);if(size<sizeof(path))memcpy(path,resolved,size);free(resolved);
-#elif defined(_WIN32)
-    wchar_t wide[GIZLANG_FS_PATH_BYTES/3];DWORD length=GetModuleFileNameW(NULL,wide,GIZLANG_FS_PATH_BYTES/3);
-    if(!length||length>=GIZLANG_FS_PATH_BYTES/3){out->error=length?UV_ENAMETOOLONG:uv_translate_sys_error(GetLastError());return;}
-    size=(size_t)utf8_of(wide,(int)length,path,sizeof(path));
-#endif
-    /* A path that fills the buffer may be cut: refuse it rather than return a partial installation identity. */
-    if(!size||size>=sizeof(path)-1){out->error=UV_ENAMETOOLONG;return;}
+    char path[GIZLANG_FS_PATH_BYTES];size_t size=gizlang_executable_path(path,sizeof path);
+    /* A path that does not fit is refused rather than cut: a partial installation identity. */
+    if(!size){out->error=errno?-errno:UV_ENAMETOOLONG;return;}
 #ifdef _WIN32
     for(size_t i=0;i<size;i++)if(path[i]=='\\')path[i]='/';  /* the SDK's paths separate with / (sdk/core/path.giz) */
 #endif
