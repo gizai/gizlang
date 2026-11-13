@@ -34,6 +34,7 @@ static inline const void *gizlang_thread(void) { return &gizlang_thread_mark; }
  * check. Recursion past it faults with 9. */
 #define GIZLANG_STACK_RESERVE (256 * 1024)
 int64_t gizlang_stack_floor(void);
+int64_t gizlang_thread_stack_top(void);
 #define GIZLANG_MEMORY_LIMIT (4LL << 30)
 /* GIZLANG_MEMORY_LIMIT bytes when set to a positive number, else 80% of the
  * machine's memory (cgroup limits included; 4 GiB where it is not known):

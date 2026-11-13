@@ -4,7 +4,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gizlang-link-'));
+// A module's __filename is its real path, and macOS's temporary folder /var is a link to /private/var.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gizlang-link-')));
 fs.mkdirSync(path.join(root, 'real'));
 fs.mkdirSync(path.join(root, 'bin'));
 fs.writeFileSync(path.join(root, 'real', 'helper.js'), 'module.exports = "helper";');

@@ -341,10 +341,6 @@ ssize_t pread(int fd, void *data, size_t size, int64_t offset) {
     }
     return (ssize_t)read;
 }
-/* LLVM lowers round-half-even to these C23 calls, which the Windows C library lacks. The default rounding mode rounds
- * half to even. */
-double roundeven(double x) { return nearbyint(x); }
-float roundevenf(float x) { return nearbyintf(x); }
 /* POSIX calls the SDK declares (sdk/core/system.giz, crypto.giz) that the Windows C library lacks. A Windows file has
  * no POSIX owner, so a change of owner is accepted and does nothing. */
 int fdatasync(int fd) { return fsync(fd); }
@@ -631,7 +627,7 @@ static LONG CALLBACK lazy_fault(EXCEPTION_POINTERS *info) {
 }
 void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t offset) {
     (void)offset;
-    if (!(flags & LINUX_MAP_ANONYMOUS) || fd != -1) { errno = ENODEV; return (void *)-1; }  /* memfd_create has none */
+    if (!(flags & LINUX_MAP_ANONYMOUS) || fd != -1) { errno = ENODEV; return (void *)-1; }  /* anonymous memory only */
     int fixed = (flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) != 0;
     DWORD protection = (prot & LINUX_PROT_EXEC) ? PAGE_EXECUTE_READWRITE : (prot & LINUX_PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
     int deferred = (flags & LINUX_MAP_NORESERVE) && protection == PAGE_READWRITE;
@@ -663,33 +659,17 @@ int madvise(void *address, size_t length, int advice) {
     if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, PAGE_READWRITE)) { errno = EINVAL; return -1; }
     return 0;
 }
-/* No memory file: the VM runs without its JIT on Windows (vm/cli.giz), and so makes no code memory. */
-int memfd_create(const char *name, unsigned flags) { (void)name; (void)flags; errno = ENOSYS; return -1; }
 int *__errno_location(void) { return _errno(); }
 /* No Linux system call: an SDK module's machine_syscall links here and fails, as Native.syscall does off Linux (the
  * Wayland client of gizlang/window, which a Windows program carries but does not run). */
 long syscall(long number, ...) { (void)number; errno = ENOSYS; return -1; }
-/* A Linux ucontext_t's general registers as the VM's conservative scan reads them (vm/heap.giz: 23 words from offset
- * 40, rsp at 160): Win64's callee-saved registers, the caller's rsp, and zero in the rest. A leaf with no stack use. */
+/* getcontext for the VM's collector (vm/heap.giz collect), which reads every word of the buffer as a possible pointer:
+ * Win64's callee-saved general registers, in its first 64 bytes. A leaf with no stack use. */
 __asm__(".globl getcontext\n"
         "getcontext:\n"
-        "\tmovq %rbx, 40(%rcx)\n\tmovq %rbp, 48(%rcx)\n\tmovq %rdi, 56(%rcx)\n\tmovq %rsi, 64(%rcx)\n"
-        "\tmovq %r12, 72(%rcx)\n\tmovq %r13, 80(%rcx)\n\tmovq %r14, 88(%rcx)\n\tmovq %r15, 96(%rcx)\n"
-        "\tmovq $0, 104(%rcx)\n\tmovq $0, 112(%rcx)\n\tmovq $0, 120(%rcx)\n\tmovq $0, 128(%rcx)\n"
-        "\tmovq $0, 136(%rcx)\n\tmovq $0, 144(%rcx)\n\tmovq $0, 152(%rcx)\n"
-        "\tleaq 8(%rsp), %rax\n\tmovq %rax, 160(%rcx)\n"
-        "\tmovq $0, 168(%rcx)\n\tmovq $0, 176(%rcx)\n\tmovq $0, 184(%rcx)\n\tmovq $0, 192(%rcx)\n"
-        "\tmovq $0, 200(%rcx)\n\tmovq $0, 208(%rcx)\n\tmovq $0, 216(%rcx)\n"
+        "\tmovq %rbx, 0(%rcx)\n\tmovq %rbp, 8(%rcx)\n\tmovq %rdi, 16(%rcx)\n\tmovq %rsi, 24(%rcx)\n"
+        "\tmovq %r12, 32(%rcx)\n\tmovq %r13, 40(%rcx)\n\tmovq %r14, 48(%rcx)\n\tmovq %r15, 56(%rcx)\n"
         "\txorl %eax, %eax\n\tret\n");
-/* The calling thread's stack range, which winpthreads' pthread_attr_getstack then reads. */
-int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
-    (void)thread;
-    ULONG_PTR low, high; GetCurrentThreadStackLimits(&low, &high);
-    if (pthread_attr_init(attr) != 0) return EINVAL;
-    return pthread_attr_setstack(attr, (void *)low, (size_t)(high - low));
-}
-unsigned long getauxval(unsigned long type) { (void)type; return 0; }
-int getrlimit(int resource, void *limit) { (void)resource; (void)limit; errno = ENOSYS; return -1; }
 /* A glibc struct tm: nine ints, tm_gmtoff (long) at 40 and tm_zone (char *) at 48 (vm/jsdate.giz localAt). */
 void *localtime_r(const time_t *time, void *out) {
     struct tm *made = localtime(time);  /* UCRT keeps the result per thread */

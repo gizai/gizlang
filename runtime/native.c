@@ -53,13 +53,14 @@ void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSl
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
 /* A library by path (as dlopen finds it), or 0 when it is not there. */
-int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length) {
+int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length, int64_t global) {
     (void)status; (void)ctx;
     char small[256]; char *path = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
     if (!path) return 0;
     /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.giz recordedInputs). */
     if (length) gizlang_inputs_note('x', -1, path, strlen(path));
-    void *library = dlopen(length ? path : NULL, RTLD_NOW | RTLD_LOCAL);
+    /* RTLD_GLOBAL: the libraries loaded after it bind to its symbols (a CPython runtime, libgiznapi). */
+    void *library = dlopen(length ? path : NULL, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL));
     if (!library) native_failed("the library does not load");
     if (path != small) free(path);
     return (int64_t)(uintptr_t)library;

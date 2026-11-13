@@ -344,12 +344,36 @@ static void engines_drain(int32_t *status, Gizlang_Context *context) {
 }
 #ifdef __APPLE__
 enum { MOST_PEER_CERTIFICATES = 32, MOST_PEER_CERTIFICATE_BYTES = 65536 };
+/* OpenSSL's verify results (X509_V_ERR_*) that Node names for what SecTrust refuses (net.giz VERIFY_CODES). */
+enum { EXPIRED = 10, ALONE_SELF_SIGNED = 18, SELF_SIGNED_IN_CHAIN = 19, NO_LOCAL_ISSUER = 20, NO_LEAF_ISSUER = 21 };
+/* A chain to judge and the result to give when SecTrust finds no anchor for it, as OpenSSL tells it from the chain. */
+typedef struct Judged { SecTrustRef trust; int unanchored; } Judged;
 /* Runs only on the common libuv worker: no World, Task or Gizlang call crosses into it. */
 static int32_t darwin_evaluate(void *data) {
-    CFErrorRef error = NULL;
-    Boolean accepted = SecTrustEvaluateWithError((SecTrustRef)data, &error);
+    Judged *judged = data; CFErrorRef error = NULL;
+    Boolean accepted = SecTrustEvaluateWithError(judged->trust, &error);
+    CFIndex code = error ? CFErrorGetCode(error) : 0;
     if (error) CFRelease(error);
-    return accepted ? 0 : GIZLANG_TLS_VERIFY - UNTRUSTED;
+    if (accepted) return 0;
+    if (code == errSecCertificateExpired) return GIZLANG_TLS_VERIFY - EXPIRED;
+    // SecTrust names the first rule the chain breaks, and its TLS rules (a validity period too long) come before the
+    // anchor's. The basic X.509 policy keeps the anchor: refused there, no root is trusted, as OpenSSL tells it.
+    SecPolicyRef basic = SecPolicyCreateBasicX509();
+    int anchored = !basic || SecTrustSetPolicies(judged->trust, basic) != errSecSuccess || SecTrustEvaluateWithError(judged->trust, NULL);
+    if (basic) CFRelease(basic);
+    return GIZLANG_TLS_VERIFY - (anchored ? UNTRUSTED : judged->unanchored);
+}
+/* What OpenSSL reports for CHAIN, as the server sent it, when no anchor is trusted: a self-signed certificate alone or at
+ * the chain's end, else a missing issuer of the leaf alone or of the chain's last certificate. */
+static int unanchored(CFArrayRef chain) {
+    CFIndex count = CFArrayGetCount(chain);
+    if (count == 0) return UNTRUSTED;
+    SecCertificateRef last = (SecCertificateRef)CFArrayGetValueAtIndex(chain, count - 1);
+    CFDataRef subject = SecCertificateCopyNormalizedSubjectSequence(last), issuer = SecCertificateCopyNormalizedIssuerSequence(last);
+    int self = subject && issuer && CFEqual(subject, issuer);
+    if (subject) CFRelease(subject);
+    if (issuer) CFRelease(issuer);
+    return self ? (count == 1 ? ALONE_SELF_SIGNED : SELF_SIGNED_IN_CHAIN) : (count == 1 ? NO_LEAF_ISSUER : NO_LOCAL_ISSUER);
 }
 /* The system's judgment (SecTrust, no network fetch) of the chain the server of client ENGINE sent, for its name unless
  * the client is unchecked: 0, GIZLANG_TLS_VERIFY - UNTRUSTED, or the error that stopped the wait. Native trust is a
@@ -374,11 +398,12 @@ static int64_t darwin_judge(int32_t *status, Gizlang_Context *context, Engine *e
     SecTrustRef trust = NULL;
     if (policy && SecTrustCreateWithCertificates(chain, policy, &trust) != errSecSuccess) { if (trust) CFRelease(trust); trust = NULL; }
     if (trust && SecTrustSetNetworkFetchAllowed(trust, false) != errSecSuccess) { CFRelease(trust); trust = NULL; }
+    Judged judged = {trust, unanchored(chain)};
     CFRelease(chain); if (policy) CFRelease(policy);
-    int64_t judged = GIZLANG_TLS_VERIFY - UNTRUSTED;
-    if (trust && !*status) judged = gizlang_native_work(status, context, darwin_evaluate, trust);
+    int64_t result = GIZLANG_TLS_VERIFY - UNTRUSTED;
+    if (trust && !*status) result = gizlang_native_work(status, context, darwin_evaluate, &judged);
     if (trust) CFRelease(trust);
-    return *status ? 0 : judged;
+    return *status ? 0 : result;
 }
 #endif
 /* Runs the handshake of ENGINE over HANDLE and installs the layer: 0 or a negative code. A lazy server's handshake runs
@@ -398,8 +423,10 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     // The judgment comes before the layer: no plaintext of an untrusted server reaches the program.
     if (!*status && progress == ENGINE_OPEN && engine->native) {
         int64_t judged = darwin_judge(status, context, engine);
-        if (!*status && judged != 0 && judged != GIZLANG_TLS_VERIFY - UNTRUSTED) progress = judged;
-        else if (!*status && engine->unchecked) gizlang_tls_verdict(status, context, engine->id, judged ? UNTRUSTED : 0);
+        // A refused chain (GIZLANG_TLS_VERIFY - reason) is the verdict an unchecked client reads (Node's
+        // authorizationError); any other failure ends the handshake.
+        int verdict = judged == 0 || (judged <= GIZLANG_TLS_VERIFY && judged >= GIZLANG_TLS_LAST);
+        if (!*status && engine->unchecked && verdict) gizlang_tls_verdict(status, context, engine->id, judged ? GIZLANG_TLS_VERIFY - judged : 0);
         else if (!*status && judged) progress = judged;
     }
 #endif
