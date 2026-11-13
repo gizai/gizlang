@@ -768,10 +768,11 @@ void gizlang_task_wake(Gizlang_Task *task) {
 }
 static Gizlang_Task *lookup(Gizlang_Scheduler *scheduler, int64_t id);
 int64_t gizlang_task_id_of(Gizlang_Context *context) { Gizlang_Scheduler *scheduler = of(context); return scheduler ? scheduler->current->id : -1; }
-/* Task.stackTop: the address above the running task's stack, or 0 on the thread's own stack (pthread knows that one). */
+/* Task.stackTop: the address above the stack that runs now, the task's or the thread's own (memory.giz threadStack, 0 where
+ * the system does not tell it). */
 uint64_t gizlang_task_stack_top(int32_t *status, Gizlang_Context *context) {
     (void)status; Gizlang_Scheduler *scheduler = of(context);
-    if (!scheduler || scheduler->current == &scheduler->root || !scheduler->current->stack) return 0;
+    if (!scheduler || scheduler->current == &scheduler->root || !scheduler->current->stack) return (uint64_t)gizlang_thread_stack_top();
     return (uint64_t)(uintptr_t)((char *)scheduler->current->stack + scheduler->current->stack_size);
 }
 void gizlang_task_wake_id(void *opaque, int64_t id) {
