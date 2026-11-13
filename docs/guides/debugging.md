@@ -127,7 +127,7 @@ A `launch.json` entry:
 | `program` | The `.giz` file to debug |
 | `args` | The program's arguments |
 | `cwd` | Its working folder (default: the workspace folder) |
-| `debugger` | `gdb` (default) or `lldb-dap` |
+| `debugger` | `gdb` (the default; `lldb-dap` on macOS) or `lldb-dap` |
 | `debuggerPath` | The debugger command, when it is not on `PATH` |
 
 [Editors](editors.md#set-up-an-editor) has the setup of Neovim and other editors.
