@@ -38,8 +38,9 @@ int64_t gizlang_replay_clock(Gizlang_Context *context,int64_t now);
  * `r PATH` a file read or a library loaded, `l PATH` a folder listed, `i PATH` a path inspected, `w PATH` a path
  * written, made, renamed or removed, `e NAME=VALUE` a variable read (`e NAME` when unset), `p EXE` a program started
  * (or exec'd), `b PORT` a port it listens on, `c ADDRESS:PORT` a connection or datagram it sent, `u PATH` a unix socket
- * it connected to, and `x WHAT` an input no file names (a name resolved by the network, a program not found or
- * started without the variable). A PATH relative to a folder is given from that folder (DIR, or the working folder when DIR is negative).
+ * it connected to, `n WHAT` a clock or a random number read, `t FINGERPRINT` and `d FINGERPRINT` the start and end
+ * of a test, and `x WHAT` an input no file names (a name resolved by the network, a program not found or started
+ * without the variable). A PATH relative to a folder is given from that folder (DIR, or the working folder when DIR is negative).
  * A process that cannot append empties the file, which then certifies nothing. The test runner reuses a pass whose
  * inputs are unchanged (tools/cli/test.giz recordedInputs). */
 void gizlang_inputs_note(char kind,int dir,const char *path,size_t length);

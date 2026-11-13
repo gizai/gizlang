@@ -779,6 +779,8 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     const int64_t compiled_before=gizlang_function_compile_ns();
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
     int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked,0);
+    /* What the runner notes after this is no test's: on macOS and Windows it runs the tests in its own process. */
+    {char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);gizlang_inputs_note('d',-1,mark,(size_t)n);}
 #ifndef _WIN32
     alarm(0);
 #endif
