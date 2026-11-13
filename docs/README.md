@@ -45,7 +45,7 @@ Each lab is a complete walkthrough that you can run.
 | --- | --- |
 | Platform and repository architecture | [GizStack platform](internals/platform.md), [repository structure](internals/repository.md) |
 | Compiler and language runtime | [Compiler](internals/compiler.md), [runtime](internals/runtime.md), [VM](internals/vm.md) |
-| System and tools | [System](internals/system.md), [agent isolation](internals/agent-isolation.md), [tools](internals/tools.md), [memory](internals/memory.md) |
+| System and tools | [System](internals/system.md), [agent isolation](internals/agent-isolation.md), [tools](internals/tools.md), [memory](internals/memory.md), [macOS](internals/macos.md) |
 | Web and database | [Web](internals/web.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
 | Storage and compute | [Storage](internals/storage.md), [compute](internals/compute.md) |
 | Measurement | [Measure and improve performance](guides/performance.md), [Benchmarks](operations/benchmarks.md) |
