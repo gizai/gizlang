@@ -247,11 +247,17 @@ export function gizlang_system_environment(system, name) {
     handleOf(system, SYSTEM);
     return process.env[name] ?? "";
 }
-// The Linux numbers of the error names the SDK tells apart or prints (sdk/core/system.giz), for a host whose errno differs.
-const LINUX = { EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EAGAIN: 11, ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17,
-    EXDEV: 18, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EMFILE: 24, ENOSPC: 28, EPIPE: 32, ENAMETOOLONG: 36, ENOSYS: 38,
-    ENOTEMPTY: 39, ELOOP: 40, EADDRINUSE: 98, ECONNRESET: 104, ENOTCONN: 107, ETIMEDOUT: 110, ECONNREFUSED: 111,
-    ESTALE: 116, ECANCELED: 125 };
+// The Linux numbers of the error names libuv knows (runtime/system.c LINUX_*), for a host whose errno differs: a name
+// missing here passed its own number through, which reads as another Linux error (macOS ENOTSUP 45 as EL2NSYNC).
+const LINUX = { EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5, ENXIO: 6, E2BIG: 7, ENOEXEC: 8, EBADF: 9, EAGAIN: 11,
+    ENOMEM: 12, EACCES: 13, EFAULT: 14, EBUSY: 16, EEXIST: 17, EXDEV: 18, ENODEV: 19, ENOTDIR: 20, EISDIR: 21,
+    EINVAL: 22, ENFILE: 23, EMFILE: 24, ENOTTY: 25, ETXTBSY: 26, EFBIG: 27, ENOSPC: 28, ESPIPE: 29, EROFS: 30,
+    EMLINK: 31, EPIPE: 32, ERANGE: 34, ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, ENODATA: 61,
+    EPROTO: 71, EOVERFLOW: 75, EILSEQ: 84, ENOTSOCK: 88, EDESTADDRREQ: 89, EMSGSIZE: 90, EPROTOTYPE: 91,
+    ENOPROTOOPT: 92, EPROTONOSUPPORT: 93, ESOCKTNOSUPPORT: 94, ENOTSUP: 95, EOPNOTSUPP: 95, EAFNOSUPPORT: 97,
+    EADDRINUSE: 98, EADDRNOTAVAIL: 99, ENETDOWN: 100, ENETUNREACH: 101, ECONNABORTED: 103, ECONNRESET: 104,
+    ENOBUFS: 105, EISCONN: 106, ENOTCONN: 107, ESHUTDOWN: 108, ETIMEDOUT: 110, ECONNREFUSED: 111, EHOSTDOWN: 112,
+    EHOSTUNREACH: 113, EALREADY: 114, ESTALE: 116, ECANCELED: 125 };
 export function gizlang_error_portable(code) {
     if (process.platform === "linux" || code >= 0) { return code; }
     let name = "";
@@ -601,7 +607,10 @@ export async function gizlang_system_listen(system, host, port, shared) {
     return new Promise((resolve) => {
         const fail = (error) => resolve(errnoOf(error));
         server.once("error", fail);
-        server.listen({ host, port, reusePort: shared }, () => {
+        // Node shares a port (SO_REUSEPORT) only on Linux and FreeBSD and refuses the listen elsewhere (ENOTSUP): a
+        // shared listen there is a plain one, the one listener of this single-threaded host.
+        const reusePort = shared && (process.platform === "linux" || process.platform === "freebsd");
+        server.listen({ host, port, reusePort }, () => {
             server.removeListener("error", fail);
             const id = openHandle(LISTENER, { server, port: server.address().port, pending: [], waiters: [], failure: 0 });
             const entry = handles.get(id);

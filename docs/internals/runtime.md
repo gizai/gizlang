@@ -355,8 +355,9 @@ compiled for Windows. A program links `target.o` and the import library, and fin
   sockets, the parent lifeline and worker processes. Tests run one after another in the process. Signals are `INT`
   and `TERM` only.
 - Error codes: the SDK names Linux numbers (`sdk/core/system.giz`). An error from the runtime goes through
-  `osError` (`runtime/system.c gizlang_error_portable`), which maps libuv's codes (`UV_E*`, such as -4058) and the C
+  `portable` (`runtime/system.c gizlang_error_portable`) once, where a native returns it, which maps libuv's codes (`UV_E*`, such as -4058) and the C
   runtime's `-errno` (`ENOTEMPTY` is 41, not 39) to those numbers, so `NOT_FOUND` and the other names match on every OS.
+  `osError` and `failed` take a portable code and map nothing: a portable code mapped again changes on macOS.
 - Host and process facts (memory, CPUs, caches, NUMA nodes, environment, usage), terminals, users, priorities and network
   interfaces come from each OS's interface in the runtime (`memory.giz`, `machine.c`, `system.c`), so the SDK reads no `/proc` or
   Linux record layouts. User and group ids are -1, and setting them is `UV_ENOSYS`, on Windows.

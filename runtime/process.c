@@ -28,6 +28,7 @@
 #include <sys/event.h>
 #include <dlfcn.h>
 #include <sys/ucontext.h>
+#include <mach-o/dyld.h>
 #endif
 #include <errno.h>
 #include <pthread.h>
@@ -769,7 +770,9 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
     if(over_length>=(int)sizeof over_line)over_length=(int)sizeof over_line-1;
-    over_out=fileno(out);test_began_ns=gizlang_clock_ns();test_began_cpu_ns=process_cpu_ns();
+    /* OUT is stdout where tests run in this process (macOS): its descriptor 1 now writes to CAUGHT, so the line of a
+     * test over its limit goes to the saved one, or the cli reads no verdict for it. */
+    over_out=fileno(out)==1?saved_out:fileno(out);test_began_ns=gizlang_clock_ns();test_began_cpu_ns=process_cpu_ns();
     test_compiled_ns=gizlang_function_compile_ns();
     signal(SIGALRM,over);alarm(1);
 #endif
@@ -874,6 +877,30 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
  * Why not signalfd: it needs the signal blocked in every thread from process
  * start, and threads the runtime does not start (libuv's pool, a host
  * program's) keep it unblocked, so the kernel may kill the process there. */
+/* The longest executable path read: Windows' PATH_MAX (260) is shorter than its long paths. */
+enum {EXECUTABLE_BYTES=4096};
+size_t gizlang_executable_path(char *out,size_t size) {
+    errno=0;
+#if defined(__linux__)
+    ssize_t n=readlink("/proc/self/exe",out,size);
+    if(n<=0||(size_t)n>=size)return 0;
+    out[n]='\0';return (size_t)n;
+#elif defined(__APPLE__)
+    char found[EXECUTABLE_BYTES];uint32_t room=sizeof found;
+    if(_NSGetExecutablePath(found,&room)!=0)return 0;
+    char *resolved=realpath(found,NULL);if(!resolved)return 0;
+    size_t n=strlen(resolved);if(n<size)memcpy(out,resolved,n+1);
+    free(resolved);return n<size?n:0;
+#elif defined(_WIN32)
+    wchar_t wide[EXECUTABLE_BYTES];DWORD length=GetModuleFileNameW(NULL,wide,EXECUTABLE_BYTES);
+    if(!length||length>=EXECUTABLE_BYTES)return 0;
+    int n=WideCharToMultiByte(CP_UTF8,0,wide,(int)length,out,(int)size-1,NULL,NULL);
+    if(n<=0)return 0;
+    out[n]='\0';return (size_t)n;
+#else
+    (void)out;(void)size;return 0;
+#endif
+}
 /* Language ids are the Linux numbers (sdk/core/system.giz HUP..WINCH); the platform's come from <signal.h>. Every signal a
  * handler may catch, as Node's process.on takes them (signal-exit subscribes to ABRT, ALRM, XCPU, PWR... and
  * foreground-child does so without a try: tap stopped at the first refused one, 10/16), except KILL and STOP, which no
