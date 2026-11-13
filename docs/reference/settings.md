@@ -58,6 +58,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
 | `GIZLANG_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the gizlang-testdata repository on GitHub. | data, test |
 | `GIZLANG_TESTDATA_STORE` | Folder or https base URL that holds test data objects missing from the cache; by default ~/gizlang-testdata if it exists, else the public store. | data, test |
+| `GIZLANG_SUITE_MEMORY_MAX` | The memory limit of each suite's scope, such as 16G; a suite over it is stopped alone. The default is 16G. | test |
 
 ## Build slots and hosts
 
@@ -74,6 +75,10 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/gizlang-slots. | build, test |
 | `GIZLANG_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
 | `GIZLANG_WORKTREES` | The folder of the team worktrees (ROOT/NAME/gizlang); build, test and run first sync them to origin/main. Unset: ~/workspace/teams. | build, test |
+| `GIZLANG_REPO` | The shared gizlang checkout that the GizStack fleet tools use; unset, ~/workspace/gizlang. | fleet |
+| `GIZLANG_QUEUE` | The spool folder of the work queue; unset, ~/.cache/gizlang-queue. | queue |
+| `GIZLANG_QUEUE_REPO` | The gizlang checkout the work queue runs in; unset, the checkout that holds the current folder. | queue |
+| `GIZW_CONF` | The host configuration file of the watchdog; unset, /etc/gizlang-work/host.conf. | watchdog |
 
 ## Programs at run time
 

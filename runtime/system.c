@@ -917,7 +917,7 @@ int64_t gizlang_system_touch(int32_t *status, Gizlang_Context *context, int64_t 
 /* Entry names joined by '/'; on failure empty, with the code for `failure`. */
 int64_t gizlang_system_entries(int32_t *status,Gizlang_Context *context,int64_t directory,int64_t address,int64_t length){
     Stream *parent=find(status,directory,1u<<DIRECTORY);if(!parent)return 0;
-    if(length<0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(address,length)||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     Stream *cursor=create(context,status,ENTRIES);if(!cursor)return 0;
     int32_t error=gizlang_services_fs_entries(context->world_services,parent->resource,(const char *)(uintptr_t)address,(uint32_t)length,&cursor->resource);
     if(error){close_stream(context,cursor);return error;}return handle_of(cursor);
@@ -1205,6 +1205,7 @@ int64_t gizlang_system_failure(int32_t *status, Gizlang_Context *context, int64_
  * or a negative code. */
 static int64_t transmit(int32_t *status, Gizlang_Context *context, Stream *stream, const void *data, int64_t length) {
     if (length <= 0) return 0;
+    if (!gizlang_span_ok((uintptr_t)data, length)) return UV_EINVAL;
     if (stream->kind == TCP_STREAM) {
         /* Most writes fit the socket buffer: written at once, without a copy,
          * an operation or suspending the task. The rest goes the queued way. */
@@ -1233,6 +1234,7 @@ static int64_t transmit(int32_t *status, Gizlang_Context *context, Stream *strea
     return error && !*status ? error : written;
 }
 int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream || length <= 0) return 0;
     if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer))return UV_EBUSY;
@@ -1275,6 +1277,7 @@ static void sent(void *user, Gizlang_IOResult result) {
  * (transmit) stopped every other connection of its task, and a KV shard sent 64 KB values at a fifth of Redis's rate.
  * Another stream writes as gizlang_system_write. LENGTH, or a negative code (a queued send's failure too). */
 int64_t gizlang_system_write_queued(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream || length <= 0) return 0;
     if (stream->kind != TCP_STREAM || stream->layer) return gizlang_system_write(status, context, handle, address, length);
@@ -1309,6 +1312,7 @@ int64_t gizlang_system_unsent(int32_t *status, Gizlang_Context *context, int64_t
 /* The bytes a plain TCP connection takes now, without waiting: fewer than LENGTH (0 too) while its socket buffer is
  * full, as a libuv write tries first. Another stream writes all of them, waiting as gizlang_system_write does. */
 int64_t gizlang_system_try_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream || length <= 0) return 0;
     if (stream->kind != TCP_STREAM || stream->layer) return gizlang_system_write(status, context, handle, address, length);
@@ -1391,6 +1395,7 @@ void gizlang_system_read_at(int32_t *status, Gizlang_Context *context, int64_t h
  * an error. Empty on failure, which `failure` reports. */
 void gizlang_system_read_many(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, Gizlang_OwnedSlice *out) {
     out->address = 0; out->length = 0;
+    if (!gizlang_span_ok(address, length)) { *status = GIZLANG_FAULT_OVERFLOW; return; }
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file) return;
     if (file->closer) { file->error = UV_EBUSY; return; }
@@ -1429,6 +1434,7 @@ void gizlang_system_read_many(int32_t *status, Gizlang_Context *context, int64_t
 }
 /* Writes all of the bytes at `offset` of the file: the count, or a negative code. */
 int64_t gizlang_system_write_at(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t offset, int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file || length <= 0) return 0;
     if (file->closer) return UV_EBUSY;
@@ -1465,6 +1471,7 @@ bool gizlang_system_close(int32_t *status, Gizlang_Context *context, int64_t han
  * negative code. Only the bytes put back are not news (given_back): bytes already ahead that the reader did not take
  * still report the connection, or a reader that read less than all of them and put a part back waited forever. */
 int64_t gizlang_system_unread(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || length <= 0) return 0;
     if (stream->layer) return UV_EINVAL;
@@ -2025,7 +2032,7 @@ int64_t gizlang_system_bind(int32_t *status, Gizlang_Context *context, int64_t s
 int64_t gizlang_system_send(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, int64_t port, int64_t data, int64_t size) {
     Stream *stream = find(status, handle, 1u << DATAGRAM);
     if (!stream) return 0;
-    if (port < 1 || port > 65535 || size < 0 || size > 65507) return UV_EINVAL;
+    if (port < 1 || port > 65535 || size < 0 || size > 65507 || !gizlang_span_ok(data, size)) return UV_EINVAL;
     char numeric[GIZLANG_RESOLVE_MAX * 64]; int64_t count = 0;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
@@ -2108,7 +2115,8 @@ void gizlang_system_peer(int32_t *status, Gizlang_Context *context, int64_t hand
 /* The client address of a connection behind a proxy, set once from its PROXY header: 1 when set, 0 when it was set before. */
 int64_t gizlang_system_fix_peer(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
     (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
-    if (!stream || stream->peer_fixed || length < 0 || length >= (int64_t)sizeof(stream->peer_text)) return 0;
+    if (!stream || stream->peer_fixed || !gizlang_span_ok(address, length)
+        || length >= (int64_t)sizeof(stream->peer_text)) return 0;
     memcpy(stream->peer_text, (const char *)(uintptr_t)address, (size_t)length); stream->peer_text[length] = 0; stream->peer_fixed = 1;
     return 1;
 }
@@ -2437,7 +2445,7 @@ int64_t gizlang_system_child_wait(int32_t *status,Gizlang_Context *context,int64
     Child *child=stream?stream->child:NULL;if(!child)return 0;
     ChildWait wait={gizlang_task_current(context),child->child_waiters};child->child_waiters=&wait;
     while(!*status&&find(status,handle,1u<<CHILD)&&!child->exited){
-        if(gizlang_profile_on){gizlang_profile_reason=PROFILE_FOR_CHILD;gizlang_profile_resource=child->pid;}
+        if(gizlang_profile_on){gizlang_profile_reason=PROFILE_FOR_CHILD_ID;gizlang_profile_resource=(int64_t)gizlang_io_process_profile(child->process);}
         *status=gizlang_task_park(context);
     }
     if(!find(status,handle,1u<<CHILD))return 0;
@@ -2518,7 +2526,7 @@ int64_t gizlang_system_set_attribute(int32_t *status,Gizlang_Context *context,in
 }
 int64_t gizlang_system_watch(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t path,int64_t length){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(path,length)||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     int fd=-1;int64_t error=gizlang_services_fs_watch(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,&fd);
     if(error)return error;
     /* The descriptor is read when epoll says it is ready, as a POLLED import is. */
@@ -2532,7 +2540,7 @@ int64_t gizlang_system_watch(int32_t *status,Gizlang_Context *context,int64_t ha
 int64_t gizlang_system_watch_add(int32_t *status,Gizlang_Context *context,int64_t watch,int64_t handle,int64_t path,int64_t length){
     Stream *stream=find(status,watch,1u<<PIPE_STREAM),*dir=find(status,handle,1u<<DIRECTORY);
     if(!stream||!dir){*status=0;return UV_EBADF;}
-    if(length<0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(path,length)||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     int fd=-1;int64_t error=gizlang_services_unix_descriptor(context->world_services,stream->tcp,&fd);if(error)return error;
     int wd=-1;error=gizlang_services_fs_watch_add(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,fd,&wd);
     return error?error:wd;
@@ -2612,7 +2620,9 @@ void gizlang_system_info(int32_t *status,Gizlang_Context *context,int64_t handle
     if(!stream){*status=0;out->error=UV_EBADF;return;}
     int64_t info[4]={0};
     out->error=file?gizlang_services_fs_file_info(context->world_services,stream->resource,info)
-        :length<0||length>GIZLANG_FS_PATH_BYTES?GIZLANG_FS_PATH:gizlang_services_fs_path_info(context->world_services,stream->resource,(const char *)(uintptr_t)address,(uint32_t)length,info);
+        :!gizlang_span_ok(address,length)||length>GIZLANG_FS_PATH_BYTES?GIZLANG_FS_PATH:
+            gizlang_services_fs_path_info(context->world_services,stream->resource,
+            (const char *)(uintptr_t)address,(uint32_t)length,info);
     out->size=info[0];out->modified=info[1];out->kind=info[2];out->mode=info[3];
 }
 int64_t gizlang_system_rename(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t from,int64_t from_length,int64_t to,int64_t to_length){
@@ -2642,13 +2652,13 @@ int64_t gizlang_system_file_touch(int32_t *status,Gizlang_Context *context,int64
 }
 int64_t gizlang_system_set_mode(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length,int64_t mode){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(address,length)||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     if(mode<0||mode>GIZLANG_FS_MODE_MASK)return UV_EINVAL;
     return gizlang_services_fs_set_mode(context->world_services,dir->resource,(const char *)(uintptr_t)address,(uint32_t)length,(uint32_t)mode);
 }
 int64_t gizlang_system_sub(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(address,length)||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     Gizlang_FSCap cap=0;int32_t error=gizlang_services_fs_sub(context->world_services,dir->resource,(const char *)(uintptr_t)address,(uint32_t)length,&cap);
     if(error)return error;
     Stream *child=create(context,status,DIRECTORY);if(!child){*status=0;gizlang_services_close(context->world_services,cap);return UV_ENOMEM;}
@@ -2808,7 +2818,7 @@ void gizlang_system_terminal_state(int32_t *status, Gizlang_Context *context, in
 }
 int64_t gizlang_system_terminal_restore(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd, int64_t address, int64_t length) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
-    if (length != (int64_t)sizeof(Terminal)) return UV_EINVAL;
+    if (length != (int64_t)sizeof(Terminal) || !gizlang_span_ok(address, length)) return UV_EINVAL;
     Terminal mode; memcpy(&mode, (const void *)(uintptr_t)address, sizeof mode);
     return terminal_set((int)fd, &mode);
 }
@@ -2905,7 +2915,7 @@ int64_t gizlang_system_set_groups(int32_t *status, Gizlang_Context *context, int
 #if defined(_WIN32)
     (void)address; (void)length; return UV_ENOSYS;
 #else
-    if (length < 0 || length % 4 || length / 4 > 65536) return UV_EINVAL;
+    if (!gizlang_span_ok(address, length) || length % 4 || length / 4 > 65536) return UV_EINVAL;
     size_t count = (size_t)length / 4; gid_t *ids = malloc((count ? count : 1) * sizeof *ids);
     if (!ids) return UV_ENOMEM;
     for (size_t i = 0; i < count; i++) { uint32_t id; memcpy(&id, (const char *)(uintptr_t)address + 4 * i, 4); ids[i] = (gid_t)id; }

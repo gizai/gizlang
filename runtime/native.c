@@ -29,7 +29,7 @@
 enum { NATIVE_ARGUMENTS = 20 };
 
 static char *terminated(const void *address, int64_t length, char *small, size_t room) {
-    if (length < 0) return NULL;
+    if (!gizlang_span_ok((uint64_t)(uintptr_t)address, length)) return NULL;
     char *text = (size_t)length < room ? small : malloc((size_t)length + 1);
     if (!text) return NULL;
     if (!gizlang_cstring(text, text == small ? room : (size_t)length + 1, (uint64_t)(uintptr_t)address, length)) {
@@ -112,7 +112,9 @@ typedef uint64_t W;
  * its integer result, or 0 for a void function. Status 3 for more words. */
 int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t function, int64_t address, int64_t length) {
     (void)ctx;
-    if (!function || length < 0 || length % 8 || length / 8 > NATIVE_ARGUMENTS || (length && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native call's arguments are not whole words, or are more than it takes"); return 0; }
+    if (!function || !gizlang_span_ok(address, length) || length % 8 || length / 8 > NATIVE_ARGUMENTS) {
+        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
+            "a native call's arguments are not whole words, or are more than it takes"); return 0; }
     W a[NATIVE_ARGUMENTS] = {0};
     if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
     void *f = (void *)(uintptr_t)function;
@@ -126,7 +128,9 @@ int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t funct
  * -ENOSYS off Linux. Status 3 for more words. */
 int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t number, int64_t address, int64_t length) {
     (void)ctx;
-    if (length < 0 || length % 8 || length / 8 > 6 || (length && !address)) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native call's arguments are not whole words, or are more than it takes"); return 0; }
+    if (!gizlang_span_ok(address, length) || length % 8 || length / 8 > 6) {
+        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
+            "a native call's arguments are not whole words, or are more than it takes"); return 0; }
 #if defined(__linux__)
     W a[6] = {0};
     if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);

@@ -336,7 +336,7 @@ static void collect_source(const char *hash, const char *source, size_t length, 
 int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
-    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || source_length < 0) return 0;
+    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || !gizlang_span_ok(source, source_length)) return 0;
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
@@ -399,7 +399,7 @@ static void *compile_jobs(void *argument) {
 int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
-    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || source_length < 0) return 0;
+    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || !gizlang_span_ok(source, source_length)) return 0;
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }

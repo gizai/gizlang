@@ -53,6 +53,8 @@ int32_t gizlang_io_spawn(Gizlang_IO *,uint64_t world,const char *program,char **
                        const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                        Gizlang_IOCallback,void *,Gizlang_ChildProcess **,int64_t *pid);
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *,int signal);
+/* The child's id in the profile (0 when nothing records): what a wait for the child names (system.c child_wait). */
+uint64_t gizlang_io_process_profile(Gizlang_ChildProcess *);
 Gizlang_IO *gizlang_io_create(uint64_t max_pending);
 int32_t gizlang_io_destroy(Gizlang_IO *); /* busy until callbacks drained; no hidden wait */
 int32_t gizlang_io_can_destroy(Gizlang_IO *); /* nonmutating, owner thread */

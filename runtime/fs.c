@@ -147,7 +147,7 @@ int32_t gizlang_fs_attenuate(Gizlang_Resources *resources,Gizlang_FSCap cap,uint
     return add_grant(resources,duplicate,permissions,FS_CAP_KIND,world,output);
 }
 static int32_t valid_path(const char *path,uint32_t length) {
-    if(!path||!length||length>GIZLANG_FS_PATH_BYTES)return 0;
+    if(!gizlang_span_ok((uintptr_t)path,length)||!length||length>GIZLANG_FS_PATH_BYTES)return 0;
     uint32_t start=0;
     for(uint32_t i=0;i<=length;i++){
         /* POSIX names may contain backslashes and control bytes. Only slash
@@ -279,7 +279,8 @@ static int32_t attribute_entry(int root,void *state){
 }
 static int32_t attribute_work(AttributeWork *work,const char *path,uint32_t length,const char *name,uint32_t size){
     if(!valid_path(path,length))return GIZLANG_FS_PATH;
-    if(size<=5||size>GIZLANG_FS_NAME_BYTES||memcmp(name,"user.",5)||memchr(name,0,size))return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok((uintptr_t)name,size)||size<=5||size>GIZLANG_FS_NAME_BYTES||memcmp(name,"user.",5)
+        ||memchr(name,0,size))return GIZLANG_FS_PATH;
     memcpy(work->path.path,path,length);memcpy(work->name,name,size);return 0;
 }
 int32_t gizlang_fs_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,const char *name,uint32_t size,
@@ -290,6 +291,7 @@ int32_t gizlang_fs_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,uint
 }
 int32_t gizlang_fs_set_attribute(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t world,const char *path,uint32_t length,const char *name,uint32_t size,
                                  const char *value,uint32_t bytes){
+    if(!gizlang_span_ok((uintptr_t)value,bytes))return GIZLANG_RESOURCE_ARGUMENT;
     if(bytes>GIZLANG_FS_ATTRIBUTE_BYTES)return -E2BIG;
     AttributeWork work={0};int32_t error=attribute_work(&work,path,length,name,size);if(error)return error;
     memcpy(work.value,value,bytes);work.length=bytes;work.set=true;
@@ -596,7 +598,7 @@ int32_t gizlang_fs_open(Gizlang_Resources *resources,Gizlang_FSCap cap,uint64_t 
 int32_t gizlang_fs_open_path(Gizlang_Resources *resources,uint64_t world,const char *path,uint32_t length,uint32_t permissions,Gizlang_File *output) {
     if(output)*output=0;
     if(!output||!open_valid(permissions))return GIZLANG_RESOURCE_ARGUMENT;
-    if(!length||memchr(path,'\0',length))return GIZLANG_FS_PATH;
+    if(!length||!gizlang_span_ok((uintptr_t)path,length)||memchr(path,'\0',length))return GIZLANG_FS_PATH;
     gizlang_inputs_note((permissions&(GIZLANG_FS_WRITE|GIZLANG_FS_CREATE|GIZLANG_FS_TRUNCATE|GIZLANG_FS_APPEND))?'w':'r',-1,path,length);
     OpenWork work={(char *)path,open_flags(permissions)|O_CLOEXEC};int fd=at_root(AT_FDCWD,open_plain,&work);
     if(fd<0)return fd;
@@ -752,7 +754,9 @@ static int32_t stat_plain(int root,void *state){StatWork *w=state;return fstatat
 /* What path_info says of PATH (relative to the working directory, or absolute) by the process's own authority: one
  * fstatat. System.info opened the directory as a grant for each path, used it once and closed it. */
 int32_t gizlang_fs_stat_path(const char *path,size_t length,int64_t out[4]) {
-    memset(out,0,4*sizeof(*out));gizlang_inputs_note('i',-1,path,length);
+    memset(out,0,4*sizeof(*out));
+    if(!path||!gizlang_span_ok((uintptr_t)path,(int64_t)length))return GIZLANG_FS_PATH;
+    gizlang_inputs_note('i',-1,path,length);
     StatWork work={path};int32_t error=at_root(AT_FDCWD,stat_plain,&work);if(error)return error;
     stat_values(&work.info,out);return 0;
 }
