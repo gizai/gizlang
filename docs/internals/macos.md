@@ -15,7 +15,7 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
   Callers ask that owner. A second `if macOS` at a caller does not land.
 - A defect that a Mac shows is one of a class. Before you fix it, search for every site of the same shape on every
   system (Linux and Windows too), and fix the owner once.
-- A test that cannot run on a Mac says so with a `needs` file ([tests/README](../../tests/README.md#capabilities)).
+- A test that cannot run on a Mac says so with a `needs` file ([tests/README](https://github.com/gizai/gizlang/blob/main/tests/README.md#capabilities)).
   It never skips itself and never branches on the system to pass.
 
 ## Owners
