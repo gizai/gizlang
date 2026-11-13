@@ -41,8 +41,11 @@ shape. Thus you do not need to add a new test to a list.
 ## Capabilities
 
 A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
-a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host)
-or `cuda` (an NVIDIA GPU; a host runs one cuda job at a time). A test in a `cuda` folder
+a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host),
+`cuda` (an NVIDIA GPU; a host runs one cuda job at a time) or a system: `linux`, `macos` or `windows`. A system is
+needed when the subject is that system's (/proc, FUSE, glibc, ELF tools, the fleet launcher) or its test uses that
+system's toolchain (ld.lld, zstd, readelf, gdb); a test of a portable subject uses the SDK, never a system path, and has
+none. A host's system is a capability no file declares: `bin/giz` reads it (`host_caps`; a build host runs Linux). A test in a `cuda` folder
 checks that it found the GPU: a host without one fails it, never passes it. The files of a `cuda` folder run one
 at a time, each one test at a time: tests that share one GPU's memory take different paths. The slots file gives each host its capabilities (`caps=`).
 `bin/giz test` and `bin/giz build -o DIR` wait for a free fleet build host, fail when none answers, and never fall back to this machine; `GIZLANG_LOCAL=1` runs them here, at most two at once. A plain `bin/giz build` has no fleet form, so it also needs `GIZLANG_LOCAL=1`.
@@ -51,8 +54,12 @@ all of them. When no one build host serves every set of needs well, the run is o
 first host in the slots file that has it, one where no person works when one has it, and the parts run at once
 (`test_split`). A run already placed on a host (a CI execution) sends each set that its host lacks to a host that
 has it the same way. A set that no build host has but the `local` line has (a device of this machine, such as `npu`) runs here; the
-health run gives this machine one slot for those capabilities only. When no host has them, it fails at once and names them. On a host that lacks one, the runner
-fails that case or suite with `needs CAP: not on this host`. A test never passes without a run.
+health run gives this machine one slot for those capabilities only. When no host has them, it fails at once and names them. On a host that
+`bin/giz` placed for a test's needs and that lacks one, the runner fails it with `needs CAP: not on this host`. A run
+kept on this machine (`GIZLANG_LOCAL=1`, or a machine with no fleet) does not run the tests whose needs it lacks: the
+run names each (`not run: tests/fs/mounted: needs linux`), counts it as not run, and exits 75 (not run) unless a test
+failed: they neither pass nor fail.
+A test never passes without a run, and never decides by itself that it cannot run: no skip line in a test.
 
 ## Run time
 
