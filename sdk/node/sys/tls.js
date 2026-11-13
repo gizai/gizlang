@@ -220,7 +220,7 @@ export function gizlang_tls_output(id, into, limit) { throw new Error("not on no
 export function gizlang_tls_feed(id, from, length) { throw new Error("not on node: gizlang_tls_feed"); }
 export function gizlang_tls_eof(id) { throw new Error("not on node: gizlang_tls_eof"); }
 export function gizlang_tls_peer(id, index, into, limit) { throw new Error("not on node: gizlang_tls_peer"); }
-export function gizlang_tls_verdict(id, verify) { throw new Error("not on node: gizlang_tls_verdict"); }
+export function gizlang_tls_verdict(id, verify, checked) { throw new Error("not on node: gizlang_tls_verdict"); }
 export function gizlang_tls_plain(id, into, limit) { throw new Error("not on node: gizlang_tls_plain"); }
 export function gizlang_tls_describe(id, into, limit) { throw new Error("not on node: gizlang_tls_describe"); }
 export function gizlang_tls_send(id, from, length) { throw new Error("not on node: gizlang_tls_send"); }
