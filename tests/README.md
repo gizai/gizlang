@@ -42,9 +42,10 @@ shape. Thus you do not need to add a new test to a list.
 
 A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
 a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host),
+`gdb` (the debugger on the PATH), `jit` (the LLVM shared library the live JIT loads),
 `cuda` (an NVIDIA GPU; a host runs one cuda job at a time) or a system: `linux`, `macos` or `windows`. A system is
 needed when the subject is that system's (/proc, FUSE, glibc, ELF tools, the fleet launcher) or its test uses that
-system's toolchain (ld.lld, zstd, readelf, gdb); a test of a portable subject uses the SDK, never a system path, and has
+system's toolchain (ld.lld, zstd, readelf); a test of a portable subject uses the SDK, never a system path, and has
 none. A host's system is a capability no file declares: `bin/giz` reads it (`host_caps`; a build host runs Linux). A test in a `cuda` folder
 checks that it found the GPU: a host without one fails it, never passes it. The files of a `cuda` folder run one
 at a time, each one test at a time: tests that share one GPU's memory take different paths. The slots file gives each host its capabilities (`caps=`).
