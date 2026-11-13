@@ -1057,9 +1057,10 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 
 ### `gizlang/math` and `gizlang/random`
 
-- `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`,
-  `atan2`, `hypot`, …), with `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
-- `scalbn(x, exponent: i32)` scales by a power of two through libm. It includes binary64
+- `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`, `atan2`, `hypot`, …): one Gizlang
+  implementation (fdlibm), so a result has the same bits on every system. It also has
+  `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
+- `scalbn(x, exponent: i32)` scales by a power of two. It includes binary64
   subnormal rounding and signed zeros. It does not make an intermediate `pow(2, exponent)`.
 - The binary64 layout constants (`F64_EPSILON`, `F64_FRACTION_BITS`, ...) and `addCompensated`, a compensated sum that
   refuses a term that is not finite.
