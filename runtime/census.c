@@ -4,6 +4,7 @@
 #include "services.h"
 #include "memory.h"
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -124,6 +125,9 @@ void gizlang_memory_census(int32_t *status, Gizlang_Context *context, int64_t to
     CensusGrown grown = {0};
     CensusText text = {.sink = census_grow, .user = &grown};
     CensusTypes *types = calloc(1, sizeof(*types));
+    /* The World's budget first: what its next allocation may take (memory.giz bufferTake). */
+    char head[64]; int n = snprintf(head, sizeof head, "budget %lld\n", (long long)context->memory_remaining);
+    if (types && n > 0) census_grow(&grown, head, (size_t)n);
     if (types) census_write(&text, gizlang_services_heap(context), top, types);
     free(types);
     if (!types || text.failed || !grown.data) { free(grown.data); *status = GIZLANG_FAULT_MEMORY; return; }
