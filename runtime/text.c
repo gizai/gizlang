@@ -30,12 +30,14 @@ static int32_t console_failed(void) {
 #endif
     _exit(128 + SIGPIPE);
 }
-/* A line on standard output (STREAM 1, print) or standard error (2, printError). */
+/* A line on standard output (STREAM 1, print) or standard error (2, printError), written at once, as Node writes
+ * console.log: stdio held a file's or a pipe's output until its buffer filled or the program ended, and a training
+ * run's log stayed empty for hours. */
 int32_t gizlang_console_print(Gizlang_Context *ctx,int32_t stream,uint64_t address,int64_t length) {
     if(!(ctx->grants&GIZLANG_GRANT_CONSOLE))return gizlang_fault_because(GIZLANG_FAULT_CONSOLE, "this code may not print: a Task.parallel body and a pure worker have no console");
     FILE *out=stream==2?stderr:stdout;
     if(!gizlang_span_ok(address,length))return gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
         "console text is not a span: negative length or no address");
     if(length&&fwrite((const void *)(uintptr_t)address,1,(size_t)length,out)!=(size_t)length)return console_failed();
-    return fputc('\n',out)==EOF?console_failed():0;
+    return fputc('\n',out)==EOF||fflush(out)==EOF?console_failed():0;
 }
