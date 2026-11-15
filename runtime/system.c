@@ -310,12 +310,36 @@ static int64_t deadline_of(Stream *stream) {
     int64_t at = stream->timeout > 0 ? gizlang_clock_ms() + stream->timeout : 0;
     return stream->until > 0 && (!at || stream->until < at) ? stream->until : at;
 }
+/* One read, write or control operation of a file or directory runs at a time; a task that finds another task's in
+ * flight waits for its turn here. It was refused (EBUSY): two tasks that synced one log or one folder at the same
+ * time failed, and under load they met often. The stream again, or NULL with *status set when the task was cancelled
+ * or the handle was closed meanwhile. Every waiter of the handle wakes when an operation ends and looks again, so
+ * one that leaves without an operation of its own holds no other back. */
+typedef struct Turn { struct Turn *next; int64_t handle; Gizlang_Task *task; } Turn;
+static GIZLANG_TLS Turn *turns;
+static void wake_turns(int64_t handle) {
+    for (Turn *turn = turns; turn; turn = turn->next) if (turn->handle == handle) gizlang_task_wake(turn->task);
+}
+static Stream *take_turn(int32_t *status, Gizlang_Context *context, int64_t handle, unsigned kinds, Stream *stream) {
+    if (!stream->waiting || (stream->kind != FILE_STREAM && stream->kind != DIRECTORY)) return stream;
+    Turn turn = {turns, handle, gizlang_task_current(context)}; turns = &turn;
+    int32_t fault = 0;
+    while (stream && stream->waiting && !stream->closer && !fault) {
+        fault = gizlang_task_park(context);
+        if (!fault) stream = find(status, handle, kinds);
+    }
+    for (Turn **at = &turns; *at; at = &(*at)->next) if (*at == &turn) { *at = turn.next; break; }
+    if (fault) { *status = fault; return NULL; }
+    return stream;
+}
 static int32_t await_stream(Gizlang_Context *context, Stream *stream, Wait *wait, Gizlang_IOOp *operation) {
     if(stream->kind==FILE_STREAM||stream->kind==DIRECTORY){
+        int64_t handle=handle_of(stream);
         stream->waiting=operation;
         int32_t fault=await(context,wait,operation);
         stream->waiting=NULL;
         if(stream->closer)gizlang_task_wake(stream->closer);
+        wake_turns(handle);
         return fault;
     }
     int64_t deadline = deadline_of(stream);
@@ -1066,6 +1090,8 @@ void gizlang_system_read(int32_t *status, Gizlang_Context *context, int64_t hand
     out->address = 0; out->length = 0;
     Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream) return;
+    stream = take_turn(status, context, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM, stream);
+    if (!stream) return;
     if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer)){stream->error=UV_EBUSY;return;}
     if(stream->access&&!(stream->access&1)){stream->error=UV_EBADF;return;}
     if (limit <= 0) { stream->error = UV_EINVAL; return; }
@@ -1244,6 +1270,8 @@ int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t 
     if (!gizlang_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream || length <= 0) return 0;
+    stream = take_turn(status, context, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM, stream);
+    if (!stream) return 0;
     if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer))return UV_EBUSY;
     if(stream->access&&!(stream->access&2))return UV_EBADF;
     /* print buffers in stdio: a write to a duplicated stdout must not overtake the lines printed before it. */
@@ -2690,6 +2718,8 @@ int64_t gizlang_system_stage(int32_t *status,Gizlang_Context *context,int64_t ha
 /* A file's or directory's control operation (fs.c): the calling task waits
  * for it, other tasks run. 0, or a negative code. */
 static int64_t control(int32_t *status,Gizlang_Context *context,Stream *stream,uint32_t kind,int64_t length){
+    stream=take_turn(status,context,handle_of(stream),1u<<FILE_STREAM|1u<<DIRECTORY,stream);
+    if(!stream)return 0;
     if(stream->waiting||stream->closer)return UV_EBUSY;
     Wait wait={gizlang_task_current(context),0,{0}};Gizlang_IOOp *operation=NULL;
     int32_t error=gizlang_services_fs_control(context->world_services,stream->resource,stream->kind==DIRECTORY,kind,length,finished,&wait,&operation);
