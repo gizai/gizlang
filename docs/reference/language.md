@@ -1546,23 +1546,18 @@ it runs:
 - `linearInit` (the starting values of PyTorch) and `linear`, `mse`, `oneHot` and `accuracy`. Label
   cross-entropy is `Graph.crossEntropy`.
 - `inputs` and `gradients` move between parameter lists and a `Graph`.
-- `sgd(rate, momentum)`, `adam(rate)` and `adamW(rate, decay)`. Their `step(params, grads)`
-  updates in fused passes.
-- `save(tensors)` and `load(data)` for safetensors files. `save` writes F32. `load` reads
-  F32, F16, BF16 and F64, and the integer types (I64, I32, I16, I8, U8, BOOL) as their values.
-- BERT: `bertWeights` names the tensors of a HuggingFace checkpoint, and `bert(config, weights, ids, types)` gives
-  the hidden state of each token (post-norm attention, erf GELU).
-- `encoderOf(files)` makes a sentence-transformers `Encoder` from the files of its repository (`config.json`,
-  `tokenizer.json`, `model.safetensors`, `modules.json`, the pooling config). `files` is a `ModelFiles` reader:
-  a path in the repository gives its bytes, or none. `Encoder.embed(text, normalize)`
-  pools the token states as the model is configured.
-- Decoder-only GPT: `gptInit`, `gpt`, `kvCache`, `gptStep` and greedy `generate`. The model
-  uses pre-norm causal multi-head attention, learned positions and a 4x GELU MLP. `gpt`, `gptStep` and `bert` use
-  the one `attention` operation.
-- A random key passed to `gpt` enables the configured dropout. Inference uses no key.
-  `generate` returns only the new tokens.
-- CPU tests verify a decrease of finite training loss, a learned counting sequence, and
-  KV-cache logits that agree with the full pass within 1e-4. GPU GPT training is not verified.
+- `adam(rate)`, `adamW(rate, decay)` and `muon(rate)`. Their `step(params, grads)` updates in fused passes.
+- `learner(run, matrices, rates, gpu, group)` steps any model: Muon for the hidden matrices, AdamW for the rest,
+  gradient accumulation, and data parallel ranks of `gizai/dist`. `Learner.descend(g, params, loss)` takes one step.
+- A `Run` holds the parameters, the optimizer state and the step. `Run.encode()` and `run(data)` write and read it
+  as one safetensors file, so a run goes on from it.
+- Decoder-only GPT (GPT-2's shape): `gptInit`, `gpt` and greedy `generate`. The model uses pre-norm causal
+  multi-head attention, learned positions and a 4x GELU MLP. A random key passed to `gpt` enables the configured
+  dropout. Its `stream` and `cells` hooks see each layer's stream and MLP activations, and the layer goes on with
+  what they give back. `generate` returns only the new tokens.
+- Safetensors files are `gizai/tensor/core`'s (`toSafetensors`, `fromSafetensors`). The BERT encoder and
+  sentence-transformers pooling are `gizai/llm/encoders` (`bert`, `encoderOf`, `Encoder.embed`). Language models
+  of any size train with `gizai/llm/learn` ([Training](../guides/training.md)).
 
 ### `gizai/tokenizer`
 
