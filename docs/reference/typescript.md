@@ -31,7 +31,7 @@ fraction (a value outside 0-255 is a fault).
 Overflow and bad indexes stop the program: they are faults, not values. `===` compares content: scalars, strings, and
 the fields of records, unions and Vecs. `===` on class instances (`Ref` values) compares identity. Records with hidden fields, views and functions have no `===`.
 
-**Records and unions** are values. Assignment copies them. They are never shared: where TypeScript would show a change of a copy through another name (`const b = a; b.x = 1;`, or `m = a; m.x = 1;` with `a` read after), the compiler refuses it and names a class, which is shared. An operator on a
+**Records and unions** are values. Assignment copies them. They are never shared: where TypeScript would show a change of a copy through another name (`const b = a; b.x = 1;`, or `m = a; m.x = 1;` with `a` read after), the compiler refuses it and names a class, which is shared. A change of a value that is no place (`(c ? a : b).push(x)`, `made().push(x)`) is refused too: it would change a copy that no one reads. An operator on a
 record calls its method of that name: `a + b` is `a.add(b)` (`- * / ** < <= > >= -x`: sub mul div pow lt le gt ge neg).
 ```typescript gizlang
 type Line = { sku: string; qty: i64; };
