@@ -20,6 +20,7 @@ writes them.
 | Where did a fault come from, after the fact? | The fault report on standard error: each frame, its line and the innermost frame's arguments |
 | A run that fails only sometimes | `giz run --record LOG`, then `giz run --replay LOG` replays the same inputs ([command line](command-line.md#record-and-replay)) |
 | Why is it slow? | [`giz profile`](performance.md); `resource SESSION gpu` for GPU timing, `resource SESSION gpu --kernels` for kernel code, and `top SESSION --measure device` for device buffer allocations |
+| Is a GPU kernel's answer wrong? | `GIZLANG_TILE_CHECK=1e-4` runs each Tile kernel on the CPU too and stops at the first that differs, with its IR and layouts ([settings](../reference/settings.md)) |
 | What did a GPU kernel compile to? | `GIZLANG_GPU_SOURCES=FOLDER` keeps each kernel's source; an edited copy there runs instead ([settings](../reference/settings.md)) |
 
 ## Start a session
