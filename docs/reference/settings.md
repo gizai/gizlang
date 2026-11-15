@@ -27,7 +27,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
 | `GIZLANG_BUILD_LEVEL` | Optimization level of builds, -O0, -O1 or -O2; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
-| `GIZLANG_CACHE` | Store of compiled units, AMD GPU kernels (`gpu/`), test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
+| `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
 | `GIZLANG_COMPILER_SDK` | "current" builds the compiler from sdk/ as it is, and unset, it is built from the SDK that compiler/sdk.pin names. | build, check, run, test, live |
@@ -71,6 +71,9 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_REMOTE_MAX_SEC` | Longest time in seconds that a remote shell command may run before its scope stops it; by default 14400, or 4 hours. | build, test |
 | `GIZLANG_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
 | `GIZLANG_SLOTS` | Number of local build slots, used when the slots file has no local line; by default 2. | build, test |
+| `GIZLANG_LOCAL_SLOTS` | Number of local build slots as bin/giz reads them from the slots file; the CLI's run slots count the same. | build, test |
+| `GIZLANG_SLOTS_HOSTS` | Hosts of the slots file that a command may use, separated by spaces; by default all of them. | build, test |
+| `GIZLANG_SLOTS_REMOTE` | Use only the remote build hosts with at least this many slots, and one local slot for a capability that none of them has. | build, test |
 | `GIZLANG_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/gizlang/slots. | build, test |
 | `GIZLANG_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/gizlang-slots. | build, test |
 | `GIZLANG_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
@@ -87,7 +90,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
-| `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there (gdb --args PROGRAM, run, bt). | program |
 | `GIZLANG_REFUSE_CALLS` | NAME[:ERRNO],...: the kernel refuses each named system call of the program and its children with ERRNO (12 when not given), so a test walks a refusal that otherwise comes only under load (io_uring_setup:24). Names: io_uring_setup, clone3, clone, openat, socket, connect, accept4, mmap, epoll_create1, eventfd2, pipe2, memfd_create, fsync, fdatasync, ftruncate, fallocate, or a call's number. Linux on x86-64 and AArch64; elsewhere, and for an unknown name, the program ends with status 71. | program |
 | `GIZLANG_GPU_SOURCES` | The folder that receives the source of each GPU kernel as it compiles; an edited copy there runs in its place. In a profiled run, the default is kernels beside the recording. | program |
 | `GIZLANG_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there with the stack as it was (`gdb --args PROGRAM`, `run`, `bt`); without one the system ends the program and can write a core. | program |
