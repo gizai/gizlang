@@ -21,6 +21,7 @@ Each lab is a complete walkthrough that you can run.
 - [Todo application](labs/todo-app.md): a typed model, a live page and two tabs that share it.
 - [GizDesk workspace](labs/gizdesk.md): an AI workspace with search, a Drive and Data Studio.
 - [A 27B model on one RTX 5090](labs/qwen-27b-rtx5090.md): Qwen3.8-27B at about 350 tokens a second, measured and explained.
+- [A chat model from nothing](labs/chat-model.md): pretraining, chat fine-tuning, DPO and GRPO on one 16 GB GPU with `giz ai`.
 
 ## Guides
 

@@ -29,6 +29,7 @@ builds with no warning. Run the commands from the root of a checkout.
 | A Tile kernel, CPU and GPU | [ai/kernel.giz](ai/kernel.giz) | `giz examples/ai/kernel.giz` | `kernel(body)` and `run` |
 | Train, evaluate, save, infer | [ai/train.giz](ai/train.giz) | `giz examples/ai/train.giz` | `gizai/ml` |
 | A local language model | [ai/llm.giz](ai/llm.giz) | `giz examples/ai/llm.giz` (needs the model) | `gizai/ai` |
+| Post-training data: preference pairs and problems | [ai/posttrain.giz](ai/posttrain.giz) | `giz examples/ai/posttrain.giz` | The files of the [chat model lab](../docs/labs/chat-model.md) |
 | An agent with a typed tool | [ai/agent.giz](ai/agent.giz) | `giz examples/ai/agent.giz` | `gizai/agent` |
 | Devices and sensors | [systems/devices.giz](systems/devices.giz) | `giz examples/systems/devices.giz` | `gizhw` |
 | Calling C | [systems/ffi.giz](systems/ffi.giz) | `giz examples/systems/ffi.giz` | `declare function` |
