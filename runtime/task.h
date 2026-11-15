@@ -72,6 +72,8 @@ int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *);
 /* Task.within: join ID, cancelling it once MILLISECONDS pass; its fault (0 when it returned). */
 /* Task.turn: a count that changes each time a task of this thread leaves the CPU. */
 int64_t gizlang_task_turn(int32_t *status, Gizlang_Context *);
+/* Task.contained: RUN with the caller's PLACE, its fault held (task.c). */
+int32_t gizlang_task_contained(Gizlang_Context *, int32_t (*run)(Gizlang_Context *, void *box, void *place), void *box, void *place);
 /* Task.contained: the fault that the last contained call held, taken once; 0 when it returned. */
 int64_t gizlang_task_contained_fault(int32_t *status, Gizlang_Context *);
 int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *, int64_t id, int64_t milliseconds);
