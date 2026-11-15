@@ -312,6 +312,8 @@ struct Gizlang_Scheduler {
     Gizlang_Task **table; int64_t capacity, next_id;
     int64_t yields;  /* yields so far: where a recorded batch was delivered (replay.h) */
     int64_t turns;  /* how many times a task left the CPU (gizlang_task_turn) */
+    Gizlang_TaskDefer *root_mark;  /* the outermost Task.contained mark in the root task's list, NULL when none runs there */
+    int32_t contained;  /* the fault the last Task.contained held (gizlang_task_contained_fault), 0 when it returned */
     /* When the running task got the thread, in coarse ms (held), and its id; the watchdog thread reads both. */
     _Atomic int64_t slice_at, running;
     _Atomic(const char *) running_site;  /* the running task's site, for the watchdog */
@@ -989,6 +991,15 @@ int gizlang_task_defer_root(Gizlang_Context *context, Gizlang_TaskDefer *defer) 
     if (!scheduler) return 0;
     Gizlang_Task *root = &scheduler->root;
     gizlang_task_undefer(defer);
+    /* While the root task runs a Task.contained, what is given to the thread goes behind its mark: a fault there closes
+     * what is newer than the mark, and this is not the call's. */
+    Gizlang_TaskDefer *mark = scheduler->root_mark;
+    if (mark && mark != defer) {
+        defer->task = root; defer->previous = mark; defer->next = mark->next;
+        if (defer->next) defer->next->previous = defer;
+        mark->next = defer;
+        return 1;
+    }
     defer->task = root; defer->previous = NULL; defer->next = root->deferred;
     if (defer->next) defer->next->previous = defer;
     root->deferred = defer;
@@ -1140,7 +1151,42 @@ int32_t gizlang_task_join(Gizlang_Context *context, int64_t id, int64_t *fault) 
  * task's stack with BYTES of the running budget; its result is in BOX. 0 when
  * it returned or when the scope refused it memory (its partial result is
  * dropped and zero, and gizlang_memory_scope_failed says so); else its fault. */
+/* Task.contained (BYTES -2): RUN on this task's stack, with its fault held here. A fault leaves each frame by its exit,
+ * which releases what the frame held, so the stack is clean when the status arrives. The handles, channels and cells
+ * made inside and not given to the thread (Stream.last, Task.lasting) close, newest first, as at a task's end; those
+ * made before stay. The report waits for gizlang_task_fault_report and the code for gizlang_task_contained_fault.
+ * A cancelled task is not held: it ends. Tasks spawned inside stay the running task's children. */
+static int32_t contained(Gizlang_Context *context, Gizlang_TaskRun run, void *box) {
+    Gizlang_Scheduler *scheduler = of(context);
+    if (!scheduler) return run(context, box);
+    Gizlang_Task *self = scheduler->current;
+    /* A mark of its own in the task's list: any other entry may leave the list inside RUN. */
+    Gizlang_TaskDefer mark = {0}; gizlang_task_defer(context, &mark);
+    int outermost = mark.task == &scheduler->root && !scheduler->root_mark;
+    if (outermost) scheduler->root_mark = &mark;
+    int64_t traced = context->traced;
+    int32_t status = run(context, box);
+    scheduler->contained = 0;
+    if (outermost) scheduler->root_mark = NULL;
+    if (!status || status == GIZLANG_FAULT_CANCELLED || gizlang_task_cancelled(self)) { gizlang_task_undefer(&mark); return status; }
+    free(scheduler->joined); scheduler->joined = gizlang_fault_text(context, status);
+    context->traced = traced;
+    /* In a module's initializer the entries went to the thread's root, and the mark with them: nothing to close. */
+    while (mark.task == self && self->deferred && self->deferred != &mark) {
+        Gizlang_TaskDefer *defer = self->deferred; gizlang_task_undefer(defer); defer->run(context, defer);
+    }
+    gizlang_task_undefer(&mark);
+    scheduler->contained = status;
+    return 0;
+}
+int64_t gizlang_task_contained_fault(int32_t *status, Gizlang_Context *context) {
+    (void)status; Gizlang_Scheduler *scheduler = of(context);
+    int32_t fault = scheduler ? scheduler->contained : 0;
+    if (scheduler) scheduler->contained = 0;
+    return fault;
+}
 int32_t gizlang_memory_budgeted(Gizlang_Context *context, int64_t bytes, Gizlang_TaskRun run, void *box) {
+    if (bytes == -2) return contained(context, run, box);
     /* BYTES -1: Memory.region, a lifetime on the running budget. */
     if (bytes == -1) {
         Gizlang_Scheduler *scheduler = of(context); Gizlang_Heap *heap = scheduler ? scheduler->heap : NULL;

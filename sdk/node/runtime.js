@@ -596,7 +596,18 @@ export function _live_bind(name, initial) {
     if (!cells.has(name)) { cells.set(name, _ref_create(initial)); }
     return cells.get(name);
 }
-export function _budgeted(grant, f) { return f(); }
+// Task.contained (grant -2): f's fault is held, with its report, for containedFault and faultReport.
+let containedCode = 0;
+export function containedFault() { const code = containedCode; containedCode = 0; return code; }
+function holdFault(e) {
+    if (e instanceof Fault && e.code === "R012") { throw e; }
+    containedCode = faultCode(e); joinedReport = String(e?.stack ?? e); return undefined;
+}
+export function _budgeted(grant, f) {
+    if (grant !== -2 && grant !== -2n) { return f(); }
+    containedCode = 0;
+    try { const value = f(); return value instanceof Promise ? value.catch(holdFault) : value; } catch (e) { return holdFault(e); }
+}
 
 // Tasks: one thread, so a task is a Promise and a thread is a task (Task.thread is Task.spawn on Node).
 const tasks = new Map(); let nextTask = 1;
