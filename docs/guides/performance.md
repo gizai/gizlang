@@ -106,6 +106,9 @@ What a run records:
   kernel's choices and each compilation are the spans `gpu tune` and `gpu compile`: `explain` sums them as the cause
   `gpu:first-run`, the time a process pays once, which a process that learned the kept choices does not. Its cause
   `gpu:kernels` names the kernels with the largest share of the GPU's time, each with its TOP/s.
+  The driver's allocation, freeing and launch calls are the spans `gpu alloc`, `gpu free` and `gpu launch` (bytes
+  and status in each): a driver's library has no frame pointers, so its samples end in `ioctl` with no caller, and
+  `query S --kind span --where name~gpu` names the call and sums its CPU time.
   Each launch keeps the stack that asked for it: `resource S gpu` gives the GPU's time by that code (`callers`: the
   first function past the GPU and the tensor engine, then its caller), so a model's blocks, norms and attention show
   under their own names. The files kept beside a recording are written without disk syncs.
