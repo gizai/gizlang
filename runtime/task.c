@@ -1151,21 +1151,24 @@ int32_t gizlang_task_join(Gizlang_Context *context, int64_t id, int64_t *fault) 
  * task's stack with BYTES of the running budget; its result is in BOX. 0 when
  * it returned or when the scope refused it memory (its partial result is
  * dropped and zero, and gizlang_memory_scope_failed says so); else its fault. */
-/* Task.contained (BYTES -2): RUN on this task's stack, with its fault held here. A fault leaves each frame by its exit,
- * which releases what the frame held, so the stack is clean when the status arrives. The handles, channels and cells
- * made inside and not given to the thread (Stream.last, Task.lasting) close, newest first, as at a task's end; those
- * made before stay. The report waits for gizlang_task_fault_report and the code for gizlang_task_contained_fault.
- * A cancelled task is not held: it ends. Tasks spawned inside stay the running task's children. */
-static int32_t contained(Gizlang_Context *context, Gizlang_TaskRun run, void *box) {
+/* Task.contained: RUN (a task body with a mut parameter, compiler emitTaskBody) on this task's stack, with PLACE, the
+ * caller's state, changed where it is and its fault held here. A fault leaves each frame by its exit, which releases
+ * what the frame held, so the stack is clean when the status arrives. The handles, channels and cells made inside and
+ * not given to the thread (Stream.last, Task.lasting) close, newest first, as at a task's end; those made before stay.
+ * PLACE is as the fault left it. The report waits for gizlang_task_fault_report and the code for
+ * gizlang_task_contained_fault. A cancelled task is not held: it ends. Tasks spawned inside stay the running task's
+ * children. */
+typedef int32_t (*Gizlang_PlacedRun)(Gizlang_Context *, void *box, void *place);
+int32_t gizlang_task_contained(Gizlang_Context *context, Gizlang_PlacedRun run, void *box, void *place) {
     Gizlang_Scheduler *scheduler = of(context);
-    if (!scheduler) return run(context, box);
+    if (!scheduler) return run(context, box, place);
     Gizlang_Task *self = scheduler->current;
     /* A mark of its own in the task's list: any other entry may leave the list inside RUN. */
     Gizlang_TaskDefer mark = {0}; gizlang_task_defer(context, &mark);
     int outermost = mark.task == &scheduler->root && !scheduler->root_mark;
     if (outermost) scheduler->root_mark = &mark;
     int64_t traced = context->traced;
-    int32_t status = run(context, box);
+    int32_t status = run(context, box, place);
     scheduler->contained = 0;
     if (outermost) scheduler->root_mark = NULL;
     if (!status || status == GIZLANG_FAULT_CANCELLED || gizlang_task_cancelled(self)) { gizlang_task_undefer(&mark); return status; }
@@ -1186,7 +1189,6 @@ int64_t gizlang_task_contained_fault(int32_t *status, Gizlang_Context *context) 
     return fault;
 }
 int32_t gizlang_memory_budgeted(Gizlang_Context *context, int64_t bytes, Gizlang_TaskRun run, void *box) {
-    if (bytes == -2) return contained(context, run, box);
     /* BYTES -1: Memory.region, a lifetime on the running budget. */
     if (bytes == -1) {
         Gizlang_Scheduler *scheduler = of(context); Gizlang_Heap *heap = scheduler ? scheduler->heap : NULL;
