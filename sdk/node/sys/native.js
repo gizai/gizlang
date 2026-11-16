@@ -16,6 +16,7 @@ export const gizlang_native_write = absent("gizlang_native_write");
 export const gizlang_native_copy = absent("gizlang_native_copy");
 export const gizlang_native_flush = absent("gizlang_native_flush");
 export const gizlang_native_reserve = absent("gizlang_native_reserve");
+export const gizlang_native_unreserve = absent("gizlang_native_unreserve");
 export const gizlang_native_discard = absent("gizlang_native_discard");
 export const gizlang_native_code_memory = absent("gizlang_native_code_memory");
 export const gizlang_native_write_f32 = absent("gizlang_native_write_f32");
