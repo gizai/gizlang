@@ -22,23 +22,23 @@ A new suite (for example the CPython tests) is a new adapter. It calls the pool 
 Run from the repository root. Run heavy suites on a build host, inside a build slot, never on a shared dev host.
 
 ```sh
-bin/giz tools/conformance/conformance.giz test262 fetch
-bin/giz tools/conformance/conformance.giz test262 run --engine node --jobs 16
-bin/giz tools/conformance/conformance.giz test262 run --engine gizlang --filter built-ins/Array/
-bin/giz tools/conformance/conformance.giz node run --engine node
-bin/giz tools/conformance/conformance.giz typescript run --compiler $PWD/build/gizlang
-bin/giz tools/conformance/conformance.giz npm run --engine node --limit 10   # package code in a bwrap sandbox
-bin/giz tools/conformance/conformance.giz npm run --engine gizlang                # then the same packages on Gizlang, against Node
-bin/giz tools/conformance/conformance.giz sql fetch
-bin/giz tools/conformance/conformance.giz sql logic --engine gizdb:GIZDB --jobs 6            # sqllogictest
-bin/giz tools/conformance/conformance.giz sql regress --engine "gizdb:GIZDB pg:127.0.0.1:5432:postgres"   # PostgreSQL 16 regression
-bin/giz tools/conformance/conformance.giz wasm fetch
-bin/giz tools/conformance/conformance.giz wasm run --jobs 8                       # the WebAssembly spec on gizvm/wasm, in process
+bin/gizlang tools/conformance/conformance.giz test262 fetch
+bin/gizlang tools/conformance/conformance.giz test262 run --engine node --jobs 16
+bin/gizlang tools/conformance/conformance.giz test262 run --engine gizlang --filter built-ins/Array/
+bin/gizlang tools/conformance/conformance.giz node run --engine node
+bin/gizlang tools/conformance/conformance.giz typescript run --compiler $PWD/build/gizlang
+bin/gizlang tools/conformance/conformance.giz npm run --engine node --limit 10   # package code in a bwrap sandbox
+bin/gizlang tools/conformance/conformance.giz npm run --engine gizlang                # then the same packages on Gizlang, against Node
+bin/gizlang tools/conformance/conformance.giz sql fetch
+bin/gizlang tools/conformance/conformance.giz sql logic --engine gizdb:GIZDB --jobs 6            # sqllogictest
+bin/gizlang tools/conformance/conformance.giz sql regress --engine "gizdb:GIZDB pg:127.0.0.1:5432:postgres"   # PostgreSQL 16 regression
+bin/gizlang tools/conformance/conformance.giz wasm fetch
+bin/gizlang tools/conformance/conformance.giz wasm run --jobs 8                       # the WebAssembly spec on gizvm/wasm, in process
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--engine` | What runs a case. `gizlang` is `bin/giz run --fast FILE`: the case compiles alone against the prebuilt SDK, which the first run builds before any case is timed. `node` is the reference. `check` is the compiler that only compiles. Any other value is a command, and the file is added at its end. TypeScript always uses `check`. | SQL: `gizdb:BINARY` (a new server and data folder for each database) or `pg:HOST:PORT:USER` (a new database on that server); `regress` names the reference PostgreSQL 16 after a space. |
+| `--engine` | What runs a case. `gizlang` is `bin/gizlang run --fast FILE`: the case compiles alone against the prebuilt SDK, which the first run builds before any case is timed. `node` is the reference. `check` is the compiler that only compiles. Any other value is a command, and the file is added at its end. TypeScript always uses `check`. | SQL: `gizdb:BINARY` (a new server and data folder for each database) or `pg:HOST:PORT:USER` (a new database on that server); `regress` names the reference PostgreSQL 16 after a space. |
 | `--filter TEXT` | Run the cases whose path contains TEXT (npm: package names; sql regress: any of comma-separated TEXTs, and a TEXT that names a file of `sql/` outside the schedule, such as `numeric_big`, runs that file too). `--limit N` runs the first N. |
 | `--shard I/N` | Run only the cases at positions I, I+N, … of the sorted list (test262; `giz farm` sets GIZLANG_SHARD). `test262 merge --from DIR` merges the result files of shards that farm fetched with `--collect DIR --fetch cache/results`. |
 | `--jobs N`, `--timeout S` | Cases at once (4), and the time for each case (30 s; Node suite 120 s; npm 1,500 s). |
@@ -142,9 +142,9 @@ specifier string conversion with Promise rejection, and sorted directory entries
 test262 is fetched into the data store as `tools/conformance/data/test262-2e0a567.tar.xz` (pinned commit, `test/` and `harness/`; `tests/data.lock`). A sweep ships that archive and a prebuilt engine to the run hosts and merges the shards:
 
 ```sh
-bin/giz farm --shards 12 --unpack tools/conformance/data/test262-2e0a567.tar.xz --collect OUT --fetch cache/results \
+bin/gizlang farm --shards 12 --unpack tools/conformance/data/test262-2e0a567.tar.xz --collect OUT --fetch cache/results \
     tools/conformance/conformance.giz test262 run --engine ENGINE --cache cache
-bin/giz tools/conformance/conformance.giz test262 merge --from OUT --engine ENGINE --report REPORT.md
+bin/gizlang tools/conformance/conformance.giz test262 merge --from OUT --engine ENGINE --report REPORT.md
 ```
 
 A sharded run and the same run unsharded give the same result files (checked with `--engine node --limit 300`, two shards).

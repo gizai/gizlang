@@ -31,7 +31,7 @@ This benchmark finds where each language catches a mistaken agent edit.
 
 ```sh
 npm ci --include=dev --prefix bench
-bin/giz bench/compiler/regressions/run.giz # prints the table and writes results.expected
+bin/gizlang bench/compiler/regressions/run.giz # prints the table and writes results.expected
 ```
 
 ## Result

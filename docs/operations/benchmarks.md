@@ -148,8 +148,8 @@ Each row names its commit. Measure that commit, or a later one:
 ```sh
 git clone https://github.com/gizai/gizlang && cd gizlang
 git checkout COMMIT
-bin/giz bench list                 # every suite and its published file
-bin/giz bench show db/clickbench   # the published rows, with their machine and commit
+bin/gizlang bench list                 # every suite and its published file
+bin/gizlang bench show db/clickbench   # the published rows, with their machine and commit
 ```
 
 An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that need no product source.
@@ -164,7 +164,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
 | `web/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
-| `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/giz bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
+| `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/gizlang bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
 | `db/records` | Polars, DuckDB (Python) | `RECORDS_PYTHON`: a CPython with `polars`, `duckdb` and `numpy` |
 | `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
 | `db/reliability` | — | `GIZDB` (a built server) and `CRASH_DIR` (a folder on a real disk) |
@@ -178,7 +178,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it once:
 
 ```sh
-bin/giz bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, ClickBench 10M, into ~/gizdb-bench
+bin/gizlang bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, ClickBench 10M, into ~/gizdb-bench
 ```
 
 `GIZDB_BENCH_DATA` moves the folder. [bench/db/README.md](https://github.com/gizai/gizlang/blob/main/bench/db/README.md) lists every setting.
@@ -186,9 +186,9 @@ bin/giz bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, C
 ### 3. Run
 
 ```sh
-bin/giz bench run db/clickbench              # the whole suite, printed beside the published rows
-bin/giz bench compare db/clickbench/10m-Q8   # one row beside its published value
-bin/giz bench run tools/firstrun --size quick
+bin/gizlang bench run db/clickbench              # the whole suite, printed beside the published rows
+bin/gizlang bench compare db/clickbench/10m-Q8   # one row beside its published value
+bin/gizlang bench run tools/firstrun --size quick
 ```
 
 `--size quick` uses the smallest input, `std` (the default) the published one, and `full` the largest. Set
@@ -205,7 +205,7 @@ bin/giz bench run tools/firstrun --size quick
   hex digits of the SHA-256 of `git diff --binary HEAD` (tracked files outside `bench/results`), and each row names
   the build `COMMIT+changed-HASH`. Only the commit is public; commit and record again for a row anyone can repeat.
 - A run on another machine (a benchmark host) writes the file there. The checkout then records it:
-  `GIZLANG_BENCH_REPORTED=FILE bin/giz bench record SUITE`.
+  `GIZLANG_BENCH_REPORTED=FILE bin/gizlang bench record SUITE`.
 
 A suite is `bench/AREA/NAME/suite.giz`, a program that ends in `Bench.main` (`gizlang/bench`). It names its items,
 its subjects, its groups (one table each, with its method) and its goals. A document shows a published number only

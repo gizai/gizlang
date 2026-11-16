@@ -63,16 +63,17 @@ your change needs.
 Before browser verification, run `agent-browser --help`.
 
 ```sh
-bin/giz bootstrap                  # build the compiler from its seed (after each change of compiler/)
-bin/giz check FILE.giz             # errors with source lines, then the tests the edit affects
-bin/giz test FILE.test.giz         # the tests of one file
-bin/giz test NAME                  # the cases and suites under tests/NAME
-bin/giz FILE.giz ARG...            # run a script
-bin/giz fmt FILE.giz               # lay out FILE; --check lists and changes nothing
-bin/giz profile run -- CMD         # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
-bin/giz debug FILE.giz ARG...      # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
-bin/giz structure                  # package imports, concepts and test data against structure/ (0 violations)
-bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # retake the guidebook's GizDesk screenshots from a running Desk
+bin/gizlang bootstrap              # build the compiler from its seed (after each change of compiler/)
+bin/gizlang check FILE.giz         # errors with source lines, then the tests the edit affects
+bin/gizlang test FILE.test.giz     # the tests of one file
+bin/gizlang test NAME              # the cases and suites under tests/NAME
+bin/gizlang FILE.giz ARG...        # run a script
+bin/gizlang fmt FILE.giz           # lay out FILE; --check lists and changes nothing
+bin/gizlang profile run -- CMD     # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
+bin/gizlang debug FILE.giz ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
+bin/gizlang structure              # package imports, concepts and test data against structure/ (0 violations)
+bin/giz auth login                 # giz.ai's commands (tools/cli/npm, Node.js); bin/giz hands the rest to bin/gizlang
+bin/gizlang tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # retake the guidebook's GizDesk screenshots from a running Desk
 ```
 
 - Work in the one main checkout. Make no copy of the tree: no worktree, clone, export or temporary folder of it, on
@@ -91,7 +92,7 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
 - `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. A new SDK module is an entry in `sdk/package.json`:
   the compiler reads the names from the bundle the host appends, so no compiler source changes.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
-- `bin/giz fmt` is optional: no push gate checks layout.
+- `bin/gizlang fmt` is optional: no push gate checks layout.
 - A new source file starts with the SPDX header of its folder: `Apache-2.0`, and `AGPL-3.0-only` under `desk/` and
   `tests/desk/`. Other files take theirs from `REUSE.toml`; `reuse lint` stays compliant.
 - GizDesk has one owner per concept: its mailer and office engine in `desk/services.giz` (mail only through
@@ -104,7 +105,7 @@ bin/giz tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # reta
   `TMPDIR` on a mount too.
 - A visible change to a GizDesk screen retakes its guidebook screenshot (`tools/browser/guidebook.giz`); images are
   never mocked up.
-- `bin/giz structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
+- `bin/gizlang structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
   test folder in `mirrors`, a data file the repository authors or records in `sources` (`structure/packages`); test
   data goes to the store (`tests/data.lock`). A helper both `tests/` and `bench/` use lives in `tools/`.
 

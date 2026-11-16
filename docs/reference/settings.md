@@ -64,14 +64,14 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZLANG_CPUS` | CPU list that every giz command runs on; unset, bin/giz uses the cpus= of the local slot in the slots file, else all CPUs. | build, test |
+| `GIZLANG_CPUS` | CPU list that every giz command runs on; unset, bin/gizlang uses the cpus= of the local slot in the slots file, else all CPUs. | build, test |
 | `GIZLANG_LOCAL` | Set to 1 to run a test or build -o on this machine's local slots, at most two at once, instead of a fleet build host. | build, test |
 | `GIZLANG_MEMORY_MAX` | Memory limit of each giz command's scope, with no swap, so that a process over it ends alone; the default is 8G. | build, test |
 | `GIZLANG_NEEDS` | Hosts a command needs, as KIND N (bench, wan, load or gpu); it gets them all at once or waits, and by default it needs none. | build, test |
 | `GIZLANG_REMOTE_MAX_SEC` | Longest time in seconds that a remote shell command may run before its scope stops it; by default 14400, or 4 hours. | build, test |
 | `GIZLANG_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
 | `GIZLANG_SLOTS` | Number of local build slots, used when the slots file has no local line; by default 2. | build, test |
-| `GIZLANG_LOCAL_SLOTS` | Number of local build slots as bin/giz reads them from the slots file; the CLI's run slots count the same. | build, test |
+| `GIZLANG_LOCAL_SLOTS` | Number of local build slots as bin/gizlang reads them from the slots file; the CLI's run slots count the same. | build, test |
 | `GIZLANG_SLOTS_HOSTS` | Hosts of the slots file that a command may use, separated by spaces; by default all of them. | build, test |
 | `GIZLANG_SLOTS_REMOTE` | Use only the remote build hosts with at least this many slots, and one local slot for a capability that none of them has. | build, test |
 | `GIZLANG_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/gizlang/slots. | build, test |
@@ -199,28 +199,28 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_BENCH_RESULTS` | Folder of the published benchmark results, set by giz bench; unset, it is bench/results in the checkout. | bench |
 | `GIZLANG_BENCH_SUITES` | Folder that holds the benchmark suites, set by giz bench; unset, it is bench in the checkout. | bench |
 | `GIZLANG_BENCH_TREE` | State of the measured tree, clean or changed-HASH for uncommitted edits, set by giz bench for its suite programs. | bench |
-| `GIZLANG_CAPS` | Capabilities of the test host from its slots file, set by bin/giz for a placed test; unset, no test needs are checked. | test |
+| `GIZLANG_CAPS` | Capabilities of the test host from its slots file, set by bin/gizlang for a placed test; unset, no test needs are checked. | test |
 | `GIZLANG_CGROUP` | Cgroup path that a child started with resource limits enters before its code runs; the runtime sets it, not a person. | program |
-| `GIZLANG_CHECKED` | Set by bin/giz on the calls it makes itself, so the inner call skips checks that the outer call already did. |  |
-| `GIZLANG_CLI` | The giz command that a program runs to compile its kernel units; bin/giz sets it, and unset, the giz beside the program is used. | program |
-| `GIZLANG_CLI_PROGRAM` | Binary of the giz command that bin/giz built; its name keys the cache entries that its rules make, set by bin/giz for its children. | build, run, test |
+| `GIZLANG_CHECKED` | Set by bin/gizlang on the calls it makes itself, so the inner call skips checks that the outer call already did. |  |
+| `GIZLANG_CLI` | The giz command that a program runs to compile its kernel units; bin/gizlang sets it, and unset, the giz beside the program is used. | program |
+| `GIZLANG_CLI_PROGRAM` | Binary of the giz command that bin/gizlang built; its name keys the cache entries that its rules make, set by bin/gizlang for its children. | build, run, test |
 | `GIZLANG_COLLECT` | Folder where a build --warmup run writes the kernel sources it meets, set by giz for the program it runs. | build |
-| `GIZLANG_COMPILER` | Compiler binary that bin/giz built, which the CLI and test suites run; set by bin/giz, and a suite run without it fails. |  |
-| `GIZLANG_COMPILER_ID` | Identity of the compiler and runtime that bin/giz built, used in cache keys and test pass names; set by bin/giz for its children. |  |
-| `GIZLANG_COMPILER_KEY` | Key of the compiler's cache entries: what its output depends on; set by bin/giz for its children. |  |
+| `GIZLANG_COMPILER` | Compiler binary that bin/gizlang built, which the CLI and test suites run; set by bin/gizlang, and a suite run without it fails. |  |
+| `GIZLANG_COMPILER_ID` | Identity of the compiler and runtime that bin/gizlang built, used in cache keys and test pass names; set by bin/gizlang for its children. |  |
+| `GIZLANG_COMPILER_KEY` | Key of the compiler's cache entries: what its output depends on; set by bin/gizlang for its children. |  |
 | `GIZLANG_CONFINE_LOW` | 1 on Windows: this child is the confined program started again at Low integrity; the runtime sets it, not a person. | program |
 | `GIZLANG_CONFINE_NETWORK` | 0, set by System.spawn from SpawnOptions.confined: the child reaches no network (no IPv4 or IPv6 socket on Linux; no IP connection on macOS). | program |
 | `GIZLANG_CONFINE_READ` | Set by System.spawn from SpawnOptions.confined: the paths, separated by colons (semicolons on Windows), that the child may read on Linux; on Windows the folders whose Low labels it takes away. | program |
 | `GIZLANG_CONFINE_WRITE` | Set by System.spawn from SpawnOptions.confined: the paths, separated by colons (semicolons on Windows), that the child may write. | program |
-| `GIZLANG_DESKTOP` | Set to 1 by bin/giz on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
-| `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/giz and ci for their children; unset, no slice is used. | ci, test |
+| `GIZLANG_DESKTOP` | Set to 1 by bin/gizlang on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
+| `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/gizlang and ci for their children; unset, no slice is used. | ci, test |
 | `GIZLANG_FARM_RUN` | Set to 1 for a test that runs on a farm run host, where this machine's paths do not exist; giz test sets it. | test |
 | `GIZLANG_FARM_SHIPS` | Newline-separated root-relative data paths that a farm run host receives with its test; giz test sets it. | test |
-| `GIZLANG_FARM_SLOTS` | Number of run slots that a remote build host has for tests, set by bin/giz; unset, a local run has no farm lanes. | test |
-| `GIZLANG_FARM_SPOOL` | Folder on a remote build host that its farm pump watches for tests to run, set by bin/giz; unset, there is no farm. | test |
+| `GIZLANG_FARM_SLOTS` | Number of run slots that a remote build host has for tests, set by bin/gizlang; unset, a local run has no farm lanes. | test |
+| `GIZLANG_FARM_SPOOL` | Folder on a remote build host that its farm pump watches for tests to run, set by bin/gizlang; unset, there is no farm. | test |
 | `GIZLANG_GC_STRESS` | Any value but 0 collects at each Ref allocation to find a missing root; giz test sets it to 1, and unset means off. | test |
 | `GIZLANG_HANDED` | Number of descriptors handed to this process, counted from descriptor 3 up; the spawner sets it, not a person. | program |
-| `GIZLANG_HOSTS` | Build hosts that bin/giz reserved for this command, and cleaned up after it; set by bin/giz, so the command is not placed again. | build, test |
+| `GIZLANG_HOSTS` | Build hosts that bin/gizlang reserved for this command, and cleaned up after it; set by bin/gizlang, so the command is not placed again. | build, test |
 | `GIZLANG_INPUTS` | File where a test records the inputs that its process and programs observe, for replay; the test runner sets it, and unset records nothing. | test |
 | `GIZLANG_IPC` | Set by the VM for a Node child process: framed IPC on its channel. | program |
 | `GIZLANG_ISOLATE` | Set to 1 by a spawner for a child that must confine itself; the child clears it once it is confined. | program |
@@ -231,19 +231,20 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_PROFILE_PARENT` | The span of the process that started this one, which a profiled process sets for its children so their records join its span. | program |
 | `GIZLANG_RECORD` | Set by giz run --record LOG, so that the program writes each I/O result and task wake-up, in order, to that file. | run |
 | `GIZLANG_REPLAY` | Set by giz run --replay LOG, so that the program runs with no I/O and gets each logged result back, in order. | run |
-| `GIZLANG_ROOT` | The checkout that the running toolchain and its tools read; bin/giz sets it for each command it starts. |  |
-| `GIZLANG_RUNTIME_ABI` | The cache key of the runtime headers, C flags and libuv pin; bin/giz sets it for its commands, and computes it when unset. |  |
-| `GIZLANG_RUNTIME_ID` | Build id of the runtime C sources; bin/giz sets it for its commands, and computes it when unset. |  |
+| `GIZLANG_ROOT` | The checkout that the running toolchain and its tools read; bin/gizlang sets it for each command it starts. |  |
+| `GIZLANG_RUNTIME_ABI` | The cache key of the runtime headers, C flags and libuv pin; bin/gizlang sets it for its commands, and computes it when unset. |  |
+| `GIZLANG_RUNTIME_ID` | Build id of the runtime C sources; bin/gizlang sets it for its commands, and computes it when unset. |  |
 | `GIZLANG_SCOPED` | Set to 1 once a giz command runs in a memory scope, so that a nested command does not start another. |  |
 | `GIZLANG_SCRIPT` | Set by the VM for a Node child process: the script that a fork runs. | program |
 | `GIZLANG_SHARD` | Shard I/N of a farmed program, set by giz farm; the test262 harness then runs only the cases at positions I, I+N, and so on. | program |
 | `GIZLANG_SLOT` | The build slot this run holds, such as local-0; the toolchain sets it for its child commands, so they take no second slot. |  |
 | `GIZLANG_SOURCE` | Source file that giz run or giz test built the program from, so a fault names its lines; the program removes it at start. | run, test |
-| `GIZLANG_SYNCED` | Set to 1 once bin/giz has synced the paired checkouts for this run, so a nested command does not sync again. | build, run, test |
+| `GIZLANG_SYNCED` | Set to 1 once bin/gizlang has synced the paired checkouts for this run, so a nested command does not sync again. | build, run, test |
 | `GIZLANG_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `GIZLANG_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `GIZPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which giz upgrade runs. | upgrade |
+| `GIZ_COMMAND` | Set by @gizai/cli when its giz runs the toolchain: the command that help and messages name. Unset: gizlang. |  |
 | `GIZLANG_ENV` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 
 <!-- /structure:settings -->

@@ -60,8 +60,8 @@ partial payments, returns with credits, reorder levels for each location, edits 
 
 ```sh
 npm ci --include=dev --prefix bench
-bin/giz bench/compiler/agents/run.giz --suite depot --self-test   # reference solutions pass every stage
-bin/giz bench/compiler/agents/run.giz --suite depot --agent 'COMMAND' --runs 10 --jobs 8   # in parallel
+bin/gizlang bench/compiler/agents/run.giz --suite depot --self-test   # reference solutions pass every stage
+bin/gizlang bench/compiler/agents/run.giz --suite depot --agent 'COMMAND' --runs 10 --jobs 8   # in parallel
 ```
 
 - `--agent` copies the program into a new directory for each run and language. For each change, it
@@ -95,7 +95,7 @@ After each change, the harness records:
 Results go to `results/`, which is not committed (raw output, AGENTS.md). The numbers of each run are
 recorded below. The files named here are in the git history (`git show cb0d7d2:bench/compiler/agents/results/NAME`).
 
-`bin/giz bench/compiler/agents/summary.giz results/FILE...` gives, for each file and language, the median
+`bin/gizlang bench/compiler/agents/summary.giz results/FILE...` gives, for each file and language, the median
 input, uncached and output tokens, commands and tool calls for each change, regressions and acceptance failures.
 
 ## Results

@@ -2,7 +2,7 @@
 
 ## CRC-32C (crc32c.giz)
 
-`bin/giz bench/sdk/compress/crc32c.giz 40` checksums a 64 MiB buffer 40 times per batch, three batches, and
+`bin/gizlang bench/sdk/compress/crc32c.giz 40` checksums a 64 MiB buffer 40 times per batch, three batches, and
 prints the best. Host: AMD Ryzen AI MAX+ 395 (maximum clock 5.19 GHz), this machine, 2026-10-22.
 
 | Path | GB/s |
@@ -27,7 +27,7 @@ the resulting states using the reflected Castagnoli polynomial. Short buffers re
 serial path; ARM and non-SSE4.2 paths are unchanged. Regression tests cover short, boundary,
 unaligned-length and streaming inputs.
 
-Using `bin/giz bench/sdk/compress/crc32c.giz 30` on AMD Ryzen AI MAX+ 395, three
+Using `bin/gizlang bench/sdk/compress/crc32c.giz 30` on AMD Ryzen AI MAX+ 395, three
 interleaved comparisons produced warm-memory GB/s values (each is the best of three batches):
 
 | Version | Run 1 | Run 2 | Run 3 |

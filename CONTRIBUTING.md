@@ -25,19 +25,19 @@ On Ubuntu 24.04 or Debian 12+, install the host build prerequisites:
 sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
 ```
 
-Clone the full repository history (`git clone https://github.com/gizai/gizlang`, without `--depth 1`): `bin/giz` builds the bootstrap compiler against the SDK blobs pinned in `compiler/sdk.pin`.
+Clone the full repository history (`git clone https://github.com/gizai/gizlang`, without `--depth 1`): `bin/gizlang` builds the bootstrap compiler against the SDK blobs pinned in `compiler/sdk.pin`.
 
 ```sh
-bin/giz bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
-bin/giz check FILE.giz             # type-check FILE.giz and run impacted tests
-bin/giz test FILE.test.giz         # run a single test file
-bin/giz test NAME                  # run all cases and scenario suites under tests/NAME
-bin/giz fmt FILE.giz               # apply canonical formatting and semantics-checked modernizations
-bin/giz structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
-bin/giz test docs                  # verify documentation links, anchors, error codes, settings, SQL catalog, and examples
+bin/gizlang bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
+bin/gizlang check FILE.giz             # type-check FILE.giz and run impacted tests
+bin/gizlang test FILE.test.giz         # run a single test file
+bin/gizlang test NAME                  # run all cases and scenario suites under tests/NAME
+bin/gizlang fmt FILE.giz               # apply canonical formatting and semantics-checked modernizations
+bin/gizlang structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
+bin/gizlang test docs                  # verify documentation links, anchors, error codes, settings, SQL catalog, and examples
 ```
 
-`bin/giz` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
+`bin/gizlang` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
 Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
 
@@ -47,7 +47,7 @@ Follow [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md):
 
 - `docs/quickstart.md` owns installation; `docs/learning.md` owns the guided platform tour and links to `docs/labs/`.
 - Each page under `docs/guides/` owns a user task and must be linked from both `README.md` and `docs/README.md`.
-- `docs/reference/` owns exact language, GHTML, SQL, and environment variable specifications. Every compiler diagnostic (`E_*`, `W_*`), environment variable (`GIZ*`), and SQL function is verified against the source tree by `bin/giz test docs`.
+- `docs/reference/` owns exact language, GHTML, SQL, and environment variable specifications. Every compiler diagnostic (`E_*`, `W_*`), environment variable (`GIZ*`), and SQL function is verified against the source tree by `bin/gizlang test docs`.
 - `docs/internals/` owns architecture invariants and implementation details; `docs/operations/` owns measured benchmark results and release changelogs.
 - Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact repository file excerpt, and a `text output` fence for verified program output.
 

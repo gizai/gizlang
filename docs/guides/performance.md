@@ -61,8 +61,8 @@ A host without `giz` records too: start the program there with `GIZLANG_PROFILE=
 
 A recorded `giz build` or `giz test` runs on this machine, in one of its local build slots. On a build host, record
 there: `GIZLANG_PROFILE=DIR/%p` goes with the command to the host, and `giz profile explain DIR` in the slot's tree
-reads it. A profile holds Gizlang processes; the launcher (`bin/giz`, a shell script) is not one. When a command is
-slow and its processes are not, time the launcher's steps: `PS4='+ $EPOCHREALTIME ' bash -x bin/giz COMMAND 2> trace`,
+reads it. A profile holds Gizlang processes; the launcher (`bin/gizlang`, a shell script) is not one. When a command is
+slow and its processes are not, time the launcher's steps: `PS4='+ $EPOCHREALTIME ' bash -x bin/gizlang COMMAND 2> trace`,
 then read the gaps between the lines.
 
 A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
@@ -323,7 +323,7 @@ the measure.
   interval and effect size, the cold first run apart. `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
   records the new side and judges it in one call (exit 3 when it regressed).
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
-  subtract, so that start-up is not spread over the work. For HTTP: `bin/giz bench/web/http/run.giz instructions PORT
+  subtract, so that start-up is not spread over the work. For HTTP: `bin/gizlang bench/web/http/run.giz instructions PORT
   COMMAND...`.
 - **CPU time** per unit of work comes from `/proc/PID/stat` of one pinned worker, or from a profile.
 - **Wall-clock rates** confirm the other two. Alternate both sides in the same period on pinned, separate CPUs, take the
@@ -339,12 +339,12 @@ A database also needs its kernels. Without them every query runs on the interpre
 the server and links the kernels it uses:
 
 ```sh
-bin/giz build --release --warmup "bin/giz bench/db/engine/warm.giz 47610" db/pg/main.giz -o build/gizdb-ab \
+bin/gizlang build --release --warmup "bin/gizlang bench/db/engine/warm.giz 47610" db/pg/main.giz -o build/gizdb-ab \
     -- serve --port 47610 --bind 127.0.0.1 --dir build/warm-db
 ```
 
 Before comparing, check that `pg_stat_gizdb` reports `kernel_units_linked` above 0 and no `kernel_misses` during the
-measured queries. Set `GIZLANG_CLI` to `bin/giz` while the server runs, so that a query shape the warm-up missed is
+measured queries. Set `GIZLANG_CLI` to `bin/gizlang` while the server runs, so that a query shape the warm-up missed is
 compiled instead of interpreted.
 
 ## Principles
@@ -388,7 +388,7 @@ Most past gains came from a few habits. The mechanisms are documented in
   needs the uncore counters of perf.
 - Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
   (a C library lock) is the 10 ms wchan estimate.
-- For a GizOS guest, `bin/giz tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
+- For a GizOS guest, `bin/gizlang tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
 The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes have one declaration,
 `sdk/core/profile-format.giz`, shared by the recorder, C hooks, SDK and reader.

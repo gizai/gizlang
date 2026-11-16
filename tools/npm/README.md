@@ -60,8 +60,8 @@ Retry-After waits are bounded. Tarballs are at most 256 MiB.
 
 ## Tests
 
-- `bin/giz test tools/npm`: resolver, lockfile, store, cache and license tests.
-- `bin/giz test tools/npm`: source, license and unit tests.
+- `bin/gizlang test tools/npm`: resolver, lockfile, store, cache and license tests.
+- `bin/gizlang test tools/npm`: source, license and unit tests.
 - The existing `tools/npm/project` suite checks recorded Node 24.14
   answers, both stores and a fake compiled registry.
   It checks statuses, signatures, source hashes, license restrictions,

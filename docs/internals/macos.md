@@ -22,11 +22,11 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 
 | Concern | Owner | What it decides |
 | --- | --- | --- |
-| The host's system | `tools/cli/files.giz` `hostOS`; `bin/giz` `host_caps` | `"macos"` on Darwin. The test runner's `macos` capability. |
+| The host's system | `tools/cli/files.giz` `hostOS`; `bin/gizlang` `host_caps` | `"macos"` on Darwin. The test runner's `macos` capability. |
 | The system a link targets | `tools/cli/toolchain.giz` `linkOS` | The release target's system, else the host's. Every link flag asks this. |
 | Link flags of a dylib | `toolchain.giz` `loaderSymbols`, `wholeArchives`, `selfBound` | `-undefined dynamic_lookup`, `-force_load`, no `-Bsymbolic`. |
 | Large modules | `toolchain.giz` `MACHO_PARTS` | A large module's parts are joined into one object by `ld64 -r`. The text is in every macOS cache key. |
-| Frameworks | `tools/cli/build.giz` `MACOS_FRAMEWORKS` (and `bin/giz` `darwin_inputs` for the bootstrap) | Security and CoreFoundation. |
+| Frameworks | `tools/cli/build.giz` `MACOS_FRAMEWORKS` (and `bin/gizlang` `darwin_inputs` for the bootstrap) | Security and CoreFoundation. |
 | The compiler of a Mac build | `tools/distribution/native.giz` `MACOS_CLANG` | Apple clang of the Command Line Tools. A macOS toolchain ships no LLVM and no SDK. |
 | Targets | `tools/distribution/targets.giz` `apple` | The clang triple and the minimum version (11.0). |
 | The runtime library | [RUNTIME](runtime.md#files) | A program loads `libgizlang_runtime.dylib`; `GIZLANG_RUNTIME_STATIC=1` links the archive. |
@@ -45,8 +45,8 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 - Install the Command Line Tools (`xcode-select --install`), cmake and Node 24.
 - Install OpenSSL 3. A release loads the system's `libcrypto.3.dylib` (`tools/distribution/builder.giz`), and the
   system `openssl` program is LibreSSL 3.3, which the TLS tests allow for (see below).
-- Run `bin/giz` from `sh`. The login shell is zsh, which does not split words and stops at an unmatched glob.
-- Set `GIZLANG_LOCAL=1`: a Mac runs its own builds and tests. `bin/giz bootstrap` builds the compiler from its seed
+- Run `bin/gizlang` from `sh`. The login shell is zsh, which does not split words and stops at an unmatched glob.
+- Set `GIZLANG_LOCAL=1`: a Mac runs its own builds and tests. `bin/gizlang bootstrap` builds the compiler from its seed
   the same way as on Linux.
 
 ## Build and link
@@ -63,7 +63,7 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 
 ## Tests on a Mac
 
-- `GIZLANG_LOCAL=1 bin/giz test PATH` runs the tests on the Mac. A test whose `needs` the Mac lacks prints
+- `GIZLANG_LOCAL=1 bin/gizlang test PATH` runs the tests on the Mac. A test whose `needs` the Mac lacks prints
   `not run: PATH: needs linux` and counts as not run. A run with no failure and some not-run tests exits 75.
 - A test of a Linux subject (`/proc`, FUSE, Landlock, seccomp, ELF tools, static Linux links, systemd) is its own suite
   folder with `needs linux`. Put the Linux part in its own folder; do not let it hold back the portable part.
@@ -79,7 +79,7 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 
 ## A release for macOS
 
-1. Build the payload on a Mac: `bin/giz tools/native/payload.giz build TARGET ARCHIVES WORK OUT`. The payload holds
+1. Build the payload on a Mac: `bin/gizlang tools/native/payload.giz build TARGET ARCHIVES WORK OUT`. The payload holds
    the runtime archive, so rebuild it after each runtime change. An old payload links an old runtime.
 2. Build the candidate from a committed tree. It compiles with `MACOS_CLANG` and checks itself end to end.
 3. A change of the Mach-O object form changes `MACHO_PARTS`, which changes every macOS cache key.

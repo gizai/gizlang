@@ -13,7 +13,7 @@ releases written in (`channels.giz`). `packages.giz` makes the package channels 
 
 ```sh
 curl -fsSL https://gizstack.com/api/releases > catalog.json
-bin/giz tools/distribution/channels/packages.giz catalog.json OUT
+bin/gizlang tools/distribution/channels/packages.giz catalog.json OUT
 ```
 
 | Path | What |
@@ -29,7 +29,7 @@ The source repository is `github.com/gizai/gizlang` (Apache-2.0; `desk/` is AGPL
 
 | Channel | Home |
 | --- | --- |
-| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `bin/giz tools/cli/npm/commands.giz` writes its list of toolchain commands. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain. |
+| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `bin/gizlang tools/cli/npm/commands.giz` writes its list of toolchain commands. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain. |
 | Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/giz` |
 | OCI image | `ghcr.io/gizai/giz`, built from the generated `docker/` context |
 | GitHub Action | `github.com/gizai/setup-giz`: `uses: gizai/setup-giz@v0` |

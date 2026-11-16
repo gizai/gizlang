@@ -43,7 +43,7 @@ executes a trap. Unsupported instructions never become undefined behavior that c
 | Or print source, or plan. | `projection`, `facts` (what the check recorded) and `factreply` (its reply) |
 | Answer a request: entry, tool protocol, edits, the resident check, error names and text, inspection. | `driver/`: `main`, `transaction`, `resident`, `explain`, `inspection` |
 
-The modules import one way: none imports a module that imports it (`bin/giz structure`). The core (`compiler/`) holds
+The modules import one way: none imports a module that imports it (`bin/gizlang structure`). The core (`compiler/`) holds
 the stages. The driver (`compiler/driver/`, package `compiler-driver`) answers requests on the core, and no core module
 imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `emit`, then `heaptype` and `places`,
 then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
@@ -320,7 +320,7 @@ gizlang-compiler --emit-tool REQUEST -o OUT    # GIZLANG-TOOL-1 request
 gizlang-compiler --imports FILE -o OUT.json    # import and re-export specifiers
 ```
 
-`bin/giz` wraps these modes.
+`bin/gizlang` wraps these modes.
 
 ### Freestanding and kernel images
 
@@ -457,7 +457,7 @@ The target supplies no automatic heap, managed roots, task context or stack
 limit service. IR may contain unused hosted declarations. Freestanding images
 must reject undefined symbols after optimization and at the final link;
 unsupported runtime paths must never silently link the host runtime.
-The focused suite is `bin/giz test compiler/freestanding`. GizOS checks boot,
+The focused suite is `bin/gizlang test compiler/freestanding`. GizOS checks boot,
 faults, Linux programs in ring 3 and the serial shell in QEMU.
 
 ### Debug information
@@ -798,7 +798,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `units/KEY-sdk.ll` | the IR of one SDK module (`sdkModuleIRs`) | the compiler binary, the SDK manifest, the module and its SDK closure |
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
 | `units/KEY-O2-TARGET.o` | one ThinLTO part of a large module (`partObjects`) | the part bytes, the flags, the backend and the target |
-| `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/giz` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
+| `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
 | `thinlto/` | the code that lld made from ThinLTO parts | the LLVM key of each module and its imports |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
@@ -815,10 +815,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   optimizes across the units with ThinLTO and keeps its output in `thinlto/`. One SDK module is up to 21 MB of IR: one
   clang took 36 s for it on 16 cores (221 s on a loaded host), and the units take 14 s. An edit keeps every other unit
   byte-identical, so it compiles only the units that changed.
-- **The compiler links in units too.** bin/giz `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
+- **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.giz EACH). A compiler code change compiles one unit and links in 1.3 s. llvm-split's 32
   parts each imported from all the others, so any change missed the whole ThinLTO cache: a 26 s link.
-- **The compiler is its IR.** bin/giz `compiler_ir` hashes `build/gizlang.ll` and the runtime compiler C files.
+- **The compiler is its IR.** bin/gizlang `compiler_ir` hashes `build/gizlang.ll` and the runtime compiler C files.
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
   again the symbols that the split made global (`llvm-objcopy --localize-hidden`). Thus each module keeps its
@@ -850,7 +850,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   of a symbol wins and the stale copies go (`--allow-multiple-definition --gc-sections`). A batch that keeps fewer
   than half of its functions is compiled again. After three hours of compiler changes, db compiled 155 of 884
   batches (41 % of the cold CPU time); the hashed units compiled 86 % of its IR again (2026-11-03).
-- **The runtime library is an archive of stored objects.** `bin/giz` `runtime_archive` makes the host's
+- **The runtime library is an archive of stored objects.** `bin/gizlang` `runtime_archive` makes the host's
   (a release target builds its own with `tools/native/payload.giz`). An unchanged runtime compiles nothing (0.15 s), and an
   edit to one file compiles that file (0.3 s). One serial build of all files took 645 s in a release (2026-10-13).
 - **One slot for each build.** A release construction holds one build slot for all of its work. Its compiles and
@@ -894,16 +894,16 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 
 ### Shared caches
 
-- `bin/giz` keeps bootstrapped compilers in `$GIZLANG_CACHE/compilers/KEY` (the binary and its
+- `bin/gizlang` keeps bootstrapped compilers in `$GIZLANG_CACHE/compilers/KEY` (the binary and its
   IR). KEY is the hash of the compiler sources, `runtime/glibc235.c` and the clang version. No CPU
   identity enters a key: every build is for the baseline CPU ([the language reference](../reference/language.md)). It does not include the
   seed, because the fixed point makes one compiler from one source.
   A changed compiler source gives a new KEY, so a stored compiler is never used for other sources.
 - The compiler sources include `compiler/sdk.pin`, not the SDK. The compiler is built from the SDK
   modules that it imports as that file names them: the git blob of each one at the last
-  `bin/giz pin compiler`. Thus an edit to `sdk/` never bootstraps. The compiler reads the
+  `bin/gizlang pin compiler`. Thus an edit to `sdk/` never bootstraps. The compiler reads the
   current SDK beside it (`gizlang.sdk`) for the programs that it compiles. `giz ci` also runs
-  `bin/giz bootstrap --current-sdk`, which checks the fixed point against the current SDK.
+  `bin/gizlang bootstrap --current-sdk`, which checks the fixed point against the current SDK.
 - It keeps toolchain programs in `$GIZLANG_CACHE/tools/NAME-KEY`. The key is the compiler key,
   the SDK modules that the program imports and the program sources. The program's IR is kept beside it in the build
   folder by its own key, without the runtime: an edit of the runtime or the C library links the program again but
@@ -913,7 +913,7 @@ byte-identical IR, and a partial generation emits the same units as a full gener
   for each compiler it places (`build/gizlang.static`).
 - A new build folder copies a stored compiler and CLI instead of a bootstrap and a link. A build
   folder whose compiler or tool is current but not in the store puts it back.
-  `bin/giz bootstrap` always bootstraps and checks the fixed point, then stores the result.
+  `bin/gizlang bootstrap` always bootstraps and checks the fixed point, then stores the result.
 - A write goes to a temporary name and is published with one rename. When two writers store the
   same KEY, the first one stays. A compiler is stored only if its sources did not change during
   the bootstrap.
@@ -1144,7 +1144,7 @@ runtime package (`runtime/package.json`) that the compiler links, one section fo
 `compiler/` imports no SDK module, so it keeps its own hex, base64 and sha256 encoders; `runtime/libc/` imports only the SDK's `target`, `linux`, `time` and `math`.
 
 The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
-and `bin/giz seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
+and `bin/gizlang seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
 and compare.
 
 A change to code generation shows first in stage2. In that case, the bootstrap builds stage3
@@ -1153,12 +1153,12 @@ with stage2, and requires that the IR of stage2 and stage3 is the same.
 ### Procedure to change the compiler
 
 1. Edit `compiler/*.giz`. A new file also goes in `compiler/package.json` (its path; no sha256).
-2. Run `bin/giz bootstrap && bin/giz test`.
-3. Commit the sources. Run `bin/giz pin compiler` first only to build the compiler from the current SDK
+2. Run `bin/gizlang bootstrap && bin/gizlang test`.
+3. Commit the sources. Run `bin/gizlang pin compiler` first only to build the compiler from the current SDK
    (it rewrites `compiler/sdk.pin`).
 
 Do not commit a new seed with each change. Any seed that compiles the sources bootstraps them
-to a fixed point. Commit `bin/giz seed` output only when the committed seed cannot
+to a fixed point. Commit `bin/gizlang seed` output only when the committed seed cannot
 bootstrap the sources (refer to [New language features](#new-language-features)).
 
 ### Local loop and CI
@@ -1166,12 +1166,12 @@ bootstrap the sources (refer to [New language features](#new-language-features))
 The local loop is only the procedure above (nothing that is not necessary
 before a push).
 
-CI (`bin/giz ci`, ours: a fresh clone of each new `main`) runs every check:
+CI (`bin/gizlang ci`, ours: a fresh clone of each new `main`) runs every check:
 the live, edit, stable, unit and fault suites, the reference goldens, and the regression and
 agent benchmarks. Run one of those locally only when the change is in its area. While you
-work, use `bin/giz test NAME` for only the cases that a change touches.
+work, use `bin/gizlang test NAME` for only the cases that a change touches.
 
-`bin/giz test` runs cases and suites in sequence at -O0. Each build owns its backend
+`bin/gizlang test` runs cases and suites in sequence at -O0. Each build owns its backend
 parallelism:
 
 - Backend workers and ThinLTO jobs use the lower of `Task.cores()` and one worker for each
@@ -1204,7 +1204,7 @@ The execution host requires a systemd user manager. CI owns `gizlang-ci.slice` o
 - Only when the file has no remote `build` host does CI run locally. Then the coordinator checks
   local physical headroom against the 8 GiB budget plus a 4 GiB reserve, and refuses with exit
   status 3 if the headroom is low or unknown.
-- The coordinator sends a temporary Gizlang suite through `bin/giz test`. The suite and its
+- The coordinator sends a temporary Gizlang suite through `bin/gizlang test`. The suite and its
   copy of the coordinator are in `tests/ci-execution`, not in `tools/cli`: the launcher builds
   `tools/cli`, and a second `ci.giz` there fails it. The suite removes its driver files, then runs
   bootstrap, dependency installation and all tests. Nested builds keep the selected slot.
@@ -1252,7 +1252,7 @@ Each golden case has an `.expected` file. A golden case is a `.giz` file, a pack
 `.gizgraph` file anywhere under `tests/` ([tests/README](https://github.com/gizai/gizlang/blob/main/tests/README.md)). The `.expected`
 file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 
-`bin/giz test` compiles, links, runs and compares each case. It also runs every example.
+`bin/gizlang test` compiles, links, runs and compares each case. It also runs every example.
 
 
 ### Result reuse
@@ -1281,7 +1281,7 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 - `tools/cli/toolchain.giz` owns the link policy for native programs, shared generations and Wasm,
   including split objects; `tools/cli/levels.giz` owns the CPU level copies of vector functions, and `tools/cli/machine.giz` the definitions of the
   machine builtins (`aesRound`, `clmul`) for the target CPU, made where IR becomes an object.
-- `bin/giz` keeps only the prerequisite seed bootstrap to a fixed point, the build of the
+- `bin/gizlang` keeps only the prerequisite seed bootstrap to a fixed point, the build of the
   native C and libuv runtime, and the link of the first CLI executable.
 - Steady CLI file operations use the bounded copy, tree and atomic publication owners of the SDK.
 - HTTP downloads use the URL and streaming HTTP codecs of the SDK.

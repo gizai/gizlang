@@ -4,7 +4,7 @@ The CLI reads this table. Match the link flag or the base name of a link input.
 The runtime archive contains the pinned libuv objects. The driver adds the C and
 GCC runtime inputs. Do not list a component when none of its inputs occurs.
 Read system versions on the machine that links the program. Read the libuv pin
-from `bin/giz`. A signed toolchain must carry this folder and a `NAME.version`
+from `bin/gizlang`. A signed toolchain must carry this folder and a `NAME.version`
 file for each bundled component. Record the version from the bundled source or
 package. Do not use packages on the user's machine for an installed toolchain.
 
