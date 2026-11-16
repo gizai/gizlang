@@ -974,7 +974,7 @@ export function gizlang_system_process_usage(system) { throw new Error("not yet 
 // What a stat of an entry says (fs.c stat_values): its size, when it changed in milliseconds, its kind (0 a file, 1 a
 // directory, 2 a link, 3 another) and its mode.
 function statInfo(info) {
-    const kind = info.isFile() ? 0 : info.isDirectory() ? 1 : info.isSymbolicLink() ? 2 : 3;
+    const kind = info.isFile() ? 0 : info.isDirectory() ? 1 : info.isSymbolicLink() ? 2 : info.isSocket() ? 4 : 3;
     return { size: Number(info.size), modified: Math.trunc(info.mtimeMs), kind, mode: info.mode & MODE_MASK, error: 0 };
 }
 const noInfo = (error) => ({ size: 0, modified: 0, kind: 0, mode: 0, error });

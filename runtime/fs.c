@@ -746,7 +746,11 @@ static void stat_values(const struct stat *info,int64_t out[4]) {
 #else
     out[1]=(int64_t)info->st_mtim.tv_sec*1000+info->st_mtim.tv_nsec/1000000;
 #endif
-    out[2]=S_ISREG(info->st_mode)?0:S_ISDIR(info->st_mode)?1:S_ISLNK(info->st_mode)?2:3;
+    out[2]=S_ISREG(info->st_mode)?0:S_ISDIR(info->st_mode)?1:S_ISLNK(info->st_mode)?2:
+#ifdef S_ISSOCK
+        S_ISSOCK(info->st_mode)?4:
+#endif
+        3;
     out[3]=info->st_mode&GIZLANG_FS_MODE_MASK;
 }
 typedef struct {const char *path;struct stat info;} StatWork;
