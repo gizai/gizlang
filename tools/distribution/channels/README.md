@@ -19,9 +19,9 @@ bin/gizlang tools/distribution/channels/packages.giz catalog.json OUT
 | Path | What |
 | --- | --- |
 | `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.giz`). |
-| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `giz`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
-| `docker/Dockerfile` | The OCI build context `giz`, one for both architectures, published as `ghcr.io/gizai/giz`. |
-| `action/action.yml` | The GitHub Action `gizai/setup-giz@v0`. It runs `/install` and caches `~/.giz` for a fixed version. |
+| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `gizlang`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
+| `docker/Dockerfile` | The OCI build context `gizlang`, one for both architectures, published as `ghcr.io/gizai/gizlang`. |
+| `action/action.yml` | The GitHub Action `gizai/setup-giz@v0`. It runs `/install`, puts `gizlang` on PATH and caches `~/.giz` for a fixed version. |
 
 ## Where each channel lives
 
@@ -29,9 +29,9 @@ The source repository is `github.com/gizai/gizlang` (Apache-2.0; `desk/` is AGPL
 
 | Channel | Home |
 | --- | --- |
-| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `bin/gizlang tools/cli/npm/commands.giz` writes its list of toolchain commands. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain. |
-| Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/giz` |
-| OCI image | `ghcr.io/gizai/giz`, built from the generated `docker/` context |
+| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `bin/gizlang tools/cli/npm/commands.giz` writes its list of toolchain commands. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/gizlang`. Every other channel installs the toolchain alone: its command is `gizlang`. |
+| Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/gizlang` |
+| OCI image | `ghcr.io/gizai/gizlang`, built from the generated `docker/` context |
 | GitHub Action | `github.com/gizai/setup-giz`: `uses: gizai/setup-giz@v0` |
 
 `packages.giz` writes all of them from a catalog; publishing copies each part to its home.
