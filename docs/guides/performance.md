@@ -95,7 +95,7 @@ What a run records:
   and send-buffer limits), and when the peer acknowledged the bytes a write sent: a write ends when the kernel has the
   bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
 - **GPU.** Each kernel, graph replay and copy of `gizhw/gpu`, timed on the GPU between two events that are read back
-  without a sync, so the program runs as fast as without; their CPU submit, their mapping onto the CPU's clock with its
+  without a sync between launches; their CPU submit, their mapping onto the CPU's clock with its
   error, the device memory, each device buffer with the stack that asked for it and when it was dropped, each time the
   CPU waited for the GPU, and the work a launch declares (`Gpu.work`: its operations and bytes moved), which gives each
   kernel's TOP/s and GB/s to set beside the device's peaks (attention and matrix products declare theirs). A graph
@@ -146,6 +146,11 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 
 `resource S gpu --kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
 recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
+HIP and CUDA report resident workgroups per compute unit and the device's unit count in each kept kernel's usage.
+LLM GEMV and GEMM launches declare useful operations and minimum input/output bytes. Their `rates` show useful
+TOP/s and minimum GB/s, not measured DRAM bandwidth: caches, tiled rereads and split sums change physical traffic.
+Graph recordings keep the sum of their launches' declared work. Replay rates use two timing events for a whole
+graph, so individual event pairs do not perturb each small kernel. Compare these with a separate kernel profile.
 Its `staticCode` counts the instructions, global and shared memory operations, and workgroup barriers in all kept
 code, including the prologue and epilogue that a loop-only comparison misses. These are static counts, not executed
 instruction counters: branches, unrolling and loop trip counts change how many run. A kernel comparison's `whole`
