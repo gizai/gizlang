@@ -54,7 +54,10 @@ successive program images across `exec`. CPU totals cover each image separately;
 `--limit-bytes N` stops a process's recording at N bytes (1 GiB by default), and says
 so. Each new session first removes the sessions that ended 7 days ago and ends the recording of older running ones;
 `gc --days N` does it now. While `run` runs, each finished run prints a progress line to standard error
-(`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`); standard output holds the envelope alone.
+(`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`). When both standard input and output are
+terminals, a foreground `run` keeps them for the program, so a TUI stays interactive; its errors go to `output.log`
+and the envelope follows its exit. Piped and detached runs log both outputs and print only the envelope. To record
+an interactive program, run `giz profile run -- giz desk --terminal` directly in the terminal without a pipe or redirect.
 
 A host without `giz` records too: start the program there with `GIZLANG_PROFILE=DIR/profile.%p` (and
 `GIZLANG_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
