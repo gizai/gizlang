@@ -14,7 +14,8 @@ C or C++ file, and the `giz` command makes the module, compiles the code and lin
 | A C program of its own | [Build it with `giz cc`](#build-a-c-program) |
 
 `giz run`, `giz check`, `giz test` and `giz build` all work with C and C++ files. clang must be installed when you
-build from a source checkout; an installed toolchain has its own clang.
+build from a source checkout. A Linux or Windows toolchain has its own clang; macOS uses Apple's Command Line Tools
+(`xcode-select --install`).
 
 ## Import a C file
 

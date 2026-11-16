@@ -35,7 +35,8 @@ giz live app.ts
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
-The toolchain runs on Linux x86-64 with glibc 2.35 or later, including WSL 2. See
+The published toolchain runs on Linux x86-64 with glibc 2.27 or later, Windows x64 and Intel macOS 11 or later.
+macOS needs Apple's Command Line Tools (`xcode-select --install`). See
 [installation and platform requirements](docs/quickstart.md) before installing.
 
 ## Choose a path
