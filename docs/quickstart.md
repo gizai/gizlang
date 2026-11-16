@@ -21,7 +21,7 @@ The npm package is the `giz` command line of giz.ai and GizStack. It holds no to
   is about 45 MB to download and 245 MB installed. It checks the SHA-256 and the release signature (Ed25519) first.
 - The first build of native code downloads the compiler and libraries once (about 125 MB, 670 MB unpacked). The first
   Python program downloads CPython (about 56 MB unpacked).
-- Later commands start at once. Scripts and editors can run `~/.giz/bin/gizlang` directly, as the VS Code extension does. No administrator account and no other build tools are necessary.
+- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/gizlang`, as the VS Code extension does. No administrator account and no other build tools are necessary.
 
 Two things go wrong with the Node.js of a Linux distribution (`apt install nodejs npm`):
 
@@ -31,7 +31,7 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script gives the same toolchain (the `giz` and `gizdb` commands of Gizlang, without the
+Without Node.js, the install script gives the same toolchain (the `gizlang` and `gizdb` commands, without the
 giz.ai commands of the npm package): `curl -fsSL https://gizstack.com/install | sh`.
 
 To run one command without an install: `npx @gizai/cli run main.giz`.

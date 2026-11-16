@@ -4,7 +4,7 @@
 
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
-import { GROUPS, LAUNCHER, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
+import { GROUPS, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -1132,8 +1132,8 @@ async function uninstall(options) {
   const after = `\nTo remove @gizai/cli itself, run: ${installSource().remove ?? 'npm uninstall -g @gizai/cli'}`
   const removed = []
   if (existsSync(root)) {
-    if (!existsSync(path.join(root, 'bin', LAUNCHER + (process.platform === 'win32' ? '.exe' : '')))) {
-      throw new CliError(`${root} does not hold the Gizlang toolchain (no bin/giz); nothing was removed.`)
+    if (!existsSync(path.join(root, 'bin', process.platform === 'win32' ? 'gizlang.exe' : 'gizlang'))) {
+      throw new CliError(`${root} does not hold the Gizlang toolchain (no bin/gizlang); nothing was removed.`)
     }
     if (options.yes !== true) {
       if (!process.stdin.isTTY) throw new CliError(`Removing ${root} needs a confirmation.`, 'Run: giz uninstall --yes')
