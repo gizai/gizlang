@@ -2844,6 +2844,43 @@ int64_t gizlang_system_terminal_restore(int32_t *status, Gizlang_Context *contex
     Terminal mode; memcpy(&mode, (const void *)(uintptr_t)address, sizeof mode);
     return terminal_set((int)fd, &mode);
 }
+/* Descriptor 2 writes into the file at PATH (made or emptied) until a call with an empty PATH gives it back the
+ * descriptor it had: a whole-screen program keeps what the runtime and its libraries write there off its screen. One
+ * at a time: a second PATH while one holds it is UV_EBUSY. */
+static int errors_kept = -1;
+#if defined(_WIN32)
+#define errors_dup _dup
+#define errors_dup2 _dup2
+#define errors_close _close
+#else
+#define errors_dup dup
+#define errors_dup2 dup2
+#define errors_close close
+#endif
+int64_t gizlang_system_errors_to(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    char path[4096]; if (!gizlang_cstring(path, sizeof path, address, length)) return UV_EINVAL;
+    fflush(stderr);
+    if (path[0] == 0) {
+        if (errors_kept < 0) return 0;
+        int error = errors_dup2(errors_kept, 2) < 0 ? uv_translate_sys_error(errno) : 0;
+        errors_close(errors_kept); errors_kept = -1; return error;
+    }
+    if (errors_kept >= 0) return UV_EBUSY;
+#if defined(_WIN32)
+    int file = _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+#endif
+    if (file < 0) return uv_translate_sys_error(errno);
+    errors_kept = errors_dup(2);
+    if (errors_kept < 0 || errors_dup2(file, 2) < 0) {
+        int error = uv_translate_sys_error(errno); errors_close(file);
+        if (errors_kept >= 0) { errors_close(errors_kept); errors_kept = -1; }
+        return error;
+    }
+    errors_close(file); return 0;
+}
 /* Raw mode as libuv sets it (UV_TTY_MODE_RAW): no echo, no lines, no signals, no input translation; output cooked. */
 int64_t gizlang_system_terminal_raw(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
