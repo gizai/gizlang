@@ -40,7 +40,7 @@ bin/gizlang tools/conformance/conformance.giz wasm run --jobs 8                 
 | --- | --- |
 | `--engine` | What runs a case. `gizlang` is `bin/gizlang run --fast FILE`: the case compiles alone against the prebuilt SDK, which the first run builds before any case is timed. `node` is the reference. `check` is the compiler that only compiles. Any other value is a command, and the file is added at its end. TypeScript always uses `check`. | SQL: `gizdb:BINARY` (a new server and data folder for each database) or `pg:HOST:PORT:USER` (a new database on that server); `regress` names the reference PostgreSQL 16 after a space. |
 | `--filter TEXT` | Run the cases whose path contains TEXT (npm: package names; sql regress: any of comma-separated TEXTs, and a TEXT that names a file of `sql/` outside the schedule, such as `numeric_big`, runs that file too). `--limit N` runs the first N. |
-| `--shard I/N` | Run only the cases at positions I, I+N, … of the sorted list (test262; `giz farm` sets GIZLANG_SHARD). `test262 merge --from DIR` merges the result files of shards that farm fetched with `--collect DIR --fetch cache/results`. |
+| `--shard I/N` | Run only the cases at positions I, I+N, … of the sorted list (test262). `test262 merge --from DIR` merges the result files of the shards (`DIR/shard-I/results/`). |
 | `--jobs N`, `--timeout S` | Cases at once (4), and the time for each case (30 s; Node suite 120 s; npm 1,500 s). |
 | `--cache DIR` | The data folder. Default `~/.cache/conformance`, on a local disk: an install writes thousands of small files, and on NFS (`~/data`) one package took minutes. |
 | `--compiler`, `--cli`, `--node`, `--host`, `--packages`, `--candidates`, `--report` | Paths. See the header of `conformance.giz`. |
@@ -137,13 +137,14 @@ run exposed three VM defects: CommonJS export getters were not invoked, dynamic 
 the Node scandir binding returned OS order rather than sorted names. Their owners now use JavaScript property access,
 specifier string conversion with Promise rejection, and sorted directory entries. The package tests stay unchanged.
 
-## Sweeps on the run hosts
+## Sweeps in shards
 
-test262 is fetched into the data store as `tools/conformance/data/test262-2e0a567.tar.xz` (pinned commit, `test/` and `harness/`; `tests/data.lock`). A sweep ships that archive and a prebuilt engine to the run hosts and merges the shards:
+test262 is fetched into the data store as `tools/conformance/data/test262-2e0a567.tar.xz` (pinned commit, `test/` and `harness/`; `tests/data.lock`). A sweep runs N shards at once, each with a cache of its own, and merges them:
 
 ```sh
-bin/gizlang farm --shards 12 --unpack tools/conformance/data/test262-2e0a567.tar.xz --collect OUT --fetch cache/results \
-    tools/conformance/conformance.giz test262 run --engine ENGINE --cache cache
+for i in 0 1 2 3; do
+    bin/gizlang tools/conformance/conformance.giz test262 run --engine ENGINE --shard $i/4 --cache OUT/shard-$i &
+done; wait
 bin/gizlang tools/conformance/conformance.giz test262 merge --from OUT --engine ENGINE --report REPORT.md
 ```
 
