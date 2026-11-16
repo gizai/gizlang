@@ -835,19 +835,21 @@ static int test_jobs(char *dir,size_t room) {
     memcpy(dir,text,(size_t)(colon-text));dir[colon-text]=0;
     long n=strtol(colon+1,NULL,10);return n>0&&n<4096?(int)n:0;
 }
-/* A token of DIR's N (test_jobs) for WORKER: a free one, else the wait for its own. The descriptor gives it back. */
-static int take_job(const char *dir,int n,int64_t worker) {
+/* A free token of DIR's N (test_jobs) for a worker past the first, as make's jobserver: the first worker runs on the
+ * token of the lane that runs this file. It polls, and gives up (-1) once no test is left (*NEXT reached PICKED), so a
+ * wait never holds up a process that an outer run waits for. The descriptor gives it back. */
+static int spare_job(const char *dir,int n,int64_t worker,_Atomic int32_t *next,int32_t picked) {
     char path[4200];
-    for(int k=0;k<n;k++){
-        snprintf(path,sizeof path,"%s/job-%d",dir,(int)((worker+k)%n));
-        int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
-        if(flock(fd,LOCK_EX|LOCK_NB)==0)return fd;
-        close(fd);
+    while(atomic_load(next)<picked){
+        for(int k=0;k<n;k++){
+            snprintf(path,sizeof path,"%s/job-%d",dir,(int)((worker+k)%n));
+            int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
+            if(flock(fd,LOCK_EX|LOCK_NB)==0)return fd;
+            close(fd);
+        }
+        struct timespec pause={0,20000000};nanosleep(&pause,NULL);
     }
-    snprintf(path,sizeof path,"%s/job-%d",dir,(int)(worker%n));
-    int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
-    while(flock(fd,LOCK_EX)!=0&&errno==EINTR){}
-    return fd;
+    return -1;
 }
 #endif
 /* argv[1], when given, selects tests by position ('1' runs one). The
@@ -892,10 +894,13 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
             close(pipes[w][0]);FILE *out=fdopen(pipes[w][1],"w");FILE *scratch=tmpfile();
             if(!out||!scratch)_exit(2);
             int failures=0;
-            for(int32_t k=atomic_fetch_add(next,1);k<picked;k=atomic_fetch_add(next,1)){
-                const int job=tokens>0?take_job(jobs,tokens,w):-1;
-                failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);
+            for(;;){
+                const int job=tokens>0&&w>0?spare_job(jobs,tokens,w,next,picked):-1;
+                if(tokens>0&&w>0&&job<0)break;
+                const int32_t k=atomic_fetch_add(next,1);
+                if(k<picked){failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);}
                 if(job>=0)close(job);
+                if(k>=picked)break;
             }
             fclose(out);_exit(failures?1:0);
         }
