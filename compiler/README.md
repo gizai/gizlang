@@ -3,8 +3,8 @@
 The Gizlang compiler (`compiler/` and `compiler/driver/`): lexes, parses, type-checks, verifies ownership and effects, and lowers `.giz` programs and packages to LLVM IR.
 
 ```sh
-bin/giz bootstrap
-bin/giz check FILE.giz
+bin/gizlang bootstrap
+bin/gizlang check FILE.giz
 ```
 
 ## Layout
@@ -21,7 +21,7 @@ bin/giz check FILE.giz
 
 - **Zero external dependencies**: `compiler` imports no other package (`depends:` is empty in [structure/packages](../structure/packages)). Its SDK modules are bundled alongside the binary (`compiler/sdk.pin`).
 - **Workspace allocation**: The core compiler operates over a flat arena workspace (`compiler/layout.giz`) with explicit memory limits.
-- **Bootstrap fixed point**: Any change to `compiler/` must reach a two-stage LLVM IR fixed point via `bin/giz bootstrap`.
+- **Bootstrap fixed point**: Any change to `compiler/` must reach a two-stage LLVM IR fixed point via `bin/gizlang bootstrap`.
 
 ## Documentation
 

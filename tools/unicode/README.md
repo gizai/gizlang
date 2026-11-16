@@ -57,10 +57,10 @@ Implementation:
 2. Run these commands outside the repository:
 
    ```sh
-   bin/giz build tools/unicode/generate.giz -o generate
+   bin/gizlang build tools/unicode/generate.giz -o generate
    cp sdk/core/unicode.giz current.giz
    ./generate ucd current.giz unicode.giz
-   bin/giz build tools/unicode/conformance.giz -o conformance
+   bin/gizlang build tools/unicode/conformance.giz -o conformance
    ./conformance ucd
    ```
 
@@ -85,4 +85,4 @@ Implementation:
 `tests/sdk/unicode/unicode.giz` is the regression test in the repository.
 `tests/sdk/unicode/emoji/` checks every fully qualified entry in the official
 `emoji-test.txt` from https://www.unicode.org/Public/17.0.0/emoji/.
-Run `bin/giz test sdk/unicode`. Keep the file unchanged as a test fixture.
+Run `bin/gizlang test sdk/unicode`. Keep the file unchanged as a test fixture.

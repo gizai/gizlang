@@ -336,8 +336,8 @@ node b/bench.mjs once ~/b                                 # checksums
 The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
 
 ```sh
-bin/giz build bench/compiler/js/b/bench.giz -o /tmp/js-bench
-bin/giz build bench/compiler/js/b/run.giz -o /tmp/js-run
+bin/gizlang build bench/compiler/js/b/bench.giz -o /tmp/js-bench
+bin/gizlang build bench/compiler/js/b/run.giz -o /tmp/js-run
 /tmp/js-bench check                                       # the fallback paths
 ```
 

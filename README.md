@@ -80,9 +80,9 @@ Read [the contributor guide](CONTRIBUTING.md#build-and-test) for prerequisites, 
 The shortest source checkout loop is:
 
 ```sh
-bin/giz bootstrap
-bin/giz test tests/docs/run.giz
-bin/giz structure
+bin/gizlang bootstrap
+bin/gizlang test tests/docs/run.giz
+bin/gizlang structure
 ```
 
 The repository's [documentation contract](docs/DOCUMENTATION.md) defines one owner for every fact. Keep user tasks in

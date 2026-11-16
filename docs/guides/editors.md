@@ -69,7 +69,7 @@ An editor that speaks the [Language Server Protocol](https://microsoft.github.io
 [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) starts `giz debug --dap` as its debug
 adapter and launches a `.giz` file as its `program`.
 
-In a Gizlang checkout, start `/absolute/path/to/gizlang/bin/giz` instead of `giz`, with `GIZLANG_BUILD` set to the
+In a Gizlang checkout, start `/absolute/path/to/gizlang/bin/gizlang` instead of `giz`, with `GIZLANG_BUILD` set to the
 checkout's build folder in the editor's environment.
 
 ## What the editor shows

@@ -4,7 +4,7 @@ Edit-to-live time of `giz live` (`run.giz`). This README owns these results.
 
 ## Generation lifetime and memory
 
-`bin/giz run --fast bench/compiler/live/lifetimes.giz native 256 REPORT` publishes 257 generations while a request
+`bin/gizlang run --fast bench/compiler/live/lifetimes.giz native 256 REPORT` publishes 257 generations while a request
 checks one table across task yields, joins, an OS thread and a parallel section. A call of generation 1 stays held
 until halfway through the edits. The `jit` argument runs the same program on the LLVM engine. Each observed generation
 reports process RSS. The optional report preserves the publication and reclamation log. Correct values and safe
@@ -32,13 +32,13 @@ the same 256-edit gate failed with 38,791,821 bytes of warm RSS growth, even wit
 
 ## The real Todo app
 
-`bin/giz bench/compiler/live/todo.giz 3` starts `bin/giz live examples/apps/todo/app.ts` with an in-memory database and a
+`bin/gizlang bench/compiler/live/todo.giz 3` starts `bin/gizlang live examples/apps/todo/app.ts` with an in-memory database and a
 free port, edits the real `examples/apps/todo/pages/index.ghtml`, waits for the first HTTP response containing each new
 heading, and restores the original bytes. Run it alone: another Todo host would compile these same edits too. The
 benchmark refuses a concurrent edit of the page. It waits for background optimization between samples, outside the
 timed save-to-response span. The reported startup includes optimization and is not time to the first listening socket.
 
-Record with `bin/giz profile run --repeat 3 -- bin/giz bench/compiler/live/todo.giz 1`. Use `explain` and `query` with
+Record with `bin/gizlang profile run --repeat 3 -- bin/gizlang bench/compiler/live/todo.giz 1`. Use `explain` and `query` with
 `--target 'span:live generation'` or `--target 'span:live compiler input'`. The benchmark's `todo save to response`
 span measures the observer; its sleep samples are HTTP polling, not a sleep in the compiler. An optional second
 argument selects a built CLI for an alternating A/B without changing the checkout. It also selects that CLI's GHTML
@@ -77,7 +77,7 @@ A separate browser check kept the Todo tab open and observed its heading with `M
 save reached HTTP in 828 ms and the browser in 834 ms; restoring the source restored the open page too. Its preparation
 phase was 399 ms on the shared host, so this is evidence of automatic browser propagation, not an idle-host median.
 
-Separately, `bin/giz profile run --repeat 3 --until listening -- env DATABASE_URL=:memory: PORT=0 bin/giz live
+Separately, `bin/gizlang profile run --repeat 3 --until listening -- env DATABASE_URL=:memory: PORT=0 bin/gizlang live
 examples/apps/todo/app.ts` measured time to the first listening socket: 2920, 1328 and 1320 ms. These are `readyNs`, not the
 session's wall time, which includes the recorder's shutdown. Warm startup was about 1.32 s; a missing toolchain or
 library cache is a separate build cost.
@@ -109,7 +109,7 @@ Measurements:
 
 | Date and condition | Result | Finding |
 | --- | --- | --- |
-| After the token-compare speedup, 100k lines | The compiler 0.36 s for a one-body edit (a check 0.18 s). The link of the 66 unit objects of the generation 0.17 s, the same in process (an ORC JITLink prototype) as with `clang -shared`. `bin/giz` now links with lld when it is installed: 0.075 s. | In-process O2 code generation is slower than `clang -O0`. 50 ms needs an incremental front end, and generations that link only their changed units into the running process. That needs cross-unit calls through a table for each generation, not direct calls. Today, direct calls keep a call in one generation. |
+| After the token-compare speedup, 100k lines | The compiler 0.36 s for a one-body edit (a check 0.18 s). The link of the 66 unit objects of the generation 0.17 s, the same in process (an ORC JITLink prototype) as with `clang -shared`. `bin/gizlang` now links with lld when it is installed: 0.075 s. | In-process O2 code generation is slower than `clang -O0`. 50 ms needs an incremental front end, and generations that link only their changed units into the running process. That needs cross-unit calls through a table for each generation, not direct calls. Today, direct calls keep a call in one generation. |
 | 2026-10-09, 100k lines | 0.41-0.44 s for each generation (was 0.52 s): the compiler 0.22 s, link 0.07 s, split 0.04 s | ThinLTO restored the inlining that the parallel build in parts had lost (-33% instructions), with ASCII paths in the lexer. Parse, check and emit are each approximately one third of the compiler, all over the whole program. The step that stays is the incremental front end. |
 | 2026-10-11, end to end (`bench/compiler/live/run.giz`: from the write of the file to the publication of the generation by the running host, 100k lines, one body edited, its caller a function of 12,500 lines) | p50 6.6 s, of which emit was 5.7 s | A live generation found the `@was` names of each function by a scan of every declaration, three times for each function. Found one time for each generation, the p50 is 1.23 s: emit 0.35 s, tests 0.02 s, link 0.5 s, and approximately 0.35 s of snapshot, change detection and publication. The host now logs the emit, test and link times of each generation. |
 | Same | p50 0.95 s | The host found the cell of each function by a walk of a list of all of them (0.3 s for each generation). A hash table replaced it. |
@@ -120,5 +120,5 @@ Measurements:
 | 2026-10-11, 100k lines, load 9-10 | IR 10 MB to 2.9 MB, split 70 to 13 ms, p50 605 to 436 ms (emit 210-240 ms, link 170-240 ms) | A body edit still emitted, split and hashed 10 MB: the live link registered every function (6.3 MB), and the cell, key and frame names of every function (4.9 MB). A body edit changes none of them. Now each unit holds the names and cells of its functions and links them itself (`gizlang_live_link_N`, which base calls). Thus a compiled unit emits none of it. Up to 256 units (was 64) make the one compiled unit approximately 50 functions. What stays of the link is lld, which writes all 28 MB of the generation (approximately 110 ms), and the compile of the changed unit. To load only the changed unit into the running host is the step after the resident front end. |
 | Profiled again (callgrind, the body edit) | Front end 79% of the compile (parse 26%, check 27%, lex 15%), `prepareUnits` 8%, emit the rest | The resident front end cannot append a new body to the kept arena. Unit keys, meaning hashes, `@was` lookups and diagnostics read a declaration as one contiguous token range of one source buffer. First it needs declarations addressed by their own token ranges. That is the larger change. |
 | 2026-10-11, the size of an app (`bench/compiler/live/run.giz 100`, 800 lines, load 3.8) | Emit 6 ms of a 69-74 ms edit, link 34-40 ms, of which the driver of clang alone is 15 ms | At this size the front end is not the cost. A link with the command that the driver runs (`clang -###`, cached) made the p50 57-67 ms. What stays is lld (10-13 ms), the compile of the unit, the 15 ms quiet wait that keeps one deploy as one generation, and the start of the CLI. |
-| Same, load 12-23, 30 edits each, alternated with the shell | Link p50 39 to 20 ms, edit p50 68 to 53 ms (p25 59 to 50) | The `bin/giz _shared` of one generation ran approximately 63 programs (sha256sum, cut, cat, grep, stat for keys and the cached clang answers), 1-2 ms each and more under load. That step now belongs to the CLI (`tools/cli/units.giz`: split, keys and hashes in process, the link command read one time by `live-build`). |
+| Same, load 12-23, 30 edits each, alternated with the shell | Link p50 39 to 20 ms, edit p50 68 to 53 ms (p25 59 to 50) | The `bin/gizlang _shared` of one generation ran approximately 63 programs (sha256sum, cut, cat, grep, stat for keys and the cached clang answers), 1-2 ms each and more under load. That step now belongs to the CLI (`tools/cli/units.giz`: split, keys and hashes in process, the link command read one time by `live-build`). |
 | 2026-10-22, 100k lines, a build host at load 5-7, 5 edits each | Edit p50: body 1024 to 716 ms, signature 1090 to 902 ms, new function 1100 to 727 ms. Link 464 to 95-108 ms. | A live link fetched each edited unit from the build store (ssh) and sent it back (a cp, because the hard link crossed file systems): 400 ms for units that no other host has. A live build now uses the store only for more than four rounds of the cores (a first generation). In the compiler, three passes were quadratic in the size of the program: one insertion per root in the unit spans, the meaning of each name use resolved again over the 250 modules that declare it, and a scan to the end of the block for each `const x = f()` that compared three spellings per token. What stays is the front end over the whole program (about 0.4 s); the resident front end is the next step. |

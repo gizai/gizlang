@@ -3,11 +3,11 @@ description: "Repository package boundaries, dependency direction, module visibi
 ---
 # Repository Structure and Package Boundaries
 
-The Gizlang monorepo is organized into strictly layered packages defined in `structure/packages` and enforced on every check by `bin/giz structure` ([Tools internals](tools.md)). Every `.giz` and `.ghtml` source file belongs to exactly one package by longest path prefix match.
+The Gizlang monorepo is organized into strictly layered packages defined in `structure/packages` and enforced on every check by `bin/gizlang structure` ([Tools internals](tools.md)). Every `.giz` and `.ghtml` source file belongs to exactly one package by longest path prefix match.
 
 ## Structural Enforcement Rules
 
-`bin/giz structure` verifies eight invariants across the checkout without compiling whole programs:
+`bin/gizlang structure` verifies eight invariants across the checkout without compiling whole programs:
 
 | Rule | Invariant Enforced | Configuration Source |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ The Gizlang monorepo is organized into strictly layered packages defined in `str
 
 ## Packages and Public Interfaces
 
-The table below is generated and verified by `bin/giz structure --doc` from `structure/packages` and `structure/owners`.
+The table below is generated and verified by `bin/gizlang structure --doc` from `structure/packages` and `structure/owners`.
 
 <!-- structure:packages -->
 

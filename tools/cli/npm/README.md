@@ -168,7 +168,7 @@ Generated from the CLI dispatcher and the Giz tool descriptors.
 | app create | app.save | app_save | id, expectedRevision | giz.execute | app.save |
 | app save | app.save | app_save | id, expectedRevision | giz.execute | app.save |
 | app run | app.run | app_run | id, expectedRevision | giz.execute | app.run |
-| app publish | app.publish | app_publish | id, expectedRevision, visibility | giz.write | app.publish |
+| app publish | app.publish | app_publish | id, visibility | giz.write | app.publish |
 | app open | app.open | app_open | id | giz.read | app.open |
 | app delete | app.delete | app_delete | id, expectedRevision | giz.destructive | app.delete |
 | plugin list | plugin.catalog | plugin_catalog | - | giz.read | plugin.catalog |

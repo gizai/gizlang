@@ -16,10 +16,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { lock } from 'proper-lockfile'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 
 const { version: CLI_VERSION } = createRequire(import.meta.url)('../package.json')
 const DEFAULT_URL = 'https://www.giz.ai'
@@ -81,6 +77,7 @@ async function readConfig() {
 
 async function updateConfig(update) {
   await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 })
+  const { lock } = await import('proper-lockfile')
   const release = await lock(configPath, { realpath: false, retries: { retries: 120, minTimeout: 100, maxTimeout: 500 } })
   const temporary = `${configPath}.${randomBytes(8).toString('hex')}`
   try {
@@ -443,14 +440,17 @@ async function invoke(baseUrl, tool, input) {
   return await api(baseUrl, `/api/tools/${encodeURIComponent(tool)}`, input)
 }
 
-function mcpTransport(baseUrl) {
+// The MCP SDK loads only for the commands that use it: a toolchain command starts without it.
+async function mcpTransport(baseUrl) {
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
   return new StreamableHTTPClientTransport(new URL('/api/mcp', baseUrl), {
     fetch: (url, init) => authenticatedFetch(baseUrl, url, init)
   })
 }
 
 async function serveMcp(baseUrl) {
-  const remote = mcpTransport(baseUrl)
+  const remote = await mcpTransport(baseUrl)
+  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
   const stdio = new StdioServerTransport()
   try {
     await remote.start()
@@ -875,9 +875,10 @@ async function runCommand(baseUrl, positionals, options) {
     return
   }
   if (command === 'mcp' && subcommand === 'check') {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
     const client = new Client({ name: 'giz-cli', version: CLI_VERSION })
     try {
-      await client.connect(mcpTransport(baseUrl))
+      await client.connect(await mcpTransport(baseUrl))
       const { tools } = await client.listTools()
       if (!tools.length) throw new CliError('Giz MCP returned zero tools.', 'Check your Giz connection and scopes.')
       return { kind: 'result', value: { server: client.getServerVersion(), tools: tools.map((tool) => tool.name) } }
@@ -1157,7 +1158,7 @@ async function main() {
   const [first, second] = positionals
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
-    await runToolchain('giz', process.argv.slice(2))
+    await runToolchain('gizlang', process.argv.slice(2))
     return
   }
   if (positionals[0] === '__update-check') {

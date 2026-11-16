@@ -8,7 +8,7 @@ Gizlang provides a vertically integrated native software stack where language se
 ## Architectural Principles
 
 1. **Single Source of Truth (`Shape`, `Policy`, `Operation`)**: A record definition in `gizmodel` simultaneously defines SQL table schemas, binary wire codecs, form validators, access control policies, and strongly typed agent tool signatures.
-2. **One Owner, One Copy**: Every cross-cutting concept has exactly one canonical implementation module enforced by `bin/giz structure` against `structure/concepts`. Higher layers extend or compose the owner module rather than introducing parallel abstractions.
+2. **One Owner, One Copy**: Every cross-cutting concept has exactly one canonical implementation module enforced by `bin/gizlang structure` against `structure/concepts`. Higher layers extend or compose the owner module rather than introducing parallel abstractions.
 3. **Zero-Copy Native Execution**: Programs compile via LLVM to native machine code (`x86-64` with runtime dispatch for `v2`/`v3`/`v4` SIMD levels, `aarch64`, `riscv64`, and freestanding bare-metal targets) linked against a deterministic C/Gizlang runtime.
 4. **End-to-End Reactivity**: Committed transactions in [GizDB](database.md) and revision updates in [GizFS](storage.md) publish directly to the change feed, streaming incremental DOM patches over [GizWeb](web.md) live views without polling.
 
@@ -26,7 +26,7 @@ Gizlang provides a vertically integrated native software stack where language se
 
 ## Shared Platform Concepts
 
-The table below is generated and verified by `bin/giz structure --doc` from `structure/concepts`. Defining any reserved type or calling any reserved constructor outside its owner file fails the structural check.
+The table below is generated and verified by `bin/gizlang structure --doc` from `structure/concepts`. Defining any reserved type or calling any reserved constructor outside its owner file fails the structural check.
 
 <!-- structure:concepts -->
 

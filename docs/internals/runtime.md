@@ -7,12 +7,12 @@ description: "How the runtime works: the platform layer that every program links
 the runtime and libuv on the Gizlang C library (`runtime/libc`, its headers and its `libc.o`, which the compiler builds
 for the CPU) and links them into the program, with no system C library and no loader (tools/cli/build.giz
 staticRuntime). The CLI is one too: the bootstrap links a first CLI on the system C library, which then links
-its own IR so (bin/giz `self_link`). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`,
+its own IR so (bin/gizlang `self_link`). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`,
 `libc.o`, `libc.exports` and `include/`. The C library is exported to the shared objects the program loads
 (`libc.so.6` and its kin are the program), and a library a program declares loads at its first call. On macOS a
 program an installed toolchain builds loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its
 versions folder, and a fast (-O0) source build loads the build folder's; `GIZLANG_RUNTIME_STATIC=1` links the archive.
-`bin/giz` builds the archive for the bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
+`bin/gizlang` builds the archive for the bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
 
 The runtime owns no language semantics. The compiler checks types, effects and borrows. The
 runtime gives storage, handles and I/O through a narrow `gizlang_*` C ABI.
@@ -339,7 +339,7 @@ reports them on stderr and exits with status 70. Thus each test run is also a le
 ## Windows
 
 `x86_64-pc-windows-gnu` (Windows 10 1709+ x64, UCRT) builds with llvm-mingw:
-`bin/giz tools/native/payload.giz build x86_64-pc-windows-gnu ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
+`bin/gizlang tools/native/payload.giz build x86_64-pc-windows-gnu ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
 `libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, `target.o` and the libraries from pinned
 archives, and the payload of a Windows toolchain release (the Linux one comes from the same tool).
 The DLL holds the runtime, libuv and winpthreads, and imports only Windows' own DLLs (the tool refuses

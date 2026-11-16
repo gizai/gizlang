@@ -12,12 +12,12 @@ arenas that the run's end drops, so it needs no collector.
 ## 1. Run
 
 ```sh
-bin/giz FILE.py ARG...                                # a Python program: run builds the VM and runs it
-bin/giz FILE.js|FILE.ts ARG...                        # a JavaScript or TypeScript program, the same way
-bin/giz build FILE.js -o app                          # the VM with the script's project, see below
-bin/giz build --fast vm/package.json -o /tmp/gizvm    # a fast build of the VM
+bin/gizlang FILE.py ARG...                                # a Python program: run builds the VM and runs it
+bin/gizlang FILE.js|FILE.ts ARG...                        # a JavaScript or TypeScript program, the same way
+bin/gizlang build FILE.js -o app                          # the VM with the script's project, see below
+bin/gizlang build --fast vm/package.json -o /tmp/gizvm    # a fast build of the VM
 /tmp/gizvm FILE.js|FILE.py ARG...
-bin/giz test vm                                       # tests/vm/run.giz
+bin/gizlang test vm                                       # tests/vm/run.giz
 ```
 
 Flags go before the file:
@@ -224,7 +224,7 @@ start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `h
 
 ## 5. Performance
 
-`bench/vm` holds the programs; `bin/giz bench/vm/run.giz` runs every one of them and checks that the VM prints what the
+`bench/vm` holds the programs; `bin/gizlang bench/vm/run.giz` runs every one of them and checks that the VM prints what the
 reference prints. The table is a release build on a build host's bench CPUs (2026-10-24), each program
 as a whole process, best of 3 (the empty programs best of 5), the VM and the reference alternately (Bun 1.3.11, PyPy
 7.3.20). Ratio = reference time / VM time (above 1: the VM is faster).

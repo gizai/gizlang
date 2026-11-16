@@ -60,10 +60,10 @@ Learning covers every platform area through its paths, the examples and complete
 ## Updating a page
 
 1. Find the subject owner in the table above.
-2. Update the owner and its source-backed example or test. A snippet is complete only when `bin/giz test docs` can check or run it; examples that need hardware, model downloads or an external service name that prerequisite on their page.
+2. Update the owner and its source-backed example or test. A snippet is complete only when `bin/gizlang test docs` can check or run it; examples that need hardware, model downloads or an external service name that prerequisite on their page.
 3. Update supporting pages only with navigation and the smallest context needed.
 4. Update `learning.md` if the learning order or a lab changed, and `examples/README.md` if an example changed.
-5. Run `bin/giz test docs` and the tests named by the changed source area.
+5. Run `bin/gizlang test docs` and the tests named by the changed source area.
 
 The repository's source and tests are the authority for current behavior. A benchmark belongs in Operations only when its
 corpus, command, machine, date, numerator, denominator and failures are recorded.

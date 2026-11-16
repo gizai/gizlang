@@ -1,16 +1,28 @@
 ---
-description: "How the toolchain is built and run: bin/giz, the command line and its caches."
+description: "How the toolchain is built and run: bin/gizlang, the command line and its caches."
 ---
 # Tools
 
-This page is for maintainers of the toolchain. It says how `bin/giz` builds the toolchain and how the command line,
+This page is for maintainers of the toolchain. It says how `bin/gizlang` builds the toolchain and how the command line,
 the formatter, the language server and the debugger work inside. The [command-line guide](../guides/command-line.md)
 and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) guides say how to use them.
 
-All tools are Gizlang programs in `tools/`. `bin/giz` builds the toolchain (the compiler and the C runtime), then runs
+All tools are Gizlang programs in `tools/`. `bin/gizlang` builds the toolchain (the compiler and the C runtime), then runs
 the Gizlang command line, `tools/cli/main.giz`, for every command.
 
-A step of `bin/giz` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
+Two commands, one name each:
+
+| Command | Program | Has |
+| --- | --- | --- |
+| `giz` | `@gizai/cli` (`tools/cli/npm`, Node.js); `bin/giz` in a checkout | giz.ai's commands (`auth`, `chat`, `generate`, …), and every other command through `gizlang` |
+| `gizlang` | the toolchain: `bin/gizlang` in a checkout; installed, its launcher is `~/.giz/bin/giz` | the Gizlang commands only |
+
+`giz help` lists both. `giz` hands a command to `gizlang` with `GIZ_COMMAND=giz`, so the toolchain's help and messages
+name `giz`; run alone, they name `gizlang`. Installed, `giz` installs the toolchain on its first Gizlang command. In a
+checkout, `bin/giz` sets `GIZ_TOOLCHAIN` to its `bin/gizlang` and installs nothing but the package's locked dependencies
+once. Scripts, services and build hosts run `bin/gizlang` themselves: they need no Node.js.
+
+A step of `bin/gizlang` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
 one) shows from its first moment: on a terminal a line that redraws in the form of `gizlang/progress`, which leaves
 `✓ built the compiler in 34 s`; in a log (a pipe, `TERM=dumb`, `GIZLANG_PROGRESS=plain`) one line for the compiler and
 for a wait.
@@ -69,8 +81,8 @@ can be regenerated after a crash. User data retains durable publication by defau
 
 | Piece | Source checkout | Installed release (`~/.giz/versions/ID`) |
 | --- | --- | --- |
-| Entry | `bin/giz`, a POSIX shell script | `bin/giz`, the launcher of the active version (`~/.giz/active-toolchain`) |
-| Compiler | `build/gizlang`, made by `bin/giz bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` |
+| Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang`, the launcher of the active version (`~/.giz/active-toolchain`) |
+| Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` |
 | Command line | `tools/cli/main.giz`, built once for each compiler | the same program, built |
 | Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
 | Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
@@ -79,7 +91,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, the VS Code extension) |
 | Integrity | git | `release.json`: each file with its size and SHA-256, signed |
 
-`bin/giz` stores what it builds in `$GIZLANG_CACHE` (default `~/.cache/gizlang`), which every checkout on the machine
+`bin/gizlang` stores what it builds in `$GIZLANG_CACHE` (default `~/.cache/gizlang`), which every checkout on the machine
 shares:
 
 - `compilers/KEY`: a bootstrapped compiler, keyed by the compiler sources, `runtime/glibc235.c` and the clang version.
@@ -377,7 +389,7 @@ adapter is `giz debug --dap`, and the place of a `.ghtml` position comes from th
 
 ### Test
 
-Build the server before you run `bin/giz test tools/lsp`. The test starts that binary and
+Build the server before you run `bin/gizlang test tools/lsp`. The test starts that binary and
 drives a complete framed session through pipes. The test and the launcher inherit `GIZLANG_BUILD`.
 
 ## Debugger
@@ -439,7 +451,7 @@ Run the adapter through the script command, with the normal source-launcher envi
 private request file:
 
 ```sh
-GIZLANG_BUILD=/absolute/private/build bin/giz tools/distribution/build.giz /absolute/private/request.json
+GIZLANG_BUILD=/absolute/private/build bin/gizlang tools/distribution/build.giz /absolute/private/request.json
 ```
 
 The request uses the release metadata object of `tools/distribution/release.giz`. There is no
@@ -502,7 +514,7 @@ unsigned canonical `Release.metadata` to `metadataOutput`.
 After the signed envelope exists, the same private script accepts `operation:"installer"`:
 
 ```sh
-GIZLANG_BUILD=/absolute/private/build bin/giz tools/distribution/build.giz /absolute/private/installer-request.json
+GIZLANG_BUILD=/absolute/private/build bin/gizlang tools/distribution/build.giz /absolute/private/installer-request.json
 ```
 
 ```json

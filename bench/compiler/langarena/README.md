@@ -4,7 +4,7 @@ The 50 tests of [kostya/LangArena](https://github.com/kostya/LangArena) in Gizla
 each group. They are checked against the `run.js` and `test.js` of the suite (the checksum of each entry).
 
 ```sh
-bin/giz build bench/compiler/langarena/package.json -o /tmp/langarena
+bin/gizlang build bench/compiler/langarena/package.json -o /tmp/langarena
 cd LangArena && /tmp/langarena test.js            # all tests, small inputs
 taskset -c 2 /tmp/langarena run.js compress::     # a filter: a lowercase substring of names
 ```

@@ -58,4 +58,4 @@ Each lab is a complete walkthrough that you can run.
 - [Data safety](operations/data-safety.md): what a release keeps and how to recover data.
 - [Changelog](operations/changelog.md): the changes of each release.
 
-To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/giz test docs` after a change.
+To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.
