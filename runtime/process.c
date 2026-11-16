@@ -580,6 +580,11 @@ char *gizlang_fault_text(const Gizlang_Context *context,int32_t status) {
 }
 /* The exit status of main's result: a number main's low byte, as exit() takes it; 0 for a void main (KIND 0). */
 int gizlang_main_status(int64_t bits,int32_t kind) { return kind==0?0:(int)(bits&255); }
+/* The status and context of a task in a native call, for its callbacks: a program's own code holds them in its
+ * @gizlang_native_frame (compiler/ownership.giz); JIT code cannot hold a thread-local, so it reaches this thread's
+ * frame here (tools/cli/toolchain.giz jitThreadLocals). */
+static __thread void *native_frame[2];
+void **gizlang_native_frame_address(void) { return native_frame; }
 /* A process main exits with its result, or prints `runtime RNNN` and exits 1. Bytes
  * still taken when main returns are a compiler defect: exit 70. */
 #ifdef _WIN32
@@ -965,6 +970,28 @@ size_t gizlang_executable_path(char *out,size_t size) {
 #else
     (void)out;(void)size;return 0;
 #endif
+}
+/* A program made of a live generation (tools/cli/build.giz hostedProgram): a link of the live host beside EXE.program,
+ * which names its generation, then the JIT's LLVM library or an empty line for native. 1 when this process is one: the
+ * generation is in GENERATION and the engine in GIZLANG_LIVE_JIT and GIZLANG_JIT_LIBRARY; 0 when it is the host. A
+ * program found by its own file runs again as itself when it starts sys.executable(), also with no environment. */
+int gizlang_live_program(char *generation,size_t room) {
+    char path[EXECUTABLE_BYTES+16];size_t n=gizlang_executable_path(path,EXECUTABLE_BYTES);
+    if(!n||room<2)return 0;
+    memcpy(path+n,".program",9);
+    FILE *file=fopen(path,"r");if(!file)return 0;
+    char library[EXECUTABLE_BYTES];library[0]='\0';
+    int found=fgets(generation,(int)room,file)!=NULL;
+    if(found&&!fgets(library,sizeof library,file))library[0]='\0';
+    fclose(file);
+    if(!found)return 0;
+    generation[strcspn(generation,"\n")]='\0';library[strcspn(library,"\n")]='\0';
+#ifdef _WIN32
+    _putenv_s("GIZLANG_LIVE_JIT",library[0]?"1":"0");if(library[0])_putenv_s("GIZLANG_JIT_LIBRARY",library);
+#else
+    setenv("GIZLANG_LIVE_JIT",library[0]?"1":"0",1);if(library[0])setenv("GIZLANG_JIT_LIBRARY",library,1);
+#endif
+    return generation[0]!='\0';
 }
 /* Language ids are the Linux numbers (sdk/core/system.giz HUP..WINCH); the platform's come from <signal.h>. Every signal a
  * handler may catch, as Node's process.on takes them (signal-exit subscribes to ABRT, ALRM, XCPU, PWR... and

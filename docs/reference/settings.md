@@ -218,7 +218,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_IPC` | Set by the VM for a Node child process: framed IPC on its channel. | program |
 | `GIZLANG_ISOLATE` | Set to 1 by a spawner for a child that must confine itself; the child clears it once it is confined. | program |
 | `GIZLANG_ISOLATE_CODE` | Folder under the working directory where the spawner wrote the child's loadable units; the child clears it once it is confined. | program |
-| `GIZLANG_LIVE_JIT` | Set to 1 by giz live --engine jit, so each live generation is an object that the host loads into memory with LLVM. | live |
+| `GIZLANG_LIVE_JIT` | The engine that giz live and giz test chose (--engine), for the processes they start: 1 for jit, each generation loaded into the live host's memory by LLVM with no link; 0 for native. | live, test |
 | `GIZLANG_LIVE_UNITS` | Set by giz live: the units that a live host already has. | live |
 | `GIZLANG_NEEDS_GROUP` | Set by a split test run to the needs sets that its part runs, separated by semicolons; unset, every test runs. | test |
 | `GIZLANG_PROFILE_PARENT` | The span of the process that started this one, which a profiled process sets for its children so their records join its span. | program |
