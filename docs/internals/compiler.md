@@ -229,7 +229,7 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
 
 All compiler data is in one `i64` workspace:
 
-- A header of 128 words.
+- A header of `WORKSPACE_HEADER_WORDS` words.
 - Four words for each token.
 - Nodes of 16 words: kind, token, type, a, b, c, d, next, binding, flags, scope, emitted, and
   four words specific to the kind.
@@ -519,6 +519,16 @@ The driver runs the entry two times for a package:
    files may go unpinned; a dependency's manifest and files may not (`E_PACKAGE`).
 
 ### Library modules
+
+For a single source file with an SDK bundle, the driver parses and checks the SDK prelude before it parses the
+program. The prelude contains core, collections, text and their imports. Its tokens and roots precede the program's;
+its source bytes still follow the input, so file offsets do not move. `W_PRELUDE_END` identifies its tokens and
+`W_PRELUDE_LAST` and `W_PRELUDE_HEAP` delimit the checked roots and nodes. Program checks extend the declaration index
+and check only the roots and nodes after those boundaries. Lookups can still see the SDK. Further SDK imports are
+appended after the program. `syntax.giz` owns these boundaries and SDK token membership.
+
+This preparation runs for each request; it is not a persistent SDK image. Package and graph inputs keep their own
+parse path, including authentication of selected SDK source files.
 
 The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizBrowser (`browser/`), GizDesk
 (`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
