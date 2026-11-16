@@ -1601,7 +1601,7 @@ it runs:
 - A whole screen: `Keys` decodes input (legacy and kitty key reports, bracketed paste, SGR mouse, focus), `listen`
   reads it and the resizes on threads of their own, and `Screen.present(cells)` sends the cells of a
   `gizlang/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
-  terminal draws them. A program draws a screen as a GizWeb app: `gizapps/terminal` lays its GHTML pages out on the
+  terminal draws them. A program draws a screen as a GizWeb app: `gizapps/tui` lays its GHTML pages out on the
   cell grid (`gridFonts`, `@media (grid)`) and replays the scene on cells (`Scene.replayCells`).
 
 ### `gizlang/progress`
