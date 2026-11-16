@@ -35,14 +35,16 @@ export function checkoutToolchain(from = process.cwd()) {
   }
 }
 
+/** The installed toolchain's launcher in bin/: the one name of it here (programFile, uninstall). */
+export const LAUNCHER = 'giz'
+
 /** The file of PROGRAM (gizlang or gizdb): for gizlang, GIZ_TOOLCHAIN when it is set, else the toolchain of the
- * checkout around the current folder (checkoutToolchain); else the installed one, whose launcher a release installs
- * as bin/giz (tools/distribution/targets.giz COMMAND). */
+ * checkout around the current folder (checkoutToolchain); else the installed one, bin/LAUNCHER. */
 function programFile(program, env = process.env) {
   if (program === 'gizlang' && env.GIZ_TOOLCHAIN) return env.GIZ_TOOLCHAIN
   const checkout = program === 'gizlang' ? checkoutToolchain() : undefined
   if (checkout) return checkout
-  return path.join(toolchainRoot(env), 'bin', (program === 'gizlang' ? 'giz' : program) + (windows ? '.exe' : ''))
+  return path.join(toolchainRoot(env), 'bin', (program === 'gizlang' ? LAUNCHER : program) + (windows ? '.exe' : ''))
 }
 
 /** Whether `giz COMMAND` is the toolchain's: one of its commands, a program file, or anything once it is there. */

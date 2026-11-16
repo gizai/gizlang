@@ -4,7 +4,7 @@
 
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
-import { GROUPS, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
+import { GROUPS, LAUNCHER, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -960,6 +960,35 @@ function print(kind, value, json, output = process.stdout) {
   output.write(`${JSON.stringify(value, null, 2)}\n`)
 }
 
+// giz.ai's commands, a synopsis each: the overview lists them, and gizCommand routes their names here, not to the
+// toolchain. The one list of them.
+const GIZ_LINES = [
+  'giz auth login [--device]',
+  'giz update',
+  'giz uninstall [--yes] [--credentials]',
+  'giz api-key list|create|revoke',
+  'giz chat MODEL "your prompt"',
+  'giz model list [--type TYPE] [--search TEXT]',
+  'giz model get MODEL',
+  'giz model run MODEL --input JSON [--upload FIELD=LOCAL_PATH]',
+  'giz generate image|video|music|talking-head "PROMPT" [--model MODEL]',
+  'giz generate audio --input JSON [--model MODEL]',
+  'giz job list|get|wait|cancel [JOB]',
+  'giz credits',
+  'giz drive ls|list|search|read|write|mkdir|move|delete',
+  'giz table list|get|read|write|action',
+  'giz upload LOCAL_PATH',
+  'giz computer list|get|start|stop|exec',
+  'giz app list|create|save|run|publish|open|delete',
+  'giz plugin list|search|inspect|install|update|enable|disable|remove|publish|unpublish',
+  'giz connection list',
+  'giz agent start|status|cancel',
+  'giz engine run claude "instruction" [--dir path]',
+  'giz mcp url|serve|check|add',
+  'giz skill install',
+  'giz invoke TOOL --input JSON'
+]
+
 function help(command) {
   if (command === 'uninstall') return `Usage
   giz uninstall [--yes] [--credentials]
@@ -1073,30 +1102,7 @@ http uses the client's own OAuth login. Install the chosen client first.`
   return `Giz CLI — AI models, Drive, and Computer from any terminal
 
 Usage
-  giz auth login [--device]
-  giz update
-  giz uninstall [--yes] [--credentials]
-  giz api-key list|create|revoke
-  giz chat MODEL "your prompt"
-  giz model list [--type TYPE] [--search TEXT]
-  giz model get MODEL
-  giz model run MODEL --input JSON [--upload FIELD=LOCAL_PATH]
-  giz generate image|video|music|talking-head "PROMPT" [--model MODEL]
-  giz generate audio --input JSON [--model MODEL]
-  giz job list|get|wait|cancel [JOB]
-  giz credits
-  giz drive ls|list|search|read|write|mkdir|move|delete
-  giz table list|get|read|write|action
-  giz upload LOCAL_PATH
-  giz computer list|get|start|stop|exec
-  giz app list|create|save|run|publish|open|delete
-  giz plugin list|search|inspect|install|update|enable|disable|remove|publish|unpublish
-  giz connection list
-  giz agent start|status|cancel
-  giz engine run claude "instruction" [--dir path]
-  giz mcp url|serve|check|add
-  giz skill install
-  giz invoke TOOL --input JSON
+${GIZ_LINES.map((line) => `  ${line}`).join('\n')}
 
 Use giz COMMAND --help for parameters and examples.
 
@@ -1114,7 +1120,7 @@ Docs: https://www.giz.ai/mcp/`
 }
 
 // The toolchain's public commands by group, as its own help shows them, from the generated table (toolchain.mjs GROUPS),
-// so the list needs no download. No line starts with "  giz ": gizCommand reads those as giz.ai's.
+// so the list needs no download.
 function gizlangCommands() {
   return GROUPS.map((group) => `  ${group.name}:\n` +
     group.commands.map((command) => `    ${command.name.padEnd(13)} ${command.summary}`).join('\n')).join('\n')
@@ -1126,7 +1132,7 @@ async function uninstall(options) {
   const after = `\nTo remove @gizai/cli itself, run: ${installSource().remove ?? 'npm uninstall -g @gizai/cli'}`
   const removed = []
   if (existsSync(root)) {
-    if (!existsSync(path.join(root, 'bin', process.platform === 'win32' ? 'giz.exe' : 'giz'))) {
+    if (!existsSync(path.join(root, 'bin', LAUNCHER + (process.platform === 'win32' ? '.exe' : '')))) {
       throw new CliError(`${root} does not hold the Gizlang toolchain (no bin/giz); nothing was removed.`)
     }
     if (options.yes !== true) {
@@ -1147,10 +1153,9 @@ async function uninstall(options) {
   return (removed.length ? `Removed ${removed.join(' and ')}.` : `The Gizlang toolchain is not installed (${root}).`) + after
 }
 
-// giz.ai's commands are the ones its overview lists; every other command is the Gizlang toolchain's (toolchain.mjs).
+// giz.ai's commands are GIZ_LINES' (and help, models and the update check); every other is the toolchain's.
 function gizCommand(name) {
-  return ['help', 'models', '__update-check'].includes(name) ||
-    help().split('\n').some((line) => line.startsWith('  giz ') && line.trim().split(' ')[1] === name)
+  return ['help', 'models', '__update-check'].includes(name) || GIZ_LINES.some((line) => line.split(' ')[1] === name)
 }
 
 async function main() {
