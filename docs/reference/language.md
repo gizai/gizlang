@@ -116,7 +116,8 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
   place in it takes the record, changes it and stores it back (`_ref_take`, `_ref_store`), after its values are
   computed. `a === b` is `_ref_same(a, b)`, the same object.
 - The constructor is the function `constructor` of a namespace of the class's name beside the record; `new Point(...)`
-  calls it. Its body runs in order; the statement `this.f = e;` at its top level, for each field with no initializer,
+  calls it. `constructor(...) throws E` makes it `: Point throws E`, so `new Point(...)` is the Point or the throw.
+  Its body runs in order; the statement `this.f = e;` at its top level, for each field with no initializer,
   gives the field e, and `this` (`_ref_create` of the record, made there of those values in their order, then the
   field initializers) exists from the last of them. It returns `this`. A field that gets no value is `E_TYPE`.
 - A method is `function Point.m(this: Ref<Point>, ...)`. A getter `get area()` is a method with no parameter, which a
