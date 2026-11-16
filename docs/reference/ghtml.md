@@ -270,10 +270,10 @@ export function serve(brand: string): i64 {
   `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
-**On a terminal.** The same pages run on a terminal (`gizapps/terminal` `showInTerminal`): the engine lays them out on a grid
+**On a terminal.** The same pages run on a terminal (`gizapps/tui`, a front end of `gizapps/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
-drawn as the terminal can, and a form of method GET to `giz:NAME` is a command of the program (`giz ai` is written so).
+drawn as the terminal can. A program picks its front end, not its pages: `giz desk --terminal` is GizDesk on a terminal.
 
 **Design tokens and themes.** The parts, the tokens (`web/theme/`), brand and tenant themes, and the cascade layers are in
 [Design screens with GizWeb](../guides/design.md).
@@ -331,7 +331,7 @@ and comes before `listen`:
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
-| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own window reaches it there and no other program sees a port (`gizapps/window`) |
+| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`gizapps/host`) |
 
 `Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 
