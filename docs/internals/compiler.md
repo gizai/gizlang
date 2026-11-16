@@ -527,8 +527,17 @@ its source bytes still follow the input, so file offsets do not move. `W_PRELUDE
 and check only the roots and nodes after those boundaries. Lookups can still see the SDK. Further SDK imports are
 appended after the program. `syntax.giz` owns these boundaries and SDK token membership.
 
-This preparation runs for each request; it is not a persistent SDK image. Package and graph inputs keep their own
-parse path, including authentication of selected SDK source files.
+The source, prebuilt and released compiler carries a checked image beside its SDK bundle. `--sdk-image INPUT.giz -o IMAGE`
+makes it with the same parser and checker: a dense header, used tokens, used nodes and their source, without the unused
+arena reservation. Nodes have fixed arena identities; token source positions are shifted once when the host restores
+the image behind a new request. The host maps the image read-only where mmap is available. The prebuilt folder is
+keyed by the compiler and SDK content. The image also checks
+its layout, bundle checksum and payload checksum; a present invalid image fails with `E_SDK_IMAGE`.
+
+Hosted source and package requests reuse this checked prelude. SDK source construction, facts, graphs, target-specific
+requests and inputs beyond the image's token capacity use ordinary preparation and retain their admission rules.
+Lexical import discovery does not load the image. The resident compiler restores it for each whole check and keeps
+its existing incremental edit and forked emit paths. The profile counter `SDK image reused` reports actual use.
 
 The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizBrowser (`browser/`), GizDesk
 (`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
