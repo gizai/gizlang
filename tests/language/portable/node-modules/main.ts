@@ -9,7 +9,11 @@ console.log(join("a", "b/../c", "d.ts"), dirname("/a/b/c"), basename("/x/page.gh
 console.log(relative("/a/b", "/a/c/d"), resolve("/a", "b", "../c"));
 console.log(fileURLToPath("file:///tmp/a%20b.txt"), pathToFileURL("/tmp/a b.txt").href);
 
-const folder = join(process.cwd(), ".node-modules-case");
+// Scratch folders go under TMPDIR, one a process: in the case's own folder, a suite that copied the folder at that
+// moment (tests/language/hosts) met a file that was gone.
+const scratch = join(process.env.TMPDIR ?? "/tmp", `node-modules-${process.pid}`);
+mkdirSync(scratch, { recursive: true });
+const folder = join(scratch, "case");
 rmSync(folder, { recursive: true, force: true });
 mkdirSync(join(folder, "deep", "er"), { recursive: true });
 writeFileSync(join(folder, "one.txt"), "first");
@@ -25,7 +29,7 @@ const packed = gzipSync("hello hello hello");
 console.log(packed[0], packed[1], process.pid > 0);
 console.log(basename(process.argv[1]), process.argv.length >= 2);
 
-const watched = join(process.cwd(), ".node-modules-watch");
+const watched = join(scratch, "watch");
 rmSync(watched, { recursive: true, force: true });
 mkdirSync(watched);
 const heard: string[] = [];
@@ -33,6 +37,6 @@ const watcher: FSWatcher = watch(watched, (_event, name) => { heard.push(String(
 writeFileSync(join(watched, "saved.txt"), "x");
 setTimeout(() => {
     watcher.close();
-    rmSync(watched, { recursive: true });
+    rmSync(scratch, { recursive: true });
     console.log(heard.includes("saved.txt"));
 }, 300);
