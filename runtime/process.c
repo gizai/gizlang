@@ -36,6 +36,8 @@
 #include "win32.h"
 #else
 #include <poll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -824,9 +826,34 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     if(text)fclose(text);
     return 1;
 }
+#if !defined(_WIN32) && !defined(__APPLE__)
+/* GIZLANG_TEST_JOBS=DIR:N (tools/cli/test.giz runJobs): the N job tokens of the run, the lock files DIR/job-K. A test
+ * holds one while it runs. Read with getenv, not as an input: the tokens change no outcome. */
+static int test_jobs(char *dir,size_t room) {
+    const char *text=getenv("GIZLANG_TEST_JOBS");const char *colon=text?strrchr(text,':'):NULL;
+    if(!colon||(size_t)(colon-text)>=room)return 0;
+    memcpy(dir,text,(size_t)(colon-text));dir[colon-text]=0;
+    long n=strtol(colon+1,NULL,10);return n>0&&n<4096?(int)n:0;
+}
+/* A token of DIR's N (test_jobs) for WORKER: a free one, else the wait for its own. The descriptor gives it back. */
+static int take_job(const char *dir,int n,int64_t worker) {
+    char path[4200];
+    for(int k=0;k<n;k++){
+        snprintf(path,sizeof path,"%s/job-%d",dir,(int)((worker+k)%n));
+        int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
+        if(flock(fd,LOCK_EX|LOCK_NB)==0)return fd;
+        close(fd);
+    }
+    snprintf(path,sizeof path,"%s/job-%d",dir,(int)(worker%n));
+    int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
+    while(flock(fd,LOCK_EX)!=0&&errno==EINTR){}
+    return fd;
+}
+#endif
 /* argv[1], when given, selects tests by position ('1' runs one). The
- * selected tests run in up to one worker process per CPU, each test in its
- * own World; a worker's lines reach stdout whole, in test order per worker.
+ * selected tests run in up to one worker process per CPU (or per job token of
+ * the run, test_jobs), each test in its own World; each worker takes the next
+ * test as it finishes one, and its lines reach stdout whole, in test order.
  * The fingerprints are also in the IR (compiler/entry.giz emitTests). */
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t count) {
     gizlang_spawn_dies_with_parent=1;
@@ -847,7 +874,12 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
     for(int32_t k=0;k<picked;k++){failed+=run_test(verdicts,fileno(scratch),&tests[chosen[k]]);fflush(verdicts);}
     fclose(verdicts);fclose(scratch);return failed?1:0;
 #else
-    int64_t workers=gizlang_cpus();if(workers>picked)workers=picked;if(workers<1)workers=1;
+    char jobs[4096];const int tokens=test_jobs(jobs,sizeof jobs);
+    int64_t workers=tokens>0?tokens:gizlang_cpus();if(workers>picked)workers=picked;if(workers<1)workers=1;
+    /* The next test to take, shared by the workers: a fixed stride left one worker with the slow tests. */
+    _Atomic int32_t *next=mmap(NULL,sizeof(int32_t),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    if(next==MAP_FAILED){perror("mmap");return 2;}
+    atomic_store(next,0);
     int pipes[workers][2];pid_t pids[workers];
     for(int64_t w=0;w<workers;w++){
         if(pipe(pipes[w])){perror("pipe");return 2;}
@@ -860,17 +892,36 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
             close(pipes[w][0]);FILE *out=fdopen(pipes[w][1],"w");FILE *scratch=tmpfile();
             if(!out||!scratch)_exit(2);
             int failures=0;
-            for(int32_t k=(int32_t)w;k<picked;k+=(int32_t)workers){failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);}
+            for(int32_t k=atomic_fetch_add(next,1);k<picked;k=atomic_fetch_add(next,1)){
+                const int job=tokens>0?take_job(jobs,tokens,w):-1;
+                failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);
+                if(job>=0)close(job);
+            }
             fclose(out);_exit(failures?1:0);
         }
         close(pipes[w][1]);
     }
-    int failures=0;char buffer[65536];
+    /* Every pipe is drained at once, each worker's lines kept until the end: read one after another, a worker
+     * blocked on its full pipe held its job token from a worker read first. */
+    int failures=0;char buffer[65536];char *kept[workers];size_t sizes[workers];struct pollfd polled[workers];
+    for(int64_t w=0;w<workers;w++){kept[w]=NULL;sizes[w]=0;polled[w].fd=pipes[w][0];polled[w].events=POLLIN;}
+    for(int64_t open_pipes=workers;open_pipes>0;){
+        if(poll(polled,(nfds_t)workers,-1)<0){if(errno==EINTR)continue;perror("poll");return 2;}
+        for(int64_t w=0;w<workers;w++){
+            if(polled[w].fd<0||!polled[w].revents)continue;
+            ssize_t got=read(polled[w].fd,buffer,sizeof buffer);
+            if(got<0&&errno==EINTR)continue;
+            if(got<=0){close(polled[w].fd);polled[w].fd=-1;open_pipes--;continue;}
+            char *grown=realloc(kept[w],sizes[w]+(size_t)got);if(!grown){perror("tests");return 2;}
+            memcpy(grown+sizes[w],buffer,(size_t)got);kept[w]=grown;sizes[w]+=(size_t)got;
+        }
+    }
     for(int64_t w=0;w<workers;w++){
-        ssize_t got;while((got=read(pipes[w][0],buffer,sizeof buffer))>0)fwrite(buffer,1,(size_t)got,stdout);
-        close(pipes[w][0]);int state;waitpid(pids[w],&state,0);
+        if(sizes[w])fwrite(kept[w],1,sizes[w],stdout);
+        free(kept[w]);int state;waitpid(pids[w],&state,0);
         if(!WIFEXITED(state)||WEXITSTATUS(state))failures=1;
     }
+    munmap((void*)next,sizeof(int32_t));
     fflush(stdout);return failures?1:0;
 #endif
 }
