@@ -971,6 +971,16 @@ size_t gizlang_executable_path(char *out,size_t size) {
     (void)out;(void)size;return 0;
 #endif
 }
+/* 1 when this live host can load generations into memory with LLVM: one on the system's C library. A static host on
+ * Gizlang's runs native whatever GIZLANG_LIVE_JIT says: given 1 from a test run, one failed to load LLVM's libraries
+ * (libicuuc: undefined symbol __timezone). */
+int gizlang_live_can_jit(void) {
+#ifdef GIZLANG_LIBC
+    return 0;
+#else
+    return 1;
+#endif
+}
 /* A program made of a live generation (tools/cli/build.giz hostedProgram): a link of the live host beside EXE.program,
  * which names its generation, then the JIT's LLVM library or an empty line for native. 1 when this process is one: the
  * generation is in GENERATION and the engine in GIZLANG_LIVE_JIT and GIZLANG_JIT_LIBRARY; 0 when it is the host. A

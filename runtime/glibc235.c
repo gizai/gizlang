@@ -40,10 +40,21 @@ int __isoc23_fscanf(FILE *stream, const char *format, ...) {
 
 #if defined(__GLIBC__)
 #include <stdint.h>
-/* The system glibc (a Linux program links the Gizlang C library instead, runtime/libc, and not this file) tells the
- * profile of no block and no exit: the heap profile and the exit status need the Gizlang C library. */
+#include <sys/syscall.h>
+long syscall(long number, ...);
+/* The system glibc (a Linux program links the Gizlang C library instead, runtime/libc, and not this file; the JIT live
+ * host links this one) tells the profile of no block: the heap profile needs the Gizlang C library. An exit that runs
+ * no atexit handler (_exit, _Exit: a fault) tells the profiler here, as runtime/libc/start.giz does, so its recording
+ * ends with the exit status: a faulted program on the JIT left none. */
+static int64_t exit_observer;
 void __gizlang_malloc_observe(int64_t given, int64_t freed) { (void)given; (void)freed; }
-void __gizlang_exit_observe(int64_t exited) { (void)exited; }
+void __gizlang_exit_observe(int64_t exited) { exit_observer = exited; }
+static void observed_exit(int status) {
+    if (exit_observer) { ((void (*)(int64_t, int64_t, int64_t))(intptr_t)exit_observer)(status, 1, 0); }
+    for (;;) { syscall(SYS_exit_group, status); }
+}
+void _exit(int status) { observed_exit(status); }
+void _Exit(int status) { observed_exit(status); }
 #endif
 
 #ifdef _WIN32
