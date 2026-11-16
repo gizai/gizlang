@@ -52,9 +52,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_BROWSER` | Chromium that browser tests drive; unset, it is the newest headless shell in ~/.cache/ms-playwright. | test |
 | `GIZLANG_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/gizlang-ci. | ci |
-| `GIZLANG_FARM_MIN_SECONDS` | Shortest suite, in seconds, that goes to a farm run host; unset, it is 120. | test |
 | `GIZLANG_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
-| `GIZLANG_NO_FARM` | Any non-empty value keeps test programs off the run hosts, which by default take them when the slots file lists any run host. | test |
 | `GIZLANG_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
 | `GIZLANG_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the gizlang-testdata repository on GitHub. | data, test |
 | `GIZLANG_TESTDATA_STORE` | Folder or https base URL that holds test data objects missing from the cache; by default ~/gizlang-testdata if it exists, else the public store. | data, test |
@@ -72,7 +70,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
 | `GIZLANG_SLOTS` | Number of local build slots, used when the slots file has no local line; by default 2. | build, test |
 | `GIZLANG_LOCAL_SLOTS` | Number of local build slots as bin/gizlang reads them from the slots file; the CLI's run slots count the same. | build, test |
-| `GIZLANG_SLOTS_HOSTS` | Hosts of the slots file that a command may use, separated by spaces; by default all of them. | build, test |
 | `GIZLANG_SLOTS_REMOTE` | Use only the remote build hosts with at least this many slots, and one local slot for a capability that none of them has. | build, test |
 | `GIZLANG_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/gizlang/slots. | build, test |
 | `GIZLANG_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/gizlang-slots. | build, test |
@@ -214,10 +211,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_CONFINE_WRITE` | Set by System.spawn from SpawnOptions.confined: the paths, separated by colons (semicolons on Windows), that the child may write. | program |
 | `GIZLANG_DESKTOP` | Set to 1 by bin/gizlang on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
 | `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/gizlang and ci for their children; unset, no slice is used. | ci, test |
-| `GIZLANG_FARM_RUN` | Set to 1 for a test that runs on a farm run host, where this machine's paths do not exist; giz test sets it. | test |
-| `GIZLANG_FARM_SHIPS` | Newline-separated root-relative data paths that a farm run host receives with its test; giz test sets it. | test |
-| `GIZLANG_FARM_SLOTS` | Number of run slots that a remote build host has for tests, set by bin/gizlang; unset, a local run has no farm lanes. | test |
-| `GIZLANG_FARM_SPOOL` | Folder on a remote build host that its farm pump watches for tests to run, set by bin/gizlang; unset, there is no farm. | test |
 | `GIZLANG_GC_STRESS` | Any value but 0 collects at each Ref allocation to find a missing root; giz test sets it to 1, and unset means off. | test |
 | `GIZLANG_HANDED` | Number of descriptors handed to this process, counted from descriptor 3 up; the spawner sets it, not a person. | program |
 | `GIZLANG_HOSTS` | Build hosts that bin/gizlang reserved for this command, and cleaned up after it; set by bin/gizlang, so the command is not placed again. | build, test |
@@ -236,7 +229,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_RUNTIME_ID` | Build id of the runtime C sources; bin/gizlang sets it for its commands, and computes it when unset. |  |
 | `GIZLANG_SCOPED` | Set to 1 once a giz command runs in a memory scope, so that a nested command does not start another. |  |
 | `GIZLANG_SCRIPT` | Set by the VM for a Node child process: the script that a fork runs. | program |
-| `GIZLANG_SHARD` | Shard I/N of a farmed program, set by giz farm; the test262 harness then runs only the cases at positions I, I+N, and so on. | program |
 | `GIZLANG_SLOT` | The build slot this run holds, such as local-0; the toolchain sets it for its child commands, so they take no second slot. |  |
 | `GIZLANG_SOURCE` | Source file that giz run or giz test built the program from, so a fault names its lines; the program removes it at start. | run, test |
 | `GIZLANG_SYNCED` | Set to 1 once bin/gizlang has synced the paired checkouts for this run, so a nested command does not sync again. | build, run, test |
