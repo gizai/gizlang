@@ -17,13 +17,13 @@ function settings() {
   return vscode.workspace.getConfiguration("gizlang");
 }
 
-// The native launcher the installer and the npm package put in ~/.giz/bin (GIZ_INSTALL elsewhere): on PATH the npm
-// package's giz is a Node.js script that starts Node.js before every language server and task.
+// The toolchain, gizlang, in ~/.giz/bin (GIZ_INSTALL elsewhere), where the installer and the npm package's first
+// Gizlang command put it; else gizlang on PATH. The npm package's giz would start Node.js before every server and task.
 function giz(): string {
   const set = settings().get<string>("path", "");
-  if (set !== "" && set !== "giz") return set;
-  const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", "giz");
-  return fs.existsSync(native) ? native : "giz";
+  if (set !== "" && set !== "gizlang") return set;
+  const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", "gizlang");
+  return fs.existsSync(native) ? native : "gizlang";
 }
 
 async function startServer(context: vscode.ExtensionContext): Promise<void> {
