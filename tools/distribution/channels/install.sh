@@ -57,9 +57,7 @@ detect_target() {
 			if ls /lib/ld-musl-* >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then libc=musl; fi
 			target="$arch-unknown-linux-$libc" ;;
 		Darwin)
-			# No macOS release until a Mac builds and tests it: say so instead of naming a missing target.
-			printf '%s\n' "macOS is coming; use the Playground ($SITE/play) or a Linux machine meanwhile" >&2
-			exit 1 ;;
+			target="$arch-apple-darwin" ;;
 		MINGW* | MSYS* | CYGWIN* | Windows_NT)
 			fail "on Windows, run in PowerShell: irm $SITE/install.ps1 | iex" ;;
 		*) fail "unsupported operating system: $os. Supported platforms: $SITE/download" ;;
