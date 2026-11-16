@@ -151,6 +151,12 @@ A guest language (JavaScript, Python) runs on the VM and keeps its values in the
 a non-moving generational collector, and a conservative scan of the native stack. Gizlang heap structures that the VM
 holds are invisible to it, so the VM roots them by hand. The VM's memory counts under the one budget.
 
+The VM's write barrier marks only spans that its heap owner has reserved. Native allocations can fall in gaps of
+the VM's address region; their stores do not access a card table.
+
+The runtime bounds language recursion to at most 8 MiB of the host thread's stack, with space kept for fault handling.
+An unlimited OS stack does not permit unbounded language recursion. Task stacks keep their own guarded bounds.
+
 ## Measurements
 
 `bench/memory/main.giz`, best of 3, `GIZLANG_GC_STRESS=0`:
