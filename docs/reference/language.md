@@ -973,6 +973,9 @@ Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 - `slug(text): string`: a fragment id or address. It lowercases the NFC form and keeps letters, marks
   and digits (General_Category L, M, N). Each run of other scalars becomes one `-`. There is no `-` at
   either end. A text without letters or digits gives `""`. Example: `slug("Café API_2!")` is `"café-api-2"`.
+- `width(text)`, `graphemeWidth(grapheme)` and `codePointWidth(cp)`: the cells text takes on a terminal. A wide
+  (East Asian) character or an emoji takes two, a combining mark, a joiner or a format character none. Every program
+  measures terminal text with these.
 - `isEmoji(grapheme: string): bool`: true for exactly one RGI emoji. It accepts basic emoji
   and the listed keycap, flag, tag, modifier and ZWJ sequences.
 
@@ -1583,6 +1586,23 @@ it runs:
 - GizDB provides text chunking through `pgml.chunk` with `character`, `recursive_character`, `python`, `markdown` or
   `latex` splitters (defaults: size 4000, overlap 200). See [SQL ML](../internals/sql-ml.md).
 
+### `gizlang/terminal`
+
+- The one owner of a terminal's bytes. `capsOf(fd)` reads what the terminal can do from the environment: its colours
+  (none, 16, 256 or true colour; `NO_COLOR` and `TERM=dumb` turn them off), UTF-8, and how it shows pictures (kitty's
+  graphics, Sixel or half blocks; `GIZLANG_IMAGES` names one).
+- Lines that stay: `paint(text, code, on)` styles text with SGR, `colored(fd)` says whether to, `clipped(text, cells,
+  utf)` cuts text to a width around an ellipsis, `columns(fd)` is the terminal's width, `ERASE_LINE` clears a line drawn
+  in place. `picture(bitmap, fd)` is a picture as lines under the output (`giz ai image` shows what it made so).
+- `LineEditor` reads the line a person types after a label: on a terminal it edits in place (graphemes, words,
+  history, bracketed paste, Alt+Enter for a new line); from a pipe it reads plain lines. The REPL, `giz debug` and the
+  verbs of `giz ai` read their input with it.
+- A whole screen: `Keys` decodes input (legacy and kitty key reports, bracketed paste, SGR mouse, focus), `listen`
+  reads it and the resizes on threads of their own, and `Screen.present(cells)` sends the cells of a
+  `gizlang/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
+  terminal draws them. A program draws a screen as a GizWeb app: `gizapps/terminal` lays its GHTML pages out on the
+  cell grid (`gridFonts`, `@media (grid)`) and replays the scene on cells (`Scene.replayCells`).
+
 ### `gizlang/progress`
 
 - The one way a program says what long work is doing: a download, a conversion, a build, a wait. `begin(label, total,
@@ -1591,7 +1611,7 @@ it runs:
 - The events go to the sink of the World. With none set, it is `terminal`: on a terminal one line that redraws in place
   (a spinner, a bar, the amount, the rate, the time left), drawn by a thread of its own so that it moves while the
   World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
-  when it ends. `NO_COLOR` turns the colors off. The line fits the width of the terminal: the numbers stay, the bar gets
+  when it ends. Its colours and widths are `gizlang/terminal`'s. The line fits the width of the terminal: the numbers stay, the bar gets
   shorter, then the middle of the label gives way.
 - `to(sink)` sends the events of a World elsewhere: an app gives each to its page (`format(e)` is the event as one
   line). The models of an app (`gizdesk/studio`) send them to the conversation that waits, as "status" pieces.

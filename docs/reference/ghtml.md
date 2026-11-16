@@ -270,6 +270,11 @@ export function serve(brand: string): i64 {
   `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
+**On a terminal.** The same pages run on a terminal (`gizapps/terminal` `showInTerminal`): the engine lays them out on a grid
+of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
+page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
+drawn as the terminal can, and a form of method GET to `giz:NAME` is a command of the program (`giz ai` is written so).
+
 **Design tokens and themes.** The parts, the tokens (`web/theme/`), brand and tenant themes, and the cascade layers are in
 [Design screens with GizWeb](../guides/design.md).
 
