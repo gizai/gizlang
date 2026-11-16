@@ -156,6 +156,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
 | `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated origins that OmniVoice text streams may use; unlisted origins are rejected. | program |
 | `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
+| `GIZ_AI_MODEL` | The chat model that giz ai chat, giz ai serve and Giz Desk run when no model is named. Unset: the catalog's default for this computer's GPU memory, which giz ai models shows. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
 
 ## Giz and GizStack accounts
