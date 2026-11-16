@@ -52,7 +52,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_BROWSER` | Chromium that browser tests drive; unset, it is the newest headless shell in ~/.cache/ms-playwright. | test |
 | `GIZLANG_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/gizlang-ci. | ci |
-| `GIZLANG_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
+| `GIZLANG_LIVE_TESTS` | 1 runs the test files of each live generation; 0 skips them. A --fast live edit skips them by default, a deployed generation (`live-generation`) runs them by default. | live |
 | `GIZLANG_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
 | `GIZLANG_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the gizlang-testdata repository on GitHub. | data, test |
 | `GIZLANG_TESTDATA_STORE` | Folder or https base URL that holds test data objects missing from the cache; by default ~/gizlang-testdata if it exists, else the public store. | data, test |
