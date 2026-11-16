@@ -33,7 +33,7 @@ export function area(side: i64): i64 { return side * side; }
 `app/main.giz`:
 
 ```ts
-import {area} from "geo:shapes";
+import {area} from "geo/shapes";
 function main(): void { console.log(string(area(3))); }
 ```
 
@@ -83,7 +83,7 @@ The `gizlang` section of `package.json` declares the package. The compiler reads
 | `native` (on an entry or module) | The C libraries that the source can declare, for example `"native": ["m"]`. |
 
 A package declares an entry or at least one public module. A module imports another module of its package by name
-(`"shapes"`), or a module of a dependency as `"geo:shapes"`.
+(`"shapes"`), or a module of a dependency as `"geo/shapes"`.
 
 ## Pin the sources
 
@@ -171,7 +171,7 @@ to publish". Your [terminal token](https://gizstack.com/token) page prints the t
 Make a package `app` that uses `geo`. `app/main.giz`:
 
 ```typescript gizlang error=E_MODULE
-import {Point, distance} from "geo:shapes";
+import {Point, distance} from "geo/shapes";
 function main(): void {
     console.log(string(distance(Point(6.0, 8.0))));
 }
