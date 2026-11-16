@@ -15,7 +15,7 @@ Two commands, one name each:
 | Command | Program | Has |
 | --- | --- | --- |
 | `giz` | `@gizai/cli` (`tools/cli/npm`, Node.js); `bin/giz` in a checkout | giz.ai's commands (`auth`, `chat`, `generate`, …), and every other command through `gizlang` |
-| `gizlang` | the toolchain: `bin/gizlang` in a checkout; installed, its launcher is `~/.giz/bin/giz` | the Gizlang commands only |
+| `gizlang` | the toolchain; `~/.giz/bin/gizlang` installed, `bin/gizlang` in a checkout | the Gizlang commands only |
 
 `giz help` lists both. `giz` hands a command to `gizlang` with `GIZ_COMMAND=giz`, so the toolchain's help and messages
 name `giz`; run alone, they name `gizlang`. Installed, `giz` installs the toolchain on its first Gizlang command. In a
