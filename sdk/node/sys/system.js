@@ -1097,6 +1097,7 @@ export function gizlang_system_terminal_size(system, fd) { throw new Error("not 
 export function gizlang_system_terminal_state(system, fd) { throw new Error("not yet on node: gizlang_system_terminal_state"); }
 export function gizlang_system_terminal_restore(system, fd, state) { throw new Error("not yet on node: gizlang_system_terminal_restore"); }
 export function gizlang_system_terminal_raw(system, fd) { throw new Error("not yet on node: gizlang_system_terminal_raw"); }
+export function gizlang_system_errors_to(system, path) { throw new Error("not yet on node: gizlang_system_errors_to"); }
 export function gizlang_system_user(system, uid) { throw new Error("not yet on node: gizlang_system_user"); }
 export function gizlang_system_credentials(system) { throw new Error("not yet on node: gizlang_system_credentials"); }
 export function gizlang_system_user_id(system, name, group) { throw new Error("not yet on node: gizlang_system_user_id"); }
