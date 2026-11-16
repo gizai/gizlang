@@ -43,9 +43,10 @@
 static inline DWORD gizlang_win32_protection(int prot) {
     return (prot & PROT_WRITE) ? PAGE_READWRITE : (prot & PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
 }
-/* The runtime's mmap, madvise and dl* are these inline shims under their POSIX names; the functions of those names
+/* The runtime's mmap, munmap, madvise and dl* are these inline shims under their POSIX names; the functions of those names
  * (win32.c) take the Linux flag values a Gizlang declaration passes (vm/heap.giz). */
 #define mmap gizlang_win32_mmap
+#define munmap gizlang_win32_munmap
 #define madvise gizlang_win32_madvise
 #define dlopen gizlang_win32_dlopen
 #define dlsym gizlang_win32_dlsym
