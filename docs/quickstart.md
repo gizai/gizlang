@@ -17,11 +17,13 @@ giz version
 
 The npm package is the `giz` command line of giz.ai and GizStack. It holds no toolchain.
 
-- The first Gizlang command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`. That
-  is about 45 MB to download and 245 MB installed. It checks the SHA-256 and the release signature (Ed25519) first.
-- The first build of native code downloads the compiler and libraries once (about 125 MB, 670 MB unpacked). The first
-  Python program downloads CPython (about 56 MB unpacked).
-- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/gizlang`, as the VS Code extension does. No administrator account and no other build tools are necessary.
+- The first Gizlang command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`.
+  The installer shows its download and installed sizes. It checks the SHA-256 and release signature (Ed25519) first.
+- The first build downloads the native compiler inputs and libraries once. The first Python program downloads its
+  standard library. Each download shows its size before it starts.
+- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/gizlang`, as the VS Code
+  extension does. No administrator account is necessary. On macOS, install Apple's Command Line Tools first
+  (`xcode-select --install`).
 
 Two things go wrong with the Node.js of a Linux distribution (`apt install nodejs npm`):
 
@@ -41,9 +43,10 @@ runner, the formatter, the language server, live code swap and the GizDB server.
 
 ### Platforms
 
-The toolchain runs on Linux x86-64 and needs no system C library. On macOS and
-Windows, use WSL 2, a Linux machine, or the [Playground](https://gizstack.com/play). A program that the toolchain
-builds runs on any x86-64 or ARM64 Linux: it is static, with the Gizlang C library in it. The
+The published toolchain runs on Linux x86-64 (glibc 2.27 or later), Windows x64 and Intel macOS 11 or later.
+macOS uses Apple's Command Line Tools to compile and link programs. An Apple Silicon release is not published yet;
+use the [Playground](https://gizstack.com/play) or a supported machine. A program built for
+Linux x86-64 or ARM64 is static, with the Gizlang C library in it. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
@@ -116,7 +119,9 @@ giz build main.giz -o hello
 ./hello
 ```
 
-The result of `giz build` is one native executable with no runtime to install.
+The result is a native executable. On Linux it needs no runtime install. On macOS it loads the installed toolchain's
+runtime library. To copy a macOS executable to a machine without the toolchain, build with
+`GIZLANG_RUNTIME_STATIC=1 giz build main.giz -o hello`.
 
 ## Keep the toolchain current
 
