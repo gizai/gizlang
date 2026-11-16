@@ -504,10 +504,8 @@ Environment and output:
 The adapter gives machine JSON with `signed:false` and `verified:false`. It writes only the
 unsigned canonical `Release.metadata` to `metadataOutput`.
 
-- The supplied evidence digest stays an input of the release identity. It is not a new proof
-  that construction makes.
-- Signing, an installer bound to the signed envelope, actual target execution and verified
-  public publication have their own owners.
+- The release's `evidence` digest names the candidate's build record. It is an input of the release identity.
+- Signing, an installer bound to the signed envelope and public publication have their own owners.
 
 ### Construct an installer
 
