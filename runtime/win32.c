@@ -600,6 +600,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
  * passes. Windows has no overcommit: committing the VM's 96 GiB of reserved ranges at once fails, so MAP_NORESERVE
  * memory is reserved, and a page group is committed at its first touch (lazy_fault). */
 #undef mmap
+#undef munmap
 #undef madvise
 #undef dlopen
 #undef dlsym
@@ -644,6 +645,17 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t of
         ReleaseSRWLockExclusive(&lazy_lock);
     }
     return at;
+}
+/* munmap of a Gizlang declaration (runtime/memory.giz): the C shim, and a deferred range in it stops committing pages.
+ * Its entry is emptied in place, not removed: lazy_fault reads the table without the lock. */
+int munmap(void *address, size_t length) {
+    uintptr_t low = (uintptr_t)address, high = low + length;
+    AcquireSRWLockExclusive(&lazy_lock);
+    for (LONG i = 0; i < lazy_count; i++) {
+        if (lazy[i].low >= low && lazy[i].low < high) lazy[i].high = lazy[i].low;
+    }
+    ReleaseSRWLockExclusive(&lazy_lock);
+    return gizlang_win32_munmap(address, length);
 }
 /* MADV_DONTNEED: the pages go back to the system and read as zero after. In a deferred range they are decommitted
  * (the next touch commits zero pages); elsewhere they are decommitted and committed again. Memory not reserved fails
