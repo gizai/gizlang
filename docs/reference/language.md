@@ -267,7 +267,7 @@ The compiler applies these alias rules:
   (`{"geo": {"path": "vendor/geo", "sha256": ...}}`). The sha256 of each dependency's
   `package.json` pins it, and that file pins its sources. Thus one hash fixes the whole
   closure, and two versions never meet as one name.
-- `"geo:shapes"` imports the module `shapes` of `geo`. Inside `geo`, its own modules and
+- `"geo/shapes"` imports the module `shapes` of `geo`. Inside `geo`, its own modules and
   dependencies have names as from its root. The compiler does not load the entry of a dependency.
 
 #### Registry requirements

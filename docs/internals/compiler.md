@@ -522,7 +522,7 @@ The driver runs the entry two times for a package:
 
 The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizBrowser (`browser/`), GizDesk
 (`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
-it by that name, not by a relative path, as it imports a dependency (`package:module`).
+it by that name, not by a relative path, as it imports a dependency (`package/module`).
 
 | Import | File |
 | --- | --- |
