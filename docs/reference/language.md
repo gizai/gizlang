@@ -757,6 +757,12 @@ and `T | null` are `Option<T>`.
 
 ### Built-in functions
 
+A built-in or SDK name that the compiler writes for a form (the `filled` of `new Array(n).fill(x)`, the `string` of a
+template hole, the `undefined` of `p?.name`, the `Map` of `Record<K, V>`, the `Unit` of `Promise<void>`) is always the
+built-in or the SDK's: a declaration of the program with that name does not change the form. The forms read their
+written roots as the ambient names: `Math.PI`, `console.log`, `String(x)`, `JSON.parse`, `Array.from`,
+`new Array(n).fill(x)`, `Promise.all` and `Vec.withCapacity` keep their meaning beside a local or function of that name.
+
 | Built-in | Meaning |
 | --- | --- |
 | `x.length` | The elements of bytes, a Vec or a view. For a string, `s.length` is its UTF-16 code units, as in TypeScript (`s[i]` and `s.slice(a, b)` count them too). Its bytes are `s.byteLength`. |
