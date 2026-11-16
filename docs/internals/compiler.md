@@ -1295,7 +1295,7 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 - Write a golden by hand from the specification. Check it against the native run.
 - Each `tests/language/graphs/NAME.giz` keeps its committed canonical `NAME.gizgraph`.
 - Each case also has a second route to its golden, with no second implementation to maintain:
-  its canonical projection must be a fixed point and print the golden at -O2.
+  its canonical projection must be a fixed point and print the golden.
   Thus this check is sharded and cached with the case.
 
 ## Canonical graph
