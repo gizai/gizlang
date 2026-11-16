@@ -10,8 +10,8 @@ import path from 'node:path'
 // package carries none of it: the first command that needs it installs it at once, with no question, by gizstack.com's
 // own install script for this OS, which names the download size first, checks the release signature and every file,
 // and selects the version (a project pin or the active one). Later runs execute the installed program at once.
-// GIZ_TOOLCHAIN names another gizlang program instead: a checkout's bin/giz sets it to its bin/gizlang, so a
-// checkout runs its own toolchain and installs nothing.
+// GIZ_TOOLCHAIN names another gizlang program instead: a checkout's bin/giz sets it to its bin/gizlang. Inside a
+// Gizlang checkout, giz runs that checkout's toolchain too, and installs nothing.
 const SITE = 'https://gizstack.com'
 // The toolchain's public commands by help group, written from its command table (tools/cli/commands.giz) by
 // tools/cli/npm/commands.giz. Only these, or a program file, install it: an agent that asks for help on a command that
@@ -25,10 +25,23 @@ export function toolchainRoot(env = process.env) {
   return env.GIZ_INSTALL || path.join(os.homedir(), '.giz')
 }
 
-/** The file of PROGRAM (gizlang or gizdb): GIZ_TOOLCHAIN for gizlang when it is set, else the installed one, whose
- * launcher a release installs as bin/giz (tools/distribution/targets.giz COMMAND). */
+/** The bin/gizlang of the Gizlang checkout that holds folder `from`, or undefined: inside a checkout, giz runs the
+ * checkout's own toolchain, as its bin/giz does, not an older installed release. */
+export function checkoutToolchain(from = process.cwd()) {
+  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
+    const program = path.join(dir, 'bin', 'gizlang')
+    if (!windows && existsSync(program) && existsSync(path.join(dir, 'tools', 'cli', 'npm', 'cli', 'giz.mjs'))) return program
+    if (path.dirname(dir) === dir) return undefined
+  }
+}
+
+/** The file of PROGRAM (gizlang or gizdb): for gizlang, GIZ_TOOLCHAIN when it is set, else the toolchain of the
+ * checkout around the current folder (checkoutToolchain); else the installed one, whose launcher a release installs
+ * as bin/giz (tools/distribution/targets.giz COMMAND). */
 function programFile(program, env = process.env) {
   if (program === 'gizlang' && env.GIZ_TOOLCHAIN) return env.GIZ_TOOLCHAIN
+  const checkout = program === 'gizlang' ? checkoutToolchain() : undefined
+  if (checkout) return checkout
   return path.join(toolchainRoot(env), 'bin', (program === 'gizlang' ? 'giz' : program) + (windows ? '.exe' : ''))
 }
 
