@@ -1205,6 +1205,11 @@ as a string of its digits. Use it where a browser reads the JSON: a JavaScript n
 `others`: then it stays among the words for a later parse. `Flags.has`, `text`, `all`, `whole` and `real` read the
 flags; `whole` and `real` throw on a value that is not a number.
 
+### `gizlang/keys`
+
+`SHIFT`, `CONTROL`, `ALT` and `META` are the modifier bits of an input event. A native window (`gizlang/window`) and a
+page's events (`gizapp/client/page`) both give them.
+
 ### `gizlang/toml`
 
 TOML 1.0 on the JSON value model:
