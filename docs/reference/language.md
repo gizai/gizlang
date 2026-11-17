@@ -648,7 +648,8 @@ function describe(n: i64): string {
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
   (a function that does not throw, with no `try` block around), it is a fault (R004). A fault runs no `finally`
   block, and a cancelled task ends by a fault (12): what must be given back when a task is cancelled is a handle the
-  task owns (the runtime closes it), not a `finally`.
+  task owns (the runtime closes it), not a `finally`, or a section in `using held = Task.shield();`, which a cancel
+  does not cut: it takes effect at the task's first wait after the section (a pool's loan, a lock, a taken cell).
 - `using x = e;` in a block is `const x = e;` with the rest of the block in `try { ... } finally { x.dispose(); }`, as
   TypeScript 5.2 runs it: `x` is disposed at every exit of the block, and two of them in reverse order. A class names
   the method `[Symbol.dispose]()`, which is its method `dispose`.

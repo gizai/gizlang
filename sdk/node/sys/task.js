@@ -28,6 +28,8 @@ export function gizlang_task_nanos() { return Number(process.hrtime.bigint()); }
 export function gizlang_task_reserve(queue) { const c = runtime.channelOf(queue); return c !== undefined && c.items.length > 0 ? 1 : 0; }
 // Task.turn: the next microtask ends the turn, and every await waits for at least one, so an await always changes it.
 let turns = 0; let turning = false;
+// Node runs no task that a cancel stops mid-wait: a shield has nothing to hold.
+export function gizlang_task_shield(delta) { return 0; }
 export function gizlang_task_turn() {
     if (!turning) { turning = true; queueMicrotask(() => { turns += 1; turning = false; }); }
     return turns;
