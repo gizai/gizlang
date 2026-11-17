@@ -7,7 +7,7 @@
 //   program.call("act", input)  // an `export function act(input: bytes): bytes`
 //   program.main()              // a process main's exit status
 // As a Node command it runs main: node runtime/wasm.mjs PROGRAM.wasm
-export async function instantiate(code, console = lines()) {
+export async function instantiate(code, console = lines(), services = {}) {
     let memory;
     const write = (stream, address, length) => console.write(stream, new Uint8Array(memory.buffer, Number(address), Number(length)).slice());
     const clock = () => BigInt(Date.now());
@@ -21,28 +21,42 @@ export async function instantiate(code, console = lines()) {
     // System.exit ends the run: main returns its code, and a host call throws it.
     const quit = (code) => { throw new Exit(code); };
     // Bytes give {module, instance}; a Module (an edge host compiles it at deploy) gives the Instance.
-    const made = await WebAssembly.instantiate(code, { gizlang: { write, clock, random, quit } });
+    const made = await WebAssembly.instantiate(code, { ...services, gizlang: { write, clock, random, quit } });
     const instance = made instanceof WebAssembly.Instance ? made : made.instance;
     memory = instance.exports.memory;
     const x = instance.exports;
+    const names = new Map();
+    const callView = (name, input = new Uint8Array(0)) => {
+        let encoded = names.get(name);
+        if (!encoded) {
+            encoded = new TextEncoder().encode(name);
+            if (!encoded.length || encoded.length > 256) throw new Error("gizlang: export name must hold 1 to 256 bytes");
+            names.set(name, encoded);
+        }
+        // Input may alias the previous output. Keep it before gizlang_call releases that output or memory grows.
+        if (input.buffer === memory.buffer) input = input.slice();
+        let at = 0n;
+        if (input.length) {
+            at = x.gizlang_input(BigInt(input.length));
+            if (!at) throw new Error("gizlang: no memory for the input");
+            new Uint8Array(memory.buffer, Number(at), input.length).set(input);
+        }
+        new Uint8Array(memory.buffer, Number(x.gizlang_name()), encoded.length).set(encoded);
+        const status = x.gizlang_call(x.gizlang_name(), BigInt(encoded.length), at, BigInt(input.length));
+        if (status) throw new Error(`runtime R${String(status).padStart(3, "0")}`);
+        return new Uint8Array(memory.buffer, Number(x.gizlang_output()), Number(x.gizlang_output_length()));
+    };
     return {
+        /** The module's linear memory. A view must be renewed after a call that can grow it. */
+        get memory() { return memory; },
         main() { try { return x.main(0, 0n); } catch (error) { if (error instanceof Exit) return error.code; throw error; } },
         /** INPUT (a Uint8Array) to the export NAME; its result bytes, or an
          * Error naming the fault as the native runtime prints it. */
         call(name, input = new Uint8Array(0)) {
-            const encoded = new TextEncoder().encode(name);
-            if (encoded.length > 256) throw new Error("gizlang: export name longer than 256 bytes");
-            new Uint8Array(memory.buffer, Number(x.gizlang_name()), encoded.length).set(encoded);
-            let at = 0n;
-            if (input.length) {
-                at = x.gizlang_input(BigInt(input.length));
-                if (!at) throw new Error("gizlang: no memory for the input");
-                new Uint8Array(memory.buffer, Number(at), input.length).set(input);
-            }
-            const status = x.gizlang_call(x.gizlang_name(), BigInt(encoded.length), at, BigInt(input.length));
-            if (status) throw new Error(`runtime R${String(status).padStart(3, "0")}`);
-            return new Uint8Array(memory.buffer, Number(x.gizlang_output()), Number(x.gizlang_output_length())).slice();
+            return callView(name, input).slice();
         },
+        /** A borrowed output, valid until the next call or memory growth. Consume it before returning to the host. */
+        callView,
     };
 }
 /** System.exit's code, thrown out of the module. */
