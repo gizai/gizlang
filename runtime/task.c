@@ -274,6 +274,7 @@ struct Gizlang_Task {
     Gizlang_Task *next_ready, *waiters, *next_waiter;
     TaskState state;
     int started, cancelled, finishing, deadlocked, taken;
+    int shield;          /* Task.shield: while above 0, a cancel waits; the first wait after the last unshield faults (12). */
     int cell_cancelled;  /* Cell.wait has returned -1 for this task: its next wait must end it. */
     int joiners;  /* tasks parked in await_done on it: a retired record waits for them */
     int replay_woken;  /* a replayed batch woke it (replay.h): its sleep's timer fired */
@@ -772,7 +773,7 @@ Gizlang_Task *gizlang_task_current(Gizlang_Context *context) {
     Gizlang_Scheduler *scheduler = of(context);
     return scheduler ? scheduler->current : NULL;
 }
-int gizlang_task_cancelled(Gizlang_Task *task) { return task && task->cancelled && !task->finishing; }
+int gizlang_task_cancelled(Gizlang_Task *task) { return task && task->cancelled && !task->finishing && !task->shield; }
 void gizlang_task_wake(Gizlang_Task *task) {
     if (task && task->state == TASK_PARKED) {
         if (gizlang_profile_on) gizlang_profile_wake(profile_of(task));
@@ -962,7 +963,7 @@ static void free_retired(Gizlang_Scheduler *scheduler) {
 static void finish_children(Gizlang_Scheduler *scheduler, Gizlang_Task *self) {
     self->finishing = 1;
     for (Gizlang_Task *child = self->children; child; child = child->sibling)
-        if (child->state != TASK_DONE) { child->cancelled = 1; gizlang_task_wake(child); }
+        if (child->state != TASK_DONE) { child->cancelled = 1; if (!child->shield) gizlang_task_wake(child); }
     /* From the head after each wait: another task may join (retire) a child meanwhile. */
     for (;;) {
         Gizlang_Task *child = self->children;
@@ -1163,8 +1164,10 @@ int32_t gizlang_task_contained(Gizlang_Context *context, Gizlang_PlacedRun run, 
     Gizlang_TaskDefer mark = {0}; gizlang_task_defer(context, &mark);
     int outermost = mark.task == &scheduler->root && !scheduler->root_mark;
     if (outermost) scheduler->root_mark = &mark;
-    int64_t traced = context->traced;
+    int64_t traced = context->traced; int shield = self->shield;
     int32_t status = run(context, box, place);
+    /* A fault left its shields unended: the task goes on at the level it had. */
+    if (status) self->shield = shield;
     scheduler->contained = 0;
     if (outermost) scheduler->root_mark = NULL;
     if (!status || status == GIZLANG_FAULT_CANCELLED || gizlang_task_cancelled(self)) { gizlang_task_undefer(&mark); return status; }
@@ -1229,7 +1232,7 @@ int32_t gizlang_task_cancel(Gizlang_Context *context, int64_t id, int64_t *accep
     if (!task) return refuse("Task.cancel: the task is not there (it ended and a join took it)");
     if (task->state == TASK_DONE || task->cancelled) return 0;
     task->cancelled = 1; *accepted = 1;
-    if (task->state == TASK_PARKED && !task->finishing) gizlang_task_wake(task);
+    if (task->state == TASK_PARKED && !task->finishing && !task->shield) gizlang_task_wake(task);
     return 0;
 }
 
@@ -1299,6 +1302,16 @@ int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int6
     int64_t fault = 0; int32_t error = gizlang_task_join(context, id, &fault);
     if (error) *status = error;
     return fault;
+}
+/* Task.shield and its dispose: DELTA (1 or -1) on the running task's shield; the level after. A cancel that came while
+ * it was above 0 takes effect at the task's next wait. */
+int64_t gizlang_task_shield(int32_t *status, Gizlang_Context *context, int64_t delta) {
+    Gizlang_Scheduler *scheduler = of(context);
+    if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    Gizlang_Task *self = scheduler->current;
+    self->shield += (int)delta;
+    if (self->shield < 0) self->shield = 0;
+    return self->shield;
 }
 /* Task.turn: changes each time a task of this thread leaves the CPU (a wait, a yield, a switch). Until it changes, the
  * running task has received nothing, so what it read of the world before still stands for it (sqlite Database.version). */
