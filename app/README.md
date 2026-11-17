@@ -142,7 +142,9 @@ is also the clear color; an environment with a `zenith` color draws a sky instea
 sun disc). `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
 its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
 `gizlang/gltf.model` reads from a glTF or GLB file (its scene's triangles with each node's transform applied, their
-materials and maps), and `bounds` gives a model's size, to scale it to meters. A `Texture` is decoded mip levels:
+materials and maps), and `bounds` gives a model's size, to scale it to meters. `gizlang/gltf.rig` reads a skinned,
+animated model: `model` declares its parts (one instance), and `pose` draws it bent by `Rig.palettes`, the joint
+matrices of a moment of a looping clip. A `Texture` is decoded mip levels:
 `gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps, and
 `uploadTexture` is the one upload of a map. A Stage uploads a texture once per name, so a model's parts share their
 images. `Mesh` takes the same lighting through `Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap`
