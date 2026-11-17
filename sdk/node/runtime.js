@@ -546,8 +546,12 @@ export function bitmask(mask, bits = 64) {
     mask.forEach((m, i) => { if (m === true || (typeof m !== "boolean" && (m < 0 || Number(m) >= top))) { u |= 1n << BigInt(i); } });
     return unsigned(u);
 }
-/** Each lane of INDEX picks the lane of TABLE at it modulo the table's lane count (language.md). */
-export function lookup(table, index) { return index.map((i) => table[Number(i) % table.length]); }
+/** Each lane of INDEX picks the lane of TABLE at it modulo the table's lane count (language.md), a negative index too,
+ * as native code does (index & (lanes - 1)). */
+export function lookup(table, index) {
+    const n = table.length;
+    return index.map((i) => table[((Number(i) % n) + n) % n]);
+}
 /** The lanes at INDEX of A, then of B: `shuffle(a, [k...])` or `shuffle(a, b, [k...])` (language.md). */
 export function shuffle(a, b, index = undefined) {
     const lanes = index === undefined ? a : [...a, ...b]; return (index ?? b).map((i) => lanes[Number(i)]);
