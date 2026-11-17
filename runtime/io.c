@@ -1556,11 +1556,12 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     const char *reads=NULL;const int confine=confined_env(options.env,&reads);(void)reads;
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
-    if(confine&&(detached||!args||!args[0]||!self_executable(self))){free(traced);free(process);return UV_EPERM;}
-    if((gizlang_spawn_dies_with_parent||confine)&&!detached&&args&&args[0]&&self_executable(self)){
+    if(confine&&(!args||!args[0]||!self_executable(self))){free(traced);free(process);return UV_EPERM;}
+    if(((gizlang_spawn_dies_with_parent&&!detached)||confine)&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
         wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
-        snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",(long)getpid());
+        /* Parent 0: a detached child, confined, that nothing ends with this process (exec_child). */
+        snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",detached?0L:(long)getpid());
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
         options.file=self;options.args=wrapped;
     }

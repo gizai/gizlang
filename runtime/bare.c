@@ -140,6 +140,16 @@ Gizlang_Heap *gizlang_services_heap(Gizlang_Context *at) { return at && at == gi
 /* No tasks here: a taken Ref is the one program's (heap.giz take). */
 int64_t gizlang_task_taker(void) { return 1; }
 void gizlang_task_busy(int64_t mark) { (void)mark; }
+/* Task.parallel with one thread (parallel.c is the threaded one): each index in order on the caller, until one
+ * faults. Without it a program whose library decodes in parallel (Image.textures) did not link for wasm. */
+int32_t gizlang_parallel(Gizlang_Context *ctx, int32_t (*run)(Gizlang_Context *, void *, int64_t, void *), void *shared,
+    int64_t count, void *cells, int64_t size) {
+    for (int64_t index = 0; index < count; index++) {
+        int32_t status = run(ctx, shared, index, (char *)cells + index * size);
+        if (status) return status;
+    }
+    return 0;
+}
 int32_t gizlang_bare_open(void) {
     if (world_heap) return 0;
     Gizlang_ServiceLimits limits = GIZLANG_PROCESS_LIMITS;

@@ -765,7 +765,8 @@ const ran = sys.ranBounded("/bin/sh", ["-lc", "make"], o, undefined, { milliseco
 `_NETWORK` ([settings](../reference/settings.md)), which it takes out of `environment`. The child
 starts as the runtime's own executable first (`runtime/io.c`): that step confines itself, then
 becomes the program (Linux, macOS) or starts it (Windows), so the child never runs unconfined. A
-child that cannot start that way is refused (`EPERM`). A Gizlang program started with the
+child that cannot start that way is refused (`EPERM`), and so is a `detached` one on Windows, whose job would end
+it; on Linux and macOS a detached child is confined the same way and outlives this process. A Gizlang program started with the
 variables by another program confines itself before any of its code runs, while it has one
 thread. The variables are removed, so what the child starts is confined the same way but not told
 so.
