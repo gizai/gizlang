@@ -168,7 +168,7 @@ Markup that reads the state is bound, and the server renders the same value firs
 - `name={expr}` on an element: a boolean attribute of a fixed list (`hidden`, `disabled`, `checked`, `readonly`, `required`,
   `selected`, `open`, `multiple`, `autofocus`, `inert`) is present when true; any other attribute takes the text of the value.
 - `class:name={expr}`: the class is on when true.
-- `ref={name}` on an element: `name` is that element of the section (`Element`, gizlang/surface). A component cannot take a ref.
+- `ref={name}` on an element: `name` is that element of the section (`Element`, gizapp/section). A component cannot take a ref.
 
 An event names a function of the section: `onclick={save}` or `onclick={save()}`. `on:surface-error={failed}` names an event
 of a custom element. The compiler writes `data-on="click:save"` on the element, and kernel/elements.js sends the action to the
@@ -177,9 +177,12 @@ and the answer is empty patches, so no request goes to the server. The function 
 form of its scalar fields (`message=...`). After each such turn the browser renders every binding again. A server `onclick` is
 still a server action: an event whose name is not a function of the section is one.
 
-The module's `start` is the entry of the section: it binds the markup and renders it. The client folder of a page links it:
-`client/main.giz` imports the page and exports `start`, and the app imports `./client/.script` as text (tools/cli/browserscript.giz).
-The folder's `.script` links the relative `.giz` files it reaches; an import of a `gizapp` module from it is not linked yet.
+The section's `start` is its entry: it binds the markup and renders it. The app imports the section as one script for a
+browser, `import {text} from "./Page.ghtml.script";`, which runs `start` (tools/cli/browserscript.giz). The script links
+the section alone (its imports, state, functions and `start`) and what it imports: the page's server markup and its
+components stay on the server. A section imports browser modules only:
+`gizapp/section` (its runtime, and `surfaceIn` for a `Surface`: `save`, `load`, `call`, `render`, `fullscreen`, `mute`) and the SDK's
+modules a browser runs. A server module (`gizapp/surface`, `gizapp/assets`) in a client script is an error of the link.
 
 ## 5. Tables and queries
 
