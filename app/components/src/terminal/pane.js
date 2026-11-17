@@ -68,8 +68,14 @@ export class Pane extends EventTarget {
     this.dispatchEvent(new CustomEvent("state", { detail: state }));
   }
 
+  // One socket at a time: a second call while a ticket is on its way returns.
   async connect() {
-    if (this.disposed || this.ws) return;
+    if (this.disposed || this.ws || this.connecting) return;
+    this.connecting = true;
+    try { await this.dial(); } finally { this.connecting = false; }
+  }
+
+  async dial() {
     clearTimeout(this.timer);
     this.setState("connecting", this.failures ? "Reconnecting…" : "");
     this.refit(true);

@@ -59,17 +59,21 @@ class GizDesktop extends HTMLElement {
   disconnectedCallback() {
     this.rfb?.disconnect();
     this.rfb = null;
-    for (const kind of ["speaker", "microphone"]) this.sound?.[kind]?.();
+    for (const kind of ["speaker", "microphone"]) { const stop = this.sound?.[kind]; if (typeof stop === "function") stop(); }
   }
 
   // Turn KIND on or off; BUTTON shows which.
   async toggle(kind, button) {
     const stop = this.sound[kind];
+    if (stop === "starting") return;
     if (stop) { stop(); this.sound[kind] = null; button.setAttribute("aria-pressed", "false"); return; }
     button.setAttribute("aria-pressed", "true");
+    // A second click while it starts does nothing, so one stream runs.
+    this.sound[kind] = "starting";
     try {
       this.sound[kind] = await (kind === "speaker" ? this.speak(await this.address(kind)) : this.listen(await this.address(kind)));
     } catch (e) {
+      this.sound[kind] = null;
       button.setAttribute("aria-pressed", "false");
       this.say(this.dataset.s, `${kind === "speaker" ? "Sound" : "The microphone"} did not start: ${e.message}`);
     }
@@ -115,6 +119,11 @@ class GizDesktop extends HTMLElement {
   // Send what the browser records: mono float blocks become s16 samples.
   async listen(url) {
     const media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    // A step that throws after the microphone opened turns it off again.
+    try { return await this.record(url, media); } catch (e) { for (const t of media.getTracks()) t.stop(); throw e; }
+  }
+
+  async record(url, media) {
     const audio = await this.context();
     const source = audio.createMediaStreamSource(media);
     const node = new AudioWorkletNode(audio, "giz-record");
