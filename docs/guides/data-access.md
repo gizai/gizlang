@@ -229,7 +229,7 @@ Three rules keep writes safe:
   stored count is the record's, and adds one to it. A record that another writer saved is a 409; a record that is
   not there is a 404.
 - **One error.** Every verb and answer throws `Model.Rejection`. Its `kind()` is `"missing"`, `"conflict"`, `"denied"`,
-  `"invalid"`, `"tooLarge"` or `"failed"`; `message` is for people. GizWeb turns it into the response by its `status`.
+  `"invalid"`, `"tooLarge"` or `"failed"`; `message` is for people. GizApp turns it into the response by its `status`.
 
 ## Scope data access to the caller
 
@@ -245,7 +245,7 @@ it gives a `Db` whose every verb the Gate judges (`gizmodel/gate`, `gizmodel/pol
   stored row to judge. Summarize on a trusted `Db`, or read the rows and fold them.
 - `scoped.trusted()` is the same `Db` without the caller, for the host's own work (a worker's claim, an audit line).
 
-GizWeb's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`, `keys`,
+GizApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`, `keys`,
 `createRow`, `createRows`, `saveRow`, `patchRow`, `removeRow`, `hasRow`. Code that has the record type uses `insert` and
 `save`.
 
@@ -278,7 +278,7 @@ function main(): void {
   that receives an external change stream keeps its own feed (`gizmodel/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,
   `Data.inside(tx)` is the `Db` of that transaction.
-- A GizWeb page follows its reads for you; see [GizWeb live updates](web.md#live-updates).
+- A GizApp page follows its reads for you; see [GizApp live updates](app.md#live-updates).
 
 ## Other databases
 
@@ -286,7 +286,7 @@ function main(): void {
 | --- | --- | --- |
 | GizDB (served folder or engine) | reads, writes, scopes, native watch | `matching` (BM25) is GizDB only |
 | PostgreSQL | reads, writes, schemas, feed watch | TLS: `sslmode=require`, `verify-ca`, `verify-full`; `sslrootcert=FILE`. `&pool=N` sets the pool |
-| SQLite | reads, writes, attached schemas, feed watch | GizWeb's `Local.app` refuses a `.db` `DATABASE_URL`; direct use is fine |
+| SQLite | reads, writes, attached schemas, feed watch | GizApp's `Local.app` refuses a `.db` `DATABASE_URL`; direct use is fine |
 | MySQL, MariaDB, other ODBC | typed reads | Needs the system driver manager and the driver. Writes use the SQL of GizDB and PostgreSQL (`ON CONFLICT`); test them on your driver |
 
 What an engine lacks is refused with a message, never approximated. Never write a password into source or logs.
@@ -326,4 +326,4 @@ quotas of a GizDB server are in the [server guide](gizdb-server.md).
 A framework that builds queries at run time (a grid over any Shape) uses the tree under `Query`
 (`gizmodel/sql/tree`) and the write specs of `gizmodel/data`. An application does not need them.
 
-The checks are `tests/db/data-access`, `tests/db/relay/run.giz` and `tests/web/data/records/run.giz`.
+The checks are `tests/db/data-access`, `tests/db/relay/run.giz` and `tests/app/data/records/run.giz`.

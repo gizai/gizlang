@@ -2,13 +2,13 @@
 
 ## Reporting a Vulnerability
 
-Report security vulnerabilities in Gizlang, GizWeb, GizDB, GizFS, GizAI, GizDesk, the installer, or `gizstack.com` privately via [GitHub Security Advisories](https://github.com/gizai/gizlang/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
+Report security vulnerabilities in Gizlang, GizApp, GizDB, GizFS, GizAI, GizDesk, the installer, or `gizstack.com` privately via [GitHub Security Advisories](https://github.com/gizai/gizlang/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
 
 Please include:
 
 1. The toolchain version (`giz version` or commit hash) and target platform (`uname -a`).
 2. A minimal reproduction program, request trace, or configuration.
-3. The observed impact and affected package (`runtime/`, `db/`, `web/`, `desk/`, etc.).
+3. The observed impact and affected package (`runtime/`, `db/`, `app/`, `desk/`, etc.).
 
 ### Response SLA
 
@@ -18,7 +18,7 @@ Please include:
 
 ## Scope
 
-- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `db`, `fs`, `web`, `browser`, `vm`, `ai`, `hw`, `desk`, `tools`), released toolchains and `gizdb` binaries, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `*.giz.sh`.
+- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `db`, `fs`, `app`, `browser`, `vm`, `ai`, `hw`, `desk`, `tools`), released toolchains and `gizdb` binaries, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `*.giz.sh`.
 - **Out of scope:** volumetric denial-of-service against hosted services, social engineering, and automated scanner output without a demonstrable exploit path.
 
 ## Isolation model

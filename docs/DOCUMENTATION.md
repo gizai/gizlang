@@ -29,13 +29,13 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Editors and the language server | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |
 | Debugging | [`guides/debugging.md`](guides/debugging.md) | [`internals/tools.md`](internals/tools.md#debugger) |
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
-| GHTML syntax | [`reference/ghtml.md`](reference/ghtml.md) | [`guides/web.md`](guides/web.md), [`internals/web.md`](internals/web.md) |
-| Web application workflow | [`guides/web.md`](guides/web.md) | [`internals/web.md`](internals/web.md) |
-| Localization of pages | [`guides/web.md`](guides/web.md) (procedure), [`reference/ghtml.md`](reference/ghtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
-| Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`web/components/README.md`](https://github.com/gizai/gizlang/blob/main/web/components/README.md), [`reference/ghtml.md`](reference/ghtml.md) |
+| GHTML syntax | [`reference/ghtml.md`](reference/ghtml.md) | [`guides/app.md`](guides/app.md), [`internals/app.md`](internals/app.md) |
+| Web application workflow | [`guides/app.md`](guides/app.md) | [`internals/app.md`](internals/app.md) |
+| Localization of pages | [`guides/app.md`](guides/app.md) (procedure), [`reference/ghtml.md`](reference/ghtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
+| Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`app/components/README.md`](https://github.com/gizai/gizlang/blob/main/app/components/README.md), [`reference/ghtml.md`](reference/ghtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
 | GizDB use | [`guides/data.md`](guides/data.md) | [`guides/vector.md`](guides/vector.md), [`guides/gizdb-server.md`](guides/gizdb-server.md), [`guides/gizdb-replication.md`](guides/gizdb-replication.md), [`internals/database.md`](internals/database.md) |
-| Search: full text, typeahead and hybrid | [`guides/data.md`](guides/data.md) (SQL), [`guides/web.md`](guides/web.md) (pages) | [`guides/vector.md`](guides/vector.md), [`internals/database.md`](internals/database.md) |
+| Search: full text, typeahead and hybrid | [`guides/data.md`](guides/data.md) (SQL), [`guides/app.md`](guides/app.md) (pages) | [`guides/vector.md`](guides/vector.md), [`internals/database.md`](internals/database.md) |
 | GizFS use and operations | [`guides/storage.md`](guides/storage.md), [`guides/storage-range.md`](guides/storage-range.md) | [`internals/storage.md`](internals/storage.md) |
 | Compute, images and video | [`guides/compute.md`](guides/compute.md) | [`guides/ml.md`](guides/ml.md), [`internals/compute.md`](internals/compute.md) |
 | Language models: run, serve, convert, tune, measure | [`guides/llm.md`](guides/llm.md) | [`bench/ai/llm/README.md`](https://github.com/gizai/gizlang/blob/main/bench/ai/llm/README.md), [`internals/compute.md`](internals/compute.md) |

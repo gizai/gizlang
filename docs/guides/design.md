@@ -1,24 +1,24 @@
 ---
-description: Design the screens of any GizWeb app with one design system of parts, tokens and themes.
+description: Design the screens of any GizApp app with one design system of parts, tokens and themes.
 ---
-# Design screens with GizWeb
+# Design screens with GizApp
 
-GizWeb ships one design system. Every app uses it: a site of pages, an admin, an agent workspace, a data
+GizApp ships one design system. Every app uses it: a site of pages, an admin, an agent workspace, a data
 studio. You write what a screen shows. The parts give it a look that works on a phone and on a desktop, in
 light and dark, with a keyboard and a screen reader, and under every accessibility setting of the browser.
 
-- The guide is for developers who build screens with GizWeb. It assumes you can serve a page
-  ([GizWeb guide](web.md)) and write a `.ghtml` file ([GHTML](../reference/ghtml.md)).
+- The guide is for developers who build screens with GizApp. It assumes you can serve a page
+  ([GizApp guide](app.md)) and write a `.ghtml` file ([GHTML](../reference/ghtml.md)).
 - The quick start builds one screen and changes its brand. Each later section answers one question.
 - Each example ran on the current toolchain. The screenshots are of that run.
 
 ## The model in one picture
 
 ```text
- tokens        web/theme/base.json, dark.json      --color-accent, --text-sm, --radius-lg, --spacing
+ tokens        app/theme/base.json, dark.json      --color-accent, --text-sm, --radius-lg, --spacing
    │           built-in presets (ocean, emerald, amber, rose) or a brand overlay of a few tokens
    ▼
- parts         web/components/{controls,ui}.css    .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
+ parts         app/components/{controls,ui}.css    .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
    │           cascade layer `components`
    ▼
  screens       your .ghtml files                   which parts, in which order, with what data
@@ -30,7 +30,7 @@ Three rules follow from it:
 1. **A screen uses parts.** A card is `class="ui-card"`, not a rule of your own that looks like a card.
 2. **A value is a token.** A color, a size, a radius or a shadow is `var(--…)`. A raw `#5b5bd6` or `13px` is a
    defect.
-3. **A missing part goes into GizWeb.** Then every app gets it, with its dark mode, its focus ring and its
+3. **A missing part goes into GizApp.** Then every app gets it, with its dark mode, its focus ring and its
    phone layout.
 
 This repository holds its own code to the same rule (the "One design system" line of
@@ -107,10 +107,10 @@ the two cards side by side.
 `main.giz` puts the brand over the default theme and serves the site:
 
 ```typescript gizlang title="main.giz"
-import * as Web from "gizweb";
-import * as Pages from "gizweb/pages";
+import * as Web from "gizapp";
+import * as Pages from "gizapp/pages";
 import * as Local from "gizdb/app";
-import * as Tokens from "gizweb/tokens";
+import * as Tokens from "gizapp/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
@@ -161,7 +161,7 @@ inputs).
 | `ui-tag` | `<span class="ui-tag">` | A plain label beside a name. A state with a meaning is a badge. |
 | meter | `<progress max="100" value={n} aria-label="Used">` | How much of a whole is done or used. A page sets only its width. |
 | `ui-output` | head with `data-s="ok"` or `"failed"`, `h3` and `pre` panes | The output of a run. An empty `pre` shows its `data-empty` text. |
-| Region | the `Region` component, a `Load` value | Loading, empty, failed and ready, with the same markup everywhere ([data states](https://github.com/gizai/gizlang/blob/main/web/components/README.md#data-states)). |
+| Region | the `Region` component, a `Load` value | Loading, empty, failed and ready, with the same markup everywhere ([data states](https://github.com/gizai/gizlang/blob/main/app/components/README.md#data-states)). |
 
 ### Forms and actions
 
@@ -178,11 +178,11 @@ inputs).
 | `[data-err]` | `<small data-err>` | The kernel writes a refusal there. It takes its own row, in the danger color, and is gone while empty. |
 
 The components with more than one element are `Field`, `DateField`, `Check`, `Chip`, `Combobox`, `Dialog`, `Menu`
-and `Chart`. Their props and markup are in [the components reference](https://github.com/gizai/gizlang/blob/main/web/components/README.md#form-and-interaction-controls).
+and `Chart`. Their props and markup are in [the components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md#form-and-interaction-controls).
 Documentation and site parts (`Callout`, `Tabs`, `SiteHeader`, `DocsLayout`, …) are there too, and so are the
 agent parts (`ChatWorkspace`, `ChatMessage`, the composer).
 
-Document controls and the grid's shadow controls use the same `web/components/controls.css`.
+Document controls and the grid's shadow controls use the same `app/components/controls.css`.
 `uiComponents()` includes it for pages; `gridScript()` embeds it for the grid. Both read the host's theme tokens.
 Grid views use `ui-toolbar` for their settings and navigation, with the same focus, disabled and touch rules as forms.
 Keep the grid at its container's width: its own scroller handles wide data, while its controls wrap.
@@ -195,7 +195,7 @@ The workspace example, in dark mode and at 390 px in light mode:
 
 ## Tokens
 
-The tokens are DTCG JSON in `web/theme/base.json`, with a `dark.json` overlay. Each group is a Tailwind v4 theme
+The tokens are DTCG JSON in `app/theme/base.json`, with a `dark.json` overlay. Each group is a Tailwind v4 theme
 namespace, so `color.accent` is `--color-accent` and, under Tailwind, `bg-accent`.
 
 | Group | Tokens | Use |
@@ -236,8 +236,8 @@ the code colors) below 4.5:1 is an error that names the pair and the ratio. A co
 `Web.uiTheme()` is the default base and its dark overlay. Add your themes after it:
 
 ```typescript gizlang title="theme.giz"
-import * as Web from "gizweb";
-import * as Tokens from "gizweb/tokens";
+import * as Web from "gizapp";
+import * as Tokens from "gizapp/tokens";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {
@@ -254,7 +254,7 @@ An app shell of its own takes the same sheet: `App.shell(lang, handlers, theme +
 
 ## The cascade
 
-GizWeb's parts are in the cascade layer `components`, after `base`:
+GizApp's parts are in the cascade layer `components`, after `base`:
 
 ```css
 @layer base, components;
@@ -264,7 +264,7 @@ GizWeb's parts are in the cascade layer `components`, after `base`:
 | Where a rule is | Wins over | Use it for |
 | --- | --- | --- |
 | `@layer base` | nothing | The app's element defaults: `a`, `svg`, `button`. |
-| `@layer components` | `base` | GizWeb's parts. |
+| `@layer components` | `base` | GizApp's parts. |
 | Tailwind utilities | `components` | One-off changes on one element. |
 | A rule outside a layer, a scoped `<style>` | all layers, whatever their specificity | The screen's own layout. |
 
@@ -311,19 +311,19 @@ Every part already answers these settings. A screen made of parts gets them with
 | Print | No site header, footer, docs menus or actions. |
 | Keyboard | A visible `:focus-visible` ring in `--color-link`; menus and dialogs move with the arrow keys and close on Escape. |
 
-## Add a part to GizWeb
+## Add a part to GizApp
 
-When no part fits, add one to GizWeb, not to your app.
+When no part fits, add one to GizApp, not to your app.
 
-1. Search `web/components/ui.css` and `web/components/*.ghtml` for a part that is close. Extend it before you add
+1. Search `app/components/ui.css` and `app/components/*.ghtml` for a part that is close. Extend it before you add
    one.
 2. Write the rules in `ui.css`, after one comment line that says what the part is and its markup. Use only
    tokens. Use logical properties.
-3. If the part needs more than one element, write a component in `web/components/NAME.ghtml` that takes its words
+3. If the part needs more than one element, write a component in `app/components/NAME.ghtml` that takes its words
    from the caller.
 4. Check it in dark mode, at 390 px, with the keyboard, and under `forced-colors`.
-5. Test its markup in `tests/web/ui.test.giz` or `tests/web/controls.test.giz`, and add its row to this guide or to
-   [the components reference](https://github.com/gizai/gizlang/blob/main/web/components/README.md).
+5. Test its markup in `tests/app/ui.test.giz` or `tests/app/controls.test.giz`, and add its row to this guide or to
+   [the components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md).
 6. Remove the copies that apps kept of it, in the same change.
 
 ## Review a screen
@@ -337,8 +337,8 @@ When no part fits, add one to GizWeb, not to your app.
 
 ## Where to go next
 
-- [GizWeb guide](web.md): routes, actions, forms and live updates.
+- [GizApp guide](app.md): routes, actions, forms and live updates.
 - [GHTML](../reference/ghtml.md): the markup language, scoped style and Tailwind.
-- [Components reference](https://github.com/gizai/gizlang/blob/main/web/components/README.md): props and markup of each component, data states and Web
+- [Components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md): props and markup of each component, data states and Web
   Components.
-- [Web architecture](../internals/web.md): how the shell, the kernel and the parts fit together.
+- [Web architecture](../internals/app.md): how the shell, the kernel and the parts fit together.

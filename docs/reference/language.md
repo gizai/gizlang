@@ -1601,7 +1601,7 @@ it runs:
 - A whole screen: `Keys` decodes input (legacy and kitty key reports, bracketed paste, SGR mouse, focus), `listen`
   reads it and the resizes on threads of their own, and `Screen.present(cells)` sends the cells of a
   `gizlang/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
-  terminal draws them. A program draws a screen as a GizWeb app: `gizapps/tui` lays its GHTML pages out on the
+  terminal draws them. A program draws a screen as a GizApp app: `gizapp/tui` lays its GHTML pages out on the
   cell grid (`gridFonts`, `@media (grid)`) and replays the scene on cells (`Scene.replayCells`).
 
 ### `gizlang/progress`
@@ -1874,7 +1874,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   path, headers)` opens one as a client. `socket.receive()` gives the next `Message` (text or
   data, fragments joined, at most `MOST_MESSAGE` bytes) and answers ping; `send`, `sendBytes`,
   `ping` and `close(code, reason)` write. A frame that breaks the protocol closes with 1002, bad
-  UTF-8 text with 1007, a message too large with 1009. GizWeb refuses a cross-site opening.
+  UTF-8 text with 1007, a message too large with 1009. GizApp refuses a cross-site opening.
 - `bytes.isUtf8(start, end)` tells whether `string()` of a range will succeed.
 - `httpDate` writes an HTTP date. `parseHttpDate(value, nowMs)` reads it, including obsolete forms.
 
@@ -1934,7 +1934,7 @@ Routing:
 Middleware is a generic function of the request and the next handler, nested from the
 outermost. `gzip(request, next)` is one example. Thus routes and layers stay ordinary typed calls.
 
-The design of the web stack is in [the web internals](../internals/web.md).
+The design of the web stack is in [the web internals](../internals/app.md).
 
 ### `gizlang/sql/postgres`
 
@@ -2238,7 +2238,7 @@ to this table.
 | `E_MATCH` | A `switch` does not have exactly one `case` for each kind of its union. | Add the missing case, or remove the repeated one. |
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly, or the file does not see it (see Modules). | Check the name and the receiver type: `export function Type.name(self: Type, ...)`; import the module the error names. |
-| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizweb`, `gizlang/http`). |
+| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizapp`, `gizlang/http`). |
 | `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or pin problem. | Fix `package.json`, then run `giz pin` to write the pins again. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |

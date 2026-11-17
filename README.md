@@ -12,7 +12,7 @@
 
 </div>
 
-Gizlang compiles `.giz` programs through LLVM to native code. GizWeb, GizDB, GizFS and GizAI are libraries in the
+Gizlang compiles `.giz` programs through LLVM to native code. GizApp, GizDB, GizFS and GizAI are libraries in the
 same toolchain: start with one process and an embedded database, then connect external databases, storage, models or
 agent tools when the application needs them.
 
@@ -46,7 +46,7 @@ macOS needs Apple's Command Line Tools (`xcode-select --install`). See
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
-| Build a web application | [GizWeb guide](docs/guides/web.md) · [Design screens](docs/guides/design.md) · [Accounts and sign-in](docs/guides/auth.md) · [GHTML reference](docs/reference/ghtml.md) |
+| Build a web application | [GizApp guide](docs/guides/app.md) · [Design screens](docs/guides/design.md) · [Accounts and sign-in](docs/guides/auth.md) · [GHTML reference](docs/reference/ghtml.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Query or operate GizDB | [Use GizDB](docs/guides/data.md) · [Vector search](docs/guides/vector.md) · [Server operations](docs/guides/gizdb-server.md) · [Replication and foreign tables](docs/guides/gizdb-replication.md) |
 | Store files, objects or volumes | [GizFS](docs/guides/storage.md) · [Storage ranges](docs/guides/storage-range.md) |
@@ -69,7 +69,7 @@ belong to [Operations](docs/operations/benchmarks.md); they are never product gu
 | Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
 | Development tools | [`tools`](tools/README.md) | `giz init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
 | Data model and GizDB | [`model`](model/README.md) · [`db`](db/README.md) | Typed schemas and policies, MVCC transactions, columnar analytics, multi-dialect SQL, HNSW vector search, Redis/KV protocol, `pgml` and change streams |
-| GizWeb, browser and apps | [`web`](web/README.md) · [`browser`](browser/README.md) · [`apps`](apps/README.md) | `.ghtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, HTML5/CSS engine and Wayland desktop shell |
+| GizApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.ghtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, terminal and window front ends, and HTML5/CSS engine |
 | GizFS | [`fs`](fs/README.md) | Raft-replicated storage ranges, POSIX files, S3 objects, snapshot block volumes, FUSE/ublk mounts and Reed-Solomon erasure coding |
 | GizAI and GizHW | [`ai`](ai/README.md) · [`hw`](hw/README.md) | Tensors, autograd, CUDA/Vulkan/Metal GPU kernels, classical ML, LLM/diffusion/video/speech models and hardware telemetry |
 | Agent workspace | [`desk`](desk/README.md) | GizDesk workspace, durable agent runs, typed tools, MCP/A2A connections, Incus computer cells, Drive and Data Studio |

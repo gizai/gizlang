@@ -330,7 +330,7 @@ Behavior:
   moves it to the new snapshot and sends `edit FILE` for each changed file, so a changed function body is checked
   alone (the live host drives it the same way). No source file is ever changed.
 - At most three resident compilers run, one for each program of the open documents most recently checked; each keeps
-  its program checked (440 MB for a GizWeb page, flat over 100 edits), and the oldest ends.
+  its program checked (440 MB for a GizApp page, flat over 100 edits), and the oldest ends.
 - A change of a buffer checks again the open documents whose program holds that file. A buffer opened or closed as
   its file is on disk checks no other document.
 - The outline is made only for a symbol, hover, definition, reference or completion request, once

@@ -1,9 +1,9 @@
 ---
-description: Accounts, sessions, teams and sign-in in a GizWeb app, with the library's identity module.
+description: Accounts, sessions, teams and sign-in in a GizApp app, with the library's identity module.
 ---
-# Accounts and sign-in with GizWeb
+# Accounts and sign-in with GizApp
 
-GizWeb's identity module, `Auth`, gives an app its people: accounts, sessions, mailbox
+GizApp's identity module, `Auth`, gives an app its people: accounts, sessions, mailbox
 proofs, teams with roles, API tokens, devices, passkeys and sign-in with an external
 provider. The library keeps the rules and the rows. Your app writes the routes and the
 pages, and it passes the words and the actions to the components.
@@ -13,7 +13,7 @@ pages, and it passes the words and the actions to the components.
 - A session is a row. The cookie holds an opaque id. The database keeps only its digest,
   so a stolen database does not sign anyone in.
 - Passwords are an option. An app that does not keep them never stores a hash.
-- The working example is `tests/web/auth/run.giz`. It runs every rule below against a
+- The working example is `tests/app/auth/run.giz`. It runs every rule below against a
   GizDB folder.
 
 ## Run a complete sign-in app
@@ -180,7 +180,7 @@ owner.
 
 ## Sign-in with a provider
 
-gizweb's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
+gizapp's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
 OpenID nonce.
 
 - `OAuth.start(secret, provider, callback, next)` returns the URL to send the browser to
@@ -237,7 +237,7 @@ the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEA
 
 ## Two-factor sign-in
 
-`web/auth/totp.giz` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
+`app/auth/totp.giz` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
 that common authenticator apps make.
 
 - `start(db, person, now)` makes a new secret, in base32, for the app to show. It is off
@@ -254,7 +254,7 @@ The routes and the second page are the app's. `Auth.signIn` checks the password 
 
 ## OpenID Connect issuer
 
-`web/auth/oidc.giz` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
+`app/auth/oidc.giz` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
 an ID token (ES256), an access token and a refresh token that rotates on each use. The config
 is the JSON file that `GIZSTACK_OIDC` names; `OidcConfig` is its shape. The app reads it once with
 `Oidc.load(path)`, which also reads the key file the config names (the greatest `kid` signs,
@@ -283,8 +283,8 @@ clears `refreshToken`. A person signed out after the import gets nothing.
 
 ## Sub-namespaces
 
-`OAuth` is exported from gizweb itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
-`Auth.Oidc` and `Auth.Password` are the files of `web/auth/`. An app that stores its own account
+`OAuth` is exported from gizapp itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
+`Auth.Oidc` and `Auth.Password` are the files of `app/auth/`. An app that stores its own account
 rows in its own transaction hashes a new password with `Auth.Password.credential(password)`
 and checks one with `Auth.Password.matches`, so every new hash is Argon2id.
 
@@ -303,7 +303,7 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | `Passkeys` | The passkeys, and a form that adds one on this device | `addAction`, `removeAction` |
 | `Devices` | The open devices, with a revoke for each other device and a sign-out of all | `revokeAction`, `signOutAction` |
 
-The components take their styles from GizWeb's parts and tokens, so they match the rest of the app's pages.
+The components take their styles from GizApp's parts and tokens, so they match the rest of the app's pages.
 
 ## Limits
 
@@ -313,5 +313,5 @@ The components take their styles from GizWeb's parts and tokens, so they match t
 
 ## Next steps
 
-- [GizWeb guide](web.md): pages, actions and live data.
+- [GizApp guide](app.md): pages, actions and live data.
 - [Models and policies](model.md): who can read and change a record.

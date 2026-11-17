@@ -895,15 +895,15 @@ function base(path: string): string throws string {
   system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
   page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
 - GizBrowser opens a realm only for a document that runs a script (a script element, a handler
-  attribute, a `javascript:` URL, a GizWeb app's custom elements). Its HTML responses are decoded before tokenization:
+  attribute, a `javascript:` URL, a GizApp app's custom elements). Its HTML responses are decoded before tokenization:
   a BOM precedes the HTTP charset, then a meta declaration in the first 1024 bytes, then Windows-1252. Classic scripts
   and style sheets inherit the document encoding when they declare none; module scripts use UTF-8. `gizlang/encoding`
   owns decoding and label aliases for UTF-8, UTF-16LE/BE, Windows-1252 and EUC-KR (including Windows-949). Invalid
   sequences become U+FFFD, or throw in the SDK decoder's fatal mode. Its EUC-KR index comes from the WHATWG Encoding
   Standard and is reproduced by `tools/encoding/generate.giz` from the pinned upstream index. Other legacy encodings
   are not implemented.
-- A GizWeb app's page runs no script for its kernel:
-  the engine is the host of GizWeb's one kernel (`web/client/kernel.giz`, through `browser/client.giz`), and the view's loop takes the answers of its requests
+- A GizApp app's page runs no script for its kernel:
+  the engine is the host of GizApp's one kernel (`app/client/kernel.giz`, through `browser/client.giz`), and the view's loop takes the answers of its requests
   and its live channel. The user's input is the engine's in Gizlang either way
   (`browser/interact.giz`): the focus, a field's editing and undo, checkboxes, form submission,
   popovers and modal dialogs, their state in the Document. A page's scripts see each step as an

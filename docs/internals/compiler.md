@@ -539,14 +539,14 @@ requests and inputs beyond the image's token capacity use ordinary preparation a
 Lexical import discovery does not load the image. The resident compiler restores it for each whole check and keeps
 its existing incremental edit and forked emit paths. The profile counter `SDK image reused` reports actual use.
 
-The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizWeb (`web/`), GizBrowser (`browser/`), GizDesk
+The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizApp (`app/`), GizBrowser (`browser/`), GizDesk
 (`desk/`), GizVM (`vm/`) and the tools (`giztools`, `tools/`). Each is a package with its own name: a program imports
 it by that name, not by a relative path, as it imports a dependency (`package/module`).
 
 | Import | File |
 | --- | --- |
-| `gizdb`, `gizweb`, `gizvm`, `gizdesk` | `db/main.giz`, `web/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
-| `gizdb:PATH`, `gizweb:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH`, `gizbrowser:PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`. |
+| `gizdb`, `gizapp`, `gizvm`, `gizdesk` | `db/main.giz`, `app/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
+| `gizdb:PATH`, `gizapp:PATH`, `gizfs:PATH`, `gizai:PATH`, `gizhw:PATH`, `gizbrowser:PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`. |
 
 - `gizlang:NAME` is only the standard library (the SDK). A dependency cannot take a library's name.
 
@@ -556,7 +556,7 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
   `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizmodel/data` in `web/`),
+  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizmodel/data` in `app/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.
@@ -855,10 +855,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   - `run` and `build` link the program at `-O2`. `--fast` links it with the prebuilt SDK archive and the shared objects of its library units.
   - A release links each toolchain program statically, with ThinLTO and its cache.
   - `giz live` links live units at `-O0` into a shared object for each generation.
-- **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizWeb app after
+- **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizApp app after
   it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
   after the units its `depends` names in `structure/packages`. A unit no file of the program reaches is not built
-  or loaded: a GizWeb app links no ai or hw unless it imports them, and `CREATE EXTENSION pgml` works where the
+  or loaded: a GizApp app links no ai or hw unless it imports them, and `CREATE EXTENSION pgml` works where the
   program links PostgresML (the `gizdb` server; `Server.Options.pgml`). The program compiles against the
   interfaces it reaches, not all of each unit's. The CLI says each unit that it builds or waits for, and a live
   host shows that line in its heartbeat.
@@ -990,7 +990,7 @@ The outline also has checked `files`, `symbols`, `bindings`, `calls` and `defini
 - Only declarations in the supplied source or package transport are shown. Embedded private
   SDK declarations are not shown.
 - The bindings and definitions are those of the uses in the program's own files, not in a toolchain library's
-  (`_gizlang_lib_` modules): gizweb and gizdb gave 178 MB of them for a small app. The resident compiler's outline,
+  (`_gizlang_lib_` modules): gizapp and gizdb gave 178 MB of them for a small app. The resident compiler's outline,
   which an editor asks for after each edit, also has only the library symbols that the program's files use; `giz
   outline` and `giz doc` have them all.
 - Unsupported targets have no binding.

@@ -10,7 +10,7 @@ Gizlang provides a vertically integrated native software stack where language se
 1. **Single Source of Truth (`Shape`, `Policy`, `Operation`)**: A record definition in `gizmodel` simultaneously defines SQL table schemas, binary wire codecs, form validators, access control policies, and strongly typed agent tool signatures.
 2. **One Owner, One Copy**: Every cross-cutting concept has exactly one canonical implementation module enforced by `bin/gizlang structure` against `structure/concepts`. Higher layers extend or compose the owner module rather than introducing parallel abstractions.
 3. **Zero-Copy Native Execution**: Programs compile via LLVM to native machine code (`x86-64` with runtime dispatch for `v2`/`v3`/`v4` SIMD levels, `aarch64`, `riscv64`, and freestanding bare-metal targets) linked against a deterministic C/Gizlang runtime.
-4. **End-to-End Reactivity**: Committed transactions in [GizDB](database.md) and revision updates in [GizFS](storage.md) publish directly to the change feed, streaming incremental DOM patches over [GizWeb](web.md) live views without polling.
+4. **End-to-End Reactivity**: Committed transactions in [GizDB](database.md) and revision updates in [GizFS](storage.md) publish directly to the change feed, streaming incremental DOM patches over [GizApp](app.md) live views without polling.
 
 ## End-to-End Stack Dataflow
 
@@ -21,7 +21,7 @@ Gizlang provides a vertically integrated native software stack where language se
 | Hardware & Compute | `hw`, `ai` | CPU/cache topology, CUDA/Vulkan/Metal GPU kernels, tensor autograd, LLM/diffusion inference, and classical ML | [Compute internals](compute.md), [Hardware guide](../guides/hardware.md) |
 | Storage Engine | `fs` | Raft-replicated storage ranges, Reed-Solomon erasure coding, content-addressed blobs, S3 gateway, and FUSE/ublk mounts | [Storage internals](storage.md) |
 | Data & Query Engine | `model`, `db`, `db-ml` | Typed relational/document/KV/vector engine, PostgreSQL wire protocol, HNSW vector search, and in-database ML (`pgml`) | [Database internals](database.md), [SQL ML](sql-ml.md) |
-| Web, Browser & UI | `web`, `browser`, `apps` | `.ghtml` server-rendered & live views, design system tokens, zero-syscall HTML/CSS layout engine, and Wayland desktop shell | [Web internals](web.md), [GHTML reference](../reference/ghtml.md) |
+| GizApp & Browser | `app`, `browser` | `.ghtml` server-rendered & live views, design system tokens, terminal and window front ends, and zero-syscall HTML/CSS layout engine | [GizApp internals](app.md), [GHTML reference](../reference/ghtml.md) |
 | Polyglot VM & Workspace | `vm`, `vm-lua`, `desk` | JS/TS/Python/Wasm/Lua virtual machines, CPython/N-API coroutine bridges, and the GizDesk agent workspace | [VM internals](vm.md), [GizDesk guide](../guides/desk.md) |
 
 ## Shared Platform Concepts
@@ -36,7 +36,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `Operation` | `model/model.giz` | Every change as a typed input and result with risk, idempotency, approval, audit and meter | `Operation` |
 | `Shape` | `model/model.giz` | The one type source that a table, a form and a view all follow | `Shape` |
 | `Change feed` | `db/core/journal.giz`, `db/kv/local.giz` | The committed change feed for live queries, notifications, search and automations: the SQL journal's rows, and the KV engine's keys by revision (two engines share no storage) | `Change`, `ChangeFeed`, `Feed` |
-| `HTTP server` | `web/app.giz`, `sdk/net/http.giz`, `sdk/net/tls.giz` | The one HTTP server loop: GizWeb serves, on the standard library server. A hosted app does not write a second loop | `HttpServer` |
+| `HTTP server` | `app/app.giz`, `sdk/net/http.giz`, `sdk/net/tls.giz` | The one HTTP server loop: GizApp serves, on the standard library server. A hosted app does not write a second loop | `HttpServer` |
 | `TLS` | `sdk/net/tls.giz` | TLS for clients and servers, and its certificate chain and keys | `Tls`, `TlsStream`, `TlsServer` |
 | `QUIC` | `sdk/net/quic.giz` | The QUIC transport (RFC 9000) under HTTP/3: endpoints, connections, streams and packet protection | `initialSecrets` |
 | `Loss recovery` | `sdk/net/recovery.giz` | RTT estimation, loss detection timers and NewReno congestion control, for QUIC now and the GizOS TCP later | `newPath`, `probeTimeout`, `lossDelay` |

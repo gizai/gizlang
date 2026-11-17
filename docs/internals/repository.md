@@ -43,18 +43,18 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `cli` | `tools/cli/` | The command line (`gizlang`) and its package commands | @gizai/tools | `release`, `sdk-net`, `sdk-format`, `sdk`, `compiler` | `tools/cli/ar.giz`, `tools/cli/bare.giz`, `tools/cli/repository.giz`, `tools/cli/files.giz`, `tools/cli/layout.giz`, `tools/cli/commands.giz`, `tools/cli/settings.giz`, `tools/cli/format.giz`, `tools/cli/slots.giz`, `tools/cli/compile.giz`, `tools/cli/sources.giz`, `tools/cli/buildstore.giz`, `tools/cli/toolchain.giz`, `tools/cli/unitlibs.giz`, `tools/cli/inputs.giz`, `tools/cli/python.giz`, `tools/cli/functions.giz`, `tools/cli/scriptinput.giz`, `tools/cli/nodelib.giz`, `tools/cli/build.giz`, `tools/cli/packages.giz`, `tools/cli/doc.giz`, `tools/cli/ci.giz`, `tools/cli/split.giz`, `tools/cli/ghtml.giz`, `tools/cli/bundle.giz`, `tools/cli/bench.giz`, `tools/cli/cloud.giz`, `tools/cli/init.giz`, `tools/cli/licenses.giz`, `tools/cli/machine.giz`, `tools/cli/frames.giz` |
 | `release` | `tools/distribution/release.giz`, `tools/distribution/native.giz`, `tools/distribution/install.giz`, `tools/distribution/targets.giz`, `tools/distribution/license.giz`, `tools/distribution/channels/channels.giz`, `tools/distribution/access.giz`, `tools/distribution/packages.giz`, `tools/distribution/changes.giz` | Release and package formats: identities, targets, licenses, channels, Mach-O, the archive, the signed envelope, the preview access token, the installed release and its parts, and the package registry's rules. The CLI reads them, distribution writes them, the site shows and serves them | @gizai/release | `sdk-net`, `sdk`, `compiler` | `tools/distribution/release.giz`, `tools/distribution/native.giz`, `tools/distribution/install.giz`, `tools/distribution/targets.giz`, `tools/distribution/license.giz`, `tools/distribution/channels/channels.giz`, `tools/distribution/access.giz`, `tools/distribution/packages.giz`, `tools/distribution/changes.giz` |
 | `distribution` | `tools/distribution/build.giz`, `tools/distribution/builder.giz`, `tools/distribution/launcher.giz`, `tools/distribution/publication.giz`, `tools/distribution/reference.giz`, `tools/distribution/installer.giz`, `tools/distribution/channels/packages.giz` | Release builds, installers, publication | @gizai/release | `release`, `cli`, `sdk-net`, `sdk` | `tools/distribution/build.giz`, `tools/distribution/builder.giz`, `tools/distribution/publication.giz` |
-| `ai-app` | `tools/ai/app/` | The app of `giz ai` on a terminal: the models, a chat whose answer grows as it comes, and pictures, on the app shell (gizapps) | @gizai/apps | `apps`, `browser`, `web`, `db`, `model`, `ai`, `hw`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `tools/ai/app/main.giz` |
+| `ai-app` | `tools/ai/app/` | The app of `giz ai` on a terminal: the models, a chat whose answer grows as it comes, and pictures, on the app shell (gizapp) | @gizai/apps | `app-host`, `app`, `browser`, `db`, `model`, `ai`, `hw`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `tools/ai/app/main.giz` |
 | `tools` | `tools/` | Developer tools: language server, REPL, codec, patch queue, test harness, hooks | @gizai/tools; `tools/cli/`: @gizai/tools; `tools/ai/app/`: @gizai/apps; `tools/distribution/`: @gizai/release | `release`, `cli`, `ai-app`, `ai`, `vm`, `hw`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk`, `compiler`, `fs` | `tools/harness.giz`, `tools/conformance/wast.giz`, `tools/duckdb.giz`, `tools/odbc.giz`, `tools/fs/fixture.giz`, `tools/gizdb-node.giz`, `tools/browser/cdp.giz`, `tools/npm/resolve.giz`, `tools/npm/store.giz`, `tools/npm/cache.giz`, `tools/ai/registry.giz`, `tools/ai/train.giz` |
 | `fs` | `fs/` | GizFS (`gizfs`): the global storage: disk I/O, codecs, consensus, file and object access | @gizai/storage | `sdk-net`, `sdk-format`, `sdk` | `fs/disk.giz`, `fs/bucket.giz`, `fs/fs.giz`, `fs/codec.giz`, `fs/ordered.giz`, `fs/raft.giz`, `fs/cli.giz`, `fs/object.giz`, `fs/volume.giz`, `fs/node.giz`, `fs/s3.giz` |
 | `model` | `model/` | GizModel (`gizmodel`): the application data layer on gizlang/sql: record shapes, typed queries, sources, policies, live feeds, search, and the SQL tree with its dialects | @gizai/data | `fs`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `model/*.giz`, `model/core/*.giz`, `model/sql/*.giz`, `model/sql/types/*.giz`, `model/sql/catalog/*.giz` |
-| `db` | `db/` | GizDB (`gizdb`): the engine: storage, SQL execution, protocols, the embedded database and its application host | @gizai/database; `db/ml/`: @gizai/ai | `model`, `web`, `fs`, `vm-lua`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `db/main.giz`, `db/app.giz`, `db/rank.giz`, `db/access.giz`, `db/workbench.giz`, `db/migrate.giz`, `db/core/vector.giz`, `db/server/server.giz`, `db/local.giz`, `db/pg/cluster.giz`, `db/sql/source.giz`, `db/kv/local.giz`, `db/kv/state.giz` |
+| `db` | `db/` | GizDB (`gizdb`): the engine: storage, SQL execution, protocols, the embedded database and its application host | @gizai/database; `db/ml/`: @gizai/ai | `model`, `app`, `fs`, `vm-lua`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `db/main.giz`, `db/app.giz`, `db/rank.giz`, `db/access.giz`, `db/workbench.giz`, `db/migrate.giz`, `db/core/vector.giz`, `db/server/server.giz`, `db/local.giz`, `db/pg/cluster.giz`, `db/sql/source.giz`, `db/kv/local.giz`, `db/kv/state.giz` |
 | `db-ml` | `db/ml/`, `db/pg/main.giz` | PostgresML in GizDB (`CREATE EXTENSION pgml`: training, embedding, generation in SQL) on gizai, and the `gizdb` program that links it | @gizai/ai | `db`, `model`, `fs`, `ai`, `hw`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `db/ml/pgml.giz`, `db/ml/embed.giz` |
-| `web` | `web/` | GizWeb: the web framework (`gizweb`). No product code. | @gizai/web | `model`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `web/main.giz`, `web/pages.giz`, `web/protocol.giz`, `web/client/kernel.giz`, `web/client/page.giz`, `web/table.giz`, `web/jobs.giz`, `web/presence.giz`, `web/outbox.giz`, `web/files.giz`, `web/region.giz`, `web/chatui.giz`, `web/visual.giz`, `web/view.giz`, `web/auth/main.giz` |
-| `browser` | `browser/` | GizBrowser (`gizbrowser`): the browser engine. HTML, CSS, style, layout and paint to pixels, with no operating system call of its own | @gizai/browser | `vm`, `web`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `browser/*.giz` |
-| `apps` | `apps/` | GizApps (`gizapps`): a GizWeb app run as a program (host), shown by a front end on a terminal's whole screen (tui) or in a window of its own. No product code. | @gizai/apps | `browser`, `web`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `apps/host.giz`, `apps/tui.giz`, `apps/window.giz` |
-| `browser-app` | `browser-app/` | GizBrowser, the desktop web browser: a window of tabs on the engine (gizapps/window), its own pages a GizWeb app | @gizai/apps | `apps`, `browser`, `web`, `db`, `model`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | none |
-| `desk` | `desk/` | GizDesk (`gizdesk`): the open-source agent workspace, durable runs, actions, connections and standalone app | @gizai/desk | `apps`, `web`, `db`, `model`, `fs`, `ai`, `hw`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `desk/model.giz`, `desk/studio.giz`, `desk/actions.giz`, `desk/agent.giz`, `desk/execution.giz`, `desk/media.giz`, `desk/runs.giz`, `desk/triggers.giz`, `desk/site.giz`, `desk/ml.giz`, `desk/character.giz`, `desk/data.giz`, `desk/drive/*.giz`, `desk/drive/view.ghtml`, `desk/components/*.ghtml` |
-| `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @gizai/maintainers | every package | `tests/db/stored.giz`, `tests/web/pages/.routes`, `tests/web/i18n/pages/.routes` |
+| `app` | `app/` | GizApp (`gizapp`): typed pages, actions and live views, served on the web or run on a terminal or in a window. No product code. | @gizai/apps | `model`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `app/main.giz`, `app/pages.giz`, `app/protocol.giz`, `app/client/kernel.giz`, `app/client/page.giz`, `app/table.giz`, `app/jobs.giz`, `app/presence.giz`, `app/outbox.giz`, `app/files.giz`, `app/region.giz`, `app/chatui.giz`, `app/visual.giz`, `app/view.giz`, `app/auth/main.giz` |
+| `app-host` | `app/host.giz`, `app/tui.giz`, `app/window.giz` | GizApp's terminal and window front ends on its application host and GizBrowser. An internal build unit of gizapp. | @gizai/apps | `browser`, `app`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `app/host.giz`, `app/tui.giz`, `app/window.giz` |
+| `browser` | `browser/` | GizBrowser (`gizbrowser`): the browser engine. HTML, CSS, style, layout and paint to pixels, with no operating system call of its own | @gizai/browser | `vm`, `app`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `browser/*.giz` |
+| `browser-app` | `browser-app/` | GizBrowser, the desktop web browser: a window of tabs on the engine (gizapp/window), its own pages a GizApp app | @gizai/apps | `app-host`, `app`, `browser`, `db`, `model`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | none |
+| `desk` | `desk/` | GizDesk (`gizdesk`): the open-source agent workspace, durable runs, actions, connections and standalone app | @gizai/desk | `app-host`, `app`, `db`, `model`, `fs`, `ai`, `hw`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `desk/model.giz`, `desk/studio.giz`, `desk/actions.giz`, `desk/agent.giz`, `desk/execution.giz`, `desk/media.giz`, `desk/runs.giz`, `desk/triggers.giz`, `desk/site.giz`, `desk/ml.giz`, `desk/character.giz`, `desk/data.giz`, `desk/drive/*.giz`, `desk/drive/view.ghtml`, `desk/components/*.ghtml` |
+| `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @gizai/maintainers | every package | `tests/db/stored.giz`, `tests/app/pages/.routes`, `tests/app/i18n/pages/.routes` |
 | `bench` | `bench/` | Benchmarks against other languages and systems | @gizai/maintainers | every package | none |
 | `examples` | `examples/` | Programs that must build and run | @gizai/docs | every package | none |
 
@@ -62,7 +62,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 
 ## Dependency Direction
 
-Packages form a strict directed acyclic graph (DAG) from the compiler and core SDK at the bottom to `apps`, `desk`, `tests`, `bench`, and `examples` at the top:
+Packages form a strict directed acyclic graph (DAG) from the compiler and core SDK at the bottom to `app`, `desk`, `tests`, `bench`, and `examples` at the top:
 
 <!-- structure:direction -->
 
@@ -82,17 +82,17 @@ vm-lua -> sdk
 cli -> release, sdk-net, sdk-format, sdk, compiler
 release -> sdk-net, sdk, compiler
 distribution -> release, cli, sdk-net, sdk
-ai-app -> apps, browser, web, db, model, ai, hw, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
+ai-app -> app-host, app, browser, db, model, ai, hw, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
 tools -> release, cli, ai-app, ai, vm, hw, sdk-media, sdk-sql, sdk-net, sdk-format, sdk, compiler, fs
 fs -> sdk-net, sdk-format, sdk
 model -> fs, sdk-sql, sdk-net, sdk-format, sdk
-db -> model, web, fs, vm-lua, sdk-sql, sdk-net, sdk-format, sdk
+db -> model, app, fs, vm-lua, sdk-sql, sdk-net, sdk-format, sdk
 db-ml -> db, model, fs, ai, hw, sdk-sql, sdk-net, sdk-format, sdk
-web -> model, sdk-sql, sdk-net, sdk-format, sdk
-browser -> vm, web, sdk-media, sdk-net, sdk-format, sdk
-apps -> browser, web, sdk-media, sdk-net, sdk-format, sdk
-browser-app -> apps, browser, web, db, model, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
-desk -> apps, web, db, model, fs, ai, hw, sdk-sql, sdk-net, sdk-format, sdk
+app -> model, sdk-sql, sdk-net, sdk-format, sdk
+app-host -> browser, app, sdk-media, sdk-net, sdk-format, sdk
+browser -> vm, app, sdk-media, sdk-net, sdk-format, sdk
+browser-app -> app-host, app, browser, db, model, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
+desk -> app-host, app, db, model, fs, ai, hw, sdk-sql, sdk-net, sdk-format, sdk
 tests -> every package (public modules; a mirrored package in full)
 bench -> every package (public modules; a mirrored package in full)
 examples -> every package (public modules; a mirrored package in full)
@@ -127,9 +127,8 @@ Each path prefix in the repository is stewarded by the team listed in `structure
 | `model/` | @gizai/data |
 | `db/` | @gizai/database |
 | `db/ml/` | @gizai/ai |
-| `web/` | @gizai/web |
+| `app/` | @gizai/apps |
 | `browser/` | @gizai/browser |
-| `apps/` | @gizai/apps |
 | `browser-app/` | @gizai/apps |
 | `desk/` | @gizai/desk |
 | `docs/` | @gizai/docs |

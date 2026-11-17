@@ -4,16 +4,16 @@ description: "How a page is translated: messages, catalogs, the language of a re
 # Multilingual architecture
 
 This document owns the localization contract of Gizlang pages: how a developer writes text once, how it is translated, how a request
-gets its language, and what that costs. The web stack is owned by [the web internals](web.md) and the page language by
+gets its language, and what that costs. The web stack is owned by [the web internals](app.md) and the page language by
 [GHTML](../reference/ghtml.md#9-languages).
 
 | Part | Owner |
 | --- | --- |
 | Locale data and formatting (CLDR 48.2.3: 445 locales, plurals, numbers, dates, lists, names) | `sdk/core/locale.giz` (`gizlang/locale`), tables from `tools/locale/generate.giz` |
 | Messages: extraction, catalogs, compiled variants, checks | `tools/cli/ghtml.giz` (messages), `tools/cli/sources.giz` (catalogOf) |
-| The language of a request, addresses, headers, links | `web/i18n.giz`, used by `web/pages.giz` |
+| The language of a request, addresses, headers, links | `app/i18n.giz`, used by `app/pages.giz` |
 | Catalog maintenance | `giz i18n` (`tools/cli/i18n.giz`) |
-| Language picker | `web/components/LanguagePicker.ghtml` |
+| Language picker | `app/components/LanguagePicker.ghtml` |
 
 ## 1. Principles
 
@@ -119,7 +119,7 @@ const _k = locale.slot(["ko"]);
 ## 5. The language of a request
 
 A site of pages speaks English and the language of each catalog beside its pages (the `.routes` module calls
-`_P.speaking(site, "en", tags)`). `web/i18n.giz` answers each request in one of them:
+`_P.speaking(site, "en", tags)`). `app/i18n.giz` answers each request in one of them:
 
 1. the address: `/ko/pricing` is Korean, `/pricing` English (one address per language, which search engines index and people share);
 2. the person's choice: `?hl=ko` sets the cookie `locale` for a year and redirects (303) to the page's address in that language;
@@ -135,12 +135,12 @@ A site of pages speaks English and the language of each catalog beside its pages
 - Root-relative `href` and `action` links of a page, and of its live patches, that name a route of the site point to the same language
   (`/pricing` in a Korean page is `/ko/pricing`). Any other address (a file, `/_giz/…`, an app's own mount) and a link with `hreflang`
   (the picker's) stay.
-- `<LanguagePicker {locale} {languages} path={request.path}/>` (gizweb) lists each language in its native autonym (English, Français, 日本語) with
+- `<LanguagePicker {locale} {languages} path={request.path}/>` (gizapp) lists each language in its native autonym (English, Français, 日本語) with
   `lang` and `hreflang`, marking the current one with `aria-current`.
 
 ## 6. Cost
 
-Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/web/i18n` (two pages, one
+Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/app/i18n` (two pages, one
 component, a plural, a picker; English, Japanese, Korean, Polish).
 
 | Request | Time | Bytes |

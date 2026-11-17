@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The two kinds of WebSocket to a Cell: one control socket for a Computer (the list of terminals, their names and order, uploads) and one
+// data socket for each terminal on screen. The console hands out tickets (60 s, one use each) because a browser cannot sign a call; the
+// control socket and every reconnect take a fresh one.
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Tickets: the page's own first one, then batches from the console. A ticket the Cell would refuse for age is not handed out. */
+export class Tickets {
+  // The page's own ticket was signed as the page was made: it counts from the start of the navigation (performance.now() is 0 there).
+  constructor(url, first) { this.url = url; this.pool = first ? [{ t: first, at: 0 }] : []; this.fetching = null; }
+  fresh() { const now = performance.now(); this.pool = this.pool.filter((e) => now - e.at < 45000); }
+  async take() {
+    this.fresh();
+    if (this.pool.length === 0) await this.refill();
+    const e = this.pool.shift();
+    if (!e) throw new Error("no ticket for the terminal");
+    return e.t;
+  }
+  async refill() {
+    this.fetching ||= (async () => {
+      try {
+        const reply = await fetch(`${this.url}${this.url.includes("?") ? "&" : "?"}view=ticket&n=4`, { credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" } });
+        if (reply.status === 401 || reply.status === 403) throw new Error("signed out");
+        if (!reply.ok) throw new Error(`the console answered ${reply.status}`);
+        const at = performance.now();
+        for (const t of (await reply.json()).t || []) this.pool.push({ t, at });
+      } finally { this.fetching = null; }
+    })();
+    await this.fetching;
+  }
+}
+
+function url(base, path, params) {
+  return `${base}${path}?${Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
+}
+
+/** The control socket: events `sessions` ({sessions, now}), `state` ("open" | "down" | "unavailable"), and `signedout`. Reconnects itself. */
+export class Control extends EventTarget {
+  constructor(base, name, tickets) {
+    super();
+    this.base = base; this.name = name; this.tickets = tickets;
+    this.ws = null; this.next = 1; this.waiting = new Map(); this.stopped = false; this.failures = 0; this.open = false;
+  }
+  start() { if (!this.stopped && !this.ws) this.connect(); }
+  async connect() {
+    let ticket;
+    try { ticket = await this.tickets.take(); } catch (e) {
+      if (String(e.message).includes("signed out")) { this.dispatchEvent(new Event("signedout")); return; }
+      return this.retry();
+    }
+    if (this.stopped) return;
+    const ws = new WebSocket(url(this.base, "/cell/terminal/control", { name: this.name, t: ticket }));
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    let heard = false;
+    ws.onopen = () => { this.open = true; };
+    ws.onmessage = (e) => {
+      if (typeof e.data !== "string") return;
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (!heard) { heard = true; this.failures = 0; this.dispatchEvent(new CustomEvent("state", { detail: "open" })); }
+      if (m.sessions) this.dispatchEvent(new CustomEvent("sessions", { detail: m }));
+      else if (m.re !== undefined) { const w = this.waiting.get(m.re); if (w) { this.waiting.delete(m.re); m.error ? w.reject(new Error(m.error)) : w.resolve(m); } }
+      else if (m.error) this.dispatchEvent(new CustomEvent("problem", { detail: m.error }));
+    };
+    ws.onclose = () => {
+      this.open = false; this.ws = null;
+      for (const w of this.waiting.values()) w.reject(new Error("the connection to the Computer closed"));
+      this.waiting.clear();
+      if (this.stopped) return;
+      // A Cell without a control socket (an older agent) never opens one: after a few tries the terminal works with the one session it has.
+      this.dispatchEvent(new CustomEvent("state", { detail: heard || this.failures < 3 ? "down" : "unavailable" }));
+      this.retry();
+    };
+  }
+  async retry() { this.failures++; await sleep(Math.min(15000, 500 * 2 ** Math.min(this.failures, 5))); if (!this.stopped && !this.ws) this.connect(); }
+  /** Reconnect now (the page came back, the network did). */
+  poke() { if (!this.stopped && !this.ws) { this.failures = 0; this.connect(); } }
+  request(op, fields = {}, ms = 20000) {
+    if (!this.ws || this.ws.readyState !== 1) return Promise.reject(new Error("not connected to the Computer"));
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.waiting.delete(id); reject(new Error("the Computer did not answer")); }, ms);
+      this.waiting.set(id, { resolve: (m) => { clearTimeout(timer); resolve(m); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+      this.ws.send(JSON.stringify({ op, id, ...fields }));
+    });
+  }
+  /** Send FILE to the folder of SESSION; resolves with the path in the Computer. ONPROGRESS gets 0..1. */
+  async upload(session, file, onprogress = () => {}) {
+    if (!this.ws || this.ws.readyState !== 1) throw new Error("not connected to the Computer");
+    const ws = this.ws;
+    const reply = this.request("upload", { session, name: file.name || "upload", size: file.size }, 120000);
+    reply.catch(() => {});
+    for (let at = 0; at < file.size; at += 262144) {
+      while (ws.bufferedAmount > 1048576) await sleep(30);
+      if (ws.readyState !== 1) throw new Error("the connection to the Computer closed");
+      ws.send(await file.slice(at, Math.min(file.size, at + 262144)).arrayBuffer());
+      onprogress(Math.min(file.size, at + 262144) / file.size);
+    }
+    return reply;
+  }
+  stop() { this.stopped = true; this.ws?.close(); }
+}
+
+/** The data socket of one terminal. */
+export async function openShell(base, name, session, cols, rows, tickets) {
+  const ticket = await tickets.take();
+  const ws = new WebSocket(url(base, "/cell/terminal", { name, session, cols, rows, t: ticket }));
+  ws.binaryType = "arraybuffer";
+  return ws;
+}

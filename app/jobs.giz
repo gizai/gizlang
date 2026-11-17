@@ -1,0 +1,413 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Durable jobs on GizDB: one record for a one-off job, a recurring one and a long run with checkpoints. A claim takes
+// the next generation of the job's lease (Task.claimLease), and a worker writes only while the lease of its generation
+// holds; every change is a compare-and-set on the job's id, generation and state, so a stale claim never settles a job.
+// Delivery can repeat (a lost lease, a retry), so a handler uses the job's id to stay idempotent. A failure that
+// `finish` settles is retried after 1 s, then 2 s: MAX_ATTEMPTS runs in all. A run that `advance` steps decides its own
+// retries (a checkpoint), so an error it throws ends it.
+import * as Model from "gizmodel/model";
+import * as Query from "gizmodel/query";
+import * as Tree from "gizmodel/sql/tree";
+import * as Data from "gizmodel/data";
+import {Value} from "gizmodel/value";
+import * as Task from "gizlang/task";
+import * as Text from "gizlang/text";
+import * as Table from "./table.giz";
+
+/** The runs a job gets before it fails for good. */
+export const MAX_ATTEMPTS: i64 = 3;
+/** How long a claim holds a job before another worker may take it; `advance` renews it while its work runs. */
+export const LEASE_MS: i64 = 30000;
+const RETRY_MS: i64 = 1000;
+const MAX_ERROR_CHARACTERS: i64 = 1000;
+const MOST_MS: i64 = 3600000;
+const MOST_INPUT: i64 = 16777216;
+const QUEUED = "queued";
+const RUNNING = "running";
+const EXPIRED = "worker lease expired";
+const EXPIRED_GENERATION = "Worker generation expired.";
+
+/** One job. `owner` is who it is for (a project; empty: the app). `due` is when it may run and `lease` when the running
+ * claim of generation `revision` ends (ms). A recurring job has `intervalMs`; a run with a budget has `maxMs` of
+ * `elapsed` time. `checkpoint` is where a run that yields goes on; `output` is what a finished job gives. */
+@Model.Table("jobs")
+export type Job = {
+    @Model.Key id: string;
+    @Model.Min(0) owner: string;
+    operation: string;
+    @Model.Min(0) input: string;
+    @Model.Values("queued,running,waiting,paused,cancelled,failed,done") state: string;
+    @Model.Min(0) checkpoint: string;
+    @Model.Min(0) output: string;
+    @Model.Min(0) error: string;
+    attempts: i64;
+    due: i64;
+    @Model.Column("interval_ms") intervalMs: i64;
+    revision: i64;
+    lease: i64;
+    elapsed: i64;
+    @Model.Column("max_ms") maxMs: i64;
+    created: i64;
+};
+
+/** What a run ends with, in the transaction that settles it. */
+export type Finish = (scoped: Data.Db) => bool throws Model.Rejection;
+/** What one attempt of a run did: yield at a checkpoint (due again after `afterMs`, or now), wait for a person, or end. */
+export type Step = | {kind: "checkpoint"; value: string; afterMs: Option<i64>;} | {kind: "waiting"; value: string;}
+    | {kind: "complete"; output: string; finish: Option<Finish>;}
+    | {kind: "failed"; error: string; finish: Finish;}
+    | {kind: "cancelled"; finish: Finish;};
+/** One attempt of the claimed job. A thrown error is retried as a failure of `finish` is. */
+export type Execute = (job: Job) => Step throws string;
+
+/** Makes the jobs table when it is not there. */
+export function install(d: Data.Db): bool throws Model.Rejection { return d.install([Model.shape<Job>()]); }
+/** A job ID of OPERATION with INPUT for OWNER, with MAX_MS of run time (0: no budget), made and due at NOW. */
+export function job(
+    id: string, owner: string, operation: string, input: string, maxMs: i64, now: i64
+): Job throws string {
+    if (operation === "" || maxMs < 0 || maxMs > MOST_MS || input.length > MOST_INPUT) {
+        throw "A job needs an operation, an input of at most 16 MiB and a time budget of at most 1 hour.";
+    }
+    return {
+        id,
+        owner,
+        operation,
+        input,
+        state: QUEUED,
+        checkpoint: "",
+        output: "",
+        error: "",
+        attempts: 0,
+        due: now,
+        intervalMs: 0,
+        revision: 0,
+        lease: 0,
+        elapsed: 0,
+        maxMs,
+        created: now
+    };
+}
+/** Queues a job of OPERATION with INPUT under the fresh ID, due at DUE. */
+export function enqueue(
+    d: Data.Db, id: string, operation: string, input: string, due: i64
+): bool throws Model.Rejection {
+    let queued: Job;
+    try { queued = job(id, "", operation, input, 0, due); } catch (message) { throw Model.rejection(400, message); }
+    d.write([Data.insert<Job>(Model.shape<Job>(), queued)], "job exists");
+    return true;
+}
+/** Runs OPERATION every INTERVAL ms under the job id "schedule:NAME", first at DUE. A second call changes its operation
+ * and interval and keeps its state. */
+export function schedule(
+    d: Data.Db, name: string, operation: string, interval: i64, due: i64
+): bool throws Model.Rejection {
+    const id = `schedule:${name}`;
+    return d.transaction((held): bool throws Model.Rejection => {
+        if (byId(id).on(held).first() === undefined) {
+            let recurring: Job;
+            try { recurring = job(id, "", operation, "", 0, due); } catch (message) { throw Model.rejection(400, message); }
+            held.write([Data.insert<Job>(Model.shape<Job>(), {...recurring, intervalMs: interval})], "job exists");
+        } else {
+            if (byId(id).on(held.trusted()).update((it) => ({ operation, interval_ms: interval })) !== 1) { throw Model.rejection(409, "job changed"); }
+        }
+        return true;
+    });
+}
+/** The job ID once it is no longer queued, running or waiting, or as it is after MS; none when there is no such job. It
+ * only reads: the workers of `serve` or `advance` run the job. */
+export function wait(d: Data.Db, id: string, ms: i64): Option<Job> throws Model.Rejection {
+    let watch = byId(id).on(d).watch();
+    const until = sys.time() + ms;
+    try {
+        while (true) {
+            const job = byId(id).on(d).first();
+            if (job === undefined || ![QUEUED, RUNNING, "waiting"].includes(job.state) || sys.time() >= until) {
+                return job;
+            }
+            watch.wait(until - sys.time());
+        }
+    } finally { try { watch.dispose(); } catch {} }
+}
+/** When the next job is due or its lease ends, so a worker sleeps until then; none when no job waits. */
+export function next(d: Data.Db): Option<i64> throws Model.Rejection {
+    let at: Option<i64> = undefined;
+    for (
+        const job of d.from<Job>().filter((it) => it.state === QUEUED).sorted((it) => it.due).limit(1).rows()
+    ) {
+        at = job.due;
+    }
+    for (
+        const job of d.from<Job>().filter((it) => it.state === RUNNING).sorted((it) => it.lease).limit(1).rows()
+    ) {
+        if (at === undefined || job.lease < at) { at = job.lease; }
+    }
+    return at;
+}
+/** Claims the job that is due first at NOW, if any, for LEASE_MS. */
+export function claim(d: Data.Db, now: i64, leaseMs: i64 = LEASE_MS): Option<Job> throws Model.Rejection {
+    const ended = Query.from<Job>().filter((it) => it.state === RUNNING && it.lease <= now);
+    for (const job of ended.filter((it) => it.attempts >= MAX_ATTEMPTS).on(d).rows()) {
+        try { lapsed(d, job, now); } catch {}
+    }
+    const due = Query.from<Job>().filter((it) => it.state === QUEUED && it.due <= now);
+    const found = d.from<Job>().either(due, ended).filter((it) => it.attempts < MAX_ATTEMPTS)
+        .sorted((it) => it.due).sorted((it) => it.id).first();
+    if (found === undefined) { return undefined; }
+    return take(d, found, now, leaseMs);
+}
+/** Claims JOB at NOW for LEASE_MS when it is due, or running under a lease that ended: its next generation. None when it
+ * is not claimable or another worker claimed it first. A running job whose attempts are spent ends here instead. */
+export function take(d: Data.Db, job: Job, now: i64, leaseMs: i64 = LEASE_MS): Option<Job> throws Model.Rejection {
+    const ended = job.state === RUNNING && job.lease <= now;
+    if (!(job.state === QUEUED && job.due <= now) && !ended) { return undefined; }
+    if (ended && job.attempts >= MAX_ATTEMPTS) { try { lapsed(d, job, now); } catch {} return undefined; }
+    // The lease's deadline only grows, also across a clock step, so a retry never reuses an earlier claim's identity.
+    let lease: Task.Lease;
+    try { lease = Task.claimLease({ generation: job.revision, until: job.lease }, now, leaseMs); }
+    catch (message) { throw Model.rejection(500, message); }
+    const claimed = {
+        ...job, state: RUNNING, attempts: job.attempts + 1, revision: lease.generation, lease: lease.until
+    };
+    if (!changed(d, current(job), claimed)) { return undefined; }
+    return claimed;
+}
+/** JOB after it ran at NOW: done, or, with an ERROR, due again until its attempts are spent. A recurring job is due again
+ * one interval after its last due time. */
+export function ended(job: Job, error: string, now: i64): Job {
+    let after = {...job, state: "done", due: now, error: Text.clip(error, MAX_ERROR_CHARACTERS)};
+    if (error !== "") {
+        after.state = "failed";
+        if (job.attempts < MAX_ATTEMPTS) { after = {...after, state: QUEUED, due: now + job.attempts * RETRY_MS}; }
+    }
+    if (job.intervalMs > 0 && (error === "" || job.attempts >= MAX_ATTEMPTS)) {
+        after = {...after, state: QUEUED, attempts: 0, due: job.due + job.intervalMs};
+        if (after.due <= now) { after.due = now + job.intervalMs; }
+    }
+    return after;
+}
+/** Settles the claim JOB at NOW, as `ended` says. False when JOB is no longer the current claim or its lease ended. */
+export function finish(d: Data.Db, job: Job, error: string, now: i64): bool throws Model.Rejection {
+    const after = ended(job, error, now);
+    return changed(d, holding(job, now), {...after, revision: job.revision + 1});
+}
+/** Moves JOB to STATE on the word of CONTEXT's person, as the Gate admits: pause or cancel it, queue a paused or waiting
+ * one again, or "retry" an ended one from its input alone. Each starts a new generation, so the worker of the old one
+ * can no longer write. */
+export function control(context: Table.Context, job: Job, state: string): bool throws string {
+    const allowed = (state === "paused" && (job.state === QUEUED || job.state === RUNNING))
+        || (state === "cancelled" && ["queued", "running", "paused", "waiting"].includes(job.state))
+        || (state === QUEUED && (job.state === "paused" || job.state === "waiting"))
+        || (state === "retry" && ["done", "failed", "cancelled"].includes(job.state));
+    if (!allowed) { throw "This job cannot make that transition."; }
+    const after: Job = state === "retry"
+    ? {...job, state: QUEUED, checkpoint: "", output: "", error: "", attempts: 0, elapsed: 0, revision: job.revision + 1,
+        lease: 0}
+    : {...job, state: state, attempts: 0, revision: job.revision + 1, lease: 0};
+    try { context.scoped!.save<Job>(after, job); }
+    catch (r) { throw r.message; }
+    return true;
+}
+/** Refuses the transaction HELD unless JOB is still the current claim at NOW, so a write in it is the worker's own. */
+export function fence(held: Data.Db, job: Job, now: i64): void throws Model.Rejection {
+    // A write that changes nothing but must find the claim.
+    held.write([Data.changing(holding(job, now), [Query.set("state", { kind: "text", v: RUNNING })], 1)!],
+        EXPIRED_GENERATION);
+}
+/** A Desk write in the transaction of WORK is admitted only for the current generation of JOB. */
+export function fenced(
+    context: Table.Context, job: Job, work: (scoped: Data.Db) => bool throws Model.Rejection
+): bool throws Model.Rejection {
+    const own = context.scoped!;
+    return own.transaction((held): bool throws Model.Rejection => {
+        fence(held, job, sys.time());
+        return work(held);
+    });
+}
+/** One attempt of the job BEFORE: claims it, runs EXECUTE within its budget while a heartbeat renews the lease, and
+ * settles it with the step's own writes in one transaction. False when another worker holds it or took it first. */
+export function advance(
+    context: Table.Context, before: Job, execute: Execute, leaseMs: i64 = LEASE_MS
+): bool throws string {
+    if (leaseMs < 3) { throw "Worker lease must be at least 3 ms."; }
+    // The worker's own reads and claims are not the actor's: its Db is the trusted one of the same store.
+    const db: Data.Db = context.scoped!.trusted();
+    let taken: Option<Job> = undefined;
+    try { taken = take(db, before, sys.time(), leaseMs); } catch (r) { throw r.message; }
+    if (taken === undefined) { return false; }
+    const claim = taken;
+    const start = Task.now();
+    // Only a live worker renews its lease. A crashed worker's job is claimable after a short lease, whatever its budget.
+    // A renewal that meets the step's own fenced write (409) is tried again; only a claim no longer held ends it.
+    const heartbeat = Task.spawn((): void => {
+        while (true) {
+            Task.sleep(leaseMs / 3);
+            while (!renew(db, claim, leaseMs, before.elapsed + Task.now() - start)) {
+                let held = false;
+                try { held = holding(claim, sys.time()).on(db).first() !== undefined; } catch {}
+                if (!held) { return; }
+                Task.sleep(RENEW_RETRY_MS);
+            }
+        }
+    });
+    // The settled job is a new generation, so the claim that ended it can no longer write.
+    let after = {...claim, revision: claim.revision + 1};
+    let finish: Option<Finish> = undefined;
+    try {
+        if (before.maxMs > 0 && before.elapsed >= before.maxMs) { throw "Run time budget exhausted."; }
+        const step: Step = before.maxMs > 0
+            ? stepOf(timedAttempt(execute, claim, before.maxMs - before.elapsed))
+            : stepOf(attempt(execute, claim));
+        // A step need not suspend, so its time is measured again: a late result is not published.
+        if (before.maxMs > 0 && before.elapsed + Task.now() - start > before.maxMs) {
+            throw "Run time budget exhausted.";
+        }
+        switch (step.kind) {
+            case "checkpoint": {
+                const value = step.value;
+                const wait = step.afterMs ?? 0;
+                const due = wait > 0 ? sys.time() + wait : after.due;
+                after = {...after, state: QUEUED, checkpoint: value, attempts: 0, due: due};
+                break;
+            }
+            case "waiting": {
+                const value = step.value;
+                after = {...after, state: "waiting", checkpoint: value, attempts: 0};
+                break;
+            }
+            case "complete": {
+                const output = step.output;
+                const work = step.finish;
+                after = {...after, state: "done", output: output};
+                finish = work;
+                break;
+            }
+            case "failed": {
+                const error = step.error;
+                const work = step.finish;
+                after = {...after, state: "failed", error: error};
+                finish = work;
+                break;
+            }
+            case "cancelled": {
+                const work = step.finish;
+                after = {...after, state: "cancelled"};
+                finish = work;
+                break;
+            }
+        }
+    } catch (reason) { after = {...after, state: "failed", error: Text.clip(reason, MAX_ERROR_CHARACTERS)}; }
+    finally { Task.cancel(heartbeat); try { Task.join(heartbeat); } catch {} }
+    const settled = {...after, lease: 0, elapsed: before.elapsed + Task.now() - start};
+    const scope = context.scoped!.scope;
+    const finalizer = finish;
+    try {
+        return db.transaction((held): bool throws Model.Rejection => {
+            if (!changed(held, holding(claim, sys.time()), settled)) {
+                throw Model.rejection(409, EXPIRED_GENERATION);
+            }
+            if (finalizer !== undefined) { finalizer({...held, scope: scope}); }
+            return true;
+        });
+    } catch (r) { if (r.status === 409) { return false; } throw r.message; }
+}
+/** Runs every queued job of DB (of OPERATIONS only, when given), and every running one whose worker's lease ran out, for as
+ * long as the host runs; each attempt gets a fresh CONTEXT. */
+export function serve(
+    db: Data.Db, context: () => Table.Context, execute: Execute, concurrency: i64 = 4,
+    operations: Vec<string> = []
+): void {
+    assert(concurrency > 0 && concurrency <= 64);
+    let open = Query.from<Job>().filter((it) => it.state === QUEUED || it.state === RUNNING);
+    // Each owner of an operation serves only its own jobs of the table (OPERATIONS empty: every job).
+    if (operations.length > 0) {
+        open = open.where(Tree.inList(open.column("operation"), operations.map(o => Tree.value(Value.text(o)))));
+    }
+    // Children live under the watch task, not a row callback that returns and cancels its structured children before
+    // they can settle.
+    Task.spawn((): void => {
+        const available = Task.channel<bool>(concurrency);
+        for (const slot of range(0, concurrency)) { Task.send(available, true); }
+        let watch = open.on(db).watch()!;
+        while (true) {
+            for (const job of open.on(db).rows()!) {
+                const now = sys.time();
+                if ((job.state === RUNNING && job.lease > now) || (job.state === QUEUED && job.due > now)) { continue; }
+                Task.receive(available);
+                Task.spawn((): void => {
+                    try { advance(context(), job, execute); }
+                    catch (reason) { sys.printError(reason); }
+                    finally { Task.send(available, true); }
+                });
+            }
+            watch.wait(retryWait(db, sys.time()))!;
+        }
+    });
+}
+/** How long `serve` waits for a change before it looks again: until the next due job or ended lease, at most 10 s. */
+function retryWait(db: Data.Db, now: i64): i64 {
+    let at: Option<i64> = undefined;
+    try { at = next(db); } catch (r) {}
+    if (at === undefined) { return 10000; }
+    const wait = at - now;
+    return wait < 1 ? 1 : wait > 10000 ? 10000 : wait;
+}
+/** One attempt's outcome as a value: a lambda cannot throw, so the executor's failure travels inside it. */
+type Attempt = | {kind: "step"; step: Step;} | {kind: "failed"; reason: string;};
+function attempt(execute: Execute, claim: Job): Attempt {
+    try { return {kind: "step", step: execute(claim)}; } catch (reason) { return {kind: "failed", reason: reason}; }
+}
+/** The attempt in its time budget. The budget's timer cancels the work (code 12); any other code is the runtime fault
+ * (R001 index, R004 assertion). */
+function timedAttempt(execute: Execute, claim: Job, milliseconds: i64): Attempt {
+    try { return Task.within(milliseconds, () => attempt(execute, claim)); } catch (fault) {
+        if (fault.code === 12) { return {kind: "failed", reason: "Run exceeded its time budget."}; }
+        return {kind: "failed", reason: `The worker faulted: ${fault.summary()}.`};
+    }
+}
+function stepOf(outcome: Attempt): Step throws string {
+    switch (outcome.kind) {
+        case "step": { return outcome.step; }
+        case "failed": { throw outcome.reason; }
+    }
+}
+/** A running job whose lease ended with its attempts spent: failed, or, when it recurs, due again one interval later. */
+function lapsed(d: Data.Db, job: Job, now: i64): bool throws Model.Rejection {
+    let after = {...job, state: "failed", error: EXPIRED};
+    if (job.intervalMs > 0) { after = {...after, state: QUEUED, attempts: 0, due: now + job.intervalMs}; }
+    return changed(d, current(job), after);
+}
+function byId(id: string): Query.Query<Job> { return Query.from<Job>().filter((it) => it.id === id); }
+/** The stored record of JOB: the same id, generation and state. A claim's worker is current while it finds one. */
+export function current(job: Job): Query.Query<Job> {
+    return byId(job.id).filter((it) => it.revision === job.revision && it.state === job.state);
+}
+/** The pause before a renewal that met another write is tried again. */
+const RENEW_RETRY_MS: i64 = 20;
+/** Moves the lease of CLAIM LEASE_MS past now and records ELAPSED, and nothing else: the step's own writes (its
+ * checkpoint, its output) stay. False when the write did not land: another write met it, or the claim is gone. */
+function renew(d: Data.Db, claim: Job, leaseMs: i64, elapsed: i64): bool {
+    const now = sys.time();
+    const sets = [Query.set("lease", { kind: "int", v: now + leaseMs }), Query.set("elapsed", { kind: "int", v: elapsed })];
+    try { d.write([Data.changing(holding(claim, now), sets, 1)], "job renewed"); } catch { return false; }
+    return true;
+}
+/** The claim JOB while its lease holds at NOW. */
+function holding(job: Job, now: i64): Query.Query<Job> { return current(job).filter((it) => it.lease > now); }
+/** The record that FOUND finds becomes AFTER: false when another worker changed it first. */
+function changed(d: Data.Db, found: Query.Query<Job>, after: Job): bool throws Model.Rejection {
+    const sets = [
+        Query.set("state", { kind: "text", v: after.state }), Query.set("due", { kind: "int", v: after.due }),
+        Query.set("attempts", { kind: "int", v: after.attempts }),
+        Query.set("revision", { kind: "int", v: after.revision }),
+        Query.set("lease", { kind: "int", v: after.lease }),
+        Query.set("checkpoint", { kind: "text", v: after.checkpoint }),
+        Query.set("output", { kind: "text", v: after.output }), Query.set("error", { kind: "text", v: after.error }),
+        Query.set("elapsed", { kind: "int", v: after.elapsed })
+    ];
+    try { d.write([Data.changing(found, sets, 1)], "job changed"); }
+    catch (r) { if (r.status === 409) { return false; } throw r; }
+    return true;
+}

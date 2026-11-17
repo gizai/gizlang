@@ -138,7 +138,7 @@ Al
   answers with an `Outcome`. A name that is not in the registry gives `Outcome.unknown`.
 - Build the registry inside a task that uses it: an action closure cannot be captured by `Task.thread`.
 
-The [web guide](web.md) builds a whole app on these two functions.
+The [web guide](app.md) builds a whole app on these two functions.
 
 See [Data access](data-access.md#db-the-verbs) for the verbs, typed queries
 and driver selection. The same Model Shape works with the DAL and web actions.
@@ -215,8 +215,8 @@ recursive record, an optional record and a list of records are refused with the 
 
 ## Show the data
 
-GizWeb renders the rows of a Shape into HTML. A filter is a GET form, so it works without
-JavaScript. Refer to [GizWeb live updates](web.md#live-updates) for DOM patches and
+GizApp renders the rows of a Shape into HTML. A filter is a GET form, so it works without
+JavaScript. Refer to [GizApp live updates](app.md#live-updates) for DOM patches and
 [Data access live subscriptions](data-access.md#live-changes)
 for how the DAL delivers committed changes.
 

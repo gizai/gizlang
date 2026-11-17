@@ -28,7 +28,7 @@ Each lab is a complete walkthrough that you can run.
 | Your task | Guides |
 | --- | --- |
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
-| Build a web application | [GizWeb](guides/web.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
+| Build a web application | [GizApp](guides/app.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Query, search and operate a database | [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md), [replication, foreign tables and two-phase commit](guides/gizdb-replication.md) |
 | Store files, objects or volumes | [GizFS](guides/storage.md), [operate a storage range](guides/storage-range.md) |
@@ -48,7 +48,7 @@ Each lab is a complete walkthrough that you can run.
 | Platform and repository architecture | [GizStack platform](internals/platform.md), [repository structure](internals/repository.md) |
 | Compiler and language runtime | [Compiler](internals/compiler.md), [runtime](internals/runtime.md), [VM](internals/vm.md) |
 | System and tools | [System](internals/system.md), [agent isolation](internals/agent-isolation.md), [tools](internals/tools.md), [memory](internals/memory.md), [macOS](internals/macos.md) |
-| Web and database | [Web](internals/web.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
+| Web and database | [Web](internals/app.md), [localization](internals/localization.md), [database](internals/database.md), [SQL ML](internals/sql-ml.md) |
 | Storage and compute | [Storage](internals/storage.md), [compute](internals/compute.md) |
 | Measurement | [Measure and improve performance](guides/performance.md), [Benchmarks](operations/benchmarks.md) |
 

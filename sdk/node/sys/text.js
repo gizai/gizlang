@@ -3,7 +3,7 @@
 
 // JavaScript leaf of sdk/sys/text.giz: the natives that bytes, base64 and decimal numbers need. Ranges that the C runtime
 // faults on (runtime/text.giz) throw here; the decoder accepts exactly what runtime/base64.c accepts. Node and Bun have
-// Buffer; a browser (the page client, web/client) has none and takes the paths that need no Buffer.
+// Buffer; a browser (the page client, app/client) has none and takes the paths that need no Buffer.
 
 const Buffer = globalThis.Buffer;
 const encoder = new TextEncoder();
