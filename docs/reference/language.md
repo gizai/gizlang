@@ -877,6 +877,7 @@ Hardware and models are toolchain libraries, imported by their own names as GizD
 | --- | --- | --- |
 | `gizhw:NAME` | `hw/` | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 | `gizai:NAME` | `ai/` | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
+| `gizgame:NAME` | `game/` | Entity/component state, fixed-step simulation, scenes, prefabs and bindings to shared graphics animation |
 
 `gizai` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
 `gizlang:` is the SDK, and a library name is a toolchain library, which no dependency can take.

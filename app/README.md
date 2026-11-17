@@ -22,6 +22,7 @@ separate package or import name. A web server does not build or load the rendere
 ## Contents
 
 - [Modules](#modules)
+- [GPU surfaces](#gpu-surfaces)
 - [Offline apps](#offline-apps)
 - [Terminal and window apps](#terminal-and-window-apps)
 - [Node, Bun, Deno and giz](#node-bun-deno-and-giz)
@@ -38,6 +39,8 @@ separate package or import name. A web server does not build or load the rendere
 | `content.giz` | File collections checked by a model Shape. A site gives navigation, bindings, blocks, labels and a layout. `load` parses entries; `check` checks links through the program's router and reads bindings. `routes` and `handle` serve pages, resolved Markdown, llms.txt, llms-full.txt and sitemap.xml. Built-in blocks use the UI components. |
 | `admin.giz` | The default app of stored Shapes: list, detail and create screens, made from the Shape values when the app runs (nothing is generated). Their forms post to the host's tools `add_T`, `update_T` and `remove_T`. Each screen is a slot that `override` replaces; `list`, `detail` and `create` are the defaults to call. A Pages app adds them with `Application.admin` (`examples/apps/atlas`). |
 | `assets.giz` | The source graph: scripts (real imports, import map, lazy modules, minifier), style sheets (`@import`, layers, CSS modules, `var()` checks, source maps), content-named files, and the disclosure audit. `Web.sources` links a graph into a shell. Text modules (`import {text} from "./x.css"`) hold any file as a string. |
+| `surface.giz`, `components/Surface.ghtml`, `components/src/surface.js` | Reusable Canvas hosting, explicit WebGPU/WebGL/Canvas2D selection, device/context lifecycle, size and resolution, input batches, audio and the existing Wasm loader. No game state or simulation lives here. |
+| `components/Inspector.ghtml`, `components/src/inspector.js` | Schema projections rendered with `Field`. Opaque subject and field keys return to the application. The component retains no authoritative domain data. |
 | `kernel/` | What the page client runs beside it: `elements.js`, `worker.js`, `fill.js` and `offline.css`. `kernel.giz` serves the client (`client/kernel.giz` linked for a browser, `client/.script`) after `fill.js` and `elements.js`. |
 | `uploads.giz` | Multipart forms: the fields, the files (`Upload`) and their checks against a Shape's `@File` fields. |
 | `jobs.giz` | `gizapp/jobs`: one durable job record for an app's queue, its recurring jobs and its long runs: `enqueue`, `schedule`, `claim` and `finish` with retries; `advance` and `serve` step a run within its time budget, with a renewed lease, checkpoints and `control` (pause, cancel, retry). A claim is the next generation of the job's lease, and every change is a compare-and-set on it, so a stale claim cannot settle a job. |
@@ -54,20 +57,102 @@ separate package or import name. A web server does not build or load the rendere
 
 The record model, the store and the feed are the data layer, in `db/`: `model/model.giz` (the meaning of a record type as a value, `Shape`: validation, SQL rows, DDL for SQLite and PostgreSQL, additive migration, JSON and agent tool schemas, `Rejection`), `model/store.giz` (the database of an app: GizDB by default, or PostgreSQL or SQLite) and `model/relay.giz` (realtime for external SQL stores). `gizapp` uses them and does not re-export them ([APP-ARCHITECTURE §2](../docs/internals/app.md#exports-of-the-data-layer)).
 
+## GPU surfaces
+
+`Surface.ghtml` and `gizapp/surface.sources()` host games, model viewers, CAD and other interactive graphics.
+Add these sources to the existing Assets graph and import `giz/surface.js` from the page's entry module. Pass the
+graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `giz/inspector.js` for the Inspector.
+
+| Responsibility | Single owner |
+| --- | --- |
+| Wasm loading and host calls | `runtime/wasm.mjs` |
+| Browser canvas, device, input, audio and persistence | `app/components/src/surface.js` |
+| Resource declarations, handles, access graph and packets | `gizlang/render` |
+| Physical GPU objects, reservations, retired bytes and pipeline compilation | The surface's `SurfaceDevice` |
+| Quads, atlas, mesh drawing, transforms and keyframe sampling | `gizlang/draw`, `gizlang/meshdraw`, `gizlang/geometry`, `gizlang/animation` |
+| Vector rasterization, OpenType shaping, placement and cached glyph coverage | Existing `gizlang/graphics`; `Canvas.bitmap` and `Font.layout`/`Font.bitmap` feed the same texture atlas |
+| glTF/GLB, native KTX2 and image mip conversion | `gizlang/gltf`, `gizlang/ktx` and `gizlang/image` |
+| Browser event capture and GPU durations | Surface recording controls; event numbers and the reader belong to `giz profile` |
+| Game entities, component storage, fixed simulation and scenes | `gizgame` |
+| Asset reachability, content names, recipes and manifests | `app/assets.giz` |
+
+API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
+`surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
+A direct view calls `invalidate()` for one redraw or opts into `continuous`. Wasm views use the same animation-frame
+host, while their application code decides how time advances. Surface resize also sets the WebGL viewport.
+
+Wasm modules export `initialize(input: bytes): bytes`, `frame(input: bytes): bytes`, `snapshot(input: bytes): bytes`
+and `restore(input: bytes): bytes`. Initialization receives dimensions, format, features and device limits. A frame
+receives monotonic time, dimensions and a batch of input events and current keys/gamepads. Render results use the
+single binary packet from `gizlang/render`; state results contain application-owned bytes. The current compiler
+target is wasm64. The surface does not claim WASM32 compatibility or support on browsers without memory64.
+
+`call(name, input)` returns owned result bytes at an operation boundary. `render(name, input)` submits a render result
+through the same manager. `replace(url)` stages new declarations in that manager, transfers the CPU snapshot and
+commits only after initialization succeeds. Pending GPU destruction stays in the physical reservation budget.
+Schema or rate mismatches refuse state transfer. A failed frame reports `surface-error` and stops requesting frames;
+the host does not silently discard a shader or retry an invalid packet.
+
+`Resources` owns descriptors and the publication state; its references determine resource dependencies. `Graph`
+orders render, compute and copy passes and checks declared accesses before packet publication. The host supports
+explicit layouts, query sets, copies and mapping declared MAP_READ buffers through `SurfaceDevice.read`. Texture
+reservations include mips, layers, samples and compressed blocks. The SDK owns the format table served to the host.
+Uploads accept packed regular, BC, ETC2/EAC and ASTC blocks, with complete mip/layer initialization required before
+sampling. `gizlang/ktx` reads native-format KTX2, including Zstandard and zlib payloads. Basis transcoding remains
+unimplemented and is refused. `gizlang/image` builds bounded mip chains in premultiplied linear light or normal space.
+Pass writes declare complete output content; partial updates must load existing initialized content. A compute
+buffer may be both read and written, with its earlier contents initialized. Texture feedback in a pass is refused.
+
+`Atlas.text` uses the existing OpenType shaper and glyph coverage cache, then packs those masks for the ordinary quad
+pipeline. It does not decode or shape fonts again. `Batch2D.update` invalidates changed atlas pixels through the
+resource owner so the next packet uploads them. SDF/MSDF generation is not implemented by this coverage atlas.
+
+`Resources.transaction` rolls declaration edits back on a failure without reusing an abandoned handle's identity.
+`Graph.transaction` also rolls back uploads and passes. Publication and device recovery cannot occur within these
+transactions. Mesh geometry is uploaded once; materials reference its buffers and do not release them. The asset
+owner releases shared geometry after closing its users. Model replacement preserves the previous asset on a CPU
+conversion or declaration failure. This is separate from GPU submission acknowledgement and device recovery.
+
+`gizlang/meshdraw.Deformer` extracts a derived geometry buffer with one compute pass: position/normal morph deltas,
+then normalized four-joint skinning. It keeps its source geometry and shared indices asset-owned and uses the same
+Resources and Graph as static meshes. Joint matrices and inverse-transpose normals are pose inputs. glTF packing,
+mesh-space skin palettes and derived node poses belong to the format SDK. Existing keyframe sampling remains their
+one interpolation implementation. A deformed pose skips static-bound culling; animated bounds and tighter visibility
+need separate extraction. Numerical and visual GPU correctness remain unverified until the execution phase.
+
+`Profiler.ghtml` supplies shared capture controls for games, CAD views and model viewers. It selects the surface in
+the same `main`, or a surface ID through its `target` prop. `startProfile({gpu:false,maximum:16777216})` begins a
+bounded event capture; `stopProfile()` returns its bytes. Save them as `surface.profile` and use the ordinary
+`bin/gizlang profile explain surface.profile`. There is no browser-specific profile reader or viewer.
+
+Elapsed spans include waits; they are not sampled CPU time. The file records no CPU samples or hardware counters.
+For GPU capture, the device must enable `timestamp-query`, and Wasm frames must pass their input's `measureGPU`
+flag to `Graph.packet(resources, measureGPU)`. Query sets, resolve buffers and map buffers use the same resource
+owner and budget as rendering. The surface reads their results before another measured frame. Readback affects
+frame pacing, so this mode is for pass timings rather than an uninstrumented FPS claim. Device durations appear
+as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented. A disconnected surface emits
+`surface-profile` with the finished bytes. The frame event reports `elapsedMs`, declared live GPU bytes and any
+GPU pass durations. Browser and physical-device accuracy still require execution verification.
+
+[Collect](../examples/apps/collect) uses this host with a game World. [Model viewer](../examples/apps/viewer) uses it
+without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
+
 ## Offline apps
 
 One call makes an app installable and usable offline: `Web.offline(shell, name, theme, icon)`. It
 gives a web manifest, an icon (the first letter of the name when no icon is given), and a service
 worker that `Web.listen` writes from the finished shell.
 
-- When the worker installs, it keeps the content-named assets of the shell and the start page.
+- When the worker installs, it keeps eager content-named assets and the start page. Lazy resources, pictures and
+  optional enhancements are cached after use. A resource required for complete offline use must be eager or used first.
 - Pages go to the network first. The worker keeps only HTML explicitly marked public, and never private or
   no-store HTML. A response that cannot be kept removes an earlier copy at its address.
 - Actions go to the server. Offline, a form says so, and keeps what was typed. A Wasm client
   (`Web.client`) still answers its own actions.
 - The kernel marks the html `data-offline` (a note at the bottom of the screen), and fetches the page
   again when the connection comes back.
-- A new shell version is a new worker, which drops the old copies.
+- A new shell version is a new worker. It waits for the old worker's clients to close before activation drops old
+  caches. An offline page reads only its active version's cache. First installation controls the page on its next load.
 - Auth's sign-out clears storage and caches with Clear-Site-Data.
 
 Checked in Chrome on comments and on the rows client, with the server stopped (2026-10-10).
