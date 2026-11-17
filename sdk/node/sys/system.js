@@ -1012,8 +1012,14 @@ export function gizlang_system_temporary_path(dir) { throw new Error("not yet on
 export function gizlang_system_executable_path(system) { throw new Error("not yet on node: gizlang_system_executable_path"); }
 // The program's source is the file node, bun or deno runs (app.ts), as GIZLANG_SOURCE names it for `giz app.ts`.
 export function gizlang_source_named() { return process.argv[1] ?? ""; }
-export function gizlang_system_argument_count(system) { throw new Error("not yet on node: gizlang_system_argument_count"); }
-export function gizlang_system_argument(system, index) { throw new Error("not yet on node: gizlang_system_argument"); }
+// The arguments after the program: node, bun or deno puts the runtime and the script before them.
+export function gizlang_system_argument_count(system) { handleOf(system, SYSTEM); return process.argv.length - 2; }
+export function gizlang_system_argument(system, index) {
+    handleOf(system, SYSTEM);
+    const at = Number(index);
+    if (at < 0 || at >= process.argv.length - 2) { throw new RangeError(`no argument ${at}`); }
+    return process.argv[at + 2];
+}
 // A path by the ambient System (System.open): the modes and refusals of a granted directory's open, with no root.
 export function gizlang_system_open_path(system, path, mode) {
     handleOf(system, SYSTEM);
