@@ -536,6 +536,9 @@ pages the request changes are copied. Windows restores those nodes by copying. T
 compiler and SDK content. The image checks its layout, bundle checksum and payload checksum once when loaded; a present
 invalid image fails with `E_SDK_IMAGE`.
 
+The image also keeps resolved managed-type flags. Lowering solves the program and newly imported types after the
+prelude's arena boundary; dependencies on immutable prelude types read their resolved flags directly.
+
 Hosted source and package requests reuse this checked prelude. SDK source construction, facts, graphs, target-specific
 requests and inputs beyond the image's token capacity use ordinary preparation and retain their admission rules.
 Lexical import discovery does not restore the image. The resident compiler restores it for each whole check and keeps
@@ -740,9 +743,9 @@ semantic tokens and member completion do not check the program again in a new pr
 buffer from request to request and writes only the 64 KiB pieces that changed, so a fork copies few pages.
 
 The units a live generation does not emit are the ones that its `// gizlang-cached:` line lists. The lists are no source:
-`emit OUTPUT UNITS` names their file, and `--emit-live` reads it from `GIZLANG_LIVE_UNITS`. The driver puts them after
-the program, at `W_UNITS_AT`. In the entry, they changed it every generation, so the resident compiler checked the
-program whole each time.
+`emit OUTPUT UNITS` names their file, and `--emit-live` reads it from `GIZLANG_LIVE_UNITS`. The transport puts them after
+the program, at `W_UNITS_AT`. The driver splits them there and passes them separately through lowering; source comments
+cannot select cached units. Neither a source copy nor a search of SDK text is needed when the lists are empty.
 
 A fast `live` host builds each generation through its resident compiler (`tools/cli/compile.giz` `residentEmit`): the
 CLI sends `move` with the generation's package, an `edit` for each file that changed since the last generation and for
