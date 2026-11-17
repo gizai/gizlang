@@ -80,12 +80,13 @@ graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `
 
 In a window, `gizapp/play` runs the same program as a native one: `play({initialize, frame, snapshot, restore, cues},
 options)` opens a `gizlang/window`, opens the machine's GPU through `gizlang/webgpu` (wgpu-native: Vulkan, Metal,
-Direct3D 12 or OpenGL), and asks for 60 frames a second. Keys come by the web's `KeyboardEvent.code` and the pointer as
-pointer events from 0 to 1, as a page sends them; F5 saves the snapshot in the application's folder and F9 loads it.
-The frame is drawn into the device's own texture and read back into the window's canvas, so every window backend shows
-it. `giz run` and `giz build` put wgpu-native beside the program (`tools/cli/libraries.giz`, pinned by SHA-256 for
-Linux, macOS and Windows on x86-64 and ARM64). A window needs a backend of `gizlang/window` (Wayland, Win32); without
-one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux); elsewhere the game is silent.
+Direct3D 12 or OpenGL). Each frame is drawn straight into the window's surface and shown at the display's next refresh,
+which paces the loop; no frame is read back. Keys come by the web's `KeyboardEvent.code` and the pointer as pointer
+events from 0 to 1, as a page sends them; F5 saves the snapshot in the application's folder and F9 loads it.
+`giz run` and `giz build` put wgpu-native beside the program (`tools/cli/libraries.giz`, pinned by SHA-256 for Linux,
+macOS and Windows on x86-64 and ARM64). A window needs a backend of `gizlang/window` (Wayland, X11, Win32, AppKit);
+without one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux, Windows); elsewhere
+the game is silent.
 
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
