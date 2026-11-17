@@ -16,6 +16,10 @@
 #include "win32.h"
 #else
 #include <dlfcn.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #endif
 #include <pthread.h>
 #include <stdatomic.h>
@@ -52,6 +56,31 @@ void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSl
     memcpy(data, native_failure, length);
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
+/* Opens the library NAME: a bare file name first beside the program, where a program ships the libraries it loads
+ * (gizlang/webgpu's wgpu-native; tools/cli/libraries.giz puts them there), then as the system's loader finds it. A path
+ * is opened as it is. Every native load goes through here, so a declaration and gizlang/native find the same file. */
+static void *native_load(const char *name, int flags) {
+    if (name && !strchr(name, '/') && !strchr(name, '\\')) {
+        char self[4096]; size_t length = 0;
+#if defined(_WIN32)
+        length = GetModuleFileNameA(NULL, self, sizeof self);
+#elif defined(__APPLE__)
+        uint32_t size = sizeof self;
+        if (_NSGetExecutablePath(self, &size) == 0) length = strlen(self);
+#else
+        ssize_t got = readlink("/proc/self/exe", self, sizeof self - 1);
+        length = got > 0 ? (size_t)got : 0;
+#endif
+        while (length > 0 && self[length - 1] != '/' && self[length - 1] != '\\') length--;
+        size_t n = strlen(name);
+        if (length > 0 && length + n < sizeof self) {
+            memcpy(self + length, name, n + 1);
+            void *beside = dlopen(self, flags);
+            if (beside) return beside;
+        }
+    }
+    return dlopen(name, flags);
+}
 /* A library by path (as dlopen finds it), or 0 when it is not there. */
 int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length, int64_t global) {
     (void)status; (void)ctx;
@@ -60,7 +89,7 @@ int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t addre
     /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.giz recordedInputs). */
     if (length) gizlang_inputs_note('x', -1, path, strlen(path));
     /* RTLD_GLOBAL: the libraries loaded after it bind to its symbols (a CPython runtime, libgiznapi). */
-    void *library = dlopen(length ? path : NULL, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL));
+    void *library = length ? native_load(path, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL)) : dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
     if (!library) native_failed("the library does not load");
     if (path != small) free(path);
     return (int64_t)(uintptr_t)library;
@@ -87,7 +116,7 @@ void *gizlang_native_find(const char *text) {
         char path[4096];
         if (n < sizeof(path)) {
             memcpy(path, at, n); path[n] = 0;
-            void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            void *library = native_load(path, RTLD_NOW | RTLD_LOCAL);
             void *bound = library ? dlsym(library, name) : NULL;
             if (bound) return bound;
             if (library) dlclose(library);
