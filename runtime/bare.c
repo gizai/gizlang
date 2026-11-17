@@ -29,6 +29,30 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }
+/* LLVM lowers `%` of doubles (frem) to a call of fmod on targets without the instruction, Wasm among them: the C
+ * library gives it, as runtime/libc does for static Linux programs (the SDK's libm fmod). Exact, as musl's. */
+double fmod(double x, double y) {
+    union { double f; unsigned long long i; } ux = { x }, uy = { y };
+    int ex = (int)(ux.i >> 52 & 0x7ff), ey = (int)(uy.i >> 52 & 0x7ff);
+    unsigned long long sx = ux.i >> 63, uxi = ux.i, i;
+    if (uy.i << 1 == 0 || y != y || ex == 0x7ff) return (x * y) / (x * y);
+    if (uxi << 1 <= uy.i << 1) return uxi << 1 == uy.i << 1 ? 0 * x : x;
+    if (!ex) { for (i = uxi << 12; i >> 63 == 0; ex--, i <<= 1); uxi <<= -ex + 1; }
+    else { uxi &= -1ULL >> 12; uxi |= 1ULL << 52; }
+    if (!ey) { for (i = uy.i << 12; i >> 63 == 0; ey--, i <<= 1); uy.i <<= -ey + 1; }
+    else { uy.i &= -1ULL >> 12; uy.i |= 1ULL << 52; }
+    for (; ex > ey; ex--) {
+        i = uxi - uy.i;
+        if (i >> 63 == 0) { if (i == 0) return 0 * x; uxi = i; }
+        uxi <<= 1;
+    }
+    i = uxi - uy.i;
+    if (i >> 63 == 0) { if (i == 0) return 0 * x; uxi = i; }
+    for (; uxi >> 52 == 0; uxi <<= 1, ex--);
+    if (ex > 0) { uxi -= 1ULL << 52; uxi |= (unsigned long long)ex << 52; }
+    else { uxi >>= -ex + 1; }
+    uxi |= sx << 63; ux.i = uxi; return ux.f;
+}
 void *memchr(const void *s, int c, size_t n) {
     const unsigned char *p = s;
     for (; n; n--, p++) if (*p == (unsigned char)c) return (void *)p;
