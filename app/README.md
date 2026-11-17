@@ -124,7 +124,9 @@ resource owner so the next packet uploads them. SDF/MSDF generation is not imple
 
 `Resources.transaction` rolls declaration edits back on a failure without reusing an abandoned handle's identity.
 `Graph.transaction` also rolls back uploads and passes. Publication and device recovery cannot occur within these
-transactions. Mesh geometry is uploaded once; materials reference its buffers and do not release them. The asset
+transactions. A packet leaves out an upload of the bytes a buffer already holds from an earlier upload (until a pass
+writes that buffer), so static instances and unchanged uniforms cost no bytes a frame. Mesh geometry is uploaded once;
+materials reference its buffers and do not release them. The asset
 owner releases shared geometry after closing its users. Model replacement preserves the previous asset on a CPU
 conversion or declaration failure. This is separate from GPU submission acknowledgement and device recovery.
 
@@ -139,13 +141,18 @@ need separate extraction. Numerical and visual GPU correctness remain unverified
 the frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
 mesh), up to eight point lights nearest the camera's target, and exponential-squared fog toward the sky color, which
 is also the clear color; an environment with a `zenith` color draws a sky instead (a gradient from the horizon and a
-sun disc). `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
+sun disc). Meshes and the sky draw linear radiance into a `Post`'s HDR targets (`rgba16float`, with depth); its
+`present` adds a bloom chain (a soft bright-pass, then dual-filter levels down and added back up) and one composite of
+ACES tone mapping, FXAA and sRGB encoding onto the surface. It is the one path of every 3D frame: the Stage, the
+viewer and Collect use it, and `radiance` turns an authored sky or fog color into the radiance that shows as that
+color. `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
 its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
 `gizlang/gltf.model` reads from a glTF or GLB file (its scene's triangles with each node's transform applied, their
 materials and maps), and `bounds` gives a model's size, to scale it to meters. `gizlang/gltf.rig` reads a skinned,
 animated model: `model` declares its parts (one instance), and `pose` draws it bent by `Rig.palettes`, the joint
 matrices of a moment of a looping clip. A `Texture` is decoded mip levels:
-`gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps, and
+`gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps (`textures` decodes
+a batch on the process's threads, as `gizlang/gltf` does for a scene's maps), and
 `uploadTexture` is the one upload of a map. A Stage uploads a texture once per name, so a model's parts share their
 images. `Mesh` takes the same lighting through `Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap`
 at construction. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
@@ -170,9 +177,9 @@ as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented
 `surface-profile` with the finished bytes. The frame event reports `elapsedMs`, declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
-[Collect](../examples/apps/collect), [Nebula Drift](../examples/apps/nebula) and [Skyshard](../examples/apps/skyshard) use this
-host with a game World. [Model viewer](../examples/apps/viewer) uses it
-without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
+[Collect](../examples/apps/collect), [Nebula Drift](../examples/apps/nebula), [Skyshard](../examples/apps/skyshard) and
+[Emberwood](../examples/apps/emberwood) use this host with a game World. [Model viewer](../examples/apps/viewer)
+uses it without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
 
 ## Offline apps
 
