@@ -28,6 +28,7 @@ int memcmp(const void *a, const void *b, size_t n) {
     for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
     return 0;
 }
+size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }
 void *memchr(const void *s, int c, size_t n) {
     const unsigned char *p = s;
     for (; n; n--, p++) if (*p == (unsigned char)c) return (void *)p;
