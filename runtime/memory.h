@@ -115,6 +115,8 @@ extern void (*gizlang_memory_reclaim_loops)(void);
  * what GIZLANG_MEMORY_LIMIT bounds for all Worlds together (memory.giz charge). A request past it, or past the limit less a
  * reserve for a thread that is not essential, fails as a budget does: fault 11. */
 int64_t gizlang_memory_resident(void);
+/* The program begins: the process's memory before (its host's) is not counted against the limit. */
+void gizlang_memory_begin(void);
 /* The bytes the host can still give before its kernel kills a process (cgroup and machine room); INT64_MAX where unknown. */
 int64_t gizlang_memory_room(void);
 /* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.giz
