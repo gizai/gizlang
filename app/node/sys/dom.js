@@ -339,11 +339,14 @@ const host = {
     x.send(new FormData(at(f), by < 0 ? undefined : at(by)));
   },
   beacon: (url, body) => navigator.sendBeacon(url, new Blob([body], { type: "application/json" })),
-  act: (name, body, done) =>
-    client().then((w) => {
+  // The page's client section answers its own actions (app/sys/client.giz register): no patches, no request.
+  act: (name, body, done) => {
+    if (globalThis.gizClient?.(name, body)) return done("[]");
+    return client().then((w) => {
       const o = w && w.call("act", new TextEncoder().encode(name + "\n" + body));
       done(o && o.length ? new TextDecoder().decode(o) : "");
-    }, () => done("")),
+    }, () => done(""));
+  },
   socket: (url, event) => {
     const s = new WebSocket(url.replace(/^http/, "ws")), n = ++socketCount;
     sockets.set(n, s);
