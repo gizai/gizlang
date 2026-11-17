@@ -22,4 +22,4 @@ The written specifications are in this folder. The command line, the standard li
 | [gizfs](https://gizstack.com/docs/reference/gizfs) | Buckets and objects, embedded or on a range of machines (generated) |
 | [gizai](https://gizstack.com/docs/reference/gizai) | Tensors, gradients, kernels and models (generated) |
 | [gizhw](https://gizstack.com/docs/reference/gizhw) | GPUs, NPUs, cameras, audio, codecs and other devices (generated) |
-| [Game simulation](../../game/README.md) | World, components, fixed ticks, scenes and editing transactions; rendering and browser surfaces use the shared SDK and GizApp |
+| [Game simulation](https://github.com/gizai/gizlang/blob/main/game/README.md) | World, components, fixed ticks, scenes and editing transactions; rendering and browser surfaces use the shared SDK and GizApp |
