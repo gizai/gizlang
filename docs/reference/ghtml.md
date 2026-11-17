@@ -408,7 +408,11 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 ```
 
 - A page has the ambient `locale` (the request's language, a `Locale` of `gizlang/locale`) and `languages` (the site's). A component
-  translates its text when it declares `prop locale: Locale;`, and a caller passes it: `<Card {locale}/>`.
+  translates its text when it declares `prop locale: Locale;` (the shared components of `gizapp` default it to English), and a
+  caller passes it: `<Card {locale}/>`.
+- A string that a hole or a read attribute gives as its value is a message too: the whole expression, a branch of `?:`, or what
+  parentheses hold (`{pinned ? "Unpin" : "Pin"}`). A string it only compares or passes on (`kind === "Drive"`, `f("x")`) is code.
+  Text that is data (built in a `.giz` file) is not translated: say it in the markup.
 - `<template plural={n}>` with `<template case="one">`, `case="other"` and exact counts (`case="=0"`) is one message whose translation
   names the plural categories of its own language.
 - `translate="no"` and `pre`, `code`, `kbd`, `samp`, `var` and `textarea` keep their text.
