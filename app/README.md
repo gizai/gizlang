@@ -74,6 +74,7 @@ graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `
 | Quads, atlas, mesh drawing, transforms and keyframe sampling | `gizlang/draw`, `gizlang/meshdraw`, `gizlang/geometry`, `gizlang/animation` |
 | Vector rasterization, OpenType shaping, placement and cached glyph coverage | Existing `gizlang/graphics`; `Canvas.bitmap` and `Font.layout`/`Font.bitmap` feed the same texture atlas |
 | glTF/GLB, native KTX2 and image mip conversion | `gizlang/gltf`, `gizlang/ktx` and `gizlang/image` |
+| CC0 asset catalogs and pinned asset files (`giz assets`) | `gizlang/catalog` |
 | Browser event capture and GPU durations | Surface recording controls; event numbers and the reader belong to `giz profile` |
 | Game entities, component storage, fixed simulation and scenes | `gizgame` |
 | Asset reachability, content names, recipes and manifests | `app/assets.giz` |
@@ -134,12 +135,20 @@ mesh-space skin palettes and derived node poses belong to the format SDK. Existi
 one interpolation implementation. A deformed pose skips static-bound culling; animated bounds and tighter visibility
 need separate extraction. Numerical and visual GPU correctness remain unverified until the execution phase.
 
-`gizlang/meshdraw.Stage` draws a 3D scene frame by frame: named meshes declared once, each one instanced draw of the
-frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
+`gizlang/meshdraw.Stage` draws a 3D scene frame by frame: named models declared once, each part one instanced draw of
+the frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
 mesh), up to eight point lights nearest the camera's target, and exponential-squared fog toward the sky color, which
-is also the clear color. `draw` returns its last pass for a 2D overlay. `Mesh` takes the same lighting through
-`Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap` at construction. Its generators make unit geometry: `box`,
-`sphere`, `plane`, `cylinder` (a cone with top 0), `heightfield`, and `faceted` for flat-shaded low-poly art.
+is also the clear color. `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
+its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
+`gizlang/gltf.model` reads from a glTF or GLB file (its scene's triangles with each node's transform applied, their
+materials and maps), and `bounds` gives a model's size, to scale it to meters. A `Texture` is decoded mip levels:
+`gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps, and
+`uploadTexture` is the one upload of a map. A Stage uploads a texture once per name, so a model's parts share their
+images. `Mesh` takes the same lighting through `Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap`
+at construction. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
+`heightfield` (with texture coordinates that repeat a tiled material), and `faceted` for flat-shaded low-poly art.
+`select` keeps the triangles a test takes (a terrain's share of one material), and `simplify` collapses edges by
+their quadric error toward a triangle count for a far level of detail, with open edges and UV seams held.
 `gizlang/draw.Canvas2D` draws one frame's 2D sprites and glowing dot-matrix text in logical units, letterboxed, with
 a camera shake; `picture`, `inside`, `glow`, `disc` and `ring` draw atlas images in code.
 
