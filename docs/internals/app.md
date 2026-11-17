@@ -201,6 +201,8 @@ These stay private. Do not export them, and do not document them as API:
   threads than it asked for. A GizDB Pages app holds one data-actor session per thread, two with a mount; the actor
   admits 32 plus two per core (`db/access.giz`). State that
   every thread sees lives in the database. An app that keeps state in its memory sets `threads` to 1. `PORT`, when it is set, wins over the port in the code, as hosts set it.
+  A listener the parent handed (`SpawnOptions.handed`, made with `listenShared`) wins over both: its port takes
+  connections before the app serves.
   A value that cannot go into a thread (a System, a channel) stops the build of `listen`: such an app
   gives the listener of `bind` (the LISTEN address and the announcement) to `listenOn`.
 - A live host replaces functions by name and runs `main` once. What an app makes from its code (its shell, routes,
@@ -561,6 +563,8 @@ a measurement asks for it.
 - The serving loop admits one origin per request (`Request.origin`, `Http.originOf`): `Serving.origin`, else `ORIGIN`
   of the environment behind a proxy, else the listener's scheme and the Host. Page alternates and TypeScript
   `request.url` read it; no forwarded header sets it.
+- Every answer gets `nosniff`, a referrer policy and `x-frame-options: SAMEORIGIN`, unless it sets them. The origins of
+  `Serving.framers` (else `FRAMERS` of the environment) may frame its pages instead (`frame-ancestors`).
 - Origin policy is the serving loop's (`listen`, `listenOn`, `edge`): it refuses every request that
   is not GET, HEAD or OPTIONS and that another site sent (`sameOrigin`: `Sec-Fetch-Site`, else
   `Origin` against `Host` or the `X-Forwarded-Host` of the proxy in front) with 403, before a
