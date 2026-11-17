@@ -141,14 +141,18 @@ need separate extraction. Numerical and visual GPU correctness remain unverified
 the frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
 mesh), up to eight point lights nearest the camera's target, and exponential-squared fog toward the sky color, which
 is also the clear color; an environment with a `zenith` color draws a sky instead (a gradient from the horizon and a
-sun disc). Meshes and the sky draw linear radiance into a `Post`'s HDR targets (`rgba16float`, with depth); its
-`present` adds a bloom chain (a soft bright-pass, then dual-filter levels down and added back up) and one composite of
-ACES tone mapping, FXAA and sRGB encoding onto the surface. It is the one path of every 3D frame: the Stage, the
+sun disc), and surfaces reflect that gradient along their mirror direction (Schlick Fresnel, less when rough). Meshes
+and the sky draw linear radiance into a `Post`'s HDR targets (`rgba16float`, with depth); its
+`present` resolves the frame against its history (temporal antialiasing: the camera that `jittered` gives moves by a
+sub-pixel Halton step each frame, and each pixel reprojects through its depth, clamped to its neighborhood), adds a
+bloom chain (a soft bright-pass, then dual-filter levels down and added back up) and one composite of
+ACES tone mapping and sRGB encoding onto the surface. It is the one path of every 3D frame: the Stage, the
 viewer and Collect use it, and `radiance` turns an authored sky or fog color into the radiance that shows as that
 color. `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
 its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
 `gizlang/gltf.model` reads from a glTF or GLB file (its scene's triangles with each node's transform applied, their
-materials and maps), and `bounds` gives a model's size, to scale it to meters. `gizlang/gltf.rig` reads a skinned,
+materials and maps), with `far` distances from which each part draws a simplified level of a quarter of the triangles
+of the one before, and `bounds` gives a model's size, to scale it to meters. `gizlang/gltf.rig` reads a skinned,
 animated model: `model` declares its parts (one instance), and `pose` draws it bent by `Rig.palettes`, the joint
 matrices of a moment of a looping clip. A `Texture` is decoded mip levels:
 `gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps (`textures` decodes
