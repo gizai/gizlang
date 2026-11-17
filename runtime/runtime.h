@@ -168,11 +168,16 @@ enum {
     GIZLANG_CPU_AVX512VPOPCNTDQ = GIZLANG_CPU_FEATURE(1, 2, 14, 2),
     GIZLANG_CPU_AVX512VP2INTERSECT = GIZLANG_CPU_FEATURE(1, 3, 8, 2),
     GIZLANG_CPU_AVX512FP16 = GIZLANG_CPU_FEATURE(1, 3, 23, 2), GIZLANG_CPU_AVX512BF16 = GIZLANG_CPU_FEATURE(2, 0, 5, 2),
+    GIZLANG_CPU_AVXVNNI = GIZLANG_CPU_FEATURE(2, 0, 4, 1),
+    GIZLANG_CPU_AMXTILE = GIZLANG_CPU_FEATURE(1, 3, 24, 2), GIZLANG_CPU_AMXINT8 = GIZLANG_CPU_FEATURE(1, 3, 25, 2),
+    GIZLANG_CPU_AMXBF16 = GIZLANG_CPU_FEATURE(1, 3, 22, 2),
 };
 /* Whether this CPU, and the OS for vector state, has FEATURE, a GIZLANG_CPU_*; 0 on another CPU. */
 int32_t gizlang_cpu_has(int64_t feature);
 /* The x86-64 level that vector functions run at: 4, 3 or 2 (cpu.giz). */
 int32_t gizlang_cpu_level(void);
+/* Integer matrix capabilities: AVX2, AVX-VNNI, AVX-512 VNNI, AMX INT8, Arm dot product. AMX still needs thread permission. */
+int64_t gizlang_machine_integer_features(void);
 
 /* A context for calls on the calling thread's stack. */
 static inline Gizlang_Context gizlang_context(void) {

@@ -24,9 +24,6 @@
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #endif
-#if defined(__x86_64__)
-#include <cpuid.h>
-#endif
 #if defined(__linux__)
 #include <dirent.h>
 #include <sched.h>
@@ -103,6 +100,35 @@ int64_t gizlang_machine_cpus(void) {
 #endif
     return n < 1 ? 1 : n;
 }
+#if defined(__x86_64__)
+/* AMX tiles: CPUID.7.0 EDX bit 24 at level 4, and the OS saving tile state (XCR0 bits 17-18). The one AMX check. */
+static int amx_tiles(void) {
+    if (gizlang_cpu_level() < 4 || !gizlang_cpu_has(GIZLANG_CPU_AMXTILE)) return 0;
+    unsigned lo, hi; __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (lo & (3u << 17)) == (3u << 17);
+}
+#endif
+int64_t gizlang_machine_integer_features(void) {
+#if defined(__x86_64__)
+    const int level = gizlang_cpu_level();
+    int64_t found = 0;
+    if (level >= 3 && gizlang_cpu_has(GIZLANG_CPU_AVX2)) {
+        found |= 1;
+        if (gizlang_cpu_has(GIZLANG_CPU_AVXVNNI)) found |= 2;
+    }
+    if (level >= 4) {
+        if (gizlang_cpu_has(GIZLANG_CPU_AVX512VNNI)) found |= 4;
+        if (amx_tiles() && gizlang_cpu_has(GIZLANG_CPU_AMXINT8)) found |= 8;
+    }
+    return found;
+#elif defined(__aarch64__) && defined(__linux__)
+    return (getauxval(AT_HWCAP) & (1UL << 20)) ? 16 : 0;
+#elif defined(__aarch64__) && defined(__APPLE__)
+    return 16;
+#else
+    return 0;
+#endif
+}
 static void cpu_text(Text *t0) {
     Text t = {0};
 #if defined(__x86_64__)
@@ -112,24 +138,24 @@ static void cpu_text(Text *t0) {
     X86(SSE42, "sse4.2", 2); X86(POPCNT, "popcnt", 2); X86(AES, "aes", 2); X86(PCLMUL, "pclmul", 2); X86(GFNI, "gfni", 2);
     X86(AVX, "avx", 3); X86(AVX2, "avx2", 3); X86(FMA, "fma", 3); X86(F16C, "f16c", 3); X86(BMI2, "bmi2", 3);
     X86(VPCLMULQDQ, "vpclmulqdq", 3);
+    X86(AVXVNNI, "avxvnni", 3);
     X86(AVX512F, "avx512f", 4); X86(AVX512BW, "avx512bw", 4); X86(AVX512DQ, "avx512dq", 4); X86(AVX512VL, "avx512vl", 4);
     X86(AVX512CD, "avx512cd", 4); X86(AVX512VNNI, "avx512vnni", 4); X86(AVX512BF16, "avx512bf16", 4);
     X86(AVX512FP16, "avx512fp16", 4); X86(AVX512VBMI, "avx512vbmi", 4); X86(AVX512VBMI2, "avx512vbmi2", 4);
     X86(AVX512IFMA, "avx512ifma", 4); X86(AVX512BITALG, "avx512bitalg", 4); X86(AVX512VPOPCNTDQ, "avx512vpopcntdq", 4);
     X86(AVX512VP2INTERSECT, "avx512vp2intersect", 4);
 #undef X86
-    /* AMX: CPUID.7.0 EDX bits 24 (tile), 22 (bf16), 25 (int8), and the OS saving tile state (XCR0 bits 17-18). */
-    unsigned eax, ebx, ecx, edx;
-    if (level >= 4 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (edx & (1u << 24))) {
-        unsigned lo, hi; __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        if ((lo & (3u << 17)) == (3u << 17)) { word(&t, "amx-tile"); if (edx & (1u << 22)) word(&t, "amx-bf16"); if (edx & (1u << 25)) word(&t, "amx-int8"); }
+    if (amx_tiles()) {
+        word(&t, "amx-tile");
+        if (gizlang_cpu_has(GIZLANG_CPU_AMXBF16)) word(&t, "amx-bf16");
+        if (gizlang_machine_integer_features() & 8) word(&t, "amx-int8");
     }
 #elif defined(__aarch64__)
     word(&t, "aarch64"); word(&t, "neon");
 #if defined(__linux__)
     unsigned long caps = getauxval(AT_HWCAP), caps2 = getauxval(AT_HWCAP2);
     if (caps & (1UL << 22)) word(&t, "sve");
-    if (caps & (1UL << 20)) word(&t, "dotprod");
+    if (gizlang_machine_integer_features() & 16) word(&t, "dotprod");
     if (caps & (1UL << 9)) word(&t, "fullfp16");
     if (caps & (1UL << 7)) word(&t, "crc");
     if (gizlang_machine_crypto(NULL, NULL)) word(&t, "aes");
