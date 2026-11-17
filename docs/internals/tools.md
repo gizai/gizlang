@@ -128,7 +128,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang`, the launcher of the active version (`~/.giz/active-toolchain`) |
 | Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` |
 | Command line | `tools/cli/main.giz`, built once for each compiler | the same program, built |
-| Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
+| Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `assets`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
 | Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools) |
 | Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, SQLite and the sysroot), `lib/gizlang/libraries` |
