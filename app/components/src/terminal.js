@@ -11,7 +11,7 @@
 //   data-ask      the JSON the action takes (the Computer's team, name and view terminal)
 //   data-first    the page's own first ticket
 //   data-session  the terminal that opens when no other was chosen
-// Children: <nav data-views> (links to the Computer's other views) is kept for the menu. data-s is "connecting", "open" or "closed".
+// The server writes it empty, so a page that renders again keeps it as it is. data-s is "connecting", "open" or "closed".
 import "@xterm/xterm/css/xterm.css";
 import "./terminal/terminal.css";
 import { h, icon, iconButton, Layer, menuList } from "./terminal/ui.js";
@@ -49,7 +49,6 @@ class GizTerminal extends HTMLElement {
   start() {
     const d = this.dataset;
     if (!d.cell || !d.name) throw new Error("this page does not say where the Computer is");
-    this.views = [...this.querySelectorAll("nav[data-views] a")].map((a) => ({ href: a.getAttribute("href"), label: a.textContent.trim(), here: a.getAttribute("aria-current") === "page" }));
     this.unit = d.name; this.base = d.cell;
     this.home = d.home || "/home/user";
     this.scope = `${this.unit}:`;
@@ -630,7 +629,6 @@ class GizTerminal extends HTMLElement {
 
   mainMenu(anchor) {
     const p = this.pane(this.active);
-    const links = this.views.map((v) => ({ label: v.label, icon: /desktop/i.test(v.label) ? "desktop" : /app/i.test(v.label) ? "apps" : /monitor/i.test(v.label) ? "monitor" : /log/i.test(v.label) ? "log" : "computer", run: () => { location.href = v.href; }, checked: v.here ? true : undefined }));
     this.layer.open(menuList([
       { head: this.titleOf(this.active) },
       { label: "New terminal", icon: "plus", hint: "Alt+Shift+T", run: () => this.newSession() },
@@ -657,8 +655,6 @@ class GizTerminal extends HTMLElement {
       { label: "Reconnect", icon: "reconnect", run: () => { this.control.poke(); p?.reconnect(); } },
       { label: "Fit to this window", icon: "full", run: () => p?.refit(true) },
       "-",
-      links.length ? { head: "This Computer" } : null, ...links,
-      links.length ? "-" : null,
       { label: "Close all terminals", icon: "trash", danger: true, run: () => this.closeAll() },
       { label: "Help", icon: "help", run: () => this.helpSheet() },
     ], this.layer), { anchor, label: "Terminal menu", onclose: () => p?.focus() });

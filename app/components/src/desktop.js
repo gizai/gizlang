@@ -3,13 +3,16 @@
 
 // <giz-desktop data-src="wss://…">: a Computer's desktop over VNC (noVNC's RFB) through the Cell's byte tunnel. The remote screen
 // takes the element's size (the server resizes its display, so text stays sharp), and keys and the pointer go to it while it has
-// focus. The element's data-s is "connecting", "open" or "closed"; its [data-state] line says the same in words.
+// focus. The server writes it empty: it makes its screen and a state line, and data-s is "connecting", "open" or "closed".
 import RFB from "@novnc/novnc";
 
 class GizDesktop extends HTMLElement {
   connectedCallback() {
     if (this.rfb || !this.dataset.src) return;
-    const screen = this.querySelector("[data-screen]"), state = this.querySelector("[data-state]");
+    const screen = document.createElement("div"), state = document.createElement("p");
+    screen.dataset.screen = ""; screen.setAttribute("role", "application"); screen.setAttribute("aria-label", this.dataset.label || "Desktop");
+    state.dataset.state = ""; state.setAttribute("aria-live", "polite");
+    this.replaceChildren(screen, state);
     const say = (s, text) => { this.dataset.s = s; if (state) state.textContent = text; };
     say("connecting", "Connecting to the desktop…");
     this.rfb = new RFB(screen, this.dataset.src, { shared: true });
