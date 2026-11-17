@@ -156,6 +156,31 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
   field meanwhile the change is refused (a 409 conflict): the page says "That Todo changed meanwhile. Read it again." and shows the new value. A control that shows what it
   posts did not change and is not written.
 
+### The client section
+
+`<script client>` is a second script of a file, which runs in the browser and keeps no server state. Its statements are imports,
+types, `let` state (a string, `i64`, `f64` or `bool`), constants and functions. A prop, a table, or a state kept with `@url`,
+`@local` or `@cookie` is an error: the server keeps those. A constant may not read the state; write a function for it.
+
+Markup that reads the state is bound, and the server renders the same value first:
+
+- `{expr}` in an element whose content is text and values only: the element's text is one binding.
+- `name={expr}` on an element: a boolean attribute of a fixed list (`hidden`, `disabled`, `checked`, `readonly`, `required`,
+  `selected`, `open`, `multiple`, `autofocus`, `inert`) is present when true; any other attribute takes the text of the value.
+- `class:name={expr}`: the class is on when true.
+- `ref={name}` on an element: `name` is that element of the section (`Element`, gizlang/surface). A component cannot take a ref.
+
+An event names a function of the section: `onclick={save}` or `onclick={save()}`. `on:surface-error={failed}` names an event
+of a custom element. The compiler writes `data-on="click:save"` on the element, and kernel/elements.js sends the action to the
+kernel, which asks the host's `act`: the page's section answers it through its dispatcher (`register`, app/sys/client.giz)
+and the answer is empty patches, so no request goes to the server. The function gets the event's detail as its body, the
+form of its scalar fields (`message=...`). After each such turn the browser renders every binding again. A server `onclick` is
+still a server action: an event whose name is not a function of the section is one.
+
+The module's `start` is the entry of the section: it binds the markup and renders it. The client folder of a page links it:
+`client/main.giz` imports the page and exports `start`, and the app imports `./client/.script` as text (tools/cli/browserscript.giz).
+The folder's `.script` links the relative `.giz` files it reaches; an import of a `gizapp` module from it is not linked yet.
+
 ## 5. Tables and queries
 
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
