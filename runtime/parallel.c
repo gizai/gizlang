@@ -330,6 +330,7 @@ int64_t gizlang_cpus(void) {
     return n;
 }
 int64_t gizlang_task_cores(int32_t *status, Gizlang_Context *ctx) { (void)status; (void)ctx; return gizlang_cpus(); }
+int64_t gizlang_task_cores_allowed(int32_t *status, Gizlang_Context *ctx) { (void)status; (void)ctx; return gizlang_cpus_allowed(); }
 /* The cores for the profile's end record (profile.h gizlang_profile_cores): the profile does not link this file. */
 static void profile_cores(int64_t *out) { out[0] = gizlang_cpus(); out[1] = gizlang_cpus_allowed(); out[2] = gizlang_machine_cpus(); }
 __attribute__((constructor)) static void profile_cores_hook(void) { gizlang_profile_cores = (uint64_t)(uintptr_t)profile_cores; }

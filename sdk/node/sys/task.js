@@ -18,6 +18,7 @@ export function gizlang_fault_named(code) { return `R${String(code).padStart(3, 
 export function gizlang_task_fault_report() { return runtime.faultReport(); }
 export function gizlang_task_contained_fault() { return runtime.containedFault(); }
 export function gizlang_task_cores() { return os.availableParallelism(); }
+export function gizlang_task_cores_allowed() { return os.availableParallelism(); }
 // Node does not tell the stack it has left: a fixed share of its default 984 KiB.
 export function gizlang_task_stack_left() { return 512 * 1024; }
 export function gizlang_task_stack_top() { return 0; }
