@@ -138,7 +138,8 @@ need separate extraction. Numerical and visual GPU correctness remain unverified
 `gizlang/meshdraw.Stage` draws a 3D scene frame by frame: named models declared once, each part one instanced draw of
 the frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
 mesh), up to eight point lights nearest the camera's target, and exponential-squared fog toward the sky color, which
-is also the clear color. `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
+is also the clear color; an environment with a `zenith` color draws a sky instead (a gradient from the horizon and a
+sun disc). `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
 its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
 `gizlang/gltf.model` reads from a glTF or GLB file (its scene's triangles with each node's transform applied, their
 materials and maps), and `bounds` gives a model's size, to scale it to meters. A `Texture` is decoded mip levels:
@@ -147,8 +148,9 @@ materials and maps), and `bounds` gives a model's size, to scale it to meters. A
 images. `Mesh` takes the same lighting through `Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap`
 at construction. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
 `heightfield` (with texture coordinates that repeat a tiled material), and `faceted` for flat-shaded low-poly art.
-`select` keeps the triangles a test takes (a terrain's share of one material), and `simplify` collapses edges by
-their quadric error toward a triangle count for a far level of detail, with open edges and UV seams held.
+`ground` declares a terrain of three material layers (sand, grass, rock) that its `Ground` rules blend per pixel by
+height and slope, with no seams between materials. `simplify` collapses edges by their quadric error toward a triangle
+count for a far level of detail, with open edges and UV seams held.
 `gizlang/draw.Canvas2D` draws one frame's 2D sprites and glowing dot-matrix text in logical units, letterboxed, with
 a camera shake; `picture`, `inside`, `glow`, `disc` and `ring` draw atlas images in code.
 
