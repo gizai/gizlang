@@ -247,7 +247,7 @@ export function main(): i64 {
     const password = sys.environment("APP_PASSWORD") ?? "";
     const app = atlas(folder, password, sys.environment("APP_SESSION_SECRET") ?? "")!;
     // The grid's Chart view draws with giz-chart when app/components/dist is built beside this checkout.
-    return app.chart()!.listen(8080);
+    return app.components(["chart"])!.listen(8080);
 }
 ```
 

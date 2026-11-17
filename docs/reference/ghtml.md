@@ -261,6 +261,12 @@ table `T`, each with a JSON Schema of its input from the same Shape (so a limit 
 body runs one. A tool runs as the person of the request through the Gate, reads at most the rows a page reads, and refuses with the same
 statuses and a JSON reason. A call must be `application/json`, so a form on another site cannot make it.
 
+**An action by its contract.** A page's function calls an action of the app that hosts it by its name, input and answer types:
+`Pages.call<I, O>(context, "listComputers", input)` (the context of any table of the page). It runs as the person of the request,
+and a refusal is thrown as the action said it. So a page needs only the contract, and each app that hosts it provides the action:
+as its own, or as `Pages.remote<I, O>(name, doc, at)`, which forwards each call to `POST BASE/_a/NAME` of another app with the
+headers `at()` gives (its bearer). Each `.actions` and `.actionsIn` adds to the app's actions.
+
 ## 6. Style
 
 `<style>` is scoped: the elements of the file get a class `g-HASH`, and the module exports the scoped CSS as `style`. An element
@@ -355,9 +361,9 @@ and comes before `listen`:
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
 | `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizapp/admin`) |
 | `.signIn(Pages.People(…))` | Many people, signed in by gizapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
-| `.actions(made)` | The app's own actions (`Model.action`), beside the five tools of each table; `made` makes them on each thread |
+| `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
-| `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
+| `.view(name, views)`, `.built(dist, names)`, `.components(names)`, `.protectFiles()` | Data views, built Web Components (`components` finds app/components' build), owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
 | `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`gizapp/host`) |
 
