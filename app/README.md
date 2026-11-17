@@ -40,6 +40,7 @@ separate package or import name. A web server does not build or load the rendere
 | `admin.giz` | The default app of stored Shapes: list, detail and create screens, made from the Shape values when the app runs (nothing is generated). Their forms post to the host's tools `add_T`, `update_T` and `remove_T`. Each screen is a slot that `override` replaces; `list`, `detail` and `create` are the defaults to call. A Pages app adds them with `Application.admin` (`examples/apps/atlas`). |
 | `assets.giz` | The source graph: scripts (real imports, import map, lazy modules, minifier), style sheets (`@import`, layers, CSS modules, `var()` checks, source maps), content-named files, and the disclosure audit. `Web.sources` links a graph into a shell. Text modules (`import {text} from "./x.css"`) hold any file as a string. |
 | `surface.giz`, `components/Surface.ghtml`, `components/src/surface.js` | Reusable Canvas hosting, explicit WebGPU/WebGL/Canvas2D selection, device/context lifecycle, size and resolution, input batches, audio and the existing Wasm loader. No game state or simulation lives here. |
+| `play.giz` | `gizapp/play`: the same surface program in a window of the desktop, natively: its exports get the page's JSON and give the same packets, which `gizlang/webgpu` runs on the machine's GPU. No game state or simulation lives here. |
 | `components/Inspector.ghtml`, `components/src/inspector.js` | Schema projections rendered with `Field`. Opaque subject and field keys return to the application. The component retains no authoritative domain data. |
 | `kernel/` | What the page client runs beside it: `elements.js`, `worker.js`, `fill.js` and `offline.css`. `kernel.giz` serves the client (`client/kernel.giz` linked for a browser, `client/.script`) after `fill.js` and `elements.js`. |
 | `uploads.giz` | Multipart forms: the fields, the files (`Upload`) and their checks against a Shape's `@File` fields. |
@@ -68,7 +69,8 @@ graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `
 | Wasm loading and host calls | `runtime/wasm.mjs` |
 | Browser canvas, device, input, audio and persistence | `app/components/src/surface.js` |
 | Resource declarations, handles, access graph and packets | `gizlang/render` |
-| Physical GPU objects, reservations, retired bytes and pipeline compilation | The surface's `SurfaceDevice` |
+| Physical GPU objects, reservations, retired bytes and pipeline compilation | The surface's `SurfaceDevice` in a page; `gizlang/webgpu` `Device` in a window |
+| A window, its input, its sounds and saves | `gizapp/play` over `gizlang/window` and `gizlang/audio` |
 | Quads, atlas, mesh drawing, transforms and keyframe sampling | `gizlang/draw`, `gizlang/meshdraw`, `gizlang/geometry`, `gizlang/animation` |
 | Vector rasterization, OpenType shaping, placement and cached glyph coverage | Existing `gizlang/graphics`; `Canvas.bitmap` and `Font.layout`/`Font.bitmap` feed the same texture atlas |
 | glTF/GLB, native KTX2 and image mip conversion | `gizlang/gltf`, `gizlang/ktx` and `gizlang/image` |
@@ -76,13 +78,24 @@ graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `
 | Game entities, component storage, fixed simulation and scenes | `gizgame` |
 | Asset reachability, content names, recipes and manifests | `app/assets.giz` |
 
+In a window, `gizapp/play` runs the same program as a native one: `play({initialize, frame, snapshot, restore, cues},
+options)` opens a `gizlang/window`, opens the machine's GPU through `gizlang/webgpu` (wgpu-native: Vulkan, Metal,
+Direct3D 12 or OpenGL), and asks for 60 frames a second. Keys come by the web's `KeyboardEvent.code` and the pointer as
+pointer events from 0 to 1, as a page sends them; F5 saves the snapshot in the application's folder and F9 loads it.
+The frame is drawn into the device's own texture and read back into the window's canvas, so every window backend shows
+it. `giz run` and `giz build` put wgpu-native beside the program (`tools/cli/libraries.giz`, pinned by SHA-256 for
+Linux, macOS and Windows on x86-64 and ARM64). A window needs a backend of `gizlang/window` (Wayland, Win32); without
+one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux); elsewhere the game is silent.
+
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
 A direct view calls `invalidate()` for one redraw or opts into `continuous`. Wasm views use the same animation-frame
 host, while their application code decides how time advances. Surface resize also sets the WebGL viewport.
 
 Wasm modules export `initialize(input: bytes): bytes`, `frame(input: bytes): bytes`, `snapshot(input: bytes): bytes`
-and `restore(input: bytes): bytes`. Initialization receives dimensions, format, features and device limits. A frame
+and `restore(input: bytes): bytes`, and may export `cues(input: bytes): bytes`: the sounds a frame asks for, as
+`[{"sound": NAME, "gain": G}]`, which the host plays from the `sounds` it was given (the `Surface` prop, a JSON object
+of names and URLs; `gizapp/play`'s WAV files). Initialization receives dimensions, format, features and device limits. A frame
 receives monotonic time, dimensions and a batch of input events and current keys/gamepads. Render results use the
 single binary packet from `gizlang/render`; state results contain application-owned bytes. The current compiler
 target is wasm64. The surface does not claim WASM32 compatibility or support on browsers without memory64.
