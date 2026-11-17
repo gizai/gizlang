@@ -85,8 +85,8 @@ which paces the loop; no frame is read back. Keys come by the web's `KeyboardEve
 events from 0 to 1, as a page sends them; F5 saves the snapshot in the application's folder and F9 loads it.
 `giz run` and `giz build` put wgpu-native beside the program (`tools/cli/libraries.giz`, pinned by SHA-256 for Linux,
 macOS and Windows on x86-64 and ARM64). A window needs a backend of `gizlang/window` (Wayland, X11, Win32, AppKit);
-without one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux, Windows); elsewhere
-the game is silent.
+without one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux, Windows, macOS);
+elsewhere the game is silent.
 
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
