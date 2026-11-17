@@ -72,6 +72,50 @@ scripts from the same store owner. Files and folders share one upload path: it s
 folders and transfers them in the background. Compression never holds the SDK or library build lock.
 Generation emission checks and compiles live code once; preparation does not run
 a separate whole-source check. Cached programs execute without taking a compilation slot.
+Live builders prepare the SDK interface; the execution host owns its native SDK archive. A JIT program uses its
+prepared builder rather than constructing a second one. Explicit engine selection is applied during program
+preparation, after native C/C++ capability is known.
+Cold library construction requests one checked package and receives its interfaces and IR in one framed bundle.
+Type-only checks request interfaces alone. The bundled outputs match the individual compiler commands byte for byte.
+
+The preparation decisions have these owners:
+
+| Decision | Owner |
+| --- | --- |
+| Source discovery and package admission | `inputs.giz`, `nodelib.giz` |
+| Snapshot identity, publication and private live input refresh | `scriptinput.giz` |
+| Compiler arguments, request admission, stress isolation and resident transport | `compile.giz` |
+| SDK interface and selected native archives | `functions.giz` |
+| Library interfaces, objects and shared links | `unitlibs.giz` |
+| Native program identity and selected execution engine | `build.giz` `programSlot` |
+| Split units, backend identity and compilation of cache misses | `toolchain.giz` `partObjects` |
+| Generation linking, JIT manifest readiness and hosted program preparation | `units.giz` |
+| Test fingerprints, observed inputs, selection and verdicts | `test.giz` |
+| Build-host placement and outer command slots | `bin/gizlang` |
+| Live publication, code leases, rejection and execution | `runtime/live.giz` |
+
+Test fingerprint metadata is kept for native and JIT generations independently of runnable code. An unchanged
+test file with valid passes needs neither emission nor linking. When a selected test must run, its generation
+is reused or prepared through the same unit backend that live and run use. JIT cache misses keep their IR beside
+their keyed objects in the unit store; a manifest never depends on a temporary split directory. A cached JIT
+program is ready only while its objects or their retained IR, and its named libraries, remain available.
+Native and JIT passes have distinct backend identities. Source checks run their selected tests through the same
+generation path as test files. Script and package snapshots share one content-addressing owner; private live
+inputs use their worker's fixed path and do not hash their source bytes for an unused cache address.
+Incremental and complete emission choose their transport before compilation. A failed resident request or link is
+reported once and rejects the generation; it does not trigger another whole-program emission. The last successful
+generation remains active. The next generation's known-unit list is taken from its complete IR header, so deleted
+or replaced units do not accumulate across edits.
+Distribution construction copies the same SDK interface and checked image that source tools use. It does not
+project the SDK again and compare two equivalent outputs. Bootstrap image construction remains a direct compiler
+command because it creates the image that resident startup reads.
+
+These boundaries still have separate costs. The launcher restores repository test data, selects host capabilities
+and reserves the outer command before the CLI starts. Source discovery may run before snapshot construction;
+captured modules are already lowered and cannot be reused as raw source overlays. A runnable test generation
+starts its execution host even when its compiler artifacts are cached. Native archives, JIT objects, cross-target
+objects and release bitcode remain distinct artifacts because they have different ABI and optimization contracts.
+
 A `build -o` that a build host made is not sent again while nothing changed: the launcher records one hash of the
 tree's file sizes and times, the command and its settings beside the program's own size and time (`BUILD/built`). The
 same hash, the same program and every unit library it loads in the cache answer at once, with no slot and no host.

@@ -889,7 +889,8 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
     atomic_store(next,0);
     int pipes[workers][2];pid_t pids[workers];
     for(int64_t w=0;w<workers;w++){
-        if(pipe(pipes[w])){perror("pipe");return 2;}
+        /* A compiler server started by a test must not retain its worker's verdict pipe. */
+        if(gizlang_process_lifeline(pipes[w])){perror("pipe");return 2;}
         fflush(stdout);fflush(stderr);
         pids[w]=fork();
         if(pids[w]<0){perror("fork");return 2;}

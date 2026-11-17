@@ -696,6 +696,11 @@ The source compiler and each prebuilt compiler have separate residents. Windows 
 `compiler --MODE` remains the direct interface for bootstrap stages and isolated compiler tests; it shares the command
 implementation with the resident. The profile counter `compiler resident requests` counts commands sent this way.
 
+`--emit-library-bundle-package INPUT -o OUTPUT` checks one library package and returns two length-framed fields,
+`interfaces` and `ir`. They match `--interface-module-package *` and `--emit-library-module-package *` respectively.
+Both outputs start from the same checked workspace: projection can change nodes, so it cannot feed its mutations
+into emission. The bundle and `library-each` share the dense workspace save and restore owner.
+
 A check does not lower, resident or not. Every judgment of a program is the checker's (`checkProgram`, then
 `checkNodes` over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package`
 does: a Ref that crosses to a thread or a crossing channel, or a Ref whose target has no heap layout, is
@@ -749,7 +754,9 @@ cannot select cached units. Neither a source copy nor a search of SDK text is ne
 
 A fast `live` host builds each generation through its resident compiler (`tools/cli/compile.giz` `residentEmit`): the
 CLI sends `move` with the generation's package, an `edit` for each file that changed since the last generation and for
-the entry, and `emit`. When it cannot, the generation is emitted whole, which also explains a failure.
+the entry, and `emit`. Private live inputs use packages even for a single file, so those edits use the same resident
+path. Unsupported platforms or line-protocol paths select a complete framed command before work begins. A failed
+resident request or link is reported and rejects the generation without another whole emission.
 
 The live worker owns one private compiler-input folder per host, separate from its raw source snapshot. It refreshes
 only changed generated files before a compiler request and never shares this mutable folder with the optimizer. The
