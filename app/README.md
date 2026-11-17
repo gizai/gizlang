@@ -134,6 +134,15 @@ mesh-space skin palettes and derived node poses belong to the format SDK. Existi
 one interpolation implementation. A deformed pose skips static-bound culling; animated bounds and tighter visibility
 need separate extraction. Numerical and visual GPU correctness remain unverified until the execution phase.
 
+`gizlang/meshdraw.Stage` draws a 3D scene frame by frame: named meshes declared once, each one instanced draw of the
+frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting
+mesh), up to eight point lights nearest the camera's target, and exponential-squared fog toward the sky color, which
+is also the clear color. `draw` returns its last pass for a 2D overlay. `Mesh` takes the same lighting through
+`Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap` at construction. Its generators make unit geometry: `box`,
+`sphere`, `plane`, `cylinder` (a cone with top 0), `heightfield`, and `faceted` for flat-shaded low-poly art.
+`gizlang/draw.Canvas2D` draws one frame's 2D sprites and glowing dot-matrix text in logical units, letterboxed, with
+a camera shake; `picture`, `inside`, `glow`, `disc` and `ring` draw atlas images in code.
+
 `Profiler.ghtml` supplies shared capture controls for games, CAD views and model viewers. It selects the surface in
 the same `main`, or a surface ID through its `target` prop. `startProfile({gpu:false,maximum:16777216})` begins a
 bounded event capture; `stopProfile()` returns its bytes. Save them as `surface.profile` and use the ordinary
@@ -148,7 +157,8 @@ as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented
 `surface-profile` with the finished bytes. The frame event reports `elapsedMs`, declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
-[Collect](../examples/apps/collect) uses this host with a game World. [Model viewer](../examples/apps/viewer) uses it
+[Collect](../examples/apps/collect), [Nebula Drift](../examples/apps/nebula) and [Skyshard](../examples/apps/skyshard) use this
+host with a game World. [Model viewer](../examples/apps/viewer) uses it
 without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
 
 ## Offline apps
