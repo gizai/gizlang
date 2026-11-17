@@ -125,7 +125,7 @@ column. `tests/app/facade.test.giz` imports `gizapp` as an application does.
 | Concern | Public exports | File |
 | --- | --- | --- |
 | Page shell | `Shell`, `Sources`, `Offline`, `Identity`, `Media`, `Enhancement`, `shell`, `sources`, `offline`, `identity`, `media` (the pictures and fonts of the asset graph: their files, the fonts preloaded and their faces linked on every page), `enhancement`, `built` (the elements app/components builds), `client`, `state`, `version`, `pageVersion`, `current`, `WORKER`, `SUBSCRIBE_MS` | `app/app.giz` |
-| Pages and streaming | `page` (a buffered document), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.giz` |
+| Pages and streaming | `page` (a buffered document), `pageIn` (one with markup for its head), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.giz` |
 
 `Http.progressive(render, release)` owns a streamed response. HTTP/1, multiplexed replies and `Http.play` release
 the plan after use, including when an earlier pipelined write fails before `render` starts. An adapter that refuses
