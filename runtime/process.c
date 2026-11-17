@@ -841,12 +841,18 @@ static int test_jobs(char *dir,size_t room) {
     memcpy(dir,text,(size_t)(colon-text));dir[colon-text]=0;
     long n=strtol(colon+1,NULL,10);return n>0&&n<4096?(int)n:0;
 }
+/* What spare_job gives a worker that takes over the lane's token. */
+#define ON_LANE (-2)
 /* A free token of DIR's N (test_jobs) for a worker past the first, as make's jobserver: the first worker runs on the
- * token of the lane that runs this file. It polls, and gives up (-1) once no test is left (*NEXT reached PICKED), so a
- * wait never holds up a process that an outer run waits for. The descriptor gives it back. */
-static int spare_job(const char *dir,int n,int64_t worker,_Atomic int32_t *next,int32_t picked) {
+ * token of the lane that runs this file, and *LANE names the worker that runs on it. It polls, and gives up (-1) once
+ * no test is left (*NEXT reached PICKED), so a wait never holds up a process that an outer run waits for. The
+ * descriptor gives it back. When the lane's worker ended early (a test over its limit, a crash; *LANE is -1), the
+ * worker takes the lane (ON_LANE): the outer run's lanes hold every token, and the spares waited on them for hours
+ * (tests/db on backup, 2026-11-17). */
+static int spare_job(const char *dir,int n,int64_t worker,_Atomic int32_t *next,_Atomic int32_t *lane,int32_t picked) {
     char path[4200];
     while(atomic_load(next)<picked){
+        int32_t free_lane=-1;if(atomic_compare_exchange_strong(lane,&free_lane,(int32_t)worker))return ON_LANE;
         for(int k=0;k<n;k++){
             snprintf(path,sizeof path,"%s/job-%d",dir,(int)((worker+k)%n));
             int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd<0)return -1;
@@ -884,10 +890,11 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
 #else
     char jobs[4096];const int tokens=test_jobs(jobs,sizeof jobs);
     int64_t workers=tokens>0?tokens:gizlang_cpus();if(workers>picked)workers=picked;if(workers<1)workers=1;
-    /* The next test to take, shared by the workers: a fixed stride left one worker with the slow tests. */
-    _Atomic int32_t *next=mmap(NULL,sizeof(int32_t),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    /* The next test to take, shared by the workers: a fixed stride left one worker with the slow tests. Then the worker
+     * that runs on the lane's token (spare_job), -1 once it ended. */
+    _Atomic int32_t *next=mmap(NULL,2*sizeof(int32_t),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     if(next==MAP_FAILED){perror("mmap");return 2;}
-    atomic_store(next,0);
+    _Atomic int32_t *lane=next+1;atomic_store(next,0);atomic_store(lane,0);
     int pipes[workers][2];pid_t pids[workers];
     for(int64_t w=0;w<workers;w++){
         /* A compiler server started by a test must not retain its worker's verdict pipe. */
@@ -900,10 +907,11 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
             for(int64_t other=0;other<=w;other++)if(other!=w)close(pipes[other][0]);
             close(pipes[w][0]);FILE *out=fdopen(pipes[w][1],"w");FILE *scratch=tmpfile();
             if(!out||!scratch)_exit(2);
-            int failures=0;
+            int failures=0;int on_lane=tokens==0||w==0;
             for(;;){
-                const int job=tokens>0&&w>0?spare_job(jobs,tokens,w,next,picked):-1;
-                if(tokens>0&&w>0&&job<0)break;
+                int job=on_lane?-1:spare_job(jobs,tokens,w,next,lane,picked);
+                if(job==ON_LANE){on_lane=1;job=-1;}
+                if(!on_lane&&job<0)break;
                 const int32_t k=atomic_fetch_add(next,1);
                 if(k<picked){failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);}
                 if(job>=0)close(job);
@@ -923,7 +931,11 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
             if(polled[w].fd<0||!polled[w].revents)continue;
             ssize_t got=read(polled[w].fd,buffer,sizeof buffer);
             if(got<0&&errno==EINTR)continue;
-            if(got<=0){close(polled[w].fd);polled[w].fd=-1;open_pipes--;continue;}
+            if(got<=0){
+                close(polled[w].fd);polled[w].fd=-1;open_pipes--;
+                int32_t ended=(int32_t)w;atomic_compare_exchange_strong(lane,&ended,-1);
+                continue;
+            }
             char *grown=realloc(kept[w],sizes[w]+(size_t)got);if(!grown){perror("tests");return 2;}
             memcpy(grown+sizes[w],buffer,(size_t)got);kept[w]=grown;sizes[w]+=(size_t)got;
         }
@@ -933,7 +945,7 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
         free(kept[w]);int state;waitpid(pids[w],&state,0);
         if(!WIFEXITED(state)||WEXITSTATUS(state))failures=1;
     }
-    munmap((void*)next,sizeof(int32_t));
+    munmap((void*)next,2*sizeof(int32_t));
     fflush(stdout);return failures?1:0;
 #endif
 }
