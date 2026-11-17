@@ -732,6 +732,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     if(!argv){perror("giz");return 1;}
 #endif
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
+    gizlang_memory_begin();
     int64_t result,leaked;int32_t status=run_once(entry,&result,&leaked,1);
     if(status){fflush(stdout);printf("runtime R%03d\n",status);return 1;}
     if(leaked){fflush(stdout);fprintf(stderr,"gizlang: %lld bytes not freed\n",(long long)leaked);return 70;}
