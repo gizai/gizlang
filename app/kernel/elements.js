@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The part of the kernel only a script can do: a custom element's module loads (data-elements), its data-props go to its
-// properties, and the events data-on names become actions (X sends one, P applies its patches). The kernel runs it with
+// properties, and the events data-on names become actions (X sends one, its body urlencoded text; P applies its patches). The kernel runs it with
 // its own X and P; GizBrowser, which speaks the rest natively, runs it alone in the realm of a page that has such
 // elements, its X and P native (browser/client.giz).
 (D, X, P) => {
@@ -72,7 +72,7 @@
       if (!p) return;
       const d = v.detail || {}, b = new URLSearchParams();
       for (const k in d) if (typeof d[k] != "object") b.append(k, d[k]);
-      X(p[1], b).then((r) => {
+      X(p[1], b.toString()).then((r) => {
         if (!r.ok) return J(t);
         if (r.o) P(r.o);
       }).catch(() => J(t));
