@@ -530,13 +530,15 @@ appended after the program. `syntax.giz` owns these boundaries and SDK token mem
 The source, prebuilt and released compiler carries a checked image beside its SDK bundle. `--sdk-image INPUT.giz -o IMAGE`
 makes it with the same parser and checker: a dense header, used tokens, used nodes and their source, without the unused
 arena reservation. Nodes have fixed arena identities; token source positions are shifted once when the host restores
-the image behind a new request. The host maps the image read-only where mmap is available. The prebuilt folder is
-keyed by the compiler and SDK content. The image also checks
-its layout, bundle checksum and payload checksum; a present invalid image fails with `E_SDK_IMAGE`.
+the image behind a new request. Image segments and the node arena are aligned to 64 KiB, covering supported host page
+sizes. On mmap hosts the SDK nodes are restored as writable private file pages: unchanged pages stay shared, and only
+pages the request changes are copied. Windows restores those nodes by copying. The prebuilt folder is keyed by the
+compiler and SDK content. The image checks its layout, bundle checksum and payload checksum once when loaded; a present
+invalid image fails with `E_SDK_IMAGE`.
 
 Hosted source and package requests reuse this checked prelude. SDK source construction, facts, graphs, target-specific
 requests and inputs beyond the image's token capacity use ordinary preparation and retain their admission rules.
-Lexical import discovery does not load the image. The resident compiler restores it for each whole check and keeps
+Lexical import discovery does not restore the image. The resident compiler restores it for each whole check and keeps
 its existing incremental edit and forked emit paths. The profile counter `SDK image reused` reports actual use.
 
 The toolchain libraries are GizHW (`hw/`), GizAI (`ai/`), GizFS (`fs/`), GizDB (`db/`), GizApp (`app/`), GizBrowser (`browser/`), GizDesk
@@ -673,9 +675,23 @@ connections there, one after the other, with the same requests, until the proces
 | `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does. |
 | `complete RELATIVE PROBE OUTPUT` | Write to OUTPUT the completion that PROBE asks for: the file RELATIVE with `__complete__` written at the cursor ([Completion](#completion)). The kept program does not change. |
 | `quit` | End. |
+| `command SIZE` followed by SIZE framed bytes | Run a complete compiler command using the same execution function as the command line. It invalidates the kept incremental program. |
 
 Each reply is a line `ok|err INCREMENTAL LENGTH` and then LENGTH bytes: the output of the check, or its diagnostic.
 INCREMENTAL is 1 when the kept program took the edit.
+
+A complete command is `frameBytes([cwd, frameStrings(environment), frameStrings(args), stdin])`, at most 8 MiB, with
+up to 64 environment entries and 16 arguments. Paths may contain spaces. The host restores the working folder and
+environment after each command, including a failed one. Successful output commands write their named file and reply
+with an empty body; checks reply with their warnings, and failures with their diagnostic. SDK bytes, their validated
+image and compiler buffers stay in the process. Each request restores its own checked workspace, so declarations and
+errors cannot leak into the next program.
+
+`tools/cli/compile.giz` owns this transport for checks, source discovery, projection and emission. On Unix hosts the
+CLI starts the existing socket resident for its process lifetime, with separate lanes for test and kernel workers.
+The source compiler and each prebuilt compiler have separate residents. Windows retains command-line execution.
+`compiler --MODE` remains the direct interface for bootstrap stages and isolated compiler tests; it shares the command
+implementation with the resident. The profile counter `compiler resident requests` counts commands sent this way.
 
 A check does not lower, resident or not. Every judgment of a program is the checker's (`checkProgram`, then
 `checkNodes` over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package`
