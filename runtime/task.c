@@ -1147,10 +1147,6 @@ int32_t gizlang_task_join(Gizlang_Context *context, int64_t id, int64_t *fault) 
     }
     return 0;
 }
-/* Memory.budgeted: RUN (a task body, compiler/llvm.giz emitTaskBody) on this
- * task's stack with BYTES of the running budget; its result is in BOX. 0 when
- * it returned or when the scope refused it memory (its partial result is
- * dropped and zero, and gizlang_memory_scope_failed says so); else its fault. */
 /* Task.contained: RUN (a task body with a mut parameter, compiler emitTaskBody) on this task's stack, with PLACE, the
  * caller's state, changed where it is and its fault held here. A fault leaves each frame by its exit, which releases
  * what the frame held, so the stack is clean when the status arrives. The handles, channels and cells made inside and
@@ -1188,6 +1184,10 @@ int64_t gizlang_task_contained_fault(int32_t *status, Gizlang_Context *context) 
     if (scheduler) scheduler->contained = 0;
     return fault;
 }
+/* Memory.budgeted: RUN (a task body, compiler/llvm.giz emitTaskBody) on this
+ * task's stack with BYTES of the running budget; its result is in BOX. 0 when
+ * it returned or when the scope refused it memory (its partial result is
+ * dropped and zero, and gizlang_memory_scope_failed says so); else its fault. */
 int32_t gizlang_memory_budgeted(Gizlang_Context *context, int64_t bytes, Gizlang_TaskRun run, void *box) {
     /* BYTES -1: Memory.region, a lifetime on the running budget. */
     if (bytes == -1) {

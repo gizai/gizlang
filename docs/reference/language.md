@@ -1420,7 +1420,7 @@ is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its 
 - `matmulT(a, transposeA, b, transposeB)` reads either side transposed in place, with no copy.
 - Rows and layout: `take` and `addRows`, `slice`, `concat` and `permute`, `batchMatmul`.
 - `gizai/netops/*` has the network operations on these tensors, in the same placement and order rules:
-  `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyLoss` and `crossEntropyGrad`,
+  `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyRows` and `crossEntropyGrad`,
   keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
   and INT8-row forms that gizai/parts/dit uses.
 

@@ -41,6 +41,11 @@ function programFile(program, env = process.env) {
   if (program === 'gizlang' && env.GIZ_TOOLCHAIN) return env.GIZ_TOOLCHAIN
   const checkout = program === 'gizlang' ? checkoutToolchain() : undefined
   if (checkout) return checkout
+  return installedProgram(program, env)
+}
+
+/** The file of PROGRAM (gizlang or gizdb) in the installed toolchain. */
+export function installedProgram(program, env = process.env) {
   return path.join(toolchainRoot(env), 'bin', program + (windows ? '.exe' : ''))
 }
 
