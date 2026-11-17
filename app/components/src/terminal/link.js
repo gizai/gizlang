@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The two kinds of WebSocket to a Cell: one control socket for a Computer (the list of terminals, their names and order, uploads) and one
-// data socket for each terminal on screen. The console hands out tickets (60 s, one use each) because a browser cannot sign a call; the
-// control socket and every reconnect take a fresh one.
+// data socket for each terminal on screen. The page's app hands out tickets (60 s, one use each) because a browser cannot sign a call: its
+// action (POST URL with the JSON ASK) answers {"tickets": [...]}. The control socket and every reconnect take a fresh one.
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Tickets: the page's own first one, then batches from the console. A ticket the Cell would refuse for age is not handed out. */
+/** Tickets: the page's own first one, then batches from the app's action. A ticket the Cell would refuse for age is not handed out. */
 export class Tickets {
   // The page's own ticket was signed as the page was made: it counts from the start of the navigation (performance.now() is 0 there).
-  constructor(url, first) { this.url = url; this.pool = first ? [{ t: first, at: 0 }] : []; this.fetching = null; }
+  constructor(url, ask, first) { this.url = url; this.ask = ask; this.pool = first ? [{ t: first, at: 0 }] : []; this.fetching = null; }
   fresh() { const now = performance.now(); this.pool = this.pool.filter((e) => now - e.at < 45000); }
   async take() {
     this.fresh();
@@ -22,11 +22,11 @@ export class Tickets {
   async refill() {
     this.fetching ||= (async () => {
       try {
-        const reply = await fetch(`${this.url}${this.url.includes("?") ? "&" : "?"}view=ticket&n=4`, { credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" } });
+        const reply = await fetch(this.url, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { accept: "application/json", "content-type": "application/json" }, body: this.ask });
         if (reply.status === 401 || reply.status === 403) throw new Error("signed out");
-        if (!reply.ok) throw new Error(`the console answered ${reply.status}`);
+        if (!reply.ok) throw new Error(`the app answered ${reply.status}`);
         const at = performance.now();
-        for (const t of (await reply.json()).t || []) this.pool.push({ t, at });
+        for (const t of (await reply.json()).value?.tickets || []) this.pool.push({ t, at });
       } finally { this.fetching = null; }
     })();
     await this.fetching;

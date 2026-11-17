@@ -7,7 +7,8 @@
 // and a data socket for each terminal on screen. The page gives the element where to find them:
 //   data-cell     the Cell's socket base (wss://console/_cell/HOST, or ws://host:port for a local console)
 //   data-name     the Computer's name
-//   data-tickets  the console route that hands out tickets (60 s, one use each)
+//   data-tickets  the app's action that hands out tickets (60 s, one use each): POST with data-ask, it answers {tickets}
+//   data-ask      the JSON the action takes (the Computer's team, name and view terminal)
 //   data-first    the page's own first ticket
 //   data-session  the terminal that opens when no other was chosen
 // Children: <nav data-views> (links to the Computer's other views) is kept for the menu. data-s is "connecting", "open" or "closed".
@@ -59,7 +60,7 @@ class GizTerminal extends HTMLElement {
     this.awake = !!load("awake", false);
     this.mods = new Modifiers();
     this.history = new History(this.scope);
-    this.tickets = new Tickets(d.tickets || "", d.first || "");
+    this.tickets = new Tickets(d.tickets || "", d.ask || "{}", d.first || "");
     this.control = new Control(this.base, this.unit, this.tickets);
     this.sessions = []; this.known = new Set(); this.panes = new Map(); this.used = []; this.shown = []; this.active = "";
     this.unread = new Set(); this.seen = new Map(); this.hint = 0; this.listed = false; this.creating = false; this.full = false; this.lock = null;
