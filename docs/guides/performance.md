@@ -149,7 +149,14 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 
 `resource S gpu --kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
 recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
-HIP and CUDA report resident workgroups per compute unit and the device's unit count in each kept kernel's usage.
+HIP and CUDA report resident workgroups per driver scheduling unit and the device's unit count in each kept kernel's
+usage. HIP uses WGPs on a GPU in WGP mode; one WGP contains two compute units.
+HIP's shared bytes are static image storage and are counted once. LLVM IR loop analysis follows SSA load results
+through their consumers, including intrinsic calls. Its load concurrency describes the kept IR, not executed
+hardware transactions. LLM codebook tuning on AMD gfx11 compares warmed graph replays; kernel profiling keeps
+individual launches, so warm and save tuning before collecting kernel times.
+Block drafting records input preparation, device execution with readback, and host candidate selection as separate
+`llm block` spans. The LLM speed benchmark marks loading, warmup, prefill, rest and each decode batch as phases.
 LLM GEMV and GEMM launches declare useful operations and minimum input/output bytes. Their `rates` show useful
 TOP/s and minimum GB/s, not measured DRAM bandwidth: caches, tiled rereads and split sums change physical traffic.
 Graph recordings keep the sum of their launches' declared work. Replay rates use two timing events for a whole
