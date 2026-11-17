@@ -23,7 +23,7 @@
   is closed, folding by elements, and `<!-- -->` comments.
 - Hover shows parameters, locals (with their inferred types), fields and imported modules.
 - A module of a package checks with its package as `giz check` does, so its imports of toolchain libraries (`gizdb`,
-  `gizweb`) resolve.
+  `gizapp`) resolve.
 
 ## 0.3.1
 

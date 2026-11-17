@@ -1,5 +1,5 @@
 ---
-description: Published measurements of Gizlang, GizWeb, GizDB and its AI inference against widely used tools, and how to reproduce each one.
+description: Published measurements of Gizlang, GizApp, GizDB and its AI inference against widely used tools, and how to reproduce each one.
 ---
 # Benchmarks
 
@@ -26,26 +26,26 @@ the READMEs under `bench/` read that file and never copy a number from it.
 
 ### Web: a whole app against Next.js and Rust + React
 
-The same app on GizWeb and on each comparison stack, with the same pages, actions, session token and data. The
+The same app on GizApp and on each comparison stack, with the same pages, actions, session token and data. The
 comments app against Next.js was measured on a low-level API that is removed; it comes back as a Pages twin.
 
-:::bench{suite="web/todos"}
+:::bench{suite="app/todos"}
 :::
 
 ### HTTP server
 
-:::bench{suite="web/httparena"}
+:::bench{suite="app/httparena"}
 :::
 
-:::bench{suite="web/http"}
+:::bench{suite="app/http"}
 :::
 
 ### Server frameworks
 
 TechEmpower's Express, Fastify and Nest apps, unchanged, under each JavaScript runtime, beside Gizlang's native server
-of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/web/frameworks/README.md)).
+of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/app/frameworks/README.md)).
 
-:::bench{suite="web/frameworks"}
+:::bench{suite="app/frameworks"}
 :::
 
 ### GizDB: analytics
@@ -160,10 +160,10 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | Suite | Compared with | Needs |
 | --- | --- | --- |
 | `tools/firstrun`, `compiler/live` | — | nothing |
-| `web/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
-| `web/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
-| `web/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/web/httparena/README.md)); network namespaces |
-| `web/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
+| `app/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
+| `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
+| `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/app/httparena/README.md)); network namespaces |
+| `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
 | `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/gizlang bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
 | `db/records` | Polars, DuckDB (Python) | `RECORDS_PYTHON`: a CPython with `polars`, `duckdb` and `numpy` |
 | `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
@@ -225,7 +225,7 @@ release builds) and the rules that past gains came from are in [Measure and impr
 | --- | --- |
 | `bench/db` | database |
 | `bench/fs` | fs |
-| `bench/web` | web |
+| `bench/app` | web |
 | `bench/stack` | GizStack |
 | `bench/compiler`, `bench/runtime`, `bench/sdk` | language |
 

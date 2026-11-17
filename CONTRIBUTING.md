@@ -15,7 +15,7 @@ Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack sh
 - Core toolchain: [compiler](compiler/README.md), [runtime](runtime/README.md), [sdk](sdk/README.md), [tools](tools/README.md)
 - Data & storage: [model](model/README.md), [db](db/README.md), [fs](fs/README.md)
 - Compute & hardware: [ai](ai/README.md), [hw](hw/README.md)
-- Web, UI & polyglot VM: [web](web/README.md), [browser](browser/README.md), [apps](apps/README.md), [vm](vm/README.md), [desk](desk/README.md)
+- Web, UI & polyglot VM: [web](app/README.md), [browser](browser/README.md), [apps](app/README.md), [vm](vm/README.md), [desk](desk/README.md)
 
 ## Build and test
 

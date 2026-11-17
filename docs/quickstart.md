@@ -38,7 +38,7 @@ giz.ai commands of the npm package): `curl -fsSL https://gizstack.com/install | 
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-One install gives the compiler, the standard library, the libraries (gizdb, gizweb, gizfs, gizai, gizhw), the test
+One install gives the compiler, the standard library, the libraries (gizdb, gizapp, gizfs, gizai, gizhw), the test
 runner, the formatter, the language server, live code swap and the GizDB server.
 
 ### Platforms
@@ -145,7 +145,7 @@ After the first program, choose the shortest path to a useful result.
 | See the platform quickly | [Learning and examples](learning.md#examples) | Run one recipe for each concept |
 | Learn the language | [Language guide](guides/language.md) | Write typed native programs |
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
-| Build a web application | [GizWeb guide](guides/web.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
+| Build a web application | [GizApp guide](guides/app.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Query or operate data | [GizDB guide](guides/data.md) | Store and query application data |
 | Run language models | [Language models](guides/llm.md) | Chat, serve, convert and tune LLMs |
 | Run tensors and media models | [Compute guide](guides/compute.md) | Tensors, kernels, images and video |

@@ -16,10 +16,10 @@ import * as Browser from "gizbrowser/main";
 
 ## Architectural Invariants
 
-- **Zero direct OS calls**: `browser` performs no operating system calls of its own; fonts, network responses, and window surfaces are supplied by its host (`apps` or `tools/browser`).
+- **Zero direct OS calls**: `browser` performs no operating system calls of its own; fonts, network responses, and window surfaces are supplied by its host (`app` or `tools/browser`).
 
 ## Documentation
 
-- Guides: [GizWeb guide](../docs/guides/web.md), [Design screens](../docs/guides/design.md)
-- Internals: [Web internals](../docs/internals/web.md)
+- Guides: [GizApp guide](../docs/guides/app.md), [Design screens](../docs/guides/design.md)
+- Internals: [Web internals](../docs/internals/app.md)
 - Repository rules: [Repository structure](../docs/internals/repository.md), [Contributor guide](../AGENTS.md)

@@ -190,7 +190,7 @@ GizDB is the default store; `Pages.hosted(db, space, shapes, actor)` takes any `
 table is empty and a write is refused.
 
 `Local.app(site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
-secret, owner, mail))` gives it many people: gizweb Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
+secret, owner, mail))` gives it many people: gizapp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
 `gizlang/mail`, for example).
@@ -205,8 +205,8 @@ gateway and its office engine's WOPI calls this way (`desk/drive.giz`).
 and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same
 table whose cells of the fields that are not the key are bound controls, as `value={t.field}` in an `each`: a change updates that
 field through the Gate, and a field that another person changed meanwhile is a conflict. Without script the editable grid is a form;
-with the `giz-grid` element, which every Pages app serves ([components](https://github.com/gizai/gizlang/blob/main/web/components/README.md#library-elements)),
-the table is a view (`/_view/NAME`, web/view.giz): the database sorts, filters, groups, pivots and charts every row, and an edit, a
+with the `giz-grid` element, which every Pages app serves ([components](https://github.com/gizai/gizlang/blob/main/app/components/README.md#library-elements)),
+the table is a view (`/_view/NAME`, app/view.giz): the database sorts, filters, groups, pivots and charts every row, and an edit, a
 paste or a fill is one transaction of the view ([examples/apps/atlas](https://github.com/gizai/gizlang/tree/main/examples/apps/atlas) provides a full runnable showcase). A page with a design writes its own markup.
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
@@ -241,17 +241,17 @@ that a component writes does not get the class, so a rule reaches it with `:glob
 A scoped rule whose tag, class or id no word of the file names reaches no element. It is an error, so `giz check` shows a
 renamed class, or an element of a child written without `:global`.
 
-**Tailwind v4.** `web/tailwind.giz` runs the official standalone compiler (no Node) over the files of the site and writes the style sheet of only the
+**Tailwind v4.** `app/tailwind.giz` runs the official standalone compiler (no Node) over the files of the site and writes the style sheet of only the
 classes they use. The version is pinned in the module with the SHA-256 of each platform's executable: it is fetched once into
 `$GIZLANG_CACHE/tailwind/v4.3.3/`, checked, and run from there (`GIZLANG_TAILWIND` names an executable of your own). The sheet is kept by the content of
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
 ```typescript gizlang
-import * as Web from "gizweb";
-import * as Pages from "gizweb/pages";
+import * as Web from "gizapp";
+import * as Pages from "gizapp/pages";
 import * as Local from "gizdb/app";
-import * as Tailwind from "gizweb/tailwind";
-import * as Tokens from "gizweb/tokens";
+import * as Tailwind from "gizapp/tailwind";
+import * as Tokens from "gizapp/tokens";
 
 /** The pages of the site. Each server thread makes its own. */
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
@@ -270,13 +270,13 @@ export function serve(brand: string): i64 {
   `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
-**On a terminal.** The same pages run on a terminal (`gizapps/tui`, a front end of `gizapps/host` `run`): the engine lays them out on a grid
+**On a terminal.** The same pages run on a terminal (`gizapp/tui`, a front end of `gizapp/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
 drawn as the terminal can. A program picks its front end, not its pages: `giz desk --terminal` is GizDesk on a terminal.
 
-**Design tokens and themes.** The parts, the tokens (`web/theme/`), brand and tenant themes, and the cascade layers are in
-[Design screens with GizWeb](../guides/design.md).
+**Design tokens and themes.** The parts, the tokens (`app/theme/`), brand and tenant themes, and the cascade layers are in
+[Design screens with GizApp](../guides/design.md).
 
 ## 7. Pages: a folder of files is a site
 
@@ -304,7 +304,7 @@ The module `.tables` of a folder is written the same way: `tables()` is the Shap
 names no page and no table by hand:
 
 ```
-import * as Pages from "gizweb/pages";
+import * as Pages from "gizapp/pages";
 import * as Local from "gizdb/app";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
@@ -317,7 +317,7 @@ function main(): i64 {
 The module `.script` of a folder is its `main.giz` as one browser script: `export const text: string`, which runs that
 module's `start()`. The CLI compiles the modules it reaches to JavaScript, its sys modules as their leaves
 (`node/sys/AREA.js` beside each `sys/` folder), and links the declarations that `start` needs into one function, with
-no import and no Node module (`tools/cli/browserscript.giz`). GizWeb's page client is the `.script` of `web/client`.
+no import and no Node module (`tools/cli/browserscript.giz`). GizApp's page client is the `.script` of `app/client`.
 
 `Local.app(site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
 and comes before `listen`:
@@ -325,13 +325,13 @@ and comes before `listen`:
 | Step | What it adds |
 | --- | --- |
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
-| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizweb/admin`) |
-| `.signIn(Pages.People(…))` | Many people, signed in by gizweb Auth (§5); `app.account(email, name, password)` makes the owner's account |
+| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizapp/admin`) |
+| `.signIn(Pages.People(…))` | Many people, signed in by gizapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
 | `.actions(made)` | The app's own actions (`Model.action`), beside the five tools of each table; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.protectFiles()` | Data views, built Web Components, owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
-| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`gizapps/host`) |
+| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`gizapp/host`) |
 
 `Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 
@@ -360,7 +360,7 @@ A folder's `_middleware.giz` exports `before(props): Option<Http.Response>`, whi
 
 ## 8. Compiled by the CLI
 
-Every command that builds a program (`run`, `live`, `check`, `build`, `test`) reads `.ghtml` imports. A library (`web/`) may
+Every command that builds a program (`run`, `live`, `check`, `build`, `test`) reads `.ghtml` imports. A library (`app/`) may
 hold `.ghtml` files and import them from each other.
 
 ## 9. Languages
@@ -386,14 +386,14 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 ## 10. On Node, Bun, Deno and giz
 
 An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
-`bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One source of GizWeb serves it on each of them:
+`bun app.ts`, `deno run -A app.ts`, or `giz run --on node app.ts`. One source of GizApp serves it on each of them:
 the `.giz` framework, which `giz publish --npm` generates as ES modules. `giz app.ts` runs the same files as native code
 (below). [examples/apps/todo](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/) is such an app:
 
 ```
-app.ts          import { app } from "gizweb"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
+app.ts          import { app } from "gizapp"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
 model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
-package.json    { "type": "module", "dependencies": { "gizweb": "*" } }
+package.json    { "type": "module", "dependencies": { "gizapp": "*" } }
 pages/          the site of §7: _layout.ghtml, index.ghtml, [slug].ghtml, about.md, 404.ghtml, api/[id].ts, …
 components/     Card.ghtml and the other components of the app
 ```
@@ -431,13 +431,13 @@ script is TypeScript, and these forms differ from Gizlang's:
   at the line of its `.ghtml` file, until a save fixes it. A saved `.ts` file needs a new process
   (`node --watch app.ts`). In production a page goes out compressed (brotli or gzip), and the kernel and the style
   sheet at an address of their content, kept for a year.
-- `listen` first compiles the `.ghtml` files and the routes of `pages/` with the GHTML compiler, which the `gizweb`
-  package carries as JavaScript, to modules in `.gizweb/` beside the app; an app's `.gitignore` holds `.gizweb/`.
+- `listen` first compiles the `.ghtml` files and the routes of `pages/` with the GHTML compiler, which the `gizapp`
+  package carries as JavaScript, to modules in `.gizapp/` beside the app; an app's `.gitignore` holds `.gizapp/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
   password (`examples/apps/atlas`). The Gate, the agent tools and the catalogs are the same on every runtime: the
   framework is one source.
 
-On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizWeb is
+On giz, `giz app.ts` compiles the same files to native code (`giz build --release app.ts` for a binary). GizApp is
 one source on every host: the `.giz` framework is native code on giz and generated JavaScript on the other runtimes.
 The GHTML compiler (`tools/cli/ghtml.giz`) compiles each `.ghtml` file to its module, and the build gives `app` the
 modules of the `pages/` folder beside it, so a saved page serves after the next build. The database is the same as on

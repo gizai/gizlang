@@ -331,7 +331,7 @@ the measure.
   interval and effect size, the cold first run apart. `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
   records the new side and judges it in one call (exit 3 when it regressed).
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
-  subtract, so that start-up is not spread over the work. For HTTP: `bin/gizlang bench/web/http/run.giz instructions PORT
+  subtract, so that start-up is not spread over the work. For HTTP: `bin/gizlang bench/app/http/run.giz instructions PORT
   COMMAND...`.
 - **CPU time** per unit of work comes from `/proc/PID/stat` of one pinned worker, or from a profile.
 - **Wall-clock rates** confirm the other two. Alternate both sides in the same period on pinned, separate CPUs, take the

@@ -1,0 +1,1 @@
+Bun.serve({ port: Number(Bun.argv[2] ?? 18092), hostname: "127.0.0.1", reusePort: true, fetch(req) { return new Response("hello " + new URL(req.url).pathname, { headers: { "content-type": "text/plain; charset=utf-8" } }); } });

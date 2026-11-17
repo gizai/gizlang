@@ -522,7 +522,7 @@ void gizlang_task_named(const char *frame) { named = frame; }
 /* Where the running task started, when it keeps old code for good: TABLE is its pin, a call's table (it started inside
  * a live call, as the task of an async call does), and no longer the newest. Said once for a task; NULL otherwise.
  * A server loop started by an async call answered with its first generation forever, and nothing said so
- * (web/generation, 2026-11-13). */
+ * (app/generation, 2026-11-13). */
 const char *gizlang_live_kept(void *table) {
     Gizlang_Scheduler *scheduler = here;
     if (!scheduler || !table || ((uintptr_t)table & 1u) || table == gizlang_live_snapshot()) return NULL;
@@ -1271,7 +1271,7 @@ int32_t gizlang_task_sleep(Gizlang_Context *context, int64_t milliseconds) {
 }
 /* Task.within: the fault of task ID once it ends (0 when it returned), as gizlang_task_join, after it is cancelled when
  * MILLISECONDS pass first. The deadline is a timer of the joiner, not a task: a request's deadline took two more tasks
- * and their stacks (web/app.giz planned). A cancelled task that does not wait again still runs to its end. */
+ * and their stacks (app/app.giz planned). A cancelled task that does not wait again still runs to its end. */
 int64_t gizlang_task_join_within(int32_t *status, Gizlang_Context *context, int64_t id, int64_t milliseconds) {
     Gizlang_Scheduler *scheduler = of(context);
     Gizlang_Task *task = scheduler ? lookup(scheduler, id) : NULL;
@@ -1617,7 +1617,7 @@ static void unlock_channel(Channel *channel) { if (channel->crossing) pthread_mu
 static GIZLANG_TLS uint32_t own_tag;
 
 /* KEY is the text of the value's type, which a unit holds once: the same pointer is the same type. Another unit's copy
- * is compared whole (a reply type's text was 3% of a GizWeb page's CPU, memcmp at each channel call). */
+ * is compared whole (a reply type's text was 3% of a GizApp page's CPU, memcmp at each channel call). */
 static int matches(Channel *channel, const char *key, int64_t key_length) {
     return !key || key == channel->key
         || (key_length == channel->key_length && !memcmp(key, channel->key, (size_t)key_length));

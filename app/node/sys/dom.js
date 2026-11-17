@@ -1,0 +1,444 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// app/sys/dom.giz in a browser: the page client's document and window (client/page.giz Page and Host) over the DOM, and
+// the browser's listeners, which hand each event to the client (Turns) after the page's own. A node is a number: its
+// index in `refs`, which holds it weakly, so a node the page dropped goes. The script app/kernel.giz serves declares
+// `fill` (kernel/fill.js) and `elements` (kernel/elements.js) before this code.
+const D = document;
+const refs = [], ids = new WeakMap();
+const id = (n) => {
+  if (!n || n.nodeType == 9) return -1;
+  let i = ids.get(n);
+  if (i === undefined) {
+    i = refs.length;
+    refs.push(new WeakRef(n));
+    ids.set(n, i);
+  }
+  return i;
+};
+// A dropped or unknown id is `inert`: kind 0, no links, no attributes, no text. Any other property or call gives inert
+// again, and writes to it are dropped. So no caller guards its node: a key or a click for a node the page replaced ends
+// in no action, not an error.
+const blank = {
+  nodeType: 0, localName: "", nodeValue: "", textContent: "", value: "", checked: false, shadowRoot: null,
+  parentNode: null, parentElement: null, firstChild: null, nextSibling: null, attributes: [], getClientRects: () => [],
+};
+const inert = new Proxy(() => inert, {
+  // As a number it is 0 and as text "": a size or an offset read from it is a value, not a thrown conversion.
+  get: (_, k) => (k in blank ? blank[k] : k === Symbol.toPrimitive ? (hint) => (hint === "number" ? 0 : "") : inert),
+  set: () => true,
+  apply: () => inert,
+});
+const at = (i) => refs[i]?.deref() || inert;
+// The document of the last parse. Its nodes are held weakly like the others, but the client uses a parsed page again
+// after it gave the turn back (a view transition shows it later): without this the collector could take the page first,
+// and the link that led to it did nothing.
+let parsed = null;
+const list = (nodes) => Array.from(nodes, id);
+// The event the client hears now: a drop's or a paste's files, a drag's data.
+let current = null;
+// The open popovers, the first opened first (the DOM keeps no order).
+let open = [];
+let stale = "";
+
+// Each open declarative shadow root below R (template[shadowrootmode=open]) attached to its host, or patched into the
+// shadow root it has: a document a script parsed has none attached.
+const shadow = (r) => {
+  for (const t of [...r.children]) {
+    if (t.localName == "template" && t.getAttribute("shadowrootmode") == "open") {
+      const h = t.parentElement;
+      if (!h) continue;
+      if (!h.shadowRoot) {
+        h.attachShadow({
+          mode: "open",
+          delegatesFocus: t.hasAttribute("shadowrootdelegatesfocus"),
+          clonable: t.hasAttribute("shadowrootclonable"),
+        }).append(t.content);
+      } else h.shadowRoot.replaceChildren(t.content);
+      t.remove();
+    } else shadow(t);
+  }
+  if (r.shadowRoot) shadow(r.shadowRoot);
+};
+// A node moves and keeps the focus it holds.
+const move = (a, p, c) => {
+  if (a.moveBefore && p.isConnected && a.isConnected) return a.moveBefore(p, c);
+  const active = D.activeElement;
+  let f = active;
+  while (f && f.shadowRoot && f.shadowRoot.activeElement) f = f.shadowRoot.activeElement;
+  const held = f && (p.contains(active) || p.contains(f));
+  a.insertBefore(p, c);
+  if (held) f.focus({ preventScroll: true });
+};
+const answer = (status, header, url, body) => ({
+  status,
+  stale: !!(status && header(stale)),
+  type: status && header("content-type") || "",
+  timing: status && header("server-timing") || "",
+  url,
+  body,
+});
+const lost = () => answer(0, () => null, "", "");
+const headersOf = (pairs) => {
+  const h = new Headers();
+  let cache;
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    if (pairs[i].toLowerCase() == "cache-control" && pairs[i + 1] == "no-store") cache = "no-store";
+    else h.append(pairs[i], pairs[i + 1]);
+  }
+  return { h, cache };
+};
+const send = (url, init, done) =>
+  fetch(url, init).then(
+    (r) => r.text().then((t) => done(answer(r.status, (n) => r.headers.get(n), r.url, t)), () => done(lost())),
+    () => done(lost()),
+  );
+const B64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+const UNB64 = (s) => Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+// The app's client module (html data-wasm), loaded once when an action first asks it.
+let module = null;
+const client = () => {
+  const h = D.documentElement.dataset;
+  if (!h.wasm) return Promise.resolve(null);
+  return module ||= Promise.all([import(h.host), fetch(h.wasm).then((r) => r.arrayBuffer())])
+    .then(([m, b]) => m.instantiate(b))
+    .then((w) => {
+      const s = D.querySelector("script[data-state=client]");
+      if (s) w.call("resume", new TextEncoder().encode(s.textContent));
+      return w;
+    });
+};
+const sockets = new Map();
+let socketCount = 0;
+
+const page = {
+  root: () => id(D.documentElement),
+  kind: (n) => at(n).nodeType,
+  tag: (n) => at(n).localName || "",
+  parent: (n) => id(at(n).parentNode),
+  first: (n) => id(at(n).firstChild),
+  next: (n) => id(at(n).nextSibling),
+  data: (n) => at(n).nodeValue,
+  setData: (n, t) => { at(n).nodeValue = t; },
+  text: (n) => at(n).textContent,
+  setText: (n, t) => { at(n).textContent = t; },
+  get: (n, name) => {
+    const v = at(n).getAttribute(name);
+    return v === null ? undefined : v;
+  },
+  set: (n, name, v) => at(n).setAttribute(name, v),
+  unset: (n, name) => at(n).removeAttribute(name),
+  names: (n) => Array.from(at(n).attributes, (a) => a.name),
+  insert: (parent, n, before) => move(at(parent), at(n), before < 0 ? null : at(before)),
+  detach: (n) => at(n).remove(),
+  adopt: (n) => id(D.adoptNode(at(n))),
+  parse: (markup) => {
+    const d = Document.parseHTMLUnsafe ? Document.parseHTMLUnsafe(markup) : new DOMParser().parseFromString(markup, "text/html");
+    shadow(d);
+    for (const t of d.querySelectorAll("template[data-fill]")) fill(t);
+    parsed = d;
+    return id(d.documentElement);
+  },
+  query: (r, s, all) => {
+    const e = at(r), out = [];
+    if (!e) return out;
+    if (e.nodeType == 1 && e.matches(s)) {
+      out.push(r);
+      if (!all) return out;
+    }
+    if (all) for (const x of e.querySelectorAll(s)) out.push(id(x));
+    else {
+      const x = e.querySelector(s);
+      if (x) out.push(id(x));
+    }
+    return out;
+  },
+  closest: (n, s) => {
+    const e = at(n), from = e.nodeType == 1 ? e : e.parentElement;
+    return id(from && from.closest(s));
+  },
+  matches: (n, s) => at(n).nodeType == 1 && at(n).matches(s),
+  byId: (v) => id(D.getElementById(v)),
+  create: (tag) => id(D.createElement(tag)),
+  shadow: (n, like) => {
+    const e = at(n);
+    if (e.shadowRoot) return id(e.shadowRoot);
+    if (like < 0) return -1;
+    return id(e.attachShadow({ mode: "open", delegatesFocus: at(like).delegatesFocus, clonable: true }));
+  },
+  focused: () => {
+    const a = D.activeElement;
+    return a && a != D.body ? id(a) : -1;
+  },
+  focus: (n) => {
+    if (n >= 0) at(n).focus();
+    else if (D.activeElement) D.activeElement.blur();
+  },
+  selectAll: (n) => at(n).select && at(n).select(),
+  value: (n) => at(n).value ?? "",
+  setValue: (n, v) => { at(n).value = v; },
+  checked: (n) => !!at(n).checked,
+  setChecked: (n, on) => { at(n).checked = on; },
+  // A browser keeps a control's changed value itself.
+  changed: () => false,
+  formData: (f, by) => {
+    const out = [];
+    for (const [k, v] of new FormData(at(f), by < 0 ? undefined : at(by))) out.push(k, typeof v == "string" ? v : "\u0000" + v.name);
+    return out;
+  },
+  controls: (f) => list(at(f).elements),
+  reset: (f) => at(f).reset(),
+  click: (n) => at(n).click(),
+  dispatch: (n, type) => at(n).dispatchEvent(new Event(type, { bubbles: true })),
+  requestSubmit: (f, by) => at(f).requestSubmit(by < 0 ? undefined : at(by)),
+  submit: (f) => at(f).submit(),
+  showPopover: (n) => { try { at(n).showPopover(); } catch {} },
+  hidePopover: (n) => { try { at(n).hidePopover(); } catch {} },
+  popovers: () => list(open.filter((e) => e.isConnected && e.matches(":popover-open"))),
+  showModal: (n) => { if (!at(n).open) at(n).showModal(); },
+  close: (n) => at(n).close(),
+  box: (n) => {
+    if (n < 0) return [0, 0, innerWidth, innerHeight];
+    const e = at(n);
+    if (!e.getClientRects().length) return [];
+    const r = e.getBoundingClientRect();
+    return [r.x, r.y, r.width, r.height];
+  },
+  takeFiles: (n) => {
+    const i = at(n), files = current && (current.dataTransfer || current.clipboardData);
+    if (!files || !files.files.length) return;
+    const t = new DataTransfer();
+    for (const x of i.multiple ? files.files : [files.files[0]]) t.items.add(x);
+    i.files = t.files;
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  },
+  drag: (text) => {
+    if (!current || !current.dataTransfer) return;
+    current.dataTransfer.effectAllowed = "move";
+    current.dataTransfer.setData("text/plain", text);
+  },
+  dropMove: () => { if (current && current.dataTransfer) current.dataTransfer.dropEffect = "move"; },
+  passkey: (n) => {
+    const f = at(n), d = f.dataset, made = d.passkey == "create", e = f.querySelector("[data-err]"),
+      put = (name, b) => f.elements[name].value = B64(b);
+    if (e) e.textContent = "";
+    if (!window.PublicKeyCredential) {
+      if (e) e.textContent = "This browser cannot use passkeys.";
+      return;
+    }
+    const k = { challenge: UNB64(d.challenge), userVerification: "required" };
+    f.ariaBusy = "true";
+    (made
+      ? navigator.credentials.create({
+        publicKey: {
+          ...k,
+          rp: { name: d.site },
+          user: { id: UNB64(d.user), name: d.account, displayName: d.account },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { residentKey: "required", userVerification: "required" },
+          attestation: "none",
+        },
+      })
+      : navigator.credentials.get({ publicKey: k })).then((c) => {
+        put("json", c.response.clientDataJSON);
+        if (made) put("attestation", c.response.attestationObject);
+        else {
+          put("id", c.rawId);
+          put("data", c.response.authenticatorData);
+          put("signature", c.response.signature);
+        }
+        // No longer busy, so the form posts as a plain one does.
+        f.ariaBusy = "false";
+        d.answered = "";
+        f.requestSubmit();
+      }, (x) => {
+        f.ariaBusy = "false";
+        if (e) e.textContent = x && x.name == "NotAllowedError" ? "The passkey was not used. Try again." : String(x && x.message || x);
+      });
+  },
+};
+
+const host = {
+  url: () => location.href,
+  resolve: (href, base) => {
+    try {
+      return new URL(href, base || D.baseURI).href;
+    } catch {
+      return "";
+    }
+  },
+  move: (url, replace) => history[replace ? "replaceState" : "pushState"](0, "", url),
+  open: (url) => { location.href = url; },
+  reload: () => location.reload(),
+  top: () => {
+    scrollTo(0, 0);
+    for (const e of D.body.querySelectorAll("*")) if (e.scrollTop) e.scrollTop = 0;
+  },
+  copy: (n, done) => navigator.clipboard.writeText(at(n).innerText).then(() => done(), () => 0),
+  confirm: (q) => confirm(q),
+  sheets: (hrefs) => {
+    const old = [...D.querySelectorAll("link[rel=stylesheet]")];
+    Promise.all(
+      hrefs.filter((h) => !old.some((l) => l.getAttribute("href") == h)).map((h) =>
+        new Promise((r) => {
+          const l = D.createElement("link");
+          l.rel = "stylesheet";
+          l.href = h;
+          l.onload = l.onerror = r;
+          D.head.append(l);
+        })
+      ),
+    ).then(() => {
+      for (const l of old) if (!hrefs.includes(l.getAttribute("href"))) l.remove();
+    });
+  },
+  // The page that RUN shows stays held until RUN ran, whatever is parsed meanwhile.
+  transition: (run) => {
+    const kept = parsed;
+    if (!D.startViewTransition || matchMedia("(prefers-reduced-motion:reduce)").matches) return run();
+    D.startViewTransition(() => { run(); return kept && undefined; });
+  },
+  online: () => navigator.onLine,
+  hidden: () => D.visibilityState == "hidden",
+  stored: (key) => {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? undefined : v;
+    } catch {
+      return undefined;
+    }
+  },
+  store: (key, v) => { try { localStorage.setItem(key, v); } catch {} },
+  cookie: (name, v) => {
+    D.cookie = name + "=" + encodeURIComponent(v) + "; Path=/; Max-Age=31536000; SameSite=Lax" + (location.protocol == "https:" ? "; Secure" : "");
+  },
+  now: () => performance.now(),
+  later: (ms, run) => setTimeout(run, ms),
+  cancel: (t) => clearTimeout(t),
+  fetch: (method, url, headers, body, done) => {
+    const { h, cache } = headersOf(headers);
+    send(url, { method, headers: h, cache, body: method == "GET" || method == "HEAD" ? undefined : body }, done);
+  },
+  post: (url, headers, f, by, picked, keepalive, done) => {
+    const { h, cache } = headersOf(headers), all = [...new FormData(at(f), by < 0 ? undefined : at(by))],
+      kept = picked.length ? all.filter((_, i) => picked.includes(i)) : all;
+    let body;
+    if (kept.some(([, v]) => typeof v != "string")) {
+      body = new FormData();
+      for (const [k, v] of kept) body.append(k, v);
+    } else body = new URLSearchParams(kept);
+    send(url, { method: "POST", headers: h, cache, body, keepalive }, done);
+  },
+  upload: (url, f, by, progress, done) => {
+    const x = new XMLHttpRequest(), end = () => done(answer(x.status, (n) => x.getResponseHeader(n), x.responseURL, x.responseText));
+    x.open("POST", url);
+    x.upload.onprogress = (e) => e.lengthComputable && progress(e.loaded, e.total);
+    x.onload = end;
+    x.onerror = end;
+    x.send(new FormData(at(f), by < 0 ? undefined : at(by)));
+  },
+  beacon: (url, body) => navigator.sendBeacon(url, new Blob([body], { type: "application/json" })),
+  act: (name, body, done) =>
+    client().then((w) => {
+      const o = w && w.call("act", new TextEncoder().encode(name + "\n" + body));
+      done(o && o.length ? new TextDecoder().decode(o) : "");
+    }, () => done("")),
+  socket: (url, event) => {
+    const s = new WebSocket(url.replace(/^http/, "ws")), n = ++socketCount;
+    sockets.set(n, s);
+    s.onopen = () => event(0, "");
+    s.onmessage = (m) => event(1, String(m.data));
+    s.onclose = (m) => {
+      sockets.delete(n);
+      event(3, m.reason || "");
+    };
+    return n;
+  },
+  send: (n, text) => { const s = sockets.get(n); if (s && s.readyState == 1) s.send(text); },
+  closeSocket: (n) => {
+    const s = sockets.get(n);
+    sockets.delete(n);
+    if (s) {
+      s.onclose = null;
+      s.close();
+    }
+  },
+};
+
+// What an event says to the client (client/page.giz Event).
+const eventOf = (e, type) => ({
+  prevented: e.defaultPrevented,
+  button: e.button || 0,
+  modifiers: (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0),
+  key: e.key || "",
+  composing: !!e.isComposing || e.keyCode == 229,
+  x: e.clientX || 0,
+  y: e.clientY || 0,
+  submitter: e.submitter ? id(e.submitter) : -1,
+  state: e.newState || "",
+  related: e.relatedTarget ? id(e.relatedTarget) : -1,
+  files: type == "dragover"
+    ? (e.dataTransfer && e.dataTransfer.types.includes("Files") ? 1 : 0)
+    : (e.dataTransfer || e.clipboardData) ? (e.dataTransfer || e.clipboardData).files.length : 0,
+});
+
+/** Starts the page client: MAKE makes it of this page and window; STALE names the header of a stale refusal. */
+export function start(make, staleHeader) {
+  stale = staleHeader;
+  const k = make(page, host);
+  // Each event after the page's listeners, as a listener on the window hears it; a dialog's close and a toggle do not
+  // bubble, so the window hears them first (capture).
+  for (const type of ["click", "submit", "change", "input", "keydown", "contextmenu", "dragstart", "dragend", "dragover", "dragleave", "drop", "paste", "close", "toggle"]) {
+    addEventListener(type, (e) => {
+      if (type == "toggle" && e.target.popover !== undefined && e.target.popover !== null) {
+        open = open.filter((x) => x != e.target);
+        if (e.newState == "open") open.push(e.target);
+      }
+      current = e;
+      try {
+        if (!k.on(id(e.target), type, eventOf(e, type))) e.preventDefault();
+      } finally {
+        current = null;
+      }
+    }, type == "close" || type == "toggle");
+  }
+  // A browser without the command attribute: the button opens its dialog.
+  addEventListener("click", (e) => {
+    const b = e.target.closest && e.target.closest("[commandfor][command=show-modal]");
+    if (b && !("commandForElement" in b)) {
+      const d = D.getElementById(b.getAttribute("commandfor"));
+      if (d && d.showModal && !d.open) d.showModal();
+    }
+  });
+  addEventListener("popstate", () => k.popped());
+  addEventListener("visibilitychange", () => D.visibilityState == "hidden" && k.hide());
+  addEventListener("pagehide", () => k.close());
+  addEventListener("beforeunload", (e) => {
+    if (k.leaving()) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+  addEventListener("online", () => k.online());
+  addEventListener("offline", () => k.online());
+  addEventListener("error", (e) => k.error(String(e.message), (e.filename || "").split("?")[0] + ":" + e.lineno + ":" + e.colno));
+  addEventListener("unhandledrejection", (e) => {
+    const r = e.reason;
+    k.error(String(r && r.message || r), "");
+  });
+  const sw = D.documentElement.dataset.sw;
+  if (sw && navigator.serviceWorker) navigator.serviceWorker.register(sw, { scope: "/" }).catch(() => 0);
+  // A custom element's module and props (kernel/elements.js): its actions go through the client.
+  elements(
+    D,
+    (a, b) => new Promise((ok, no) => k.send(a, b, (t) => t ? ok(JSON.parse(t)) : no(Error("The action was not answered.")))),
+    (o) => {
+      k.patched(JSON.stringify(o));
+      return true;
+    },
+  );
+  shadow(D);
+  const timing = ((performance.getEntriesByType("navigation")[0] || {}).serverTiming || []).map((x) => x.description).join();
+  k.begin(timing);
+}

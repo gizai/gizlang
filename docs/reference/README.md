@@ -18,7 +18,7 @@ The written specifications are in this folder. The command line, the standard li
 | [SQL functions](sql.md) | Every SQL function that GizDB runs, by subject |
 | [Standard library](https://gizstack.com/docs/reference/sdk) | Every `gizlang:NAME` module with its public declarations (generated) |
 | [gizdb](https://gizstack.com/docs/reference/gizdb) | The database: open, query, typed queries, the server (generated) |
-| [gizweb](https://gizstack.com/docs/reference/gizweb) | The web framework: pages, models, actions, live views (generated) |
+| [gizapp](https://gizstack.com/docs/reference/gizapp) | The web framework: pages, models, actions, live views (generated) |
 | [gizfs](https://gizstack.com/docs/reference/gizfs) | Buckets and objects, embedded or on a range of machines (generated) |
 | [gizai](https://gizstack.com/docs/reference/gizai) | Tensors, gradients, kernels and models (generated) |
 | [gizhw](https://gizstack.com/docs/reference/gizhw) | GPUs, NPUs, cameras, audio, codecs and other devices (generated) |

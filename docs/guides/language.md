@@ -1013,7 +1013,7 @@ function main(): void {
 - Markup has no spread, `&&`, `? :` or `.map`. Use the directives `if={cond}` and `each={x of xs}`, and `raw(trustedText)`.
 - `page.text()` gives the HTML text.
 
-To serve pages, routes and static files, use Gizlang Web (`gizlang/http`). Refer to the [Gizlang Web guide](web.md).
+To serve pages, routes and static files, use GizApp (`gizapp`). Refer to the [GizApp guide](app.md).
 
 ## What differs from TypeScript
 
@@ -1055,4 +1055,4 @@ Every difference is listed on one page: [Differences from TypeScript](../referen
 
 - Use the [Playground](https://gizstack.com/play) to run programs without an installation.
 - Read the [package guide](packages.md) for dependencies and pins.
-- Read the [Gizlang Web guide](web.md) to serve a site.
+- Read the [GizApp guide](app.md) to serve a site.

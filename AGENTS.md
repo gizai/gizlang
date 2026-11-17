@@ -19,9 +19,9 @@ your change needs.
 - **Fix the owner, once.** A defect is one of a class. Before the fix, find every site of the same shape. More than one
   site means copies: make them one owner, then fix there. A fix at one of several like sites, or a retry, a second
   check or a guard beside the owner, does not land.
-- **One design system.** A screen is a `.ghtml` template of GizWeb's parts (`web/components/`) and tokens (`web/theme/`).
+- **One design system.** A screen is a `.ghtml` template of GizApp's parts (`app/components/`) and tokens (`app/theme/`).
   A product's stylesheet holds only its own layout: no copy of a part, no raw color or size, no inline style. Add a
-  missing part to GizWeb.
+  missing part to GizApp.
 - **No dead or needless code.** Delete what nothing uses, and code, docs or tests that repeat another place. Never add
   generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
@@ -54,7 +54,7 @@ your change needs.
 | The command line and tools | [TOOLS](docs/internals/tools.md) |
 | Debugging a program: stops, values, faults, sessions for agents | [DEBUGGING](docs/guides/debugging.md) |
 | Markup files (`.ghtml`, pages) | [GHTML](docs/reference/ghtml.md) |
-| GizWeb | [WEB-ARCHITECTURE](docs/internals/web.md), [web/README](web/README.md) |
+| GizApp | [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
 | GizDB | [DATABASE](docs/internals/database.md) |
 | Measurements, profiles | [PERFORMANCE](docs/guides/performance.md), [BENCHMARKS](docs/operations/benchmarks.md), `bench/*/README.md` |
 

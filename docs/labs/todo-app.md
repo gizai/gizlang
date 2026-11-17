@@ -1,11 +1,11 @@
 ---
-description: "Build a collaborative Todo application with GizWeb: a typed model, a live page and one native process."
+description: "Build a collaborative Todo application with GizApp: a typed model, a live page and one native process."
 ---
 # Todo application lab
 
 In this lab you build a Todo application that two browser tabs share. A change in one tab shows in the other at once.
 You need the toolchain from the [Quickstart](../quickstart.md). The source is
-[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/), and `tests/web/todo.test.giz` tests it.
+[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/), and `tests/app/todo.test.giz` tests it.
 
 ## Make the project
 
@@ -30,7 +30,7 @@ my-todo-app/
 `model.ts` declares one table, as a type and its schema value:
 
 ```typescript file="examples/apps/todo/model.ts"
-import { schema, key, text, flag } from "gizweb";
+import { schema, key, text, flag } from "gizapp";
 
 /** A thing to do. The key is made when the row is added and sorts by time. */
 export type Todo = { id: string; text: string; done: boolean };
@@ -47,7 +47,7 @@ The script of `pages/index.ghtml` declares the state of the page:
 
 ```html
 <script>
-import {Field, Check, Chip, controlId, describedBy} from "gizweb";
+import {Field, Check, Chip, controlId, describedBy} from "gizapp";
 import {Todo} from "../model.ts";
 
 let filter: string = url("all");
@@ -82,7 +82,7 @@ The markup reads and writes that state:
 - `onclick={todos.remove(t)}` removes the record.
 
 The [whole page](https://github.com/gizai/gizlang/blob/main/examples/apps/todo/pages/index.ghtml) also has the
-header, the filter, the empty state and its own layout. The [GizWeb guide](../guides/web.md) explains each form.
+header, the filter, the empty state and its own layout. The [GizApp guide](../guides/app.md) explains each form.
 
 ## Serve it
 
@@ -93,7 +93,7 @@ header, the filter, the empty state and its own layout. The [GizWeb guide](../gu
 // open tab shows a change by itself. Run it with no build: `node app.ts` or `bun app.ts`, then open
 // http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names
 // another database.
-import { app } from "gizweb";
+import { app } from "gizapp";
 import { Todo } from "./model.ts";
 
 app({ tables: [Todo] }).listen(8080);
@@ -126,7 +126,7 @@ same rules as the page.
 
 ## Next steps
 
-- [GizWeb guide](../guides/web.md): routes, forms, search and live data.
+- [GizApp guide](../guides/app.md): routes, forms, search and live data.
 - [Models and policies](../guides/model.md): rules, keys and who can read a record.
-- [Design screens](../guides/design.md): GizWeb's parts and tokens.
+- [Design screens](../guides/design.md): GizApp's parts and tokens.
 - [GizDesk lab](gizdesk.md): a larger application on the same parts.

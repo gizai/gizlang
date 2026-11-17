@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// TypeScript forms that GizWeb's own code uses, the same on every host: an index in a callback, a quoted key, an empty
+// TypeScript forms that GizApp's own code uses, the same on every host: an index in a callback, a quoted key, an empty
 // object type, a field narrowed by `!== undefined`, `??` after an index, an integer in a number union, a callback whose
 // return type widens its result, a `string | undefined` where a wider union is expected, Response.json, and a function
 // declared in a block.

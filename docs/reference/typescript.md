@@ -340,11 +340,11 @@ same module, so a test file written for them runs unchanged ([command line](../g
 ## TypeScript files
 
 A `.ts` file is Gizlang source when the nearest `package.json` above it has a `gizlang` field or depends on `gizlang`,
-`gizweb` or `gizdb`, it is not below `node_modules`, and it imports no npm package of the project's `node_modules`. The
+`gizapp` or `gizdb`, it is not below `node_modules`, and it imports no npm package of the project's `node_modules`. The
 compiler compiles it statically, as a `.giz` file; it never goes to the JavaScript engine. A form that cannot compile
 statically is a compile error. The same file runs on Node (`node app.ts`), Bun (`bun app.ts`) and Deno
 (`deno run -A app.ts`) with no build; `giz run --on node app.ts` (or `bun`, `deno`) does the same, and `giz app.ts` runs
-it as native code ([GHTML §10](ghtml.md#10-on-node-bun-deno-and-giz) for a GizWeb app). A `.giz` file and a
+it as native code ([GHTML §10](ghtml.md#10-on-node-bun-deno-and-giz) for a GizApp app). A `.giz` file and a
 `.ts` file import each other. A `.ts` file that imports an npm package is a bridge to npm, which runs on the
 JavaScript engine ([JavaScript and Python](../guides/javascript-python.md#using-npm-and-pip-packages)).
 
@@ -369,7 +369,7 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 overflow, a bad index) is wrong, and Node may give another value there.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
-name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `gizweb`,
+name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `gizapp`,
 `gizmodel/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
 `"imports"`: giz takes its `"gizlang"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
 differs by host and the rest is one source (`"#leaf": { "gizlang": "./leaf.giz", "default": "./leaf.js" }`).

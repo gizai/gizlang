@@ -50,7 +50,7 @@ Commands:
 `giz init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
 `main.test.giz`) and writes a `package.json` that names the entry file and the toolchain version. It pins no hash of
 your own files, so you edit them and add new ones freely. `--template todo` copies the live todo app
-(`examples/apps/todo`), `visits` an API over SQL (`examples/web/service`), and `desk` the GizDesk application.
+(`examples/apps/todo`), `visits` an API over SQL (`examples/app/service`), and `desk` the GizDesk application.
 You can also make the files yourself, as this section shows.
 
 ```sh
