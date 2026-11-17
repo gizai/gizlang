@@ -838,6 +838,12 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). With a `u64` it is byte `i` at that raw address, as `_mem_load` reads it. It never faults, also past the end. True. |
 
+A 64-entry integer table with 16-bit lanes and 32 lookup indexes uses one two-source word permutation in an
+x86-64-v4 function. Other CPU levels keep the portable lookup. Signed indexes still wrap modulo 64; floating-point
+tables keep their own lane type.
+Small SIMD-returning helpers without loops or recursive calls inline into their callers, so intermediate vectors
+stay in registers across their operations. Large functions and loops keep the normal inlining policy.
+
 ```typescript gizlang
 function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
     let count = 0;
