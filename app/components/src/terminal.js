@@ -68,15 +68,19 @@ class GizTerminal extends HTMLElement {
     this.listen();
     this.control.start();
     // The first list names the terminals; without it (an older Cell) the terminal still opens the one it knows.
-    setTimeout(() => { if (!this.listed && !this.shown.length) this.openFirst([]); }, 1500);
+    this.firstTimer = setTimeout(() => { if (!this.listed && !this.shown.length) this.openFirst([]); }, 1500);
   }
 
+  // A removed element closes everything it opened; inserted again, it starts again.
   stop() {
+    this.started = false;
+    clearTimeout(this.firstTimer);
     this.control?.stop();
     for (const p of this.panes.values()) p.dispose();
     this.panes.clear();
     this.lock?.release?.().catch(() => {});
     for (const off of this.offs || []) off();
+    this.offs = [];
   }
 
   // ---- the DOM ----

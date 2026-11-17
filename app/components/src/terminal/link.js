@@ -45,7 +45,13 @@ export class Control extends EventTarget {
     this.ws = null; this.next = 1; this.waiting = new Map(); this.stopped = false; this.failures = 0; this.open = false;
   }
   start() { if (!this.stopped && !this.ws) this.connect(); }
+  // One socket at a time: a second call while a ticket is on its way returns.
   async connect() {
+    if (this.ws || this.connecting) return;
+    this.connecting = true;
+    try { await this.dial(); } finally { this.connecting = false; }
+  }
+  async dial() {
     let ticket;
     try { ticket = await this.tickets.take(); } catch (e) {
       if (String(e.message).includes("signed out")) { this.dispatchEvent(new Event("signedout")); return; }
@@ -66,7 +72,7 @@ export class Control extends EventTarget {
       else if (m.error) this.dispatchEvent(new CustomEvent("problem", { detail: m.error }));
     };
     ws.onclose = () => {
-      this.open = false; this.ws = null;
+      this.open = false; if (this.ws === ws) this.ws = null;
       for (const w of this.waiting.values()) w.reject(new Error("the connection to the Computer closed"));
       this.waiting.clear();
       if (this.stopped) return;
