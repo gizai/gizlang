@@ -195,6 +195,7 @@ shape, values)` gives the reference of a row, to grant on it.
 | `@Model.Write("manager")` on a field | The role that writes the field |
 | `@Model.Within` on a reference | The row is below the row that the field names: what reaches the parent reaches it |
 | `@Model.Under("team")` on a text field | The row is below the Policy record `SPACE/team/VALUE` (a team, a group, a person's space) |
+| `@Model.Grants("team", "org", "user", "role")` on a record | Each row is a grant: the person in `user` holds `role` on `SPACE/team/ORG`, read in place |
 | `@Model.Computed("SQL")` on a field | A read-only field that the database computes from the row |
 | `@Model.Display` on a field | The field that names a record in lists and pickers |
 
@@ -215,7 +216,9 @@ those in the Policy. So one Space holds the rows of many teams: an organization 
 a group is a record whose grant makes members, a team's role reaches all of its rows, and a grant on one row shares
 that row with one person. A row's parents come from its own values, so a row that trusted code wrote is judged the same
 as one written through the Gate, and a row under no record of the reader's is read by no one. The condition is plain
-SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): GizDB and each SQL store run the same rule.
+SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): GizDB and each SQL store run the same rule. A table of `@Model.Grants` rows
+(gizapp's team members) is read as grants where they are, after `install`: a changed or removed row changes access in
+its own transaction, and an open live page follows it.
 
 A field may be a record of its own or a list. A nested record is stored as columns prefixed by the field's name
 (`ship: Address` makes `ship_street` and `ship_zip`, and `("to")` on `ship` changes the prefix to `to_`),
