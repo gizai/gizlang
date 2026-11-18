@@ -161,6 +161,23 @@ handler worker and its children without ending unrelated services of the HTTP se
 | The default app of stored Shapes (namespace `Admin`) | `Admin.admin` (with its open function, the actor of a request), `Admin.override`, `Admin.routes` (pages and actions) and the default screens `Admin.list`, `Admin.detail`, `Admin.create` | `app/admin.giz` |
 | Row and field permissions of a Shape | `db.as`, `db.from`, `q.rows`, `q.count`, `db.createRow`, `db.saveRow`, `db.removeRow`, `db.install` over the gate | `model/gate.giz`, `model/data.giz` |
 
+### Games
+
+`gizapp/play` hosts a game, a surface program with the exports `initialize`, `frame`, `snapshot`, `restore` and
+optionally `cues`, `file` and `net`. The same program runs in a window (`host`), on a page (`--web`, with the module
+from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the exports with the same JSON and bytes.
+
+- **Saves.** The page's Save and Load, and the window's F5 and F9, keep snapshots in the `saves/` folder of the game:
+  `saves/NAME.sim` and its picture `NAME.png`. The page reaches them with GET and PUT on `/saves/NAME.sim` of its
+  server. A page opened at `?load=NAME` starts from that save. The Desk's launcher lists the saves of each game.
+- **Multiplayer.** A game with a `room` (`Game.room`) serves it with its page: each player opens a WebSocket at
+  `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
+  for a guest. The room runs on a thread of its own at its own tick, made there from a plain function, and the
+  sockets of every serving thread reach it through its inbox (`gizapp/netplay` `hub`). The page's surface
+  (the `net` attribute) and a window started with `--join HOST:PORT` carry the messages: before each frame, the host
+  calls `net(MESSAGE)` for each message of the server and `net(b"")` until it gives no more to send. What a message
+  means is the game's (`gizgame/net`).
+
 ### Exports of the data layer
 
 The record model, the store and the feed are the data layer. They live in `db/`, not in `app/`, because a record's meaning (its table, its checks, its JSON, its tools) does not depend on a page. `gizapp` imports them
