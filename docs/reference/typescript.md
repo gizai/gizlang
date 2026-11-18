@@ -62,7 +62,7 @@ An object spread can call a function. The call runs once. It must be the first
 expression that runs in the statement and must run unconditionally. The compiler
 rejects a call spread when holding it before the statement would change this order.
 
-**Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
+**Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. A constructor sets its fields in any order, an initialized one before one with no initializer too. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
 
 **`using x = e;`** disposes `x` at every exit of its block, as in TypeScript 5.2. `[Symbol.dispose]()` is the method `dispose`, and every resource of the SDK ends with `dispose()` (a `Stream`, a `Database`, a `Cell`), so `using` takes any of them. `await using` and `Symbol.asyncDispose` are refused, and the value is never `null`.
 ```typescript gizlang
@@ -219,7 +219,8 @@ capture `const` values by value. A `let` that an arrow function names is shared,
 either side is seen by both, and each pass of a loop has its own; a changing method of it in an arrow
 (`v => seen.push(v)`, `() => cursor.next()`) changes the shared `let`. A block body with no `return` of a value is
 `void`, and so is an arrow of no result type where a `void` function is expected: its value is dropped. Function types `(x: T) => R` and `=> void` are value types:
-fields, `Vec` elements, parameters and results.
+fields, `Vec` elements, parameters and results. An arrow may take fewer parameters than the function type it is given,
+as in TypeScript: `() => 7` where `(n: i64) => i64` is expected ignores `n`.
 
 A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) is a function declaration.
 
