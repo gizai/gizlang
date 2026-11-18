@@ -99,6 +99,7 @@ API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
 A direct view calls `invalidate()` for one redraw or opts into `continuous`. Wasm views use the same animation-frame
 host, while their application code decides how time advances. Surface resize also sets the WebGL viewport.
+Unless `dynamic-resolution="off"`, a looping surface steps its scale between `min-scale` (default 0.5) and `resolution-scale` (default 1) down when frames run late and back up when they stay calm; the target is `target-fps` when set, else the display interval estimated from frame gaps, so a surface that is late from its first frame needs `target-fps`. `renderScale` reads the scale, and a profile records it as `surface.render.scale.percent`.
 
 Wasm modules export `initialize(input: bytes): bytes`, `frame(input: bytes): bytes`, `snapshot(input: bytes): bytes`
 and `restore(input: bytes): bytes`, and may export `cues(input: bytes): bytes`: the sounds a frame asks for, as
