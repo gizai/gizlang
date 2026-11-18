@@ -113,9 +113,12 @@ a test of a path that a refusal takes.
 ### Wasm
 
 Besides a process `main`, the Wasm layer runs host calls. Each entry-module function
-`export function NAME(input: bytes): bytes` (the table that `compiler/entry.giz` emits) runs
+`export function NAME(input: bytes): bytes`, and each `@Export("NAME")` function of that shape in any module (the
+table that `compiler/entry.giz` emits; the entry module's wins a name), runs; before the first, a nameless one
+makes the entry module's exported computed constants (`compiler/parser.giz` `hostStart`). Each runs
 in one World that is kept between calls. Thus `gizlang/live` state persists. `wasm.mjs` is the
-host for Node and browsers. It grants only console output.
+host for Node and browsers. It grants only console output. A module with host calls exports no `main`, so the link
+keeps no native code that only `main` reaches.
 
 ## Contracts
 

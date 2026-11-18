@@ -381,7 +381,10 @@ reads any record without generated code.
   function or a module `let` in that linker section and at that alignment. `@ThreadLocal` gives each thread its own
   copy of a static module `let` of a runtime package or a freestanding Linux process; elsewhere it is `E_TYPE`.
   `@Export(name)` makes an exported function or a static module `let` of a freestanding image the C symbol `name`, in C's
-  calling convention and with its declared types (`i32` is a C `int32_t`); in a hosted program it is `E_TYPE`
+  calling convention and with its declared types (`i32` is a C `int32_t`). In a hosted program, `@Export(name)` on an
+  exported function `(bytes) => bytes` of any module adds it to the host's call table under `name`; an export of the
+  entry module of the same name wins. The first host call makes the entry module's exported computed constants, as
+  a JavaScript module's top level runs at its load. On anything else in a hosted program `@Export` is `E_TYPE`
   ([COMPILER](../internals/compiler.md#freestanding-and-kernel-images)).
 - A record with no fields exists only for annotations. To make or use its value is `E_TYPE`.
 
