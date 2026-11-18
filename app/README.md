@@ -74,7 +74,7 @@ graph's content-addressed Wasm URL to `Surface`. `sources(true)` also supplies `
 | Quads, atlas, mesh drawing, transforms and keyframe sampling | `gizlang/draw`, `gizlang/meshdraw`, `gizlang/geometry`, `gizlang/animation` |
 | Vector rasterization, OpenType shaping, placement and cached glyph coverage | Existing `gizlang/graphics`; `Canvas.bitmap` and `Font.layout`/`Font.bitmap` feed the same texture atlas |
 | glTF/GLB, native KTX2 and image mip conversion | `gizlang/gltf`, `gizlang/ktx` and `gizlang/image` |
-| CC0 asset catalogs and pinned asset files (`giz assets`) | `gizlang/catalog` |
+| Public asset catalogs, assets giz ai makes, and pinned asset files (`giz assets`) | `gizlang/catalog` |
 | Browser event capture and GPU durations | Surface recording controls; event numbers and the reader belong to `giz profile` |
 | Game entities, component storage, fixed simulation and scenes | `gizgame` |
 | Asset reachability, content names, recipes and manifests | `app/assets.giz` |
