@@ -25,7 +25,8 @@ installation. Import the web library as `gizapp`, the data library as `gizdb:NAM
 | --- | --- |
 | `gizlang/http` | The HTTP server (`serve`), `Request`, `Response`, headers, streamed replies; routes (`router`, `Route`, `resolve`, `href`), redirects, cookies, static files, URL encoding, gzip |
 | `gizlang/html` | The `Html` type that markup compiles to, `each`, `when`, `Shadow` (declarative shadow DOM) |
-| `gizapp` | GizApp: pages and the app shell, routes with a context (`Web.route`, `Web.path`, `Web.typed`, `Web.before`, `Web.limited`, `Web.serve`), static pages (`Web.prerender`), forms, actions, live views, content and data views |
+| `gizapp` | GizApp: what an app is written with: pages (`Pages`), components, forms, actions, live views, content and data views |
+| `gizapp/server` | The server under an app: the shell, routes with a context (`Server.route`, `Server.path`, `Server.typed`, `Server.before`, `Server.limited`, `Server.serve`), static pages (`Server.prerender`), listening and sessions |
 | `gizmodel/model` | The record model: annotations, `Shape`, input checks, `Rejection`, DDL and JSON ([Model your data](model.md)) |
 | `gizmodel/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
 | `gizmodel/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
@@ -540,21 +541,21 @@ target is a typed record, so `{id}` is an `i64` that the compiler checks.
 ### Name the parameters of a route in a record
 
 A parameter named in a pattern is text that a handler reads by name, and a misspelled name is found when the route runs.
-`Web.path<P>(method, pattern)` takes the parameters from a record `P` instead. The names in the pattern are
+`Server.path<P>(method, pattern)` takes the parameters from a record `P` instead. The names in the pattern are
 exactly the field names of `P`. The program stops at start-up, not at the first request, when they differ:
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Web from "gizapp";
+import * as Server from "gizapp/server";
 
 type Site = { name: string; };
 type Thread = { target: string; page: i64; };
 
 /** The route of a page of a thread. */
-export function threadRoute(): Http.Route<Web.Handle<Site>> {
-    const thread = Web.path<Thread>("GET", "/t/{target}/{page}");
-    console.log(Web.link(thread, { target: "abc", page: 3 })!);   // /t/abc/3
-    return Web.typed(thread, (site: Site, request: Http.Request, p: Thread): Http.Response => {
+export function threadRoute(): Http.Route<Server.Handle<Site>> {
+    const thread = Server.path<Thread>("GET", "/t/{target}/{page}");
+    console.log(Server.link(thread, { target: "abc", page: 3 })!);   // /t/abc/3
+    return Server.typed(thread, (site: Site, request: Http.Request, p: Thread): Http.Response => {
         return Http.text(Http.STATUS_OK, p.target + " " + string(p.page));
     });
 }
@@ -562,9 +563,26 @@ export function threadRoute(): Http.Route<Web.Handle<Site>> {
 
 - A field type is checked and converted like a form field: `page` is a number, and `/t/abc/x` answers
   `400` with the field that is wrong.
-- `Web.link(path, params)` makes the URL and escapes each segment. A misspelled field is a compile error
+- `Server.link(path, params)` makes the URL and escapes each segment. A misspelled field is a compile error
   (`E_FIELD`), and a link cannot name a parameter the route does not have.
 - Use the same `path` value for the route and for its links.
+
+### Compose an app of features
+
+A feature is one value with everything a part of an app brings: its tables, actions, mounts, custom elements, data
+upgrades and keepers. `Application.use` installs the tables, adds the rest, and runs each upgrade once (the table
+`upgrades` records the ones done):
+
+```giz
+const notes: Pages.Feature = {
+    name: "notes", shapes: [Model.shape<Note>()], actions: () => [share().any],
+    upgrades: [{ id: "notes.titles", run: (app: Pages.Application): Vec<string> throws string => [] }]
+};
+const app = Local.app(site, [], "data").use([notes]);
+```
+
+An action is declared once (`Model.action`, or `Model.tool` for one whose run throws a reason) and serves pages, the
+JSON API and agents alike; its input may be any record, list or option.
 
 ### Make layouts and components
 
@@ -683,10 +701,10 @@ the form, its parser and its validation. Without a model, the pattern is:
 - `gizlang/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB).
 - A body may come compressed (`Content-Encoding: gzip`, `deflate` or `zstd`). `Http.content(request)` undoes it
   and `Http.contentText(request)` gives its UTF-8 text; every GizApp reader of a form, JSON or file body
-  (`Web.inputs`, `Web.fields`, the tools, views and sign-in) reads through them. An unknown coding is 415.
+  (`Server.inputs`, `Server.fields`, the tools, views and sign-in) reads through them. An unknown coding is 415.
   A streamed body takes `Http.decoding(headers)`: `feed` each piece, then `finish`. A handler that stores the
   bytes as sent (S3, a relay) does not call them and keeps the header.
-- `Forms.form(shape, fields)` writes the form of a Shape, and `Web.inputs(request, shape)` reads and
+- `Forms.form(shape, fields)` writes the form of a Shape, and `Server.inputs(request, shape)` reads and
   checks it. A file field (`@File`) makes the form multipart ([Take files in a form](#take-files-in-a-form)).
 
 For a form that changes data, also check that the request comes from your site. A browser sends
@@ -714,11 +732,11 @@ export type Attach = {
 };
 ```
 
-- `Web.validatedInputs(request, shape)` reads the body once and returns `values` and `uploads`. It checks text
+- `Server.validatedInputs(request, shape)` reads the body once and returns `values` and `uploads`. It checks text
   values and each file against the Shape, including `accept` and `maxBytes`. A file in a field
   that takes none, or two files in a single-file field, is a `422` for that field.
 - Each upload is `Upload { field, name, mediaType, size, bytes }`. Use `validatedInputs` when a handler needs both
-  values and files. `Web.inputs` returns only values; `Web.uploads` checks and returns only files. Each call parses
+  values and files. `Server.inputs` returns only values; `Server.uploads` checks and returns only files. Each call parses
   the body, so calling both separately repeats the parse.
 - The kernel sends a form with a file input as `FormData`. A file dropped or pasted on the form fills its input. A form
   posted without script works the same.
@@ -754,7 +772,7 @@ For an app with many files, `Assets.build(sources, roots, minify, maps)` reads t
   that no root reaches are problems, not silent output;
 - `graph.audit(forbidden)` reads every served file for texts that must not leave the server (a secret, `/home/`).
 
-`Web.sources(shell, graph, entries)` links the sheets, the import map, `modulepreload` and the entry scripts into every
+`Server.sources(shell, graph, entries)` links the sheets, the import map, `modulepreload` and the entry scripts into every
 page.
 
 ### See an edit at once
@@ -820,7 +838,7 @@ let openDialog: bool = false;
 `DateField`, `Combobox`, `Menu` and `Chart` use the native elements (`input`, `datalist`,
 `dialog`, `popover`, `svg` with a table for assistive technology), so they work without script, and the browser
 supplies the keyboard, the language and right-to-left layout. `Combobox` adds the `giz-combobox` element
-(`Web.comboboxScript()`, register it with `Web.enhancement`): the arrow keys move, Enter chooses, Escape closes, and an
+(`Web.comboboxScript()`, register it with `Server.enhancement`): the arrow keys move, Enter chooses, Escape closes, and an
 IME composition is left alone. `Web.uiStyle()` covers dark mode, `prefers-contrast`, `forced-colors`,
 `prefers-reduced-motion`, right-to-left and print.
 
@@ -1067,13 +1085,13 @@ Forbidden path segment
 A picture or a font is a file of the program: `import {bytes as heroBytes} from "./hero.jpg";`.
 `Web.Assets.picture` makes its variants once, at start: a WebP for each width you list that is
 no wider than the picture (a PNG when it is transparent). `Web.Assets.font` takes a WOFF2 face.
-`Web.media` serves them under their content's names, for a year.
+`Server.media` serves them under their content's names, for a year.
 Every page then preloads the fonts and links their faces, with `font-display: swap`.
 
 ```giz
 const hero = Web.Assets.picture(heroBytes, [480, 960, 1600])!;
 const inter = Web.Assets.font("Inter", "100 900", "normal", interBytes)!;
-const shell = Web.media(Web.shell("en", handlers, style), [hero], [inter]);
+const shell = Server.media(Server.shell("en", handlers, style), [hero], [inter]);
 // In a page (`import {Picture} from "gizapp"`): the browser takes the file that `sizes` and the screen need.
 <Picture picture={hero} alt="The dashboard" sizes="(min-width: 60rem) 50vw, 100vw" eager={true}/>
 ```
@@ -1083,19 +1101,19 @@ It loads when it nears the view; `eager` loads the first picture a person sees a
 
 ### Build static pages
 
-`Web.prerender(answer, paths, dir)` asks `answer` for each path with a `GET`, as a browser does,
+`Server.prerender(answer, paths, dir)` asks `answer` for each path with a `GET`, as a browser does,
 and writes the answers to `dir`. The same routes and the same HTML writer make the pages. Run it when you deploy:
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Web from "gizapp";
+import * as Server from "gizapp/server";
 
 /** The function that your server passes to `Http.serve`. */
 function handle(request: Http.Request): Http.Response { return Http.text(Http.STATUS_OK, "a page"); }
 
 function main(): void {
     sys.files()!.makeDirectories("public")!;
-    const written = Web.prerender(handle, ["/", "/about", "/blog/first", "/feed.xml"], sys.directory("public")!)!;
+    const written = Server.prerender(handle, ["/", "/about", "/blog/first", "/feed.xml"], sys.directory("public")!)!;
     console.log(`${written.length} files`);
 }
 ```
@@ -1166,60 +1184,60 @@ Sign in first
 :::status{of="gizapp"}
 :::
 
-A rule that holds for many routes is written once. `Web.before(routes, check)` runs `check` ahead of
+A rule that holds for many routes is written once. `Server.before(routes, check)` runs `check` ahead of
 the handler of each route in the table. `check` gets the context, the request and the parameters.
 It answers in the handler's place, or gives `Option.none()` to let the route run:
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
 import * as Http from "gizlang/http";
-import * as Web from "gizapp";
+import * as Server from "gizapp/server";
 
 type Site = { secret: bytes; };
 
-function page(path: string, text: string): Http.Route<Web.Handle<Site>> {
-    return Http.Route("GET", path, Web.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
+function page(path: string, text: string): Http.Route<Server.Handle<Site>> {
+    return Http.Route("GET", path, Server.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
         return Http.text(Http.STATUS_OK, text);
     }));
 }
 function signedIn(site: Site, request: Http.Request, p: Http.Params): Option<Http.Response> {
-    match (Web.principal(site.secret, request, sys.time())) {
+    match (Server.principal(site.secret, request, sys.time())) {
         Option.some(name) => { return Option.none(); }
         Option.none() => { return Option.some(Http.redirect(Http.STATUS_SEE_OTHER, "/login")); }
     }
 }
-export function routes(): Http.Router<Web.Handle<Site>> {
+export function routes(): Http.Router<Server.Handle<Site>> {
     let all = [page("/", "home"), page("/login", "sign in")];
-    for (const r of Web.before([page("/account", "account"), page("/settings", "settings")], signedIn)) { all.push(r); }
+    for (const r of Server.before([page("/account", "account"), page("/settings", "settings")], signedIn)) { all.push(r); }
     return Http.router(all)!;
 }
 ```
 
-A GET handler that throws a `Model.Rejection` with status 401 sends a browser to `/login` through `Web.respond`.
+A GET handler that throws a `Model.Rejection` with status 401 sends a browser to `/login` through `Server.respond`.
 A feature flag and a maintenance page are written the same way. For a rate limit see [Limit requests from one client](#limit-requests-from-one-client).
 
 ### Limit requests from one client
 
-`Web.limited(routes, limit, windowMs, proxies)` answers `429 Too Many Requests` with `Retry-After` to a client
+`Server.limited(routes, limit, windowMs, proxies)` answers `429 Too Many Requests` with `Retry-After` to a client
 that makes more than `limit` requests within `windowMs` milliseconds. Other clients are not affected:
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Web from "gizapp";
+import * as Server from "gizapp/server";
 
 type Site = { name: string; };
 
-function page(path: string, text: string): Http.Route<Web.Handle<Site>> {
-    return Http.Route("GET", path, Web.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
+function page(path: string, text: string): Http.Route<Server.Handle<Site>> {
+    return Http.Route("GET", path, Server.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
         return Http.text(Http.STATUS_OK, text);
     }));
 }
-export function routes(): Vec<Http.Route<Web.Handle<Site>>> {
-    return Web.limited([page("/", "home"), page("/search", "results")], 600, 60000, ["203.0.113.1"]);
+export function routes(): Vec<Http.Route<Server.Handle<Site>>> {
+    return Server.limited([page("/", "home"), page("/search", "results")], 600, 60000, ["203.0.113.1"]);
 }
 ```
 
-To limit a whole server, make a limiter once with `Web.limiter(limit, windowMs, proxies)` and call
+To limit a whole server, make a limiter once with `Server.limiter(limit, windowMs, proxies)` and call
 `limiter.admits(request)` at the start of the handler. It gives `Option.some(response)` for a client over its limit.
 The counts live in memory. To keep them over a restart, save `limiter.counted(wallMs, atLeast)` (the clients with at least `atLeast` requests in the window) and give them back with `limiter.restore(counts, wallMs)` at start. giz saves them every 15 s for the clients with at least 60 requests, in the `request_counts` table.
 
@@ -1347,7 +1365,7 @@ Hello over TLS. q=two words
 - The test used a self-signed certificate, thus `curl -k`. Use a certificate from a certificate
   authority on a public server.
 - The server speaks HTTP/1.1, and HTTP/2 when the browser asks for it in the TLS handshake (ALPN). With
-  `TLS_DOMAINS` set, `Web.listen` also serves HTTP/3 (QUIC, UDP on the same port number) to a browser that has seen the
+  `TLS_DOMAINS` set, `Server.listen` also serves HTTP/3 (QUIC, UDP on the same port number) to a browser that has seen the
   `alt-svc` header. A handler does not change. Several requests of a browser share one connection and do not wait for each other.
   `gizlang/acme` gets certificates from an ACME authority such as Let's Encrypt.
 ### Share requests among servers
@@ -1446,9 +1464,9 @@ is a value: method, pattern and a typed target. The router compiles all declarat
 and refuses ambiguity. Thus:
 
 - With `Http.Router<Endpoint>`, the compiler checks that `match (found.target)` handles each endpoint. With
-  `Web.route`, the target is the handler, and `Web.serve` calls it with the context of the app.
+  `Server.route`, the target is the handler, and `Server.serve` calls it with the context of the app.
 - Links come from the same declaration (`route.href(params)`), so a changed pattern changes each link.
-- One policy runs ahead of many routes (`Web.before`).
+- One policy runs ahead of many routes (`Server.before`).
 - 404, 405 with `Allow`, and `HEAD` come from the router, not from each handler.
 
 ### Actions are ordinary typed functions

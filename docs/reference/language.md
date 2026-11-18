@@ -1231,8 +1231,9 @@ TOML 1.0 on the JSON value model:
 ### `gizlang/constraints`
 
 What a field's annotations ask of its value. `@Min(n)` and `@Max(n)` bound a number, or a text's characters;
-`@MaxLength(n)` bounds a text; `@Pattern(re)` is a regular expression the whole text matches; `@Values("a,b")` lists
-the allowed texts. GizModel's record forms check them (`gizmodel` re-exports the annotations).
+`@MaxLength(n)` bounds a text; `@Pattern(re)` is a regular expression the whole text matches. A field typed as a union
+of string literals (`state: "open" | "paid";`) holds one of them: its description lists them (`values`), so forms
+show a select, stored rows are checked and a JSON schema says `enum`. A text may be empty; `@Required` (or `@Min(1)`) says it may not. GizModel's record forms check them (`gizmodel` re-exports the annotations).
 
 - `checkerOf<T>()` compiles T's description once into what its JSON may hold. `checker.check(value)` gives "" or the
   first fault, after its field's path: a field T lacks (`colour: no such field`) or a broken constraint
@@ -1942,7 +1943,7 @@ Routing:
   Unknown paths return 404.
 - `routes.href(declaration, params)` makes escaped URLs from the same registered
   declaration. It rejects missing or extra captures.
-- A pattern literal does not give `Params` compile-time types. A typed route does: `Web.path<P>(method, pattern)` takes the record P of its parameters (the pattern names must be its fields), `Web.typed(path, handler)` gives the handler a P, and `Web.link(path, p)` makes the URL from a P, so a misspelled parameter is a compile error.
+- A pattern literal does not give `Params` compile-time types. A typed route does: `Server.path<P>(method, pattern)` takes the record P of its parameters (the pattern names must be its fields), `Server.typed(path, handler)` gives the handler a P, and `Server.link(path, p)` makes the URL from a P, so a misspelled parameter is a compile error.
 
 Middleware is a generic function of the request and the next handler, nested from the
 outermost. `gzip(request, next)` is one example. Thus routes and layers stay ordinary typed calls.
