@@ -547,8 +547,8 @@ the turns in flight finish and the call returns the sum. `tests/sdk/system/proto
 A TCP balancer (HAProxy, AWS NLB, nginx `proxy_protocol on`) writes a PROXY header (version 1 or 2) first on each connection it
 forwards. `listener.proxyProtocol(true)`, set before the first accept, makes `Http` read it: the client address in the header becomes
 `stream.peer()` and `Http.PEER_HEADER`, once for the connection. A connection without a header is closed, and a header later in the
-connection is not HTTP. A LOCAL or UNKNOWN header (the balancer's health check) keeps the socket's peer. `Web.Serving.proxyProtocol`
-does this for `Web.listen`. Turn it on only for a port that nothing but a balancer can reach, since a client could write the header itself.
+connection is not HTTP. A LOCAL or UNKNOWN header (the balancer's health check) keeps the socket's peer. `Server.Serving.proxyProtocol`
+does this for `Server.listen`. Turn it on only for a port that nothing but a balancer can reach, since a client could write the header itself.
 `proxyHeader(bytes)` parses a header for a protocol of your own; the header must come whole in the first read (it is at most 536 bytes).
 
 ### One reactor for each core
@@ -579,7 +579,7 @@ function main(): void throws IoError {
 - Make the handler (and any connection to a database) inside `work`, for each thread. A `Ref` or a handle of one thread is not
   reachable from another one. State that every thread sees lives in a database.
 - A listener handed to the process (`sys.handed`) is index 0's, so it must be made with `listenShared`: the other threads join its port.
-- `Web.listen` does this with `Serving.threads` (default `Task.cores()`).
+- `Server.listen` does this with `Serving.threads` (default `Task.cores()`).
 
 ### Which servers are alive (`gizlang/mesh`)
 
@@ -1056,7 +1056,7 @@ is every address, port 0 any) with the certificate of the TLS credentials and it
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
-0). `Web.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
+0). `Server.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
 `alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
 handshake offers it. `tests/runtime/system/http3.giz` runs a client and a server of its own against each other.
 

@@ -65,7 +65,7 @@ A file has at most one `<script>`, before the markup. Its statements are:
 | --- | --- |
 | `import …`, `type …`, `export type …` | Module code. |
 | `prop name: Type;` | A prop of a component. `prop size: string = "m";` has a default (a literal or an expression of the file) that a caller may leave out, in any package: the prop is an optional field of `Props`, and the component fills the default. |
-| `let name = value;` | State (a string, `i64`, `f64` or `bool`). Route files only. `@url` after the value keeps it in the address (`?name=value`), `@local` in the browser, `@cookie` in a cookie; see §4. |
+| `let name = value;` | State: a string, `i64`, `f64` or `bool`, or with its type written (`let files: Vec<Pages.File> = [];`, a record, an `Option`) any type JSON carries. Route files only. `@url` after the value keeps it in the address (`?name=value`), `@local` in the browser, `@cookie` in a cookie; see §4. |
 | `const t = table<T>("order");` | A table of the page: `T` is a `@Model.Table` type, the string is its `ORDER BY`. Route files only. In TypeScript files, `table(Todo, "order")` uses the schema value. In `.giz` files (such as API endpoints), `table` is not a keyword; use `props.context.table<T>("order")` or `Table.table<T>(props.context, "order")`. |
 | `const d = expr;` | Derived when `expr` uses a name of the page (it is computed again in each render), else a module constant. |
 | `function f(…) { … }` | A function. One that assigns state or writes a table is an *action*: see §4. |
@@ -142,10 +142,15 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
   passes `form`, `name` and `value`, and the component puts `data-b` on its control when `form` is set. `onclick` on a
   component (`ChatStop`) passes the `form`, `name` and `value` of its button the same way.
 - State travels in the hidden form `#_g` (`_s.name`), so a server keeps no session.
-- `<input type="file" value={files} multiple>` over a string state sends the chosen files at once; files dropped on its
-  form (or on an element with `data-drop="_g"`) or pasted into it go there too. The app keeps each file in its folder
-  (`/files/…`) and adds it to the state as JSON; `Pages.files(files)` reads the list (name, type, size, url). Set the state
-  to `""` to clear it.
+- A state of another type than a string, a number or a flag travels as its JSON: `let compare: Pair = { a: "", b: "" };`.
+  A control binds only a state of text, a number or a flag; a file input binds a list of files.
+- `<input type="file" value={files} multiple>` over a state `let files: Vec<Pages.File> = [];` sends the chosen files at
+  once; files dropped on its form (or on an element with `data-drop="_g"`) or pasted into it go there too. The app keeps
+  each file in its folder (`/files/…`) and adds it to the list (name, type, size, url). Set the state to `[]` to clear it.
+- A link is written from a typed record: `href={Pages.href("/", { chat: c.id })}` (a field that is none is left out), and
+  a page or a view reads a record from its address with `Pages.queried<T>(query, initial)`.
+- A component keeps no state or event; it calls the app's actions with `<Act action={…}>` forms (a row's rename, move
+  or delete in a popover).
 - `let q = "" @url;` is state that the address holds: `/?q=x` shows the page with `q` set, and a change of `q` is a step of the browser history.
   Typing into a search or text field of such a state replaces the current entry instead: Back leaves the search, not each letter.
   A state at its initial value is not in the address. `let tab = "a" @local;` is state the browser keeps for the next visit (`localStorage`, by

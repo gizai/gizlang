@@ -6,7 +6,7 @@
 // open http://127.0.0.1:8080. `giz init --template visits` copies it. Next: examples/app/http/main.giz
 import { serve, text, type Request } from "gizlang/http";
 import { open } from "gizlang/sql";
-import { bind } from "gizapp";
+import {bind} from "gizapp/server";
 
 sys.makeDirectories("data");
 const db = open(process.env.DATABASE_URL ?? "data/visits.db");

@@ -35,8 +35,8 @@ export type Order = {
     id: i64;
     @Model.References("customers", "id", "restrict") @Model.Index("customer")
     customer: i64;
-    @Model.Values("open,paid,void") @Model.Label("State")
-    state: string;
+    @Model.Label("State")
+    state: "open" | "paid" | "void";
     @Model.Min(0)
     amount: Dec;
     note: Option<string>;
@@ -133,7 +133,7 @@ Al
 - `Model.redirecting(name, doc, hosts, run)` is an action that sends the person to an address, as a checkout sends them to
   the payment provider: a path of this site, or an `https://` address on one of HOSTS, and no other. A form without
   script gets a 303, the page kernel opens it, and an agent reads `{"redirect": …}`.
-- `Model.handlers(actions())` gives the form and tool descriptions of the registry for `Web.shell`.
+- `Model.handlers(actions())` gives the form and tool descriptions of the registry for `Server.shell`.
 - `Model.dispatch(actions(), session, id, bare, fields)` runs one action with the fields of a form or a JSON body, and
   answers with an `Outcome`. A name that is not in the registry gives `Outcome.unknown`.
 - Build the registry inside a task that uses it: an action closure cannot be captured by `Task.thread`.
@@ -210,7 +210,8 @@ A `Db` from `Data.open` is trusted code; give pages and tools a scoped one, from
 
 A field may be a record of its own or a list. A nested record is stored as columns prefixed by the field's name
 (`ship: Address` makes `ship_street` and `ship_zip`, and `("to")` on `ship` changes the prefix to `to_`),
-at any depth; its fields keep their annotations. A `Vec<string>` or `Vec<i64>` is one JSON text column. A
+at any depth; its fields keep their annotations. A `Vec<string>` or `Vec<i64>` is one JSON text column: a form shows
+it as a text area of one item a line, a GHTML control bound to it does the same, and a query's `update` sets it. A
 recursive record, an optional record and a list of records are refused with the field's name.
 
 ## Show the data
