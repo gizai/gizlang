@@ -189,7 +189,8 @@ flag to `Graph.packet(resources, measureGPU)`. Query sets, resolve buffers and m
 owner and budget as rendering. The surface reads their results before another measured frame. Readback affects
 frame pacing, so this mode is for pass timings rather than an uninstrumented FPS claim. Device durations appear
 as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented. A disconnected surface emits
-`surface-profile` with the finished bytes. The frame event reports `elapsedMs`, declared live GPU bytes and any
+`surface-profile` with the finished bytes. The frame event reports `elapsedMs`, `waitMs` (the part of it spent waiting for
+the device's answers: the validation of the frame's commands and a timing readback), declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
 [Collect](../examples/games/collect), [Nebula Drift](../examples/games/nebula), [Skyshard](../examples/games/skyshard) and
