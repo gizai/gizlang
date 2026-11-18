@@ -21,6 +21,7 @@
             await new Promise((resolve, reject) => {
               const link = D.createElement("link");
               link.rel = "stylesheet";
+              link.dataset.element = tag;
               link.href = entry.style;
               link.onload = resolve;
               link.onerror = () => {

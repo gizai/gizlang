@@ -278,7 +278,7 @@ const host = {
   copy: (n, done) => navigator.clipboard.writeText(at(n).innerText).then(() => done(), () => 0),
   confirm: (q) => confirm(q),
   sheets: (hrefs) => {
-    const old = [...D.querySelectorAll("link[rel=stylesheet]")];
+    const old = [...D.querySelectorAll("link[rel=stylesheet]:not([data-element])")];
     Promise.all(
       hrefs.filter((h) => !old.some((l) => l.getAttribute("href") == h)).map((h) =>
         new Promise((r) => {
