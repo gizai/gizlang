@@ -370,7 +370,7 @@ class GizTerminal extends HTMLElement {
     if (this.active && !items.some((i) => i.id === this.active)) items.push({ id: this.active, title: "Terminal", state: this.panes.get(this.active)?.state || "connecting", unread: false, active: true });
     this.tabs.render(items);
     const cur = items.find((i) => i.active);
-    this.chip.replaceChildren(h("span.gt-dot", { dataset: { state: cur?.state || "idle" } }), h("span.gt-title", { text: cur?.title || "Terminal" }), items.length > 1 ? h("span.gt-n", { text: String(items.length) }) : null, icon("down"));
+    this.chip.replaceChildren(h("span.gt-dot", { dataset: { state: cur?.state || "idle" } }), h("span.gt-title", { text: cur?.title || "Terminal" }), ...(items.length > 1 ? [h("span.gt-n", { text: String(items.length) })] : []), icon("down"));
     this.chip.dataset.unread = items.some((i) => i.unread) ? "1" : "0";
     const s = this.pane(this.active)?.state || "connecting";
     this.root.dataset.s = this.dataset.s = s;
@@ -383,7 +383,7 @@ class GizTerminal extends HTMLElement {
     else if (p && p.state === "closed") { text = p.note || "Disconnected."; action = ["Reconnect", () => p.reconnect()]; } else if (p && p.state === "connecting" && p.failures) text = "Reconnecting…";
     else if (this.controlState === "unavailable") text = "";
     this.status.hidden = !text;
-    this.status.replaceChildren(...(text ? [h("span", { text }), action ? h("button", { type: "button", text: action[0], onclick: action[1] }) : null] : []));
+    this.status.replaceChildren(...(text ? [h("span", { text }), ...(action ? [h("button", { type: "button", text: action[0], onclick: action[1] })] : [])] : []));
     this.root.dataset.s = this.dataset.s = p ? p.state : "connecting";
   }
 
