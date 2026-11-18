@@ -223,6 +223,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_ISOLATE_CODE` | Folder under the working directory where the spawner wrote the child's loadable units; the child clears it once it is confined. | program |
 | `GIZLANG_LIVE_JIT` | The engine that giz run, giz live and giz test chose (--engine), for the processes they start: 1 for jit, each generation loaded into the live host's memory by LLVM with no link; 0 for native. | run, live, test |
 | `GIZLANG_LIVE_UNITS` | Set by giz live: the units that a live host already has. | live |
+| `GIZLANG_COMPILER_SECONDS` | The longest time of one compiler request in seconds, 1800 when unset; past it the compiler answers the request as failed and ends. | build |
 | `GIZLANG_NEEDS_GROUP` | Set by a split test run to the needs sets that its part runs, separated by semicolons; unset, every test runs. | test |
 | `GIZLANG_PROFILE_PARENT` | The span of the process that started this one, which a profiled process sets for its children so their records join its span. | program |
 | `GIZLANG_RECORD` | Set by giz run --record LOG, so that the program writes each I/O result and task wake-up, in order, to that file. | run |

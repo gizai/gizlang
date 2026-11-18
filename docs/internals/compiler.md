@@ -666,7 +666,8 @@ its leaf completes. The CLI links that output into one browser script (a folder'
 `gizlang --serve` is one process that keeps the checked program between requests. It reads lines on stdin.
 `gizlang --serve-socket PATH PID` returns once it listens on the Unix socket PATH; a process of its own session then takes
 connections there, one after the other, with the same requests, until the process PID ends. A fast `live` host uses one
-(below).
+(below). A request there has 1800 seconds (`GIZLANG_COMPILER_SECONDS` sets another time): past them the server answers
+it as failed and ends, so a compiler defect that never ends does not hold a build slot.
 
 | Request | Meaning |
 | --- | --- |
