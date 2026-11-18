@@ -84,7 +84,8 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
+| `GIZLANG_MODELS` | Folder of model files (gizlang/hub); unset, it is models in the user's data folder ($XDG_DATA_HOME/gizlang or ~/.local/share/gizlang). Model files are data, so the cache's prune and size budget never count them. | run |
+| `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
 | `GIZLANG_REFUSE_CALLS` | NAME[:ERRNO],...: the kernel refuses each named system call of the program and its children with ERRNO (12 when not given), so a test walks a refusal that otherwise comes only under load (io_uring_setup:24). Names: io_uring_setup, clone3, clone, openat, socket, connect, accept4, mmap, epoll_create1, eventfd2, pipe2, memfd_create, fsync, fdatasync, ftruncate, fallocate, or a call's number. Linux on x86-64 and AArch64; elsewhere, and for an unknown name, the program ends with status 71. | program |

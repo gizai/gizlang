@@ -1635,7 +1635,7 @@ it runs:
 ### `gizlang/hub`
 
 - `hub(path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder()` is the shared
-  folder `$GIZLANG_CACHE/huggingface`.
+  folder (`$GIZLANG_MODELS`, else `~/.local/share/gizlang/models`).
 - `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
   from huggingface.co (with `$HF_TOKEN`). A download of more than 10 MB is a work of `gizlang/progress`,
   and one that stops keeps its part (`FILE.part`): the next download asks only for the rest.
