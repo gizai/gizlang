@@ -157,6 +157,14 @@ hardware transactions. LLM codebook tuning on AMD gfx11 compares warmed graph re
 individual launches, so warm and save tuning before collecting kernel times.
 Block drafting records input preparation, device execution with readback, and host candidate selection as separate
 `llm block` spans. The LLM speed benchmark marks loading, warmup, prefill, rest and each decode batch as phases.
+The `needle` benchmark separates load, prepare, warmup, prefill and decode. With short peers it marks the interval
+before the needle's first token `mixed`. Use `profile resource SESSION gpu --phase prefill` (or `mixed`) for graph
+times by LLM step shape. The recording keeps the same name for lookup and for profiling. On Ada, `flash-ada` in a
+graph name marks eligibility for long-history Flash. In a kernel profile, `llm flash copy` identifies the staged KV4 loader. Use
+`prefill FOLDER ROWS STEPS AFTER` separately for kernel timings after a fixed history, with `--phase kernels`.
+`profile query SESSION --kind counter --where 'name=llm context tokens'` shows
+the longest sequence in each GPU step, including incoming rows, even when a graph is replayed. This is a sequence
+length, not the number of keys that a windowed layer reads.
 LLM GEMV and GEMM launches declare useful operations and minimum input/output bytes. Their `rates` show useful
 TOP/s and minimum GB/s, not measured DRAM bandwidth: caches, tiled rereads and split sums change physical traffic.
 Graph recordings keep the sum of their launches' declared work. Replay rates use two timing events for a whole
