@@ -254,4 +254,4 @@ export function main(): i64 {
 - `tui.giz` lays pages out on the terminal cell grid (`@media (grid)`) and sends only changed cells.
 - `window.giz` renders each view in its own process. `Host` holds views in layers; `Hooks` adds tabs and commands.
 
-GizDesk (`giz desk --terminal`), GizBrowser (`browser-app/`) and `giz ai` use these front ends.
+GizDesk (`giz desk --terminal`), GizBrowser (`browser/app/`) and `giz ai` use these front ends.
