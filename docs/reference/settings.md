@@ -233,7 +233,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_SCRIPT` | Set by the VM for a Node child process: the script that a fork runs. | program |
 | `GIZLANG_SLOT` | The build slot this run holds, such as local-0; the toolchain sets it for its child commands, so they take no second slot. |  |
 | `GIZLANG_SOURCE` | Source file that giz run or giz test built the program from, so a fault names its lines; the program removes it at start. | run, test |
-| `GIZLANG_SYNCED` | Set to 1 once bin/gizlang has synced the paired checkouts for this run, so a nested command does not sync again. | build, run, test |
 | `GIZLANG_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `GIZLANG_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
 | `GIZLANG_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
