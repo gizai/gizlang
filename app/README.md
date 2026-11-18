@@ -107,7 +107,7 @@ and `restore(input: bytes): bytes`, and may export `cues(input: bytes): bytes`: 
 of names and URLs; `gizapp/play`'s WAV files). Initialization receives dimensions, format, features and device limits. A frame
 receives monotonic time, dimensions and a batch of input events and current keys/gamepads. Render results use the
 single binary packet from `gizlang/render`; state results contain application-owned bytes. The current compiler
-target is wasm64. The surface does not claim WASM32 compatibility or support on browsers without memory64.
+target is wasm64, and the build lowers the linked module to a 32-bit memory (`tools/cli/wasm32.giz`), so it runs in every browser, Safari included; a program whose memory needs more than 4 GiB does not build for the web.
 
 `call(name, input)` returns owned result bytes at an operation boundary. `render(name, input)` submits a render result
 through the same manager. `replace(url)` stages new declarations in that manager, transfers the CPU snapshot and
@@ -125,9 +125,11 @@ unimplemented and is refused. `gizlang/image` builds bounded mip chains in premu
 Pass writes declare complete output content; partial updates must load existing initialized content. A compute
 buffer may be both read and written, with its earlier contents initialized. Texture feedback in a pass is refused.
 
-`Atlas.text` uses the existing OpenType shaper and glyph coverage cache, then packs those masks for the ordinary quad
-pipeline. It does not decode or shape fonts again. `Batch2D.update` invalidates changed atlas pixels through the
-resource owner so the next packet uploads them. SDF/MSDF generation is not implemented by this coverage atlas.
+`Atlas.text` uses the existing OpenType shaper and glyph coverage cache. It packs each glyph as a signed distance field of
+one reference size (64 pixels, 4 pixels of spread), and its quads draw at the requested size with `sdf` 1: the fragment
+shader smooths the edge one screen pixel wide, so text stays sharp at any scale. The quads need a linear sampler
+(`Batch2D` with `nearest` false). It does not decode or shape fonts again. `Batch2D.update` invalidates changed atlas
+pixels through the resource owner so the next packet uploads them. MSDF is not implemented.
 
 `Resources.transaction` rolls declaration edits back on a failure without reusing an abandoned handle's identity.
 `Graph.transaction` also rolls back uploads and passes. Publication and device recovery cannot occur within these
@@ -172,7 +174,9 @@ at construction. Its generators make unit geometry: `box`, `sphere`, `plane`, `c
 height and slope, with no seams between materials. `simplify` collapses edges by their quadric error toward a triangle
 count for a far level of detail, with open edges and UV seams held.
 `gizlang/draw.Canvas2D` draws one frame's 2D sprites and glowing dot-matrix text in logical units, letterboxed, with
-a camera shake; `picture`, `inside`, `glow`, `disc` and `ring` draw atlas images in code.
+a camera shake. Its `camera` and per-layer `parallax` (1 moves with the world, 0 stays fixed) place sprites and `tiles`.
+Its `pointLight`, `wall` and `box` make point lights with hard shadows, which a `Lights2D` pass of the render graph
+multiplies over the scene drawn before it. `picture`, `inside`, `glow`, `disc` and `ring` draw atlas images in code.
 
 `Profiler.ghtml` supplies shared capture controls for games, CAD views and model viewers. It selects the surface in
 the same `main`, or a surface ID through its `target` prop. `startProfile({gpu:false,maximum:16777216})` begins a
