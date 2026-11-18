@@ -187,8 +187,8 @@ as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented
 `surface-profile` with the finished bytes. The frame event reports `elapsedMs`, declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
-[Collect](../examples/apps/collect), [Nebula Drift](../examples/apps/nebula), [Skyshard](../examples/apps/skyshard) and
-[Emberwood](../examples/apps/emberwood) use this host with a game World. [Model viewer](../examples/apps/viewer)
+[Collect](../examples/games/collect), [Nebula Drift](../examples/games/nebula), [Skyshard](../examples/games/skyshard) and
+[Emberwood](../examples/games/emberwood) use this host with a game World. [Model viewer](../examples/apps/viewer)
 uses it without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
 
 ## Offline apps
