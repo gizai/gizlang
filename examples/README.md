@@ -36,6 +36,7 @@ builds with no warning. Run the commands from the root of a checkout.
 | Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
 | A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
 | The complete reference app | [apps/atlas](apps/atlas) | `giz examples/apps/atlas/main.giz` | Grid, admin, chart, tools, sign-in, per-deal grants, an Action form, a dynamic route, a Markdown page |
+| Games | [games](games) | `giz examples/games/emberwood/main.giz` | `gizgame`: one builder of components, flow, timers, motion and particles; `Play` draws it. Collect (2D/3D with an editor), Nebula Drift (2D), Skyshard and Emberwood (3D), Outpost and Hollowmere (networked) |
 
 
 ## The command line on these recipes
