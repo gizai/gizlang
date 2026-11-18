@@ -220,6 +220,8 @@ void gizlang_system_argument(int32_t *status, Gizlang_Context *context, int64_t 
 int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)status; (void)context; (void)system; return gizlang_entry_clock();
 }
+/* Task.now: the same clock (the host's), in milliseconds. A game's loading screen moves by it. */
+int32_t gizlang_task_now(Gizlang_Context *context, int64_t *milliseconds) { (void)context; *milliseconds = gizlang_entry_clock(); return 0; }
 /* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
 uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)context; (void)system; uint64_t bits = 0;

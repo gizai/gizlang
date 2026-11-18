@@ -44,7 +44,7 @@ void gizlang_entry_quit(int64_t code) { gizlang_host_quit((int32_t)code); }
 /* A module is handed no environment. */
 int64_t gizlang_entry_environment(int64_t index) { (void)index; return 0; }
 
-/* Host calls: the entry module's `export function NAME(input: bytes): bytes`
+/* Host calls: the entry module's `export function NAME(input: bytes): bytes` and `@Export("NAME")` ones
  * (compiler/entry.giz emitExports). The host writes the input into a buffer
  * from gizlang_input, which the call takes, and reads the result at
  * gizlang_output until the next call frees it. */
@@ -72,6 +72,18 @@ __attribute__((export_name("gizlang_call"))) int32_t gizlang_call(uint64_t name,
     int32_t status = gizlang_bare_open();
     if (status) return status;
     release(&output);
+    /* The nameless entry first, once: it makes the entry module's exported values (compiler/parser.giz hostStart). */
+    static int started;
+    for (int64_t i = 0; !started && &gizlang_export_count && i < gizlang_export_count; i++) {
+        if (gizlang_exports[i].length) continue;
+        Gizlang_OwnedSlice made = { 0, 0 };
+        gizlang_bare_running = &gizlang_bare_context;
+        gizlang_exports[i].run(&status, &gizlang_bare_context, 0, 0, &made);
+        gizlang_bare_running = 0;
+        release(&made);
+        if (status) { Gizlang_OwnedSlice taken = { input, (int64_t)length }; release(&taken); return status; }
+    }
+    started = 1;
     const Gizlang_ExportEntry *found = 0;
     for (int64_t i = 0; &gizlang_export_count && i < gizlang_export_count; i++)
         if ((uint64_t)gizlang_exports[i].length == name_length && !memcmp(gizlang_exports[i].name, (const void *)(uintptr_t)name, name_length)) found = &gizlang_exports[i];

@@ -87,13 +87,13 @@ events from 0 to 1, as a page sends them; F5 saves the snapshot in the applicati
 `giz run` and `giz build` put wgpu-native beside the program (`tools/cli/libraries.giz`, pinned by SHA-256 for Linux,
 macOS and Windows on x86-64 and ARM64). A window needs a backend of `gizlang/window` (Wayland, X11, Win32, AppKit);
 without one the program says so and ends. Sounds play where `gizlang/audio` has an output (Linux, Windows, macOS);
-elsewhere the game is silent. A game's program runs through `host(game)`: its title, app name, port, theme color,
-surface label, help text, the text of its assets lock (`import {text as lock} from "./assets.lock"`, so the game runs
-from any folder), sounds and exports. It plays in a window, or with `--web` (on its port, or `--port N`) serves the one game page (`gizapp/surface`
+elsewhere the game is silent. A game's program is one line, `host(play, site)`: the Play gives the title, the help
+text and the sounds its Game declares; the site gives the app name, the port, the theme color, the text of its assets
+lock (`import {text as lock} from "./assets.lock"`, so the game runs from any folder) and a `room`. It plays in a window, or with `--web` (on its port, or `--port N`) serves the one game page (`gizapp/surface`
 `serve`, `app/components/Game.ghtml`: Save, Load, Full screen and Mute over the surface) with `build/APP.wasm`, offline
 after the first visit. With `--shot PNG` it draws one picture with no window (`gizlang/webgpu` `offscreen`, `picture`)
 after `--frames N` frames 1/60 s apart with `--keys` held: the same picture each time, which an agent or a test looks
-at. Nebula, Skyshard and Emberwood are each one `host` call and a `giz init --template` project.
+at. Each game of `examples/games` is one `game.giz` whose `main` is that line, and a `giz init --template` project.
 
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
