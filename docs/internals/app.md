@@ -170,7 +170,8 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
 - **Saves.** The page's Save and Load, and the window's F5 and F9, keep snapshots in the `saves/` folder of the game:
   `saves/NAME.sim` and its picture `NAME.png`. The page reaches them with GET and PUT on `/saves/NAME.sim` of its
   server. A page opened at `?load=NAME` starts from that save. The Desk's launcher lists the saves of each game.
-- **Multiplayer.** A game with a `room` (`Game.room`) serves it with its page: each player opens a WebSocket at
+- **Multiplayer.** A game with a `room` (`Game.room`, the game's `gizgame` `Net.Seats`; `Net.seatsOf` makes them of
+  a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
   `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
   for a guest. The room runs on a thread of its own at its own tick, made there from a plain function, and the
   sockets of every serving thread reach it through its inbox (`gizapp/netplay` `hub`). The page's surface
