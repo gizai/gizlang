@@ -192,6 +192,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZLANG_OUTPUT_LOCK` | Set by bin/gizlang while it holds the lock of one build output, so the build it starts does not wait for that lock again. | build |
 | `GIZLANG_BENCH_BUILD` | Commit of the build that a benchmark run measures, set by giz bench for its suite programs. | bench |
 | `GIZLANG_BENCH_LINES` | File where a benchmark measure writes its lines for bench record to merge, set by giz bench for a local record. | bench |
 | `GIZLANG_BENCH_RECORD` | Folder where bench record writes published results, set by giz bench for a record only; empty means record refuses to run. | bench |
