@@ -75,6 +75,8 @@ a separate whole-source check. Cached programs execute without taking a compilat
 Live builders prepare the SDK interface; the execution host owns its native SDK archive. A JIT program uses its
 prepared builder rather than constructing a second one. Explicit engine selection is applied during program
 preparation, after native C/C++ capability is known.
+A deployment generation links the library objects that source tests already build and calls the SDK in its host.
+It ships as one shared object and has no dependency on the builder's library cache.
 Cold library construction requests one checked package and receives its interfaces and IR in one framed bundle.
 Type-only checks request interfaces alone. The bundled outputs match the individual compiler commands byte for byte.
 
