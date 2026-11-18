@@ -188,7 +188,7 @@ export type Share = { deal: string; email: string; role: string; };
 export function share(): Model.Action<Pages.Context, Share, Share> {
     return Model.action<Pages.Context, Share, Share>(
     "share_deal", "Share one deal with a person of this app as a viewer or an editor.", (
-        context: Pages.Context, input: Share
+        context, input
     ): Share throws Model.Rejection => {
         const s = context.scoped;
         if (s === undefined) { throw Model.unauthenticated(); }
@@ -225,6 +225,8 @@ export function share(): Model.Action<Pages.Context, Share, Share> {
 import * as Path from "gizlang/path";
 import * as Local from "gizdb/app";
 import {Pages} from "gizapp";
+import * as Host from "gizapp/host";
+import * as Tui from "gizapp/tui";
 import {site} from "./pages/.routes";
 import {Deal} from "./model.ts";
 import {share} from "./share.giz";
@@ -237,8 +239,8 @@ export function atlas(folder: string, password: string, secret: string): Pages.A
     if (password === "") { return app; }
     const owner = app.account("owner@example.com", "Owner", password);
     const origin = sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080";
-    return app.signIn(Pages.People("Atlas", origin, true, utf8(secret), owner, (served: Pages.Served): Pages.Mailing => {
-        return { send: (to: string, link: string): bool => { return false; } };
+    return app.signIn(Pages.People("Atlas", origin, true, utf8(secret), owner, (served): Pages.Mailing => {
+        return { send: (to, link): bool => { return false; } };
     }));
 }
 export function main(): i64 {
@@ -247,8 +249,9 @@ export function main(): i64 {
     const folder = source === "" ? "data" : `${Path.dirname(source)}/data`;
     const password = sys.environment("APP_PASSWORD") ?? "";
     const app = atlas(folder, password, sys.environment("APP_SESSION_SECRET") ?? "")!;
-    // The grid's Chart view draws with giz-chart when app/components/dist is built beside this checkout.
-    return app.components(["chart"])!.listen(8080);
+    // The grid's Chart view draws with giz-chart when app/components/dist is built beside this checkout. It serves on
+    // --port N (8080 by default), or with --terminal on the terminal's whole screen.
+    return Host.serve(app.components(["chart"])!, "atlas", 8080, (at: Host.Site): i64 => Tui.show(at));
 }
 ```
 
