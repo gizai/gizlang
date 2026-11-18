@@ -54,8 +54,8 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `app` | `app/` | GizApp (`gizapp`): typed pages, actions and live views, served on the web or run on a terminal or in a window. No product code. | @gizai/apps | `model`, `game`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `app/main.giz`, `app/pages.giz`, `app/protocol.giz`, `app/client/kernel.giz`, `app/client/page.giz`, `app/table.giz`, `app/jobs.giz`, `app/presence.giz`, `app/outbox.giz`, `app/files.giz`, `app/region.giz`, `app/chatui.giz`, `app/visual.giz`, `app/view.giz`, `app/auth/main.giz`, `app/surface.giz`, `app/netplay.giz`, `app/section.giz`, `app/components/Surface.ghtml`, `app/components/Game.ghtml`, `app/components/Inspector.ghtml`, `app/components/Profiler.ghtml` |
 | `game` | `game/` | Games: archetype and field-column storage, entity identity, fixed steps, systems, scenes, editor transactions, the Game and its view | @gizai/apps | `sdk-format`, `sdk` | `game/*.giz` |
 | `app-host` | `app/host.giz`, `app/tui.giz`, `app/window.giz`, `app/play.giz` | GizApp's terminal and window front ends on its application host and GizBrowser, and surface programs in a window. An internal build unit of gizapp. | @gizai/apps | `browser`, `app`, `game`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `app/host.giz`, `app/tui.giz`, `app/window.giz`, `app/play.giz` |
-| `browser` | `browser/` | GizBrowser (`gizbrowser`): the browser engine. HTML, CSS, style, layout and paint to pixels, with no operating system call of its own | @gizai/browser | `vm`, `app`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `browser/*.giz` |
-| `browser-app` | `browser-app/` | GizBrowser, the desktop web browser: a window of tabs on the engine (gizapp/window), its own pages a GizApp app | @gizai/apps | `app-host`, `app`, `browser`, `db`, `model`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | none |
+| `browser` | `browser/` | GizBrowser (`gizbrowser`): the browser engine. HTML, CSS, style, layout and paint to pixels, with no operating system call of its own | @gizai/browser; `browser/app/`: @gizai/apps | `vm`, `app`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `browser/*.giz` |
+| `browser-app` | `browser/app/` | GizBrowser, the desktop web browser: a window of tabs on the engine (gizapp/window), its own pages a GizApp app | @gizai/apps | `app-host`, `app`, `browser`, `db`, `model`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | none |
 | `desk` | `desk/` | GizDesk (`gizdesk`): the open-source agent workspace, durable runs, actions, connections and standalone app | @gizai/desk | `app-host`, `app`, `db`, `model`, `fs`, `ai`, `ai-llm`, `ai-core`, `hw`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `desk/model.giz`, `desk/recall.giz`, `desk/studio.giz`, `desk/actions.giz`, `desk/agent.giz`, `desk/execution.giz`, `desk/media.giz`, `desk/runs.giz`, `desk/triggers.giz`, `desk/site.giz`, `desk/ml.giz`, `desk/character.giz`, `desk/data.giz`, `desk/computers.giz`, `desk/remote.giz`, `desk/notices.giz`, `desk/push.giz`, `desk/pages/computers.ghtml`, `desk/drive/*.giz`, `desk/drive/view.ghtml`, `desk/components/*.ghtml` |
 | `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @gizai/maintainers | every package | `tests/db/stored.giz`, `tests/app/pages/.routes`, `tests/app/i18n/pages/.routes` |
 | `bench` | `bench/` | Benchmarks against other languages and systems | @gizai/maintainers | every package | none |
@@ -136,7 +136,7 @@ Each path prefix in the repository is stewarded by the team listed in `structure
 | `app/` | @gizai/apps |
 | `game/` | @gizai/apps |
 | `browser/` | @gizai/browser |
-| `browser-app/` | @gizai/apps |
+| `browser/app/` | @gizai/apps |
 | `desk/` | @gizai/desk |
 | `docs/` | @gizai/docs |
 | `structure/` | @gizai/maintainers |
