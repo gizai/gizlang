@@ -93,7 +93,7 @@ private. The web maintainers own this section. The database maintainers own the 
 | Import | Contents | Owner |
 | --- | --- | --- |
 | `gizapp` | The web framework: every export of [Exports of `gizapp`](#exports-of-gizapp) | web |
-| `gizapp/server` | The server under an app: [Exports of `gizapp/server`](#exports-of-gizappserver) | web |
+| `gizapp/server` | The server under an app: [Exports of `gizapp/server`](#exports-of-gizapp-server) | web |
 | `gizapp/state` | How the code ghtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
 | `gizlang/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `gizlang/http`](#exports-of-gizlang-http) | language (transport), web (policy) |
 | `gizlang/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
