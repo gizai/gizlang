@@ -165,6 +165,11 @@ owner.
   with a `Tokens` component when `fresh` is set; the app never shows it again.
 - `Auth.tokensOf(db, person)` lists the tokens. A row names its token by `digest`, and
   `Auth.revokeApiToken(db, person, digest, now)` revokes one.
+- `Auth.keysOf(db, person, now)` lists the keys that the person made and that work now. It leaves out the tokens
+  that a client holds for the person.
+- An app that has keys of its own form (its own prefix, or keys moved from another service) keeps them in the same
+  table. `Auth.keepApiToken(db, person, name, digest, hint, expires, now)` stores one by a digest that the app
+  computes, and `Auth.apiTokenBy(db, digest, now)` reads it while it works.
 
 ## Passkeys
 
