@@ -783,7 +783,7 @@ written roots as the ambient names: `Math.PI`, `console.log`, `String(x)`, `JSON
 | `f32Bits(x)`, `f32FromBits(u)` | `x` rounded to `f32` (as an `f32` field stores it), as its 32 bits in a `u64`, and back. R003 if `u` has more than 32 bits. |
 | `trailingZeros(u)`, `leadingZeros(u)`, `countOnes(u)` | The bit counts of a `u64`, as `i64`. 0 has 64 zeros. |
 | `===`, `<`, ... on strings and bytes | Bytewise comparison. For strings, this is code point order. |
-| `string(x)` | Valid UTF-8 bytes as a string (R003 otherwise), or a number or bool as text. An `f64` gives the text of JavaScript `String(x)`: the shortest digits that read back exactly (`0.1`, `1e+21`, `1e-7`, `NaN`, `Infinity`). |
+| `string(x)` | Bytes as a string, or a number or bool as text. Bytes that are not UTF-8 never fault: each ill-formed part becomes U+FFFD, as a `TextDecoder` gives it; a reader that must refuse them asks `bytes.isUtf8` first. An `f64` gives the text of JavaScript `String(x)`: the shortest digits that read back exactly (`0.1`, `1e+21`, `1e-7`, `NaN`, `Infinity`). |
 | `console.log(text)` | Writes `text` and a newline to the console. The effect is `console`. |
 | `console.error(text)` | As `console.log`, on standard error. `console.warn` writes there too. |
 
@@ -1896,7 +1896,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   data, fragments joined, at most `MOST_MESSAGE` bytes) and answers ping; `send`, `sendBytes`,
   `ping` and `close(code, reason)` write. A frame that breaks the protocol closes with 1002, bad
   UTF-8 text with 1007, a message too large with 1009. GizApp refuses a cross-site opening.
-- `bytes.isUtf8(start, end)` tells whether `string()` of a range will succeed.
+- `bytes.isUtf8(start, end)` tells whether a range is valid UTF-8, so `string()` of it changes nothing.
 - `httpDate` writes an HTTP date. `parseHttpDate(value, nowMs)` reads it, including obsolete forms.
 
 #### HTTP protocol policy
