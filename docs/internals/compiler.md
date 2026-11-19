@@ -843,7 +843,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | --- | --- | --- |
 | `units/KEY-sdk.ll` | the IR of one SDK module (`sdkModuleIRs`) | the compiler binary, the SDK manifest, the module and its SDK closure |
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
-| `units/KEY-O2-TARGET.o` | one ThinLTO part of a large module (`partObjects`) | the part bytes, the flags, the backend and the target |
+| `units/KEY-O2-TARGET.o` | one optimized object or ThinLTO part (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
 | `thinlto/` | the code that lld made from ThinLTO parts | the LLVM key of each module and its imports |
@@ -857,10 +857,9 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
   Thus a release that starts in a clean folder uses the objects of the last build.
 - **Large modules compile in units.** IR larger than 1 MB is cut at the compiler's unit marks (`partObjects`,
-  tools/cli/split.giz). Each unit is compiled at `-O2` with `-flto=thin` and kept in `units/` by its bytes. The linker
-  optimizes across the units with ThinLTO and keeps its output in `thinlto/`. One SDK module is up to 21 MB of IR: one
-  clang took 36 s for it on 16 cores (221 s on a loaded host), and the units take 14 s. An edit keeps every other unit
-  byte-identical, so it compiles only the units that changed.
+  tools/cli/split.giz). Release parts are grouped by source module, compiled at `-O2` and kept in `units/` by their
+  bytes. An edit recompiles only the parts whose IR changed. Linux release builds can opt into final-link
+  optimization with `GIZLANG_THINLTO=1`.
 - **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.giz EACH). A compiler code change compiles one unit and links in 1.3 s. llvm-split's 32
   parts each imported from all the others, so any change missed the whole ThinLTO cache: a 26 s link.
@@ -880,7 +879,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   reads changed, the program is a copy.
 - **Three links use the same objects.**
   - `run` and `build` link the program at `-O2`. `--fast` links it with the prebuilt SDK archive and the shared objects of its library units.
-  - A release links each toolchain program statically, with ThinLTO and its cache.
+  - A release links each toolchain program statically from its optimized objects.
   - `giz live` links live units at `-O0` into a shared object for each generation.
 - **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizApp app after
   it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
