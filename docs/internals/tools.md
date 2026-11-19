@@ -36,7 +36,10 @@ for a wait.
   unit with the bodies of the small functions it calls, so every unit that did not change keeps its object.
 - The tools and the prebuilt SDK are keyed by the compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
 - IR that is compiled whole (a small tool, the runtime package) keeps its object in the units store by its bytes
-  (`whole_object`), so a compiler change that leaves that IR as it was compiles none of it again.
+  (`whole_object`), so a compiler change that leaves that IR as it was compiles none of it again. The splitter itself
+  is cut by the newest splitter of an earlier build (`link_splitter`): an edit compiles only its changed units. The new
+  splitter must cut its own IR into the same units; if it does not, or no earlier splitter exists, it links from its
+  whole IR.
 
 ## Contents
 
