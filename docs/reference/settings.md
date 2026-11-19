@@ -27,7 +27,6 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
 | `GIZLANG_BUILD_LEVEL` | Optimization level of builds, -O0, -O1 or -O2; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
-| `GIZLANG_THINLTO` | 1 enables ThinLTO for a Linux release link, and 0 uses native objects. By default only the GizDB server uses ThinLTO. | build, run |
 | `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
@@ -156,8 +155,9 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
 | `GIZLANG_OMNIVOICE_TEXT_STREAM_ORIGINS` | Comma-separated origins that OmniVoice text streams may use; unlisted origins are rejected. | program |
 | `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
-| `GIZ_AI_VOICE` | The voice model a game's minds speak with when the realm names none, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker, whose voice streams. Unset: giz.ai's inworld-tts-1-5-mini. | program |
-| `GIZ_AI_OBJECT` | The model that makes a game director's new things in 3D when the realm names none, as Agent.make names it. Unset: giz.ai's trellis. | program |
+| `GIZ_AI_VOICE` | The voice model a game's minds speak with on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker, whose voice streams. Unset: the realm's, else giz.ai's inworld-tts-1-5-mini. | program |
+| `GIZ_AI_MIND` | The chat model a game's minds think with on this computer, before the realm's own, as Agent.named names it: gizai:NAME, or NAME@URL of an OpenAI-compatible server such as giz ai serve (URL ends in /v1). Unset: the realm's, else gizai:gpt-5-4-nano. | program |
+| `GIZ_AI_OBJECT` | The model that makes a game director's new things in 3D on this computer, before the realm's own, as Agent.make names it. Unset: the realm's, else giz.ai's trellis. | program |
 | `GIZ_AI_MODEL` | The chat model that giz ai chat, giz ai serve and Giz Desk run when no model is named. Unset: the catalog's default for this computer's GPU memory, which giz ai models shows. | ai |
 | `AI_EFFORT` | The reasoning effort of giz ai chat and of an agent when none is given: low, medium, high or xhigh. Unset: no thinking in giz ai chat without --think, and the model's own in an agent. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
