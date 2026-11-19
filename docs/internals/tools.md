@@ -35,6 +35,8 @@ for a wait.
 - A code change compiles one unit for each changed function, then links (`ir_objects`). Each function has its own
   unit with the bodies of the small functions it calls, so every unit that did not change keeps its object.
 - The tools and the prebuilt SDK are keyed by the compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
+- IR that is compiled whole (a small tool, the runtime package) keeps its object in the units store by its bytes
+  (`whole_object`), so a compiler change that leaves that IR as it was compiles none of it again.
 
 ## Contents
 
