@@ -874,7 +874,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   fact the build reads from the IR (a vector type, which decides the CPU level copies over every such function, or a
   kernel load) is a part by its bytes and is emitted each time, so those facts are whole. A unit's key covers the
   library's own text, so the units' names also hold the interfaces of the earlier units and of the SDK modules the
-  library reaches: a change of one compiles the library's units again. A release keeps the whole emit: its parts
+  library reaches: a change of one emits the library's units again. An emitted unit is compiled as a part by its
+  bytes, and its key's name is a link to that object, so only the units whose bytes changed compile. Each unit holds
+  its own copy of the string constants it names (`splitNotes` CONSTANTS): the compiler writes a constant only for
+  the code it emits, so a held unit must need no other part for one. A release keeps the whole emit: its parts
   hold copies of the bodies they inline, which no unit key covers.
 - **Other targets build this way too.** A Wasm module and a static Linux program for another CPU compile their units
   for the target and link them with lld (`targetParts`), so an edit compiles its changed units only. A Wasm unit
