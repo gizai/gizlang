@@ -66,12 +66,14 @@ __attribute__((export_name("gizlang_input"))) uint64_t gizlang_input(uint64_t le
     if (!length || gizlang_bare_open()) return 0;
     return (uint64_t)(uintptr_t)gizlang_buffer_allocate(&gizlang_bare_context, length);
 }
-/* Runs the export NAME on the input: 0, a fault status, or
+/* Runs the export NAME on the input: 0, a fault status (the host reads where it came from: gizlang_traced_frame), or
  * GIZLANG_SERVICES_ARGUMENT for a name the program does not export. */
 __attribute__((export_name("gizlang_call"))) int32_t gizlang_call(uint64_t name, uint64_t name_length, uint64_t input, uint64_t length) {
     int32_t status = gizlang_bare_open();
     if (status) return status;
     release(&output);
+    /* Each call's fault is its own: the last one's trace and thrown text end here. */
+    gizlang_bare_context.traced = 0; gizlang_thrown_length = -1; gizlang_thrown_kind = 0;
     /* The nameless entry first, once: it makes the entry module's exported values (compiler/parser.giz hostStart). */
     static int started;
     for (int64_t i = 0; !started && &gizlang_export_count && i < gizlang_export_count; i++) {
@@ -94,6 +96,15 @@ __attribute__((export_name("gizlang_call"))) int32_t gizlang_call(uint64_t name,
     if (status) output = (Gizlang_OwnedSlice){ 0, 0 };
     return status;
 }
+/* Where the last call's fault came from, as process.c reports one, for the error the host makes of it: frame AT of
+ * the call path from the innermost (its name, then its file after the name's zero byte; 0 past the last frame), that
+ * frame's file line, and the text of what was thrown with its length (-1: the fault is no throw). */
+__attribute__((export_name("gizlang_traced_frame"))) uint64_t gizlang_traced_frame(uint64_t at) {
+    return at < GIZLANG_TRACE && (int64_t)at < gizlang_bare_context.traced ? (uint64_t)(uintptr_t)gizlang_bare_context.trace[at] : 0;
+}
+__attribute__((export_name("gizlang_traced_line"))) int64_t gizlang_traced_line(uint64_t at) { return at < GIZLANG_TRACE ? gizlang_bare_context.lines[at] : 0; }
+__attribute__((export_name("gizlang_traced_thrown"))) uint64_t gizlang_traced_thrown(void) { return (uint64_t)(uintptr_t)gizlang_thrown_text; }
+__attribute__((export_name("gizlang_traced_thrown_length"))) int64_t gizlang_traced_thrown_length(void) { return gizlang_thrown_length; }
 __attribute__((export_name("gizlang_output"))) uint64_t gizlang_output(void) { return output.address; }
 __attribute__((export_name("gizlang_output_length"))) uint64_t gizlang_output_length(void) { return (uint64_t)output.length; }
 /* Where the host writes an export's name for gizlang_call (at most 256 bytes). */

@@ -102,6 +102,9 @@ A direct view calls `invalidate()` for one redraw or opts into `continuous`. Was
 host, while their application code decides how time advances. Surface resize also sets the WebGL viewport.
 The canvas keeps the screen's own pixels (a game on a phone: at most 2 for each CSS pixel). Unless `dynamic-resolution="off"`, a looping surface gives its program a scale each frame (`HostFrame.scale`, between `min-scale`, 0.5 by default, and 1) and the program draws its 3D scene at that share of the surface, so text and controls stay sharp. The scale falls when frames run late although the frame's own work on the page's thread fits the target (the GPU is the load; a frame that is late for its code keeps its scale), and rises a step after a calm run; the target is `target-fps` when set (a game page: 60), else the display interval estimated from frame gaps, so a surface that is late from its first frame needs `target-fps`. `renderScale` reads the scale, and a profile records it as `surface.render.scale.percent`.
 
+A frame that fails (a fault of the program, with the call path it came from) shows in the surface's status and in the
+console, and the frames go on: the status clears at the next frame that runs.
+
 Wasm modules export `initialize(input: bytes): bytes`, `frame(input: bytes): bytes`, `snapshot(input: bytes): bytes`
 and `restore(input: bytes): bytes`, and may export `cues(input: bytes): bytes`: the sounds a frame asks for, as
 `[{"sound": NAME, "gain": G}]`, which the host plays from the `sounds` it was given (the `Surface` prop, a JSON object
@@ -140,12 +143,13 @@ materials reference its buffers and do not release them. The asset
 owner releases shared geometry after closing its users. Model replacement preserves the previous asset on a CPU
 conversion or declaration failure. This is separate from GPU submission acknowledgement and device recovery.
 
-`gizlang/meshdraw.Deformer` extracts a derived geometry buffer with one compute pass: position/normal morph deltas,
-then normalized four-joint skinning. It keeps its source geometry and shared indices asset-owned and uses the same
-Resources and Graph as static meshes. Joint matrices and inverse-transpose normals are pose inputs. glTF packing,
-mesh-space skin palettes and derived node poses belong to the format SDK. Existing keyframe sampling remains their
-one interpolation implementation. A deformed pose skips static-bound culling; animated bounds and tighter visibility
-need separate extraction. Numerical and visual GPU correctness remain unverified until the execution phase.
+`gizlang/meshdraw.Deformer` extracts a derived geometry buffer with one compute pass: position/normal morph deltas.
+It keeps its source geometry and shared indices asset-owned and uses the same Resources and Graph as static meshes. A
+skin bends where it is drawn: a `Mesh` made with a rigging holds each vertex's four normalized joint influences once,
+and its vertex stage, and its shadow's, bends each instance by that instance's joint matrices (`Mesh.pose`), so the
+characters of one rig are instances of one mesh and one draw. glTF packing, mesh-space skin palettes and derived node
+poses belong to the format SDK. Existing keyframe sampling remains their one interpolation implementation. A morphed
+or skinned mesh skips static-bound culling; animated bounds and tighter visibility need separate extraction.
 
 `gizlang/meshdraw.Stage` draws a 3D scene frame by frame: named models declared once, each part one instanced draw of
 the frame's `put` or `place` calls, under one sun with a 3x3-filtered shadow map (`ShadowMap`, a depth pass per casting

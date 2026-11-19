@@ -117,7 +117,9 @@ Besides a process `main`, the Wasm layer runs host calls. Each entry-module func
 table that `compiler/entry.giz` emits; the entry module's wins a name), runs; before the first, a nameless one
 makes the entry module's exported computed constants (`compiler/parser.giz` `hostStart`). Each runs
 in one World that is kept between calls. Thus `gizlang/live` state persists. `wasm.mjs` is the
-host for Node and browsers. It grants only console output. A module with host calls exports no `main`, so the link
+host for Node and browsers. It grants only console output. A call that faults is that call's error, and the World goes
+on: the error's message is `runtime RNNN`, what was thrown, then the call path the fault came from, each
+`at NAME (FILE:LINE)`, as the native report prints one. A module with host calls exports no `main`, so the link
 keeps no native code that only `main` reaches.
 
 ## Contracts

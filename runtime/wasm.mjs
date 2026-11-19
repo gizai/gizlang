@@ -25,6 +25,23 @@ export async function instantiate(code, console = lines(), services = {}) {
     const instance = made instanceof WebAssembly.Instance ? made : made.instance;
     memory = instance.exports.memory;
     const x = instance.exports;
+    // A call's fault as the native runtime reports one: its code, what was thrown, then the call path from the
+    // innermost frame, each `at NAME (FILE:LINE)` (runtime/wasm.c gizlang_traced_frame).
+    const fault = (status) => {
+        const bytes = new Uint8Array(memory.buffer), decoder = new TextDecoder();
+        const ends = (at) => { let end = at; while (bytes[end]) end++; return end; };
+        let message = `runtime R${String(status).padStart(3, "0")}`;
+        const thrown = Number(x.gizlang_traced_thrown_length());
+        if (thrown >= 0) { const at = Number(x.gizlang_traced_thrown()); message += ` ${decoder.decode(bytes.subarray(at, at + Math.min(thrown, 65536)))}`; }
+        for (let frame = 0n; ; frame++) {
+            const at = Number(x.gizlang_traced_frame(frame)); if (!at) break;
+            const named = ends(at), filed = ends(named + 1), line = Number(x.gizlang_traced_line(frame));
+            const file = decoder.decode(bytes.subarray(named + 1, filed));
+            const place = file && line > 0 ? `${file}:${line}` : file || (line > 0 ? `line ${line}` : "");
+            message += `\n    at ${decoder.decode(bytes.subarray(at, named))}${place ? ` (${place})` : ""}`;
+        }
+        return new Error(message);
+    };
     const names = new Map();
     const callView = (name, input = new Uint8Array(0)) => {
         let encoded = names.get(name);
@@ -43,7 +60,7 @@ export async function instantiate(code, console = lines(), services = {}) {
         }
         new Uint8Array(memory.buffer, Number(x.gizlang_name()), encoded.length).set(encoded);
         const status = x.gizlang_call(x.gizlang_name(), BigInt(encoded.length), at, BigInt(input.length));
-        if (status) throw new Error(`runtime R${String(status).padStart(3, "0")}`);
+        if (status) throw fault(status);
         return new Uint8Array(memory.buffer, Number(x.gizlang_output()), Number(x.gizlang_output_length()));
     };
     return {
