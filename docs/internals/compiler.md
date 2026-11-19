@@ -701,6 +701,10 @@ implementation with the resident. The profile counter `compiler resident request
 `interfaces` and `ir`. They match `--interface-module-package *` and `--emit-library-module-package *` respectively.
 Both outputs start from the same checked workspace: projection can change nodes, so it cannot feed its mutations
 into emission. The bundle and `library-each` share the dense workspace save and restore owner.
+The bundle takes the unit lists of a live emit (`GIZLANG_LIVE_UNITS`, below): a library in development is made of keyed
+units as a live generation is (`tools/cli/unitlibs.giz` `keyedLibrary`), so the `ir` field holds only the units the host
+does not list. A function of a unit that is left out is declared `hidden` when it is internal, as the split declares
+it to the other units of an IR that defines it: a unit's text and its needs do not follow what else was emitted.
 
 A check does not lower, resident or not. Every judgment of a program is the checker's (`checkProgram`, then
 `checkNodes` over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package`
@@ -749,7 +753,8 @@ semantic tokens and member completion do not check the program again in a new pr
 buffer from request to request and writes only the 64 KiB pieces that changed, so a fork copies few pages.
 
 The units a live generation does not emit are the ones that its `// gizlang-cached:` line lists. The lists are no source:
-`emit OUTPUT UNITS` names their file, and `--emit-live` reads it from `GIZLANG_LIVE_UNITS`. The transport puts them after
+`emit OUTPUT UNITS` names their file, and `--emit-live` and `--emit-library-bundle-package` read it from
+`GIZLANG_LIVE_UNITS`. The transport puts them after
 the program, at `W_UNITS_AT`. The driver splits them there and passes them separately through lowering; source comments
 cannot select cached units. Neither a source copy nor a search of SDK text is needed when the lists are empty.
 
@@ -846,6 +851,8 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
+| `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface and the library recipe |
+| `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
 | `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPath`) | its code, the toolchain, the runtime and GC stress |
@@ -860,6 +867,13 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   bytes. An edit recompiles only the parts whose IR changed. Each part holds the bodies of the small functions it
   calls from other parts (`available_externally`), so LLVM inlines them with no link-time pass. Every program and
   the compiler build this way: there is no link-time optimizer.
+- **A library in development is made of keyed units.** On an ELF target below `-O2`, `libraryUnit` gives the compiler
+  the keys of the units that the library's last build in this tree left in the store, the compiler emits only the
+  others, each is compiled under its key, and the linker joins them into an object named by its parts. An edit of
+  one body costs the package's check, its units and the join; no IR of the library is kept. A unit whose text holds a
+  fact the build reads from the IR (a vector type, which decides the CPU level copies over every such function, or a
+  kernel load) is a part by its bytes and is emitted each time, so those facts are whole. A release keeps the whole
+  emit: its parts hold copies of the bodies they inline, which no unit key covers.
 - **Other targets build this way too.** A Wasm module and a static Linux program for another CPU compile their units
   for the target and link them with lld (`targetParts`), so an edit compiles its changed units only. A Wasm unit
   keeps clang's own inline bounds, since the module is fetched before it runs.
