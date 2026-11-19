@@ -196,6 +196,7 @@ shape, values)` gives the reference of a row, to grant on it.
 | `@Model.Within` on a reference | The row is below the row that the field names: what reaches the parent reaches it |
 | `@Model.Under("team")` on a text field | The row is below the Policy record `SPACE/team/VALUE` (a team, a group, a person's space) |
 | `@Model.Grants("team", "org", "user", "role")` on a record | Each row is a grant: the person in `user` holds `role` on `SPACE/team/ORG`, read in place |
+| `@Model.By` on a text field | Who wrote the row (`person:ID`): a scoped write sets it to its person, and a change keeps it |
 | `@Model.Computed("SQL")` on a field | A read-only field that the database computes from the row |
 | `@Model.Display` on a field | The field that names a record in lists and pickers |
 

@@ -439,6 +439,12 @@ Every page automatically accesses ambient bindings in its script and markup:
 - `form`: Form-posted parameters (`Http.Params`).
 - `locale` and `languages`: Current language and site language list.
 - `error`: Form validation refusal message, displayed in `<output role="alert">{error}</output>`.
+- `routed`: Whether the site has a page at a path, so a shared layout links only to the pages its site serves.
+- `mount`: In a layout, its own address with the names filled in (`/{org}` gives `/acme`), so a layout that another
+  site mounts below a path links from there.
+
+A `.giz` page whose subject is gone or is not the person's calls `Pages.answer(props, response)`: the request gets that
+answer (a 404, a 403 or a redirect) in place of the page and its layouts.
 
 In `.ghtml`, `table(Todo, "id desc")` and `url("all")` are declarative compiler statements that register reactive tables and URL query synchronization. In standalone `.giz` files, access the table through `props.context.table<Todo>("id desc")`.
 
