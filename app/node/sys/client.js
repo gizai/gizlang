@@ -60,7 +60,11 @@ export function surfaceRender(e, name, input, done) {
   at(e).render(name, input).then(() => later(done, ""), (error) => later(done, failure(error)));
 }
 export function surfaceFullscreen(e, done) {
-  at(e).canvas.requestFullscreen().then(() => later(done, ""), (error) => later(done, failure(error)));
+  const surface = at(e);
+  const stage = surface.closest("[data-game-stage]") ?? surface.canvas;
+  if (!stage.requestFullscreen) { later(done, "The game already fills this browser window."); return; }
+  const change = document.fullscreenElement === stage ? document.exitFullscreen() : stage.requestFullscreen();
+  change.then(() => later(done, ""), (error) => later(done, failure(error)));
 }
 export function surfaceMute(e, muted) { at(e).muted = muted; }
 export function attributeOf(e, name) { return at(e)?.getAttribute(name) ?? ""; }
