@@ -65,7 +65,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_CPUS` | CPU list that every giz command runs on; unset, bin/gizlang uses the cpus= of the local slot in the slots file, else all CPUs. | build, test |
 | `GIZLANG_LOCAL` | Set to 1 to run a test or build -o on this machine's local slots, at most two at once, instead of a fleet build host. | build, test |
-| `GIZLANG_MEMORY_MAX` | Memory limit of each giz command's scope, with no swap, so that a process over it ends alone; the default is 8G. | build, test |
+| `GIZLANG_MEMORY_MAX` | Memory limit per scope, with no swap. Build slots share the host's build memory by configured slot count. Other command scopes default to 8G. | build, test |
 | `GIZLANG_NEEDS` | Hosts a command needs, as KIND N (bench, wan, load or gpu); it gets them all at once or waits, and by default it needs none. | build, test |
 | `GIZLANG_REMOTE_MAX_SEC` | Longest time in seconds that a remote shell command may run before its scope stops it; by default 14400, or 4 hours. | build, test |
 | `GIZLANG_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
