@@ -90,9 +90,10 @@ without one the program says so and ends. Sounds play where `gizlang/audio` has 
 elsewhere the game is silent. A game's program is one line, `host(play, site)`: the Play gives the title, the help
 text and the sounds its Game declares; the site gives the app name, the port, the theme color, the text of its assets
 lock (`import {text as lock} from "./assets.lock"`, so the game runs from any folder) and a `room`. It plays in a window, or with `--web` (on its port, or `--port N`) serves the one game page (`gizapp/surface`
-`serve`, `app/components/Game.ghtml`: Save, Load, Full screen and Mute over the surface) with `build/APP.wasm`, offline
-after the first visit. With `--shot PNG` it draws one picture with no window (`gizlang/webgpu` `offscreen`, `picture`)
-after `--frames N` frames 1/60 s apart with `--keys` held: the same picture each time, which an agent or a test looks
+`serve`, `app/components/Game.ghtml`: the surface alone, over the whole window; a finger takes the whole screen) with `build/APP.wasm`, offline
+after the first visit. The page starts the program at once and gives it each file as its download arrives, so the
+program's own loading screen shows the progress. With `--shot PNG` it draws one picture with no window (`gizlang/webgpu` `offscreen`, `picture`)
+after `--frames N` frames 1/60 s apart with `--keys` held (as a phone shows it with `--ratio R` and `--touch X,Y`): the same picture each time, which an agent or a test looks
 at. Each game of `examples/games` is one `game.giz` whose `main` is that line, and a `giz init --template` project.
 
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
