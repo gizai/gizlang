@@ -80,7 +80,7 @@ The rest of this guide is the `Auth` module itself, for an app that writes its o
 const site: Auth.Site<Ctx> = {
     prefix: "/auth", home: "/", origin: "https://notes.example", title: "Notes", password: false, secret,
     db: (c) => c.db, sys: (c) => sys, shell: (c) => c.shell,
-    mail: (c, to, link) => send(c, to, "Your sign-in link", link),
+    mail: (c, to, link, purpose) => send(c, to, purpose === "login" ? "Your sign-in link" : "Confirm your email", link),
 };
 routes.push(...Auth.routes(site));
 ```
@@ -89,7 +89,12 @@ routes.push(...Auth.routes(site));
 - `POST /auth/link` mails a one-use link to the address. A new address gets an account. The page says the same for any
   address, so it does not tell who has an account.
 - `GET /auth/link?token=…` signs the person in, sets the session cookie and goes to `home`.
+- Each sign-in goes to its `next` (`?next=PATH` on a page, a hidden field in each form) when that is a path of this app;
+  else it goes to `home`.
 - With `password: true`, `POST /auth/sign-in` checks the password, and the panel offers the link as a second button.
+- With `password: true`, `GET /auth/sign-up` makes an account with a name, an email and a password
+  (`POST /auth/sign-up`). The person is signed in at once, and a mailed link (`GET /auth/verify?token=…`) proves the
+  address. `POST /auth/verify` mails a new link to the signed-in person.
 - With `password: true`, the panel links to `GET /auth/reset`, which mails a one-use reset link (`POST /auth/reset`, the
   same answer for any address). The link's page sets a new password, ends every other session and signs the person in.
 - With two-factor sign-in on, the password or the link opens a second page, and `POST /auth/two-factor` takes the code.
@@ -102,7 +107,12 @@ routes.push(...Auth.routes(site));
   (with the second step, when on).
 - `GET /auth/security` is the signed-in person's security page: it turns two-factor sign-in on (an authenticator's link,
   its key, then its code), makes a new backup code (shown once) and turns it off with a code; it links to the passkeys.
-- `POST /auth/sign-out` ends this session and clears the cookie.
+- `POST /auth/sign-out` ends this session, clears the cookie and goes to the sign-in page.
+- With `email: false`, a person signs in only with a provider, a passkey or a team's single sign-on: the panel has no
+  email form, and the link, sign-up, verify and reset pages are not served.
+- `vouched` makes the account of a provider's identity, when the app does more than `Auth.signInWithIdentity` (a
+  workspace for a new account, the provider's token). `admit` is the app's own check of a person whom any sign-in found,
+  before the second step and the session: a response stops the sign-in.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 
 The link starts with `origin`, never with the request's `Host`, which a client chooses. Call `Auth.install(db)` once
