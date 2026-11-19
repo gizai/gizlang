@@ -27,7 +27,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZLANG_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
 | `GIZLANG_BUILD_LEVEL` | Optimization level of builds, -O0, -O1 or -O2; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
-| `GIZLANG_THINLTO` | 1 enables ThinLTO for a Linux release link, and 0 uses native objects. By default only the GizDB server uses ThinLTO. | build, run |
+| `GIZLANG_THINLTO` | 1 enables ThinLTO for a Linux release link. Unset, a release links native objects. | build, run |
 | `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
