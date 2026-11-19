@@ -851,7 +851,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
-| `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface and the library recipe |
+| `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface, the library recipe and the interfaces the library compiles against |
 | `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
@@ -872,8 +872,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   others, each is compiled under its key, and the linker joins them into an object named by its parts. An edit of
   one body costs the package's check, its units and the join; no IR of the library is kept. A unit whose text holds a
   fact the build reads from the IR (a vector type, which decides the CPU level copies over every such function, or a
-  kernel load) is a part by its bytes and is emitted each time, so those facts are whole. A release keeps the whole
-  emit: its parts hold copies of the bodies they inline, which no unit key covers.
+  kernel load) is a part by its bytes and is emitted each time, so those facts are whole. A unit's key covers the
+  library's own text, so the units' names also hold the interfaces of the earlier units and of the SDK modules the
+  library reaches: a change of one compiles the library's units again. A release keeps the whole emit: its parts
+  hold copies of the bodies they inline, which no unit key covers.
 - **Other targets build this way too.** A Wasm module and a static Linux program for another CPU compile their units
   for the target and link them with lld (`targetParts`), so an edit compiles its changed units only. A Wasm unit
   keeps clang's own inline bounds, since the module is fetched before it runs.
