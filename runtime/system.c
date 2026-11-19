@@ -2588,6 +2588,11 @@ typedef struct { int input, output; int seek_in, seek_out; int64_t in, out, tota
 static int32_t file_copy(void *state) {
 #if defined(__linux__)
     FileCopy *copy = state;
+    /* A file written a moment ago goes through the caller's buffers: its bytes are still in memory, and the kernel's
+     * copy of them waits until the filesystem has written them out, as a clone does (fs.c clone_work). On ZFS a
+     * 2 KB file took 1 to 7 s, twice in each library build (2026-11-19). */
+    struct stat written;
+    if (fstat(copy->input, &written) == 0 && time(NULL) - written.st_mtime < 30) return UV_ENOSYS;
     for (;;) {
         loff_t in = copy->in, out = copy->out;
         ssize_t n = copy_file_range(copy->input, copy->seek_in ? &in : NULL, copy->output, copy->seek_out ? &out : NULL, (size_t)1 << 30, 0);
