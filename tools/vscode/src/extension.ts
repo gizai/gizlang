@@ -26,7 +26,12 @@ function giz(): string {
   return fs.existsSync(native) ? native : "gizlang";
 }
 
-async function startServer(context: vscode.ExtensionContext): Promise<void> {
+/** Starts giz lsp, after it stops the one that runs: the one path of the first start, the restart command and a
+ * changed setting. */
+async function startServer(): Promise<void> {
+  const running = client;
+  client = undefined;
+  if (running) await running.stop();
   const args = settings().get<string[]>("server.args", ["lsp"]);
   const serverOptions: ServerOptions = { command: giz(), args };
   const clientOptions: LanguageClientOptions = {
@@ -37,7 +42,6 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
     middleware: middleware(() => client),
   };
   const started = new LanguageClient("gizlang", "Gizlang", serverOptions, clientOptions);
-  context.subscriptions.push(started);
   try {
     await started.start();
     client = started;
@@ -51,12 +55,6 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
     if (choice === "Set gizlang.path") void vscode.commands.executeCommand("workbench.action.openSettings", "gizlang.path");
     if (choice === "Show Output") output.show(true);
   }
-}
-
-async function stopServer(): Promise<void> {
-  const running = client;
-  client = undefined;
-  if (running) await running.stop();
 }
 
 /** The `.giz` file of a command: the URI that a code lens or a menu passes, else the active editor's file. */
@@ -111,25 +109,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     output,
     vscode.tasks.registerTaskProvider("giz", new GizTasks()),
-    vscode.commands.registerCommand("gizlang.restartServer", async () => {
-      await stopServer();
-      await startServer(context);
-    }),
+    vscode.commands.registerCommand("gizlang.restartServer", startServer),
     vscode.commands.registerCommand("gizlang.runFile", onFile("run")),
     vscode.commands.registerCommand("gizlang.checkFile", onFile("check")),
     vscode.commands.registerCommand("gizlang.testFile", onFile("test")),
     vscode.commands.registerCommand("gizlang.showOutput", () => output.show(true)),
-    vscode.workspace.onDidChangeConfiguration(async (change) => {
-      if (change.affectsConfiguration("gizlang.path") || change.affectsConfiguration("gizlang.server")) {
-        await stopServer();
-        await startServer(context);
-      }
+    vscode.workspace.onDidChangeConfiguration((change) => {
+      if (change.affectsConfiguration("gizlang.path") || change.affectsConfiguration("gizlang.server")) void startServer();
     }),
   );
   registerTests(context, giz);
   registerEmbedded(context, () => client);
   registerDebugging(context, giz, fileOf);
-  await startServer(context);
+  await startServer();
 }
 
 export function deactivate(): Thenable<void> | undefined {

@@ -329,7 +329,9 @@ The server implements the
 - incremental document sync: a change with a range edits the buffer there, one without replaces it;
 - `workspace/didChangeWatchedFiles`: a file changed outside the editor checks again the documents whose program holds
   it;
-- diagnostics on open and change;
+- diagnostics on open and change, each in the file that holds it: an error in a file that the open document imports
+  is told for that file at its line (not at the import), and is cleared when it is fixed or its importer closes. An
+  open file gets only its own check's diagnostics;
 - document symbols;
 - hover: a declaration's signature, doc and inferred effects; a parameter, local, field or case as it is
   declared, with the type the compiler inferred for a local whose type is not written (the last inlay hints); an
@@ -341,7 +343,9 @@ The server implements the
 - code lenses: Run and Debug above `main` of a program file (not a test file), with the commands `gizlang.runFile` and
   `gizlang.debugFile` and the document URI as their argument;
 - linked editing of a tag's name and its end tag in a `.ghtml` file; `gizlang/place` gives what a position of a
-  `.ghtml` file is (`code`, `tag`, `attribute`, `text` or `style`), so an editor needs no second scanner of the markup;
+  `.ghtml` file is (`code`, `tag`, `attribute`, `text` or `style`), `gizlang/embedded` gives the file as HTML or CSS
+  alone (the rest blank, each position kept) and `gizlang/endTag` gives the end tag of the start tag that ends at a
+  position, so an editor needs no second scanner of the markup;
 - completion: after `value.`, the fields and methods of its type ([COMPILER](compiler.md#completion)), from the
   project's resident compiler (its `complete` request, so a member list does not check the program again), also
   while the edit does not check; elsewhere, the declarations of the last outline and the keywords. In a `.ghtml` file,
@@ -424,15 +428,16 @@ To build it from a checkout:
 cd tools/vscode
 npm install
 npm run package
-code --install-extension gizlang-0.5.0.vsix
+code --install-extension gizlang-0.6.0.vsix
 ```
 
 In a `.ghtml` file, completion and hover outside the Gizlang code also ask VS Code's HTML and CSS features, through a
-virtual document that keeps that language and blanks the rest (`src/embedded.ts`). What a position is comes from the
-server (`gizlang/place`). Emmet works, and a typed `>` of an opening tag adds its end tag.
+virtual document that keeps that language and blanks the rest (`src/embedded.ts`). What a position is, that document's
+text and the end tag that a typed `>` of a start tag adds come from the server (`gizlang/place`, `gizlang/embedded`,
+`gizlang/endTag`). Emmet works.
 
 The extension keeps no second copy of a rule of the toolchain: the Test Explorer reads `giz test --json`, the debug
-adapter is `giz debug --dap`, and the place of a `.ghtml` position comes from the server. The
+adapter is `giz debug --dap`, and every reading of `.ghtml` markup is the server's. The
 [editors guide](../guides/editors.md) has its use and settings and the setup of other editors.
 
 ### Test
