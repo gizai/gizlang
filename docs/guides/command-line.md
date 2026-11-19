@@ -426,7 +426,7 @@ Hello, Eve.
 | (none) | An executable for any x86-64 or ARM64 CPU, in the build directory (`…/build/main`). A Linux program is static: it needs no system C library. |
 | `-o PATH` | The executable at PATH. It may come before or after FILE. |
 | `--fast` | Link fast: -O0. The test runner builds its suites so, and every build inside a suite is linked so too. Do not use it for a program that you ship. |
-| `--release` | Link optimized (-O2, ThinLTO) inside a test run as well, for a suite that measures speed. |
+| `--release` | Build optimized (-O2) inside a test run as well, for a suite that measures speed. |
 | `--debug` | Unoptimized, with DWARF for a debugger; with `--release`, optimized with the same DWARF ([Debugging](debugging.md)). |
 | `--store` | Build into the machine store only, with no output file. |
 | `--wasm` | A wasm64 module. |
