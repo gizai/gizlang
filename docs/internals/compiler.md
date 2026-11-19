@@ -860,6 +860,9 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   bytes. An edit recompiles only the parts whose IR changed. Each part holds the bodies of the small functions it
   calls from other parts (`available_externally`), so LLVM inlines them with no link-time pass. Every program and
   the compiler build this way: there is no link-time optimizer.
+- **Other targets build this way too.** A Wasm module and a static Linux program for another CPU compile their units
+  for the target and link them with lld (`targetParts`), so an edit compiles its changed units only. A Wasm unit
+  keeps clang's own inline bounds, since the module is fetched before it runs.
 - **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.giz EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
