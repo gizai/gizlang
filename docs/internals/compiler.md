@@ -878,7 +878,11 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   hold copies of the bodies they inline, which no unit key covers.
 - **Other targets build this way too.** A Wasm module and a static Linux program for another CPU compile their units
   for the target and link them with lld (`targetParts`), so an edit compiles its changed units only. A Wasm unit
-  keeps clang's own inline bounds, since the module is fetched before it runs.
+  keeps clang's own inline bounds, since the module is fetched before it runs. A Wasm module's IR holds only what
+  the module runs: the compiler keeps what its export table reaches, or `main` when it has none
+  (`pruneUnreached`), as the linker would (a game: 4,683 of 7,942 functions). So each function the IR declares is
+  one the module needs of the runtime, and `linkWasm` asks lld for them from the runtime objects alone before a
+  unit compiles: a program that starts a process fails in 0.3 s with the function that calls each one.
 - **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.giz EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
