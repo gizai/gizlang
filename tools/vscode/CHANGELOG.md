@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- An error in an imported file shows in that file, at its line, and in the Problems list under it. Before, it showed
+  as an underline of the first line of the open file.
+- The HTML and CSS views of a `.ghtml` file and the end tag of a typed tag come from the language server. The
+  extension has no scanner of its own.
+- Restarts of the language server no longer keep the stopped clients.
+- Completion offers every reserved word (`mut`, `in`, `enum`, `namespace`, `extends`, `readonly`, `effects`).
+
 ## 0.5.0
 
 - The debug adapter is `giz debug --dap`: one adapter for every editor. A failed build fails the launch with its

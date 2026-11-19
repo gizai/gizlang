@@ -76,7 +76,7 @@ checkout's build folder in the editor's environment.
 
 The server answers from the compiler, for `.giz` files and for the script and `{}` holes of `.ghtml` files:
 
-- Diagnostics as you type, with the rule and its fix as a quick fix.
+- Diagnostics as you type, with the rule and its fix as a quick fix. An error in an imported file shows in that file.
 - Hover: a declaration's signature, doc and inferred effects; a local's inferred type.
 - Go to definition, find references, and highlights of a name's uses in the file.
 - Completion: the members of a value after `.`, the declarations in scope and the keywords; in a `.ghtml` file, the
