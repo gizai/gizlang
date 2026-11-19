@@ -843,10 +843,9 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 | --- | --- | --- |
 | `units/KEY-sdk.ll` | the IR of one SDK module (`sdkModuleIRs`) | the compiler binary, the SDK manifest, the module and its SDK closure |
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
-| `units/KEY-O2-TARGET.o` | one optimized object or ThinLTO part (`partObjects`) | the part bytes, the flags, the backend and the target |
+| `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
-| `thinlto/` | the code that lld made from ThinLTO parts | the LLVM key of each module and its imports |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
 | `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPath`) | its code, the toolchain, the runtime and GC stress |
@@ -859,11 +858,11 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **Large modules compile in units.** IR larger than 1 MB is cut at the compiler's unit marks (`partObjects`,
   tools/cli/split.giz). Release parts are grouped by source module, compiled at `-O2` and kept in `units/` by their
   bytes. An edit recompiles only the parts whose IR changed. Each part holds the bodies of the small functions it
-  calls from other parts (`available_externally`), so LLVM inlines them with no link-time pass. Every program builds
-  this way; `GIZLANG_THINLTO=1` selects ThinLTO for a Linux release link.
+  calls from other parts (`available_externally`), so LLVM inlines them with no link-time pass. Every program and
+  the compiler build this way: there is no link-time optimizer.
 - **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
-  unit for each function (split.giz EACH). A compiler code change compiles one unit and links in 1.3 s. llvm-split's 32
-  parts each imported from all the others, so any change missed the whole ThinLTO cache: a 26 s link.
+  unit for each function (split.giz EACH), each with the bodies of the small functions it calls. A compiler code
+  change compiles the units that hold the changed function and links.
 - **The compiler is its IR.** bin/gizlang `compiler_ir` hashes `build/gizlang.ll` and the runtime compiler C files.
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
@@ -1220,7 +1219,7 @@ work, use `bin/gizlang test NAME` for only the cases that a change touches.
 `bin/gizlang test` runs cases and suites in sequence at -O0. Each build owns its backend
 parallelism:
 
-- Backend workers and ThinLTO jobs use the lower of `Task.cores()` and one worker for each
+- Backend workers use the lower of `Task.cores()` and one worker for each
   two GiB of half the observed available memory.
 - If the memory capacity is unknown, one worker is admitted.
 - `System.availableMemory()` owns the physical headroom of Linux, including every visible
@@ -1318,7 +1317,7 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
   share a run. The wall time is then one bootstrap plus the slowest shard.
 - An -O2 link divides IR larger than 8 MiB into parts of approximately 8 MiB, to a maximum of
   32 parts. Smaller IR uses one `clang -O2` (`tools/cli/toolchain.giz`).
-- CPU admission independently limits concurrent optimizer children and ThinLTO jobs, also for
+- CPU admission independently limits concurrent optimizer children, also for
   a single worker. The LLVM splitter sets the actual balance of the parts.
 - This is a source policy.
 

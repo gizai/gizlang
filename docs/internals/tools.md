@@ -33,7 +33,7 @@ for a wait.
 - New syntax that the last compiler cannot compile, or no fixed point, starts from the seed (`bootstrap/compiler.ll.xz`).
   `giz bootstrap` always starts from the seed.
 - A code change compiles one unit for each changed function, then links (`ir_objects`). Each function has its own
-  unit, so the ThinLTO cache keeps every unit that did not change.
+  unit with the bodies of the small functions it calls, so every unit that did not change keeps its object.
 - The tools and the prebuilt SDK are keyed by the compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
 
 ## Contents
@@ -65,9 +65,8 @@ changes to CLI scheduling or store transport do not invalidate them. A shared co
 with relative loader references; a static consumer neither builds nor transfers the shared links.
 The SDK interface and its source bundle are prepared once per compiler and SDK. ABI queries and kernel compilation
 use that interface alone. A release compiles stable native parts at `-O2` and links those objects. Each part holds
-the bodies of the small functions it calls from other parts, for inlining. On Linux, `GIZLANG_THINLTO=1` selects
-ThinLTO for the final release link. A source build using ThinLTO fetches the SDK IR from the unit store and prepares
-its bitcode archive on demand.
+the bodies of the small functions it calls from other parts, for inlining. This is the one release mode, for
+programs and for the compiler itself.
 The JIT host uses the system C library and does not prepare the static C runtime.
 All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap reads its protocol
 scripts from the same store owner. Files and folders share one upload path: it stages immutable links, then packs
