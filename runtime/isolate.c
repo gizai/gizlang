@@ -643,6 +643,9 @@ static int limits_prepare(void) {
     /* Every process in it moves (the service's others too); one started
      * meanwhile is moved on the next round. */
     for (int round = 0; write_file(leaf, "+cpu +memory +pids"); round++) {
+        /* The kernel answers ENOENT for a controller the cgroup was not given (cpu, in a user scope of systemd
+         * before 252 unless the user manager delegates it): limits are not supported here, no file is missing. */
+        if (errno == ENOENT) errno = ENOTSUP;
         if (errno != EBUSY || round == 8) return -1;
         char self[4200], procs[4200], pid[32];
         snprintf(self, sizeof(self), "%s/self", base);
