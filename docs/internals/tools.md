@@ -64,9 +64,10 @@ compressed archives. Library identities include the compiler, target, code gener
 changes to CLI scheduling or store transport do not invalidate them. A shared consumer links those objects locally
 with relative loader references; a static consumer neither builds nor transfers the shared links.
 The SDK interface and its source bundle are prepared once per compiler and SDK. ABI queries and kernel compilation
-use that interface alone. A release compiles stable native parts at `-O2` and links those objects. On Linux,
-`GIZLANG_THINLTO=1` selects ThinLTO for the final release link. A source build in that mode fetches the SDK IR
-from the unit store and prepares its bitcode archive on demand.
+use that interface alone. A release compiles stable native parts at `-O2` and links those objects. The Linux GizDB
+server keeps ThinLTO for query throughput. On Linux, `GIZLANG_THINLTO=1` selects ThinLTO for the final release link
+and `GIZLANG_THINLTO=0` selects native objects. A source build using ThinLTO fetches the SDK IR from the unit store
+and prepares its bitcode archive on demand.
 The JIT host uses the system C library and does not prepare the static C runtime.
 All store streams use compressed tar, including compiler and LLVM IR transfers. The bootstrap reads its protocol
 scripts from the same store owner. Files and folders share one upload path: it stages immutable links, then packs

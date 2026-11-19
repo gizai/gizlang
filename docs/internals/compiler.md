@@ -858,8 +858,8 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   Thus a release that starts in a clean folder uses the objects of the last build.
 - **Large modules compile in units.** IR larger than 1 MB is cut at the compiler's unit marks (`partObjects`,
   tools/cli/split.giz). Release parts are grouped by source module, compiled at `-O2` and kept in `units/` by their
-  bytes. An edit recompiles only the parts whose IR changed. Linux release builds can opt into final-link
-  optimization with `GIZLANG_THINLTO=1`.
+  bytes. An edit recompiles only the parts whose IR changed. The Linux GizDB server uses ThinLTO by default for
+  query throughput. Linux release builds select a mode explicitly with `GIZLANG_THINLTO=1` or `0`.
 - **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.giz EACH). A compiler code change compiles one unit and links in 1.3 s. llvm-split's 32
   parts each imported from all the others, so any change missed the whole ThinLTO cache: a 26 s link.
