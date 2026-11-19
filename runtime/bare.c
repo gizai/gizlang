@@ -97,6 +97,19 @@ void *realloc(void *data, size_t size) {
     moved[0] = (uint64_t)size + HEADER; return moved + 2;
 }
 
+/* Raw memory a program keeps beside its heap (gizlang/native allocate and free): a block of malloc, as native.c gives
+ * an aligned host block. A page's game keeps its font files in one (gizlang/graphics fontOf). */
+int64_t gizlang_native_allocate(int32_t *status, Gizlang_Context *ctx, int64_t bytes) {
+    (void)ctx;
+    if (bytes < 0) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native allocation of a negative size"); return 0; }
+    void *block = malloc(bytes ? (size_t)bytes : 16);
+    if (!block) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    return (int64_t)(uintptr_t)block;
+}
+int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t address) {
+    (void)status; (void)ctx; free((void *)(uintptr_t)address); return 0;
+}
+
 /* Replay (runtime/replay.h) is native only: it stays off, so generated code
  * never calls these. */
 int32_t gizlang_replay_mode = 0;
