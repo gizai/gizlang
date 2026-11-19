@@ -102,6 +102,14 @@ A direct view calls `invalidate()` for one redraw or opts into `continuous`. Was
 host, while their application code decides how time advances. Surface resize also sets the WebGL viewport.
 The canvas keeps the screen's own pixels (a game on a phone: at most 2 for each CSS pixel). Unless `dynamic-resolution="off"`, a looping surface gives its program a scale each frame (`HostFrame.scale`, between `min-scale`, 0.5 by default, and 1) and the program draws its 3D scene at that share of the surface, so text and controls stay sharp. The scale falls when frames run late although the frame's own work on the page's thread fits the target (the GPU is the load; a frame that is late for its code keeps its scale), and rises a step after a calm run; the target is `target-fps` when set (a game page: 60), else the display interval estimated from frame gaps, so a surface that is late from its first frame needs `target-fps`. `renderScale` reads the scale, and a profile records it as `surface.render.scale.percent`.
 
+A looping surface whose own work for a frame does not fit one interval of the display draws every second frame: an
+even half rate reads better than a rate that goes between the two, and heats a phone less. It draws each frame again
+after its work is light for five seconds.
+
+A packet names its list of passes (`Packet.order`). The host keeps each pass's commands under that name, of the last
+two orders, and a later packet of the order carries only the commands that changed (`Pass.kept`); a page runs a
+render pass's kept commands as one render bundle. A window's device follows the same rule (`gizlang/render` `Orders`).
+
 A frame that fails (a fault of the program, with the call path it came from) shows in the surface's status and in the
 console, and the frames go on: the status clears at the next frame that runs.
 
