@@ -153,8 +153,11 @@ owner.
 - `Auth.Teams.invite(db, actor, team, role, now)` returns the raw invitation once. The
   database keeps its digest. `Auth.Teams.invited(db, raw, now)` names its team while it works, and
   `Auth.Teams.join(db, person, raw, now)` accepts it, once.
-- `Auth.Gate.allows(member, needed)` answers the one policy a route checks. Pass it the member row
-  from `Auth.Teams.membership`, when the person is in the team.
+- `Auth.Teams.holds(db, person, team, needed)` answers the one policy a route checks: whether the person
+  holds at least that role in the team. `Auth.Gate.allows(member, needed)` answers the same for a member row
+  that the route has already (from `Auth.Teams.membership`).
+- A stored role is read in one way, `Security.heldRole(text)` of `gizlang/security`: a text that is no role
+  holds nothing.
 
 ## API tokens
 
