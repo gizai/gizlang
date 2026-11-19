@@ -172,8 +172,8 @@ matrices of a moment of a looping clip. A `Texture` is decoded mip levels:
 `gizlang/image` `texture` reads a KTX2 file as it is and decodes any other picture with its mipmaps (`textures` decodes
 a batch on the process's threads, as `gizlang/gltf` does for a scene's maps), and
 `uploadTexture` is the one upload of a map. A Stage uploads a texture once per name, so a model's parts share their
-images. `Mesh` takes the same lighting through `Lighting` (`sky`, `fog`, `lights`) and a `ShadowMap`
-at construction. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
+images. A `Sight` is a frame's camera and `Lighting` (`sky`, `fog`, `lights`) on the GPU, set once a frame, with a `ShadowMap`; a `Mesh` takes its sight
+at construction, and a frame that places its instances as the last one did sends none of them again. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
 `heightfield` (with texture coordinates that repeat a tiled material), and `faceted` for flat-shaded low-poly art.
 `ground` declares a terrain of three material layers (sand, grass, rock) that its `Ground` rules blend per pixel by
 height and slope, with no seams between materials. `simplify` collapses edges by their quadric error toward a triangle
