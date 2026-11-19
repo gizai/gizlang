@@ -16,8 +16,6 @@ function encodeText(s) {
     const b = NodeBuffer.from(s, "utf8"); return new Uint8Array(b.buffer, b.byteOffset, b.length);
 }
 const decoder = new TextDecoder();
-// string(bytes) takes only well-formed UTF-8 (R003), as on the native target.
-const strict = new TextDecoder("utf-8", { fatal: true });
 
 /** A fault (language.md: Faults): what a Gizlang program stops with, as RangeError. CODE is its R code ("R003"). */
 export class Fault extends RangeError {
@@ -329,7 +327,8 @@ export function byteLastIndexOf(s, t, from = Infinity) {
 export function len(x) { return typeof x === "string" ? byteLength(x) : x.length; }
 export function utf8(s) { return encodeText(s); }
 export function string(x) {
-    if (x instanceof Uint8Array) { try { return strict.decode(x); } catch { fault("R003", "the bytes are not UTF-8"); } }
+    // Each ill-formed part of the bytes is U+FFFD, as on the native target (gizlang/runtime utf8Text).
+    if (x instanceof Uint8Array) { return decoder.decode(x); }
     if (x instanceof Some) { return string(x.some); }
     return String(x);
 }
