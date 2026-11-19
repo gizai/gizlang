@@ -226,6 +226,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_COMPILER_SECONDS` | The longest time of one compiler request in seconds, 1800 when unset; past it the compiler answers the request as failed and ends. | build |
 | `GIZLANG_NEEDS_GROUP` | Set by a split test run to the needs sets that its part runs, separated by semicolons; unset, every test runs. | test |
 | `GIZLANG_PROFILE_PARENT` | The span of the process that started this one, which a profiled process sets for its children so their records join its span. | program |
+| `GIZLANG_PRINT_BUILT` | Set by the test runner while it asks build --store for the immutable program path; unset, build --store is silent. | build |
 | `GIZLANG_RECORD` | Set by giz run --record LOG, so that the program writes each I/O result and task wake-up, in order, to that file. | run |
 | `GIZLANG_REPLAY` | Set by giz run --replay LOG, so that the program runs with no I/O and gets each logged result back, in order. | run |
 | `GIZLANG_ROOT` | The checkout that the running toolchain and its tools read; bin/gizlang sets it for each command it starts. |  |
