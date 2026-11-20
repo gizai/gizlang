@@ -533,10 +533,12 @@ static void descriptor_close(W fd, W unused) {
     close((int)fd);
 #endif
 }
-/* A mapping of LENGTH bytes at ADDRESS given back, as a release. */
+/* A mapping of LENGTH bytes at ADDRESS given back, as a release: a file's view (System.map) or a reservation
+ * (Native.reserve), which Windows gives back by two different calls. */
 static void memory_unmap(W address, W length) {
 #ifdef _WIN32
-    (void)length; UnmapViewOfFile((void *)(uintptr_t)address);
+    (void)length;
+    if (!UnmapViewOfFile((void *)(uintptr_t)address)) VirtualFree((void *)(uintptr_t)address, 0, MEM_RELEASE);
 #else
     munmap((void *)(uintptr_t)address, (size_t)length);
 #endif
