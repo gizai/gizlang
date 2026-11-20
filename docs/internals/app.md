@@ -636,6 +636,7 @@ a measurement asks for it.
   approval, capabilities, affected rows, fixes).
 - A client reads `message` for a person and `error` for a program.
 - A handler call over `Serving.limitMs` is cancelled and answers 504; a fault answers 500. Both go through `refusal`: a page for a browser, the JSON error for a program.
+- The limit bounds the making of the plan, then each silence of a streamed reply (`planned`): a render that still writes goes on however long its body is (`Http.Exchange.beats` counts its writes for the watcher), and one that writes nothing for `limitMs` is cancelled. A WebSocket session has no such limit.
 
 ### Data
 
