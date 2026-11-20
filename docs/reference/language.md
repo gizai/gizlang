@@ -700,9 +700,10 @@ function describe(n: i64): string {
   it goes on to the caller, as in TypeScript. To ignore it, write `try { f(); } catch {}`:
   `try { sys.remove(path); } catch {}` ignores a file that is not there.
 
-A union whose first case holds the value, `Result<T, E>` or `Option<T>` from `gizlang/core`, is a value as any other.
-`try e` unwraps that first case. Any other case of `e` returns from the function. It becomes the case with the same
-name in the declared result type. That case must have the same payload types.
+A union with a case that holds the value, `Result<T, E>` or `Option<T>` from `gizlang/core`, is a value as any other.
+`try e` unwraps its first case that holds a value (`ok`, `some`). Any other case of `e` returns from the function. It
+becomes the case with the same name in the declared result type. That case must have the same payload types. A
+record declared with no value (`let r: T;`) has each optional field `undefined`, as `Option` starts with `none`.
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
@@ -1179,6 +1180,14 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
   indexes wide objects with cached key hashes. Numbers stay `f64`, also integers above 2^53.
 - `j.with(key, value)` gives a copy of the object with the field set, in its place or last; `j.without(key)` gives a
   copy without it.
+- `parseCommented(text)` reads JSON with comments (JSONC): a line comment (`//`) and a block comment (`/* */`) count
+  as space. `parse` refuses them.
+- `decodeValue<T>(json)` reads a `Json` value as the type T, as `JSON.parse` reads text
+  ([TYPESCRIPT](typescript.md)): a record also from an array of its fields in order, an unknown field skipped, a field
+  of code (a function, or an optional or a list of one) left as it starts.
+- `schema<T>()` gives T's JSON Schema, without its fields of code. `tuples(schema)` lets each record of plain values
+  be written as an array too (`[x, y, z]`). `mismatches(value, schema, closed)` lists where a value breaks a schema,
+  one line each with its path (`$.sets[0].file: a string, not 3`); with CLOSED a field the schema lacks is a break too.
 
 `reader(text)` keeps the input without a copy and gives a `JsonReader`:
 
