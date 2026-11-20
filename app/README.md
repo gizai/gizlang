@@ -151,9 +151,9 @@ materials reference its buffers and do not release them. The asset
 owner releases shared geometry after closing its users. Model replacement preserves the previous asset on a CPU
 conversion or declaration failure. This is separate from GPU submission acknowledgement and device recovery.
 
-`gizlang/meshdraw.Deformer` extracts a derived geometry buffer with one compute pass: position/normal morph deltas.
-It keeps its source geometry and shared indices asset-owned and uses the same Resources and Graph as static meshes. A
-skin bends where it is drawn: a `Mesh` made with a rigging holds each vertex's four normalized joint influences once,
+A mesh's morph targets and its skin bend it where it is drawn, with the same Resources and Graph as static meshes; a
+mesh with morph targets and no skin is a rig of one joint at rest (`Mesh.face` sets its weights).
+A `Mesh` made with a rigging holds each vertex's four normalized joint influences once,
 and its vertex stage, and its shadow's, bends each instance by that instance's joint matrices (`Mesh.pose`), so the
 characters of one rig are instances of one mesh and one draw. glTF packing, mesh-space skin palettes and derived node
 poses belong to the format SDK. Existing keyframe sampling remains their one interpolation implementation. A morphed
