@@ -904,10 +904,14 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   program with the objects of the SDK and the runtime. They keep the result in `linked/`. If nothing that the link
   reads changed, the program is a copy.
 - **Three links use the same objects.**
-  - `run` and `build` link the program at `-O2`. `--fast` links it with the prebuilt SDK archive and the shared objects of its library units.
+  - `run` and `build` compile the program's own code at `-O2` and link it with the prebuilt SDK archive and the
+    `-O2` objects of the library units it reaches. Each unit is compiled once for every program, with a section for
+    each function, and the link keeps only what the program reaches. An installed toolchain links the same units from
+    its library archive.
+  - `--fast` compiles the program at `-O0` and links the `-O1` shared objects of its library units.
   - A release links each toolchain program statically from its optimized objects.
   - `giz live` links live units at `-O0` into a shared object for each generation.
-- **A compiler change rebuilds the library units.** The first `--fast` build or live generation of a GizApp app after
+- **A compiler change rebuilds the library units.** The first build or live generation of a GizApp app after
   it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
   after the units its `depends` names in `structure/packages`. A unit no file of the program reaches is not built
   or loaded: a GizApp app links no ai or hw unless it imports them, and `CREATE EXTENSION pgml` works where the
