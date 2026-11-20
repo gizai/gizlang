@@ -278,7 +278,8 @@ method, with no annotation, and compiles to a direct call.
   is left out), a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
   the type expected (`const u: User = JSON.parse(s);`): a missing field is an error unless its type takes `undefined`,
-  an unknown field is skipped, and a wrong value throws a gizlang/json `JsonError`. Where no type is expected it reads a
+  an unknown field is skipped, a record also reads from an array of its fields in order (`[3, 4]` for a `Point`, as
+  data files write points), and a wrong value throws a gizlang/json `JsonError`. Where no type is expected it reads a
   `Json` value, which reads as in TypeScript: `o.x`, `o["x"]` and `o[i]` (null when missing), and it prints as JSON. A
   class instance is not written or read yet.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
