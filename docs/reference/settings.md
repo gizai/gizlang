@@ -161,6 +161,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_AI_MODEL` | The chat model that giz ai chat, giz ai serve and Giz Desk run when no model is named. Unset: the catalog's default for this computer's GPU memory, which giz ai models shows. | ai |
 | `AI_EFFORT` | The reasoning effort of giz ai chat and of an agent when none is given: low, medium, high or xhigh. Unset: no thinking in giz ai chat without --think, and the model's own in an agent. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
+| `GIZ_WORKER_RELEASE_AFTER` | The seconds with no job after which an AI worker gives its device memory back; the next job loads the model again. Unset: it keeps the memory until POST /v1/models/unload. | ai |
 
 ## Giz and GizStack accounts
 
@@ -241,6 +242,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_SOURCE` | Source file that giz run or giz test built the program from, so a fault names its lines; the program removes it at start. | run, test |
 | `GIZLANG_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `GIZLANG_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
+| `GIZLANG_TEST_ALONE` | 1 runs each test of a file in a process of its own, so one test's GPU context does not stay for the next; the test runner sets it for a GPU test file. | test |
 | `GIZLANG_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `GIZPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which giz upgrade runs. | upgrade |
