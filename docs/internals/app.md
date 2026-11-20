@@ -6,9 +6,19 @@ description: "How GizApp is built: the request path, pages, models, actions, liv
 GizApp (`gizapp`, `app/`) owns pages, actions and live views for the web, terminals and desktop windows. This page
 describes their request path, models and owners.
 
-The framework and client kernel form the `app` build unit. GizBrowser imports the same client contracts and kernel.
-The internal `app-host` build unit owns `gizapp/host`, `gizapp/tui` and `gizapp/window` over both. It has no separate
-package or import name. A web server loads only the framework; a terminal or window app adds its host and renderer.
+GizApp is one library (`gizapp`) in four build units, each compiled once and linked only by a program that reaches it:
+
+| Unit | Holds | Depends on |
+| --- | --- | --- |
+| `app-client` | The page client: the one kernel (`gizapp/client/kernel`), its page contract and the protocol | the SDK |
+| `app` | The framework: pages, actions, live views, tables, the server | `app-client`, `model` |
+| `app-surface` | Surface programs in a page and networked players (`gizapp/surface`, `gizapp/netplay`) | `app`, `game` |
+| `app-host` | `gizapp/host`, `gizapp/tui`, `gizapp/window`, `gizapp/play` | `app`, `app-surface`, `browser`, `game` |
+
+GizBrowser hosts the client kernel natively, so it depends on `app-client` and not on the framework. A web server
+loads only the framework. A terminal or window app adds its host and renderer. Only an app with a surface links
+`gizgame`. The units have no separate package or import name. `gizdb/app` (unit `db-app`) runs an app on a GizDB folder
+of its own process: the database engine (`db`) does not depend on GizApp.
 
 | Topic | Owner |
 | --- | --- |
