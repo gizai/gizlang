@@ -168,7 +168,7 @@ and the sky draw linear radiance into a `Post`'s HDR targets (`rgba16float`, wit
 `present` resolves the frame against its history (temporal antialiasing: the camera that `jittered` gives moves by a
 sub-pixel Halton step each frame, and each pixel reprojects through its depth, clamped to its neighborhood), adds a
 bloom chain (a soft bright-pass, then dual-filter levels down and added back up) and one composite of
-ACES tone mapping and sRGB encoding onto the surface. It is the one path of every 3D frame: the Stage, the
+Unreal's grade and film curve and sRGB encoding onto the surface. It is the one path of every 3D frame: the Stage, the
 viewer and Collect use it, and `radiance` turns an authored sky or fog color into the radiance that shows as that
 color. `draw` returns its last pass for a 2D overlay. `add` declares one geometry and material with
 its `Maps` (color, metal-roughness, normal, occlusion and emissive image files); `model` declares the parts that
