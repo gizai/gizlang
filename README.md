@@ -54,6 +54,7 @@ macOS needs Apple's Command Line Tools (`xcode-select --install`). See
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Build an agent | [Agent SDK](docs/guides/agent.md) · [GizDesk](docs/guides/desk.md) |
+| Build a game | [Games](docs/guides/games.md) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Move an existing application | [Migrate](docs/guides/migrate.md) |
 | Use your Giz account from the command line | [Giz account](docs/guides/giz-account.md) |
