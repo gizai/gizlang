@@ -37,6 +37,7 @@ Each lab is a complete walkthrough that you can run.
 | Compute and generate images and video | [Compute and generative AI](guides/compute.md), [hardware and devices](guides/hardware.md) |
 | Train classical ML models | [Machine learning in code and SQL](guides/ml.md) |
 | Build or use an agent | [Agent SDK](guides/agent.md), [GizDesk application](guides/desk.md) |
+| Make a game | [Games: the declaration, as data files or as Gizlang values](guides/games.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
 | Move an existing system | [Migration](guides/migrate.md) |
 | Access account services | [Giz account CLI](guides/giz-account.md) |
