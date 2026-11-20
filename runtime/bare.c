@@ -9,6 +9,7 @@
 #include "bare.h"
 #include "process.h"
 #include "services.h"
+#include "value_layout.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -108,6 +109,83 @@ int64_t gizlang_native_allocate(int32_t *status, Gizlang_Context *ctx, int64_t b
 }
 int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t address) {
     (void)status; (void)ctx; free((void *)(uintptr_t)address); return 0;
+}
+
+/* A native resource a value owns and a ledger of them (gizlang/native own, ledger, enter, leave), as native.c gives
+ * them. A module loads no native library, so the only releases are the runtime's own: memory (kind 0) and a ledger
+ * (kind 2). A release is its kind plus one here, not a function's address: a Wasm call through a pointer must match
+ * the function's exact type, and native.c calls one release with two words or with four. One thread: no lock. */
+typedef struct { uint64_t release, a; } Kept;
+typedef struct { Kept *entries; int64_t count, capacity; } Ledger;
+static void release_run(uint64_t release, uint64_t a);
+static void ledger_run(Ledger *l) {
+    Kept *entries = l->entries; int64_t count = l->count;
+    l->entries = 0; l->count = 0; l->capacity = 0;
+    for (int64_t i = count - 1; i >= 0; i--) release_run(entries[i].release, entries[i].a);
+    free(entries);
+}
+static void release_run(uint64_t release, uint64_t a) {
+    if (release == 1) free((void *)(uintptr_t)a);
+    else if (release == 3 && a) { Ledger *l = (Ledger *)(uintptr_t)a; ledger_run(l); free(l); }
+}
+int64_t gizlang_native_release(int32_t *status, Gizlang_Context *ctx, int64_t kind) {
+    (void)ctx;
+    if (kind == 0 || kind == 2) return kind + 1;
+    *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "no such native release in a Wasm module"); return 0;
+}
+typedef struct { uint64_t value, release, a; } OwnedCaptures;
+typedef struct { Gizlang_CallableBox box; OwnedCaptures captures; } OwnedBox;
+static const Gizlang_ValueLayout owned_captures = {GIZLANG_VALUE_SCALAR, 0, sizeof(OwnedCaptures), _Alignof(OwnedCaptures), NULL, NULL, 0};
+static int64_t owned_code(int32_t *status, Gizlang_Context *ctx, int64_t env) {
+    (void)status; (void)ctx; return (int64_t)((OwnedBox *)(uintptr_t)env)->captures.value;
+}
+static void owned_drop(Gizlang_Context *ctx, void *data) {
+    (void)ctx; OwnedCaptures *owned = &((OwnedBox *)data)->captures; release_run(owned->release, owned->a);
+}
+static void owned_mark(void *data) { (void)data; }
+int64_t gizlang_native_own(int32_t *status, Gizlang_Context *ctx, int64_t value, int64_t release, int64_t a, int64_t b, int64_t queue) {
+    (void)b;
+    if (queue) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "no native queue in a Wasm module"); return 0; }
+    OwnedBox *owned = gizlang_buffer_allocate(ctx, sizeof(OwnedBox));
+    if (!owned) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    *owned = (OwnedBox){{(void (*)(void))owned_code, (void (*)(void *, void *))owned_drop, (void (*)(void *))owned_mark, &owned_captures, offsetof(OwnedBox, captures)},
+                        {(uint64_t)value, (uint64_t)release, (uint64_t)a}};
+    return (int64_t)(uintptr_t)owned;
+}
+int64_t gizlang_native_ledger(int32_t *status, Gizlang_Context *ctx, int64_t first) {
+    (void)ctx; (void)first;
+    Ledger *l = calloc(1, sizeof(Ledger));
+    if (!l) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    return (int64_t)(uintptr_t)l;
+}
+int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+                                    int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)ctx; (void)b; (void)c; (void)d;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l || !release) return 0;
+    if (l->count == l->capacity) {
+        int64_t grown = l->capacity ? l->capacity * 2 : 16;
+        Kept *more = realloc(l->entries, (size_t)grown * sizeof(Kept));
+        if (!more) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+        l->entries = more; l->capacity = grown;
+    }
+    l->entries[l->count++] = (Kept){(uint64_t)release, (uint64_t)a};
+    return 0;
+}
+int64_t gizlang_native_ledger_leave(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+                                    int64_t count, int64_t a, int64_t b) {
+    (void)status; (void)ctx; (void)count; (void)b;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
+    for (int64_t i = l->count - 1; i >= 0; i--) {
+        if (l->entries[i].release != (uint64_t)release || l->entries[i].a != (uint64_t)a) continue;
+        memmove(&l->entries[i], &l->entries[i + 1], (size_t)(l->count - i - 1) * sizeof(Kept));
+        l->count--; break;
+    }
+    return 0;
+}
+int64_t gizlang_native_ledger_run(int32_t *status, Gizlang_Context *ctx, int64_t ledger) {
+    (void)status; (void)ctx;
+    if (ledger) ledger_run((Ledger *)(uintptr_t)ledger);
+    return 0;
 }
 
 /* Replay (runtime/replay.h) is native only: it stays off, so generated code
