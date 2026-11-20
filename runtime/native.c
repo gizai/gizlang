@@ -16,6 +16,7 @@
 #include "win32.h"
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -224,7 +225,15 @@ int64_t gizlang_native_parallel(int32_t *status, Gizlang_Context *ctx, int64_t k
  * value it reaches; without it, it read VALUE as a layout (R-40401 in a GPU
  * Buffer under GC stress). The captures are words: nothing to trace. */
 typedef struct Released { struct Released *next; W release, a, b; } Released;
-typedef struct { _Atomic(Released *) head; } Queue;
+/* REFS: the queue's owner (Native.queue) and each Owned that names it. Once the owner is gone (CLOSED, queue_free), a
+ * drop runs nothing (the memory went with its owner's ledger) and the last reference frees the queue. */
+typedef struct { _Atomic(Released *) head; _Atomic int64_t refs; _Atomic int closed; } Queue;
+static void queue_unref(Queue *q) {
+    if (atomic_fetch_sub(&q->refs, 1) != 1) return;
+    Released *at = atomic_exchange(&q->head, NULL);
+    while (at) { Released *next = at->next; free(at); at = next; }
+    free(q);
+}
 typedef struct { W value, release, a, b; Queue *queue; } OwnedCaptures;
 typedef struct { Gizlang_CallableBox box; OwnedCaptures captures; } OwnedBox;
 static const Gizlang_ValueLayout owned_captures = {GIZLANG_VALUE_SCALAR, 0, sizeof(OwnedCaptures), _Alignof(OwnedCaptures), NULL, NULL, 0};
@@ -236,21 +245,25 @@ static void owned_drop(Gizlang_Context *ctx, void *data) {
     (void)ctx;
     Owned *owned = &((OwnedBox *)data)->captures;
     if (!owned->release) return;
+    if (owned->queue && atomic_load(&owned->queue->closed)) { queue_unref(owned->queue); return; }
     if (owned->queue) {
         Released *item = malloc(sizeof(*item));
         if (item) {
             *item = (Released){NULL, owned->release, owned->a, owned->b};
             Released *head = atomic_load(&owned->queue->head);
             do item->next = head; while (!atomic_compare_exchange_weak(&owned->queue->head, &head, item));
+            queue_unref(owned->queue);
             return;
         }
     }
     ((void (*)(W, W))(uintptr_t)owned->release)(owned->a, owned->b);
+    if (owned->queue) queue_unref(owned->queue);
 }
 static void owned_mark(void *data) { (void)data; }
 int64_t gizlang_native_own(int32_t *status, Gizlang_Context *ctx, int64_t value, int64_t release, int64_t a, int64_t b, int64_t queue) {
     OwnedBox *owned = gizlang_buffer_allocate(ctx, sizeof(OwnedBox));
     if (!owned) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    if (queue && release) atomic_fetch_add(&((Queue *)(uintptr_t)queue)->refs, 1);
     *owned = (OwnedBox){{(void (*)(void))owned_code, (void (*)(void *, void *))owned_drop, (void (*)(void *))owned_mark, &owned_captures, offsetof(OwnedBox, captures)},
                         {(W)value, (W)release, (W)a, (W)b, (Queue *)(uintptr_t)queue}};
     return (int64_t)(uintptr_t)owned;
@@ -259,14 +272,17 @@ int64_t gizlang_native_queue(int32_t *status, Gizlang_Context *ctx) {
     (void)ctx;
     Queue *queue = calloc(1, sizeof(Queue));
     if (!queue) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    atomic_store(&queue->refs, 1);
     return (int64_t)(uintptr_t)queue;
 }
 /* A ledger (Native.ledger): the releases of what a native library took and has not given back yet (a driver's memory,
- * a context it retained), each RELEASE(A, B). Its owner (Native.own of the ledger, with ledger_close) runs them when it
- * is dropped, as when its World ends: FIRST() (a device's synchronize, or 0) and then each, newest first. Before, a
- * World that ended kept all the device memory its Gpu had taken (2.6 GB after 30 tests in one process, 2026-11-20).
- * Native.leave takes one out when the library gave it back itself. A lock: a World's tasks may run on threads. */
-typedef struct { W release, a, b; } LedgerEntry;
+ * a window, a session, a context it retained), each RELEASE(A, B, C, D) (a C function of up to four integer words: one
+ * of fewer arguments ignores the rest). The value that holds it runs them when it is dropped, as when its World ends:
+ * FIRST() (a device's synchronize, or 0) and then each, newest first; Native.close runs them at once (a dispose), and
+ * the ledger stays, empty. Native.leave takes one out when the library gave it back itself. A World that ended kept
+ * all the device memory its Gpu had taken before (2.6 GB after 30 tests in one process, 2026-11-20). A lock: a World's
+ * tasks may run on threads. */
+typedef struct { W release, a, b, c, d; } LedgerEntry;
 typedef struct { atomic_flag lock; W first; LedgerEntry *entries; int64_t count, capacity; } Ledger;
 static void ledger_lock(Ledger *l) { while (atomic_flag_test_and_set_explicit(&l->lock, memory_order_acquire)) {} }
 static void ledger_unlock(Ledger *l) { atomic_flag_clear_explicit(&l->lock, memory_order_release); }
@@ -277,9 +293,10 @@ int64_t gizlang_native_ledger(int32_t *status, Gizlang_Context *ctx, int64_t fir
     atomic_flag_clear(&l->lock); l->first = (W)first;
     return (int64_t)(uintptr_t)l;
 }
-int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release, int64_t a, int64_t b) {
+int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+                                    int64_t a, int64_t b, int64_t c, int64_t d) {
     (void)ctx;
-    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l || !release) return 0;
     ledger_lock(l);
     if (l->count == l->capacity) {
         int64_t grown = l->capacity ? l->capacity * 2 : 16;
@@ -287,34 +304,67 @@ int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64
         if (!more) { ledger_unlock(l); *status = GIZLANG_FAULT_MEMORY; return 0; }
         l->entries = more; l->capacity = grown;
     }
-    l->entries[l->count++] = (LedgerEntry){(W)release, (W)a, (W)b};
+    l->entries[l->count++] = (LedgerEntry){(W)release, (W)a, (W)b, (W)c, (W)d};
     ledger_unlock(l);
     return 0;
 }
-/* Takes out the newest entry of RELEASE with A, which the library gave back itself. */
-int64_t gizlang_native_ledger_leave(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release, int64_t a) {
+/* Takes out the newest entry of RELEASE whose first COUNT (1 or 2) words are A and B: the library gave it back itself. */
+int64_t gizlang_native_ledger_leave(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+                                    int64_t count, int64_t a, int64_t b) {
     (void)status; (void)ctx;
     Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
     ledger_lock(l);
     for (int64_t i = l->count - 1; i >= 0; i--) {
-        if (l->entries[i].release == (W)release && l->entries[i].a == (W)a) {
-            l->entries[i] = l->entries[--l->count];
+        if (l->entries[i].release == (W)release && l->entries[i].a == (W)a && (count < 2 || l->entries[i].b == (W)b)) {
+            memmove(&l->entries[i], &l->entries[i + 1], (size_t)(l->count - i - 1) * sizeof(LedgerEntry));
+            l->count--;
             break;
         }
     }
     ledger_unlock(l);
     return 0;
 }
+/* FIRST and the entries, newest first, outside the lock: a release may enter or leave (a session's end). */
+static void ledger_run(Ledger *l) {
+    ledger_lock(l);
+    LedgerEntry *entries = l->entries; int64_t count = l->count;
+    l->entries = NULL; l->count = 0; l->capacity = 0;
+    ledger_unlock(l);
+    if (count > 0 && l->first) ((void (*)(void))(uintptr_t)l->first)();
+    for (int64_t i = count - 1; i >= 0; i--) {
+        LedgerEntry e = entries[i];
+        ((void (*)(W, W, W, W))(uintptr_t)e.release)(e.a, e.b, e.c, e.d);
+    }
+    free(entries);
+}
+int64_t gizlang_native_ledger_run(int32_t *status, Gizlang_Context *ctx, int64_t ledger) {
+    (void)status; (void)ctx;
+    if (ledger) ledger_run((Ledger *)(uintptr_t)ledger);
+    return 0;
+}
 static void ledger_close(W ledger, W unused) {
     (void)unused;
     Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return;
-    if (l->first) ((void (*)(void))(uintptr_t)l->first)();
-    for (int64_t i = l->count - 1; i >= 0; i--) ((void (*)(W, W))(uintptr_t)l->entries[i].release)(l->entries[i].a, l->entries[i].b);
-    free(l->entries); free(l);
+    ledger_run(l); free(l);
 }
-/* The release that an owner of a ledger runs (Native.own): the ledger's entries, then the ledger. */
-int64_t gizlang_native_ledger_closer(int32_t *status, Gizlang_Context *ctx) {
-    (void)status; (void)ctx; return (int64_t)(uintptr_t)ledger_close;
+/* Native.allocate's memory given back, as a release (an Owned's or a ledger entry's). */
+static void block_free(W address, W unused) {
+    (void)unused;
+#ifdef _WIN32
+    _aligned_free((void *)(uintptr_t)address);
+#else
+    free((void *)(uintptr_t)address);
+#endif
+}
+/* The owner of a queue (Native.queue) is gone: the releases on it are dropped without running (what they gave back
+ * went with the owner's ledger), later drops run none, and the last reference frees it. */
+static void queue_free(W queue, W unused) {
+    (void)unused;
+    Queue *q = (Queue *)(uintptr_t)queue; if (!q) return;
+    atomic_store(&q->closed, 1);
+    Released *at = atomic_exchange(&q->head, NULL);
+    while (at) { Released *next = at->next; free(at); at = next; }
+    queue_unref(q);
 }
 /* The releases queued so far, oldest first, as words (release, a, b), taken
  * off the queue: the library runs them once the device is done. */
@@ -470,4 +520,39 @@ int64_t gizlang_native_unrecord(int32_t *status, Gizlang_Context *ctx, int64_t r
     while (list) { Record *next = list->next; free(list); list = next; }
     free(r);
     return 0;
+}
+/* A C callback (Native.callback) and a records list (Native.records) given back, as releases. */
+static void callback_free(W address, W unused) { int32_t status = 0; (void)unused; gizlang_native_uncallback(&status, NULL, (int64_t)address); }
+static void records_free(W records, W unused) { int32_t status = 0; (void)unused; gizlang_native_unrecord(&status, NULL, (int64_t)records); }
+/* A file descriptor closed, as a release. */
+static void descriptor_close(W fd, W unused) {
+    (void)unused;
+#ifdef _WIN32
+    _close((int)fd);
+#else
+    close((int)fd);
+#endif
+}
+/* A mapping of LENGTH bytes at ADDRESS given back, as a release. */
+static void memory_unmap(W address, W length) {
+#ifdef _WIN32
+    (void)length; UnmapViewOfFile((void *)(uintptr_t)address);
+#else
+    munmap((void *)(uintptr_t)address, (size_t)length);
+#endif
+}
+/* The runtime's own releases, for an Owned or a ledger entry: 0 Native.allocate's memory, 1 a queue, 2 a ledger,
+ * 3 a C callback, 4 a records list, 5 a file descriptor, 6 a mapping. */
+int64_t gizlang_native_release(int32_t *status, Gizlang_Context *ctx, int64_t kind) {
+    (void)ctx;
+    switch (kind) {
+    case 0: return (int64_t)(uintptr_t)block_free;
+    case 1: return (int64_t)(uintptr_t)queue_free;
+    case 2: return (int64_t)(uintptr_t)ledger_close;
+    case 3: return (int64_t)(uintptr_t)callback_free;
+    case 4: return (int64_t)(uintptr_t)records_free;
+    case 5: return (int64_t)(uintptr_t)descriptor_close;
+    case 6: return (int64_t)(uintptr_t)memory_unmap;
+    default: *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "no such native release"); return 0;
+    }
 }
