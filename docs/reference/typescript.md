@@ -51,8 +51,9 @@ A `let` local changes in place at any path: `o.lines[i].qty = 3; o.lines.push(l)
 function changes the value of its caller only through a `mut` parameter:
 `function add(o: mut Order, l: Line)`. An inner scope cannot declare a name again
 (`E_SHADOW`). You cannot assign to a `const`. `let x: T;` declares a local with no value yet: an optional type starts
-`undefined`, any other type its zero value (`0`, `""`, `false`, `[]`, an empty Map, a record of zero fields), where
-TypeScript refuses a read before the first assignment. A class instance has no zero value, so `let c: C;` is an error.
+`undefined`, any other type its zero value (`0`, `""`, `false`, `[]`, an empty Map, a record of zero fields, whose
+optional fields, functions too, are `undefined`), where TypeScript refuses a read before the first assignment. A
+class instance has no zero value, so `let c: C;` is an error.
 
 A `const` made from an object or array literal can change one step in: `o.f = x`, `v[i] = x`, `v.push(x)`. This is
 allowed only when nothing else holds the value: no other name, argument or lambda. A `return` or a spread may hold it.
@@ -279,7 +280,9 @@ method, with no annotation, and compiles to a direct call.
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
   the type expected (`const u: User = JSON.parse(s);`): a missing field is an error unless its type takes `undefined`,
   an unknown field is skipped, a record also reads from an array of its fields in order (`[3, 4]` for a `Point`, as
-  data files write points), and a wrong value throws a gizlang/json `JsonError`. Where no type is expected it reads a
+  data files write points), and a wrong value throws a gizlang/json `JsonError`. JSON holds no code: a field of a
+  function type (or an optional or a list of one) is left out when written, and starts undefined or empty when read,
+  so a record of data and the code that uses it reads from a data file. Where no type is expected it reads a
   `Json` value, which reads as in TypeScript: `o.x`, `o["x"]` and `o[i]` (null when missing), and it prints as JSON. A
   class instance is not written or read yet.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
