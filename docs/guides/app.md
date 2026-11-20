@@ -798,7 +798,8 @@ Run them in a test so a regression fails the suite.
 ### Answer slow or broken calls
 
 A handler call that runs longer than `Serving.limitMs` is cancelled and answers `504`; a fault answers `500`. A
-browser gets a page and a program gets the JSON error that every refusal uses.
+browser gets a page and a program gets the JSON error that every refusal uses. A streamed reply (a large file, a
+stream of events) may take longer: it is cut only when it writes nothing for `limitMs`.
 
 ### Update a page before the server answers
 
