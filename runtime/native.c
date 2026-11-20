@@ -261,6 +261,61 @@ int64_t gizlang_native_queue(int32_t *status, Gizlang_Context *ctx) {
     if (!queue) { *status = GIZLANG_FAULT_MEMORY; return 0; }
     return (int64_t)(uintptr_t)queue;
 }
+/* A ledger (Native.ledger): the releases of what a native library took and has not given back yet (a driver's memory,
+ * a context it retained), each RELEASE(A, B). Its owner (Native.own of the ledger, with ledger_close) runs them when it
+ * is dropped, as when its World ends: FIRST() (a device's synchronize, or 0) and then each, newest first. Before, a
+ * World that ended kept all the device memory its Gpu had taken (2.6 GB after 30 tests in one process, 2026-11-20).
+ * Native.leave takes one out when the library gave it back itself. A lock: a World's tasks may run on threads. */
+typedef struct { W release, a, b; } LedgerEntry;
+typedef struct { atomic_flag lock; W first; LedgerEntry *entries; int64_t count, capacity; } Ledger;
+static void ledger_lock(Ledger *l) { while (atomic_flag_test_and_set_explicit(&l->lock, memory_order_acquire)) {} }
+static void ledger_unlock(Ledger *l) { atomic_flag_clear_explicit(&l->lock, memory_order_release); }
+int64_t gizlang_native_ledger(int32_t *status, Gizlang_Context *ctx, int64_t first) {
+    (void)ctx;
+    Ledger *l = calloc(1, sizeof(Ledger));
+    if (!l) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    atomic_flag_clear(&l->lock); l->first = (W)first;
+    return (int64_t)(uintptr_t)l;
+}
+int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release, int64_t a, int64_t b) {
+    (void)ctx;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
+    ledger_lock(l);
+    if (l->count == l->capacity) {
+        int64_t grown = l->capacity ? l->capacity * 2 : 16;
+        LedgerEntry *more = realloc(l->entries, (size_t)grown * sizeof(LedgerEntry));
+        if (!more) { ledger_unlock(l); *status = GIZLANG_FAULT_MEMORY; return 0; }
+        l->entries = more; l->capacity = grown;
+    }
+    l->entries[l->count++] = (LedgerEntry){(W)release, (W)a, (W)b};
+    ledger_unlock(l);
+    return 0;
+}
+/* Takes out the newest entry of RELEASE with A, which the library gave back itself. */
+int64_t gizlang_native_ledger_leave(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release, int64_t a) {
+    (void)status; (void)ctx;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
+    ledger_lock(l);
+    for (int64_t i = l->count - 1; i >= 0; i--) {
+        if (l->entries[i].release == (W)release && l->entries[i].a == (W)a) {
+            l->entries[i] = l->entries[--l->count];
+            break;
+        }
+    }
+    ledger_unlock(l);
+    return 0;
+}
+static void ledger_close(W ledger, W unused) {
+    (void)unused;
+    Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return;
+    if (l->first) ((void (*)(void))(uintptr_t)l->first)();
+    for (int64_t i = l->count - 1; i >= 0; i--) ((void (*)(W, W))(uintptr_t)l->entries[i].release)(l->entries[i].a, l->entries[i].b);
+    free(l->entries); free(l);
+}
+/* The release that an owner of a ledger runs (Native.own): the ledger's entries, then the ledger. */
+int64_t gizlang_native_ledger_closer(int32_t *status, Gizlang_Context *ctx) {
+    (void)status; (void)ctx; return (int64_t)(uintptr_t)ledger_close;
+}
 /* The releases queued so far, oldest first, as words (release, a, b), taken
  * off the queue: the library runs them once the device is done. */
 void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, Gizlang_OwnedSlice *out) {
