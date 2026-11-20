@@ -887,6 +887,22 @@ static int spare_job(const char *dir,int n,int64_t worker,_Atomic int32_t *next,
     return -1;
 }
 #endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+/* A test in a process of its own (GIZLANG_TEST_ALONE=1, which `giz test` gives a GPU file): the CUDA context is the
+ * process's, and a World that ends gives none of its device memory back, so each test of a file kept what the ones
+ * before it took (2.6 GB after 30 small tests on an 8 GB card). Its process gives all of it back. */
+static int run_alone(FILE *out,int caught,const Gizlang_Test *test){
+    fflush(out);fflush(stdout);fflush(stderr);
+    pid_t pid=fork();
+    if(pid<0)return run_test(out,caught,test);
+    if(pid==0){int failed=run_test(out,caught,test);fflush(out);_exit(failed?1:0);}
+    int state=0;while(waitpid(pid,&state,0)<0&&errno==EINTR){}
+    if(WIFEXITED(state))return WEXITSTATUS(state)?1:0;
+    fprintf(out,"fail %lld 0 its process ended by signal %d\t%s\n",(long long)test->fingerprint,
+        WIFSIGNALED(state)?WTERMSIG(state):0,test->name);
+    return 1;
+}
+#endif
 /* argv[1], when given, selects tests by position ('1' runs one). The
  * selected tests run in up to one worker process per CPU (or per job token of
  * the run, test_jobs), each test in its own World; each worker takes the next
@@ -931,12 +947,15 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
             close(pipes[w][0]);FILE *out=fdopen(pipes[w][1],"w");FILE *scratch=tmpfile();
             if(!out||!scratch)_exit(2);
             int failures=0;int on_lane=tokens==0||w==0;
+            const char *alone_text=getenv("GIZLANG_TEST_ALONE");const int alone=alone_text&&!strcmp(alone_text,"1");
             for(;;){
                 int job=on_lane?-1:spare_job(jobs,tokens,w,next,lane,picked);
                 if(job==ON_LANE){on_lane=1;job=-1;}
                 if(!on_lane&&job<0)break;
                 const int32_t k=atomic_fetch_add(next,1);
-                if(k<picked){failures+=run_test(out,fileno(scratch),&tests[chosen[k]]);fflush(out);}
+                if(k<picked){
+                    failures+=(alone?run_alone:run_test)(out,fileno(scratch),&tests[chosen[k]]);fflush(out);
+                }
                 if(job>=0)close(job);
                 if(k>=picked)break;
             }
