@@ -31,8 +31,9 @@ your change needs.
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
 - **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang, one-off conversion and analysis scripts too. Do not
-  use Perl, Python or another script language, except for a special purpose such as a comparison with it. When Gizlang
-  lacks something or is slow, fix the language, SDK or compiler with a reproduction rather than working around it.
+  use Perl, Python or another script language to change a source file, except for a special purpose such as a comparison.
+  Edit source with the Edit tool. When Gizlang lacks something or is slow, fix the language, SDK or compiler with a
+  reproduction rather than working around it.
 
 ## Writing
 
@@ -76,11 +77,11 @@ bin/giz auth login                 # giz.ai's commands (tools/cli/npm, Node.js);
 bin/gizlang tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # retake the guidebook's GizDesk screenshots from a running Desk
 ```
 
-- Work in the one main checkout. Make no copy of the tree: no worktree, clone, export or temporary folder of it, on
-  this host or a build host. A worktree needs explicit permission from the maintainers first. Keep no work-in-progress commit
-  and no temporary branch; commit finished work yourself, in fairly large batches. Edit, `check` while you edit,
-  then run the tests of the changed paths once. CI runs the rest. Size a command to end within 10 s; run one over 5 s
-  in the background and keep working meanwhile.
+- Work in the one main checkout. Make no copy of the tree: no clone, export or temporary folder of it, on this host or
+  a build host. Keep no work-in-progress commit and no temporary branch; commit finished work yourself, in fairly large
+  batches. Edit, `check` while you edit, then run the tests of the changed paths once. Chain dependent steps with `&&`
+  (edit, `check`, build, test): a failed step stops the run, so nothing builds or tests an unchanged file. CI runs the
+  rest. Size a command to end within 10 s; run one over 5 s in the background and keep working meanwhile.
 - Use the profiler and the debugger first, not timers or prints you add by hand. A slow command is profiled before
   it is tuned: record it with `giz profile run` (on a host without `giz`: `GIZLANG_PROFILE=DIR/profile.%p`, then copy
   DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `giz debug`.
