@@ -84,6 +84,13 @@ static void census_type_name(CensusText *text, const Gizlang_HeapType *type) {
     /* A type of no name (a Ref of bytes, a vector, a tuple) gives its key words: its kinds (compiler/heaptype.giz). */
     if (!any) { census_say(text, "key"); for (uint64_t at = 0; at < words && at < 24; at++) { int64_t word; memcpy(&word, type->key + at * 8, 8); census_say(text, " %llu", (unsigned long long)word); } }
 }
+/* What each field of a type's objects owns, by the field's place in its record (the order of the type's name). */
+enum { CENSUS_FIELDS = 96, CENSUS_FIELD_TYPES = 8 };
+static const uint64_t CENSUS_FIELD_LEAST = 1 << 20;
+typedef struct { uint64_t bytes[CENSUS_FIELDS]; } CensusFields;
+static void census_field(void *user, int64_t field, uint64_t bytes) {
+    CensusFields *fields = user; if (field >= 0 && field < CENSUS_FIELDS) fields->bytes[field] += bytes;
+}
 /* The census of HEAP (none: the blocks only), TOP rows a part, into TEXT; TYPES is the caller's zeroed table. */
 static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, CensusTypes *types) {
     /* No rows asked (TOP 0: a measure at each growth) visits no object: the walk of what each owns cost a fifth of a load. */
@@ -93,6 +100,13 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     for (uint64_t i = 0; (int64_t)i < top && census_largest(types->rows, i, CENSUS_TYPES); i++) {
         census_say(text, "object %llu %llu ", (unsigned long long)types->rows[i].count, (unsigned long long)types->rows[i].bytes);
         census_type_name(text, types->rows[i].type); census_say(text, "\n");
+        /* The largest holders name their fields of a megabyte and more: the place counts from 0. */
+        if (i < CENSUS_FIELD_TYPES && types->rows[i].type && types->rows[i].bytes >= CENSUS_FIELD_LEAST) {
+            CensusFields fields; memset(&fields, 0, sizeof(fields));
+            gizlang_heap_visit_fields(heap, types->rows[i].type, census_field, &fields);
+            for (int64_t f = 0; f < CENSUS_FIELDS; f++)
+                if (fields.bytes[f] >= CENSUS_FIELD_LEAST) census_say(text, "field %llu %llu\n", (unsigned long long)f, (unsigned long long)fields.bytes[f]);
+        }
     }
     if (types->other.count)
         census_say(text, "object %llu %llu other\n", (unsigned long long)types->other.count, (unsigned long long)types->other.bytes);
@@ -108,8 +122,9 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     for (uint64_t i = 0; (int64_t)i < top && census_largest(classes, i, GIZLANG_BLOCK_CLASSES); i++)
         census_say(text, "block %llu %llu %llu\n", (unsigned long long)classes[i].count, (unsigned long long)classes[i].bytes,
                    (unsigned long long)(uintptr_t)classes[i].type);
-    census_say(text, "large %llu bytes %llu kept %llu largest %llu\n", (unsigned long long)blocks.large_count,
-               (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept);
+    census_say(text, "large %llu bytes %llu kept %llu largest %llu asked %llu\n", (unsigned long long)blocks.large_count,
+               (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept,
+               (unsigned long long)blocks.asked_past);
     census_flush(text);
 }
 typedef struct { char *data; size_t used, size; } CensusGrown;
