@@ -16,6 +16,8 @@ int64_t gizlang_entry_arguments(void);
 int64_t gizlang_entry_argument(int64_t index);
 /* Host: the wall clock in milliseconds since 1970-01-01 UTC. */
 int64_t gizlang_entry_clock(void);
+/* Host: a monotonic clock in nanoseconds (performance.now). */
+int64_t gizlang_entry_nanos(void);
 /* Host: fills LENGTH bytes at ADDRESS with random bytes: 0, or a negative error. */
 int64_t gizlang_entry_random(int64_t address, int64_t length);
 /* Host: the address of environment entry INDEX (NAME=VALUE, NUL-terminated), or 0 past the last. */
