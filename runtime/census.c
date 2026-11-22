@@ -81,7 +81,8 @@ static void census_type_name(CensusText *text, const Gizlang_HeapType *type) {
         if (named) { census_say(text, "%c", (int)word); any = 1; }
         inside = named;
     }
-    if (!any) census_say(text, "%p", (const void *)type);
+    /* A type of no name (a Ref of bytes, a vector, a tuple) gives its key words: its kinds (compiler/heaptype.giz). */
+    if (!any) { census_say(text, "key"); for (uint64_t at = 0; at < words && at < 24; at++) { int64_t word; memcpy(&word, type->key + at * 8, 8); census_say(text, " %llu", (unsigned long long)word); } }
 }
 /* The census of HEAP (none: the blocks only), TOP rows a part, into TEXT; TYPES is the caller's zeroed table. */
 static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, CensusTypes *types) {
