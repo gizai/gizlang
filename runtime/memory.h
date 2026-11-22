@@ -58,6 +58,8 @@ typedef struct {
     uint64_t size[GIZLANG_BLOCK_CLASSES], count[GIZLANG_BLOCK_CLASSES], bytes[GIZLANG_BLOCK_CLASSES];
     uint64_t used_pages, empty_pages, released_pages, large_count, large_bytes, kept_bytes, largest_kept, asked_past;
 } Gizlang_BlockCensus;
+/* Wasm's live large blocks: up to MOST pairs of a block and its bytes at OUT, the largest first; how many (0 elsewhere). */
+int64_t gizlang_block_larges(uint64_t *out, int64_t most);
 void gizlang_block_census(Gizlang_BlockCensus *census);
 /* Buffers shared between threads (marked, compiler/ownership.giz) leave the
  * budget of the World that marked them: the mark adds their bytes to this
