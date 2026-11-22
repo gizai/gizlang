@@ -86,7 +86,8 @@ static void census_type_name(CensusText *text, const Gizlang_HeapType *type) {
 }
 /* The census of HEAP (none: the blocks only), TOP rows a part, into TEXT; TYPES is the caller's zeroed table. */
 static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, CensusTypes *types) {
-    if (heap) gizlang_heap_visit(heap, census_count, types);
+    /* No rows asked (TOP 0: a measure at each growth) visits no object: the walk of what each owns cost a fifth of a load. */
+    if (heap && top > 0) gizlang_heap_visit(heap, census_count, types);
     census_say(text, "objects %llu bytes %llu\n", (unsigned long long)(heap ? gizlang_heap_live_objects(heap) : 0),
                (unsigned long long)(heap ? gizlang_heap_live_bytes(heap) : 0));
     for (uint64_t i = 0; (int64_t)i < top && census_largest(types->rows, i, CENSUS_TYPES); i++) {
