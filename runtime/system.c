@@ -2533,8 +2533,7 @@ int64_t gizlang_system_own_stream(int32_t *status,Gizlang_Context *context,int64
     gizlang_task_undefer(&stream->defer);if(!mode)gizlang_task_defer(context,&stream->defer);return 0;
 }
 
-/* Filesystem SDK ABI. Metadata travels in one record, including its error. */
-typedef struct {int64_t size,modified,kind,mode,error;} SystemFileInfo;
+/* Filesystem SDK ABI. Metadata travels in one record, including its error (runtime.h SystemFileInfo). */
 typedef struct {Gizlang_OwnedSlice target;int64_t error;} SystemLink;
 void gizlang_system_read_link(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length,SystemLink *out){
     memset(out,0,sizeof(*out));Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;out->error=UV_EBADF;return;}
@@ -2802,7 +2801,6 @@ void gizlang_system_temporary_path(int32_t *status,Gizlang_Context *context,int6
 /* Terminals, users and network interfaces for System. The C compiler lays out each OS's structures (termios, passwd,
  * sockaddr), which the SDK read at Linux's offsets before; libuv answers where it can, POSIX calls where it cannot, and
  * on Windows its console API, or UV_ENOSYS for what Windows does not have (user ids, groups). */
-typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_SystemText;
 /* TEXT, LENGTH bytes, as OUT's data, or ERROR. */
 static void system_text(int32_t *status, Gizlang_Context *context, const char *text, size_t length, int error, Gizlang_SystemText *out) {
     memset(out, 0, sizeof *out); out->error = error;

@@ -369,6 +369,62 @@ void gizlang_system_environment_all(int32_t *status, Gizlang_Context *context, i
 }
 /* Errors are Linux's -errno on a bare host, the numbers the SDK names (system.c gizlang_error_portable). */
 int64_t gizlang_error_portable(int32_t *status, Gizlang_Context *context, int64_t code) { (void)status; (void)context; return code; }
+/* A page has no files, users or host name: a directory or a file to open is ENOSYS (the SDK's NOT_SUPPORTED), so a
+ * program that keeps data on the machine (gizlang/kept) keeps none there. With no handle, the calls on a file or a
+ * directory are never reached; each is here so that a module which can reach them links (a rigged model's kept
+ * centers made every game with a character fail to link for the web). */
+#define BARE_NO_FILES (-38)
+int64_t gizlang_system_directory(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
+    (void)status; (void)context; (void)system; (void)address; (void)length; return BARE_NO_FILES;
+}
+int64_t gizlang_system_open_path(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length, int64_t mode) {
+    (void)status; (void)context; (void)system; (void)address; (void)length; (void)mode; return BARE_NO_FILES;
+}
+static int64_t no_handle(int32_t *status) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "no file handle in a Wasm module"); return 0; }
+void gizlang_system_info(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length, bool file, SystemFileInfo *out) {
+    (void)context; (void)handle; (void)address; (void)length; (void)file; memset(out, 0, sizeof *out); no_handle(status);
+}
+int64_t gizlang_system_rename_to(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t target, int64_t from, int64_t from_length, int64_t to, int64_t to_length) {
+    (void)context; (void)handle; (void)target; (void)from; (void)from_length; (void)to; (void)to_length; return no_handle(status);
+}
+int64_t gizlang_system_rename_to_no_replace(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t target, int64_t from, int64_t from_length, int64_t to, int64_t to_length) {
+    (void)context; (void)handle; (void)target; (void)from; (void)from_length; (void)to; (void)to_length; return no_handle(status);
+}
+int64_t gizlang_system_sub(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    (void)context; (void)handle; (void)address; (void)length; return no_handle(status);
+}
+int64_t gizlang_system_stage(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    (void)context; (void)handle; (void)address; (void)length; return no_handle(status);
+}
+int64_t gizlang_system_sync(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)context; (void)handle; return no_handle(status); }
+int64_t gizlang_system_remove(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
+    (void)context; (void)directory; (void)address; (void)length; return no_handle(status);
+}
+int64_t gizlang_system_make(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
+    (void)context; (void)directory; (void)address; (void)length; return no_handle(status);
+}
+int64_t gizlang_system_seek(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t offset) { (void)context; (void)handle; (void)offset; return no_handle(status); }
+void gizlang_system_read(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t limit, Gizlang_OwnedSlice *out) {
+    (void)context; (void)handle; (void)limit; out->address = 0; out->length = 0; no_handle(status);
+}
+void gizlang_system_read_at(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t offset, int64_t limit, Gizlang_OwnedSlice *out) {
+    (void)context; (void)handle; (void)offset; (void)limit; out->address = 0; out->length = 0; no_handle(status);
+}
+int64_t gizlang_system_failure(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)context; (void)handle; return no_handle(status); }
+int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t address, int64_t length) {
+    (void)context; (void)handle; (void)address; (void)length; return no_handle(status);
+}
+bool gizlang_system_close(int32_t *status, Gizlang_Context *context, int64_t handle) { (void)context; (void)handle; no_handle(status); return false; }
+/* No layer describes a code on a page: the SDK gives libuv's text. */
+void gizlang_system_layer_describe(int32_t *status, Gizlang_Context *context, int64_t code, Gizlang_OwnedSlice *out) {
+    (void)status; (void)context; (void)code; out->address = 0; out->length = 0;
+}
+void gizlang_system_user(int32_t *status, Gizlang_Context *context, int64_t system, int64_t uid, Gizlang_SystemText *out) {
+    (void)status; (void)context; (void)system; (void)uid; memset(out, 0, sizeof *out); out->error = BARE_NO_FILES;
+}
+void gizlang_system_host(int32_t *status, Gizlang_Context *context, int64_t system, Gizlang_SystemText *out) {
+    (void)status; (void)context; (void)system; memset(out, 0, sizeof *out); out->error = BARE_NO_FILES;
+}
 /* Ends the process with CODE (0-255); another code is EINVAL. */
 int64_t gizlang_system_exit(int32_t *status, Gizlang_Context *context, int64_t system, int64_t code) {
     (void)status; (void)context; (void)system;

@@ -21,6 +21,10 @@
 /* An owned string, bytes or Vec value. A nonzero address points at data that
  * follows a Gizlang_BufferHeader; address 0 is the empty value. */
 typedef struct { uint64_t address; int64_t length; } Gizlang_OwnedSlice;
+/* A file's metadata in one record, with its error (gizlang_system_info), and a system text or its error
+ * (gizlang_system_host, gizlang_system_user): the SDK reads them at these offsets on every host. */
+typedef struct { int64_t size, modified, kind, mode, error; } SystemFileInfo;
+typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_SystemText;
 /* The one check of an (address, length) pair that Gizlang passes to C: the length is not negative, and a nonzero
  * length has an address. An empty span may have address 0 (an owned value of length 0 is empty). */
 static inline int gizlang_span_ok(uint64_t address, int64_t length) {
