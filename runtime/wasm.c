@@ -107,6 +107,17 @@ __attribute__((export_name("gizlang_traced_thrown"))) uint64_t gizlang_traced_th
 __attribute__((export_name("gizlang_traced_thrown_length"))) int64_t gizlang_traced_thrown_length(void) { return gizlang_thrown_length; }
 __attribute__((export_name("gizlang_output"))) uint64_t gizlang_output(void) { return output.address; }
 __attribute__((export_name("gizlang_output_length"))) uint64_t gizlang_output_length(void) { return (uint64_t)output.length; }
+/* Where the memory is now (Memory.census, its TOP largest of each kind), written to the host's stream 3: a page's
+ * memory never shrinks, and no fault said what held it. */
+static int census_to_host(void *user, const char *bytes, size_t n) { (void)user; gizlang_host_write(3, bytes, n); return 1; }
+__attribute__((export_name("gizlang_census"))) int32_t gizlang_census(int64_t top) {
+    int32_t status = gizlang_bare_open();
+    if (status) return status;
+    /* The World's heap is seen only while a call runs (bare.c gizlang_services_heap): without it the census had no objects. */
+    gizlang_bare_running = &gizlang_bare_context;
+    gizlang_memory_census_fault(&gizlang_bare_context, top, census_to_host, NULL);
+    gizlang_bare_running = 0; return 0;
+}
 /* Where the host writes an export's name for gizlang_call (at most 256 bytes). */
 static char names[256];
 __attribute__((export_name("gizlang_name"))) uint64_t gizlang_name(void) { return (uint64_t)(uintptr_t)names; }
