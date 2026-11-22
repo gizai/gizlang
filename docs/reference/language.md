@@ -2194,7 +2194,9 @@ Use `assert` for a condition that must hold. It is the only contract form: a fai
   `parallel` body can call such a method when its implementations are pure.
 - A `Task.parallel` body can only fail and allocate. A body that throws makes the call throw its first failure in
   index order; the call then gives the values (`Vec<T>`). What it calls through values must declare a maximum of
-  `{fail, alloc}`.
+  `{fail, alloc}`. A module `const` of constants (a number, a string, a Vec or a record of them) is no state, so the
+  body may read it; a `let`, of the module or one that a closure captures, is state. The error names the calls that
+  bring a refused effect, down to the function that has it by itself.
 - A `Ref` in what a `Task.parallel` body captures, when the call starts, is R014: the workers cannot share the
   caller's heap. The check is of the values, so an `Option<Ref<T>>` field that is `undefined` then crosses.
 
