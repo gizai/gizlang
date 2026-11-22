@@ -48,7 +48,7 @@ int64_t gizlang_entry_environment(int64_t index) { (void)index; return 0; }
 
 /* Host calls: the entry module's `export function NAME(input: bytes): bytes` and `@Export("NAME")` ones
  * (compiler/entry.giz emitExports). The host writes the input into a buffer
- * from gizlang_input, which the call takes, and reads the result at
+ * from gizlang_input, which the call frees after the export ran, and reads the result at
  * gizlang_output until the next call frees it. */
 typedef void (*Gizlang_Export)(int32_t *status, Gizlang_Context *context, uint64_t address, int64_t length, Gizlang_OwnedSlice *out);
 typedef struct { const char *name; int64_t length; Gizlang_Export run; } Gizlang_ExportEntry;
@@ -95,6 +95,9 @@ __attribute__((export_name("gizlang_call"))) int32_t gizlang_call(uint64_t name,
     gizlang_bare_running = &gizlang_bare_context;
     found->run(&status, &gizlang_bare_context, input, input ? (int64_t)length : 0, &output);
     gizlang_bare_running = 0;
+    /* The export borrowed its input, as every function does its parameter: the call gives it back. Each call kept its
+     * input before: a page that gave a village's files held 290 MB of them through its play. */
+    { Gizlang_OwnedSlice taken = { input, (int64_t)length }; release(&taken); }
     if (status) output = (Gizlang_OwnedSlice){ 0, 0 };
     return status;
 }
