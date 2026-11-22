@@ -125,6 +125,19 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     census_say(text, "large %llu bytes %llu kept %llu largest %llu asked %llu\n", (unsigned long long)blocks.large_count,
                (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept,
                (unsigned long long)blocks.asked_past);
+    /* Wasm's largest live blocks with their first bytes: a block has no type, and its size and its first words say
+     * what it is (603,060 vertices of 32 bytes; a file's magic; text). */
+    enum { CENSUS_LARGES = 64 }; static uint64_t larges[2 * CENSUS_LARGES];
+    int64_t held = top > 0 ? gizlang_block_larges(larges, top < CENSUS_LARGES ? top : CENSUS_LARGES) : 0;
+    for (int64_t i = 0; i < held; i++) {
+        const unsigned char *at = (const unsigned char *)(uintptr_t)larges[2 * i]; char hex[48];
+        for (int k = 0; k < 24; k++) { hex[2 * k] = "0123456789abcdef"[at[k] >> 4]; hex[2 * k + 1] = "0123456789abcdef"[at[k] & 15]; }
+        census_say(text, "held %llu ", (unsigned long long)larges[2 * i + 1]); census_put(text, hex, 48);
+        /* Its holder, where its bytes are a buffer's (16 bytes of header first). */
+        int64_t field = 0; const Gizlang_HeapType *by = heap ? gizlang_heap_owner(heap, larges[2 * i] + 16, &field) : 0;
+        if (by) { census_say(text, " field %llu of ", (unsigned long long)field); census_type_name(text, by); }
+        census_put(text, "\n", 1);
+    }
     census_flush(text);
 }
 typedef struct { char *data; size_t used, size; } CensusGrown;
