@@ -214,12 +214,18 @@ int32_t gizlang_console_print(Gizlang_Context *ctx, int32_t stream, uint64_t add
     put(stream, "\n", 1);
     return 0;
 }
-/* `runtime R%03d`, as process.c prints a fault. */
+static void code(int32_t stream, int32_t status) {
+    if (status >= 0 && status < 100) put(stream, status < 10 ? "00" : "0", status < 10 ? 2 : 1);
+    decimal(stream, status < 0 ? 0 - (uint64_t)(int64_t)status : (uint64_t)status, status < 0);
+}
+/* `runtime R%03d`, as process.c prints a fault, after what was thrown on the error stream (`gizlang: R%03d thrown
+ * TEXT`, as gizlang_fault_report): a module that ended on a refused file call said nothing of why. */
 static void fault(int32_t status) {
-    say(1, "runtime R");
-    if (status >= 0 && status < 100) put(1, status < 10 ? "00" : "0", status < 10 ? 2 : 1);
-    decimal(1, status < 0 ? 0 - (uint64_t)(int64_t)status : (uint64_t)status, status < 0);
-    say(1, "\n");
+    if (gizlang_thrown_length >= 0) {
+        say(2, "gizlang: R"); code(2, status); say(2, " thrown ");
+        put(2, gizlang_thrown_text, (uint64_t)(gizlang_thrown_length < 4096 ? gizlang_thrown_length : 4096)); say(2, "\n");
+    }
+    say(1, "runtime R"); code(1, status); say(1, "\n");
 }
 /* The one World and the context code runs in: a process main opens and
  * closes it; host calls (gizlang_call) open it once and keep it, so state
