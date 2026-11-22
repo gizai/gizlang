@@ -92,6 +92,9 @@ typedef struct {
     void *live_generation;
     /* The caller's task and span (runtime/profile.h): a pool thread's samples in the section are theirs. */
     uint64_t profile_task, profile_span;
+    /* The frames of the first index that faulted, as its thread's context held them: the caller's report goes on from
+     * them. Without them a fault in a body named only `parallel` and its callers, not where it failed. */
+    Gizlang_Context fault;
 } Work;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -123,6 +126,12 @@ static void reclaim_waiting(void) {
     }
     pthread_mutex_unlock(&lock);
 }
+/* The fault report of FROM (its frames, lines and innermost arguments) into TO. */
+static void traced(Gizlang_Context *to, const Gizlang_Context *from) {
+    to->traced = from->traced; memcpy(to->trace, from->trace, sizeof to->trace); memcpy(to->lines, from->lines, sizeof to->lines);
+    to->arguments = from->arguments; memcpy(to->argument_bits, from->argument_bits, sizeof to->argument_bits);
+    memcpy(to->argument_text, from->argument_text, sizeof to->argument_text);
+}
 
 /* Run indexes until none is left or one faulted, on a stack whose limit is
  * FLOOR: the caller's own (a spawned task runs on a stack of its own, below
@@ -145,7 +154,7 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
         int64_t index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed);
         if (index >= work->count) break;
         int32_t status = work->run(&context, work->shared, index, work->cells + index * work->size);
-        if (status) { int expected = 0; atomic_compare_exchange_strong(&work->status, &expected, status); break; }
+        if (status) { int expected = 0; if (atomic_compare_exchange_strong(&work->status, &expected, status)) traced(&work->fault, &context); break; }
         (*ran)++;
         if (until && gizlang_clock_ns() >= until) break;
     }
@@ -402,5 +411,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     if (!outer) ctx->memory_remaining = work.budget;
     /* Every thread has left the section: its pin (gizlang_live_pin) is released. */
     gizlang_live_unpin(work.live_generation);
-    return atomic_load(&work.status);
+    const int32_t status = atomic_load(&work.status);
+    if (status) traced(ctx, &work.fault);
+    return status;
 }
