@@ -16,6 +16,7 @@ export async function instantiate(code, console = lines(), services = {}) {
         if (stream === 3) counted += new TextDecoder().decode(bytes); else console.write(stream, bytes);
     };
     const clock = () => BigInt(Date.now());
+    const nanos = () => BigInt(Math.round(performance.now() * 1000000));
     // getRandomValues fills at most 65536 bytes per call.
     const random = (address, length) => {
         for (let at = 0; at < Number(length); at += 65536) {
@@ -26,7 +27,7 @@ export async function instantiate(code, console = lines(), services = {}) {
     // System.exit ends the run: main returns its code, and a host call throws it.
     const quit = (code) => { throw new Exit(code); };
     // Bytes give {module, instance}; a Module (an edge host compiles it at deploy) gives the Instance.
-    const made = await WebAssembly.instantiate(code, { ...services, gizlang: { write, clock, random, quit } });
+    const made = await WebAssembly.instantiate(code, { ...services, gizlang: { write, clock, nanos, random, quit } });
     const instance = made instanceof WebAssembly.Instance ? made : made.instance;
     memory = instance.exports.memory;
     const x = instance.exports;

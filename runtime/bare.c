@@ -319,6 +319,8 @@ int64_t gizlang_system_time(int32_t *status, Gizlang_Context *context, int64_t s
 }
 /* Task.now: the same clock (the host's), in milliseconds. A game's loading screen moves by it. */
 int32_t gizlang_task_now(Gizlang_Context *context, int64_t *milliseconds) { (void)context; *milliseconds = gizlang_entry_clock(); return 0; }
+/* Task.nanos: the host's monotonic clock in nanoseconds, as the native runtime's (a frame's parts are timed by it). */
+int64_t gizlang_task_nanos(int32_t *status, Gizlang_Context *context) { (void)status; (void)context; return gizlang_entry_nanos(); }
 /* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
 uint64_t gizlang_system_entropy(int32_t *status, Gizlang_Context *context, int64_t system) {
     (void)context; (void)system; uint64_t bits = 0;
