@@ -62,9 +62,11 @@ an interactive program, run `giz profile run -- giz desk --terminal` directly in
 A host without `giz` records too: start the program there with `GIZLANG_PROFILE=DIR/profile.%p` (and
 `GIZLANG_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
 
-A game's page records too: `giz games measure --profile DIR URL` writes the page's own profile of its seconds of play
-to `DIR/0`. `resource DIR/0 gpu` gives each render pass's time by name (`kernels`); the browser gives no GPU clock, so
-no timeline holds them. Reading the times back paces the frames: the frame times of such a run read high.
+A game's page records too: `giz games measure --profile DIR URL` writes the page's own profile
+to `DIR/0`, from its first frame: its title, its picks (`--keys`), its load and its play. Each file the page fetched
+is a span `file NAME` with its bytes (`query DIR/0 --kind span --where "name~file "`). `resource DIR/0 gpu` gives each
+render pass's time by name (`kernels`); the first `webgpu.duration.ns:meshes` counter is the first frame of play. The
+browser gives no GPU clock, so no timeline holds them. Reading the times back paces the frames: the frame times of such a run read high.
 
 A recorded `giz build` or `giz test` runs on this machine, in one of its local build slots. On a build host, record
 there: `GIZLANG_PROFILE=DIR/%p` goes with the command to the host, and `giz profile explain DIR` in the slot's tree
