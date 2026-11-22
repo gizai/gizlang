@@ -496,7 +496,8 @@ Each `case` covers one kind, one time. A `switch` that covers every kind needs n
 ### Closures and function values
 
 - Arrow functions `(x: i64): i64 => { ... }` capture immutable values by value. A `let` that one names is a
-  shared cell (a `Ref`): the function and its lambdas see each other's changes. They cannot capture views or `mut`
+  shared cell (a `Ref`): the function and its lambdas see each other's changes. A `let` that changes only before the
+  first statement that makes such a lambda is captured by value instead, with no cell. They cannot capture views or `mut`
   parameters. A `mut` argument or a changing method reaches a cell in the call a statement runs first
   (`grow(x);`, `const n = x.pop();`, `expect(e.get(k)).toBe(1);`); elsewhere in an expression it is `E_IMMUTABLE`.
 - Named functions are values too.
