@@ -106,8 +106,8 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     for (uint64_t i = 0; (int64_t)i < top && census_largest(classes, i, GIZLANG_BLOCK_CLASSES); i++)
         census_say(text, "block %llu %llu %llu\n", (unsigned long long)classes[i].count, (unsigned long long)classes[i].bytes,
                    (unsigned long long)(uintptr_t)classes[i].type);
-    census_say(text, "large %llu bytes %llu kept %llu\n", (unsigned long long)blocks.large_count,
-               (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes);
+    census_say(text, "large %llu bytes %llu kept %llu largest %llu\n", (unsigned long long)blocks.large_count,
+               (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept);
     census_flush(text);
 }
 typedef struct { char *data; size_t used, size; } CensusGrown;
