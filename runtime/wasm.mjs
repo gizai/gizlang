@@ -9,7 +9,12 @@
 // As a Node command it runs main: node runtime/wasm.mjs PROGRAM.wasm
 export async function instantiate(code, console = lines(), services = {}) {
     let memory;
-    const write = (stream, address, length) => console.write(stream, new Uint8Array(memory.buffer, Number(address), Number(length)).slice());
+    // Stream 3 is the census (runtime/wasm.c gizlang_census), taken as text by census().
+    let counted = "";
+    const write = (stream, address, length) => {
+        const bytes = new Uint8Array(memory.buffer, Number(address), Number(length)).slice();
+        if (stream === 3) counted += new TextDecoder().decode(bytes); else console.write(stream, bytes);
+    };
     const clock = () => BigInt(Date.now());
     // getRandomValues fills at most 65536 bytes per call.
     const random = (address, length) => {
@@ -74,6 +79,12 @@ export async function instantiate(code, console = lines(), services = {}) {
         },
         /** A borrowed output, valid until the next call or memory growth. Consume it before returning to the host. */
         callView,
+        /** Where the program's memory is now, as text (Memory.census of its TOP largest of each kind). */
+        census(top = 16) {
+            counted = ""; const status = x.gizlang_census(BigInt(top));
+            if (status) throw fault(status);
+            return counted;
+        },
     };
 }
 /** System.exit's code, thrown out of the module. */

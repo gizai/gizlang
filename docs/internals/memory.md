@@ -125,10 +125,11 @@ fails with fault 11 on the thread that asks (the table below).
   would come back to its first is retired. `Memory.collections()` counts collections, so a
   table of Weak values (an intern table) drops its dead entries when it changed.
 - `Memory.census(top)` says where the memory is, as text: the World's Ref objects by type (count and
-  bytes, a type by the names in its key), the allocator's blocks of every thread by size class with
+  bytes with the buffers each holds, a type by the names in its key), the allocator's blocks of every thread by size class with
   the pages that hold them, the empty pages kept and given back, and the blocks past 64 KiB. It walks
   every object and page, so it is for finding where memory went, not for a hot path. A memory-limit fault prints
-  it after its stack, from static storage (runtime/process.c print_census).
+  it after its stack, from static storage (runtime/process.c print_census). A page's program gives it with
+  `program.census(top)` (runtime/wasm.mjs); `giz games measure --profile DIR` keeps it at play in `census.txt`.
 - `Memory.pin(r)` gives a u64 word that keeps its object alive until `Memory.unpin(word)`, for a
   table outside the program's values (a VM's cache of compiled code per JS object, a native's
   handle). The word is the Ref's own bits; `Memory.pinned<T>(word)` gives the Ref back, or
