@@ -56,7 +56,7 @@ int gizlang_cgroup_folder(char *path, size_t room);
 enum { GIZLANG_BLOCK_CLASSES = 88 };
 typedef struct {
     uint64_t size[GIZLANG_BLOCK_CLASSES], count[GIZLANG_BLOCK_CLASSES], bytes[GIZLANG_BLOCK_CLASSES];
-    uint64_t used_pages, empty_pages, released_pages, large_count, large_bytes, kept_bytes, largest_kept;
+    uint64_t used_pages, empty_pages, released_pages, large_count, large_bytes, kept_bytes, largest_kept, asked_past;
 } Gizlang_BlockCensus;
 void gizlang_block_census(Gizlang_BlockCensus *census);
 /* Buffers shared between threads (marked, compiler/ownership.giz) leave the
