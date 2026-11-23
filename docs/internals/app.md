@@ -185,7 +185,7 @@ handler worker and its children without ending unrelated services of the HTTP se
 ### Games
 
 `gizapp/play` hosts a game, a surface program with the exports `initialize`, `frame`, `snapshot`, `restore` and
-optionally `cues`, `file` and `net`. A gizgame `Play` gives them: they are `@Export` functions of `gizgame/view` that call
+optionally `cues`, `file` and `net`. A gizgame `Play` gives them: they are `@Export` functions of `gizgame/play` that call
 the last Play made, so a game module declares none. The same program runs in a window (`host`), on a page (`--web`, with the module
 from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the exports with the same JSON and bytes.
 
