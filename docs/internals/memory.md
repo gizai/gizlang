@@ -47,7 +47,10 @@ fails with fault 11 on the thread that asks (the table below).
   the caller one more owner (`gizlang_services_ref_load`: one copy of the fixed bytes, no
   buffer copy). A store gives the object the new value and drops the old one. A write to a
   loaded value copies only what it changes. A read of one field, `Memory.load(r).f` or a class
-  instance's `obj.f`, copies only that field (`gizlang_services_ref_field`). Its temporary holds
+  instance's `obj.f`, loads only that field from the object's payload. A function resolves the
+  payload once (`gizlang_services_ref_payload`: owner thread, generation, type, taken, writer and
+  lent) and its later reads of the same Ref load from it, up to the next call or join; after any
+  call it resolves again. A read is counted once per resolve. Its temporary holds
   that field alone, and the drop at the end of the statement releases and clears only that field.
   A read of one cell that needs no drop, `obj.f[i]`, releases the field at once, so a write to
   `obj.f` in the same statement finds its buffer unshared and does not copy it.
