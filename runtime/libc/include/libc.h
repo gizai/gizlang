@@ -2086,6 +2086,7 @@ double remainder(double x, double y);
 double sqrt(double x);
 double cbrt(double x);
 double hypot(double x, double y);
+float hypotf(float x, float y);
 double pow(double x, double y);
 double exp(double x);
 double exp2(double x);
