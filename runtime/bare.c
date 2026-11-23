@@ -15,15 +15,12 @@
 
 
 /* The C library functions the compiler emits for copies and comparisons, and
- * the runtime package uses. Built with -fno-builtin, so these loops are not
- * turned back into calls. */
-void *memcpy(void *to, const void *from, size_t n) { unsigned char *d = to; const unsigned char *s = from; while (n--) *d++ = *s++; return to; }
-void *memmove(void *to, const void *from, size_t n) {
-    unsigned char *d = to; const unsigned char *s = from;
-    if (d < s) { while (n--) *d++ = *s++; } else { d += n; s += n; while (n--) *--d = *--s; }
-    return to;
-}
-void *memset(void *to, int c, size_t n) { unsigned char *d = to; while (n--) *d++ = (unsigned char)c; return to; }
+ * the runtime package uses. Wasm compiles with bulk memory (bare.giz
+ * targetFlags): each builtin is one memory.copy or memory.fill, never a call
+ * back here. Without that flag these would call themselves. */
+void *memcpy(void *to, const void *from, size_t n) { return __builtin_memcpy(to, from, n); }
+void *memmove(void *to, const void *from, size_t n) { return __builtin_memmove(to, from, n); }
+void *memset(void *to, int c, size_t n) { return __builtin_memset(to, c, n); }
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *x = a, *y = b;
     for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
