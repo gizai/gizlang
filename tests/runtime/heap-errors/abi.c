@@ -15,7 +15,7 @@ uintptr_t heap_api(const char *name) {
     ENTRY(gizlang_heap_replace)
     ENTRY(gizlang_heap_lend)
     ENTRY(gizlang_heap_return)
-    ENTRY(gizlang_heap_field)
+    ENTRY(gizlang_heap_payload)
     ENTRY(gizlang_heap_destroy)
     ENTRY(gizlang_heap_hold)
     ENTRY(gizlang_heap_release_hold)
