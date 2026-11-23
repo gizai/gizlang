@@ -368,7 +368,9 @@ gives for that type, fixed at compile time, except that a type names no module p
 The description ends with `"types"`: the same description of every record and union that the type reaches through its fields, cases, vectors and references (each once, a generic type through its arguments), so a program reads a nested type without a second call.
 A program turns a value of a record or union type into words and back as `Memory.flatten(value)` and
 `Memory.unflatten<T>(words)`: each node is its layout kind and its contents (runtime/value.giz), so a program
-reads any record without generated code.
+reads any record without generated code. `Memory.unflattenAt<T>(words, at, length)` reads the value from a part of
+the words in place, with no copy. A type of scalars and references in records takes one copy of a cached word template
+and a store of each leaf; the way back checks each constant word.
 
 ### Annotations
 
