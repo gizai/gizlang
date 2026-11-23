@@ -80,9 +80,9 @@ int32_t gizlang_value_encode(const Gizlang_ValueLayout *,const void *value,
 int32_t gizlang_value_decode(const Gizlang_ValueLayout *,const unsigned char *buffer,uint64_t length,
                            void *destination,Gizlang_Context *context);
 /* A value as words a program reads without its layout (the flat form, runtime/value.giz), in a new buffer owned once;
- * and back: OUT is zeroed, then built, or zeroed again on a failure. */
+ * and back from the LENGTH bytes at AT of DATA: OUT is zeroed, then built, or zeroed again on a failure. */
 int32_t gizlang_value_flatten(Gizlang_Context *,const Gizlang_ValueLayout *,const void *value,Gizlang_OwnedSlice *out);
-int32_t gizlang_value_unflatten(Gizlang_Context *,const Gizlang_ValueLayout *,const Gizlang_OwnedSlice *data,void *out);
+int32_t gizlang_value_unflatten(Gizlang_Context *,const Gizlang_ValueLayout *,const Gizlang_OwnedSlice *data,int64_t at,int64_t length,void *out);
 /* Every active Ref, including nested vectors and variants, to HEAP's edge visit (gizlang_heap_edge); no conservative
  * stack scan or allocation. A type's compiled walk calls it for a callable's captures and a boxed word. */
 int32_t gizlang_value_trace(const Gizlang_ValueLayout *,const void *,void *heap);
