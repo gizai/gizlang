@@ -78,6 +78,11 @@ static void *native_load(const char *name, int flags) {
             memcpy(self + length, name, n + 1);
             void *beside = dlopen(self, flags);
             if (beside) return beside;
+            /* A file that lies there and does not load is the answer, with the loader's reason: the search of the
+             * system after it said only that no such file was found. */
+#if !defined(_WIN32)
+            if (access(self, F_OK) == 0) return NULL;
+#endif
         }
     }
     return dlopen(name, flags);
