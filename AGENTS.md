@@ -31,9 +31,11 @@ your change needs.
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
 - **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang, one-off conversion and analysis scripts too. Do not
-  use Perl, Python or another script language to change a source file, except for a special purpose such as a comparison.
-  Edit source with the Edit tool. When Gizlang lacks something or is slow, fix the language, SDK or compiler with a
-  reproduction rather than working around it.
+  run Python, Perl, a shell script or another script language for a task, a check or an edit; a reference model is
+  compared through files it published, not by running its code. `giz structure` refuses a script file (rule `script`)
+  that is not a declared source of its package: the Python a Gizlang engine runs, an installer, a file another
+  system's format sets. Edit source with the Edit tool. When Gizlang lacks something or is slow, fix the language, SDK
+  or compiler with a reproduction rather than working around it.
 
 ## Writing
 
