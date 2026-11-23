@@ -129,13 +129,16 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
      * what it is (603,060 vertices of 32 bytes; a file's magic; text). */
     enum { CENSUS_LARGES = 64 }; static uint64_t larges[2 * CENSUS_LARGES];
     int64_t held = top > 0 ? gizlang_block_larges(larges, top < CENSUS_LARGES ? top : CENSUS_LARGES) : 0;
+    /* Each one's holder, where its bytes are a buffer's (16 bytes of header first), in one walk of the heap. */
+    static uint64_t owners[3 * CENSUS_LARGES];
+    for (int64_t i = 0; i < held; i++) { owners[3 * i] = larges[2 * i] + 16; owners[3 * i + 1] = 0; owners[3 * i + 2] = 0; }
+    if (heap && held > 0) gizlang_heap_owners(heap, owners, held);
     for (int64_t i = 0; i < held; i++) {
         const unsigned char *at = (const unsigned char *)(uintptr_t)larges[2 * i]; char hex[48];
         for (int k = 0; k < 24; k++) { hex[2 * k] = "0123456789abcdef"[at[k] >> 4]; hex[2 * k + 1] = "0123456789abcdef"[at[k] & 15]; }
         census_say(text, "held %llu ", (unsigned long long)larges[2 * i + 1]); census_put(text, hex, 48);
-        /* Its holder, where its bytes are a buffer's (16 bytes of header first). */
-        int64_t field = 0; const Gizlang_HeapType *by = heap ? gizlang_heap_owner(heap, larges[2 * i] + 16, &field) : 0;
-        if (by) { census_say(text, " field %llu of ", (unsigned long long)field); census_type_name(text, by); }
+        const Gizlang_HeapType *by = (const Gizlang_HeapType *)(uintptr_t)owners[3 * i + 1];
+        if (by) { census_say(text, " field %llu of ", (unsigned long long)owners[3 * i + 2]); census_type_name(text, by); }
         census_put(text, "\n", 1);
     }
     census_flush(text);

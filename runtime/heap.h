@@ -150,7 +150,7 @@ uint64_t gizlang_heap_live_objects(const Gizlang_Heap *);
 uint64_t gizlang_heap_live_bytes(const Gizlang_Heap *);
 /* EACH with each live object's type and block bytes, in slot order (Memory.census); it allocates nothing. */
 void gizlang_heap_visit(const Gizlang_Heap *,void (*each)(void *user,const Gizlang_HeapType *type,uint64_t bytes),void *user);
-const Gizlang_HeapType *gizlang_heap_owner(const Gizlang_Heap *,uint64_t address,int64_t *field);
+void gizlang_heap_owners(const Gizlang_Heap *,uint64_t *table,int64_t count);
 void gizlang_heap_visit_fields(const Gizlang_Heap *,const Gizlang_HeapType *type,void (*each)(void *user,int64_t field,uint64_t bytes),void *user);
 #ifdef __cplusplus
 }
