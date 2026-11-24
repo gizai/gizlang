@@ -54,10 +54,6 @@ name that the back end spells (an LLVM intrinsic, a target instruction or a runt
 `runtimecall`, `managed` and `projection` read the row; none of them keeps its own list of builtin names or ranges of
 ids. Byte scans (a listed word, `sameBytes`, eight bytes a step) belong to `lexer`, the module without imports.
 
-`doc` validates `@mustUse` on nominal record/union declarations before function bodies check. The checker rejects
-expression statements of these types with `E_MUST_USE`; generic instances read the contract of their template.
-The contract stays in projected documentation and does not change storage, copying or destruction.
-
 ### Markup lowering
 
 1. The lexer scans markup with its tag and children states. A `<` opens a tag only where an
