@@ -405,6 +405,9 @@ int64_t gizlang_system_sync(int32_t *status, Gizlang_Context *context, int64_t h
 int64_t gizlang_system_remove(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
     (void)context; (void)directory; (void)address; (void)length; return no_handle(status);
 }
+int64_t gizlang_system_touch(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
+    (void)context; (void)directory; (void)address; (void)length; return no_handle(status);
+}
 int64_t gizlang_system_make(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
     (void)context; (void)directory; (void)address; (void)length; return no_handle(status);
 }
