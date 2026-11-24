@@ -154,7 +154,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZDB_MODELS_ALLOW` | Comma list of model repositories (owner/name or owner/) that the server may download; unset, any model may be downloaded. | program |
 | `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
 | `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
-| `GIZLANG_SPEECH_TEXT_STREAM_ORIGINS` | Comma-separated origins that a speech model's realtime text streams may use; unlisted origins are rejected. | program |
 | `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
 | `GIZ_AI_MIND` | The chat model a game's minds think with on this computer, before the realm's own, as Agent.chat names it: gizai:NAME, gizstack:NAME, or NAME@URL of an OpenAI-compatible server such as giz ai serve (URL ends in /v1). Unset: the realm's, else AI_URL's model when AI_URL is set, else the game library's standard (game/mind.giz MIND). | program |
 | `GIZ_AI_VOICE` | The voice model a game's minds speak with on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else none: the minds speak in text (game/mind.giz VOICE). | program |
