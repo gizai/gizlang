@@ -130,6 +130,38 @@ process, in memory and on disk. Polars and DuckDB do the same work in Python
 :::bench{suite="ai/diffusion"}
 :::
 
+### Image classifier
+
+The four sizes of the image safety classifier ([Compute](../guides/compute.md)) on `gizai/onnx/network`.
+
+Measured on 8 CPUs of a busy Ryzen AI Max+ 395 (2026-11-12, a release build, the best of 12 runs, the picture
+resized before): the probabilities of the four sizes are the reference runtime's (ONNX Runtime) within 0.000001 on
+the same input, and one picture takes 7.2 ms (XS), 9.0 ms (S), 12 ms (M) and 21.5 ms (L); on one CPU 19, 26, 35 and
+83 ms. The reference runtime takes 5.0, 5.5, 7.5 and 11.8 ms with 8 threads and 9, 14, 20 and 40 ms with one. The
+three convolutions of a block run as one node on a picture kept pixel first (XS: 204 nodes). What is left is in
+the product kernel itself (about 75 to 90 GMAC/s on one CPU; the reference reaches about 90 on the largest
+graph and loses less around it) and in the copies of each task's part into the result. A build that is not a
+release (`run --fast`, a test) has no AVX-512 copy of the vector kernels and takes about 20 times longer.
+
+On an RTX 4070 Ti SUPER the probabilities are the CPU's within 0.0000001 and one picture takes 21 ms (XS) to
+31 ms (L): a node is a kernel launch, and these graphs are small.
+
+### Localization
+
+Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/app/i18n` (two pages, one
+component, a plural, a picker; English, Japanese, Korean, Polish).
+
+| Request | Time | Bytes |
+| --- | --- | --- |
+| Same pages, no catalogs | 7.8 µs | 872 |
+| English page of the four-language site | 10.4 µs | 1322 |
+| Korean page | 12.1 µs | 1384 |
+| Japanese page (one message translated) | 12.2 µs | 1343 |
+
+The extra time is the site's own extra work, not the messages: the picker's three more links, four `hreflang` links (0.34 µs), the
+negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µs). A translated message costs one integer comparison.
+`L.locale("ko")` takes 3.3 µs and Accept-Language matching 3.0 µs (binary search over the sorted CLDR tables; it was 16 µs).
+
 ### Agents
 
 The Gizlang agent harness (`gizai/agent`) against Codex CLI, on the same model, the same 89 tasks of

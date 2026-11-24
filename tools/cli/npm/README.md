@@ -37,63 +37,11 @@ giz deploy                    # signs in with the same giz auth login
 gizdb serve --dir ~/gizdb-data --port 5432
 ```
 
-## Run any model
+## More
 
-Discover a model's live inputs, upload local files, and run it:
-
-```bash
-giz model list --type video-generation
-giz model get ltx2-distilled
-giz model run ltx2-distilled \
-  --input '{"prompt":"A slow camera push through morning fog"}' \
-  --upload image=./first-frame.png
-```
-
-Media jobs run independently. Track them with `giz job get JOB` or block with `giz job wait JOB` (exit status 1 if the job failed or was cancelled). Add `--json` to any command for machine-readable output on stdout; progress goes to stderr.
-
-## Use Giz from Claude Code, Codex and other agents
-
-Register the Giz MCP server with your agent (install the client first):
-
-```bash
-giz auth login
-giz mcp add claude
-giz mcp add codex
-giz mcp check --json        # verifies the MCP handshake and lists tool names
-```
-
-This registers `giz mcp serve` over stdio. It forwards Giz's live MCP protocol and shares the CLI's credentials, so no token is copied into the client's configuration. For clients that run their own OAuth session, use `giz mcp add claude --transport http` (then sign in with `/mcp`) or `giz mcp add codex --transport http`. The remote endpoint is `https://www.giz.ai/api/mcp`; it supports OAuth discovery and scoped API keys.
-
-Install the Giz agent skill with `giz skill install`. The package root is also an [Agent Plugins](https://agent-plugins.org) 1.0 plugin (`plugin.json`, the `giz` skill and `mcp.json`), so a client that installs plugins gets the skill and the MCP server together.
-
-## Drive, Computers and Apps
-
-```bash
-giz drive ls
-giz drive read /notes/todo.md
-giz computer list
-giz computer exec --deadline-ms 120000 -- ls -la    # up to 15 minutes; the remote exit code is preserved
-giz app list
-```
-
-App changes are explicit: pass the `revision` shown by `giz app list` as `--expected-revision REVISION` to `run`, `publish` and `delete`, and as `expectedRevision` in the `--input` of `create` and `save` (use 0 for a new App). A concurrent change is rejected by the server instead of being overwritten.
-
-Free Computers have a runtime limit; check your plan before starting long workflows. Signing in does not extend that runtime.
-
-### Inside a Giz Computer
-
-`giz` is already installed in every Giz Computer, and no login is needed: the Computer signs in as itself and can reach only its own Drive, model discovery and inference, and jobs it started. API keys, billing, organization administration, destructive operations and external writes need a separate user sign-in with `giz auth login`. `giz auth status` shows who you are.
-
-## Plugins
-
-```bash
-giz plugin search QUERY [--origin skill|mcp]
-giz plugin install ID --query QUERY
-giz plugin list
-giz connection list       # connected apps
-```
-
-Also available: `plugin inspect`, `update`, `remove`, `enable`, `disable`, `publish` and `unpublish`.
+Running models and media jobs, Drive, workspace tables, Computers, Apps, plugins and the MCP server for Claude Code,
+Codex and other agents are in the guide [Use your Giz account from the command line](https://github.com/gizai/gizlang/blob/main/docs/guides/giz-account.md).
+`giz --help` lists every command.
 
 ## Authentication and security
 

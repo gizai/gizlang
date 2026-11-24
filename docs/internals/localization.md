@@ -140,19 +140,7 @@ A site of pages speaks English and the language of each catalog beside its pages
 
 ## 6. Cost
 
-Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/app/i18n` (two pages, one
-component, a plural, a picker; English, Japanese, Korean, Polish).
-
-| Request | Time | Bytes |
-| --- | --- | --- |
-| Same pages, no catalogs | 7.8 µs | 872 |
-| English page of the four-language site | 10.4 µs | 1322 |
-| Korean page | 12.1 µs | 1384 |
-| Japanese page (one message translated) | 12.2 µs | 1343 |
-
-The extra time is the site's own extra work, not the messages: the picker's three more links, four `hreflang` links (0.34 µs), the
-negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µs). A translated message costs one integer comparison.
-`L.locale("ko")` takes 3.3 µs and Accept-Language matching 3.0 µs (binary search over the sorted CLDR tables; it was 16 µs).
+The cost of a localized page is measured in [Benchmarks](../operations/benchmarks.md#localization).
 
 ## 7. Limits
 
