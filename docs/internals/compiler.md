@@ -214,7 +214,7 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   through it and a contract's bound removes the index checks it implies. A length is non-negative.
 - **Aliasing.** A `mut` parameter is `noalias`, so its fields stay in registers across stores.
 - **Ownership.** A read takes no reference; a binding of a place borrows when nothing writes the place while it
-  lives; only a consumer (a stored field, an element, a returned value) takes one. The release on a drop and the
+  lives, a record with functions or Refs too (its own root slot holds a copy of the cell, never owning it, and is cleared at the end of its scope: endLocal); only a consumer (a stored field, an element, a returned value) takes one. The release on a drop and the
   uniqueness check before an element write are inline (count 1: nothing to do); freeing a last reference and copying a
   shared buffer are out-of-line calls. In a loop, `p.f[i] = x` checks the uniqueness of `p.f` once before the loop
   when nothing in the loop can share it.
