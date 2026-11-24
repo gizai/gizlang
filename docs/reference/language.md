@@ -664,9 +664,16 @@ function describe(n: i64): string {
 - `return v;` in a function that throws returns `v`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
-  (`gizlang: R004 thrown odd 7`), or a record with a `code: i64` field (an `IoError`), by its type, code and system
-  text (`IoError code -2: No such file or directory`), or another type by its name (`thrown a Refused`). `x!` of an
-  absent Option says `thrown the Option is none (x!)`.
+  (`gizlang: R004 thrown odd 7`), or a record whose type has the method `message(): string` (an `IoError`), by what it
+  says (`thrown cannot open x: no such file or directory`), or a record with a `code: i64` field and no such method,
+  by its type and code, or another type by its name (`thrown a Refused`). `x!` of an absent Option says
+  `thrown the Option is none (x!)`.
+- A failure that says itself is its words where a string is thrown. Its type has the method `message(): string`
+  (gizlang/core `Said`; an `IoError` says `cannot ACTION PATH: REASON`). In a function that throws string, a call that
+  fails with such a type throws `e.message()`: as a statement, as a value, in a `return` and under a written `try`.
+  `catch (e: string)` takes it so too, and a `finally` or `using` block of that function passes it on as words. No
+  caller writes the conversion. A function that throws the type itself passes it unchanged, and a `catch (e)` with no
+  type takes the type of the block's failures, which must be one type.
 - `main` does not throw, even when it is written `: void throws E`: what it throws ends the program with that fault
   and exit status 1, as an uncaught throw ends a TypeScript program.
 - A call that throws is the `Result` itself where a `Result` is expected:
@@ -924,7 +931,8 @@ compiler keeps effect checking and preserves absent/error branches.
 (`F extends (value: T) => bool`) gives a lambda its parameter types, and `F` stays the lambda's
 own closure type.
 
-**Composing fallible calls.** `f().mapErr(e => message(e))` converts only the failure of a call.
+**Composing fallible calls.** `f().mapErr(e => explained(e))` converts only the failure of a call (a failure that says
+itself needs none in a function that throws string).
 `try parser(input).mapErr(e => explanation(e))` propagates a mapped error without a temporary default and a two-case
 `switch`.
 
