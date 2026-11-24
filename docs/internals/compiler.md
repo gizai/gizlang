@@ -218,6 +218,13 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   uniqueness check before an element write are inline (count 1: nothing to do); freeing a last reference and copying a
   shared buffer are out-of-line calls. In a loop, `p.f[i] = x` checks the uniqueness of `p.f` once before the loop
   when nothing in the loop can share it.
+- **Faults and `finally`.** A fault is a status that the caller of each call tests; a function leaves by its one exit
+  block, which drops its frame. Inside a `try` block with a `finally`, a fault leaves to the pad of the block's guard
+  (`faultExit`): the pad holds the status, clears it and sets the guard's failed flag, so the failure copy of the block
+  runs as after a failure. Before the rethrow that follows the copy, a held fault goes on, to the pad outside or to the
+  exit (`resumeFault`). The failure copy shares no temporary slot with the statements before it (`holdSlots`): their
+  slots hold what the fault left, and the exit drops it. A copy of the block that a jump runs leaves to the pad
+  outside its guard. A freestanding image has no pad: a fault ends it at the function's exit.
 - **Layout.** The cases of a union share storage, and dup and drop look only at the active case. A record of more
   than six words passes by pointer; a local or an element passes where it is.
 - **Constants.** A Vec literal of constants is a static global, like a string literal. In live code, an owned
