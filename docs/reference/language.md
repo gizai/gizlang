@@ -712,9 +712,11 @@ function describe(n: i64): string {
   reads nothing around a return or more than one statement, or one that names its failure and reads nothing, warns
   (W_EMPTY_CATCH): it drops failures that nobody named. Give each fallback at its call (`x = f().valueOr(x)`,
   `f().maybe()`), handle the failure in the catch, or write in the catch why every failure of the block may be
-  dropped: `catch { /* no cache: the page is built again */ }` does not warn.
-- A try block in which nothing can fail warns (W_DEAD_CATCH): its catch never runs, and it takes no fault. An instance
-  of a generic function does not warn. `giz fmt` removes such a try block and writes the fallback of one assignment.
+  dropped: `catch { /* no cache: the page is built again */ }` does not warn. `giz fmt` writes the fallback of one
+  assignment.
+- A try block in which nothing can fail is an error (E_DEAD_CATCH): its catch never runs, and it takes no fault.
+  Remove the try and the catch. A generic function and its instances are not checked: a call through the type can
+  fail in one instance and not in another.
 
 A union with a case that holds the value, `Result<T, E>` or `Option<T>` from `gizlang/core`, is a value as any other.
 `try e` unwraps its first case that holds a value (`ok`, `some`). Any other case of `e` returns from the function. It
@@ -2296,12 +2298,13 @@ to this table.
 | `E_CONFLICT` | An edit request whose base is not the source it was applied to. | Read the file again and send the edit on its current text. |
 | `E_SYS_PRIVATE` | A program or library imports a sys module (`gizlang/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`gizlang/system`, `gizlang/math`, ...). |
 | `E_EXPR` | A lambda passed as a `gizlang/expr` Expr holds a statement, a call that is not known, or another form that is no expression tree. | Write one expression of the row's fields, constants, operators, casts and the known calls; compute other values outside the lambda. |
+| `E_DEAD_CATCH` | A try block in which nothing can fail: its catch never runs, and a catch takes no fault. A generic function and its instances are not checked. | Remove the try and the catch. A call that should fail there needs `throws` on its function. |
 | `E_PORTABLE` | A module that `javascript` writes holds a `declare function` outside a sys module, or a memory, code-call or layout builtin. | Move the native into the package's `sys/` module, whose Node leaf takes its place, or write the code without the builtin. |
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
 | `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED`, `W_STALE_STORE` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
-| `W_DEAD_CATCH`, `W_EMPTY_CATCH` | Warnings. They never cause a failure. The first is a try block in which nothing can fail: its catch never runs. The second is a catch that reads nothing around a return or more than one statement, or with a name it does not read. | Remove the try block; give each fallback at its call (`f().valueOr(x)`, `f().maybe()`), handle the failure, or say why in a comment in the catch. `giz fmt` makes the first and the fallback of one assignment. |
+| `W_EMPTY_CATCH` | A warning. It never causes a failure. A catch that reads nothing around a return or more than one statement, or with a name it does not read. | Give each fallback at its call (`f().valueOr(x)`, `f().maybe()`), handle the failure, or say why in a comment in the catch. `giz fmt` writes the fallback of one assignment. |
 | `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
 | `W_CAPTURED_STATE` | A warning. A lambda whose captures hold state (a `Ref`, or a function that reads or writes) is given to a function type whose row has no `read`. Such a type promises a value that holds no state, and a thread may take it: add `read` to the type's row, or capture plain data and make the state where the function runs. |
 
