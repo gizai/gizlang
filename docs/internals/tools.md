@@ -267,7 +267,6 @@ only where the check finds that it does. A rewrite inside another waits for the 
 | `x.isSome()`, `x.isNone()`, `!x.isSome()` | `x !== undefined`, `x === undefined` | `x` is an `Option` |
 | `x!` | `x` | `x` is never absent (no union and no `unwrap` of its own) |
 | `return x;` after `while (true) {...}` or a return | nothing | the last statement of a function of written type |
-| `try { A } catch { B }` | `A` | nothing in `A` can fail (W_DEAD_CATCH), and no `finally` follows |
 | `try { x = f(); } catch {}`, `try { const n = f(); x = n; } catch {}` | `x = f().valueOr(x);`, or `x = f().maybe() ?? x;` for an Option `x` of the call's value | `x` is a name or a path of fields and `f()` is the one call there that throws |
 | `x.kind === "some"` | `x !== undefined` | `x` is an `Option` |
 | `"n=" + string(n)` | `` `n=${n}` `` | a string `+` chain on one line with text, a template or `string(x)`, and values |
@@ -282,8 +281,8 @@ round's check. A file whose bytes a check with the same compiler and CLI found m
 under the cache, `fmt/`), and the lambda pass checks only a file with an annotated lambda head. A check takes no build
 slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
 `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
-`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--catches` makes only the two rewrites
-of a try block, and lays out nothing. Neither the push gate nor a land needs
+`s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--catches` makes only the rewrite
+of an empty catch around one assignment, and lays out nothing. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler
