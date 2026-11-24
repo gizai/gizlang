@@ -218,7 +218,9 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   block, which drops its frame. Inside a `try` block with a `finally`, a fault leaves to the pad of the block's guard
   (`faultExit`): the pad holds the status, clears it and sets the guard's failed flag, so the failure copy of the block
   runs as after a failure. Right after the copy, before its rethrow, a held fault goes on, to the pad outside or to the
-  exit (`resumeFault`). An instance of a generic function has the same handler: a clone keeps the dead handler of
+  exit (`resumeFault`). A jump out of the copy (a return, a throw, a break or continue to a loop outside it) lets
+  the held fault go on first (`resumeCopies`): no statement takes a fault. An instance of a generic function has
+  the same handler: a clone keeps the dead handler of
   the dispatch (`cloneSingle`). The failure copy shares no temporary slot with the statements before it (`holdSlots`): their
   slots hold what the fault left, and the exit drops it. A copy of the block that a jump runs leaves to the pad
   outside its guard. A freestanding image has no pad: a fault ends it at the function's exit.
