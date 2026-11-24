@@ -41,25 +41,10 @@ bin/gizlang test docs                  # verify documentation links, anchors, er
 
 Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
 
-## Documentation contract
+## Documentation and engineering rules
 
-Follow [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md):
-
-- `docs/quickstart.md` owns installation; `docs/learning.md` owns the guided platform tour and links to `docs/labs/`.
-- Each page under `docs/guides/` owns a user task and must be linked from both `README.md` and `docs/README.md`.
-- `docs/reference/` owns exact language, GHTML, SQL, and environment variable specifications. Every compiler diagnostic (`E_*`, `W_*`), environment variable (`GIZ*`), and SQL function is verified against the source tree by `bin/gizlang test docs`.
-- `docs/internals/` owns architecture invariants and implementation details; `docs/operations/` owns measured benchmark results and release changelogs.
-- Use a `gizlang` fence for a complete checked program, `file="PATH"` for an exact repository file excerpt, and a `text output` fence for verified program output.
-
-## Engineering rules
-
-[AGENTS.md](AGENTS.md) defines the mandatory engineering rules for humans and coding agents:
-
-- **One owner, one copy:** extend the module that owns a concept (`structure/concepts`); never introduce a duplicate helper or parallel subsystem.
-- **One path:** when replacing a mechanism or format, remove the legacy path in the same change.
-- **Typed errors (`T throws E`):** functions that can fail declare `T throws E` and `throw`; do not introduce new functions returning `Result<T, E>`.
-- **Event-driven coordination:** synchronize asynchronous work on `Task.Cell` or channels rather than polling loops.
-- **English-only sources:** all code, comments, commit messages, and documentation are written in concise English.
+[docs/DOCUMENTATION.md](docs/DOCUMENTATION.md) says which page owns what and how a page is checked. [AGENTS.md](AGENTS.md)
+holds the engineering rules for people and coding agents. Read both before a change.
 
 ## License headers (REUSE) and DCO sign-off
 
