@@ -652,7 +652,8 @@ function describe(n: i64): string {
 - `try { ... } finally { ... }` (also after `catch`) runs the `finally` block when the statement ends: after the block
   or the handler, on `return`, `break` and `continue` that leave the statement, and before a failure goes on to the
   caller. A `return v;` holds `v` before the block runs. Where nothing can take a failure that the block lets pass
-  (a function that does not throw, with no `try` block around), it is a fault (R004). A fault runs the `finally`
+  (a function that does not throw, with no `try` block around), it is a fault (R004) at the call that failed, whatever
+  the types of the failures in the block. A fault runs the `finally`
   blocks of the frames it leaves, as a failure does, and then goes on: no `catch` takes it (`Task.contained` holds
   it), and a fault of the block takes its place. A cancelled task ends by a fault (12), so its blocks run too; each
   wait in them faults again. What a cancelled task gives back with a wait is a handle the task owns (the runtime
