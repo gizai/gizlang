@@ -25,7 +25,7 @@ function fault(code, message) { throw new Fault(code, message); }
 /** Whether E is a fault or a JavaScript defect: an Error that is no Gizlang error record. A record with a text `message`
  * (projection.giz messageField) extends Error, so a .ts caller's `e instanceof Error` holds as on giz, and is marked
  * `$failure`. Such a value goes on past a Gizlang catch; a record is caught. */
-function faulted(e) { return e instanceof Error && e.constructor.$failure !== true; }
+export function faulted(e) { return e instanceof Error && e.constructor.$failure !== true; }
 /** The fault number of E, as a task reports it (runtime/process.c fault_name): a Fault's own, 9 for an exhausted stack
  * (V8's RangeError), and 4 for any other value thrown out (R004). */
 function faultCode(e) {
