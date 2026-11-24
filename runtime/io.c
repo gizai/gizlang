@@ -1440,25 +1440,11 @@ static void process_exited(uv_process_t *handle,int64_t code,int signal) {
  * program (a C host) starts them as they are. */
 int gizlang_spawn_dies_with_parent=0;
 #if defined(__linux__) || defined(__APPLE__)
-/* Whether execvp would find PROGRAM: a path (from CWD when relative), or a file in the PATH of ENV (this process's when
- * ENV is NULL). A missing program stays a spawn error, though the exec happens in the child (exec_child). */
+/* Whether execvp would find PROGRAM (gizlang_program_path). A missing program stays a spawn error, though the exec
+ * happens in the child (exec_child). */
 static int executable(const char *program,const char *cwd,char **env) {
     char path[PATH_MAX];
-    if(strchr(program,'/')){
-        if(program[0]=='/'||!cwd)return access(program,X_OK)==0;
-        return snprintf(path,sizeof path,"%s/%s",cwd,program)<(int)sizeof path&&access(path,X_OK)==0;
-    }
-    const char *search=NULL;
-    if(env){for(char **entry=env;*entry;entry++)if(strncmp(*entry,"PATH=",5)==0){search=*entry+5;break;}}
-    else search=getenv("PATH");
-    if(!search)search="/usr/local/bin:/usr/bin:/bin";
-    while(1){
-        const char *end=strchr(search,':');size_t length=end?(size_t)(end-search):strlen(search);
-        if(snprintf(path,sizeof path,"%.*s/%s",(int)(length?length:1),length?search:".",program)<(int)sizeof path
-            &&access(path,X_OK)==0)return 1;
-        if(!end)return 0;
-        search=end+1;
-    }
+    return gizlang_program_path(program,cwd,env,path,sizeof path)!=0;
 }
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
