@@ -430,6 +430,7 @@ Hello, Eve.
 | `--debug` | Unoptimized, with DWARF for a debugger; with `--release`, optimized with the same DWARF ([Debugging](debugging.md)). |
 | `--store` | Build into the machine store only, with no output file. |
 | `--wasm` | A wasm64 module. |
+| `--wasm --needs` | Nothing is built. Each runtime function that the program calls and a Wasm module does not have is printed, with the function that calls it. The exit status is 1 when there is one. |
 
 `giz run FILE` (and running a `.giz` file directly) reuses one fast (-O0) program. It prepares only the SDK modules and library objects its dependency closure needs. `run --release` builds and runs the optimized program explicitly; `run --fast` also selects -O0.
 
@@ -456,6 +457,7 @@ Hello from wasm.
 
 - `giz wasm FILE` runs the module in Node (`runtime/wasm.mjs`). An installed release does
   not have this host. It refuses the command and tells you to use `build --wasm`.
+- `giz build --wasm --needs FILE` answers in seconds whether FILE links as a module: it compiles no unit.
 
 ## Live updates
 
