@@ -165,6 +165,10 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_AI_OBJECT` | The model that makes a game director's new things in 3D on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's standard (game/mind.giz SHAPE). | program |
 | `GIZ_AI_MODEL` | The chat model that giz ai chat, giz ai serve and Giz Desk run when no model is named. Unset: the catalog's default for this computer's GPU memory, which giz ai models shows. | ai |
 | `AI_EFFORT` | The reasoning effort of giz ai chat and of an agent when none is given: low, medium, high or xhigh. Unset: no thinking in giz ai chat without --think, and the model's own in an agent. | ai |
+| `AI_URL` | The base URL of the model API that an agent and giz ai chat call when a model names no server. Unset: https://openrouter.ai/api/v1, which needs AI_API_KEY. | ai |
+| `AI_API_KEY` | The key this computer gives a model server: the API of AI_URL, a NAME@URL server, or an inference worker. Unset: no key, which a local server may accept. | ai |
+| `AI_MODEL` | The model that the API of AI_URL runs when a call names none. | ai |
+| `AI_API` | The wire of the API of AI_URL: chat, responses, anthropic or gemini. Unset, or another word: chat. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
 | `GIZ_WORKER_RELEASE_AFTER` | The seconds with no job after which an AI worker gives its device memory back; the next job loads the model again. Unset: it keeps the memory until POST /v1/models/unload. | ai |
 

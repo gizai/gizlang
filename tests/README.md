@@ -72,9 +72,9 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
 
 - A change of behavior comes with its test in this folder.
 - Never relax a check, a limit or a golden to make a failure pass.
-- A test reads the code's settings, never the shell's: the runner starts each test without the model settings of the
-  shell (`GIZ_AI_*`, `AI_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_EFFORT`; `modelWords` in `tools/cli/test.giz`). A value the
-  runner gives a test is kept. `tests/tools/test-environment` checks both.
+- A test reads the code's settings, never the shell's: the runner starts each test without the settings that the table
+  keeps from tests (accounts, keys, models, stores and releases: `withheld` in `tools/cli/settings.giz`, applied by
+  `shellWords` in `tools/cli/test.giz`). A value the runner gives a test is kept. `tests/tools/test-environment` checks both.
 - A test takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`) of both time and its own CPU time, so the
   tests beside it do not make it fail; one that waits (a hang) has six times that. A slower one fails as `over` and
   stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.giz`) is for
