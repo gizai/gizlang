@@ -665,8 +665,9 @@ function describe(n: i64): string {
   by its type and code, or another type by its name (`thrown a Refused`). `x!` of an absent Option says
   `thrown the Option is none (x!)`.
 - A failure that says itself is its words where a string is thrown. Its type has the exported method
-  `message(): string` (gizlang/core `Said`; an `IoError` says `cannot ACTION PATH: REASON`). In a function that throws string, a call that
-  fails with such a type throws `e.message()`: as a statement, as a value, in a `return` and under a written `try`.
+  `message(): string` (gizlang/core `Said`; an `IoError` says `cannot ACTION PATH: REASON`), or the string field
+  `message` (an error record: `JsonError`, `PgError`, `Error`). In a function that throws string, a call that
+  fails with such a type throws `e.message()` (`e.message`): as a statement, as a value, in a `return` and under a written `try`.
   `catch (e: string)` takes it so too, and a `finally` or `using` block of that function passes it on as words. No
   caller writes the conversion. A function that throws the type itself passes it unchanged, and a `catch (e)` with no
   type takes the type of the block's failures, which must be one type.
