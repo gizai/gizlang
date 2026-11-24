@@ -345,14 +345,9 @@ plain comment.
 | `@throws TEXT` | The failure that the function throws, and its meaning. |
 | `@example` | An example. A ```` ``` ```` fence keeps `@` lines inside the example. Can repeat. |
 | `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `giz check` and the LSP. It never makes a build fail. |
-| `@mustUse REASON` | On a record or union type: dropping a value of this nominal type in an expression statement is `E_MUST_USE`. Bind, return or pass the value. Generic instances and calls through function values keep the contract. `void` does not bypass it. |
 | `@see NAME` | A related declaration. Can repeat. |
 | `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `model/typed.giz`) follow the rename. The field rename of `giz edit` writes it. |
 | `@was MODULE.NAME` | On a function (or `NAME` from the entry module): its location before a move. Under `giz live`, the calls of a running program reach it. The move of `giz edit` writes it. |
-
-`@mustUse` checks the type of an expression statement. It does not check whether a bound local is later used, make
-its type affine, propagate to enclosing records/containers or run a destructor. It is a result-use contract, not a
-resource lifetime guarantee. Classes, aliases and functions cannot carry this tag.
 
 These are the error `E_DOC`, so docs cannot drift from the code:
 
@@ -2284,7 +2279,6 @@ to this table.
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
 | `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
 | `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Gizlang has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.giz` ([TYPESCRIPT](typescript.md)). |
-| `E_MUST_USE` | An expression statement drops a record or union marked `@mustUse`. | Bind, return or pass the value to a consumer. |
 | `E_ESCAPE` | A closure captures a view or a `mut` parameter, which it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
 | `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. A `let` that a closure captures is a cell: a call that is a statement, a `const`'s value or a returned value, or the call a statement runs first (`expect(e.get(k)).toBe(1)`), takes it as `mut`; elsewhere in an expression, pass a copy as `mut` and assign it back. |
 | `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
