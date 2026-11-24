@@ -1215,3 +1215,27 @@ int64_t gizlang_system_signals_close(int32_t *status, Gizlang_Context *context, 
     close_subscription(subscription);
     return 1;
 }
+#include <unistd.h> /* access and X_OK, on Windows too (mingw), as replay.c reads them */
+/* execvp's search for PROGRAM, as a child would run it: a path (from CWD when relative), or a file in the PATH of ENV
+ * (this process's when ENV is NULL). The file goes to PATH (SIZE bytes): 1 when it is executable, 0 when there is none,
+ * and -1 when the search met a relative PATH entry first, whose meaning depends on the folder the child starts in. A
+ * program written with a slash leaves its path in PATH either way. */
+int gizlang_program_path(const char *program,const char *cwd,char *const *env,char *path,size_t size) {
+    if(strchr(program,'/')){
+        int written=program[0]=='/'||!cwd?snprintf(path,size,"%s",program):snprintf(path,size,"%s/%s",cwd,program);
+        return written>=0&&(size_t)written<size&&access(path,X_OK)==0;
+    }
+    const char *search=NULL;
+    if(env){for(char *const *entry=env;*entry;entry++)if(strncmp(*entry,"PATH=",5)==0){search=*entry+5;break;}}
+    else search=getenv("PATH");
+    if(!search)search="/usr/local/bin:/usr/bin:/bin";
+    int relative=0;
+    for(const char *at=search;;){
+        const char *end=strchr(at,':');size_t length=end?(size_t)(end-at):strlen(at);
+        if(!length||at[0]!='/')relative=1;
+        int written=snprintf(path,size,"%.*s/%s",(int)(length?length:1),length?at:".",program);
+        if(written>=0&&(size_t)written<size&&access(path,X_OK)==0)return relative?-1:1;
+        if(!end)return 0;
+        at=end+1;
+    }
+}

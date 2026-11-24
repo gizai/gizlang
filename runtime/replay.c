@@ -215,28 +215,17 @@ void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env) 
     if(inputs_fd<0)return;
     if(!program||!*program){gizlang_inputs_note('x',-1,"spawn",5);return;}
     /* A child without the variable notes nothing: what it reads is unknown. */
-    const char *search=NULL;int carried=!env;
+    int carried=!env;
     if(env){size_t own=strlen(inputs_path);for(char *const *e=env;*e;e++){
         /* The same log, or one beside it (LOG.NAME): its starter joins it to this one (tools/cli/test.giz joinLog). */
         if(!strncmp(*e,"GIZLANG_INPUTS=",15))carried=!strncmp(*e+15,inputs_path,own)&&((*e)[15+own]==0||(*e)[15+own]=='.');
-        if(!strncmp(*e,"PATH=",5))search=*e+5;
-    }}else search=getenv("PATH");
+    }}
     if(!carried){gizlang_inputs_note('x',-1,program,strlen(program));return;}
+    /* execvp's search (gizlang_program_path); a file found after a relative entry, which depends on the folder the
+     * child starts in, is unknown. A program written with a slash is noted as written, executable or not. */
     char path[4096];
-    if(strchr(program,'/')){
-        if(program[0]=='/'||!cwd)snprintf(path,sizeof(path),"%s",program);else snprintf(path,sizeof(path),"%s/%s",cwd,program);
-        inputs_resolved(path);return;
-    }
-    /* execvp's search; a relative entry depends on the folder the child starts in. */
-    if(!search)search="/usr/local/bin:/usr/bin:/bin";
-    for(const char *at=search;;){
-        const char *end=strchr(at,':');size_t n=end?(size_t)(end-at):strlen(at);
-        if(!n||at[0]!='/'){gizlang_inputs_note('x',-1,program,strlen(program));return;}
-        snprintf(path,sizeof(path),"%.*s/%s",(int)n,n?at:".",program);
-        if(access(path,X_OK)==0){inputs_resolved(path);return;}
-        if(!end)break;at=end+1;
-    }
-    gizlang_inputs_note('x',-1,program,strlen(program));
+    const int found=gizlang_program_path(program,cwd,env,path,sizeof path);
+    if(found>0||strchr(program,'/'))inputs_resolved(path);else gizlang_inputs_note('x',-1,program,strlen(program));
 }
 void gizlang_replay_confined(void) {
     if(inputs_fd>=0){close(inputs_fd);inputs_fd=-1;}inputs_path=NULL;

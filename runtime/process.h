@@ -64,6 +64,8 @@ void gizlang_system_arguments(int count,char **values);
 /* Unbind the process call's named live state (runtime/state.giz). */
 void gizlang_live_release(Gizlang_Heap *);
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *,int32_t count);
+/* execvp's search for a program (process.c). */
+int gizlang_program_path(const char *program,const char *cwd,char *const *env,char *path,size_t size);
 #ifdef __cplusplus
 }
 #endif
