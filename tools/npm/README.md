@@ -6,7 +6,7 @@
 | `store.giz` | `diskFiles` adapter, SRI, bounded source fetcher, source store, unpack and install. |
 | `license.giz` | SPDX and license-file verdicts. Only permissive verdicts allow remote units. |
 | `cache.giz` | Machine store, metadata, HTTPS prebuilt client and signed revocations. |
-| `tar` | Package tarballs are read with `gizlang/compress` (`gunzip`, `untar`); this module keeps no reader of its own. |
+| `tar` | Package tarballs are read with `gizlang/compress` (`gunzip`) and `gizlang/archive` (`untar`); this module keeps no reader of its own. |
 
 The compiler module imports no tools. The CLI supplies the one unit key
 from `tools/cli/build.giz unitKey()`. Pass it as an opaque string.
