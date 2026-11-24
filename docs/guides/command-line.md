@@ -225,6 +225,15 @@ giz check --costs main.giz
 main.giz:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
 ```
 
+`giz check --faults FILE...` lists each call of FILE that throws where neither its function nor a `try` block takes
+the failure, and each `f()!`: a failure there is a fault (R004). Compare the list before and after an edit of error
+handling: a call that the edit moved out of a `try` block is a new line.
+
+```sh
+giz check --faults main.giz
+main.giz:9: step(n)
+```
+
 ## Test a program
 
 A test is `test("name", () => { ... })` of `gizlang/test`. It passes when it returns without a fault. A vitest or Bun
