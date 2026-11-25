@@ -695,9 +695,14 @@ static int parent_ended_first(pid_t parent,pid_t program,int *signal_to) {
 }
 static void terminate(int program_fd,pid_t program) { (void)program_fd; kill(program,SIGTERM); }
 #endif
-static void guard_child(pid_t parent,pid_t program) {
+/* The program's pipes end when the program ends: the helper closes its copies before the program runs (the program
+ * waits for the helper), so the guard never holds one. Closed in the guard, a program that ended at once left its
+ * pipe open for a moment, and a write to it did not fail. */
+static void close_all(void) {
     long most=sysconf(_SC_OPEN_MAX);if(most<0||most>65536)most=65536;
-    for(int fd=0;fd<most;fd++)close(fd);  /* the program's pipes end when the program ends */
+    for(int fd=0;fd<most;fd++)close(fd);
+}
+static void guard_child(pid_t parent,pid_t program) {
     int program_fd=-1;
     if(parent_ended_first(parent,program,&program_fd))terminate(program_fd,program);
     _exit(0);
@@ -711,7 +716,7 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
         if(getppid()!=parent)_exit(1);
         pid_t program=getpid();pid_t helper=fork();
         if(helper<0)_exit(2);
-        if(helper==0){pid_t guard=fork();if(guard==0)guard_child(parent,program);_exit(guard<0?2:0);}
+        if(helper==0){close_all();pid_t guard=fork();if(guard==0)guard_child(parent,program);_exit(guard<0?2:0);}
         int state;while(waitpid(helper,&state,0)<0&&errno==EINTR){}
         if(!WIFEXITED(state)||WEXITSTATUS(state)!=0)_exit(2);
     }
