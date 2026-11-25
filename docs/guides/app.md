@@ -239,9 +239,8 @@ export function atlas(folder: string, password: string, secret: string): Pages.A
     if (password === "") { return app; }
     const owner = app.account("owner@example.com", "Owner", password);
     const origin = sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080";
-    return app.signIn(Pages.People("Atlas", origin, true, utf8(secret), owner, (served): Pages.Mailing => {
-        return { send: (to, link): bool => { return false; } };
-    }));
+    // A password signs the owner in: no sign-in link is mailed.
+    return app.signIn(Pages.People("Atlas", origin, true, utf8(secret), owner, () => ({ send: () => false })));
 }
 export function main(): i64 {
     // The data stays beside this app, whichever folder `giz` runs it from.
