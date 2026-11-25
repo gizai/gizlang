@@ -129,7 +129,9 @@ function runFile(giz: string, file: string, token: vscode.CancellationToken): Pr
       cancel.dispose();
       const line = output.split("\n").find((l) => l.startsWith("{"));
       if (!line) return resolve({ tests: [], error: (errors + output).trim() || "giz test wrote no result" });
-      const told = JSON.parse(line) as FileRun;
+      // A line that is no JSON (a program's own output) is the run's error: the throw left the promise open for good.
+      let told: FileRun;
+      try { told = JSON.parse(line) as FileRun; } catch { return resolve({ tests: [], error: (errors + output).trim() }); }
       resolve({ tests: told.tests, error: [told.error, errors.trim()].filter((s) => s !== "").join("\n") });
     };
     child.on("close", done);
