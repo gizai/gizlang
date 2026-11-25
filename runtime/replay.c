@@ -234,7 +234,7 @@ void gizlang_replay_confined(void) {
 }
 const char *gizlang_inputs_getenv(const char *name) {
     const char *value=getenv(name);
-    if(inputs_fd>=0){char seen[512];int n=snprintf(seen,sizeof seen,value?"%s=%.400s":"%s",name,value?value:"");gizlang_inputs_note('e',-1,seen,(size_t)n);}
+    if(inputs_fd>=0){char seen[512];int n=snprintf(seen,sizeof seen,value?"%s=%.400s":"%s",name,value?value:"");if(n>(int)sizeof seen-1)n=(int)sizeof seen-1;gizlang_inputs_note('e',-1,seen,(size_t)n);}
     return value;
 }
 void gizlang_inputs_library(const char *path) {
