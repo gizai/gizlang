@@ -22,7 +22,8 @@ function settings() {
 function giz(): string {
   const set = settings().get<string>("path", "");
   if (set !== "" && set !== "gizlang") return set;
-  const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", "gizlang");
+  const program = process.platform === "win32" ? "gizlang.exe" : "gizlang";
+  const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", program);
   return fs.existsSync(native) ? native : "gizlang";
 }
 
