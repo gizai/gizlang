@@ -245,7 +245,7 @@ it gives a `Db` whose every verb the Gate judges (`gizmodel/gate`, `gizmodel/pol
   stored row to judge. Summarize on a trusted `Db`, or read the rows and fold them.
 - `scoped.trusted()` is the same `Db` without the caller, for the host's own work (a worker's claim, an audit line).
 
-GizApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`, `keys`,
+GizApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`,
 `createRow`, `createRows`, `saveRow`, `patchRow`, `removeRow`, `hasRow`. Code that has the record type uses `insert` and
 `save`.
 
