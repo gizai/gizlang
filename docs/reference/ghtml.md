@@ -374,6 +374,7 @@ and comes before `listen`:
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
 | `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizapp/admin`) |
 | `.signIn(Pages.People(…))` | Many people, signed in by gizapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
+| `.owned(owner)` | One owner who signs in with a password (`Pages.Owner`: address, name, password, secret); no link is mailed |
 | `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.components(names)`, `.protectFiles()` | Data views, built Web Components (`components` finds app/components' build), owner-only files |

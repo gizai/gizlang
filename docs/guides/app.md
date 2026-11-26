@@ -237,10 +237,7 @@ import {share} from "./share.giz";
 export function atlas(folder: string, password: string, secret: string): Pages.Application throws string {
     const app = Local.app(site, [Deal], folder).admin("/admin").actions(() => [share().any]);
     if (password === "") { return app; }
-    const owner = app.account("owner@example.com", "Owner", password);
-    const origin = sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080";
-    // A password signs the owner in: no sign-in link is mailed.
-    return app.signIn(Pages.People("Atlas", origin, true, utf8(secret), owner, () => ({ send: () => false })));
+    return app.owned({ email: "owner@example.com", name: "Owner", password, secret, title: "Atlas", origin: sys.environment("APP_ORIGIN") });
 }
 export function main(): i64 {
     // The data stays beside this app, whichever folder `giz` runs it from.
@@ -544,7 +541,7 @@ method not allowed
 `%2F` in `{id}` stays in the one segment: the value is `kim/x`.
 
 Parameters are text. Convert them with `params.integer` or your own check. With GizApp, a route
-target is a typed record, so `{id}` is an `i64` that the compiler checks.
+target is a typed record, so `{id}` is an `i64`, converted when the request comes.
 
 ### Name the parameters of a route in a record
 
@@ -569,8 +566,8 @@ export function threadRoute(): Http.Route<Server.Handle<Site>> {
 }
 ```
 
-- A field type is checked and converted like a form field: `page` is a number, and `/t/abc/x` answers
-  `400` with the field that is wrong.
+- A field type is checked and converted like a form field: `page` is a number, and `/t/abc/x`, whose
+  parameter does not convert, answers `404`.
 - `Server.link(path, params)` makes the URL and escapes each segment. A misspelled field is a compile error
   (`E_FIELD`), and a link cannot name a parameter the route does not have.
 - Use the same `path` value for the route and for its links.
@@ -838,7 +835,7 @@ let openDialog: bool = false;
 <Chip if={t.done} label="Done" tone="ok"/>
 
 <!-- Native HTML dialog with backdrop and accessibility controls -->
-<Dialog open={openDialog} title="Confirm delete" onclose={() => { openDialog = false; }}>
+<Dialog id="delete" open="Delete" title="Confirm delete" close="Cancel" look="danger">
   <p>Are you sure you want to delete this note?</p>
   <button class="ui-button pri" onclick={doDelete}>Confirm</button>
 </Dialog>
@@ -1024,8 +1021,6 @@ The pieces arrive 500 ms apart. (`curl --trace-ascii` shows the non-ASCII `…` 
 - Make all decisions that change the status or the headers before `respond`. After `respond`,
   the status is sent.
 - Call `exchange.finish()` to end the response.
-- With GizApp, `stream` places pieces into the page out of order, by key, through the
-  page kernel.
 
 ### Live updates
 
@@ -1248,7 +1243,7 @@ export function routes(): Vec<Http.Route<Server.Handle<Site>>> {
 
 To limit a whole server, make a limiter once with `Server.limiter(limit, windowMs, proxies)` and call
 `limiter.admits(request)` at the start of the handler. It gives `Option.some(response)` for a client over its limit.
-The counts live in memory. To keep them over a restart, save `limiter.counted(wallMs, atLeast)` (the clients with at least `atLeast` requests in the window) and give them back with `limiter.restore(counts, wallMs)` at start. giz saves them every 15 s for the clients with at least 60 requests, in the `request_counts` table.
+The counts live in memory. To keep them over a restart, save `limiter.counted(wallMs, atLeast)` (the clients with at least `atLeast` requests in the window) and give them back with `limiter.restore(counts, wallMs)` at start.
 
 - The client is the address of the socket. The server puts it in the request header
   `x-peer-address` (`Http.PEER_HEADER`) and removes a header with that name that the client sent.
@@ -1258,7 +1253,6 @@ The counts live in memory. To keep them over a restart, save `limiter.counted(wa
   its address with this header.
 - A refused request is not counted. A client that is quiet for one window is forgotten.
 - The counts are in the memory of the process. A restart resets them.
-- GizStack reads the proxy addresses of its own site from `STACK_PROXIES` (see `stack/README.md`).
 
 ### Test a web app
 

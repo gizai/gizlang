@@ -55,10 +55,10 @@ The Shape is the one type source:
 
 | Use | Function |
 | --- | --- |
-| Table DDL for `dialectOf("postgres")`, `"sqlite"` or `"mysql"` | `Model.ddl(shape, dialect)` |
+| Table DDL for a dialect (`dialectOf("postgres")`, `"sqlite"` or `"mysql"`, of `gizmodel/sql/types/dialect`) | `Model.ddl(shape, dialect)` |
 | Decode a form or a JSON body (every field problem in one rejection) | `Model.read(shape, fields)` |
-| Decode a stored row | `Model.rowValues(shape, row)` |
-| Input attributes and display text | `Forms.inputAttributes(field)`, `Model.displayValue(field, value)` |
+| Decode a stored row | `Model.values(shape, row)` |
+| Input attributes and display text | `Forms.inputAttributes(field)`, `Model.display(field, value)` |
 | JSON with exact integers (2^53 and more become strings) | `Model.json(shape, values)` |
 
 ## Try the model in one file
