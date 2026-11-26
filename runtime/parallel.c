@@ -357,7 +357,7 @@ static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ra
 int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
     Work work = { run, shared, cells, count, size, ctx->memory_remaining, NULL, 0, 0, 0, 0 };
-    work.live_generation = gizlang_live_pin();
+    work.live_generation = gizlang_live_pin(1);
     work.profile_task = gizlang_profile_task; work.profile_span = gizlang_profile_span;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
     work.pool = outer ? outer : &work.budget;
