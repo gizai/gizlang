@@ -225,6 +225,8 @@ class GizChart extends HTMLElement {
     this.resize.disconnect();
     this.link.leave();
     this.scheme.removeEventListener("change", this.onScheme);
+    // Nothing of a removed chart runs on: its timers, its ask and its brush end with it.
+    clearTimeout(this.wait); clearTimeout(this.zoomWait); this.abort?.abort(); this.cube = null;
     this.chart?.dispose();
     this.chart = null;
   }
@@ -252,7 +254,9 @@ class GizChart extends HTMLElement {
     this.brush = b;
     if (this.cube?.key !== key) {
       const cube = (this.cube = { key, reduce, answer: null });
-      remote(this.dataset.src).reduce({ spec, reduce }).then((answer) => { cube.answer = answer; if (this.cube === cube) this.drawBrush(); }, () => {});
+      remote(this.dataset.src).reduce({ spec, reduce }).then((answer) => { cube.answer = answer; if (this.cube === cube) this.drawBrush(); },
+        // A failed brush is said on the chart and asked again at the next move.
+        (e) => { if (this.cube === cube) { this.cube = null; this.title = e.message; } });
     }
     this.drawBrush();
   }
@@ -290,6 +294,7 @@ class GizChart extends HTMLElement {
     } finally { if (this.abort === abort) this.removeAttribute("aria-busy"); }
   }
   plot({ option, pick, zoom, map, span, kpi }) {
+    if (!this.isConnected) return;
     const box = this.shadowRoot.querySelector("div");
     if (kpi) { this.chart?.dispose(); this.chart = null; this.drawKpi(box, kpi); return; }
     if (box.classList.contains("kpi")) { box.className = ""; box.replaceChildren(); box.setAttribute("aria-hidden", "true"); }
@@ -305,7 +310,8 @@ class GizChart extends HTMLElement {
     const narrow = many && (box.clientWidth || 720) < 360;
     this.chart.setOption({
       animation: !matchMedia("(prefers-reduced-motion: reduce)").matches,
-      color: [token("--color-accent", "#2f6fed"), "#e8833a", "#2fa36b", "#c94c7c", "#8a63d2", "#c9a227", "#3aa6c9", "#7a8899"],
+      // The theme's series colours (color.series), as the SVG figure uses them.
+      color: ["#4f46e5", "#e8833a", "#2fa36b", "#c94c7c", "#8a63d2", "#c9a227", "#3aa6c9", "#7a8899"].map((f, i) => token(`--color-series-${i + 1}`, f)),
       textStyle: { color: fg, fontFamily: token("--font-sans", "system-ui, sans-serif") },
       // Rich text, not HTML: a value is never markup.
       tooltip: { trigger: xa?.type === "category" && !option.visualMap ? "axis" : "item", renderMode: "richText", confine: true },

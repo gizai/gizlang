@@ -682,7 +682,8 @@ variance) or a measure expression over aggregates, such as `sum(amount) / total(
 group, or over the groups that share g. A pivot shows a measure as it is, as a share, a running total, a rank, a difference or change from
 the previous column, or a moving average, and sorts its rows by a measure, keeping the top N of each group. A chart (`giz-chart`) also draws a funnel, a gauge, a radar, a waterfall and a KPI (one
 measure as a number beside its target), and over a bar or line chart reference lines (`data-ref`: avg, median, pNN, a target) and a
-least-squares trend line (`data-trend`). The database does the work: it answers a window of rows, a group level, or a bounded reduction (bins, a 2D bin, time buckets,
+least-squares trend line (`data-trend`). The database does the work (the element only derives what it shows from the answers:
+a pivot's show-as values and top N, the plan of a reduction, a brushed chart's steps from its cube): it answers a window of rows, a group level, or a bounded reduction (bins, a 2D bin, time buckets,
 M4, candles, quartiles, the top groups) as one binary columnar frame (GZV1), so the size of a relation never reaches the browser. The top N groups of a
 category end with one row of the rest (X NULL; the head says how many groups it folds), its measure taken over its own rows. A map (`data-mark="map"`, X the longitude and Y the latitude) is a 2D bin drawn in the Web Mercator projection, over the raster tiles of the server that `data-tiles` names (none by default). While a line is brushed, each linked chart of a view draws the moves from one cube of its reduction (`cube`: each group per step of the brushed column, its measure in parts that add up; at most `CUBE_CELLS`, so a chart of more groups brushes in fewer steps), and asks the exact answer when the brush rests. A change names its row by
 the key and carries each cell's old value: a cell that someone changed meanwhile is a conflict, and the whole request is undone.
