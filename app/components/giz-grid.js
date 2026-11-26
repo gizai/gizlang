@@ -3,7 +3,9 @@
 
 // <giz-grid>: one view of a relation as a grid, a pivot, a board, a timeline, a calendar, a gallery or a chart. The server owns every row:
 // with `data-src` (a view, app/view.giz) the element asks only the window that the screen shows, as binary columnar frames, and the database
-// sorts, filters, groups, pivots, profiles and reduces: it is the one engine, and nothing here computes rows. The light DOM stays the
+// sorts, filters, groups, pivots, profiles and reduces: it is the one engine. The element only derives what it shows from
+// the answers: a pivot's show-as values and its top N of each group, the plan of a chart's reduction, and a brushed chart's steps
+// from its cube. The light DOM stays the
 // server's: a patch that changes the table or its attributes makes the element ask again. The grid draws on a canvas in its shadow
 // root; a mirror of the visible window is the ARIA grid, so assistive technology reads what is drawn.
 // It has no imports or client build: `Web.gridScript()` embeds the shared native control CSS. Its decisions are plain functions for tests.
@@ -474,6 +476,11 @@ class GizFilter extends (typeof HTMLElement === "undefined" ? class {} : HTMLEle
 // ---- the block cache: windows of rows, the most recently drawn kept ----
 
 const BLOCK = 128, BLOCKS = 96;
+// The most changes a grid can undo, and the most cell marks it keeps (notes of rows read, flashes not drawn yet): a long
+// session grew both without bound.
+const MOST_UNDO = 200, MOST_MARKS = 20000;
+/** Keeps MAP within MOST_MARKS entries, the oldest set first going. */
+const bounded = (map) => { while (map.size > MOST_MARKS) map.delete(map.keys().next().value); return map; };
 // The most changes of one apply (app/view.giz CHANGES): a larger paste or clear is refused here, not half sent.
 const CHANGES = 100000;
 class Blocks {
@@ -512,7 +519,11 @@ class Blocks {
     const out = [];
     for (let k = Math.floor(from / BLOCK); k * BLOCK < from + count; k++) {
       let b = this.map.get(k);
-      if (!b || b.stale) { const r = await this.load(k * BLOCK, BLOCK); b = { rows: r.rows, names: r.names, types: r.types, head: r.head }; this.map.set(k, b); }
+      if (!b || b.stale) {
+        const r = await this.load(k * BLOCK, BLOCK); b = { rows: r.rows, names: r.names, types: r.types, head: r.head }; this.map.set(k, b);
+        // The cache keeps BLOCKS blocks, as ask does: a long copy reads through it, it does not grow it.
+        while (this.map.size > BLOCKS) this.map.delete(this.map.keys().next().value);
+      }
       for (let i = 0; i < b.rows.length; i++) { const at = k * BLOCK + i; if (at >= from && at < from + count) out.push(b.rows[i]); }
     }
     return out;
@@ -740,7 +751,7 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.resizer?.disconnect();
     this.scheme?.removeEventListener("change", this.onScheme);
     this.link.leave();
-    this.rows?.clear();
+    this.galleryWatch?.disconnect();
   }
   attributeChangedCallback(name, was, now) {
     if (!this.root || was === now) return;
@@ -807,7 +818,11 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
   }
   storeKey() { return "giz-grid:" + location.pathname + ":" + (this.dataset.src || this.id || "local"); }
   keep() { if (!this.hasAttribute("data-transient")) store.set(this.storeKey(), this.state); }
-  remember(changes) { changes.when = Date.now(); this.history.done.push(changes); this.history.undone = []; }
+  // The undo history keeps the last MOST_UNDO changes of a session.
+  remember(changes) {
+    changes.when = Date.now(); this.history.done.push(changes); this.history.undone = [];
+    if (this.history.done.length > MOST_UNDO) this.history.done.shift();
+  }
   pageSize() { return Math.max(10, Math.min(10000, this.state.pageSize || 100)); }
 
   // -- data --
@@ -1044,6 +1059,7 @@ class FlatModel {
       }
       b.was = null;
     }
+    bounded(this.g.flash);
   }
   row(i) { return this.blocks.get(this.base + i, this.wake); }
   cell(i, c) {
@@ -1132,7 +1148,9 @@ class TreeModel {
       const filters = node.path.map((v, k) => (v === null ? { field: this.groups[k], op: "null" } : { field: this.groups[k], op: "eq", values: [v] }));
       node.blocks = new Blocks((from, count, signal) => {
         const spec = g.ask().spec;
-        return g.source.rows({ spec: { ...spec, filters: [...spec.filters, ...filters], fields: g.cols.map((c) => c.name) }, from, count }, signal);
+        // A group's rows bring their notes, as the flat list's do.
+        return g.source.rows({ spec: { ...spec, filters: [...spec.filters, ...filters], fields: g.cols.map((c) => c.name) }, from, count }, signal)
+          .then((r) => { g.readNotes(r); return r; });
       });
     }
     return node.blocks;
@@ -2196,7 +2214,7 @@ Object.assign(GizGrid.prototype, {
       await this.source.apply(changes);
       if (record) { this.remember(changes); }
       const now = performance.now();
-      if (!this.calm) cells.forEach((c) => this.flash.set(c.r + ":" + c.name, now));
+      if (!this.calm) { cells.forEach((c) => this.flash.set(c.r + ":" + c.name, now)); bounded(this.flash); }
       this.announce(`${changes.length} ${changes.length === 1 ? "cell" : "cells"} saved`);
       this.error = null;
     } catch (e) { this.fail(e); }
@@ -2634,6 +2652,7 @@ Object.assign(GizGrid.prototype, {
     if (!at.length || at.some((k) => k < 0) || !r.rows.length) return;
     this.source.notes(r.rows.map((row) => at.map((k) => wire(row[k])))).then((got) => {
       for (const n of got.notes) this.notes.set(noteOf(n.key, n.field), n);
+      bounded(this.notes);
       if (got.notes.length) this.paint();
     }, () => {});
   },
