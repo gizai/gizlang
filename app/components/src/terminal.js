@@ -10,6 +10,8 @@
 //   data-tickets  the app's action that hands out tickets (60 s, one use each): POST with data-ask, it answers {tickets}
 //   data-ask      the JSON the action takes (the Computer's team, name and view terminal)
 //   data-first    the page's own first ticket
+//   opener        (a property, set before the element joins the page) for a page of another site, in place of data-tickets: a function that
+//                 answers what the action answers, from that page's own server
 //   data-session  the terminal that opens when no other was chosen
 // The server writes it empty, so a page that renders again keeps it as it is. data-s is "connecting", "open" or "closed".
 import "@xterm/xterm/css/xterm.css";
@@ -59,7 +61,7 @@ class GizTerminal extends HTMLElement {
     this.awake = !!load("awake", false);
     this.mods = new Modifiers();
     this.history = new History(this.scope);
-    this.tickets = new Tickets(d.tickets || "", d.ask || "{}", d.first || "");
+    this.tickets = new Tickets(d.tickets || "", d.ask || "{}", d.first || "", this.opener);
     this.control = new Control(this.base, this.unit, this.tickets);
     this.sessions = []; this.known = new Set(); this.panes = new Map(); this.used = []; this.shown = []; this.active = "";
     this.unread = new Set(); this.seen = new Map(); this.hint = 0; this.listed = false; this.creating = false; this.full = false; this.lock = null;
