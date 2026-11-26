@@ -121,7 +121,7 @@ transport, not an API or store specific to a component.
 ## Verification
 
 The tests are `tests/sdk/html/shadow.test.giz`, `tests/app/ui.test.giz`, `tests/app/app.test.giz`
-(enhancements) and `tests/stack/templates.test.giz`. Native controls, SSR with JavaScript disabled, shadow roots across
+(enhancements). Native controls, SSR with JavaScript disabled, shadow roots across
 navigation, and real custom-element behavior need the final desktop and phone checks.
 
 HTML behavior follows the HTML Standard for
