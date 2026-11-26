@@ -83,6 +83,7 @@ These components render documentation and marketing pages. Content blocks (`> [!
 | Component | Props | Markup and behavior |
 | --- | --- | --- |
 | `Callout` | `kind` (one of `calloutKinds()`: note, tip, important, warning, caution), `title` (empty: no title) | `role="note"` and `data-kind`. Not an alert: it is part of the page, not an event |
+| `HereLink` | `href`, `here`, `current` (the aria-current token when here; empty: "page"), the link's content as children | A link that is not current has no aria-current, so a style of `[aria-current]` never takes it |
 | `Tabs` | `name` (unique on the page), `label`, `selected` (a panel id; unknown: the first), `panels: Vec<Panel{id, label, content: Html}>` | One radio of group `name` and one label for each panel. The browser keeps the choice, and the arrow keys move it. CSS shows the panel after the checked radio. A code group is `Tabs` with one fence in each panel |
 | `steps(children)` | `children` is an ordered list | Numbered steps. The first line of each item is its title |
 | `Flow` | `title`, `nodes: Vec<FlowNode{id, label, inputs, detail}>` in dependency order | A scrollable SVG dependency diagram with one labeled edge per input. The domain owns validation and execution; the page owns selection and editing. |
