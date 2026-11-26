@@ -109,7 +109,14 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     this.watch = new MutationObserver(() => { arrived(this.st, this.urls()); this.play(); });
     this.watch.observe(this, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-url"] });
     this.button = this.querySelector("button[data-talk]");
-    this.button?.addEventListener("click", () => (this.stream ? this.end() : this.dataset.call ? this.call() : this.begin()));
+    // One listener, also when the element moves (connected again); a press while the microphone opens waits for it.
+    if (this.button && !this.button.dataset.wired) {
+      this.button.dataset.wired = "1";
+      this.button.addEventListener("click", () => {
+        if (this.opening) return;
+        if (this.stream) this.end(); else if (this.dataset.call) this.call(); else this.begin();
+      });
+    }
   }
   disconnectedCallback() {
     this.watch.disconnect();
@@ -133,13 +140,21 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     this.dataset.s = state;
     this.button?.setAttribute("aria-pressed", this.stream ? "true" : "false");
   }
-  async begin() {
+  // The microphone, opened once at a time: a second press waits, and an element taken out meanwhile closes it at once.
+  async microphone() {
+    this.opening = true;
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      if (!this.isConnected) { for (const t of s.getTracks()) t.stop(); return false; }
+      this.stream = s;
+      return true;
     } catch {
       this.say("The microphone is not allowed. Allow it in the browser to talk.");
-      return;
-    }
+      return false;
+    } finally { this.opening = false; }
+  }
+  async begin() {
+    if (!(await this.microphone())) return;
     this.audio = new AudioContext();
     this.meter = this.audio.createAnalyser();
     this.meter.fftSize = 1024;
@@ -150,12 +165,7 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
   }
   // A live call: the microphone at the model's rate to the socket, its frames back to the speakers.
   async call() {
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-    } catch {
-      this.say("The microphone is not allowed. Allow it in the browser to talk.");
-      return;
-    }
+    if (!(await this.microphone())) return;
     const url = new URL(this.dataset.call, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     this.socket = new WebSocket(url);

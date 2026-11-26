@@ -15,6 +15,8 @@
       if (customElements.get(tag)) return Promise.resolve();
       const entry = EL.get(tag);
       if (!entry) return Promise.reject(Error("Register the " + tag + " presentation asset in the app shell."));
+      // A module that failed is not asked again for 30 s: every change of the page would fetch it again.
+      if (!entry.promise && entry.failed && Date.now() - entry.failed.at < 30000) return Promise.reject(entry.failed.error);
       if (!entry.promise) {
         entry.promise = (async () => {
           if (entry.style) {
@@ -35,6 +37,7 @@
           if (!customElements.get(tag)) throw Error("Presentation module did not register " + tag);
         })().catch((error) => {
           entry.promise = null;
+          entry.failed = { at: Date.now(), error };
           throw error;
         });
       }

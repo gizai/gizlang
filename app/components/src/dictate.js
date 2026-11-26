@@ -37,7 +37,8 @@ class GizDictate extends (globalThis.HTMLElement ?? Object) {
     this.button = this.querySelector("button");
     if (!this.button || !navigator.mediaDevices?.getUserMedia || !globalThis.MediaRecorder) return;
     this.hidden = false;
-    this.button.addEventListener("click", () => (this.recorder ? this.recorder.stop() : this.record()));
+    // A press while the microphone opens waits for it: two presses never start two recorders.
+    this.button.addEventListener("click", () => { if (this.opening) return; if (this.recorder) this.recorder.stop(); else this.record(); });
   }
   say(text) {
     const line = this.querySelector("[data-state]");
@@ -46,10 +47,12 @@ class GizDictate extends (globalThis.HTMLElement ?? Object) {
   }
   async record() {
     let stream;
+    this.opening = true;
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) {
       this.say("The microphone is off for this site.");
       return;
-    }
+    } finally { this.opening = false; }
+    if (!this.isConnected) { for (const t of stream.getTracks()) t.stop(); return; }
     const chunks = [];
     const recorder = new MediaRecorder(stream);
     this.recorder = recorder;

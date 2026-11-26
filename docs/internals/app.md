@@ -373,7 +373,8 @@ The kernel improves delivered DOM. It does not build the DOM again.
 
 - It activates declarative shadow roots on inserted or navigated content, patches existing shadow content, and connects behavior one time.
 - Local input values, selection, composition, focus, disclosure state and modal state have explicit owners.
-- A navigation closes open popovers and menus. A menu is a `<details>` whose `<summary>` has `aria-haspopup`. Other `<details>` keep their open state.
+- A navigation closes open popovers; a menu is a popover (`popovertarget` with `aria-haspopup`). A `<details>` keeps its
+  open state.
 - The kernel compares the style sheets and scripts of two pages by their written `href` and `src`. A parsed page has no base URL, so its resolved URLs are not comparable. A difference in scripts loads the page in full. New style sheets are put in beside the old ones, and the old ones go when the new ones have loaded, so the page morphs in and keeps its state.
 - A form without a handler id, `target`, `data-hard`, a `multipart` enctype or `method="dialog"` (the browser closes its dialog) is sent in place in every GizApp app:
   the page that its answer ends on, after redirects, is morphed in.
@@ -398,7 +399,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
   with `data-progress="ID"` is sent in place and shows how much went in element ID (its `progress`, and `data-pct`).
 - A key named by `data-key` (several keys between spaces; `Space` for the space bar), pressed outside a field with no
   modifier, focuses that field or presses that control (`data-key="/"` on a search box, `data-key="Escape"` on a close
-  link). Escape first closes an open `details` menu. `data-hotkey="k"` is pressed by Ctrl+K or Command+K.
+  link). Escape first closes an open popover. `data-hotkey="k"` is pressed by Ctrl+K or Command+K.
 - The items of a list (`data-item`) take the arrow keys, and j, k from anywhere outside a field (the first press enters
   the list): the focus moves between their first links. A key
   pressed in an item goes to the item's own `data-key` control first, even in its closed menu, which opens. A right
