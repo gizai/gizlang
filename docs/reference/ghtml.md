@@ -90,7 +90,8 @@ The compiler provides ambient variables in route files and action functions:
   TSX: a value with holes is ``title={`Item ${label}`}``.
 - Directives are attributes, in `.giz` markup too ([LANGUAGE](language.md#directives)): `if={c}`, `else-if={c}`, `else`,
   `each={x of xs}` or `each={x, i of xs}` with `key={k}` (not written),
-  `class:name={c}`. On one element `each` runs first and `if` runs for each item.
+  `class:name={c}`. On one element `each` runs first and `if` runs for each item. An element is one branch: `if`,
+  `else-if`, `else` and `case` do not combine on it, and `each` takes no `else`.
   A keyed iteration whose body is one element gives that element its DOM identity during live updates, including
   iterations over computed arrays. Changing the key replaces the element and its local input state.
 - `<template>` groups without an element: `<template if={c}>`, `<template match={v}><template case={Pattern(x)}>…`,
@@ -104,9 +105,10 @@ The compiler provides ambient variables in route files and action functions:
   (`alt=""` for an image that only decorates), when a `<button>` has no text or `aria-label`, or when an `<input>`, `<select>`
   or `<textarea>` is not in a `<label>`, has no `<label for>` and no `aria-label`. A hidden element, a hidden input, a
   submit button and a control inside a component (which may draw its label) need none.
-- A color, radius or shadow in a `<style>` is a theme token. A rule that writes a color itself (`#ccc`, `rgb(...)`, in a
+- A color, radius or shadow in a `<style>` is a theme token. A rule that writes a color itself (`#ccc`, `rgb(...)`, `red`, in a
   custom property too), or a radius or shadow of its own lengths (`border-radius: 14px`), is an error with its line. A
   `color-mix()` of tokens is a tint, not a new color; `0` and a `50%` circle are not sizes.
+- A nested rule (CSS nesting, `.row { .x { } }`) is scoped as an outer one is.
 - A `style` attribute only passes values to the `<style>`, as custom properties: ``style={`--fill: ${n}%`}`` for
   `width: var(--fill)`. A declaration that is not `--name` is an error with its line.
 
