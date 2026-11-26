@@ -105,6 +105,8 @@ struct Stream {
     int64_t positional;  /* positional reads and writes in flight (read_at, write_at) */
     uint64_t unsent;  /* bytes gizlang_system_write_queued queued and the socket has not taken yet; later sends queue behind them */
     int64_t send_error;  /* the failure of a queued write, which the next one reports */
+    uint8_t sent_watch;  /* its set reports it once its queued writes are all sent (gizlang_system_watch_sent) */
+    uint8_t drained;  /* reported for that: wait() may give it with no bytes (gizlang_system_drained) */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
     int64_t deadline;  /* when the current wait times out, on the monotonic clock */
     int64_t until;  /* a deadline on the monotonic clock no wait passes (a TLS handshake's); 0 for none */
@@ -1298,9 +1300,12 @@ static void bytes_drop(uint64_t data) {
 }
 /* A write that did not wait: the program's bytes it holds, until the socket took them. */
 typedef struct { Stream *stream; Gizlang_Buffer *buffer; uint64_t size, data; } Sending;
+static void ready_push(Stream *stream);
 static void sent(void *user, Gizlang_IOResult result) {
     Sending *sending = user;
-    sending->stream->unsent -= sending->size;
+    Stream *stream = sending->stream;
+    stream->unsent -= sending->size;
+    if (!stream->unsent && stream->sent_watch) { stream->sent_watch = 0; stream->drained = 1; ready_push(stream); }
     if (result.status && !sending->stream->send_error) sending->stream->send_error = result.status;
     gizlang_buffer_release(sending->buffer);
     bytes_drop(sending->data);
@@ -1342,6 +1347,22 @@ int64_t gizlang_system_write_queued(int32_t *status, Gizlang_Context *context, i
 int64_t gizlang_system_unsent(int32_t *status, Gizlang_Context *context, int64_t handle) {
     (void)context; Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
     return stream ? (int64_t)stream->unsent : 0;
+}
+/* Its set reports the connection once more when its queued writes are all sent, at once when none wait: a server stops
+ * answering a client whose socket holds too much (it does not read) and goes on when this report comes, with no wait
+ * for it. 0, or a negative code: a stream outside a set never comes back. */
+int64_t gizlang_system_watch_sent(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    if (!stream) return 0;
+    if (!stream->set) return UV_EINVAL;
+    if (!stream->unsent) { stream->drained = 1; ready_push(stream); return 0; }
+    stream->sent_watch = 1; return 0;
+}
+/* 1 once when wait() reported the connection because its queued writes were sent (gizlang_system_watch_sent), else 0. */
+int64_t gizlang_system_drained(int32_t *status, Gizlang_Context *context, int64_t handle) {
+    (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    if (!stream || !stream->drained) return 0;
+    stream->drained = 0; return 1;
 }
 /* The bytes a plain TCP connection takes now, without waiting: fewer than LENGTH (0 too) while its socket buffer is
  * full, as a libuv write tries first. Another stream writes all of them, waiting as gizlang_system_write does. */
@@ -1544,7 +1565,7 @@ static void ready_push(Stream *stream) {
     Ready *ready = stream->set;
     if (!ready || stream->queued || !stream->armed) return;
     /* Bytes put back are not news: only more bytes, the end, or bytes its layer holds (stream.h pending) report it. */
-    int held = stream->kind == CHANNEL || (stream->layer && stream->layer->pending && stream->layer->pending(stream->layer_state));
+    int held = stream->kind == CHANNEL || stream->drained || (stream->layer && stream->layer->pending && stream->layer->pending(stream->layer_state));
     if (stream->ahead_end - stream->ahead_start <= stream->given_back && !stream->ended && !held) return;
     stream->queued = 1; stream->next_ready = NULL;
     if (ready->tail) ready->tail->next_ready = stream; else ready->head = stream;
