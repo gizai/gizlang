@@ -224,6 +224,19 @@ export function method(type, name, fn, boxed = false) {
     Object.defineProperty(type.prototype, name, { value, writable: true, configurable: true });
 }
 const builtins = {};
+/** Registrations (method, accessor) whose type a cycle of imports has not made yet: its module runs them (settle). */
+const waiting = [];
+/** Runs REGISTER now, or once the module of the type it names has made it: a ReferenceError is that type in its
+ * temporal dead zone. */
+export function later(register) {
+    try { register(); } catch (e) { if (!(e instanceof ReferenceError)) { throw e; } waiting.push(register); }
+}
+/** Runs the registrations that wait (later) whose types are made now: a module calls it once its classes are. */
+export function settle() {
+    for (let at = 0; at < waiting.length;) {
+        try { waiting[at](); waiting.splice(at, 1); } catch (e) { if (!(e instanceof ReferenceError)) { throw e; } at += 1; }
+    }
+}
 /** The words of VALUE's builtin type, most specific first: a number is an i64 when it is whole, else an f64. */
 function builtinWords(value) {
     switch (typeof value) {
