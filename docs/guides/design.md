@@ -34,7 +34,8 @@ Three rules follow from it:
    phone layout.
 
 This repository holds its own code to the same rule (the "One design system" line of
-[the contributor guide](https://github.com/gizai/gizlang/blob/main/AGENTS.md)).
+[the contributor guide](https://github.com/gizai/gizlang/blob/main/AGENTS.md)). GizApp's own sheets (`ui.css`) still
+hold raw pixel sizes in their older parts; a part that is changed takes tokens.
 
 ## Quick start: a screen and a brand
 
@@ -309,7 +310,7 @@ Every part already answers these settings. A screen made of parts gets them with
 | Touch (`pointer: coarse`) | 40 px buttons, and 16 px text in fields so that a phone does not zoom. |
 | Right to left | Every margin, padding and position is logical (`inline-start`, `inline-end`). |
 | Print | No site header, footer, docs menus or actions. |
-| Keyboard | A visible `:focus-visible` ring in `--color-link`; menus and dialogs move with the arrow keys and close on Escape. |
+| Keyboard | A visible `:focus-visible` ring in `--color-accent`; menus and dialogs move with the arrow keys and close on Escape. |
 
 ## Add a part to GizApp
 
