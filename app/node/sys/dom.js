@@ -107,7 +107,9 @@ const client = () => {
       const s = D.querySelector("script[data-state=client]");
       if (s) w.call("resume", new TextEncoder().encode(s.textContent));
       return w;
-    });
+    })
+    // A module that did not load is asked again by the next action, not kept as a failure for good.
+    .catch((error) => { module = null; throw error; });
 };
 const sockets = new Map();
 let socketCount = 0;
@@ -342,10 +344,11 @@ const host = {
   // The page's client section answers its own actions (app/sys/client.giz register): an answer that went well (the kernel reads `ok`), no patches, no request.
   act: (name, body, done) => {
     if (globalThis.gizClient?.(name, body)) return done('{"ok":true}');
+    // A client action that throws ends as one with no answer (the server is asked), never leaving the form busy.
     return client().then((w) => {
       const o = w && w.call("act", new TextEncoder().encode(name + "\n" + body));
-      done(o && o.length ? new TextDecoder().decode(o) : "");
-    }, () => done(""));
+      return o && o.length ? new TextDecoder().decode(o) : "";
+    }).then(done, () => done(""));
   },
   socket: (url, event) => {
     const s = new WebSocket(url.replace(/^http/, "ws")), n = ++socketCount;
