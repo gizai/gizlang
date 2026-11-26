@@ -231,8 +231,10 @@ JSON text.
 
 Directory groups give team roles. `Teams.mapGroup(db, connection, group, team, role)` maps a
 group to a role an invitation can give (never owner). `Teams.syncGroups(db, person, connection,
-groups, now)` puts the person in the mapped teams. A group only raises a role, never lowers one,
-and never changes an owner, so a group removed from the directory keeps its roles.
+groups, now)` makes the person's directory memberships what their groups map to now: each mapped team at the
+strongest role its groups give, added, raised or lowered, and removed when no group maps its team any more. A
+membership the person or another connection gave is never changed, and a group never gives owner, so a team keeps
+its owners.
 
 ### A team's own single sign-on
 
@@ -325,7 +327,6 @@ The components take their styles from GizApp's parts and tokens, so they match t
 
 ## Limits
 
-- A person stays in a team when their group leaves the directory.
 - `Auth.routes` covers the mailed link, the password, two-factor sign-in, passkeys and providers. An app writes the
   routes for teams and the directory sync with the functions above.
 
