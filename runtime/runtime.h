@@ -137,7 +137,7 @@ extern GIZLANG_TLS int64_t gizlang_test_soft_length;
 extern GIZLANG_TLS char *gizlang_test_snapshots;
 extern GIZLANG_TLS int64_t gizlang_test_snapshots_length;
 void *gizlang_live_snapshot(void);
-void *gizlang_live_pin(void);
+void *gizlang_live_pin(int keep);
 void gizlang_live_publish(void *publication);
 /* Publish PUBLICATION only while EXPECTED is published; whether it was. */
 int gizlang_live_replace(void *expected, void *publication);

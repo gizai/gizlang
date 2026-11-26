@@ -992,17 +992,17 @@ a callback) runs its lambda's newest code at its next call (`runtime/live.giz` g
 Called outside a live call, a closure does not hold its table: a closure that runs a server's loop
 for the life of its thread serves each request with the newest generation. A lambda whose captures or types changed is a new one: the closures made before keep the old code.
 
-A task that starts inside a call keeps that call's code until the task ends. The task of an `async` call starts
-inside its call, so under `giz live` it keeps that code even when a newer generation runs. A task that starts
-outside a call, such as a server's own serving task spawned when the server starts, takes the newest code at each
-request boundary. Thus work that lives as long as its server (a serve loop, an accept loop, a renewal loop) is a
-spawned task whose body does not throw. A task that keeps old code while a newer generation is published prints
-this notice once at a request boundary:
+The task of an `async` call is part of its call: under `giz live` it keeps that call's code until it ends, even
+when a newer generation runs. A spawned task or thread (`Task.spawn`, `Task.thread`) is work of its own: wherever
+it starts, even inside a call, it takes the newest code at each request boundary. Thus work that lives as long as
+its server (a serve loop, an accept loop, a renewal loop) is a spawned task whose body does not throw, and the
+workers of `gizlang/http` serve each request with the newest generation. An async call's task that keeps old code
+while a newer generation is published prints this notice once at a request boundary:
 
 ```text
 gizlang-live: the task started at SITE still runs generation N, not generation M: it keeps the code of
-the call that started it until it ends (a task takes newer code only when it starts outside a call, as
-a server's own tasks do)
+the async call that started it until it ends (work that outlives a request, such as a serve loop, is a
+spawned task: Task.spawn takes newer code)
 ```
 
 ### WebSocket compression

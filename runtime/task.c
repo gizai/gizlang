@@ -113,14 +113,16 @@ int gizlang_live_held(void *publication) {
     pthread_mutex_unlock(&live_threads_lock);
     return held || atomic_load_explicit(&live_holds(publication)->holds, memory_order_seq_cst) > 0;
 }
-/* The table a task, thread or parallel frame starts with, held until gizlang_live_unpin. Inside a live call it is
- * that call's table. Outside one it is the newest publication, tagged in bit 0 as an unscoped pin: dispatched calls
- * keep it, so the work sees one table across its suspensions, but a request boundary (gizlang_live_scope) replaces it
- * with the newest. A long-lived worker spawned at startup (gizlang/http's) then serves each request on the current
- * table; untagged, it served the first publication forever (GZS-2, 2026-10-13). */
-void *gizlang_live_pin(void) {
+/* The table a task, thread or parallel frame starts with, held until gizlang_live_unpin. Inside a live call it is that
+ * call's table. The work of the call itself (KEEP: an async call's task, a parallel frame) keeps it untagged, so it runs
+ * that code until it ends. A spawned task or thread is work of its own: its pin is tagged in bit 0 as unscoped, as one
+ * made outside a call is the newest publication tagged. Dispatched calls keep an unscoped pin, so the work sees one
+ * table across its suspensions, but a request boundary (gizlang_live_scope) replaces it with the newest. A server's
+ * workers then serve each request on the current table wherever they started; untagged, they served the first
+ * publication forever (GZS-2, 2026-10-13, spawned at startup; a deploy, 2026-11-26, spawned in a call of main). */
+void *gizlang_live_pin(int keep) {
     void *pinned = gizlang_live_generation;
-    if (pinned) { live_hold(pinned); return pinned; }
+    if (pinned) { live_hold(pinned); return keep ? pinned : (void *)((uintptr_t)pinned | 1u); }
     if (!gizlang_live_snapshot()) return NULL;
     void *newest = gizlang_live_acquire();
     live_hold(newest);
@@ -1097,7 +1099,7 @@ int32_t gizlang_task_spawn(Gizlang_Context *context, Gizlang_TaskRun run, Gizlan
     }
     prepare_stack(&task->sp, task->stack, task->stack_size);
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
-    task->live_generation = task->live_base = gizlang_live_pin(); task->live_noted = 0;
+    task->live_generation = task->live_base = gizlang_live_pin(named != NULL); task->live_noted = 0;
     task->key = key; task->key_length = key_length; task->site = named ? named : site; named = NULL;
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
@@ -1528,7 +1530,7 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
     if (!thread || !box) { free(thread); free(box); return GIZLANG_FAULT_MEMORY; }
     memcpy((char *)box + closure_offset, closure, closure_size);
     thread->run = run; thread->drop = drop; thread->box = box; thread->key = key; thread->key_length = key_length; thread->result_layout = result; thread->site = site;
-    thread->live_generation = gizlang_live_pin();
+    thread->live_generation = gizlang_live_pin(0);
     if (gizlang_services_signal_open(scheduler->world, 0, thread_ended, thread, &thread->signal)) {
         gizlang_live_unpin(thread->live_generation); free(box); free(thread); return GIZLANG_FAULT_MEMORY;   /* the caller drops its closure */
     }
