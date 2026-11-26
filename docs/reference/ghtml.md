@@ -79,9 +79,11 @@ The compiler provides ambient variables in route files and action functions:
 - `me`: The authenticated identity (`Option<Security.Identity>`), or `"public"` when unauthenticated.
 - `params`: Dynamic route parameters (`Http.Params`), with `get(name)` and `integer(name)`.
 - `request`: The incoming HTTP request (`Http.Request`).
-- `form`: The submitted form parameters (`Http.Params`).
 - `locale`: The negotiated language of the request (`Locale`), from `gizlang/locale`.
 - `languages`: The supported languages of the site (`Vec<Locale>`).
+- `routed`: Whether the site has a page at a path (`(path: string) => bool`), so a shell that another site mounts links
+  only to what that site serves.
+- `mount`: The address of the layout that renders, its names filled in (`/{org}` is `/acme`; "" at the root and for a page).
 - `error`: The validation rejection message or action failure reason (`string`), displayed in `<output role="alert">{error}</output>`.
 
 ## 3. Markup
@@ -131,6 +133,9 @@ live snapshot explicitly, so a browser with scripts disabled holds no watch leas
   a condition does not cross the wire. An app that wants one reachable by tools writes a named Action that calls it.
 - `onclick` goes on a `<button>`; `onsubmit` and `create={table}` go on a `<form>`. The value is a call (`todos.remove(t)`), a
   function name or statements separated by `;`. A button inside an `each` knows its row.
+- A function of the script that changes the page (a state, a table) gets the page values it uses as hidden arguments.
+  A function that changes nothing reads no page value: pass what it needs as an argument, or the compiler names it.
+  A write to a table inside a statement of an event (`if (c) todos.add(x)`) belongs in such a function.
 - A function that assigns state or writes a table (or calls one) gets the names it uses as extra parameters and returns nothing.
   A table write returns a reason when the Gate or the model refuses; the function stops there and the page answers 422.
   The writes of one action are one transaction: a refused write undoes the writes before it too. A request that only sends
@@ -467,6 +472,8 @@ script is TypeScript, and these forms differ from Gizlang's:
   changed meanwhile is a 409 conflict. A handler refuses the same way with `throw rejected(new Map([["text", "Too
   long."]]))` or `throw conflict("todos")`: an `Error` named `Rejected` or `Conflict` (`problems(error)` gives the
   fields back). A change of a table renders the page again in every tab that shows it.
+- `<template match>` takes a Gizlang pattern (`Option.some(x)`, a variant): a TypeScript page chooses with `if` and
+  `else-if`. A markup error names its line.
 - `<title>`, `<meta>` and `<link>` go to the head from any file; the innermost file's win. A scoped `<style>` puts its
   class only on the elements a rule of the file can match; a component's style comes with the first use of it.
 - A file of the app (`pages/`, `public/`, `data/`) is read through a granted directory: a `..`, an absolute path or a symlink on the way is refused (ELOOP, FS_PATH). Limit: unlike openat2 RESOLVE_BENEATH, a local writer can race a rename between this walk and the open; giz stays the confined host.
