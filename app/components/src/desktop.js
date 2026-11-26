@@ -7,7 +7,9 @@
 // With data-tickets (the page's action, POST with the JSON data-ask, which answers {speaker, microphone}) the buttons of the bar
 // beside it (data-kind speaker or microphone) turn the desktop's sound on: the speaker plays what the desktop plays and the microphone sends what the browser records, each raw PCM
 // (s16le, 48 kHz; stereo out, mono in) over a tunnel of its own. A tunnel's ticket lasts 60 s, so each turn asks for a new one.
+// A page of another site sets the property `opener` in place of data-tickets (terminal/link.js asked).
 import RFB from "@novnc/novnc";
+import { asked } from "./terminal/link.js";
 
 const RATE = 48000;
 // The two audio paths in the audio thread: "play" takes interleaved stereo s16 chunks and plays them in order (a short queue, so the
@@ -81,11 +83,9 @@ class GizDesktop extends HTMLElement {
 
   // A new address of KIND from the page's action.
   async address(kind) {
-    const reply = await fetch(this.dataset.tickets, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { accept: "application/json", "content-type": "application/json" }, body: this.dataset.ask || "{}" });
-    const body = await reply.json().catch(() => ({}));
-    const url = body.value?.[kind];
-    if (!reply.ok || !url) throw new Error(body.message || body.value?.problem || "this Computer has no sound");
-    return url;
+    const value = await asked(this.dataset.tickets, this.dataset.ask || "{}", this.opener);
+    if (!value[kind]) throw new Error(value.problem || "this Computer has no sound");
+    return value[kind];
   }
 
   async context() {
