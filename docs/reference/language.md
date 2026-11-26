@@ -1954,7 +1954,8 @@ one typed handler, not a configuration file.
 text. It splits at `&` and at the first `=` in each field. A field without `=` has an empty
 value. It skips empty parts. It changes `+` to a space and decodes percent escapes one time.
 It keeps all names and values in input order, including duplicates and empty names.
-`Params.get(name)` returns the first value.
+`Params.get(name)` returns the first value. `Params.text()` writes the reverse: each name and value
+percent-encoded, joined by `&`. `withQuery(path, params)` adds them to the query of a path, before its fragment.
 
 | Limit | Value | Counts |
 | --- | --- | --- |
