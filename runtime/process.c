@@ -659,6 +659,9 @@ extern int gizlang_spawn_dies_with_parent;
 #ifndef SYS_pidfd_send_signal
 #define SYS_pidfd_send_signal 424
 #endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
 /* Waits for the exit of PARENT or PROGRAM through their process descriptors; whether the parent ended first. A
  * descriptor names one process, so no reused pid is signalled. */
 static int parent_ended_first(pid_t parent,pid_t program,int *signal_to) {
@@ -699,6 +702,10 @@ static void terminate(int program_fd,pid_t program) { (void)program_fd; kill(pro
  * waits for the helper), so the guard never holds one. Closed in the guard, a program that ended at once left its
  * pipe open for a moment, and a write to it did not fail. */
 static void close_all(void) {
+#if defined(__linux__)
+    /* One call (Linux 5.9 and later): the loop below made 65536 calls at each start of a program. */
+    if(syscall(SYS_close_range,0u,~0u,0u)==0)return;
+#endif
     long most=sysconf(_SC_OPEN_MAX);if(most<0||most>65536)most=65536;
     for(int fd=0;fd<most;fd++)close(fd);
 }
