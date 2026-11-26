@@ -399,7 +399,8 @@ The kernel improves delivered DOM. It does not build the DOM again.
 - A key named by `data-key` (several keys between spaces; `Space` for the space bar), pressed outside a field with no
   modifier, focuses that field or presses that control (`data-key="/"` on a search box, `data-key="Escape"` on a close
   link). Escape first closes an open `details` menu. `data-hotkey="k"` is pressed by Ctrl+K or Command+K.
-- The items of a list (`data-item`) take the arrow keys and j, k: the focus moves between their first links. A key
+- The items of a list (`data-item`) take the arrow keys, and j, k from anywhere outside a field (the first press enters
+  the list): the focus moves between their first links. A key
   pressed in an item goes to the item's own `data-key` control first, even in its closed menu, which opens. A right
   click on an item opens its menu (its `popover` with `role=menu`) at the pointer.
 - An item with `data-drag="VALUE"` drags onto an element with `data-into="VALUE"` (not empty): the form named by its

@@ -166,7 +166,9 @@ class GizTerminal extends HTMLElement {
     const mo = new MutationObserver(() => this.paintTheme());
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class"] });
     (this.offs ||= []).push(() => mo.disconnect());
-    new ResizeObserver(() => { this.splitLayout(); this.fit(); }).observe(this.stage);
+    const sized = new ResizeObserver(() => { this.splitLayout(); this.fit(); });
+    sized.observe(this.stage);
+    (this.offs ||= []).push(() => sized.disconnect());
     // Files: dropped on the screen or pasted.
     on(this.stage, "dragenter", (e) => { if ([...(e.dataTransfer?.types || [])].includes("Files")) { e.preventDefault(); this.drop.hidden = false; } });
     on(this.stage, "dragover", (e) => { if (!this.drop.hidden) e.preventDefault(); });
