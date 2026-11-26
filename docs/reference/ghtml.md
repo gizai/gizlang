@@ -235,7 +235,8 @@ session. A mount streams both ways, so its bytes have no size limit and are neve
 gateway and its office engine's WOPI calls this way (`desk/drive.giz`).
 
 `tbl.grid()` is the table as HTML: a `<giz-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
-and a row for each row the person may read (`data-k` its key), with the text of each cell escaped. `tbl.editableGrid()` is the same
+and a row for each of the first rows the person may read (`data-k` its key; `data-total` counts them all), with the text of
+each cell escaped; the `giz-grid` element reads the rest from `data-src` as the person scrolls. `tbl.editableGrid()` is the same
 table whose cells of the fields that are not the key are bound controls, as `value={t.field}` in an `each`: a change updates that
 field through the Gate, and a field that another person changed meanwhile is a conflict. Without script the editable grid is a form;
 with the `giz-grid` element, which every Pages app serves ([components](https://github.com/gizai/gizlang/blob/main/app/components/README.md#library-elements)),
