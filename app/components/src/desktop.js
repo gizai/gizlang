@@ -8,6 +8,7 @@
 // beside it (data-kind speaker or microphone) turn the desktop's sound on: the speaker plays what the desktop plays and the microphone sends what the browser records, each raw PCM
 // (s16le, 48 kHz; stereo out, mono in) over a tunnel of its own. A tunnel's ticket lasts 60 s, so each turn asks for a new one.
 // A page of another site sets the property `opener` in place of data-tickets (terminal/link.js asked).
+// A screen that asks for VNC's password gets the property `password`, set before the element is in the page.
 import RFB from "@novnc/novnc";
 import { asked } from "./terminal/link.js";
 
@@ -47,7 +48,11 @@ class GizDesktop extends HTMLElement {
     this.replaceChildren(screen, state);
     this.say = (s, text) => { this.dataset.s = s; state.textContent = text; };
     this.say("connecting", "Connecting to the desktop…");
-    this.rfb = new RFB(screen, this.dataset.src, { shared: true });
+    this.rfb = new RFB(screen, this.dataset.src, this.password ? { shared: true, credentials: { password: this.password } } : { shared: true });
+    this.rfb.addEventListener("credentialsrequired", () => {
+      if (this.password) this.rfb.sendCredentials({ password: this.password });
+      else this.say("closed", "The screen asks for a password this page does not have.");
+    });
     this.rfb.scaleViewport = true;
     this.rfb.resizeSession = true;
     this.rfb.focusOnClick = true;
