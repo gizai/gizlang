@@ -150,6 +150,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZLANG_AI_GB` | Size in GiB that the files the models keep in the cache (staged weights, KV pages, text answers, compiled GPU code) may hold together, past which the least valuable go; by default 64. | ai |
 | `GIZDB_MODELS` | Folder of the models for SQL ML functions; none turns models off, and unset or empty uses the huggingface folder in the cache. | program |
 | `GIZDB_MODELS_ALLOW` | Comma list of model repositories (owner/name or owner/) that the server may download; unset, any model may be downloaded. | program |
 | `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
