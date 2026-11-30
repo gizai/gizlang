@@ -81,7 +81,6 @@ export class Pane extends EventTarget {
     this.refit(true);
     let ws;
     try { ws = await openShell(this.ctx.base, this.ctx.name, this.session, Math.max(this.term.cols, 20), Math.max(this.term.rows, 5), this.ctx.tickets); } catch (e) {
-      this.failures++;
       return this.lost(String(e.message).includes("signed out") ? "Signed out. Reload to sign in." : "Cannot get a ticket for the terminal.", true);
     }
     if (this.disposed) { ws.close(); return; }

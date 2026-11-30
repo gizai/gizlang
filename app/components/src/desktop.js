@@ -37,18 +37,39 @@ registerProcessor("giz-record", Record);
 `;
 
 class GizDesktop extends HTMLElement {
+  static observedAttributes = ["data-src"];
+
+  attributeChangedCallback(name, prev, next) {
+    if (name === "data-src" && prev && next && prev !== next && this.isConnected) {
+      this.teardown();
+      this.connect(next);
+    }
+  }
+
   connectedCallback() {
     if (this.rfb || !this.dataset.src) return;
+    this.connect(this.dataset.src);
+  }
+
+  connect(src) {
     const screen = document.createElement("div"), state = document.createElement("p");
+    const retry = document.createElement("button");
+    retry.type = "button"; retry.className = "ui-button pri"; retry.textContent = "Reconnect"; retry.hidden = true;
+    retry.onclick = () => this.reconnect();
     screen.dataset.screen = ""; screen.setAttribute("role", "application"); screen.setAttribute("aria-label", this.dataset.label || "Desktop");
     state.dataset.state = ""; state.setAttribute("aria-live", "polite");
     this.sound = { speaker: null, microphone: null };
+    this.buttons = {};
+    this.ac = new AbortController();
     // The bar beside it (the page's, in its language) turns the sound on and off.
-    for (const b of this.parentElement?.querySelectorAll("[data-bar] button[data-kind]") || []) b.onclick = () => this.toggle(b.dataset.kind, b);
-    this.replaceChildren(screen, state);
-    this.say = (s, text) => { this.dataset.s = s; state.textContent = text; };
+    for (const b of this.parentElement?.querySelectorAll("[data-bar] button[data-kind]") || []) {
+      this.buttons[b.dataset.kind] = b;
+      b.addEventListener("click", () => this.toggle(b.dataset.kind, b), { signal: this.ac.signal });
+    }
+    this.replaceChildren(screen, state, retry);
+    this.say = (s, text) => { this.dataset.s = s; state.textContent = text; retry.hidden = s !== "closed"; };
     this.say("connecting", "Connecting to the desktop…");
-    this.rfb = new RFB(screen, this.dataset.src, this.password ? { shared: true, credentials: { password: this.password } } : { shared: true });
+    this.rfb = new RFB(screen, src, this.password ? { shared: true, credentials: { password: this.password } } : { shared: true });
     this.rfb.addEventListener("credentialsrequired", () => {
       if (this.password) this.rfb.sendCredentials({ password: this.password });
       else this.say("closed", "The screen asks for a password this page does not have.");
@@ -57,16 +78,39 @@ class GizDesktop extends HTMLElement {
     this.rfb.resizeSession = true;
     this.rfb.focusOnClick = true;
     this.rfb.addEventListener("connect", () => { this.say("open", ""); this.rfb.focus(); });
-    this.rfb.addEventListener("disconnect", (e) => this.say("closed", e.detail.clean ? "The desktop closed." : "The connection to the desktop was lost. Reload to connect again."));
+    this.rfb.addEventListener("disconnect", (e) => this.say("closed", e.detail.clean ? "The desktop closed." : "The connection to the desktop was lost."));
     // The remote clipboard goes to the person's, and a paste here goes to the remote one.
     this.rfb.addEventListener("clipboard", (e) => navigator.clipboard?.writeText(e.detail.text).catch(() => {}));
-    this.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text) this.rfb.clipboardPasteFrom(text); });
+    this.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text && this.rfb) this.rfb.clipboardPasteFrom(text); }, { signal: this.ac.signal });
+  }
+
+  async reconnect() {
+    this.teardown();
+    try {
+      const next = this.dataset.tickets ? await this.address("desktop") : this.dataset.src;
+      if (next) { this.dataset.src = next; this.connect(next); }
+    } catch (e) {
+      this.connect(this.dataset.src);
+      this.say("closed", `Reconnect failed: ${e.message}`);
+    }
+  }
+
+  teardown() {
+    this.ac?.abort();
+    this.ac = null;
+    this.rfb?.disconnect();
+    this.rfb = null;
+    for (const kind of ["speaker", "microphone"]) {
+      const stop = this.sound?.[kind];
+      if (typeof stop === "function") stop();
+      if (this.sound) this.sound[kind] = null;
+      this.buttons?.[kind]?.setAttribute("aria-pressed", "false");
+    }
   }
 
   disconnectedCallback() {
-    this.rfb?.disconnect();
-    this.rfb = null;
-    for (const kind of ["speaker", "microphone"]) { const stop = this.sound?.[kind]; if (typeof stop === "function") stop(); }
+    this.teardown();
+    if (this.audio) { this.audio.close().catch(() => {}); this.audio = null; }
   }
 
   // Turn KIND on or off; BUTTON shows which.
@@ -96,7 +140,8 @@ class GizDesktop extends HTMLElement {
   async context() {
     if (!this.audio) {
       this.audio = new AudioContext({ sampleRate: RATE });
-      await this.audio.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+      const blobUrl = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+      try { await this.audio.audioWorklet.addModule(blobUrl); } finally { URL.revokeObjectURL(blobUrl); }
     }
     await this.audio.resume();
     return this.audio;
@@ -110,6 +155,11 @@ class GizDesktop extends HTMLElement {
     const socket = new WebSocket(url, "binary");
     socket.binaryType = "arraybuffer";
     let rest = new Uint8Array(0);
+    const cleanup = () => {
+      node.disconnect();
+      if (this.sound?.speaker === stop) { this.sound.speaker = null; this.buttons?.speaker?.setAttribute("aria-pressed", "false"); }
+    };
+    const stop = () => { socket.onclose = null; socket.close(); cleanup(); };
     socket.onmessage = (e) => {
       const got = new Uint8Array(e.data), all = new Uint8Array(rest.length + got.length);
       all.set(rest); all.set(got, rest.length);
@@ -117,8 +167,9 @@ class GizDesktop extends HTMLElement {
       rest = all.slice(whole);
       if (whole > 0) { const chunk = all.slice(0, whole).buffer; node.port.postMessage(chunk, [chunk]); }
     };
-    socket.onclose = () => node.disconnect();
-    return () => { socket.close(); node.disconnect(); };
+    socket.onclose = cleanup;
+    socket.onerror = cleanup;
+    return stop;
   }
 
   // Send what the browser records: mono float blocks become s16 samples.
@@ -133,14 +184,22 @@ class GizDesktop extends HTMLElement {
     const source = audio.createMediaStreamSource(media);
     const node = new AudioWorkletNode(audio, "giz-record");
     const socket = new WebSocket(url, "binary");
+    const cleanup = () => {
+      source.disconnect(); node.disconnect();
+      for (const t of media.getTracks()) t.stop();
+      if (this.sound?.microphone === stop) { this.sound.microphone = null; this.buttons?.microphone?.setAttribute("aria-pressed", "false"); }
+    };
+    const stop = () => { socket.onclose = null; socket.onerror = null; socket.close(); cleanup(); };
     node.port.onmessage = (e) => {
       if (socket.readyState !== WebSocket.OPEN) return;
       const f = e.data, out = new Int16Array(f.length);
       for (let i = 0; i < f.length; i++) out[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
       socket.send(out.buffer);
     };
+    socket.onclose = cleanup;
+    socket.onerror = cleanup;
     source.connect(node);
-    return () => { socket.close(); source.disconnect(); node.disconnect(); for (const t of media.getTracks()) t.stop(); };
+    return stop;
   }
 }
 customElements.define("giz-desktop", GizDesktop);

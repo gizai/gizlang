@@ -22,7 +22,7 @@ export async function asked(url, ask, opener) {
 /** Tickets: the page's own first one, then batches from the app (asked). A ticket the Cell would refuse for age is not handed out. */
 export class Tickets {
   // The page's own ticket was signed as the page was made: it counts from the start of the navigation (performance.now() is 0 there).
-  constructor(url, ask, first, opener) { this.url = url; this.ask = ask; this.opener = opener; this.pool = first ? [{ t: first, at: 0 }] : []; this.fetching = null; }
+  constructor(url, ask, first, opener) { this.url = url; this.ask = ask; this.opener = opener; this.pool = first ? [{ t: first, at: performance.now() }] : []; this.fetching = null; }
   fresh() { const now = performance.now(); this.pool = this.pool.filter((e) => now - e.at < 45000); }
   async take() {
     this.fresh();
@@ -103,19 +103,24 @@ export class Control extends EventTarget {
       this.ws.send(JSON.stringify({ op, id, ...fields }));
     });
   }
-  /** Send FILE to the folder of SESSION; resolves with the path in the Computer. ONPROGRESS gets 0..1. */
-  async upload(session, file, onprogress = () => {}) {
-    if (!this.ws || this.ws.readyState !== 1) throw new Error("not connected to the Computer");
-    const ws = this.ws;
-    const reply = this.request("upload", { session, name: file.name || "upload", size: file.size }, 120000);
-    reply.catch(() => {});
-    for (let at = 0; at < file.size; at += 262144) {
-      while (ws.bufferedAmount > 1048576) await sleep(30);
-      if (ws.readyState !== 1) throw new Error("the connection to the Computer closed");
-      ws.send(await file.slice(at, Math.min(file.size, at + 262144)).arrayBuffer());
-      onprogress(Math.min(file.size, at + 262144) / file.size);
-    }
-    return reply;
+  /** Send FILE to the folder of SESSION; serialized so concurrent uploads never interleave on the shared control socket. */
+  upload(session, file, onprogress = () => {}) {
+    const run = async () => {
+      if (!this.ws || this.ws.readyState !== 1) throw new Error("not connected to the Computer");
+      const ws = this.ws;
+      const reply = this.request("upload", { session, name: file.name || "upload", size: file.size }, Math.max(120000, Math.ceil(file.size / 16384) * 1000));
+      reply.catch(() => {});
+      for (let at = 0; at < file.size; at += 262144) {
+        while (ws.bufferedAmount > 1048576) await sleep(30);
+        if (ws.readyState !== 1) throw new Error("the connection to the Computer closed");
+        ws.send(await file.slice(at, Math.min(file.size, at + 262144)).arrayBuffer());
+        onprogress(Math.min(file.size, at + 262144) / Math.max(1, file.size));
+      }
+      return reply;
+    };
+    const next = (this.uploadQueue || Promise.resolve()).then(run, run);
+    this.uploadQueue = next.catch(() => {});
+    return next;
   }
   stop() { this.stopped = true; this.ws?.close(); }
 }
