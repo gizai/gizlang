@@ -307,10 +307,11 @@ Every part already answers these settings. A screen made of parts gets them with
 | `prefers-contrast: more` | Solid edges, no translucent glass, underlined links. |
 | `forced-colors: active` | System colors that keep each shape visible. |
 | `prefers-reduced-motion: reduce` | No motion that is not needed. |
-| Touch (`pointer: coarse`) | 40 px buttons, and 16 px text in fields so that a phone does not zoom. |
+| Touch (`pointer: coarse`) | 44 px minimum targets, and 16 px text in fields so that a phone does not zoom. |
 | Right to left | Every margin, padding and position is logical (`inline-start`, `inline-end`). |
 | Print | No site header, footer, docs menus or actions. |
-| Keyboard | A visible `:focus-visible` ring in `--color-accent`; menus and dialogs move with the arrow keys and close on Escape. |
+| Keyboard | A visible `:focus-visible` ring in `--color-accent` (`--ring-width`, `--ring-offset`); menus and dialogs move with the arrow keys and close on Escape. |
+| Primitives & overlays | Built-in controls include `Field` (auto-wired `type` or custom slot), `Switch`, `Skeleton`, `Spinner`, `EmptyState`, `Toast`, `ConfirmDialog`, `Breadcrumb`, and `Avatar`. Theme overlays layer cleanly with `uiStyleOverlay` / `uiTokensOverlay` and semantic tokens (`--color-surface-raised`, `--color-accent-hover`, `--z-toast`, `--duration-fast`). |
 
 ## Add a part to GizApp
 
