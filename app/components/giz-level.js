@@ -14,6 +14,10 @@ customElements.define(
       const fail = () => { if (none) none.hidden = false; if (bar) bar.hidden = true; };
       if (!bar || !navigator.mediaDevices || !window.AudioContext) return fail();
       navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+        if (!this.isConnected) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         const context = new AudioContext(), analyser = context.createAnalyser();
         context.createMediaStreamSource(stream).connect(analyser);
         const data = new Float32Array(analyser.fftSize);
@@ -34,6 +38,7 @@ customElements.define(
       }, fail);
     }
     disconnectedCallback() {
+      this.o = 0;
       if (this.stop) this.stop();
     }
   },

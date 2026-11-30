@@ -119,7 +119,7 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     }
   }
   disconnectedCallback() {
-    this.watch.disconnect();
+    this.watch?.disconnect();
     this.end();
   }
   urls() {
@@ -265,7 +265,7 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
   play() {
     const url = next(this.st);
     if (url === "") return;
-    const stage = this.closest(".giz-studio")?.querySelector(".giz-character-stage");
+    const stage = (this.dataset.stage ? document.querySelector(this.dataset.stage) : null) || this.closest(".giz-studio")?.querySelector(".giz-character-stage");
     const screen = isVideo(url) ? stage?.querySelector("[data-character-video]") : null;
     this.activeStage = screen ? stage : null;
     this.player = screen || new Audio();

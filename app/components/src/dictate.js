@@ -40,6 +40,21 @@ class GizDictate extends (globalThis.HTMLElement ?? Object) {
     // A press while the microphone opens waits for it: two presses never start two recorders.
     this.button.addEventListener("click", () => { if (this.opening) return; if (this.recorder) this.recorder.stop(); else this.record(); });
   }
+  disconnectedCallback() {
+    clearTimeout(this.limit);
+    this.limit = null;
+    if (this.recorder) {
+      this.recorder.onstop = null;
+      if (this.recorder.state === "recording") this.recorder.stop();
+      this.recorder = null;
+    }
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) track.stop();
+      this.stream = null;
+    }
+    if (this.button) this.button.setAttribute("aria-pressed", "false");
+    delete this.dataset.state;
+  }
   say(text) {
     const line = this.querySelector("[data-state]");
     if (line) line.textContent = text;
@@ -55,17 +70,22 @@ class GizDictate extends (globalThis.HTMLElement ?? Object) {
     if (!this.isConnected) { for (const t of stream.getTracks()) t.stop(); return; }
     const chunks = [];
     const recorder = new MediaRecorder(stream);
+    this.stream = stream;
     this.recorder = recorder;
     this.dataset.state = "recording";
     this.button.setAttribute("aria-pressed", "true");
     this.say("Listening. Press again to stop.");
     const limit = setTimeout(() => recorder.state === "recording" && recorder.stop(), MOST_MS);
+    this.limit = limit;
     recorder.ondataavailable = (e) => e.data.size > 0 && chunks.push(e.data);
     recorder.onstop = () => {
       clearTimeout(limit);
+      this.limit = null;
       for (const track of stream.getTracks()) track.stop();
+      this.stream = null;
       this.recorder = null;
       this.button.setAttribute("aria-pressed", "false");
+      if (!this.isConnected) return;
       const sound = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
       if (sound.size === 0) { this.done(""); return; }
       const reader = new FileReader();

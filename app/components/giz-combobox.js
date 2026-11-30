@@ -66,7 +66,15 @@ customElements.define(
         if ((e.key == "ArrowDown" || e.key == "ArrowUp") && v.length) {
           e.preventDefault();
           if (list.hidden) open();
-          at = (at + (e.key == "ArrowDown" ? 1 : v.length)) % v.length;
+          at = e.key == "ArrowDown" ? (at + 1) % v.length : (at <= 0 ? v.length - 1 : at - 1);
+          mark();
+        } else if (e.key == "Home" && !list.hidden && v.length) {
+          e.preventDefault();
+          at = 0;
+          mark();
+        } else if (e.key == "End" && !list.hidden && v.length) {
+          e.preventDefault();
+          at = v.length - 1;
           mark();
         } else if (e.key == "Enter" && !list.hidden && (v[at] || v[0] && v[0].querySelector("a[href]"))) {
           e.preventDefault();
