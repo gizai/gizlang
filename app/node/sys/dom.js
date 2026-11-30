@@ -6,14 +6,23 @@
 // index in `refs`, which holds it weakly, so a node the page dropped goes. The script app/kernel.giz serves declares
 // `fill` (kernel/fill.js) and `elements` (kernel/elements.js) before this code.
 const D = document;
-const refs = [], ids = new WeakMap();
+const refs = [], freeIds = [], ids = new WeakMap();
+const refCleanup = typeof FinalizationRegistry === "function"
+  ? new FinalizationRegistry((i) => {
+    if (refs[i] && refs[i].deref() === undefined) {
+      refs[i] = null;
+      freeIds.push(i);
+    }
+  })
+  : null;
 const id = (n) => {
   if (!n || n.nodeType == 9) return -1;
   let i = ids.get(n);
   if (i === undefined) {
-    i = refs.length;
-    refs.push(new WeakRef(n));
+    i = freeIds.length ? freeIds.pop() : refs.length;
+    refs[i] = new WeakRef(n);
     ids.set(n, i);
+    if (refCleanup) refCleanup.register(n, i);
   }
   return i;
 };
@@ -31,10 +40,11 @@ const inert = new Proxy(() => inert, {
   apply: () => inert,
 });
 const at = (i) => refs[i]?.deref() || inert;
-// The document of the last parse. Its nodes are held weakly like the others, but the client uses a parsed page again
-// after it gave the turn back (a view transition shows it later): without this the collector could take the page first,
-// and the link that led to it did nothing.
-let parsed = null;
+// Recent parsed documents stay strongly referenced until view transitions or morphs finish,
+// using a bounded ring so concurrent frame/patch parses cannot evict an in-flight navigation document.
+const parsedDocs = [];
+const KEEP_PARSED = 4;
+const formAborts = new WeakMap();
 const list = (nodes) => Array.from(nodes, id);
 // The event the client hears now: a drop's or a paste's files, a drag's data.
 let current = null;
@@ -139,7 +149,8 @@ const page = {
     const d = Document.parseHTMLUnsafe ? Document.parseHTMLUnsafe(markup) : new DOMParser().parseFromString(markup, "text/html");
     shadow(d);
     for (const t of d.querySelectorAll("template[data-fill]")) fill(t);
-    parsed = d;
+    parsedDocs.push(d);
+    if (parsedDocs.length > KEEP_PARSED) parsedDocs.shift();
     return id(d.documentElement);
   },
   query: (r, s, all) => {
@@ -274,8 +285,13 @@ const host = {
   open: (url) => { location.href = url; },
   reload: () => location.reload(),
   top: () => {
+    if (location.hash && location.hash.length > 1) {
+      let target = null;
+      try { target = D.getElementById(decodeURIComponent(location.hash.slice(1))); } catch {}
+      if (target) { target.scrollIntoView(); return; }
+    }
     scrollTo(0, 0);
-    for (const e of D.body.querySelectorAll("*")) if (e.scrollTop) e.scrollTop = 0;
+    for (const e of D.querySelectorAll("[data-scroll-reset], main")) if (e.scrollTop) e.scrollTop = 0;
   },
   copy: (n, done) => navigator.clipboard.writeText(at(n).innerText).then(() => done(), () => 0),
   confirm: (q) => confirm(q),
@@ -295,11 +311,11 @@ const host = {
       for (const l of old) if (!hrefs.includes(l.getAttribute("href"))) l.remove();
     });
   },
-  // The page that RUN shows stays held until RUN ran, whatever is parsed meanwhile.
+  // The pages parsed before RUN stay held until RUN ran, whatever is parsed meanwhile.
   transition: (run) => {
-    const kept = parsed;
+    const kept = parsedDocs.slice();
     if (!D.startViewTransition || matchMedia("(prefers-reduced-motion:reduce)").matches) return run();
-    D.startViewTransition(() => { run(); return kept && undefined; });
+    D.startViewTransition(() => { run(); return kept.length && undefined; });
   },
   online: () => navigator.onLine,
   hidden: () => D.visibilityState == "hidden",
@@ -323,22 +339,44 @@ const host = {
     send(url, { method, headers: h, cache, body: method == "GET" || method == "HEAD" ? undefined : body }, done);
   },
   post: (url, headers, f, by, picked, keepalive, done) => {
-    const { h, cache } = headersOf(headers), all = [...new FormData(at(f), by < 0 ? undefined : at(by))],
+    const formEl = at(f);
+    const { h, cache } = headersOf(headers), all = [...new FormData(formEl, by < 0 ? undefined : at(by))],
       kept = picked.length ? all.filter((_, i) => picked.includes(i)) : all;
     let body;
     if (kept.some(([, v]) => typeof v != "string")) {
       body = new FormData();
       for (const [k, v] of kept) body.append(k, v);
     } else body = new URLSearchParams(kept);
-    send(url, { method: "POST", headers: h, cache, body, keepalive }, done);
+    const ac = typeof AbortController === "function" && formEl.nodeType == 1 ? new AbortController() : null;
+    if (ac) {
+      const prev = formAborts.get(formEl);
+      if (prev) prev.abort();
+      formAborts.set(formEl, ac);
+    }
+    send(url, { method: "POST", headers: h, cache, body, keepalive, signal: ac?.signal }, (res) => {
+      if (ac && formAborts.get(formEl) === ac) formAborts.delete(formEl);
+      done(res);
+    });
   },
   upload: (url, f, by, progress, done) => {
-    const x = new XMLHttpRequest(), end = () => done(answer(x.status, (n) => x.getResponseHeader(n), x.responseURL, x.responseText));
+    const formEl = at(f);
+    const x = new XMLHttpRequest();
+    const finish = () => {
+      if (formAborts.get(formEl) === x) formAborts.delete(formEl);
+      done(answer(x.status, (n) => x.getResponseHeader(n), x.responseURL, x.responseText));
+    };
+    if (formEl.nodeType == 1) {
+      const prev = formAborts.get(formEl);
+      if (prev) prev.abort();
+      formAborts.set(formEl, x);
+    }
     x.open("POST", url);
+    if (D.documentElement.dataset.v) x.setRequestHeader("x-giz", D.documentElement.dataset.v);
     x.upload.onprogress = (e) => e.lengthComputable && progress(e.loaded, e.total);
-    x.onload = end;
-    x.onerror = end;
-    x.send(new FormData(at(f), by < 0 ? undefined : at(by)));
+    x.onload = finish;
+    x.onerror = finish;
+    x.onabort = finish;
+    x.send(new FormData(formEl, by < 0 ? undefined : at(by)));
   },
   beacon: (url, body) => navigator.sendBeacon(url, new Blob([body], { type: "application/json" })),
   // The page's client section answers its own actions (app/sys/client.giz register): an answer that went well (the kernel reads `ok`), no patches, no request.
@@ -397,6 +435,14 @@ export function start(make, staleHeader) {
   // bubble, so the window hears them first (capture).
   for (const type of ["click", "submit", "change", "input", "keydown", "contextmenu", "dragstart", "dragend", "dragover", "dragleave", "drop", "paste", "close", "toggle"]) {
     addEventListener(type, (e) => {
+      if (type == "click") {
+        const cancelBtn = e.target.closest && e.target.closest("[data-cancel]");
+        const cancelForm = cancelBtn && cancelBtn.closest("form");
+        if (cancelForm) {
+          const inflight = formAborts.get(cancelForm);
+          if (inflight) { formAborts.delete(cancelForm); inflight.abort(); }
+        }
+      }
       if (type == "toggle" && e.target.popover !== undefined && e.target.popover !== null) {
         open = open.filter((x) => x != e.target);
         if (e.newState == "open") open.push(e.target);

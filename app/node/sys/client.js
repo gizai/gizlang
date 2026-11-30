@@ -27,12 +27,20 @@ export function flag(id, name, read) { bindings.push({ el: bound(id), kind: 2, n
 export function klass(id, name, read) { bindings.push({ el: bound(id), kind: 3, name, read }); }
 /** The dispatcher the kernel's act calls: true when the page's client section runs NAME. */
 export function register(dispatch) {
+  // Drop stale bindings from a previously mounted SPA page before wiring the new page.
+  for (let i = bindings.length - 1; i >= 0; i -= 1) {
+    if (!bindings[i].el || !bindings[i].el.isConnected) bindings.splice(i, 1);
+  }
   globalThis.gizClient = (name, body) => turn(() => dispatch(name, body));
 }
 export function render() {
-  for (const b of bindings) {
+  for (let i = bindings.length - 1; i >= 0; i -= 1) {
+    const b = bindings[i];
     const el = b.el;
-    if (!el) continue;
+    if (!el || !el.isConnected) {
+      bindings.splice(i, 1);
+      continue;
+    }
     const value = b.read();
     if (b.kind === 0) {
       if (el.textContent !== value) el.textContent = value;
