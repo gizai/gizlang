@@ -55,8 +55,6 @@
         }
       }
     };
-  new MutationObserver(elScan).observe(D, { subtree: true, childList: true });
-  elScan();
   const J = (e) => {
       const p = e.dataset.props;
       if (p) {
@@ -93,17 +91,23 @@
     },
     B = "[data-props],[data-on]";
   if (EL.size) {
+    elScan();
     D.querySelectorAll(B).forEach(T);
     new MutationObserver((m) => {
+      let added = false;
       for (const r of m) {
         if (r.type == "attributes") T(r.target);
-        else {for (const n of r.addedNodes) {
+        else if (r.addedNodes.length) {
+          added = true;
+          for (const n of r.addedNodes) {
             if (n.nodeType == 1) {
               if (n.matches(B)) T(n);
               n.querySelectorAll(B).forEach(T);
             }
-          }}
+          }
+        }
       }
+      if (added) elScan();
     }).observe(D, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-props", "data-on"] });
   }
 }

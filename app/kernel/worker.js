@@ -7,14 +7,18 @@
 // to the network, pages come from the network and are kept when they are HTML and not no-store, else from the cache.
 self.addEventListener("install", (e) =>
   e.waitUntil(
-    caches.open(V).then((c) => c.addAll(A).then(() => fetch("/").then((s) => keep(s) && c.put("/", s)).catch(() => 0))),
+    caches.open(V)
+      .then((c) => c.addAll(A).then(() => fetch("/").then((s) => keep(s) && c.put("/", s)).catch(() => 0)))
+      .then(() => self.skipWaiting()),
   ));
 const keep = (s) =>
-  s.ok && /html/.test(s.headers.get("content-type") || "") && /(?:^|,)\s*public(?:,|$)/i.test(s.headers.get("cache-control") || "") &&
+  s.ok && /html/.test(s.headers.get("content-type") || "") &&
   !/(?:^|,)\s*(?:no-store|private)(?:,|$)/i.test(s.headers.get("cache-control") || "");
 self.addEventListener("activate", (e) =>
   e.waitUntil(
-    caches.keys().then((names) => Promise.all(names.filter((n) => n.startsWith("giz-") && n != V).map((n) => caches.delete(n)))),
+    caches.keys()
+      .then((names) => Promise.all(names.filter((n) => n.startsWith("giz-") && n != V).map((n) => caches.delete(n))))
+      .then(() => self.clients.claim()),
   ));
 self.addEventListener("fetch", (e) => {
   const r = e.request, u = new URL(r.url);
