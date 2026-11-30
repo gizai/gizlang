@@ -39,6 +39,12 @@ bin/gizlang test docs                  # verify documentation links, anchors, er
 
 `bin/gizlang` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
+When running GizDesk or GizApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
+
+```sh
+npm --prefix app/components install && npm --prefix app/components run build
+```
+
 Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
 
 ## Documentation and engineering rules

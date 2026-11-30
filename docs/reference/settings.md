@@ -171,6 +171,7 @@ fails when the code reads a variable that the table does not have.
 | `AI_API` | The wire of the API of AI_URL: chat, responses, anthropic or gemini. Unset, or another word: chat. | ai |
 | `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
 | `GIZ_WORKER_RELEASE_AFTER` | The seconds with no job after which an AI worker gives its device memory back; the next job loads the model again. Unset: it keeps the memory until POST /v1/models/unload. | ai |
+| `GIZ_WORKER_SLOT_ONLY` | Set to 1 to restrict an AI worker to one active job slot at a time and reject extra concurrent requests. | ai |
 
 ## Giz and GizStack accounts
 

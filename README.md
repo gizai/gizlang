@@ -35,6 +35,12 @@ giz live app.ts
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
+Or launch [GizDesk](desk/README.md), the open-source local AI agent workspace (chat, Drive, Data Studio, Models, Games and SSH computers), directly:
+
+```sh
+giz desk
+```
+
 The published toolchain runs on Linux x86-64 with glibc 2.27 or later, Windows x64 and Intel macOS 11 or later.
 macOS needs Apple's Command Line Tools (`xcode-select --install`). See
 [installation and platform requirements](docs/quickstart.md) before installing.
