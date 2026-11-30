@@ -184,11 +184,11 @@ function markOption(v) {
     const labels = [...steps.map((r) => catLabel(r[xi])), "Total"];
     return { mark: "waterfall", option: { xAxis: { type: "category", name: v.x, data: labels }, yAxis: { type: "value", name: yName },
       series: [{ type: "bar", stack: "w", giz_base: true, silent: true, itemStyle: { color: "transparent" }, emphasis: { disabled: true }, tooltip: { show: false }, data: w.base },
-        { type: "bar", stack: "w", name: "Increase", data: w.up }, { type: "bar", stack: "w", name: "Decrease", itemStyle: { color: "#c94c7c" }, data: w.down }] },
+        { type: "bar", stack: "w", name: "Increase", data: w.up }, { type: "bar", stack: "w", name: "Decrease", giz_down: true, data: w.down }] },
       pick: (e) => (e.dataIndex === undefined || e.dataIndex >= steps.length ? [] : [pickOf(steps[e.dataIndex][xi])]) };
   }
   if (v.mark === "pie") {
-    return { mark: "pie", option: { series: [{ type: "pie", radius: ["34%", "60%"], label: { position: "inside", formatter: (p) => (p.percent >= 6 ? `${Math.round(p.percent)}%` : ""), color: "#fff", fontSize: 11 }, labelLine: { show: false }, data: rows.map((r) => ({ name: catLabel(r[xi]), value: Number(r[yi]), raw: r[xi] })) }] },
+    return { mark: "pie", option: { series: [{ type: "pie", radius: ["34%", "60%"], label: { position: "inside", formatter: (p) => (p.percent >= 6 ? `${Math.round(p.percent)}%` : ""), fontSize: 11 }, labelLine: { show: false }, data: rows.map((r) => ({ name: catLabel(r[xi]), value: Number(r[yi]), raw: r[xi] })) }] },
       pick: (e) => (e.data ? [pickOf(e.data.raw)] : []) };
   }
   const groups = new Map();
@@ -206,7 +206,7 @@ class GizChart extends HTMLElement {
     if (!this.shadowRoot) {
       // The table slots in for assistive technology; the SVG has no slot, so the plot replaces it.
       this.attachShadow({ mode: "open" }).innerHTML =
-        '<style>:host{display:block;container-type:inline-size}div{width:100%;height:100%;min-height:240px}:host(:not([data-src])) div{aspect-ratio:720/320;height:auto}div.kpi{min-height:0;display:grid;gap:4px;align-content:center;padding:4px 0}div.kpi b{font-size:clamp(1.125rem,14cqi,2.25rem);line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}div.kpi span{color:var(--color-muted,#6b7280);font-size:.8125rem}div.kpi .up{color:var(--color-success,#2fa36b)}div.kpi .down{color:var(--color-danger,#c94c7c)}</style><div aria-hidden="true"></div><slot name="data"></slot>';
+        '<style>:host{display:block;container-type:inline-size}div{width:100%;height:100%;min-height:240px}:host(:not([data-src])) div{aspect-ratio:720/320;height:auto}div.kpi{min-height:0;display:grid;gap:4px;align-content:center;padding:4px 0}div.kpi b{font-size:clamp(1.125rem,14cqi,2.25rem);line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}div.kpi span{color:var(--color-muted,#526077);font-size:.8125rem}div.kpi .up{color:var(--color-success,#117034)}div.kpi .down{color:var(--color-danger,#be123c)}</style><div aria-hidden="true"></div><slot name="data"></slot>';
     }
     // Only the inputs: the element sets aria-busy, data-state and title itself, and a draw on those would ask the view again forever.
     this.watch = new MutationObserver(() => this.draw());
@@ -218,13 +218,19 @@ class GizChart extends HTMLElement {
     this.scheme = matchMedia("(prefers-color-scheme: dark)");
     this.onScheme = () => { this.chart?.dispose(); this.chart = null; this.draw(); };
     this.scheme.addEventListener("change", this.onScheme);
+    this.themeWatch = new MutationObserver(this.onScheme);
+    this.themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
+    for (let el = this.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+      if (el.hasAttribute("data-theme")) this.themeWatch.observe(el, { attributes: true, attributeFilter: ["data-theme"] });
+    }
     this.draw();
   }
   disconnectedCallback() {
-    this.watch.disconnect();
-    this.resize.disconnect();
-    this.link.leave();
-    this.scheme.removeEventListener("change", this.onScheme);
+    this.watch?.disconnect();
+    this.themeWatch?.disconnect();
+    this.resize?.disconnect();
+    this.link?.leave();
+    this.scheme?.removeEventListener("change", this.onScheme);
     // Nothing of a removed chart runs on: its timers, its ask and its brush end with it.
     clearTimeout(this.wait); clearTimeout(this.zoomWait); this.abort?.abort(); this.cube = null;
     this.chart?.dispose();
@@ -284,6 +290,11 @@ class GizChart extends HTMLElement {
         : await source.reduce({ spec, reduce: plan.reduce }, abort.signal);
       this.reduced.result = result;
       this.dataset.state = result.rows.length ? "ready" : "empty";
+      if (!this.querySelector(":scope > table") && !this.hasAttribute("aria-label")) {
+        const yName = c.expr || (c.agg === "raw" ? c.y : `${c.agg}(${c.y || "rows"})`);
+        this.setAttribute("role", "img");
+        this.setAttribute("aria-label", `${mark} chart of ${yName}${c.x ? ` by ${c.x}` : ""}: ${result.rows.length} points`);
+      }
       this.plot(viewOption({ ...c, types, result }));
     } catch (e) {
       if (e.name === "AbortError") return;
@@ -299,14 +310,20 @@ class GizChart extends HTMLElement {
     if (kpi) { this.chart?.dispose(); this.chart = null; this.drawKpi(box, kpi); return; }
     if (box.classList.contains("kpi")) { box.className = ""; box.replaceChildren(); box.setAttribute("aria-hidden", "true"); }
     const css = getComputedStyle(this), token = (n, f) => css.getPropertyValue(n).trim() || f;
-    const fg = token("--color-fg", "#16181d"), muted = token("--color-muted", "#6b7280"), line = token("--color-line", "#e3e5e8");
+    const fg = token("--color-fg", "#0f172a"), muted = token("--color-muted", "#526077"), line = token("--color-line", "#e2e8f0");
+    const danger = token("--color-danger", "#be123c"), onAccent = token("--color-on-accent", "#ffffff");
+    const series = (option.series || []).map((s) => {
+      if (s.giz_down) return { ...s, itemStyle: { ...(s.itemStyle || {}), color: danger } };
+      if (s.type === "pie" && s.label && !s.label.color) return { ...s, label: { ...s.label, color: onAccent } };
+      return s;
+    });
     this.chart ||= init(this.shadowRoot.querySelector("div"));
     const axis = { axisLine: { lineStyle: { color: line } }, axisLabel: { color: muted }, splitLine: { lineStyle: { color: line } }, nameTextStyle: { color: muted } };
     // The X name sits under the middle of its axis: at the end it runs past the plot's right edge.
     const xa = option.xAxis ? { ...axis, nameLocation: "middle", nameGap: 28, ...option.xAxis } : undefined, ya = option.yAxis ? { ...axis, ...option.yAxis } : undefined;
     // A radar is one series of a shape per group: its legend names the shapes.
     // A pie names its slices in the legend too: a label beside a small slice has no room in a narrow tile.
-    const many = (option.series || []).length > 1 || (option.radar !== undefined && option.series[0].data.length > 1) || option.series?.[0]?.type === "pie";
+    const many = series.length > 1 || (option.radar !== undefined && series[0].data.length > 1) || series?.[0]?.type === "pie";
     const narrow = many && (box.clientWidth || 720) < 360;
     this.chart.setOption({
       animation: !matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -328,7 +345,7 @@ class GizChart extends HTMLElement {
       dataZoom: xa && xa.type !== "category" && !option.visualMap ? [{ type: "inside" }, { type: "slider", height: 18, bottom: 8 }] : xa ? [{ type: "inside" }] : [],
       // The basemap is series 0, so the counts colour only the points.
       visualMap: option.visualMap ? [{ ...option.visualMap, ...(map && this.dataset.tiles ? { seriesIndex: 1 } : {}) }] : [],
-      series: map && this.dataset.tiles ? [this.basemap(map), ...option.series] : option.series,
+      series: map && this.dataset.tiles ? [this.basemap(map), ...series] : series,
     }, { replaceMerge: ["series", "xAxis", "yAxis", "radar", "dataZoom", "visualMap", "toolbox"] });
     this.chart.off("click");
     this.chart.off("datazoom");

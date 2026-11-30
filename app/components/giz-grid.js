@@ -722,6 +722,9 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.watch.observe(this, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["value", "data-k"] });
     this.themeWatch = new MutationObserver(() => { this.theme(); this.paint(); });
     this.themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "dir", "style", "class"] });
+    for (let p = this.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      if (p.hasAttribute("data-theme")) this.themeWatch.observe(p, { attributes: true, attributeFilter: ["data-theme"] });
+    }
     this.resizer = new ResizeObserver(() => this.fit());
     this.resizer.observe(this.stage);
     this.scheme = matchMedia("(prefers-color-scheme: dark)");
@@ -745,12 +748,16 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.withText.title = people === "" ? "" : `Also viewing: ${people}`;
   }
   disconnectedCallback() {
+    this.closePop();
+    if (this.frame) { cancelAnimationFrame(this.frame); this.frame = 0; }
+    if (this.timers) { for (const t of Object.values(this.timers)) clearTimeout(t); this.timers = {}; }
+    this.model?.blocks?.clear?.(false);
     this.presence?.disconnect();
     this.watch?.disconnect();
     this.themeWatch?.disconnect();
     this.resizer?.disconnect();
     this.scheme?.removeEventListener("change", this.onScheme);
-    this.link.leave();
+    this.link?.leave();
     this.galleryWatch?.disconnect();
   }
   attributeChangedCallback(name, was, now) {
@@ -764,8 +771,18 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.root = this.attachShadow({ mode: "open" });
     this.root.append(el("style", { text: STYLE }));
     this.search = el("input", { type: "search", placeholder: "Search", "aria-label": "Search rows", oninput: () => this.debounce("search", 250, () => this.setSpec({ search: this.search.value })) });
-    this.layoutPick = el("div", { class: "views", role: "tablist", "aria-label": "Layout" },
-      ...LAYOUTS.map((l) => el("button", { type: "button", role: "tab", "data-layout": l, onclick: () => this.setLayout(l) },
+    this.layoutPick = el("div", { class: "views", role: "tablist", "aria-label": "Layout", onkeydown: (e) => {
+      const tabs = [...this.layoutPick.children].filter((b) => !b.hidden);
+      const at = tabs.indexOf(this.root.activeElement);
+      if (at < 0) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (at + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (at - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabs.length - 1;
+      if (next >= 0) { e.preventDefault(); tabs[next].focus(); this.setLayout(tabs[next].dataset.layout); }
+    } },
+      ...LAYOUTS.map((l) => el("button", { type: "button", role: "tab", tabindex: "-1", "data-layout": l, onclick: () => this.setLayout(l) },
         el("span", { class: "vi", "aria-hidden": "true", text: LAYOUT_ICONS[l] }), l[0].toUpperCase() + l.slice(1))));
     this.chips = el("div", { class: "chips", "aria-label": "Group by", ondragover: (e) => e.preventDefault(), ondrop: (e) => { const n = e.dataTransfer.getData("text/x-giz-column"); if (n) this.groupBy(n); } });
     this.countText = el("span", { class: "count", role: "status" });
@@ -802,10 +819,12 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
   }
   /** The view state: from `data-spec` (JSON: the layout, the Spec and the look), else what this person last left, else the defaults. */
   initial() {
+    const rawSpec = this.dataset.spec || "";
     let given = null;
-    try { given = JSON.parse(this.dataset.spec || "null"); } catch {}
-    // A transient grid (a drawer's) shows what it is given and keeps nothing.
-    const kept = this.hasAttribute("data-transient") ? null : store.get(this.storeKey());
+    try { given = JSON.parse(rawSpec || "null"); } catch {}
+    // A transient grid (a drawer's) shows what it is given and keeps nothing; a changed server `data-spec` supersedes stale localStorage.
+    const stored = this.hasAttribute("data-transient") ? null : store.get(this.storeKey());
+    const kept = stored && (!rawSpec || stored._specKey === rawSpec) ? stored : null;
     const base = {
       layout: "grid", spec: { sort: [], filters: [], search: "", groups: [], measures: [], pivot: [] },
       hidden: [], order: [], widths: {}, pinned: 0, rules: {}, totals: {}, density: "normal", filterRow: false,
@@ -813,11 +832,12 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
       labels: {}, bands: {}, merge: {}, formats: {}, pinRows: [], paged: false, page: 0, pageSize: 100, pivotTrend: false, pivotSort: null,
     };
     const s = { ...base, ...(given || {}), ...(kept || {}) };
+    delete s._specKey;
     s.spec = { ...base.spec, ...((given || {}).spec || {}), ...((kept || {}).spec || {}) };
     return s;
   }
   storeKey() { return "giz-grid:" + location.pathname + ":" + (this.dataset.src || this.id || "local"); }
-  keep() { if (!this.hasAttribute("data-transient")) store.set(this.storeKey(), this.state); }
+  keep() { if (!this.hasAttribute("data-transient")) store.set(this.storeKey(), { ...this.state, _specKey: this.dataset.spec || "" }); }
   // The undo history keeps the last MOST_UNDO changes of a session.
   remember(changes) {
     changes.when = Date.now(); this.history.done.push(changes); this.history.undone = [];
@@ -936,7 +956,13 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.state.layout = layout;
     this.changed();
   }
-  markLayout() { for (const b of this.layoutPick.children) b.setAttribute("aria-selected", String(b.dataset.layout === this.state.layout)); }
+  markLayout() {
+    for (const b of this.layoutPick.children) {
+      const selected = b.dataset.layout === this.state.layout;
+      b.setAttribute("aria-selected", String(selected));
+      b.setAttribute("tabindex", selected ? "0" : "-1");
+    }
+  }
   fail(e) {
     this.error = e?.message || String(e);
     this.overlay(this.model?.count?.() ?? 0);
@@ -975,12 +1001,12 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     const s = getComputedStyle(this), v = (n) => s.getPropertyValue(n).trim();
     const forced = matchMedia("(forced-colors: active)").matches;
     this.colors = forced
-      ? { bg: "Canvas", fg: "CanvasText", line: "GrayText", head: "Canvas", muted: "GrayText", accent: "Highlight", onAccent: "HighlightText", zebra: "Canvas", danger: "CanvasText", select: "Highlight" }
+      ? { bg: "Canvas", fg: "CanvasText", line: "GrayText", head: "Canvas", muted: "GrayText", accent: "Highlight", onAccent: "HighlightText", zebra: "Canvas", danger: "CanvasText", warning: "Highlight", select: "Highlight" }
       : {
         // The style sheet's tokens (:host), so the canvas and the controls are one look in either color scheme.
         bg: v("--g-bg"), fg: v("--g-fg"), line: v("--g-line"), head: v("--g-head"),
         muted: v("--g-muted"), accent: v("--g-accent"), onAccent: v("--g-on-accent"),
-        zebra: v("--g-zebra"), danger: v("--g-danger"), select: v("--g-accent"),
+        zebra: v("--g-zebra"), danger: v("--g-danger"), warning: v("--color-warning") || "#a14706", select: v("--g-accent"),
       };
     this.font = `${v("--text-sm")} ${v("--font-sans")}`;
     this.mono = `${v("--text-sm")} ${v("--font-mono")}`;
@@ -1507,7 +1533,7 @@ Object.assign(GizGrid.prototype, {
   stars(ctx, v, stars, x, y, w, h) {
     const n = Math.max(0, Math.min(stars, Math.round(v)));
     ctx.font = this.font;
-    for (let k = 0; k < stars && PAD + (k + 1) * 15 <= w; k++) { ctx.fillStyle = k < n ? "#f5a524" : this.colors.line; this.text(ctx, "★", x + PAD + k * 15, y + h / 2 + 0.5, 16); }
+    for (let k = 0; k < stars && PAD + (k + 1) * 15 <= w; k++) { ctx.fillStyle = k < n ? (this.colors.warning || "#a14706") : this.colors.line; this.text(ctx, "★", x + PAD + k * 15, y + h / 2 + 0.5, 16); }
   },
   /** A sparkline of the numbers of V (sparkNumbers) in the cell at X, Y of W by H, its last point marked. */
   spark(ctx, v, x, y, w, h) {
@@ -1643,7 +1669,7 @@ Object.assign(GizGrid.prototype, {
     const clip = (x, y, w, h, f) => { ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip(); f(); ctx.restore(); };
     clip(scrollLeftX, headH, W - scrollLeftX, bodyH, () => body(visibleCols(P, cols.length, scrollLeftX, W)));
     clip(gutter, headH, g.pinnedW, bodyH, () => body(visibleCols(0, P, gutter, gutter + g.pinnedW)));
-    if (P) { ctx.fillStyle = C.line; ctx.fillRect(scrollLeftX - 1, headH, 1, bodyH); ctx.globalAlpha = 0.08; ctx.fillStyle = "#000"; ctx.fillRect(scrollLeftX, headH, 4, bodyH); ctx.globalAlpha = 1; }
+    if (P) { ctx.fillStyle = C.line; ctx.fillRect(scrollLeftX - 1, headH, 1, bodyH); ctx.globalAlpha = 0.08; ctx.fillStyle = C.fg; ctx.fillRect(scrollLeftX, headH, 4, bodyH); ctx.globalAlpha = 1; }
     // The gutter: row numbers, the selected rows marked.
     if (gutter) {
       ctx.fillStyle = C.head; ctx.fillRect(0, headH, gutter, bodyH);
@@ -1782,7 +1808,13 @@ Object.assign(GizGrid.prototype, {
         ctx.font = this.font; ctx.fillStyle = C.muted; this.text(ctx, "⋮", x + w - 13, hy + HEAD / 2 - 2, 10);
       });
     }
-    this.mirrorWindow(g, first, last);
+    const selKey = `${this.sel.r}:${this.sel.c}:${this.sel.ranges.length}`;
+    if (selKey !== this.mirroredSel) {
+      this.mirroredSel = selKey;
+      this.mirrorWindow(g, first, last);
+    } else {
+      this.debounce("mirror", 60, () => { if (this.isConnected && this.model) this.mirrorWindow(this.geometry(), first, last); });
+    }
     this.status();
   },
   /** The ARIA grid of the window that is drawn: its rows and cells name their place in the whole view, and the active cell is the
@@ -2555,10 +2587,18 @@ Object.assign(GizGrid.prototype, {
     if (anchor) {
       const b = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : anchor;
       pop.style.left = Math.max(4, Math.min(b.left - host.left, host.width - pop.offsetWidth - 4)) + "px";
-      pop.style.top = b.bottom - host.top + 4 + "px";
+      const below = b.bottom + pop.offsetHeight + 8 <= window.innerHeight;
+      const top = below || b.top - pop.offsetHeight - 4 < 4
+        ? b.bottom - host.top + 4
+        : b.top - host.top - pop.offsetHeight - 4;
+      pop.style.top = Math.max(4, top) + "px";
     }
-    this.popAway = (e) => { if (!e.composedPath().includes(pop) && !e.composedPath().includes(anchor)) this.closePop(); };
-    setTimeout(() => document.addEventListener("pointerdown", this.popAway), 0);
+    const away = (e) => { if (!e.composedPath().includes(pop) && !e.composedPath().includes(anchor)) this.closePop(); };
+    this.popAway = away;
+    this.popTimer = setTimeout(() => {
+      this.popTimer = 0;
+      if (this.pop === pop && this.isConnected) document.addEventListener("pointerdown", away);
+    }, 0);
     pop.addEventListener("keydown", (e) => {
       const items = [...pop.querySelectorAll("[role^=menuitem]:not([aria-disabled=true])")];
       const at = items.indexOf(this.root.activeElement);
@@ -2578,10 +2618,11 @@ Object.assign(GizGrid.prototype, {
     form.style.top = Math.max(8, Math.min(56, host.height - form.offsetHeight - 8)) + "px";
   },
   closePop() {
+    if (this.popTimer) { clearTimeout(this.popTimer); this.popTimer = 0; }
     if (!this.pop) return;
     this.pop.remove();
     this.pop = null;
-    document.removeEventListener("pointerdown", this.popAway);
+    if (this.popAway) { document.removeEventListener("pointerdown", this.popAway); this.popAway = null; }
   },
   /** A menu of ITEMS (`[label, action, { key, disabled, checked }]`, or "-") at the point X, Y of the stage. */
   menu(items, x, y, label) {
@@ -2892,7 +2933,7 @@ Object.assign(GizGrid.prototype, {
   wherePop(x, y) {
     const expr = el("textarea", { "aria-label": "Condition", rows: "3", spellcheck: "false", placeholder: "amount > 100 and (region = 'EU' or ISBLANK(owner))", style: "width:22rem;font:var(--text-sm,13px) var(--font-mono,ui-monospace,monospace)" });
     expr.value = this.state.spec.where || "";
-    const err = el("p", { role: "alert", style: "margin:4px 8px;color:var(--color-danger,#c62828);max-width:22rem" });
+    const err = el("p", { role: "alert", style: "margin:4px 8px;color:var(--g-danger);max-width:22rem" });
     const form = el("form", { class: "pop", "aria-label": "Advanced filter" }, el("h3", { text: "Rows where" }), el("div", { class: "row" }, expr),
       el("p", { style: "margin:4px 8px;color:var(--g-muted);font-size:12px;max-width:22rem", text: EXPR_HELP }), err,
       el("div", { class: "row" }, el("button", { type: "submit", text: "Apply" }),
@@ -2938,7 +2979,7 @@ Object.assign(GizGrid.prototype, {
     const name = el("input", { name: "name", "aria-label": "Name", placeholder: "Name", required: true, maxlength: "64", value: was?.name || "" });
     const expr = el("textarea", { name: "expr", "aria-label": "Expression", rows: "3", required: true, spellcheck: "false", placeholder: "price * quantity", style: "width:22rem;font:var(--text-sm,13px) var(--font-mono,ui-monospace,monospace)" });
     expr.value = was?.expr || "";
-    const err = el("p", { class: "err", role: "alert", style: "margin:4px 8px;color:var(--color-danger,#c62828);max-width:22rem" });
+    const err = el("p", { class: "err", role: "alert", style: "margin:4px 8px;color:var(--g-danger);max-width:22rem" });
     const cols = el("p", { style: "margin:4px 8px;color:var(--g-muted);font-size:12px;max-width:22rem", text: EXPR_HELP });
     const form = el("form", { class: "pop", "aria-label": was ? "Edit calculated column" : "Add calculated column" },
       el("h3", { text: was ? "Edit calculated column" : "Add calculated column" }), el("div", { class: "row" }, name), el("div", { class: "row" }, expr), cols, err,
