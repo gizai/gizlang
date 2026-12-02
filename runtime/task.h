@@ -65,6 +65,7 @@ int32_t gizlang_thread_spawn(Gizlang_Context *, Gizlang_ThreadRun, Gizlang_TaskD
                              const char *key, int64_t key_length, const void *closure, uint64_t closure_size,
                              uint64_t closure_offset, int64_t *id, const char *site);
 int32_t gizlang_thread_join(Gizlang_Context *, int64_t id, int64_t *fault);
+int64_t gizlang_thread_vital(int32_t *status, Gizlang_Context *, int64_t id);
 int32_t gizlang_thread_take(Gizlang_Context *, int64_t id, const char *key, int64_t key_length, void **box);
 /* Monotonic milliseconds. */
 int32_t gizlang_task_now(Gizlang_Context *, int64_t *milliseconds);
