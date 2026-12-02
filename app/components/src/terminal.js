@@ -17,7 +17,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./terminal/terminal.css";
 import { h, icon, iconButton, Layer, menuList } from "./terminal/ui.js";
-import { Tickets, Control } from "./terminal/link.js";
+import { Tickets, Control, NoControl, direct } from "./terminal/link.js";
 import { Pane } from "./terminal/pane.js";
 import { Tabs } from "./terminal/tabs.js";
 import { KeyBar, Compose } from "./terminal/keybar.js";
@@ -62,7 +62,8 @@ class GizTerminal extends HTMLElement {
     this.mods = new Modifiers();
     this.history = new History(this.scope);
     this.tickets = new Tickets(d.tickets || "", d.ask || "{}", d.first || "", this.opener);
-    this.control = new Control(this.base, this.unit, this.tickets);
+    this.single = direct(this.base);
+    this.control = this.single ? new NoControl() : new Control(this.base, this.unit, this.tickets);
     this.sessions = []; this.known = new Set(); this.panes = new Map(); this.used = []; this.shown = []; this.active = "";
     this.unread = new Set(); this.seen = new Map(); this.hint = 0; this.listed = false; this.creating = false; this.full = false; this.lock = null;
     this.search = { open: false, query: "", count: 0 };
@@ -70,7 +71,7 @@ class GizTerminal extends HTMLElement {
     this.listen();
     this.control.start();
     // The first list names the terminals; without it (an older Cell) the terminal still opens the one it knows.
-    this.firstTimer = setTimeout(() => { if (!this.listed && !this.shown.length) this.openFirst([]); }, 1500);
+    this.firstTimer = setTimeout(() => { if (!this.listed && !this.shown.length) this.openFirst([]); }, this.single ? 0 : 1500);
   }
 
   // A removed element closes everything it opened; inserted again, it starts again.
@@ -120,6 +121,8 @@ class GizTerminal extends HTMLElement {
       more: iconButton("more", "Menu", (e) => this.mainMenu(e.currentTarget), { "aria-haspopup": "menu" }),
     };
     this.bar = h("header.gt-bar", { role: "banner" }, this.chip, this.tabs.strip, this.btn.add, this.btn.list, this.btn.search, this.btn.split, this.btn.type, this.btn.full, this.btn.more);
+    // One session: no tabs to add, list or split.
+    if (this.single) for (const b of [this.chip, this.tabs.strip, this.btn.add, this.btn.list, this.btn.split]) b.hidden = true;
     this.root = h("div.gt", { dataset: { s: "connecting", keys: "0", compose: "0" } }, this.bar, this.stage, this.compose.el, this.keybar.el);
     this.toast = h("div.gt-toasts", { role: "status", "aria-live": "polite" });
     this.fileInput = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { this.upload([...this.fileInput.files]); this.fileInput.value = ""; } });

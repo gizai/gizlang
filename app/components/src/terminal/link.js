@@ -125,8 +125,30 @@ export class Control extends EventTarget {
   stop() { this.stopped = true; this.ws?.close(); }
 }
 
+/** Whether BASE is one terminal socket of the page's own server (/ws/term?name=NAME: a host shell, a container or a VM's
+ * console), not a Cell: it has one session, no control socket and no tickets. */
+export function direct(base) { return base.startsWith("/ws/"); }
+
+/** A control for a direct socket: there is no list of terminals to keep, so it never opens and asks nothing. */
+export class NoControl extends EventTarget {
+  constructor() { super(); this.open = false; }
+  start() {} stop() {} poke() {} refresh() {}
+  request() { return Promise.reject(new Error("This terminal has one session.")); }
+  upload() { return Promise.reject(new Error("This terminal takes no uploads.")); }
+}
+
 /** The data socket of one terminal. */
 export async function openShell(base, name, session, cols, rows, tickets) {
+  if (direct(base)) {
+    const at = new URL(base, location.href);
+    at.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    at.searchParams.set("cols", String(cols)); at.searchParams.set("rows", String(rows));
+    let pin = ""; try { pin = localStorage.getItem("gizos_console_pin_v1") || ""; } catch { /* no storage */ }
+    if (pin) at.searchParams.set("token", pin);
+    const ws = new WebSocket(at.toString());
+    ws.binaryType = "arraybuffer";
+    return ws;
+  }
   const ticket = await tickets.take();
   const ws = new WebSocket(url(base, "/cell/terminal", { name, session, cols, rows, t: ticket }));
   ws.binaryType = "arraybuffer";
