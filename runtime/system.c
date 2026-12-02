@@ -1237,6 +1237,8 @@ int64_t gizlang_system_failure(int32_t *status, Gizlang_Context *context, int64_
     if (!stream) return 0;
     int64_t error = stream->error; stream->error = 0; return error;
 }
+/* The most bytes one write copies at a time. */
+enum { TRANSMIT_PIECE = 8 << 20 };
 /* Write all of the bytes to the file or connection itself; the count written,
  * or a negative code. */
 static int64_t transmit(int32_t *status, Gizlang_Context *context, Stream *stream, const void *data, int64_t length) {
@@ -1250,15 +1252,21 @@ static int64_t transmit(int32_t *status, Gizlang_Context *context, Stream *strea
         if (sent > 0) { data = (const char *)data + sent; length -= sent; int64_t rest = transmit(status, context, stream, data, length); return rest < 0 ? rest : sent + rest; }
         if (sent != UV_EAGAIN && sent != UV_ENOSYS) return sent;
     }
-    Gizlang_Buffer *buffer = gizlang_buffer_create((uint64_t)length);
+    /* The operation writes from a copy, made a piece at a time: a copy of the whole cost its size again, and a 1.4 GB
+     * file failed with R011 (a GizOS image, 2026-12-02). */
+    const int64_t piece = length < TRANSMIT_PIECE ? length : TRANSMIT_PIECE;
+    Gizlang_Buffer *buffer = gizlang_buffer_create((uint64_t)piece);
     if (!buffer) { *status = GIZLANG_FAULT_MEMORY; return 0; }
-    memcpy(gizlang_buffer_data(buffer), data, (size_t)length);
-    int64_t written = 0; int32_t error = 0;
+    int64_t written = 0, copied = 0, held = 0; int32_t error = 0;
     while (written < length && !error && !*status) {
+        if (written == copied + held) {
+            copied = written; held = length - copied < piece ? length - copied : piece;
+            memcpy(gizlang_buffer_data(buffer), (const char *)data + copied, (size_t)held);
+        }
         Wait wait = {gizlang_task_current(context), 0, {0}}; Gizlang_IOOp *operation = NULL;
-        uint64_t size = (uint64_t)(length - written);
-        if (stream->kind == FILE_STREAM) error = gizlang_services_fs_write(context->world_services, stream->resource, buffer, (uint64_t)written, size, stream->offset, finished, &wait, &operation);
-        else error = gizlang_services_tcp_write(context->world_services, stream->tcp, buffer, (uint64_t)written, size, finished, &wait, &operation);
+        uint64_t at = (uint64_t)(written - copied), size = (uint64_t)(copied + held - written);
+        if (stream->kind == FILE_STREAM) error = gizlang_services_fs_write(context->world_services, stream->resource, buffer, at, size, stream->offset, finished, &wait, &operation);
+        else error = gizlang_services_tcp_write(context->world_services, stream->tcp, buffer, at, size, finished, &wait, &operation);
         if (!error) *status = await_stream(context, stream, &wait, operation);
         if (!error && !*status) error = wait.result.status;
         if (!*status && wait.result.transferred > 0) {
