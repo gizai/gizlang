@@ -129,7 +129,7 @@ fails with fault 11 on the thread that asks (the table below).
   table of Weak values (an intern table) drops its dead entries when it changed.
 - `Memory.census(top)` says where the memory is, as text: the World's Ref objects by type (count and
   bytes with every buffer each holds, through its elements; a type by the names in its key, or its key words when it has none), the allocator's blocks of every thread by size class with
-  the pages that hold them, the empty pages kept and given back, and the blocks past 64 KiB with the free ones kept for reuse and the largest of those (on Wasm its free large
+  the pages that hold them, the empty pages kept and given back, the first bytes of some live blocks of the classes that hold the most (`sample`: a block has no type, and its bytes say what it is), and the blocks past 64 KiB with the free ones kept for reuse and the largest of those (on Wasm its free large
   blocks: memory that grew while they were free shows a fragmented heap). It walks
   every object and page, so it is for finding where memory went, not for a hot path. A memory-limit fault prints
   it after its stack, from static storage (runtime/process.c print_census). A page's program gives it with

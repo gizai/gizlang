@@ -86,6 +86,8 @@ static void census_type_name(CensusText *text, const Gizlang_HeapType *type) {
 }
 /* What each field of a type's objects owns, by the field's place in its record (the order of the type's name). */
 enum { CENSUS_FIELDS = 96, CENSUS_FIELD_TYPES = 8 };
+/* The size classes whose live blocks a census samples, the blocks of each and the bytes shown of one. */
+enum { CENSUS_SAMPLED = 4, CENSUS_SAMPLES = 6, CENSUS_SAMPLE_BYTES = 96 };
 static const uint64_t CENSUS_FIELD_LEAST = 1 << 20;
 typedef struct { uint64_t bytes[CENSUS_FIELDS]; } CensusFields;
 static void census_field(void *user, int64_t field, uint64_t bytes) {
@@ -119,9 +121,21 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     census_say(text, "blocks %llu bytes %llu pages %llu empty %llu released %llu\n", (unsigned long long)count,
                (unsigned long long)total, (unsigned long long)blocks.used_pages, (unsigned long long)blocks.empty_pages,
                (unsigned long long)blocks.released_pages);
-    for (uint64_t i = 0; (int64_t)i < top && census_largest(classes, i, GIZLANG_BLOCK_CLASSES); i++)
+    for (uint64_t i = 0; (int64_t)i < top && census_largest(classes, i, GIZLANG_BLOCK_CLASSES); i++) {
         census_say(text, "block %llu %llu %llu\n", (unsigned long long)classes[i].count, (unsigned long long)classes[i].bytes,
                    (unsigned long long)(uintptr_t)classes[i].type);
+        /* The classes that hold the most show the first bytes of a few live blocks: a block has no type, and its count,
+         * capacity and first words say what it is (a row of values, a key, a tree node). */
+        if (i >= CENSUS_SAMPLED || classes[i].bytes < CENSUS_FIELD_LEAST) continue;
+        uint64_t at[CENSUS_SAMPLES]; uint64_t size = (uint64_t)(uintptr_t)classes[i].type;
+        int64_t found = gizlang_block_samples((int64_t)size, at, CENSUS_SAMPLES);
+        for (int64_t s = 0; s < found; s++) {
+            const unsigned char *b = (const unsigned char *)(uintptr_t)at[s]; char hex[2 * CENSUS_SAMPLE_BYTES];
+            size_t shown = size < CENSUS_SAMPLE_BYTES ? (size_t)size : CENSUS_SAMPLE_BYTES;
+            for (size_t k = 0; k < shown; k++) { hex[2 * k] = "0123456789abcdef"[b[k] >> 4]; hex[2 * k + 1] = "0123456789abcdef"[b[k] & 15]; }
+            census_put(text, "sample ", 7); census_put(text, hex, 2 * shown); census_put(text, "\n", 1);
+        }
+    }
     census_say(text, "large %llu bytes %llu kept %llu largest %llu asked %llu\n", (unsigned long long)blocks.large_count,
                (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept,
                (unsigned long long)blocks.asked_past);
