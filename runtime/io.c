@@ -449,6 +449,7 @@ int32_t gizlang_io_timer(Gizlang_IO *runtime,uint64_t delay,uint64_t world,Gizla
     operation->request.timer.data=operation;runtime->pending++;
     /* libuv counts from its cached, possibly coarse loop time, which can lag the
      * precise clock of Task.now: add the lag, so no timer ends early on that clock. */
+    uv_update_time(&runtime->loop); /* a wait computed from an old loop time would add the task's whole time away from the loop */
     uint64_t precise=uv_hrtime()/1000000,cached=uv_now(&runtime->loop);if(precise>cached)delay+=precise-cached;
     error=uv_timer_start(&operation->request.timer,timer_done,delay,0);
     if(error){/* Initialized handles always need a close completion. */
