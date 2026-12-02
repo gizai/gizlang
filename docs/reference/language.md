@@ -699,6 +699,10 @@ function describe(n: i64): string {
 - A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`. In a function that throws `Fault`, `try Task.join(t)` gives the value and passes
   the failure on. To test whether the task ended without a fault, write `try { Task.join(t); } catch (f) { ... }`.
+- A thread's fault is kept for its `join`; without one, its report comes when the task that started the thread ends.
+  A thread that serves for the program's whole life (a listener, a device's worker) is made vital with
+  `thread.vital()`: its fault ends the process at once with the report and the exit status a fault of main gives.
+  Nothing joins a vital thread (a join is a fault).
   `Task.join(t)!` is its value. `Task.ended(t)` only waits: it drops the value, gives false for a task that was
   cancelled or faulted, and prints the report of a fault that was not a cancel on the standard error.
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`

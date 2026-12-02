@@ -1383,6 +1383,7 @@ typedef struct Thread {
     int32_t fault; int ran, ended, taken, charged, retired, joiners;
     char *report;              /* its fault's report (gizlang_fault_text), until a join takes it or its spawner ends */
     _Atomic int finished;      /* released by the OS thread after fault, held, ran and the box */
+    _Atomic int vital, faulted; /* Thread.vital: a fault of it ends the process (vital_end), from whichever side sees both */
     int64_t held;              /* net bytes it left allocated (its result, values it sent), charged to the spawner */
     /* Cancel: the thread opens CANCEL_SIGNAL in its World and closes it at its
      * end; the spawner fires it at most once (cancel_sent), all under
@@ -1441,9 +1442,16 @@ static void cancel_thread(Thread *thread) {   /* on the spawner */
     if (thread->cancel_signal && !thread->cancel_sent) { thread->cancel_sent = 1; gizlang_io_signal(thread->cancel_signal); }
     pthread_mutex_unlock(&cancels_lock);
 }
+/* The end of a vital thread that faulted: its report and the process's end, as a fault of main. */
+static void vital_end(Thread *thread) {
+    fflush(stdout); if (thread->report) fputs(thread->report, stderr);
+    printf("runtime R%03d\n", thread->fault); fflush(NULL); _Exit(1);
+}
 /* The thread's fault, 0 when its work returned. */
 static int32_t run_thread(Thread *thread) {
     int32_t fault = thread->fault = gizlang_process_thread(thread->run, thread->box, &thread->held, &thread->ran, &thread->report, thread_hook, thread);
+    /* The thread says it faulted, then reads vital; gizlang_thread_vital says vital, then reads faulted: one of them sees both. */
+    if (fault && fault != GIZLANG_FAULT_CANCELLED) { atomic_store(&thread->faulted, 1); if (atomic_load(&thread->vital)) vital_end(thread); }
     if (gizlang_profile_on && thread->profile_id) {
         gizlang_profile_task = thread->profile_id; gizlang_profile_stop(PROFILE_RAN_DONE); gizlang_profile_ended(thread->profile_id, fault, thread->report);
     }
@@ -1548,11 +1556,22 @@ int32_t gizlang_thread_spawn(Gizlang_Context *context, Gizlang_ThreadRun run, Gi
     }
     *id = thread->id; return 0;
 }
+/* Thread.vital: a fault of thread ID ends the process at once with its report. Nothing joins a vital thread. */
+int64_t gizlang_thread_vital(int32_t *status, Gizlang_Context *context, int64_t id) {
+    Gizlang_Scheduler *scheduler = of(context);
+    Thread *thread = scheduler ? find_thread(id) : NULL;
+    if (!thread) { *status = refuse("Thread.vital: the thread is not there (a join took it already)"); return 0; }
+    if (thread->joiners) { *status = refuse("Thread.vital: a task joins the thread already"); return 0; }
+    atomic_store(&thread->vital, 1);
+    if (atomic_load(&thread->faulted)) vital_end(thread);
+    return 0;
+}
 int32_t gizlang_thread_join(Gizlang_Context *context, int64_t id, int64_t *fault) {
     Gizlang_Scheduler *scheduler = of(context); *fault = 0;
     if(scheduler)free_retired(scheduler);
     Thread *thread = scheduler ? find_thread(id) : NULL;
     if (!thread) return refuse("Thread.join: the thread is not there (a join took it already)");
+    if (atomic_load(&thread->vital)) return refuse("Thread.join: the thread is vital: its fault ends the process, and nothing joins it");
     thread->joiners++;
     int32_t status = await_thread(scheduler, thread, 1);
     thread->joiners--;
