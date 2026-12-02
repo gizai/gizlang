@@ -200,6 +200,15 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   (the `net` attribute) and a window started with `--join HOST:PORT` carry the messages: before each frame, the host
   calls `net(MESSAGE)` for each message of the server and `net(b"")` until it gives no more to send. What a message
   means is the game's (`gizgame/net`).
+- **Rooms that pages host.** A game served with `party` (`Site.party`) has no room on its server. Its page plays
+  alone on its own match and opens the socket only with a room's code: `/net?room=CODE` (the page's `?room=CODE`, or
+  the frame's `giz-studio:room` message). One thread relays the rooms by their codes (`gizapp/netplay` `relay`). The
+  first socket of a code is the room's host: the relay sends it `Net.HOSTING`, and the page's match goes on as it is,
+  now a room (`Net.Session`). Each later socket of the code is a player: the relay sends it `Net.JOINED` (a page of
+  a room says nothing before the relay told it its side), and carries its messages to the host
+  and the host's answers back as `Net.Relayed` frames. A world edit of the host (`Online.applyEdit`), its weather
+  among them, reaches every player; a guest's page changes nothing itself. The room ends when its host's socket
+  closes. `giz games party URL` opens two pages in one room and fails unless both stay connected and in play.
 
 ### Exports of the data layer
 
