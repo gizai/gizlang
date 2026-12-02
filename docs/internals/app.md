@@ -208,7 +208,10 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   a room says nothing before the relay told it its side), and carries its messages to the host
   and the host's answers back as `Net.Relayed` frames. A world edit of the host (`Online.applyEdit`), its weather
   among them, reaches every player; a guest's page changes nothing itself. The room ends when its host's socket
-  closes. `giz games party URL` opens two pages in one room and fails unless both stay connected and in play.
+  closes. A host's page is the room's server, so its frames go on while its tab is hidden: a worker's clock calls
+  them then (`surface.js` `wake`), since a hidden tab gets no animation frame. `giz games party URL` opens two pages
+  in one room and fails unless both stay connected and in play; with `--hidden` it hides the host's tab and fails
+  unless the room goes on sending the guest its states.
 
 ### Exports of the data layer
 
