@@ -303,7 +303,7 @@ reason (`kernel/cow.giz: cow.J_NEXT and 22 more stay: ...`). A person names such
 constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. Offsets written as
 numbers have no names: a person says which variable is the address of which record and names the fields,
 `--layouts=ext4.sb:Superblock@0=inodesCount/0x18=logBlockSize` (`FILE.FUNCTION.NAME` for the variable of one
-function), and `load32(sb + 0x18)` becomes `superblock(sb).logBlockSize`; the record stands before the file's first
+function, `+` between the addresses of one record, `ext4.node+ext4.rebuild.root:ExtentHeader@...`), and `load32(sb + 0x18)` becomes `superblock(sb).logBlockSize`; the record stands before the file's first
 function, and an offset the description leaves out stays. A constant that is not a
 plain literal is not a field: a person writes those records. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
