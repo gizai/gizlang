@@ -428,6 +428,17 @@ function main(): void {
 }
 ```
 
+`@Packed` (gizlang/target) on a fixed record removes the padding of its layout: each field follows the one before
+it and the alignment is 1, as a C packed struct. `sizeOf`, `alignOf`, `offsetOf`, `assertLayout` and a view's fields
+use this layout, so a field may be unaligned. A packed record inside a natural one keeps its own packing and aligns
+to 1. A value of the record in a variable keeps its natural form; only the memory behind a view is packed.
+
+```typescript gizlang
+import {Packed} from "gizlang/target";
+@Packed type Request = { kind: u8; size: u16; value: u32; };
+function main(): void { assertLayout<Request>(7, 1); assert(offsetOf<Request, u32>("value") === 3); }
+```
+
 `gizlang/target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
 virtual address representation; the former untyped `VirtualAddress` and separate `Address<T>` are removed.
 `unsafeRegion<T>(rawAddress, byteCount)` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
