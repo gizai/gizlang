@@ -436,6 +436,23 @@ multiplication. Typed reads, writes and atomics reject a different pointee type.
 instead of silently truncating. `PhysicalAddress` values have separate load/store methods for DMA pointer fields.
 These views do not own an allocation or establish borrow lifetimes; they do not prevent use after an owner frees it.
 
+A view of a fixed record reads and writes the record's fields by name. For `at: VirtualAddress<Header>`,
+`at.count` reads the field and `at.count = v` writes it, at the compiler's offset: no offset constant is written.
+`at.count += 1` reads, then writes. A numeric field reads as its value type (`u16` as `u64`, `i32` as `i64`, `f32` as
+`f64`), and a write checks that the value fits the field. A field that is a record gives the view of that record, so
+`at.origin.x` reaches a nested field and `const origin = at.origin;` keeps a `VirtualAddress<Point>`. A record field
+has no write. The view's type covers every field, so an access checks no range: it is one load or one store.
+
+```typescript gizlang
+import * as Target from "gizlang/target";
+type Point = { x: u16; y: i32; };
+type Header = { magic: u16; count: u16; sequence: u32; origin: Point; };
+function next(at: Target.VirtualAddress<Header>): u64 {
+    at.sequence += 1u; at.origin.y = -5;
+    return at.sequence;
+}
+```
+
 Their ordinary reads and writes are non-volatile. The optimizer may combine repeated reads; use an MMIO region for
 device registers, and atomic operations for memory shared between threads.
 
