@@ -89,11 +89,22 @@ download() { # URL FILE
 		else wget --https-only -q -O "$2" "$1"; fi
 	elif command -v node >/dev/null 2>&1; then
 		# The npm package runs this script, so Node.js is there even where curl and wget are not (node:*-slim, a minimal WSL).
-		node -e 'const [u, f, k] = process.argv.slice(1); if (!u.startsWith("https://")) { console.error("not https: " + u); process.exit(1); }
-require("https").get(u, { headers: k ? { Authorization: "Bearer " + k } : {} }, (r) => {
-	if (r.statusCode !== 200) { console.error("HTTP " + r.statusCode + " for " + u); process.exit(1); }
-	r.pipe(require("fs").createWriteStream(f)).on("error", (e) => { console.error(e.message); process.exit(1); });
-}).on("error", (e) => { console.error(e.message); process.exit(1); });' "$1" "$2" "$KEY"
+		node -e 'const [u, f, k] = process.argv.slice(1);
+const https = require("https"), fs = require("fs");
+const origin = new URL(u).origin;
+function get(at, left) {
+	if (!at.startsWith("https://")) { console.error("not https: " + at); process.exit(1); }
+	const headers = k && new URL(at).origin === origin ? { Authorization: "Bearer " + k } : {};
+	https.get(at, { headers }, (r) => {
+		if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location && left > 0) {
+			r.resume();
+			return get(new URL(r.headers.location, at).toString(), left - 1);
+		}
+		if (r.statusCode !== 200) { console.error("HTTP " + r.statusCode + " for " + at); process.exit(1); }
+		r.pipe(fs.createWriteStream(f)).on("error", (e) => { console.error(e.message); process.exit(1); });
+	}).on("error", (e) => { console.error(e.message); process.exit(1); });
+}
+get(u, 5);' "$1" "$2" "$KEY"
 	else
 		fail "curl, wget or node is required"
 	fi
@@ -105,6 +116,13 @@ sha256() {
 	elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1
 	else fail "sha256sum, shasum or openssl is required to check the installer"
 	fi
+}
+
+shorten_home() {
+	case "$1" in
+		"${HOME:-/nonexistent}"/*) printf '~%s' "${1#"$HOME"}" ;;
+		*) printf '%s' "$1" ;;
+	esac
 }
 
 add_line() { # FILE LINE: append LINE once
@@ -150,7 +168,7 @@ ENV
 store_access() {
 	[ -n "$ACCESS" ] || return 0
 	config="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack"
-	(umask 077 && mkdir -p "$config" && printf '%s\n' "$ACCESS" >"$config/access-token.new" && mv "$config/access-token.new" "$config/access-token") || fail "cannot store the access token in $config"
+	(umask 077 && mkdir -p "$config" && tmp=$(mktemp "$config/access-token.XXXXXX") && printf '%s\n' "$ACCESS" >"$tmp" && mv "$tmp" "$config/access-token") || fail "cannot store the access token in $config"
 }
 
 # A script not served with a key (npm, or a rerun) takes the key the way access.giz does: GIZ_ACCESS_TOKEN, else the
@@ -205,6 +223,8 @@ main() {
 
 	work=$(mktemp -d 2>/dev/null || mktemp -d -t @COMMAND@) || fail "cannot create a temporary directory"
 	trap 'rm -rf "$work"' EXIT
+	trap 'rm -rf "$work"; exit 130' INT
+	trap 'rm -rf "$work"; exit 143' TERM
 	installer="$work/$command-installer"
 	if [ -n "$local_installer" ]; then
 		cp "$local_installer" "$installer" || fail "cannot read the installer $local_installer"
@@ -228,14 +248,15 @@ main() {
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
 	next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
-	shown=$root
-	case "$root" in "${HOME:-/nonexistent}"/*) shown="~${root#"$HOME"}" ;; esac
+	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
 	if [ -n "${NO_NEXT:-}" ]; then next=""; else next=" Next: $next"; fi
 	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown).$next"
 	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
-		say "Added $shown/bin to PATH in:$(printf %s "$changed" | sed "s#$HOME/#~/#g"). Open a new terminal, or run: source $(printf %s "$rc" | sed "s#^$HOME/#~/#")"
+		shown_changed=""
+		for p in $changed; do shown_changed="$shown_changed $(shorten_home "$p")"; done
+		say "Added $shown/bin to PATH in:$shown_changed. Open a new terminal, or run: source $(shorten_home "$rc")"
 	fi
 }
 
