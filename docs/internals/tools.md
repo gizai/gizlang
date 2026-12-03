@@ -300,7 +300,11 @@ through it, and the exported constant stays. A constant that stays takes its fie
 constant that stands in the block after a record written before and repeats a field's offset. A group keeps its text when its fields overlap, when a constant is
 accessed at two widths, or when the record's name is taken or unknown, and the pass prints each such group with its
 reason (`kernel/cow.giz: cow.J_NEXT and 22 more stay: ...`). A person names such a group by its file and first
-constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. A constant that is not a
+constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. Offsets written as
+numbers have no names: a person says which variable is the address of which record and names the fields,
+`--layouts=ext4.sb:Superblock@0=inodesCount/0x18=logBlockSize` (`FILE.FUNCTION.NAME` for the variable of one
+function), and `load32(sb + 0x18)` becomes `superblock(sb).logBlockSize`; the record stands before the file's first
+function, and an offset the description leaves out stays. A constant that is not a
 plain literal is not a field: a person writes those records. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
