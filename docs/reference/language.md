@@ -454,6 +454,11 @@ A view of a fixed record reads and writes the record's fields by name. For `at: 
 `at.origin.x` reaches a nested field and `const origin = at.origin;` keeps a `VirtualAddress<Point>`. A record field
 has no write. The view's type covers every field, so an access checks no range: it is one load or one store.
 
+`at[i]` is element `i` of a view's region, checked against the region's size: the value of a scalar element, read
+or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (gizlang/target)
+is `N` values of `T` in a row, as a C array in a struct; through a view it is the region of those values, so
+`at.name[i]` is checked against `N`. `Target.view<T>(address)` is the view of the one `T` at an address.
+
 ```typescript gizlang
 import * as Target from "gizlang/target";
 type Point = { x: u16; y: i32; };
