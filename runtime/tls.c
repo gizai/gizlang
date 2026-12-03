@@ -50,9 +50,7 @@ static int name_matches(const char *pattern,const char *name){
     if(pattern[0]=='*'&&pattern[1]=='.'){
         size_t tail=strlen(pattern+1);
         if(length<=tail)return 0;
-        size_t prefix=length-tail;
-        if(memchr(name,'.',prefix))return 0;
-        name+=prefix;pattern++;
+        name+=length-tail;pattern++;
     }
     for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
     return *pattern==0&&*name==0;
