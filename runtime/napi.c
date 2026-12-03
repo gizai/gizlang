@@ -508,9 +508,11 @@ static Finalizer *add_finalizer(void *data, napi_finalize fin, void *hint) {
 }
 NAPI_EXPORT napi_status napi_wrap(napi_env env, napi_value o, void *native, napi_finalize fin, void *hint, napi_ref *r) {
     /* The wrap owns its registration: native data may be shared by other wraps or externals. */
-    Finalizer *f = add_finalizer(native, fin, hint);
+    Finalizer *f = must(calloc(1, sizeof(Finalizer)));
+    f->data = native; f->fin = fin; f->hint = hint; f->active = 1;
     napi_status s = ask(OP_WRAP, V(o), V(f), 0, 0, 0, 0, NULL);
-    if (s != napi_ok) { finalizers = f->next; free(f); return s; }
+    if (s != napi_ok) { free(f); return s; }
+    f->next = finalizers; finalizers = f;
     if (!r) return s;
     int64_t ref = 0;
     s = ask(OP_REFERENCE, V(o), 0, 0, 0, 0, 0, &ref);

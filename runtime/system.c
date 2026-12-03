@@ -161,6 +161,8 @@ static GIZLANG_TLS uint32_t stream_count, stream_capacity;
 /* FREE entries to reuse, so opening a handle does not scan the table (a
  * server with 80,000 connections scanned 80,000 entries per accept). */
 static GIZLANG_TLS Stream *free_streams;
+static GIZLANG_TLS int64_t ambient_root;
+static GIZLANG_TLS Gizlang_WorldServices *ambient_world;
 static int argument_count;
 static char **argument_values;
 
@@ -423,6 +425,7 @@ static void close_stream(Gizlang_Context *context, Stream *stream) {
     spare_drop(stream);
     free(stream->temporary_path);stream->temporary_path=NULL;
     if (stream->kind == LISTENER) gizlang_task_listening(-1);
+    if (stream->kind == SYSTEM && handle_of(stream) == ambient_root) { ambient_root = 0; ambient_world = NULL; }
     stream->kind = FREE; stream->generation++; stream->resource = 0;
     stream->next_free = free_streams; free_streams = stream;
 }
@@ -440,13 +443,24 @@ int64_t gizlang_system_root(int32_t *status, Gizlang_Context *context) {
 }
 /* The System of this thread's World, which the name `sys` reads (gizlang/system ambient): one handle a World, made at
  * its first use and held by the World, not by the task that asked first. */
-static GIZLANG_TLS int64_t ambient_root;
 int64_t gizlang_system_ambient(int32_t *status, Gizlang_Context *context) {
-    (void)context;
+    Gizlang_WorldServices *world = context ? context->world_services : NULL;
+    if (ambient_root && ambient_world != world) {
+        int32_t ignored = 0;
+        Stream *old = find(&ignored, ambient_root, 1u << SYSTEM);
+        if (old) {
+            gizlang_task_undefer(&old->defer);
+            old->kind = FREE; old->generation++; old->resource = 0;
+            old->next_free = free_streams; free_streams = old;
+        }
+        ambient_root = 0; ambient_world = NULL;
+    }
     if (!ambient_root) {
         Stream *stream = create(NULL, status, SYSTEM);
         if (!stream) { if (!*status) *status = GIZLANG_FAULT_MEMORY; return 0; }
         ambient_root = handle_of(stream);
+        ambient_world = world;
+        if (context && gizlang_task_current(context)) gizlang_task_defer_root(context, &stream->defer);
     }
     return ambient_root;
 }
@@ -758,7 +772,7 @@ void gizlang_system_environment_all(int32_t *status, Gizlang_Context *context, i
 int64_t gizlang_system_open(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length, int64_t mode) {
     Stream *parent = find(status, directory, 1u << DIRECTORY);
     if (!parent) return 0;
-    if (mode <= 0 || mode > GIZLANG_FS_OPEN_MASK || length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
+    if (mode <= 0 || mode > GIZLANG_FS_OPEN_MASK || !gizlang_span_ok(address, length) || length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
     Gizlang_File file = 0;
     int32_t error = gizlang_services_fs_open(context->world_services, parent->resource, (const char *)(uintptr_t)address, (uint32_t)length, (uint32_t)mode, &file);
     if (error) return error;
@@ -929,19 +943,19 @@ int64_t gizlang_system_seek(int32_t *status, Gizlang_Context *context, int64_t h
 int64_t gizlang_system_make(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
     Stream *parent = find(status, directory, 1u << DIRECTORY);
     if (!parent) return 0;
-    if (length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
+    if (!gizlang_span_ok(address, length) || length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
     return gizlang_services_fs_make(context->world_services, parent->resource, (const char *)(uintptr_t)address, (uint32_t)length);
 }
 int64_t gizlang_system_remove(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
     Stream *parent = find(status, directory, 1u << DIRECTORY);
     if (!parent) return 0;
-    if (length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
+    if (!gizlang_span_ok(address, length) || length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
     return gizlang_services_fs_remove(context->world_services, parent->resource, (const char *)(uintptr_t)address, (uint32_t)length);
 }
 int64_t gizlang_system_touch(int32_t *status, Gizlang_Context *context, int64_t directory, int64_t address, int64_t length) {
     Stream *parent = find(status, directory, 1u << DIRECTORY);
     if (!parent) return 0;
-    if (length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
+    if (!gizlang_span_ok(address, length) || length <= 0 || length > GIZLANG_FS_PATH_BYTES) return GIZLANG_FS_PATH;
     return gizlang_services_fs_touch(context->world_services, parent->resource, (const char *)(uintptr_t)address, (uint32_t)length);
 }
 /* Entry names joined by '/'; on failure empty, with the code for `failure`. */
@@ -1423,7 +1437,7 @@ void gizlang_system_read_at(int32_t *status, Gizlang_Context *context, int64_t h
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file) return;
     if (file->closer) { file->error = UV_EBUSY; return; }
-    if (offset < 0 || limit <= 0) { file->error = UV_EINVAL; return; }
+    if (offset < 0 || limit <= 0 || limit > INT64_MAX - offset) { file->error = UV_EINVAL; return; }
     /* A count up to READ_WHOLE_BYTES is allocated at once; past it the allocation doubles as bytes arrive, so a count past
      * the end of the file allocates at most twice what the file gives. A result under half its allocation is copied to
      * its size. */
@@ -1467,7 +1481,7 @@ void gizlang_system_read_many(int32_t *status, Gizlang_Context *context, int64_t
     int64_t total = 0;
     for (int64_t i = 0; i < count; i++) {
         int64_t offset, size; memcpy(&offset, parts + 16 * i, 8); memcpy(&size, parts + 16 * i + 8, 8);
-        if (offset < 0 || size <= 0 || size > INT64_MAX - total) { file->error = UV_EINVAL; return; }
+        if (offset < 0 || size <= 0 || size > INT64_MAX - offset || size > INT64_MAX - total) { file->error = UV_EINVAL; return; }
         total += size;
     }
     if (count <= 0) { file->error = UV_EINVAL; return; }
@@ -1501,7 +1515,7 @@ int64_t gizlang_system_write_at(int32_t *status, Gizlang_Context *context, int64
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file || length <= 0) return 0;
     if (file->closer) return UV_EBUSY;
-    if (offset < 0) return GIZLANG_IO_ARGUMENT;
+    if (offset < 0 || length > INT64_MAX - offset) return GIZLANG_IO_ARGUMENT;
     /* The caller's bytes, not a copy: positional returns only when the write has completed, a cancelled one too
      * (await), so they outlive it. The copy was a tenth of a ClickBench COPY's commit thread. */
     Gizlang_Buffer *buffer = gizlang_buffer_borrow((void *)(uintptr_t)address, (uint64_t)length);
@@ -1760,12 +1774,14 @@ int64_t gizlang_system_ready_wait(int32_t *status, Gizlang_Context *context, int
     }
 }
 
-static const Gizlang_StreamLayer *described;  /* the last layer installed, for describe */
+static _Atomic(const Gizlang_StreamLayer *) described;  /* the last layer installed, for describe */
 int64_t gizlang_stream_layer(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer, void *state) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream) return 0;
     if (stream->layer) return UV_EINVAL;
-    stream->layer = layer; stream->layer_state = state; described = layer; return 0;
+    stream->layer = layer; stream->layer_state = state;
+    atomic_store_explicit(&described, layer, memory_order_release);
+    return 0;
 }
 void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
@@ -2265,7 +2281,8 @@ static int64_t native_error(int64_t code) {
 /* The text a stream layer gives its code (the last layer installed), or "" when none does. The other texts are the Gizlang
  * table of IoError.message (sdk/core/system.giz), the same on giz and on Node. */
 void gizlang_system_layer_describe(int32_t *status, Gizlang_Context *context, int64_t code, Gizlang_OwnedSlice *out) {
-    const char *layered = described && code >= described->last && code <= described->first ? described->describe(code) : NULL;
+    const Gizlang_StreamLayer *layer = atomic_load_explicit(&described, memory_order_acquire);
+    const char *layered = layer && code >= layer->last && code <= layer->first ? layer->describe(code) : NULL;
     const char *text = layered ? layered : "";
     owned(context, status, text, (int64_t)strlen(text), out);
 }
@@ -2299,7 +2316,7 @@ static void child_close(Gizlang_Context *context,Stream *stream) {
         if(child->pid>0)gizlang_io_process_kill(child->process,SIGKILL);
         ChildWait wait={gizlang_task_current(context),child->child_waiters};child->child_waiters=&wait;
         while(!child->exited)gizlang_task_settle(context);
-        child->child_waiters=wait.next;
+        ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
     }
 }
 /* Gizlang packs each argument/environment entry with a trailing NUL after
@@ -2316,7 +2333,7 @@ static char **unpack(char *data,size_t size,size_t prefix) {
  * when INHERIT, this process's entries that ADDS does not replace. An explicitly empty environment never copies
  * platform secrets. NULL with *ERROR set when an entry has no name or memory runs out. */
 static char **environment_with(char **adds,int inherit,int spawned,int64_t *error){
-    size_t inherited=0,added=0;if(inherit)while(environ[inherited])inherited++;while(adds[added])added++;
+    size_t inherited=0,added=0;if(inherit&&environ)while(environ[inherited])inherited++;while(adds[added])added++;
     char **env=calloc(inherited+added+1,sizeof(*env));if(!env){*error=UV_ENOMEM;return NULL;}
     size_t count=0;
     for(size_t i=0;i<added;i++){
@@ -2339,6 +2356,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     int64_t pa,int64_t pl,int64_t aa,int64_t al,int64_t in,int64_t out,int64_t err,
     int64_t ca,int64_t cl,bool has_cwd,int64_t ea,int64_t el,bool inherit_environment) {
     if(!find(status,system,1u<<SYSTEM))return 0;
+    if(!gizlang_span_ok(pa,pl)||!gizlang_span_ok(aa,al)||!gizlang_span_ok(ca,cl)||!gizlang_span_ok(ea,el))return UV_EINVAL;
     int64_t requested[3]={in,out,err};int modes[3]={0};
     char cgroup_entry[4300];int cgroup_made=0;  /* GIZLANG_CGROUP=PATH; removed at the end unless the child owns it */
     for(int i=0;i<3;i++){
@@ -2361,8 +2379,8 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     int64_t result=UV_ENOMEM;
     if(!program||!cwd||!argdata||!envdata)goto done;
     if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl||!gizlang_cstring(cwd,(size_t)cl+1,ca,cl)){result=UV_EINVAL;goto done;}
-    if(al)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
-    if(el)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
+    if(al>0)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
+    if(el>0)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
     args=unpack(argdata,(size_t)al,1);adds=unpack(envdata,(size_t)el,0);
     if(!args||!adds){result=UV_EINVAL;goto done;}
     args[0]=program;
@@ -2438,17 +2456,51 @@ done:
 static void exec_exited(uv_process_t *process,int64_t code,int signal){
     *(int64_t *)process->data=signal?128+signal:code;uv_close((uv_handle_t *)process,NULL);
 }
+#else
+static void exec_path(const char *program,char *const args[],char *const env[]) {
+#if defined(__linux__)
+    execvpe(program,args,env);
+#else
+    if(strchr(program,'/')){execve(program,args,env);return;}
+    const char *path=getenv("PATH");
+    if(!path||!path[0])path="/usr/bin:/bin";
+    size_t prog_len=strlen(program);
+    int saved=ENOENT;
+    for(const char *p=path;;){
+        const char *colon=strchr(p,':');
+        size_t dir_len=colon?(size_t)(colon-p):strlen(p);
+        char candidate[4096];
+        if(dir_len==0){
+            if(prog_len<sizeof(candidate)){
+                memcpy(candidate,program,prog_len+1);
+                execve(candidate,args,env);
+                if(errno!=ENOENT&&errno!=ENOTDIR)saved=errno;
+            }
+        }else if(dir_len+1+prog_len<sizeof(candidate)){
+            memcpy(candidate,p,dir_len);
+            candidate[dir_len]='/';
+            memcpy(candidate+dir_len+1,program,prog_len+1);
+            execve(candidate,args,env);
+            if(errno!=ENOENT&&errno!=ENOTDIR)saved=errno;
+        }
+        if(!colon)break;
+        p=colon+1;
+    }
+    errno=saved;
+#endif
+}
 #endif
 int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t system,
     int64_t pa,int64_t pl,int64_t aa,int64_t al,int64_t ea,int64_t el) {
     (void)context;
     if(!find(status,system,1u<<SYSTEM))return 0;
+    if(!gizlang_span_ok(pa,pl)||!gizlang_span_ok(aa,al)||!gizlang_span_ok(ea,el))return UV_EINVAL;
     char *program=malloc((size_t)pl+1),*argdata=malloc((size_t)al+1),*envdata=malloc((size_t)el+1);
     char **args=NULL,**adds=NULL,**env=NULL;int64_t result=UV_ENOMEM;
     if(!program||!argdata||!envdata)goto done;
     if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl){result=UV_EINVAL;goto done;}
-    if(al)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
-    if(el)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
+    if(al>0)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
+    if(el>0)memcpy(envdata,(void *)(uintptr_t)ea,(size_t)el);
     args=unpack(argdata,(size_t)al,1);adds=unpack(envdata,(size_t)el,0);
     if(!args||!adds){result=UV_EINVAL;goto done;}
     args[0]=program;
@@ -2480,16 +2532,14 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     if(profile_parent[0]){
         size_t count=0;while(env[count])count++;
         char **extended=realloc(env,(count+2)*sizeof(*env));if(!extended)goto done;env=extended;
-        size_t at=0;while(at<count&&strncmp(env[at],"GIZLANG_PROFILE_PARENT=",22))at++;
+        size_t at=0;while(at<count&&strncmp(env[at],"GIZLANG_PROFILE_PARENT=",23))at++;
         env[at]=profile_parent;if(at==count)env[at+1]=NULL;
     }
     gizlang_profile_exec();
     for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,sampled&&sig==SIGPROF?SIG_IGN:SIG_DFL);}
     pthread_sigmask(SIG_SETMASK,&none,NULL);
-    char **previous_environment=environ;
-    gizlang_inputs_spawn(program,NULL,env);environ=env;execvp(program,args);
+    gizlang_inputs_spawn(program,NULL,env);exec_path(program,args,env);
     result=-errno;
-    environ=previous_environment;
 #endif
 done:
     free(program);free(argdata);free(envdata);free(args);free(adds);free(env);return result;
@@ -2507,12 +2557,23 @@ int64_t gizlang_system_child_wait(int32_t *status,Gizlang_Context *context,int64
     Stream *stream=find(status,handle,1u<<CHILD);
     Child *child=stream?stream->child:NULL;if(!child)return 0;
     ChildWait wait={gizlang_task_current(context),child->child_waiters};child->child_waiters=&wait;
-    while(!*status&&find(status,handle,1u<<CHILD)&&!child->exited){
+    int32_t fault=0;
+    while(!fault&&!child->exited){
         if(gizlang_profile_on){gizlang_profile_reason=PROFILE_FOR_CHILD_ID;gizlang_profile_resource=(int64_t)gizlang_io_process_profile(child->process);}
-        *status=gizlang_task_park(context);
+        fault=gizlang_task_park(context);
+        int32_t check=0;
+        if(!find(&check,handle,1u<<CHILD)){
+            *status=fault?fault:check;
+            return 0;
+        }
     }
-    if(!find(status,handle,1u<<CHILD))return 0;
-    ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
+    int32_t check=0;
+    if(find(&check,handle,1u<<CHILD)){
+        ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
+    }else if(!fault){
+        *status=check;
+    }
+    if(fault)*status=fault;
     return 0;
 }
 /* System.kill: SIGNAL to process PID (signal 0 only checks that it exists): 0, or a negative errno, libuv's codes. */
@@ -2566,24 +2627,24 @@ int64_t gizlang_system_own_stream(int32_t *status,Gizlang_Context *context,int64
 typedef struct {Gizlang_OwnedSlice target;int64_t error;} SystemLink;
 void gizlang_system_read_link(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length,SystemLink *out){
     memset(out,0,sizeof(*out));Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;out->error=UV_EBADF;return;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES){out->error=GIZLANG_FS_PATH;return;}char target[GIZLANG_FS_PATH_CAPACITY];uint32_t size=0;
+    if(!gizlang_span_ok(address,length)||length<=0||length>GIZLANG_FS_PATH_BYTES){out->error=GIZLANG_FS_PATH;return;}char target[GIZLANG_FS_PATH_CAPACITY];uint32_t size=0;
     out->error=gizlang_services_fs_read_link(context->world_services,dir->resource,(const char *)(uintptr_t)address,(uint32_t)length,target,&size);
     if(!out->error){owned(context,status,target,size,&out->target);if(*status){*status=0;out->error=UV_ENOMEM;}}
 }
 int64_t gizlang_system_make_link(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t path,int64_t length,int64_t target,int64_t size){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES||size<=0||size>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(path,length)||length<=0||length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(target,size)||size<=0||size>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     return gizlang_services_fs_make_link(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,(const char *)(uintptr_t)target,(uint32_t)size);
 }
 void gizlang_system_attribute(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t path,int64_t length,int64_t name,int64_t size,SystemLink *out){
     memset(out,0,sizeof(*out));Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;out->error=UV_EBADF;return;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES||size<=0||size>GIZLANG_FS_NAME_BYTES){out->error=GIZLANG_FS_PATH;return;}char value[GIZLANG_FS_ATTRIBUTE_CAPACITY];uint32_t read=0;
+    if(!gizlang_span_ok(path,length)||length<=0||length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(name,size)||size<=0||size>GIZLANG_FS_NAME_BYTES){out->error=GIZLANG_FS_PATH;return;}char value[GIZLANG_FS_ATTRIBUTE_CAPACITY];uint32_t read=0;
     out->error=gizlang_services_fs_attribute(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,(const char *)(uintptr_t)name,(uint32_t)size,value,&read);
     if(!out->error){owned(context,status,value,read,&out->target);if(*status){*status=0;out->error=UV_ENOMEM;}}
 }
 int64_t gizlang_system_set_attribute(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t path,int64_t length,int64_t name,int64_t size,int64_t value,int64_t bytes){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES||size<=0||size>GIZLANG_FS_NAME_BYTES||bytes<0||bytes>GIZLANG_FS_ATTRIBUTE_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(path,length)||length<=0||length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(name,size)||size<=0||size>GIZLANG_FS_NAME_BYTES||!gizlang_span_ok(value,bytes)||bytes<0||bytes>GIZLANG_FS_ATTRIBUTE_BYTES)return GIZLANG_FS_PATH;
     return gizlang_services_fs_set_attribute(context->world_services,dir->resource,(const char *)(uintptr_t)path,(uint32_t)length,(const char *)(uintptr_t)name,(uint32_t)size,(const char *)(uintptr_t)value,(uint32_t)bytes);
 }
 int64_t gizlang_system_watch(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t path,int64_t length){
@@ -2668,7 +2729,7 @@ static int32_t offloaded(void *state, Gizlang_NativeWork work, void *work_state)
 int64_t gizlang_system_clone_file(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t target,int64_t from,int64_t length,int64_t to,int64_t size,bool immutable){
     Stream *source=find(status,handle,1u<<DIRECTORY),*destination=find(status,target,1u<<DIRECTORY);
     if(!source||!destination){*status=0;return UV_EBADF;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES||size<=0||size>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(from,length)||length<=0||length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(to,size)||size<=0||size>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     Offload offload = {status, context};
     return gizlang_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable,offloaded,&offload);
 }
@@ -2694,13 +2755,13 @@ void gizlang_system_info(int32_t *status,Gizlang_Context *context,int64_t handle
 }
 int64_t gizlang_system_rename(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t from,int64_t from_length,int64_t to,int64_t to_length){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(from_length<=0||from_length>GIZLANG_FS_PATH_BYTES||to_length<=0||to_length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(from,from_length)||from_length<=0||from_length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(to,to_length)||to_length<=0||to_length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     return gizlang_services_fs_rename(context->world_services,dir->resource,(const char *)(uintptr_t)from,(uint32_t)from_length,(const char *)(uintptr_t)to,(uint32_t)to_length);
 }
 static int64_t rename_to(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t target,int64_t from,int64_t from_length,int64_t to,int64_t to_length,bool no_replace){
     Stream *source=find(status,handle,1u<<DIRECTORY),*destination=find(status,target,1u<<DIRECTORY);
     if(!source||!destination){*status=0;return UV_EBADF;}
-    if(from_length<=0||from_length>GIZLANG_FS_PATH_BYTES||to_length<=0||to_length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(from,from_length)||from_length<=0||from_length>GIZLANG_FS_PATH_BYTES||!gizlang_span_ok(to,to_length)||to_length<=0||to_length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     return gizlang_services_fs_rename_to(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)from_length,(const char *)(uintptr_t)to,(uint32_t)to_length,no_replace);
 }
 int64_t gizlang_system_rename_to(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t target,int64_t from,int64_t from_length,int64_t to,int64_t to_length){
@@ -2740,7 +2801,7 @@ int64_t gizlang_system_temporary(int32_t *status,Gizlang_Context *context,int64_
 }
 int64_t gizlang_system_stage(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t address,int64_t length){
     Stream *dir=find(status,handle,1u<<DIRECTORY);if(!dir){*status=0;return UV_EBADF;}
-    if(length<=0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
+    if(!gizlang_span_ok(address,length)||length<=0||length>GIZLANG_FS_PATH_BYTES)return GIZLANG_FS_PATH;
     const char *name=(const char *)(uintptr_t)address;Gizlang_File file=0;
     int32_t error=gizlang_services_fs_stage(context->world_services,dir->resource,name,(uint32_t)length,&file);if(error)return error;
     Stream *stream=create(context,status,FILE_STREAM);
@@ -2842,6 +2903,7 @@ int64_t gizlang_system_is_terminal(int32_t *status, Gizlang_Context *context, in
 typedef struct { int64_t columns, rows, error; } Gizlang_TerminalSize;
 void gizlang_system_terminal_size(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd, Gizlang_TerminalSize *out) {
     (void)context; memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    if (fd < 0 || fd > INT32_MAX) { out->error = UV_EBADF; return; }
 #if defined(_WIN32)
     HANDLE handle = (HANDLE)_get_osfhandle((int)fd); CONSOLE_SCREEN_BUFFER_INFO info;
     if (handle == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(handle, &info)) { out->error = UV_ENOTTY; return; }
@@ -2867,11 +2929,13 @@ static int terminal_set(int fd, const Terminal *mode) { return tcsetattr(fd, TCS
 #endif
 void gizlang_system_terminal_state(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd, Gizlang_SystemText *out) {
     memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    if (fd < 0 || fd > INT32_MAX) { out->error = UV_EBADF; return; }
     Terminal mode; int error = terminal_get((int)fd, &mode);
     system_text(status, context, (const char *)&mode, sizeof mode, error, out);
 }
 int64_t gizlang_system_terminal_restore(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd, int64_t address, int64_t length) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    if (fd < 0 || fd > INT32_MAX) return UV_EBADF;
     if (length != (int64_t)sizeof(Terminal) || !gizlang_span_ok(address, length)) return UV_EINVAL;
     Terminal mode; memcpy(&mode, (const void *)(uintptr_t)address, sizeof mode);
     return terminal_set((int)fd, &mode);
@@ -2879,6 +2943,7 @@ int64_t gizlang_system_terminal_restore(int32_t *status, Gizlang_Context *contex
 /* Descriptor 2 writes into the file at PATH (made or emptied) until a call with an empty PATH gives it back the
  * descriptor it had: a whole-screen program keeps what the runtime and its libraries write there off its screen. One
  * at a time: a second PATH while one holds it is UV_EBUSY. */
+static pthread_mutex_t errors_lock = PTHREAD_MUTEX_INITIALIZER;
 static int errors_kept = -1;
 #if defined(_WIN32)
 #define errors_dup _dup
@@ -2892,30 +2957,37 @@ static int errors_kept = -1;
 int64_t gizlang_system_errors_to(int32_t *status, Gizlang_Context *context, int64_t system, int64_t address, int64_t length) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[4096]; if (!gizlang_cstring(path, sizeof path, address, length)) return UV_EINVAL;
+    pthread_mutex_lock(&errors_lock);
     fflush(stderr);
     if (path[0] == 0) {
-        if (errors_kept < 0) return 0;
+        if (errors_kept < 0) { pthread_mutex_unlock(&errors_lock); return 0; }
         int error = errors_dup2(errors_kept, 2) < 0 ? uv_translate_sys_error(errno) : 0;
-        errors_close(errors_kept); errors_kept = -1; return error;
+        errors_close(errors_kept); errors_kept = -1;
+        pthread_mutex_unlock(&errors_lock);
+        return error;
     }
-    if (errors_kept >= 0) return UV_EBUSY;
+    if (errors_kept >= 0) { pthread_mutex_unlock(&errors_lock); return UV_EBUSY; }
 #if defined(_WIN32)
     int file = _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
     int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 #endif
-    if (file < 0) return uv_translate_sys_error(errno);
+    if (file < 0) { int error = uv_translate_sys_error(errno); pthread_mutex_unlock(&errors_lock); return error; }
     errors_kept = errors_dup(2);
     if (errors_kept < 0 || errors_dup2(file, 2) < 0) {
         int error = uv_translate_sys_error(errno); errors_close(file);
         if (errors_kept >= 0) { errors_close(errors_kept); errors_kept = -1; }
+        pthread_mutex_unlock(&errors_lock);
         return error;
     }
-    errors_close(file); return 0;
+    errors_close(file);
+    pthread_mutex_unlock(&errors_lock);
+    return 0;
 }
 /* Raw mode as libuv sets it (UV_TTY_MODE_RAW): no echo, no lines, no signals, no input translation; output cooked. */
 int64_t gizlang_system_terminal_raw(int32_t *status, Gizlang_Context *context, int64_t system, int64_t fd) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    if (fd < 0 || fd > INT32_MAX) return UV_EBADF;
     Terminal mode; int error = terminal_get((int)fd, &mode); if (error) return error;
 #if defined(_WIN32)
     mode &= ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
@@ -3061,7 +3133,8 @@ void gizlang_system_interfaces(int32_t *status, Gizlang_Context *context, int64_
             struct sockaddr_storage mask; memset(&mask, 0, sizeof mask); mask.ss_family = address->sa_family;
             unsigned char *bits = address->sa_family == AF_INET6 ? (unsigned char *)&((struct sockaddr_in6 *)&mask)->sin6_addr
                                                                  : (unsigned char *)&((struct sockaddr_in *)&mask)->sin_addr;
-            for (unsigned i = 0; i < u->OnLinkPrefixLength && i < 128; i++) bits[i / 8] |= (unsigned char)(0x80 >> (i % 8));
+            unsigned max_bits = address->sa_family == AF_INET6 ? 128 : 32;
+            for (unsigned i = 0; i < u->OnLinkPrefixLength && i < max_bits; i++) bits[i / 8] |= (unsigned char)(0x80 >> (i % 8));
             used += interface_line(text + used, room - used, name, address, (struct sockaddr *)&mask, mac,
                                    a->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
         }

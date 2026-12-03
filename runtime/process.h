@@ -36,6 +36,8 @@ int gizlang_process_guard(int descriptor,int cancellation,int group);
 int32_t gizlang_process_open(Gizlang_Process *);
 /* Gives the calling thread a stack for the report of a signal that ends the process (process.c signal_report). */
 void gizlang_signal_stack(void);
+/* Extracts pc, fp and sp from an OS signal ucontext_t (process.c). */
+void gizlang_ucontext_regs(const void *machine, uintptr_t *pc, uintptr_t *fp, uintptr_t *sp);
 int32_t gizlang_process_close(Gizlang_Process *);
 /* One activation of the process World with the console and the memory
  * limit, running as the root task: tasks it spawned are cancelled and awaited
