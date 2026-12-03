@@ -197,8 +197,10 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   surface fetches with the page's cookies, and a window opens the address itself with the person's Giz token
   (`GIZ_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
   surface posts `giz-surface:request` to it and takes `giz-studio:reply` pieces back. A made world's studio is one
-  user of it (`examples/games/host/service.giz`): the build panel and the talk of the running world ask the world's
-  service (its world file's `service`), and the edits of the answer (`gizgame/made` `WorldOp`) are applied there.
+  user of it (`examples/games/host/service.giz`): the studio panel of the running world (`gizgame` `builder`, a
+  `gizlang/ui` view with a tab for the agent's talk, the libraries and the scene's things) asks the world's
+  service (its world file's `service`), shows the agent's words and steps as they come, and the edits of the answer
+  (`gizgame/made` `WorldOp`) are applied there.
 - **Multiplayer.** A game with a `room` (`Game.room`, the game's `gizgame` `Net.Seats`; `Net.seatsOf` makes them of
   a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
   `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
