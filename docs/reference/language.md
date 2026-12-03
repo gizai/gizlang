@@ -1518,7 +1518,8 @@ Random tensors come from keys, not from a hidden state:
   no GPU opens.
 - `GIZLANG_GPU_SOURCES=FOLDER` writes each kernel's source as it is compiled to `FOLDER/NAME-HASH.ptx`
   (`.ll` on AMD, `.metal` on Apple), its key on the first line, to read with `ptxas -v` or `nvdisasm`. A copy
-  edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place (standard error names it): an ablation or a
+  edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place when `GIZLANG_GPU_ALLOW_EDITED=1` is set as well
+  (standard error names it): an ablation or a
   change to a kernel is tried without a build. On NVIDIA and AMD, `FOLDER/NAME-HASH.usage` holds the registers a
   thread takes, its local bytes (spills), its threads and workgroup memory, and on NVIDIA the workgroups that fit on
   a unit at once, as the driver loaded it: no toolkit needed. `FOLDER/tune-HASH.txt` holds each choice a tune
