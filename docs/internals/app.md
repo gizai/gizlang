@@ -192,6 +192,13 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
 - **Saves.** The page's Save and Load, and the window's F5 and F9, keep snapshots in the `saves/` folder of the game:
   `saves/NAME.sim` and its picture `NAME.png`. The page reaches them with GET and PUT on `/saves/NAME.sim` of its
   server. A page opened at `?load=NAME` starts from that save. The Desk's launcher lists the saves of each game.
+- **Requests.** A game asks a service as its person with `Game.request(ADDRESS, BODY)`: a POST of JSON whose answer
+  comes in pieces (`Game.answer(ID)`). The host sends it (the cue `request`, `gizlang/render` `Cue`): the page's
+  surface fetches with the page's cookies, and a window opens the address itself with the person's Giz token
+  (`GIZ_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
+  surface posts `giz-surface:request` to it and takes `giz-studio:reply` pieces back. A made world's studio is one
+  user of it (`examples/games/host/service.giz`): the build panel and the talk of the running world ask the world's
+  service (its world file's `service`), and the edits of the answer (`gizgame/made` `WorldOp`) are applied there.
 - **Multiplayer.** A game with a `room` (`Game.room`, the game's `gizgame` `Net.Seats`; `Net.seatsOf` makes them of
   a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
   `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
