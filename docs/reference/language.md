@@ -140,7 +140,7 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
 - A union of literals (`"a" | "b"`, `1 | 2`, `true | false`), which may start with `|`, is the type of its literals.
   Literals of two types in one union are `E_TYPE`.
 - A place written with a union of string literals (a field, a parameter, a local, a constant, a function's result),
-  directly or by the name of an alias of one, holds only those literals. A write to it is `E_TYPE` when the value is a
+  directly or by the name of an alias of one (`Kind`, or `M.Kind` of an imported module), holds only those literals. A write to it is `E_TYPE` when the value is a
   text the code does not say is one of them: a literal the union does not have; a read of a place written `string`, or
   with a union that has another literal; a template or a `+`; a local that is never written again and holds such a
   value; `c ? x : y` with such a value. A function that tests the text and returns the literal it found
