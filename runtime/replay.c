@@ -6,7 +6,6 @@
 #include "services.h"
 #include "task.h"
 #include "process.h"
-#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,7 +49,6 @@ static void emit(const void *data,uint64_t length) {
     const unsigned char *at=data;
     while(length&&gizlang_replay_mode==GIZLANG_REPLAY_RECORD){
         ssize_t n=write(log_fd,at,length);
-        if(n<0&&errno==EINTR)continue;
         if(n<=0){gizlang_replay_mode=GIZLANG_REPLAY_OFF;close(log_fd);log_fd=-1;return;}
         at+=n;length-=(uint64_t)n;
     }
@@ -78,18 +76,12 @@ void gizlang_replay_put(int32_t *status,Gizlang_Context *context,int64_t kind,
 }
 static void read_exact(void *into,uint64_t length) {
     unsigned char *at=into;
-    while(length){
-        ssize_t n=read(log_fd,at,length);
-        if(n<0&&errno==EINTR)continue;
-        if(n<=0)diverged("the log ended");
-        at+=n;length-=(uint64_t)n;
-    }
+    while(length){ssize_t n=read(log_fd,at,length);if(n<=0)diverged("the log ended");at+=n;length-=(uint64_t)n;}
 }
 /* The next entry, read when first asked for; NULL at the log's end. */
 static Entry *peek_or_end(void) {
     if(head.read)return &head;
-    uint8_t type=0;ssize_t n;
-    do{n=read(log_fd,&type,1);}while(n<0&&errno==EINTR);
+    uint8_t type=0;ssize_t n=read(log_fd,&type,1);
     if(n==0)return NULL;
     if(n<0)diverged("the log cannot be read");
     memset(&head,0,sizeof(head));head.type=type;
@@ -199,10 +191,7 @@ void gizlang_inputs_unseen(const char *what) {
 void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
     if(inputs_fd<0||!gizlang_span_ok((uintptr_t)path,(int64_t)length))return;
     if(kind=='t')unseen_noted=0;
-    char line[2*4096+128];
-    int head=snprintf(line,64,"%c %ld ",kind,(long)getpid());
-    if(head<0)return;
-    size_t at=(size_t)head>=64?63:(size_t)head;
+    char line[2*4096+40];size_t at=(size_t)snprintf(line,64,"%c %ld ",kind,(long)getpid());
     if(length>4096)length=4096;
     if(strchr("rliwu",kind)&&!(length&&path[0]=='/')){
         /* The folder of DIR: Linux names it by its /proc link, macOS by F_GETPATH (a buffer of MAXPATHLEN). */
@@ -212,14 +201,11 @@ void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
         if(dir>=0){char link[32];snprintf(link,sizeof(link),"/proc/self/fd/%d",dir);ssize_t n=readlink(link,line+at,4096);if(n>0)at+=(size_t)n;}
 #endif
         else if(getcwd(line+at,4096))at+=strlen(line+at);
-        if(length&&at+1<sizeof(line))line[at++]='/';
+        if(length)line[at++]='/';
     }
-    if(at+length+1>=sizeof(line))length=sizeof(line)-at-2;
     if(length){memcpy(line+at,path,length);at+=length;}
     line[at++]='\n';
-    ssize_t wrote;
-    do{wrote=write(inputs_fd,line,at);}while(wrote<0&&errno==EINTR);
-    if(wrote!=(ssize_t)at)inputs_lost();
+    if(write(inputs_fd,line,at)!=(ssize_t)at)inputs_lost();
 }
 static void inputs_resolved(const char *path) {
     char real[4096];

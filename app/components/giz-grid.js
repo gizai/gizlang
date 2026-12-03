@@ -602,12 +602,9 @@ canvas{position:absolute;inset:0;display:block;pointer-events:none}
 .pop .n{margin-inline-start:auto;color:var(--g-muted);font-variant-numeric:tabular-nums}
 .pop h3{margin:6px 8px;font-size:12px;color:var(--g-muted);font-weight:600}
 .pop.dialog>h3{margin:2px 8px 8px;font-size:15px;color:var(--g-fg)}
-.pop .hint{margin:4px 8px;color:var(--g-muted);font-size:12px;max-width:22rem}
-.pop .err{margin:4px 8px;color:var(--g-danger);max-width:22rem}
+.pop .hint{margin:4px 8px;color:var(--g-muted);font-size:12px}
+.pop .err{margin:4px 8px;color:var(--g-danger)}
 .pop .err:empty{display:none}
-.pop textarea.expr{width:22rem;font:var(--text-sm,13px) var(--font-mono,ui-monospace,monospace)}
-.pop.hist-pop{width:24rem;max-width:24rem}
-.pop .empty{margin:8px}
 .drop{display:flex;flex-direction:column;gap:6px;align-items:center;justify-content:center;margin:4px 8px;padding:18px;border:1.5px dashed var(--g-line);border-radius:var(--g-radius);color:var(--g-muted);text-align:center;cursor:pointer}
 .pop.over .drop{border-color:var(--g-accent);background:color-mix(in srgb,var(--g-accent) 7%,transparent)}
 .preview .table{margin:4px 8px;max-height:16rem;overflow:auto;border:1px solid var(--g-line);border-radius:var(--g-radius-sm)}
@@ -2934,11 +2931,11 @@ Object.assign(GizGrid.prototype, {
   },
   /** The advanced filter: a condition in the expression language over the columns (Spec.where), checked by the view before it is kept. */
   wherePop(x, y) {
-    const expr = el("textarea", { class: "expr ui-grid-expr", "aria-label": "Condition", rows: "3", spellcheck: "false", placeholder: "amount > 100 and (region = 'EU' or ISBLANK(owner))" });
+    const expr = el("textarea", { "aria-label": "Condition", rows: "3", spellcheck: "false", placeholder: "amount > 100 and (region = 'EU' or ISBLANK(owner))", style: "width:22rem;font:var(--text-sm,13px) var(--font-mono,ui-monospace,monospace)" });
     expr.value = this.state.spec.where || "";
-    const err = el("p", { class: "err", role: "alert" });
+    const err = el("p", { role: "alert", style: "margin:4px 8px;color:var(--g-danger);max-width:22rem" });
     const form = el("form", { class: "pop", "aria-label": "Advanced filter" }, el("h3", { text: "Rows where" }), el("div", { class: "row" }, expr),
-      el("p", { class: "hint", text: EXPR_HELP }), err,
+      el("p", { style: "margin:4px 8px;color:var(--g-muted);font-size:12px;max-width:22rem", text: EXPR_HELP }), err,
       el("div", { class: "row" }, el("button", { type: "submit", text: "Apply" }),
         el("button", { type: "button", text: "Clear", onclick: () => { this.closePop(); this.setSpec({ where: "" }); } }),
         el("button", { type: "button", text: "Cancel", onclick: () => this.closePop() })));
@@ -2961,8 +2958,8 @@ Object.assign(GizGrid.prototype, {
           this.closePop(); this.refresh(); this.panelReload?.();
         } })),
       ...changes.slice(0, 6).map((ch) => el("small", { text: line(ch) })), changes.length > 6 ? el("small", { text: `and ${changes.length - 6} more` }) : null);
-    const pop = el("div", { class: "pop hist-pop", role: "dialog", "aria-label": "History of changes" }, el("h3", { text: "Changes in this session" }),
-      ...(done.length ? [...done].reverse().slice(0, 50).map(entry) : [el("p", { class: "empty", text: "No changes yet." })]));
+    const pop = el("div", { class: "pop", role: "dialog", "aria-label": "History of changes", style: "width:24rem" }, el("h3", { text: "Changes in this session" }),
+      ...(done.length ? [...done].reverse().slice(0, 50).map(entry) : [el("p", { style: "margin:8px", text: "No changes yet." })]));
     this.openPop(pop, anchor);
   },
   /** Add (WAS null), change or remove (NOW null) a calculated column; the view checks the expression before the grid keeps it. */
@@ -2980,10 +2977,10 @@ Object.assign(GizGrid.prototype, {
   },
   calcPop(was, x, y) {
     const name = el("input", { name: "name", "aria-label": "Name", placeholder: "Name", required: true, maxlength: "64", value: was?.name || "" });
-    const expr = el("textarea", { class: "expr ui-grid-expr", name: "expr", "aria-label": "Expression", rows: "3", required: true, spellcheck: "false", placeholder: "price * quantity" });
+    const expr = el("textarea", { name: "expr", "aria-label": "Expression", rows: "3", required: true, spellcheck: "false", placeholder: "price * quantity", style: "width:22rem;font:var(--text-sm,13px) var(--font-mono,ui-monospace,monospace)" });
     expr.value = was?.expr || "";
-    const err = el("p", { class: "err", role: "alert" });
-    const cols = el("p", { class: "hint", text: EXPR_HELP });
+    const err = el("p", { class: "err", role: "alert", style: "margin:4px 8px;color:var(--g-danger);max-width:22rem" });
+    const cols = el("p", { style: "margin:4px 8px;color:var(--g-muted);font-size:12px;max-width:22rem", text: EXPR_HELP });
     const form = el("form", { class: "pop", "aria-label": was ? "Edit calculated column" : "Add calculated column" },
       el("h3", { text: was ? "Edit calculated column" : "Add calculated column" }), el("div", { class: "row" }, name), el("div", { class: "row" }, expr), cols, err,
       el("div", { class: "row" }, el("button", { type: "submit", text: was ? "Save" : "Add" }), el("button", { type: "button", text: "Cancel", onclick: () => this.closePop() })));

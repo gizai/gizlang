@@ -48,11 +48,7 @@ static int fold(int c){return c>='A'&&c<='Z'?c+32:c;}
 static int name_matches(const char *pattern,const char *name){
     size_t length=strlen(name);
     if(pattern[0]=='*'&&pattern[1]=='.'){
-        size_t tail=strlen(pattern+1);
-        if(length<=tail)return 0;
-        size_t prefix=length-tail;
-        if(memchr(name,'.',prefix))return 0;
-        name+=prefix;pattern++;
+        size_t tail=strlen(pattern+1);if(length<=tail)return 0;name+=length-tail;pattern++;
     }
     for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
     return *pattern==0&&*name==0;
@@ -456,7 +452,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     if (!gizlang_span_ok(host_address, host_length) || host_length < !unchecked || host_length > 255
         || !gizlang_span_ok(authority, authority_length) || authority_length > MOST_AUTHORITY_BYTES
         || !gizlang_span_ok(protocols, protocols_length) || protocols_length > 255
-        || (host_length > 0 && memchr((const void *)(uintptr_t)host_address, 0, (size_t)host_length))) return UV_EINVAL;
+        || memchr((const void *)(uintptr_t)host_address, 0, (size_t)host_length)) return UV_EINVAL;
     pthread_once(&engines_once, engines_init);
     engines_drain(status, context);
     if (*status) return 0;
@@ -474,8 +470,7 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     // Without an authority or named roots, SecTrust judges the server once the handshake is done; the engine checks all
     // but its chain.
     engine->native = authority_length == 0 && !roots_named; judged = unchecked || engine->native;
-    if (host_length > 0) memcpy(engine->host, (const void *)(uintptr_t)host_address, (size_t)host_length);
-    engine->host[host_length] = 0;
+    memcpy(engine->host, (const void *)(uintptr_t)host_address, (size_t)host_length); engine->host[host_length] = 0;
 #endif
     engine->id = gizlang_tls_begin(status, context, host_address, host_length, authority, authority_length,
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
@@ -514,13 +509,11 @@ typedef struct Pem { int64_t refs, chain_length, key_length, staple_length; char
 static char *pem_staple(Pem *pem) { return pem->data + pem->chain_length + pem->key_length; }
 static Pem *pem_new(int64_t chain, int64_t chain_length, int64_t key, int64_t key_length, int64_t staple,
                     int64_t staple_length) {
-    if (chain_length < 0 || key_length < 0 || staple_length < 0
-        || chain_length > MOST_PEM_BYTES || key_length > MOST_PEM_BYTES || staple_length > MOST_PEM_BYTES) return NULL;
-    Pem *pem = malloc(sizeof *pem + (size_t)chain_length + (size_t)key_length + (size_t)staple_length);
+    Pem *pem = malloc(sizeof *pem + (size_t)(chain_length + key_length + staple_length));
     if (!pem) return NULL;
     pem->refs = 1; pem->chain_length = chain_length; pem->key_length = key_length; pem->staple_length = staple_length;
-    if (chain_length) memcpy(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length);
-    if (key_length) memcpy(pem->data + chain_length, (const void *)(uintptr_t)key, (size_t)key_length);
+    memcpy(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length);
+    memcpy(pem->data + chain_length, (const void *)(uintptr_t)key, (size_t)key_length);
     if (staple_length) memcpy(pem->data + chain_length + key_length, (const void *)(uintptr_t)staple, (size_t)staple_length);
     return pem;
 }
@@ -574,7 +567,7 @@ void gizlang_tls_chain(int32_t *status, Gizlang_Context *context, int64_t creden
     Pem *pem = pem_of(status, credentials);
     if (!pem) return;
     unsigned char *copy = gizlang_buffer_allocate(context, (uint64_t)pem->chain_length);
-    if (copy) { if (pem->chain_length > 0) memcpy(copy, pem->data, (size_t)pem->chain_length); *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, pem->chain_length}; }
+    if (copy) { memcpy(copy, pem->data, (size_t)pem->chain_length); *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)copy, pem->chain_length}; }
     else *status = GIZLANG_FAULT_MEMORY;
     pem_release(pem);
 }
@@ -583,12 +576,11 @@ void gizlang_tls_chain(int32_t *status, Gizlang_Context *context, int64_t creden
 int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64_t credentials, int64_t address, int64_t length,
                                 int64_t chain, int64_t chain_length) {
     (void)context;
-    if (!gizlang_span_ok(chain, chain_length) || !gizlang_span_ok(address, length)
-        || chain_length > MOST_PEM_BYTES || length > MOST_PEM_BYTES) return UV_EINVAL;
+    if (!gizlang_span_ok(chain, chain_length) || !gizlang_span_ok(address, length)) return UV_EINVAL;
     Pem *pem = pem_of(status, credentials);
     if (!pem) return 0;
     Pem *stapled = NULL;
-    if (pem->chain_length == chain_length && (chain_length == 0 || memcmp(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length) == 0)) {
+    if (pem->chain_length == chain_length && memcmp(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length) == 0) {
         stapled = pem_new((int64_t)(uintptr_t)pem->data, pem->chain_length, (int64_t)(uintptr_t)(pem->data + pem->chain_length),
                           pem->key_length, address, length);
         if (!stapled) { pem_release(pem); *status = GIZLANG_FAULT_MEMORY; return 0; }
@@ -624,7 +616,7 @@ static int64_t engine_choose(int32_t *status, Gizlang_Context *context, Engine *
     int64_t length = gizlang_tls_name(status, context, engine->id, (int64_t)(uintptr_t)name, (int64_t)sizeof name - 1);
     if (*status) return 0;
     Pem *pem = NULL;
-    if (length >= 0 && length < (int64_t)sizeof name) { name[length] = 0; pem = pem_alias(engine->credentials, name); }
+    if (length < (int64_t)sizeof name) { name[length] = 0; pem = pem_alias(engine->credentials, name); }
     int64_t progress = gizlang_tls_choose(status, context, engine->id, pem ? (int64_t)(uintptr_t)pem->data : 0,
                                           pem ? pem->chain_length : 0,
                                           pem ? (int64_t)(uintptr_t)(pem->data + pem->chain_length) : 0,

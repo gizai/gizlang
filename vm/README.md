@@ -14,7 +14,7 @@ import * as Lua from "gizvm/lua";
 - `vm/node/`: Node.js compatibility layer (`fs`, `http`, `crypto`, `child_process`, `worker_threads`, module resolution, and `napi.giz` over `runtime/napi.c`).
 - `vm/pyparse.giz`, `vm/compile.giz`, `vm/pycapi.giz`: Python parsing, shared bytecode compilation, and the bidirectional CPython C-extension bridge (`runtime/cpython.c`).
 - `vm/wasm.giz`, `vm/wasmsimd.giz`: WebAssembly binary decoder, validator, interpreter, and SIMD lane operations.
-- `vm/lua.giz` (`package: vm-lua`): standalone Lua 5.1 lexer, parser, and tree-walking AST interpreter depending only on `sdk`, used by `gizdb` KV scripts without linking the full JS/Python VM.
+- `vm/lua.giz` (`package: vm-lua`): standalone Lua 5.1 lexer, parser, and register VM depending only on `sdk`, used by `gizdb` KV scripts without linking the full JS/Python VM.
 
 ## Documentation
 

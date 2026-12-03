@@ -21,12 +21,8 @@ static unsigned char *next, *end;
 int64_t gizlang_entry_memory(int64_t size) {
     uint64_t *bytes = (uint64_t *)(uintptr_t)size;
     if (!next) { extern unsigned char __heap_base; next = &__heap_base; end = (unsigned char *)(__builtin_wasm_memory_size(0) * 65536); }
-    uint64_t avail = (uint64_t)(end - next);
-    if (avail < *bytes) {
-        uint64_t need = *bytes - avail;
-        if (need > UINT64_MAX - 65535) return 0;
-        uint64_t pages = (need + 65535) / 65536;
-        if (pages > (UINT64_MAX - (uintptr_t)end) / 65536) return 0;
+    if ((uint64_t)(end - next) < *bytes) {
+        uint64_t pages = (*bytes - (uint64_t)(end - next) + 65535) / 65536;
         if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) return 0;
         end += pages * 65536;
     }
@@ -76,8 +72,7 @@ __attribute__((export_name("gizlang_input"))) uint64_t gizlang_input(uint64_t le
  * GIZLANG_SERVICES_ARGUMENT for a name the program does not export. */
 __attribute__((export_name("gizlang_call"))) int32_t gizlang_call(uint64_t name, uint64_t name_length, uint64_t input, uint64_t length) {
     int32_t status = gizlang_bare_open();
-    if (status) { Gizlang_OwnedSlice taken = { input, (int64_t)length }; release(&taken); return status; }
-    if (!name || !name_length) { Gizlang_OwnedSlice taken = { input, (int64_t)length }; release(&taken); return GIZLANG_SERVICES_ARGUMENT; }
+    if (status) return status;
     release(&output);
     /* Each call's fault is its own: the last one's trace and thrown text end here. */
     gizlang_bare_context.traced = 0; gizlang_thrown_length = -1; gizlang_thrown_kind = 0;

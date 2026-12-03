@@ -828,9 +828,8 @@ int32_t gizlang_tcp_stream(Gizlang_TCP *tcp,uint64_t world,Gizlang_TCPAllocate a
     if(tcp->reading)return GIZLANG_IO_BUSY;
     if(tcp->terminal_read)return UV_EOF;
     tcp->stream_allocate=allocate;tcp->stream_deliver=deliver;tcp->stream_user=user;
-    int was_streaming=tcp->streaming;
     if(!tcp->streaming){tcp->streaming=1;tcp->runtime->pending++;}
-    if(!tcp->watching){error=uv_read_start((uv_stream_t *)&tcp->handle,read_allocate,read_done);if(error){if(!was_streaming){tcp->streaming=0;tcp->runtime->pending--;}return error;}tcp->watching=1;}
+    if(!tcp->watching){error=uv_read_start((uv_stream_t *)&tcp->handle,read_allocate,read_done);if(error)return error;tcp->watching=1;}
     return 0;
 }
 int64_t gizlang_tcp_try_write(Gizlang_TCP *tcp,const void *data,uint64_t size,uint64_t world) {
@@ -1506,18 +1505,16 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
             stdio[3+k].flags=UV_INHERIT_FD;stdio[3+k].data.fd=handed[k].descriptor;
         }
     }
-    for(int i=0;i<3;i++)pipes[i]=NULL;
-    int fail_code=0;
     for(int i=0;i<3;i++){
         if(modes[i]==0){stdio[i].flags=UV_INHERIT_FD;stdio[i].data.fd=i;}
         else if(modes[i]==1){
-            pipes[i]=pipe_create(runtime,world);if(!pipes[i]){fail_code=UV_ENOMEM;goto fail_pipes;}
+            pipes[i]=pipe_create(runtime,world);if(!pipes[i])return UV_ENOMEM;
             stdio[i].flags=UV_CREATE_PIPE|(i==0?UV_READABLE_PIPE:UV_WRITABLE_PIPE);
             stdio[i].data.stream=(uv_stream_t *)&pipes[i]->pipe;
         }else if(modes[i]<0){stdio[i].flags=UV_INHERIT_FD;stdio[i].data.fd=-modes[i]-1;}
-        else if(modes[i]!=2){fail_code=UV_EINVAL;goto fail_pipes;}
+        else if(modes[i]!=2)return UV_EINVAL;
     }
-    Gizlang_ChildProcess *process=calloc(1,sizeof(*process));if(!process){fail_code=UV_ENOMEM;goto fail_pipes;}
+    Gizlang_ChildProcess *process=calloc(1,sizeof(*process));if(!process)return UV_ENOMEM;
     process->runtime=runtime;process->world=world;process->callback=callback;process->user=user;
     process->started=uv_hrtime();
     uv_process_options_t options={0};
@@ -1546,10 +1543,10 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     const char *reads=NULL;const int confine=confined_env(options.env,&reads);(void)reads;
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
-    if(confine&&(!args||!args[0]||!self_executable(self))){free(traced);free(process);fail_code=UV_EPERM;goto fail_pipes;}
+    if(confine&&(!args||!args[0]||!self_executable(self))){free(traced);free(process);return UV_EPERM;}
     if(((gizlang_spawn_dies_with_parent&&!detached)||confine)&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
-        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);fail_code=UV_ENOMEM;goto fail_pipes;}
+        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
         /* Parent 0: a detached child, confined, that nothing ends with this process (exec_child). */
         snprintf(mark,sizeof mark,"gizlang:exec-child:%ld",detached?0L:(long)getpid());
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
@@ -1561,28 +1558,22 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
         DWORD length=GetModuleFileNameW(NULL,wide,MAX_PATH);
         size_t count=0;while(args&&args[count])count++;
         if(detached||count==0||length==0||length>=MAX_PATH
-            ||!WideCharToMultiByte(CP_UTF8,0,wide,-1,self,sizeof self,NULL,NULL)){free(traced);free(process);fail_code=UV_EPERM;goto fail_pipes;}
-        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);fail_code=UV_ENOMEM;goto fail_pipes;}
+            ||!WideCharToMultiByte(CP_UTF8,0,wide,-1,self,sizeof self,NULL,NULL)){free(traced);free(process);return UV_EPERM;}
+        wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);return UV_ENOMEM;}
         wrapped[0]=self;wrapped[1]="gizlang:confined-child";wrapped[2]=(char *)program;
         memcpy(wrapped+3,args+1,(count-1)*sizeof(char *));
         options.file=self;options.args=wrapped;
-        if(reads&&*reads&&!(process->places=_strdup(reads))){free(wrapped);free(traced);free(process);fail_code=UV_ENOMEM;goto fail_pipes;}
+        if(reads&&*reads&&!(process->places=_strdup(reads))){free(wrapped);free(traced);free(process);return UV_ENOMEM;}
     }
 #endif
     error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);free(traced);
     /* uv_spawn initializes its handle even when exec fails. */
     runtime->handles++;runtime->pending++;
-    if(error){
-        *out=process;process->result=(Gizlang_IOResult){error,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);
-        fail_code=error;goto fail_pipes;
-    }
+    if(error){*out=process;process->result=(Gizlang_IOResult){error,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);return error;}
     *pid=process->handle.pid;*out=process;gizlang_profile_child_started(process->handle.pid);
     /* A detached child is not waited for: its handle closes now, so its Child ends with status 0 and nothing kills it. */
     if(detached){process->result=(Gizlang_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
     return 0;
-fail_pipes:
-    for(int i=0;i<3;i++)if(pipes[i]){gizlang_tcp_close(pipes[i],world,NULL,NULL);pipes[i]=NULL;}
-    return fail_code;
 }
 uint64_t gizlang_io_process_profile(Gizlang_ChildProcess *process){return process?process->profile_id:0;}
 int32_t gizlang_io_process_kill(Gizlang_ChildProcess *process,int signal) {

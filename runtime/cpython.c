@@ -209,10 +209,7 @@ static PyObject *m_binary(int op, PyObject *a, PyObject *b) { int64_t i = op; Py
 #define BINARY(name, op) static PyObject *name(PyObject *a, PyObject *b) { return m_binary(op, a, b); }
 BINARY(m_add, 0) BINARY(m_sub, 1) BINARY(m_mul, 2) BINARY(m_truediv, 3) BINARY(m_floordiv, 4) BINARY(m_mod, 5)
 BINARY(m_matmul, 7) BINARY(m_lshift, 8) BINARY(m_rshift, 9) BINARY(m_and, 10) BINARY(m_or, 11) BINARY(m_xor, 12) BINARY(m_divmod, 13)
-static PyObject *m_pow(PyObject *a, PyObject *b, PyObject *c) {
-    if (c && c != Py_None) { int64_t i = 6; PyObject *v[3] = { a, b, c }; return request(OP_BINARY, 3, v, &i, 1); }
-    return m_binary(6, a, b);
-}
+static PyObject *m_pow(PyObject *a, PyObject *b, PyObject *c) { (void)c; return m_binary(6, a, b); }
 
 /* ---- GizType: the metatype of mirror types; a mirror type's attributes, calls and checks are its gizlang class's */
 typedef struct { PyTypeObject *solid; int forwarding; } Extra;   /* the builtin type laying out its instances */
@@ -504,7 +501,6 @@ static void put(Out *o, PyObject *v) {
 }
 static PyObject *take_seq(In *i, int list) {
     size_t n = in_u32(i); PyObject *s = list ? PyList_New((Py_ssize_t)n) : PyTuple_New((Py_ssize_t)n);
-    if (!s) { for (size_t k = 0; k < n; k++) Py_DECREF(take(i)); return Py_None; }
     for (size_t k = 0; k < n; k++) { PyObject *x = take(i); if (list) PyList_SET_ITEM(s, (Py_ssize_t)k, x); else PyTuple_SET_ITEM(s, (Py_ssize_t)k, x); }
     return s;
 }
@@ -530,13 +526,11 @@ static PyObject *take(In *i) {
     case 'l': return take_seq(i, 1);
     case 'd': {
         n = in_u32(i); PyObject *d = PyDict_New();
-        if (!d) { for (size_t k = 0; k < n; k++) { Py_DECREF(take(i)); Py_DECREF(take(i)); } return Py_None; }
         for (size_t k = 0; k < n; k++) { PyObject *a = take(i), *b = take(i); if (PyDict_SetItem(d, a, b) < 0) PyErr_Clear(); Py_DECREF(a); Py_DECREF(b); }
         return d;
     }
     case 'S': case 'Z': {
         n = in_u32(i); PyObject *d = tag == 'S' ? PySet_New(NULL) : PyFrozenSet_New(NULL);
-        if (!d) { for (size_t k = 0; k < n; k++) Py_DECREF(take(i)); return Py_None; }
         for (size_t k = 0; k < n; k++) { PyObject *a = take(i); if (PySet_Add(d, a) < 0) PyErr_Clear(); Py_DECREF(a); }
         return d;
     }
@@ -595,7 +589,7 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     case OP_FLOAT: return PyNumber_Float(a[0]);
     case OP_BINARY: {
         int64_t k = ints[0];
-        if (k == 6) return PyNumber_Power(a[0], a[1], n >= 3 && a[2] ? a[2] : Py_None);
+        if (k == 6) return PyNumber_Power(a[0], a[1], Py_None);
         if (k < 0 || k > 13 || !binaries[k]) { PyErr_SetString(PyExc_SystemError, "bad binary operator"); return NULL; }
         return binaries[k](a[0], a[1]);
     }
@@ -706,13 +700,12 @@ static PyObject *setup(In *in) {
     cpython_only = 1; PyObject *types = PyImport_ImportModuleLevel("types", NULL, NULL, NULL, 0); cpython_only = 0;
     if (!types) return NULL;
     uint32_t n = in_u32(in); PyObject *unknown = PyList_New(0);
-    if (!unknown) { Py_DECREF(types); return NULL; }
     for (uint32_t k = 0; k < n; k++) {
         int64_t h = in_i64(in); size_t ln; const char *s = in_text(in, &ln); char *name = strndup(s, ln);
         PyObject *t = strncmp(name, "types.", 6) == 0 ? PyObject_GetAttrString(types, name + 6) : Py_XNewRef(PyDict_GetItemString(builtins, name));
         if (!t) PyErr_Clear();
         if (t && PyType_Check(t) && !handle_of(t)) bind_handle(h, t);   /* builtin types are immortal */
-        else { PyObject *hv = PyLong_FromLongLong(h); if (hv) { PyList_Append(unknown, hv); Py_DECREF(hv); } }
+        else { PyObject *hv = PyLong_FromLongLong(h); PyList_Append(unknown, hv); Py_DECREF(hv); }
         Py_XDECREF(t); free(name);
     }
     Py_DECREF(types);
@@ -799,11 +792,8 @@ __attribute__((visibility("default"))) int gizpython_enter(const uint8_t *messag
     return 0;
 }
 __attribute__((visibility("default"))) int gizpython_resume(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
-    if (!message || length < 4) return -1;
     uint32_t id; memcpy(&id, message, 4);
     if (id >= co_count) return -1;
-    Co *c = coroutines[id];
-    if (!c || c->done) return -1;
-    co_input(c, message + 4, length - 4); co_run(c, out, out_length);
+    Co *c = coroutines[id]; co_input(c, message + 4, length - 4); co_run(c, out, out_length);
     return 0;
 }

@@ -1,15 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Install Gizlang on Windows: irm https://gizstack.com/install.ps1 | iex
+# Install GizStack on Windows: irm https://gizstack.com/install.ps1 | iex
 # The same steps as https://gizstack.com/install: download the official
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
-#   GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT (no next command: the npm package runs the one it was given).
+#   NO_MODIFY_PATH, NO_NEXT (no next command: the npm package runs the one it was given).
 & {
 	$ErrorActionPreference = 'Stop'
-	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 	$Site = 'https://gizstack.com'
 	# Published Windows installers: target, version, installer SHA-256.
 	$Releases = @'
@@ -21,18 +20,15 @@
 	$Target = "$Arch-pc-windows-gnu"
 	$Wanted = "$env:@VARIABLES@_VERSION"
 	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
-	if (-not $Row) { Fail "no Gizlang release for $Target $Wanted. Supported platforms: $Site/download" }
+	if (-not $Row) { Fail "no GizStack release for $Target $Wanted. Supported platforms: $Site/download" }
 	$Version = $Row[1]; $Digest = $Row[2]
-	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { '' }
-	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
-	$Headers = if ($Token -ne '') { @{ Authorization = "Bearer $Token" } } else { @{} }
 	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		Write-Host "Downloading the Gizlang $Version installer for $Target"
-		Invoke-WebRequest -UseBasicParsing -Headers $Headers -Uri "$Site/objects/sha256/$Digest" -OutFile $Installer
+		Write-Host "Downloading the GizStack $Version installer for $Target"
+		Invoke-WebRequest -UseBasicParsing -Uri "$Site/objects/sha256/$Digest" -OutFile $Installer
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
 		& $Installer --root $Root

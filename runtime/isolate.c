@@ -69,11 +69,6 @@ static int write_file(const char *path, const char *text) {
 #define ISOLATE_ARCH AUDIT_ARCH_X86_64
 #elif defined(__aarch64__)
 #define ISOLATE_ARCH AUDIT_ARCH_AARCH64
-#elif defined(__riscv) && (__riscv_xlen == 64)
-#ifndef AUDIT_ARCH_RISCV64
-#define AUDIT_ARCH_RISCV64 0xC00000F3U
-#endif
-#define ISOLATE_ARCH AUDIT_ARCH_RISCV64
 #endif
 
 /* Refused with EPERM; another architecture's calls kill the process. A call newer than glibc 2.27, which a release
@@ -445,17 +440,16 @@ static int sandboxed(const char *writes, int offline) {
     for (const char *at = writes; at && *at;) {
         const char *end = strchr(at, ':'); size_t length = end ? (size_t)(end - at) : strlen(at);
         if (length > 0) {
-            if (strlen(profile) + 12 >= sizeof(profile) - 2) return -1;
+            if (strlen(profile) + 10 >= sizeof(profile)) return -1;
             strcat(profile, " (subpath ");
-            if (sbpl_quoted(profile, sizeof(profile) - 3, at, length)) return -1;
+            if (sbpl_quoted(profile, sizeof(profile) - 2, at, length)) return -1;
             strcat(profile, ")");
         }
         at = end ? end + 1 : NULL;
     }
-    if (strlen(profile) + 1 >= sizeof(profile)) return -1;
     strcat(profile, ")");
     if (offline) {
-        if (strlen(profile) + 68 >= sizeof(profile)) return -1;
+        if (strlen(profile) + 80 >= sizeof(profile)) return -1;
         strcat(profile, "(deny network-outbound (remote ip))(deny network-inbound (local ip))");
     }
     char *error = NULL;
