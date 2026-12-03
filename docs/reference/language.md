@@ -462,6 +462,14 @@ or written, and the view of a record element (`ring[i].control = v`). A field of
 is `N` values of `T` in a row, as a C array in a struct; through a view it is the region of those values, so
 `at.name[i]` is checked against `N`. `Target.view<T>(address)` is the view of the one `T` at an address.
 
+An update of a field of a call's view, `entry(at).holders -= 1u`, calls once: the view is held, then read and
+written. A constant whose value is a layout query (`const SIZE = offsetOf<Entry>("size");`) is a constant
+everywhere a literal is: a list of such constants is one global, with no allocation.
+
+A number of wire data in big-endian order is a field of type `Big16`, `Big32` or `Big64` (gizlang/target): the field
+is its bytes, `Target.big16(header.length)` reads its value and `Target.setBig16(header.length, n)` writes it. A
+union of C is a second view of the same bytes: `Target.project<A, B>(view, 0)`.
+
 ```typescript gizlang
 import * as Target from "gizlang/target";
 type Point = { x: u16; y: i32; };
