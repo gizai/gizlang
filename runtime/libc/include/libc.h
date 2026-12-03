@@ -1124,7 +1124,7 @@ int clone(int (*function)(void *), void *stack, int flags, void *argument, ...);
 
 /* pthread.h, semaphore.h: this library's records, futex-based. */
 typedef struct Gizlang_Thread *pthread_t;
-typedef struct { int __detached; size_t __stack_size; void *__stack; size_t __guard; int __policy, __priority, __inherit; } pthread_attr_t;
+typedef struct { int __detached; size_t __stack_size; void *__stack; size_t __guard; void *__affinity; size_t __affinity_size; short __policy; short __inherit; int __priority; } pthread_attr_t;
 typedef struct { int __type; } pthread_mutexattr_t;
 /* glibc's layout and size: a loaded object built on glibc keeps its own mutexes, and its static initializers. */
 typedef struct { volatile int __state; int __count; volatile int __owner; int __users; int __type; int __reserved[5]; } pthread_mutex_t;
@@ -1135,7 +1135,7 @@ typedef struct { volatile int __state; volatile int __waiters; } pthread_rwlock_
 typedef unsigned pthread_key_t;
 typedef volatile int pthread_once_t;
 typedef struct { int __unused; } pthread_barrierattr_t;
-typedef struct { volatile int __count; volatile int __round; int __limit; } pthread_barrier_t;
+typedef struct { volatile int __count; volatile int __round; int __limit; volatile int __lock; } pthread_barrier_t;
 typedef volatile int pthread_spinlock_t;
 typedef struct { volatile int __value; volatile int __waiters; } sem_t;
 #define PTHREAD_MUTEX_INITIALIZER { 0, 0, 0, 0, 0, { 0 } }

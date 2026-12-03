@@ -322,10 +322,18 @@ static DarwinWatch *darwin_watches; static pthread_mutex_t darwin_watches_lock=P
 /* One event of folder WD (its index + 1), with NAME (NULL: the folder itself). The write waits for room: a record cut
  * short would misframe every one after it. */
 static void watch_event(DarwinWatch *w,int wd,uint32_t mask,const char *name){
-    size_t length=name?strlen(name):0,padded=length?(length+4)&~(size_t)3:0;
+    size_t length=name?strlen(name):0;
+    if(length>256)length=256;
+    size_t padded=length?(length+4)&~(size_t)3:0;
     uint8_t record[16+260];int32_t head[4]={wd,(int32_t)mask,0,(int32_t)padded};
-    memcpy(record,head,16);memset(record+16,0,padded);memcpy(record+16,name?name:"",length);
-    if(write(w->out,record,16+padded)<0){}
+    memcpy(record,head,16);memset(record+16,0,padded);if(length)memcpy(record+16,name,length);
+    size_t total=16+padded,sent=0;
+    while(sent<total){
+        ssize_t n=write(w->out,record+sent,total-sent);
+        if(n<0){if(errno==EINTR)continue;break;}
+        if(n==0)break;
+        sent+=(size_t)n;
+    }
 }
 static int entry_order(const void *a,const void *b){return strcmp(((const WatchedEntry *)a)->name,((const WatchedEntry *)b)->name);}
 /* FOLDER's entries now, sorted by name, or -1. */
@@ -440,8 +448,14 @@ static int watch_open(int folder){
     pthread_t thread;
     if(!error){
         pthread_mutex_lock(&darwin_watches_lock);w->next=darwin_watches;darwin_watches=w;pthread_mutex_unlock(&darwin_watches_lock);
-        if(pthread_create(&thread,NULL,watch_run,w)){close(ends[1]);return -EAGAIN;}  /* the thread's EOF ends it */
-        pthread_detach(thread);return ends[1];
+        if(pthread_create(&thread,NULL,watch_run,w)){
+            pthread_mutex_lock(&darwin_watches_lock);
+            for(DarwinWatch **at=&darwin_watches;*at;at=&(*at)->next)if(*at==w){*at=w->next;break;}
+            pthread_mutex_unlock(&darwin_watches_lock);
+            error=-EAGAIN;
+        }else{
+            pthread_detach(thread);return ends[1];
+        }
     }
     if(folder>=0)close(folder);
     for(int wd=1;wd<=w->used;wd++)watch_close_folder(w,wd);
@@ -1089,6 +1103,7 @@ int32_t giz_posix_statfs(const char *path, uint8_t *out) {
 #elif defined(__APPLE__)
     struct statfs fs;
     if (statfs(path, &fs) < 0) return -1;
+    memset(out, 0, 120);
     uint64_t words[7] = {fs.f_type, fs.f_bsize, fs.f_blocks, fs.f_bfree, fs.f_bavail, fs.f_files, fs.f_ffree};
     memcpy(out, words, sizeof words); return 0;
 #elif defined(_WIN32)

@@ -320,7 +320,7 @@ static void collect_source(const char *hash, const char *source, size_t length, 
 int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
-    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || !gizlang_span_ok(source, source_length)) return 0;
+    if (!gizlang_span_ok(hash, hash_length) || !hex_hash(word, (size_t)hash_length) || !gizlang_span_ok(source, source_length)) return 0;
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
@@ -383,7 +383,7 @@ static void *compile_jobs(void *argument) {
 int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
-    if (!hex_hash(word, hash_length > 0 ? (size_t)hash_length : 0) || !gizlang_span_ok(source, source_length)) return 0;
+    if (!gizlang_span_ok(hash, hash_length) || !hex_hash(word, (size_t)hash_length) || !gizlang_span_ok(source, source_length)) return 0;
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
@@ -401,7 +401,8 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     char *copy = malloc(source_length > 0 ? (size_t)source_length : 1);
     if (!mark || !job || !copy) { free(mark); free(job); free(copy); pthread_mutex_unlock(&loaded_lock); return 0; }
     memcpy(mark->hash, word, FUNCTION_HASH_BYTES); mark->next = pending; pending = mark;
-    memcpy(job->hash, word, FUNCTION_HASH_BYTES); memcpy(copy, (const char *)(uintptr_t)source, (size_t)source_length);
+    memcpy(job->hash, word, FUNCTION_HASH_BYTES);
+    if (source_length > 0) memcpy(copy, (const char *)(uintptr_t)source, (size_t)source_length);
     job->source = copy; job->length = (size_t)source_length; job->next = NULL;
     Job *previous_last = queued_last;
     if (queued_last) queued_last->next = job; else queued = job;
