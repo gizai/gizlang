@@ -490,7 +490,8 @@ compiler's volatile target primitives. Normal memory reads, writes and atomics d
 different device types do not implicitly convert. Device-specific barriers and side effects remain the driver's job.
 When the Device is a packed record of its registers, `mmio<Device>(address)` gives its region, and `region.field`,
 `region.field = value` and `region.field |= bits` read and write each register with one volatile access of its width.
-A record field is the region of that block of registers. Memory a device reads or writes by DMA (rings, descriptors,
+A record field is the region of that block of registers, and a `Fixed<T, N>` field is a row: `region.ring[i]` reads
+or writes element I, checked against N. Memory a device reads or writes by DMA (rings, descriptors,
 contexts) goes through such a region too: a view's plain accesses may be combined, dropped or moved.
 
 The raw atomic loads and stores of `gizlang/target` cover 8, 16, 32 and 64 bits. A load's order is 0 (relaxed),
