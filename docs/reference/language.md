@@ -488,6 +488,10 @@ checked bounds; the caller still establishes device ownership, mapping/cache att
 lifetime. `mmioRead8/16/32/64` and `mmioWrite8/16/32/64` check alignment, range and narrow write width and use the
 compiler's volatile target primitives. Normal memory reads, writes and atomics do not accept an MMIO region, and
 different device types do not implicitly convert. Device-specific barriers and side effects remain the driver's job.
+When the Device is a packed record of its registers, `mmio<Device>(address)` gives its region, and `region.field`,
+`region.field = value` and `region.field |= bits` read and write each register with one volatile access of its width.
+A record field is the region of that block of registers. Memory a device reads or writes by DMA (rings, descriptors,
+contexts) goes through such a region too: a view's plain accesses may be combined, dropped or moved.
 
 The raw atomic loads and stores of `gizlang/target` cover 8, 16, 32 and 64 bits. A load's order is 0 (relaxed),
 2 (acquire, the default) or 5 (sequentially consistent); a store's is 0, 3 (release, the default) or 5.
