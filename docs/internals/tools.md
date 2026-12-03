@@ -284,15 +284,18 @@ slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(
 `s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--catches` makes only the rewrite
 of an empty catch around one assignment, and lays out nothing. `--layouts` makes only the rewrite of offset
 constants to a layout record ([LANGUAGE](../reference/language.md), Native layouts), and lays out nothing: the
-top-level integer constants declared one after another (`TRB_STATUS`, `TRB_KIND`; no blank line or other code
-between them) at which the file loads or stores become the fields of `@Packed type Trb`, named by the words the
-constants share (`State` for `S_`, and for constants that share none when every access is at `s`), with a gap field
-for the bytes between two fields and each constant's line comment at its field; `load32(t + TRB_STATUS)` becomes `Target.view<Trb>(t).status` and
-`store16(t + TRB_KIND, v)` becomes `Target.view<Trb>(t).kind = (v) & 0xffffu` (a store through a view faults on a
+top-level integer constants of one block of lines (`TRB_STATUS`, `TRB_KIND`; no blank line between them) at which
+the files given load or store become the fields of `@Packed type Trb`, named by the words the constants share
+(`State` for `S_`, and for constants that share none when every access is at `s`; else by the file, `Thread` of
+`thread.giz`), with a gap field for the bytes between two fields and each constant's line comment at its field; a
+function of the record's name (`trb(at)`) views it at an address; `load32(t + TRB_STATUS)` becomes `trb(t).status` and
+`store16(t + TRB_KIND, v)` becomes `trb(t).kind = (v) & 0xffffu` (a store through a view faults on a
 value wider than its field, so the mask keeps the old truncation; a literal that fits takes none). A constant that
-something else reads stays beside the record. A group keeps its text when its fields overlap, when a constant is
-accessed at two widths, or when the record's name is taken or unknown; an exported constant and one that is not a
-plain literal are not fields: a person writes those records. Neither the push gate nor a land needs
+something else reads stays beside the record. In a package the pass reads every file given: a record that another
+file reads (by `import {TRB_STATUS}` or `Ns.TRB_STATUS`) is exported with its function, that file's accesses go
+through it, and the exported constant stays. A group keeps its text when its fields overlap, when a constant is
+accessed at two widths, or when the record's name is taken or one letter; a constant that is not a plain literal is
+not a field: a person writes those records. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler
