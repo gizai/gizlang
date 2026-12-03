@@ -250,8 +250,9 @@ The compiler applies these alias rules:
   are one type, and `Boxed<7>` is another. In the generic body, the parameter is that integer as a
   constant: `function Boxed.tag<MASK>(self: Boxed<MASK>): u64 { return self.word & u64(MASK); }`.
   An integer type argument is not a value type: `Holder<3>` for `{ value: T }` is E_TYPE. A module constant of an
-  integer literal is that integer as a type argument (`const BLOCK = 64;` then `Tile<BLOCK>`), unless a type has its
-  name. A type argument may also be integer arithmetic (`+ - * / %` and parentheses) of integers, such constants and
+  integer is that integer as a type argument (`const BLOCK = 64;` then `Tile<BLOCK>`), unless a type has its name. Its
+  value may be integer arithmetic of literals, `sizeOf<T>()` and other such constants, also another module's
+  (`const ROWS = PAGE / sizeOf<Entry>();`, `Fixed<u8, Ranges.RECORD>`). A type argument may also be integer arithmetic (`+ - * / %` and parentheses) of integers, such constants and
   integer parameters: `function Tile.doubled<N>(self: Tile<N>): Tile<N * 2>`. It folds when the generic is specialized,
   so `Tile<8>` gives `Tile<16>`; a division by zero is E_TYPE.
 
