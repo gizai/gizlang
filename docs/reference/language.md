@@ -452,7 +452,10 @@ A view of a fixed record reads and writes the record's fields by name. For `at: 
 `at.count += 1` reads, then writes. A numeric field reads as its value type (`u16` as `u64`, `i32` as `i64`, `f32` as
 `f64`), and a write checks that the value fits the field. A field that is a record gives the view of that record, so
 `at.origin.x` reaches a nested field and `const origin = at.origin;` keeps a `VirtualAddress<Point>`. A record field
-has no write. The view's type covers every field, so an access checks no range: it is one load or one store.
+has no write. An access checks the field against the view's bytes. A view of a whole record has its size as a
+constant, so the check folds away and the access is one load or one store. `Target.prefix<T>(address, bytes)` is a
+view of the first bytes of a `T`, for a message of the length its sender gave: a field past them faults, and
+`Target.bytes(view)` tells which fields it holds.
 
 `at[i]` is element `i` of a view's region, checked against the region's size: the value of a scalar element, read
 or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (gizlang/target)
