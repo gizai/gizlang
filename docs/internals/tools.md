@@ -297,7 +297,9 @@ something else reads stays beside the record. The pass reads every file given be
 file reads (by `import {TRB_STATUS}` or `Ns.TRB_STATUS`) is exported with its function, that file's accesses go
 through it, and the exported constant stays. A group keeps its text when its fields overlap, when a constant is
 accessed at two widths, or when the record's name is taken or unknown, and the pass prints each such group with its
-reason; a constant that is not a plain literal is not a field: a person writes those records. Neither the push gate nor a land needs
+reason (`kernel/cow.giz: cow.J_NEXT and 22 more stay: ...`). A person names such a group by its file and first
+constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. A constant that is not a
+plain literal is not a field: a person writes those records. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler
