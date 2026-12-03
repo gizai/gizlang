@@ -37,6 +37,7 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <time.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <stddef.h>
@@ -652,7 +653,11 @@ static int limits_prepare(void) {
         /* The kernel answers ENOENT for a controller the cgroup was not given (cpu, in a user scope of systemd
          * before 252 unless the user manager delegates it): limits are not supported here, no file is missing. */
         if (errno == ENOENT) errno = ENOTSUP;
-        if (errno != EBUSY || round == 8) return -1;
+        /* A process whose threads all exit is no longer listed in cgroup.procs, but counts until the kernel has freed
+         * its memory, which takes up to seconds for a large one: the write is refused (EBUSY) and nothing is left to
+         * move. Eight rounds with no wait failed a code run in a suite that had just ended a big process (2026-12-03). */
+        if (errno != EBUSY || round == 500) return -1;
+        if (round > 0) nanosleep(&(struct timespec){0, 10000000}, NULL);
         char self[4200], procs[4200], pid[32];
         snprintf(self, sizeof(self), "%s/self", base);
         if (mkdir(self, 0755) && errno != EEXIST) return -1;
