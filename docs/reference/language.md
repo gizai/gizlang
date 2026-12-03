@@ -252,9 +252,9 @@ The compiler applies these alias rules:
   An integer type argument is not a value type: `Holder<3>` for `{ value: T }` is E_TYPE. A module constant of an
   integer is that integer as a type argument (`const BLOCK = 64;` then `Tile<BLOCK>`), unless a type has its name. Its
   value may be integer arithmetic of literals, `sizeOf<T>()` and other such constants, also another module's
-  (`const ROWS = PAGE / sizeOf<Entry>();`, `Fixed<u8, Ranges.RECORD>`). A type argument may also be integer arithmetic (`+ - * / %` and parentheses) of integers, such constants and
+  (`const ROWS = PAGE / sizeOf<Entry>();`, `Fixed<u8, Ranges.RECORD>`). A type argument may also be integer arithmetic (`+ - * / % << >> & |` and parentheses) of integers, such constants and
   integer parameters: `function Tile.doubled<N>(self: Tile<N>): Tile<N * 2>`. It folds when the generic is specialized,
-  so `Tile<8>` gives `Tile<16>`; a division by zero is E_TYPE.
+  so `Tile<8>` gives `Tile<16>`; a division by zero or a shift of 63 or more is E_TYPE.
 
 ### Modules and packages
 
@@ -491,7 +491,15 @@ function next(at: Target.VirtualAddress<Header>): u64 {
 Their ordinary reads and writes are non-volatile. The optimizer may combine repeated reads; use an MMIO region for
 device registers, and atomic operations for memory shared between threads. A record that another CPU, thread or
 device writes is declared `@Shared @Packed type Ring = {...}`: a view of it has no fields (E_TYPE), so every access
-goes through `mmio<Ring>(address)`, one volatile access each.
+goes through `mmio<Ring>(address)`, one volatile access each. A `@Shared` record that is a field of a plain
+record, as a lock word or a counter, reads through the plain record's view as an `MmioRegion` of it
+(`entry.holders.value`), and `Target.regionBits(region)` is its address for an atomic operation.
+
+`Atomic` (gizlang/target) is such a record of one 64-bit word: a lock, a counter, a list head or a flag that several
+CPUs change at once. A field `count: Atomic` reads as `entry.count.value`, and `Target.atomicLoad`, `atomicStore`,
+`atomicAdd`, `atomicSwap` and `atomicCompareExchange` change it. A kernel reaches the running CPU's own record
+through its GS base: `Target.cpuLocal<Cpu>()` is a `CpuLocal<Cpu>`, whose fields, 64-bit words or records and rows of
+them, read and write with one GS-relative access each (`cpuLocal<Cpu>().ticks += 1u`).
 
 `MmioRegion<Device>` is a separate register mapping. `unsafeMmio<Device>(rawAddress, byteCount)` establishes its
 checked bounds; the caller still establishes device ownership, mapping/cache attributes, register permissions and
