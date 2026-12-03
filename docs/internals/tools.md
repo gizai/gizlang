@@ -238,7 +238,7 @@ new message is added with an empty translation, a key no file shows is removed, 
 
 ## Formatter
 
-`giz fmt [--check | --bytes | --catches] FILE...` lays out each line by its bracket depth: 4 spaces for each
+`giz fmt [--check | --bytes | --catches | --layouts] FILE...` lays out each line by its bracket depth: 4 spaces for each
 level, and one more level for a continued statement. It puts spaces between tokens by rule:
 
 - after `,` `;` `:`;
@@ -282,7 +282,17 @@ under the cache, `fmt/`), and the lambda pass checks only a file with an annotat
 slot. `--bytes` makes only one rewrite: a string's `s.length`, `s[i]`, `s.slice(a, b)`, `s.indexOf(x)` and
 `s.lastIndexOf(x)` become `s.byteLength`, `s.byteAt(i)`, `s.byteSlice(a, b)`, `s.byteIndexOf(x)` and
 `s.byteLastIndexOf(x)`, which always count UTF-8 bytes; it lays out nothing. `--catches` makes only the rewrite
-of an empty catch around one assignment, and lays out nothing. Neither the push gate nor a land needs
+of an empty catch around one assignment, and lays out nothing. `--layouts` makes only the rewrite of offset
+constants to a layout record ([LANGUAGE](../reference/language.md), Native layouts), and lays out nothing: the
+top-level integer constants declared one after another (`TRB_STATUS`, `TRB_KIND`; no blank line or other code
+between them) at which the file loads or stores become the fields of `@Packed type Trb`, named by the words the
+constants share (`State` for `S_`, and for constants that share none when every access is at `s`), with a gap field
+for the bytes between two fields and each constant's line comment at its field; `load32(t + TRB_STATUS)` becomes `Target.view<Trb>(t).status` and
+`store16(t + TRB_KIND, v)` becomes `Target.view<Trb>(t).kind = (v) & 0xffffu` (a store through a view faults on a
+value wider than its field, so the mask keeps the old truncation; a literal that fits takes none). A constant that
+something else reads stays beside the record. A group keeps its text when its fields overlap, when a constant is
+accessed at two widths, or when the record's name is taken or unknown; an exported constant and one that is not a
+plain literal are not fields: a person writes those records. Neither the push gate nor a land needs
 `fmt`: `fmt` is the owner's optional sweep of its paths.
 
 The formatter writes a file only when the lexer of the compiler
