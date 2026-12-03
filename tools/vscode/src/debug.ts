@@ -12,8 +12,9 @@ class Adapters implements vscode.DebugAdapterDescriptorFactory {
 
   createDebugAdapterDescriptor(session: vscode.DebugSession): vscode.DebugAdapterDescriptor {
     const config = session.configuration;
-    const debuggerCommand = config.debuggerPath || config.debugger || "gdb";
-    return new vscode.DebugAdapterExecutable(this.giz(), ["debug", "--dap", "--debugger", debuggerCommand]);
+    const debuggerCommand = config.debuggerPath || config.debugger;
+    const args = debuggerCommand ? ["debug", "--dap", "--debugger", debuggerCommand] : ["debug", "--dap"];
+    return new vscode.DebugAdapterExecutable(this.giz(), args);
   }
 }
 
