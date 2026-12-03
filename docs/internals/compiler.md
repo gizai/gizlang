@@ -1007,7 +1007,8 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 - Test passes proved on a different machine are read from `$GIZLANG_SHARED_CACHE`. This is the
   store of that machine as a folder, or served over HTTP. The CLI never writes there.
 - A shared pass skips only a test whose key matches. The key is the meaning of the test, the
-  sources of the compiler and the runtime, clang and the target.
+  sources of the compiler and the runtime, clang and the target. It is taken only when it is signed
+  (`outcomes/NAME.sig`) with a key in `GIZLANG_TRUSTED_KEYS`. If not, the test runs on this machine.
 - An executable comes from the shared cache only when it is signed (`NAME.sig`, written by a
   machine with `GIZLANG_SIGNING_KEY`) with a key in `GIZLANG_TRUSTED_KEYS`. If not, the CLI
   builds it on this machine.
