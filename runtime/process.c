@@ -21,9 +21,6 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/resource.h>
-#if defined(__riscv)
-#include <ucontext.h> /* the one Linux machine whose saved registers are read by name (gizlang_ucontext_regs) */
-#endif
 #endif
 #if defined(__APPLE__)
 #include <sys/resource.h>
@@ -162,8 +159,9 @@ void gizlang_ucontext_regs(const void *machine,uintptr_t *pc,uintptr_t *fp,uintp
     const uintptr_t *words=(const uintptr_t *)machine;
     *pc=words[55];*fp=words[52];*sp=words[54];
 #elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
-    const ucontext_t *context=machine;
-    *pc=(uintptr_t)context->uc_mcontext.__gregs[0];*fp=(uintptr_t)context->uc_mcontext.__gregs[8];*sp=(uintptr_t)context->uc_mcontext.__gregs[2];
+    /* uc_mcontext is at byte 176: flags, link, the stack (24), and a signal mask held to 128 bytes. x0's place holds the pc. */
+    const uintptr_t *words=(const uintptr_t *)machine;
+    *pc=words[22];*fp=words[30];*sp=words[24];
 #endif
 }
 #if defined(__APPLE__)
