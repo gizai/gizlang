@@ -471,6 +471,13 @@ A number of wire data in big-endian order is a field of type `Big16`, `Big32` or
 is its bytes, `Target.big16(header.length)` reads its value and `Target.setBig16(header.length, n)` writes it. A
 union of C is a second view of the same bytes: `Target.project<A, B>(view, 0)`.
 
+A field of type `Pointer<T>` holds the address of a `T`, as a C pointer in a struct. Through a view or an MMIO
+region it reads as the `VirtualAddress<T>` it points to, and a write takes one: `node.next.value` follows it, and
+`node.next = other` sets it. A row of them is `Fixed<Pointer<T>, N>`. `Target.none<T>()` is the view at address 0,
+and `Target.isNone(view)` tells whether a pointer points nowhere. `Target.truncate<u32>(value)` keeps the low bits of
+VALUE that fit a `u32`: a store of a wider number into a narrower field says so with it, since the field checks
+the range.
+
 ```typescript gizlang
 import * as Target from "gizlang/target";
 type Point = { x: u16; y: i32; };
@@ -482,7 +489,9 @@ function next(at: Target.VirtualAddress<Header>): u64 {
 ```
 
 Their ordinary reads and writes are non-volatile. The optimizer may combine repeated reads; use an MMIO region for
-device registers, and atomic operations for memory shared between threads.
+device registers, and atomic operations for memory shared between threads. A record that another CPU, thread or
+device writes is declared `@Shared @Packed type Ring = {...}`: a view of it has no fields (E_TYPE), so every access
+goes through `mmio<Ring>(address)`, one volatile access each.
 
 `MmioRegion<Device>` is a separate register mapping. `unsafeMmio<Device>(rawAddress, byteCount)` establishes its
 checked bounds; the caller still establishes device ownership, mapping/cache attributes, register permissions and
