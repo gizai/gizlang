@@ -21,6 +21,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/resource.h>
+#include <ucontext.h>
 #endif
 #if defined(__APPLE__)
 #include <sys/resource.h>
@@ -143,41 +144,46 @@ static void fault_stop(void *context,const char *frame){
  * and the running task. Names come from the symbol table of the object's file, so a stripped program prints
  * addresses. The handler is off the normal path: it costs nothing until a signal that would end the process anyway.
  * After the report the signal acts as it did before: the same exit status and core. */
+void gizlang_ucontext_regs(const void *machine,uintptr_t *pc,uintptr_t *fp,uintptr_t *sp){
+    *pc=0;*fp=0;*sp=0;
+    if(!machine)return;
+#if defined(__APPLE__) && defined(__x86_64__)
+    const ucontext_t *context=machine;
+    *pc=context->uc_mcontext->__ss.__rip;*fp=context->uc_mcontext->__ss.__rbp;*sp=context->uc_mcontext->__ss.__rsp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    const ucontext_t *context=machine;
+    *pc=context->uc_mcontext->__ss.__pc;*fp=context->uc_mcontext->__ss.__fp;*sp=context->uc_mcontext->__ss.__sp;
+#elif defined(__linux__) && defined(__x86_64__)
+    const uintptr_t *words=(const uintptr_t *)machine;
+    *pc=words[21];*fp=words[15];*sp=words[20];
+#elif defined(__linux__) && defined(__aarch64__)
+    const uintptr_t *words=(const uintptr_t *)machine;
+    *pc=words[55];*fp=words[52];*sp=words[54];
+#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+    const ucontext_t *context=machine;
+    *pc=(uintptr_t)context->uc_mcontext.__gregs[0];*fp=(uintptr_t)context->uc_mcontext.__gregs[8];*sp=(uintptr_t)context->uc_mcontext.__gregs[2];
+#endif
+}
 #if defined(__APPLE__)
-/* The loader knows every image of a macOS process, and its exported names; a local function prints as an address. */
-static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
-    Dl_info info;memset(&info,0,sizeof info);
-    if(!dladdr((void *)address,&info)||!info.dli_sname||!info.dli_saddr)return NULL;
-    *offset=address-(uintptr_t)info.dli_saddr;return info.dli_sname;
+/* Do not call dladdr() inside a signal handler (it takes dyld locks and can deadlock). */
+static const char *signal_symbol(const char *image,size_t image_size,uintptr_t base,uintptr_t address,uintptr_t *offset){
+    (void)image;(void)image_size;(void)base;(void)address;(void)offset;return NULL;
 }
 #else
 /* The start of the object that holds this code: the base of a program no loader knows (a static one). */
 extern const char __ehdr_start[] __attribute__((weak,visibility("hidden")));
-static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
-    static char *image;static size_t image_size;static const char *image_name;static uintptr_t image_base;
-    Dl_info info;memset(&info,0,sizeof info);
-    const char *file="/proc/self/exe";uintptr_t base=0;
-    if(dladdr((void *)address,&info)&&info.dli_fbase){base=(uintptr_t)info.dli_fbase;if(info.dli_fname&&info.dli_fname[0]=='/')file=info.dli_fname;}
-    else base=(uintptr_t)__ehdr_start;
-    if(!image||image_base!=base||strcmp(image_name,file)){
-        if(image){munmap(image,image_size);image=NULL;}
-        int fd=open(file,O_RDONLY|O_CLOEXEC);struct stat st;
-        if(fd<0)return NULL;
-        if(fstat(fd,&st)||st.st_size<(off_t)sizeof(Elf64_Ehdr)){close(fd);return NULL;}
-        void *map=mmap(NULL,(size_t)st.st_size,PROT_READ,MAP_PRIVATE,fd,0);close(fd);
-        if(map==MAP_FAILED)return NULL;
-        image=map;image_size=(size_t)st.st_size;image_name=file;image_base=base;
-    }
+static const char *signal_symbol(const char *image,size_t image_size,uintptr_t base,uintptr_t address,uintptr_t *offset){
+    if(!image||image_size<sizeof(Elf64_Ehdr))return NULL;
     const Elf64_Ehdr *head=(const Elf64_Ehdr *)image;
-    if(memcmp(head->e_ident,"\177ELF",4)||head->e_ident[4]!=2||!head->e_shoff||head->e_shoff+(uint64_t)head->e_shnum*sizeof(Elf64_Shdr)>image_size)return NULL;
+    if(memcmp(head->e_ident,"\177ELF",4)||head->e_ident[4]!=2||!head->e_shoff||head->e_shoff>image_size||(uint64_t)head->e_shnum*sizeof(Elf64_Shdr)>image_size-head->e_shoff)return NULL;
     /* A position-independent object's symbols are offsets from its base; a fixed program's are addresses. */
     uintptr_t bias=head->e_type==3?base:0;
     const Elf64_Shdr *sections=(const Elf64_Shdr *)(image+head->e_shoff);const char *best=NULL;uintptr_t best_at=0;
     for(unsigned i=0;i<head->e_shnum;i++){
         const Elf64_Shdr *s=&sections[i];
-        if((s->sh_type!=SHT_SYMTAB&&s->sh_type!=SHT_DYNSYM)||s->sh_link>=head->e_shnum||s->sh_offset+s->sh_size>image_size)continue;
+        if((s->sh_type!=SHT_SYMTAB&&s->sh_type!=SHT_DYNSYM)||s->sh_link>=head->e_shnum||s->sh_offset>image_size||s->sh_size>image_size-s->sh_offset)continue;
         const Elf64_Shdr *strings=&sections[s->sh_link];
-        if(strings->sh_offset+strings->sh_size>image_size)continue;
+        if(strings->sh_offset>image_size||strings->sh_size>image_size-strings->sh_offset)continue;
         const Elf64_Sym *symbols=(const Elf64_Sym *)(image+s->sh_offset);size_t count=s->sh_size/sizeof(Elf64_Sym);
         for(size_t k=0;k<count;k++){
             if((symbols[k].st_info&15)!=STT_FUNC||!symbols[k].st_value||symbols[k].st_name>=strings->sh_size)continue;
@@ -189,8 +195,8 @@ static const char *signal_symbol(uintptr_t address,uintptr_t *offset){
     return best;
 }
 #endif
-static void signal_line(const char *head,uintptr_t address){
-    char line[512];uintptr_t offset=0;const char *name=signal_symbol(address,&offset);
+static void signal_line(const char *image,size_t image_size,uintptr_t base,const char *head,uintptr_t address){
+    char line[512];uintptr_t offset=0;const char *name=signal_symbol(image,image_size,base,address,&offset);
     int n=name?snprintf(line,sizeof line,"%s%.300s+0x%llx (0x%llx)\n",head,name,(unsigned long long)offset,(unsigned long long)address)
         :snprintf(line,sizeof line,"%s0x%llx\n",head,(unsigned long long)address);
     if(n>(int)sizeof line-1)n=(int)sizeof line-1;
@@ -207,36 +213,52 @@ static void signal_report(int number,siginfo_t *info,void *machine){
     int n=number==SIGSEGV||number==SIGBUS
         ?snprintf(line,sizeof line,"gizlang: the process ends by %s: it read or wrote 0x%llx, %s\n",name,(unsigned long long)(uintptr_t)info->si_addr,what)
         :snprintf(line,sizeof line,"gizlang: the process ends by %s: %s\n",name,what);
+    if(n>(int)sizeof line-1)n=(int)sizeof line-1;
     if(n>0&&write(2,line,(size_t)n)<0){}
-    /* The stopped code's program counter, frame pointer and stack pointer, by their place in the system's ucontext. */
-    uintptr_t pc=0,fp=0,sp=0;const uintptr_t *words=(const uintptr_t *)machine;
-#if defined(__APPLE__) && defined(__x86_64__)
-    const ucontext_t *context=machine;(void)words;
-    pc=context->uc_mcontext->__ss.__rip;fp=context->uc_mcontext->__ss.__rbp;sp=context->uc_mcontext->__ss.__rsp;
-#elif defined(__APPLE__) && defined(__aarch64__)
-    const ucontext_t *context=machine;(void)words;
-    pc=context->uc_mcontext->__ss.__pc;fp=context->uc_mcontext->__ss.__fp;sp=context->uc_mcontext->__ss.__sp;
-#elif defined(__x86_64__)
-    pc=words[21];fp=words[15];sp=words[20];
-#elif defined(__aarch64__)
-    pc=words[55];fp=words[52];sp=words[54];
-#else
-    (void)words;
+    const char *image=NULL;size_t image_size=0;uintptr_t base=0;
+#if defined(__linux__)
+    base=(uintptr_t)__ehdr_start;
+    int fd=open("/proc/self/exe",O_RDONLY|O_CLOEXEC);
+    if(fd>=0){
+        struct stat st;
+        if(fstat(fd,&st)==0&&st.st_size>=(off_t)sizeof(Elf64_Ehdr)){
+            void *map=mmap(NULL,(size_t)st.st_size,PROT_READ,MAP_PRIVATE,fd,0);
+            if(map!=MAP_FAILED){image=(const char *)map;image_size=(size_t)st.st_size;}
+        }
+        close(fd);
+    }
 #endif
+    uintptr_t pc=0,fp=0,sp=0;
+    gizlang_ucontext_regs(machine,&pc,&fp,&sp);
     if(pc){
-        signal_line("    at ",pc);
+        signal_line(image,image_size,base,"    at ",pc);
         /* Each frame holds the caller's frame pointer, then the return address. A frame must lie above the last one
          * and within one stack of it: a broken chain ends the walk, it is not followed. */
-        uintptr_t low=sp;
-        for(int depth=0;depth<24&&fp>=low&&fp-low<((uintptr_t)64<<20)&&!(fp&7);depth++){
-            const uintptr_t *frame=(const uintptr_t *)fp;uintptr_t back=frame[1];
+        uintptr_t low=sp>=4096?sp:4096;
+        for(int depth=0;depth<24&&fp>=low&&fp<=UINTPTR_MAX-16&&fp-low<((uintptr_t)64<<20)&&!(fp&7);depth++){
+#if defined(__riscv) && (__riscv_xlen == 64)
+            if(fp<low+16)break;
+            const uintptr_t *frame=(const uintptr_t *)fp;uintptr_t back=frame[-1];uintptr_t next_fp=frame[-2];
+            if(back<4096||(back&1))break;
+            signal_line(image,image_size,base,"    at ",back-1);
+            low=fp;fp=next_fp;
+#else
+            const uintptr_t *frame=(const uintptr_t *)fp;uintptr_t back=frame[1];uintptr_t next_fp=frame[0];
+#if defined(__aarch64__)
+            if(back<4096||(back&3))break;
+#else
             if(back<4096)break;
-            signal_line("    at ",back-1);
-            low=fp+16;fp=frame[0];
+#endif
+            signal_line(image,image_size,base,"    at ",back-1);
+            low=fp+16;fp=next_fp;
+#endif
         }
     }
+#if defined(__linux__)
+    if(image)munmap((void *)image,image_size);
+#endif
     char task[256];gizlang_task_running(task,sizeof task);
-    if(task[0]){n=snprintf(line,sizeof line,"    in %s\n",task);if(n>0&&write(2,line,(size_t)n)<0){}}
+    if(task[0]){n=snprintf(line,sizeof line,"    in %s\n",task);if(n>(int)sizeof line-1)n=(int)sizeof line-1;if(n>0&&write(2,line,(size_t)n)<0){}}
     errno=saved;
     /* A signal another process or raise() sent does not come again by itself. */
     if(info->si_code<=0||info->si_code==SI_USER||info->si_code==SI_QUEUE)raise(number);
@@ -256,6 +278,7 @@ static void signal_reports(void){
     for(unsigned i=0;i<sizeof numbers/sizeof numbers[0];i++)sigaction(numbers[i],&action,NULL);
 }
 #else
+void gizlang_ucontext_regs(const void *machine,uintptr_t *pc,uintptr_t *fp,uintptr_t *sp){(void)machine;*pc=0;*fp=0;*sp=0;}
 void gizlang_signal_stack(void){}
 static void signal_reports(void){}
 #endif
@@ -494,6 +517,8 @@ static const char *fault_name(int32_t status) {
 void gizlang_fault_named(int32_t *status,Gizlang_Context *context,int64_t code,Gizlang_OwnedSlice *out) {
     out->address=0;out->length=0;
     char text[320];int length=snprintf(text,sizeof(text),"R%03lld %s",(long long)code,fault_name((int32_t)code));
+    if(length<=0)return;
+    if((size_t)length>=sizeof(text))length=(int)(sizeof(text)-1);
     void *data=gizlang_buffer_allocate(context,(uint64_t)length);if(!data){*status=GIZLANG_FAULT_MEMORY;return;}
     memcpy(data,text,(size_t)length);*out=(Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data,length};
 }
@@ -629,7 +654,9 @@ static int run_workers(void) {
 #endif
     int code=0;
     for(int left=worker_count;left>0;left--){
-        int state;pid_t done=wait(&state);if(done<0)break;
+        int state=0;pid_t done;
+        do{done=wait(&state);}while(done<0&&errno==EINTR);
+        if(done<0)break;
         int exit_code=WIFEXITED(state)?WEXITSTATUS(state):128+WTERMSIG(state);
         if(exit_code&&!code)code=exit_code;
     }
@@ -846,8 +873,9 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     for(int64_t at=0;at<gizlang_test_snapshots_length;){
         const char *line=gizlang_test_snapshots+at;
         const char *end=memchr(line,'\n',(size_t)(gizlang_test_snapshots_length-at));
-        fprintf(out,"snapshot\t%s\t%.*s\n",name,(int)(end-line),line);
-        at=end-gizlang_test_snapshots+1;
+        int64_t len=end?(int64_t)(end-line):(gizlang_test_snapshots_length-at);
+        fprintf(out,"snapshot\t%s\t%.*s\n",name,(int)len,line);
+        at+=len+(end?1:0);
     }
     const int64_t marked=gizlang_test_marked;
     if(marked==1||marked==2){fprintf(out,"%s %lld 0\t%s\n",marked==1?"skip":"todo",fingerprint,name);return 0;}
@@ -977,7 +1005,7 @@ int gizlang_test_main(int argc,char **argv,const Gizlang_Test *tests,int32_t cou
     }
     for(int64_t w=0;w<workers;w++){
         if(sizes[w])fwrite(kept[w],1,sizes[w],stdout);
-        free(kept[w]);int state;waitpid(pids[w],&state,0);
+        free(kept[w]);int state=0;while(waitpid(pids[w],&state,0)<0&&errno==EINTR){}
         if(!WIFEXITED(state)||WEXITSTATUS(state))failures=1;
     }
     munmap((void*)next,2*sizeof(int32_t));
@@ -1102,13 +1130,16 @@ enum { IDS = 32, SUBSCRIPTIONS = 64 };  /* language ids are the Linux numbers; W
 static _Atomic uint64_t arrived[IDS];
 static atomic_flag installing = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t installed;  /* bit per language id */
+static pthread_mutex_t subscriptions_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
     _Atomic int used;
-    uint32_t ids;               /* bit per language id this subscription reads */
+    _Atomic uint32_t ids;       /* bit per language id this subscription reads */
     uint64_t taken[IDS];        /* arrived[id] when this subscription last took one */
     _Atomic(Gizlang_IOOp *) parked;  /* the operation of its parked reader */
     Gizlang_TaskDefer defer;    /* closes it when the task that opened it ends */
-    uint32_t generation;
+    _Atomic uint32_t generation;
+    uint32_t owner_tag;
+    int closed, deferred;
 } Subscription;
 static Subscription subscriptions[SUBSCRIPTIONS];
 
@@ -1121,7 +1152,7 @@ static void arrive(int platform) {
         if (platform_signal(id) != platform) continue;
         atomic_fetch_add(&arrived[id], 1);
         for (int i = 0; i < SUBSCRIPTIONS; i++) {
-            if (!atomic_load(&subscriptions[i].used) || !(subscriptions[i].ids & (1u << id))) continue;
+            if (!atomic_load(&subscriptions[i].used) || !(atomic_load(&subscriptions[i].ids) & (1u << id))) continue;
             Gizlang_IOOp *parked = atomic_exchange(&subscriptions[i].parked, NULL);
             if (parked) gizlang_io_signal(parked);
         }
@@ -1147,42 +1178,63 @@ static int install(uint32_t ids) {
     atomic_flag_clear(&installing);
     return error;
 }
-static int64_t handle_of(int index) { return (int64_t)subscriptions[index].generation << 8 | (int64_t)(index + 1); }
-static Subscription *find(int64_t handle) {
+static int64_t handle_of(int index) { return (int64_t)atomic_load(&subscriptions[index].generation) << 8 | (int64_t)(index + 1); }
+static Subscription *find_locked(int64_t handle) {
     int64_t index = (handle & 0xff) - 1;
     if (handle <= 0 || index < 0 || index >= SUBSCRIPTIONS) return NULL;
     Subscription *subscription = &subscriptions[index];
-    if (!atomic_load(&subscription->used) || (int64_t)subscription->generation != handle >> 8) return NULL;
+    if (!atomic_load(&subscription->used) || subscription->closed || (int64_t)atomic_load(&subscription->generation) != handle >> 8) return NULL;
     return subscription;
 }
-static void close_subscription(Subscription *subscription) {
-    subscription->ids = 0; subscription->generation++;
+static void close_subscription_locked(Subscription *subscription) {
+    atomic_store(&subscription->ids, 0);
+    if (!subscription->closed) {
+        subscription->closed = 1;
+        atomic_fetch_add(&subscription->generation, 1);
+    }
     /* A reader parked in another task wakes and finds the subscription closed. */
     Gizlang_IOOp *parked = atomic_exchange(&subscription->parked, NULL);
     if (parked) gizlang_io_signal(parked);
-    atomic_store(&subscription->used, 0);
+    if (!subscription->deferred) atomic_store(&subscription->used, 0);
 }
 static void ended(Gizlang_Context *context, Gizlang_TaskDefer *defer) {
     (void)context;
-    close_subscription((Subscription *)((char *)defer - offsetof(Subscription, defer)));
+    Subscription *subscription = (Subscription *)((char *)defer - offsetof(Subscription, defer));
+    pthread_mutex_lock(&subscriptions_lock);
+    subscription->deferred = 0;
+    close_subscription_locked(subscription);
+    pthread_mutex_unlock(&subscriptions_lock);
 }
 /* A subscription to the signals in IDS (a bit per language id): a handle, or a negative error. */
 int64_t gizlang_system_signals(int32_t *status, Gizlang_Context *context, int64_t ids) {
     (void)status;
     if (ids <= 0 || ids >= ((int64_t)1 << IDS)) return UV_EINVAL;
     for (int64_t id = 0; id < IDS; id++) if ((ids & ((int64_t)1 << id)) && !platform_signal(id)) return UV_EINVAL;
+    pthread_mutex_lock(&subscriptions_lock);
     for (int i = 0; i < SUBSCRIPTIONS; i++) {
-        int unused = 0;
-        if (!atomic_compare_exchange_strong(&subscriptions[i].used, &unused, 1)) continue;
+        if (atomic_load(&subscriptions[i].used)) continue;
         Subscription *subscription = &subscriptions[i];
-        subscription->ids = (uint32_t)ids; atomic_store(&subscription->parked, NULL);
+        subscription->closed = 0;
+        subscription->deferred = 0;
+        subscription->owner_tag = gizlang_thread_tag();
+        atomic_store(&subscription->parked, NULL);
         for (int64_t id = 0; id < IDS; id++) subscription->taken[id] = atomic_load(&arrived[id]);
-        int error = install(subscription->ids);
-        if (error) { close_subscription(subscription); return error; }
+        atomic_store(&subscription->ids, (uint32_t)ids);
+        atomic_store(&subscription->used, 1);
+        int error = install((uint32_t)ids);
+        if (error) {
+            close_subscription_locked(subscription);
+            pthread_mutex_unlock(&subscriptions_lock);
+            return error;
+        }
         memset(&subscription->defer, 0, sizeof subscription->defer);
         subscription->defer.run = ended; gizlang_task_defer(context, &subscription->defer);
-        return handle_of(i);
+        subscription->deferred = 1;
+        int64_t handle = handle_of(i);
+        pthread_mutex_unlock(&subscriptions_lock);
+        return handle;
     }
+    pthread_mutex_unlock(&subscriptions_lock);
     return UV_EMFILE;
 }
 typedef struct { Gizlang_Task *task; int fired; } Reader;
@@ -1192,28 +1244,40 @@ static void woken(void *user, Gizlang_IOResult result) {
 /* The language id of the next signal this subscription has not read, in the
  * order the ids are numbered when several wait; it parks until one comes. */
 int64_t gizlang_system_signals_next(int32_t *status, Gizlang_Context *context, int64_t handle) {
-    Subscription *subscription = find(handle);
-    if (!subscription) return UV_EBADF;
     for (;;) {
-        if (find(handle) != subscription) return UV_EBADF;
+        pthread_mutex_lock(&subscriptions_lock);
+        Subscription *subscription = find_locked(handle);
+        if (!subscription) { pthread_mutex_unlock(&subscriptions_lock); return UV_EBADF; }
+        uint32_t ids = atomic_load(&subscription->ids);
         for (int64_t id = 0; id < IDS; id++) {
-            if (!(subscription->ids & (1u << id))) continue;
-            if (atomic_load(&arrived[id]) > subscription->taken[id]) { subscription->taken[id]++; return id; }
+            if (!(ids & (1u << id))) continue;
+            if (atomic_load(&arrived[id]) > subscription->taken[id]) {
+                subscription->taken[id]++;
+                pthread_mutex_unlock(&subscriptions_lock);
+                return id;
+            }
         }
         Reader reader = {gizlang_task_current(context), 0};
         Gizlang_IOOp *operation = NULL;
-        if (gizlang_services_signal_open(context->world_services, 0, woken, &reader, &operation)) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+        if (gizlang_services_signal_open(context->world_services, 0, woken, &reader, &operation)) {
+            pthread_mutex_unlock(&subscriptions_lock);
+            *status = GIZLANG_FAULT_MEMORY; return 0;
+        }
         atomic_store(&subscription->parked, operation);
         /* A signal that came before the operation was parked would wake nothing: look again. */
         int early = 0;
-        for (int64_t id = 0; id < IDS; id++) if ((subscription->ids & (1u << id)) && atomic_load(&arrived[id]) > subscription->taken[id]) early = 1;
-        if (early) { Gizlang_IOOp *own = atomic_exchange(&subscription->parked, NULL); if (own) gizlang_io_signal(own); }
+        for (int64_t id = 0; id < IDS; id++) if ((ids & (1u << id)) && atomic_load(&arrived[id]) > subscription->taken[id]) early = 1;
+        if (early) {
+            Gizlang_IOOp *expected = operation;
+            if (atomic_compare_exchange_strong(&subscription->parked, &expected, NULL)) gizlang_io_signal(operation);
+        }
+        pthread_mutex_unlock(&subscriptions_lock);
         int32_t fault = 0;
         while (!reader.fired && !fault) fault = gizlang_task_park(context);
         if (!reader.fired) {
             /* Cancelled: complete the operation ourselves unless the handler took it; it points at this frame. */
-            Gizlang_IOOp *own = atomic_exchange(&subscription->parked, NULL);
-            if (own) gizlang_io_signal(own);
+            Gizlang_IOOp *expected = operation;
+            if (atomic_compare_exchange_strong(&subscription->parked, &expected, NULL)) gizlang_io_signal(operation);
             while (!reader.fired) gizlang_task_settle(context);
         }
         if (fault) { *status = fault; return 0; }
@@ -1221,10 +1285,15 @@ int64_t gizlang_system_signals_next(int32_t *status, Gizlang_Context *context, i
 }
 int64_t gizlang_system_signals_close(int32_t *status, Gizlang_Context *context, int64_t handle) {
     (void)status; (void)context;
-    Subscription *subscription = find(handle);
-    if (!subscription) return 0;
-    gizlang_task_undefer(&subscription->defer);
-    close_subscription(subscription);
+    pthread_mutex_lock(&subscriptions_lock);
+    Subscription *subscription = find_locked(handle);
+    if (!subscription) { pthread_mutex_unlock(&subscriptions_lock); return 0; }
+    if (subscription->deferred && subscription->owner_tag == gizlang_thread_tag()) {
+        gizlang_task_undefer(&subscription->defer);
+        subscription->deferred = 0;
+    }
+    close_subscription_locked(subscription);
+    pthread_mutex_unlock(&subscriptions_lock);
     return 1;
 }
 #include <unistd.h> /* access and X_OK, on Windows too (mingw), as replay.c reads them */
