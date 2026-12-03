@@ -11,7 +11,6 @@ import { middleware, registerEmbedded } from "./embedded";
 import { registerTests } from "./tests";
 
 let client: LanguageClient | undefined;
-let watcher: vscode.FileSystemWatcher | undefined;
 let output: vscode.LogOutputChannel;
 
 function settings() {
@@ -34,14 +33,12 @@ async function startServer(): Promise<void> {
   const running = client;
   client = undefined;
   if (running) await running.stop();
-  watcher?.dispose();
-  watcher = vscode.workspace.createFileSystemWatcher("**/*.{giz,ghtml}");
   const args = settings().get<string[]>("server.args", ["lsp"]);
   const serverOptions: ServerOptions = { command: giz(), args };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "gizlang" }, { scheme: "file", language: "ghtml" }],
     // A file that changes outside the editor (a git checkout, a generator) is checked again with its importers.
-    synchronize: { fileEvents: watcher },
+    synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.{giz,ghtml}") },
     outputChannel: output,
     middleware: middleware(() => client),
   };
@@ -129,7 +126,5 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 export function deactivate(): Thenable<void> | undefined {
-  watcher?.dispose();
-  watcher = undefined;
   return client?.stop();
 }

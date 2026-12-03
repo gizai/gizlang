@@ -171,14 +171,6 @@ export async function gizlang_tls_client_unchecked(stream, name, authority, prot
     return connect(stream, name, authority, true, protocols);
 }
 
-function escapeSessionField(value) {
-    return String(value ?? "")
-        .replace(/\\/g, "\\\\")
-        .replace(/\t/g, "\\t")
-        .replace(/\n/g, "\\n")
-        .replace(/\r/g, "\\r")
-        .replace(/\0/g, "\\0");
-}
 // The peer's certificate as the session's lines: its names, the subject and the issuer, and its fields, as sdk/net/tls.giz reads them.
 function peerLines(secured) {
     const cert = secured.getPeerCertificate(true);
@@ -207,9 +199,7 @@ export async function gizlang_tls_session(stream) {
         ["alpn", secured.alpnProtocol || ""],
     ];
     if (!secured.isServer) { lines.push(...peerLines(secured)); }
-    return new TextEncoder().encode(
-        lines.map(([name, value]) => `${escapeSessionField(name)}\t${escapeSessionField(value)}\n`).join("")
-    );
+    return new TextEncoder().encode(lines.map(([name, value]) => `${name}\t${value}\n`).join(""));
 }
 // The OCSP staple of a credentials entry is not on node: the Node TLSSocket has no OCSPRequest event to answer.
 

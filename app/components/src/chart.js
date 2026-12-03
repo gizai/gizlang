@@ -206,7 +206,7 @@ class GizChart extends HTMLElement {
     if (!this.shadowRoot) {
       // The table slots in for assistive technology; the SVG has no slot, so the plot replaces it.
       this.attachShadow({ mode: "open" }).innerHTML =
-        '<style>:host{display:block;container-type:inline-size}div{width:100%;height:100%;min-height:240px}:host(:not([data-src])) div{aspect-ratio:720/320;height:auto}div.kpi{min-height:0;display:grid;gap:4px;align-content:center;padding:4px 0}div.kpi b{font-size:clamp(1.125rem,14cqi,2.25rem);line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}div.kpi span{color:var(--color-muted);font-size:.8125rem}div.kpi .up{color:var(--color-ok,var(--color-success))}div.kpi .down{color:var(--color-danger)}</style><div aria-hidden="true"></div><slot name="data"></slot>';
+        '<style>:host{display:block;container-type:inline-size}div{width:100%;height:100%;min-height:240px}:host(:not([data-src])) div{aspect-ratio:720/320;height:auto}div.kpi{min-height:0;display:grid;gap:4px;align-content:center;padding:4px 0}div.kpi b{font-size:clamp(1.125rem,14cqi,2.25rem);line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}div.kpi span{color:var(--color-muted,#526077);font-size:.8125rem}div.kpi .up{color:var(--color-success,#117034)}div.kpi .down{color:var(--color-danger,#be123c)}</style><div aria-hidden="true"></div><slot name="data"></slot>';
     }
     // Only the inputs: the element sets aria-busy, data-state and title itself, and a draw on those would ask the view again forever.
     this.watch = new MutationObserver(() => this.draw());

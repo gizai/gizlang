@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawnSync } from 'node:child_process'
-import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
 // The Gizlang toolchain (gizlang: init, run, build, test, deploy, … and gizdb) is a native program per OS. This
-// package carries none of it: the first command that needs it installs it by gizstack.com's own install script for
-// this OS after verifying its checksum (and Ed25519 signature when trusted keys are configured). Later runs execute
-// the installed program at once.
+// package carries none of it: the first command that needs it installs it at once, with no question, by gizstack.com's
+// own install script for this OS, which names the download size first, checks the release signature and every file,
+// and selects the version (a project pin or the active one). Later runs execute the installed program at once.
 // GIZ_TOOLCHAIN names another gizlang program instead: a checkout's bin/giz sets it to its bin/gizlang. Inside a
 // Gizlang checkout, giz runs that checkout's toolchain too, and installs nothing.
 const SITE = 'https://gizstack.com'
-export const INSTALL_SENTINEL = '.giz-install'
 // The toolchain's public commands by help group, written from its command table (tools/cli/commands.giz) by
 // tools/cli/npm/commands.giz. Only these, or a program file, install it: an agent that asks for help on a command that
 // does not exist must get an error, not a 200 MB download. Once the toolchain is there, every command giz.ai does not
@@ -66,79 +64,29 @@ export function toolchainVersion() {
   return `${file} fails: ${(ran.stderr || ran.error?.message || `exit ${ran.status}`).trim()}`
 }
 
-function ed25519KeyFromRaw(hexKey) {
-  const raw = Buffer.from(hexKey.trim(), 'hex')
-  if (raw.length !== 32) return undefined
-  // RFC 8410 SPKI prefix for Ed25519 public key (12 bytes) + 32-byte raw public key.
-  const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex')
-  return createPublicKey({ key: Buffer.concat([spkiPrefix, raw]), format: 'der', type: 'spki' })
-}
-
-async function verifyDownloadedInstaller(scriptPath, scriptBytes, response) {
-  if (!response.url.startsWith('https://')) {
-    throw new Error(`refusing installer downloaded over non-HTTPS URL: ${response.url}`)
-  }
-  const actualSha = createHash('sha256').update(scriptBytes).digest('hex')
-  let expectedSha = (response.headers.get('x-giz-sha256') || '').trim().toLowerCase()
-  if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
-    const sumResp = await fetch(`${SITE}/${scriptPath}.sha256`, { signal: AbortSignal.timeout(30_000) })
-    if (!sumResp.ok || !sumResp.url.startsWith('https://')) {
-      throw new Error(`cannot verify install script checksum: HTTP ${sumResp.status} from ${SITE}/${scriptPath}.sha256`)
-    }
-    expectedSha = (await sumResp.text()).trim().split(/\s+/)[0].toLowerCase()
-  }
-  if (!/^[0-9a-f]{64}$/.test(expectedSha) || actualSha !== expectedSha) {
-    throw new Error(`install script SHA-256 verification failed (expected ${expectedSha || 'valid digest'}, got ${actualSha})`)
-  }
-  const trustedKeys = (process.env.GIZLANG_TRUSTED_KEYS || '').split(',').map((k) => k.trim()).filter(Boolean)
-  if (trustedKeys.length > 0) {
-    const sigResp = await fetch(`${SITE}/${scriptPath}.sig`, { signal: AbortSignal.timeout(30_000) })
-    if (!sigResp.ok || !sigResp.url.startsWith('https://')) {
-      throw new Error(`cannot download install script signature: HTTP ${sigResp.status} from ${SITE}/${scriptPath}.sig`)
-    }
-    const rawSig = Buffer.from(await sigResp.arrayBuffer())
-    const sig = rawSig.length === 64 ? rawSig : Buffer.from(rawSig.toString('utf8').trim(), 'hex')
-    if (sig.length !== 64) throw new Error('install script Ed25519 signature has invalid length')
-    const verified = trustedKeys.some((hex) => {
-      const key = ed25519KeyFromRaw(hex)
-      return key ? cryptoVerify(null, scriptBytes, key, sig) : false
-    })
-    if (!verified) throw new Error('install script Ed25519 signature did not verify under GIZLANG_TRUSTED_KEYS')
-  }
-}
-
 async function install(root) {
-  const scriptPath = windows ? 'install.ps1' : 'install'
-  const response = await fetch(`${SITE}/${scriptPath}`, { signal: AbortSignal.timeout(30_000) })
+  const response = await fetch(`${SITE}/${windows ? 'install.ps1' : 'install'}`)
   if (!response.ok) throw new Error(`cannot download the install script: HTTP ${response.status} from ${SITE}`)
-  const scriptBytes = Buffer.from(await response.arrayBuffer())
-  await verifyDownloadedInstaller(scriptPath, scriptBytes, response)
-  const script = scriptBytes.toString('utf8')
+  const script = await response.text()
   // The script's progress goes to stderr: stdout stays the command's own. PATH is this package's: the script changes none.
   // NO_NEXT: the command the person typed runs next, so the script names no other.
   const env = { ...process.env, GIZ_INSTALL: root, NO_MODIFY_PATH: '1', NO_NEXT: '1' }
-  let ok = false
   if (!windows) {
     const ran = spawnSync('sh', ['-s', '--', '--no-modify-path'], { input: script, stdio: ['pipe', process.stderr, 'inherit'], env })
     if (ran.error) throw new Error(`cannot run the install script: ${ran.error.message}`)
-    ok = ran.status === 0
-  } else {
-    // PowerShell runs a file whole; from stdin it runs line by line and breaks the script's blocks.
-    const folder = mkdtempSync(path.join(os.tmpdir(), 'giz-install-'))
-    try {
-      const file = path.join(folder, 'install.ps1')
-      writeFileSync(file, script)
-      const ran = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { stdio: ['ignore', process.stderr, 'inherit'], env })
-      if (ran.error) throw new Error(`cannot run the install script: ${ran.error.message}`)
-      ok = ran.status === 0
-    } finally {
-      rmSync(folder, { recursive: true, force: true })
-    }
+    return ran.status === 0
   }
-  if (ok && existsSync(root)) {
-    try { writeFileSync(path.join(root, INSTALL_SENTINEL), 'gizlang-toolchain\n') } catch {}
+  // PowerShell runs a file whole; from stdin it runs line by line and breaks the script's blocks.
+  const folder = mkdtempSync(path.join(os.tmpdir(), 'giz-install-'))
+  try {
+    const file = path.join(folder, 'install.ps1')
+    writeFileSync(file, script)
+    const ran = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { stdio: ['ignore', process.stderr, 'inherit'], env })
+    if (ran.error) throw new Error(`cannot run the install script: ${ran.error.message}`)
+    return ran.status === 0
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
   }
-  return ok
 }
 
 /** Runs PROGRAM (gizlang or gizdb) of the toolchain with ARGS, installing the toolchain first when it is missing.

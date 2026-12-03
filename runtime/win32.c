@@ -260,29 +260,18 @@ ssize_t readlinkat(int directory, const char *name, char *out, size_t size) {
     BOOL read = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, CAPACITY, &got, NULL);
     DWORD error = GetLastError(); CloseHandle(file);
     if (!read) { free(data); return failed(error); }
-    if (got < offsetof(LinkData, Flags)) { free(data); errno = EINVAL; return -1; }
     LinkData *link = (LinkData *)data;
-    ULONG tag = link->ReparseTag;
-    ULONG flags = 0;
     const char *names;
-    if (tag == IO_REPARSE_TAG_SYMLINK) {
-        if (got < sizeof(LinkData)) { free(data); errno = EINVAL; return -1; }
-        flags = link->Flags;
-        names = data + sizeof(LinkData);
-    } else if (tag == IO_REPARSE_TAG_MOUNT_POINT) {
-        names = data + offsetof(LinkData, Flags);
-    } else { free(data); errno = EINVAL; return -1; }
+    if (link->ReparseTag == IO_REPARSE_TAG_SYMLINK) names = data + sizeof(LinkData);
+    else if (link->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) names = data + offsetof(LinkData, Flags);
+    else { free(data); errno = EINVAL; return -1; }
     USHORT offset = link->PrintNameLength ? link->PrintNameOffset : link->SubstituteNameOffset;
     USHORT length = link->PrintNameLength ? link->PrintNameLength : link->SubstituteNameLength;
-    size_t header_bytes = (size_t)(names - data);
-    if ((size_t)offset > (size_t)got - header_bytes || (size_t)length > (size_t)got - header_bytes - (size_t)offset || (length & 1)) {
-        free(data); errno = EINVAL; return -1;
-    }
     const wchar_t *target = (const wchar_t *)(names + offset);
     int n = WideCharToMultiByte(CP_UTF8, 0, target, length / (int)sizeof(wchar_t), out, (int)size, NULL, NULL);
     free(data);
     if (n <= 0) { errno = ENAMETOOLONG; return -1; }
-    if (tag == IO_REPARSE_TAG_SYMLINK && (flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
+    if (link->ReparseTag == IO_REPARSE_TAG_SYMLINK && (link->Flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
     return n;
 }
 /* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change, so it returns
@@ -620,29 +609,22 @@ enum { LINUX_PROT_WRITE = 2, LINUX_PROT_EXEC = 4, LINUX_MAP_FIXED = 0x10, LINUX_
        LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_FIXED_NOREPLACE = 0x100000, LINUX_MADV_DONTNEED = 4, LAZY_RANGES = 64,
        LAZY_COMMIT = 1 << 16 };
 static struct { uintptr_t low, high; } lazy[LAZY_RANGES];
-static LONG lazy_count;
-static int lazy_installed;
+static volatile LONG lazy_count;
 static SRWLOCK lazy_lock = SRWLOCK_INIT;
 static LONG CALLBACK lazy_fault(EXCEPTION_POINTERS *info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t at = (uintptr_t)info->ExceptionRecord->ExceptionInformation[1];
-    uintptr_t from = 0, to = 0;
-    int found = 0;
-    AcquireSRWLockShared(&lazy_lock);
-    for (LONG i = 0; i < lazy_count; i++) {
+    LONG count = lazy_count;
+    for (LONG i = 0; i < count; i++) {
         if (at < lazy[i].low || at >= lazy[i].high) continue;
-        from = at & ~(uintptr_t)(LAZY_COMMIT - 1);
-        to = from + LAZY_COMMIT;
+        uintptr_t from = at & ~(uintptr_t)(LAZY_COMMIT - 1), to = from + LAZY_COMMIT;
         if (from < lazy[i].low) from = lazy[i].low;
         if (to > lazy[i].high) to = lazy[i].high;
-        found = 1;
-        break;
+        return VirtualAlloc((void *)from, to - from, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                               : EXCEPTION_CONTINUE_SEARCH;
     }
-    ReleaseSRWLockShared(&lazy_lock);
-    if (!found) return EXCEPTION_CONTINUE_SEARCH;
-    return VirtualAlloc((void *)from, to - from, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                           : EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t offset) {
     (void)offset;
@@ -655,35 +637,23 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t of
     if (!at) { errno = (fixed && address) ? EEXIST : ENOMEM; return (void *)-1; }
     if (deferred) {
         AcquireSRWLockExclusive(&lazy_lock);
-        LONG slot = -1;
-        for (LONG i = 0; i < lazy_count; i++) {
-            if (lazy[i].low == lazy[i].high) { slot = i; break; }
-        }
-        if (slot < 0) {
-            if (lazy_count == LAZY_RANGES) { ReleaseSRWLockExclusive(&lazy_lock); VirtualFree(at, 0, MEM_RELEASE); errno = ENOMEM; return (void *)-1; }
-            slot = lazy_count++;
-        }
-        if (!lazy_installed) { AddVectoredExceptionHandler(1, lazy_fault); lazy_installed = 1; }
-        lazy[slot].low = (uintptr_t)at; lazy[slot].high = (uintptr_t)at + length;
+        LONG count = lazy_count;
+        if (count == LAZY_RANGES) { ReleaseSRWLockExclusive(&lazy_lock); VirtualFree(at, 0, MEM_RELEASE); errno = ENOMEM; return (void *)-1; }
+        if (count == 0) AddVectoredExceptionHandler(1, lazy_fault);
+        lazy[count].low = (uintptr_t)at; lazy[count].high = (uintptr_t)at + length;
+        InterlockedExchange(&lazy_count, count + 1);
         ReleaseSRWLockExclusive(&lazy_lock);
     }
     return at;
 }
-/* munmap of a Gizlang declaration (runtime/memory.giz): the C shim, and a deferred range in it stops committing pages. */
+/* munmap of a Gizlang declaration (runtime/memory.giz): the C shim, and a deferred range in it stops committing pages.
+ * Its entry is emptied in place, not removed: lazy_fault reads the table without the lock. */
 int munmap(void *address, size_t length) {
     uintptr_t low = (uintptr_t)address, high = low + length;
     AcquireSRWLockExclusive(&lazy_lock);
     for (LONG i = 0; i < lazy_count; i++) {
-        if (lazy[i].low == lazy[i].high) continue;
-        if (low <= lazy[i].low && high >= lazy[i].high) {
-            lazy[i].low = 0; lazy[i].high = 0;
-        } else if (low <= lazy[i].low && high > lazy[i].low) {
-            lazy[i].low = high;
-        } else if (low < lazy[i].high && high >= lazy[i].high) {
-            lazy[i].high = low;
-        }
+        if (lazy[i].low >= low && lazy[i].low < high) lazy[i].high = lazy[i].low;
     }
-    while (lazy_count > 0 && lazy[lazy_count - 1].low == lazy[lazy_count - 1].high) lazy_count--;
     ReleaseSRWLockExclusive(&lazy_lock);
     return gizlang_win32_munmap(address, length);
 }
@@ -695,16 +665,10 @@ int madvise(void *address, size_t length, int advice) {
     if (!VirtualQuery(address, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
     if (advice != LINUX_MADV_DONTNEED) return 0;
     uintptr_t at = (uintptr_t)address;
-    int in_lazy = 0;
-    AcquireSRWLockShared(&lazy_lock);
     for (LONG i = 0; i < lazy_count; i++) {
-        if (at >= lazy[i].low && at < lazy[i].high) { in_lazy = 1; break; }
+        if (at >= lazy[i].low && at < lazy[i].high) return VirtualFree(address, length, MEM_DECOMMIT) ? 0 : (errno = EINVAL, -1);
     }
-    ReleaseSRWLockShared(&lazy_lock);
-    if (in_lazy) return VirtualFree(address, length, MEM_DECOMMIT) ? 0 : (errno = EINVAL, -1);
-    DWORD protect = (region.State == MEM_COMMIT && region.Protect && !(region.Protect & PAGE_GUARD))
-        ? region.Protect : (region.AllocationProtect ? region.AllocationProtect : PAGE_READWRITE);
-    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, protect)) { errno = EINVAL; return -1; }
+    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, PAGE_READWRITE)) { errno = EINVAL; return -1; }
     return 0;
 }
 int *__errno_location(void) { return _errno(); }
@@ -735,8 +699,7 @@ void *localtime_r(const time_t *time, void *out) {
 #undef open
 int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode);
 int open(const char *path, int flags, ...) {
-    int mode = 0;
-    if (flags & (0x40 | O_CREAT)) { va_list rest; va_start(rest, flags); mode = va_arg(rest, int); va_end(rest); }
+    va_list rest; va_start(rest, flags); int mode = va_arg(rest, int); va_end(rest);
     return giz_posix_open(path, flags, mode);
 }
 int poll(struct pollfd *fds, unsigned long count, int timeout) {

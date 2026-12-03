@@ -4,7 +4,7 @@
 
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
-import { GROUPS, INSTALL_SENTINEL, installedProgram, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
+import { GROUPS, installedProgram, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -24,7 +24,7 @@ const CLIENT_ID = 'giz-cli'
 const SCOPES = ['giz.read', 'giz.inference', 'giz.write', 'giz.execute', 'giz.destructive', 'openid', 'email', 'offline_access']
 // Named at sign-in: giz.ai exchanges a refresh token only for a resource the sign-in named (signin.giz gizstackToken).
 const GIZSTACK_RESOURCE = 'https://gizstack.com'
-const BOOLEAN_OPTIONS = new Set(['help', 'json', 'no-open', 'version', 'device', 'yes', 'credentials'])
+const BOOLEAN_OPTIONS = new Set(['help', 'json', 'no-open', 'version', 'device'])
 const configPath = path.resolve(process.env.GIZ_CONFIG ||
   path.join(os.homedir(), '.config', 'giz', 'credentials.json'))
 
@@ -95,33 +95,15 @@ async function updateConfig(update) {
   }
 }
 
-function assertSecureOAuthUrl(raw, label) {
-  let parsed
-  try { parsed = new URL(raw) } catch {
-    throw new CliError(`Invalid OAuth ${label} URL.`, 'Use an https:// URL.')
-  }
-  const host = parsed.hostname.toLowerCase()
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
-    throw new CliError(`OAuth ${label} must use https:// (got ${parsed.protocol}).`, 'Use an https:// --base-url.')
-  }
-  return parsed
-}
-
 async function discovery(baseUrl) {
-  const discoveryUrl = assertSecureOAuthUrl(new URL('/.well-known/oauth-authorization-server', baseUrl).href, 'discovery endpoint')
-  const response = await fetch(discoveryUrl, { signal: AbortSignal.timeout(30_000) })
+  const response = await fetch(new URL('/.well-known/oauth-authorization-server', baseUrl), { signal: AbortSignal.timeout(30_000) })
   if (!response.ok) {
     throw new CliError(
       `OAuth discovery failed: HTTP ${response.status}.`,
-      `Check ${discoveryUrl}.`
+      `Check ${new URL('/.well-known/oauth-authorization-server', baseUrl)}.`
     )
   }
-  const metadata = await response.json()
-  for (const field of ['authorization_endpoint', 'token_endpoint', 'device_authorization_endpoint', 'revocation_endpoint']) {
-    if (metadata?.[field]) assertSecureOAuthUrl(metadata[field], field)
-  }
-  return metadata
+  return await response.json()
 }
 
 async function exchangeToken(baseUrl, metadata, grant, config = {}) {
@@ -920,16 +902,7 @@ async function runCommand(baseUrl, positionals, options) {
 
   if (command === 'skill' && subcommand === 'install') {
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills')
-    if (options.yes !== true) {
-      if (!process.stdin.isTTY) {
-        throw new CliError('Installing skills via npx requires confirmation.', 'Run: giz skill install --yes')
-      }
-      const ask = createInterface({ input: process.stdin, output: process.stderr })
-      const answer = await ask.question(`Run 'npx skills add ${root}' to install Giz skills? [y/N] `)
-      ask.close()
-      if (!/^y(es)?$/i.test(answer.trim())) return { kind: 'message', value: 'Skill installation cancelled.' }
-    }
-    runExternal('npx', ['skills', 'add', root, '--skill', '*', '--agent', 'universal', '--copy', '-y'], 'Install Node.js 20 or newer first.', true)
+    runExternal('npx', ['--yes', 'skills', 'add', root, '--skill', '*', '--agent', 'universal', '--copy', '-y'], 'Install Node.js 20 or newer first.')
     return { kind: 'message', value: 'Giz Skill installed for available AI agents.' }
   }
 
@@ -1153,18 +1126,14 @@ function gizlangCommands() {
     group.commands.map((command) => `    ${command.name.padEnd(13)} ${command.summary}`).join('\n')).join('\n')
 }
 
-// Removes the toolchain's folder and nothing else: requires the dedicated .giz-install sentinel beside bin/gizlang.
+// Removes the toolchain's folder and nothing else: a folder without the toolchain's program is refused.
 async function uninstall(options) {
-  const root = path.resolve(toolchainRoot())
+  const root = toolchainRoot()
   const after = `\nTo remove @gizai/cli itself, run: ${installSource().remove ?? 'npm uninstall -g @gizai/cli'}`
   const removed = []
   if (existsSync(root)) {
-    const home = path.resolve(os.homedir())
-    if (root === path.parse(root).root || root === home) {
-      throw new CliError(`Refusing to remove ${root}: not a dedicated Gizlang install folder.`)
-    }
-    if (!existsSync(path.join(root, INSTALL_SENTINEL)) || !existsSync(installedProgram('gizlang'))) {
-      throw new CliError(`${root} does not contain a Gizlang toolchain sentinel (${INSTALL_SENTINEL}) and bin/gizlang; nothing was removed.`)
+    if (!existsSync(installedProgram('gizlang'))) {
+      throw new CliError(`${root} does not hold the Gizlang toolchain (no bin/gizlang); nothing was removed.`)
     }
     if (options.yes !== true) {
       if (!process.stdin.isTTY) throw new CliError(`Removing ${root} needs a confirmation.`, 'Run: giz uninstall --yes')

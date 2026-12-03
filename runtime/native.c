@@ -52,9 +52,9 @@ static void native_failed(const char *what) {
 }
 void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
     size_t length = strlen(native_failure);
-    void *data = length ? gizlang_buffer_allocate(ctx, (uint64_t)length) : NULL;
+    void *data = gizlang_buffer_allocate(ctx, (uint64_t)length);
     if (!data && length) { *status = GIZLANG_FAULT_MEMORY; *out = (Gizlang_OwnedSlice){0, 0}; return; }
-    if (length) memcpy(data, native_failure, length);
+    memcpy(data, native_failure, length);
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
 /* Opens the library NAME: a bare file name first beside the program, where a program ships the libraries it loads
@@ -411,57 +411,38 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
 enum { CALLBACKS = 64 };
 typedef struct Record { struct Record *next; int64_t tag, size; unsigned char data[]; } Record;
 typedef struct { _Atomic(Record *) head; } Records;
-typedef struct { int used, active; W target, first; int64_t size, result, tag; Records *records; } Callback;
+typedef struct { _Atomic int used; W target, first; int64_t size, result, tag; Records *records; } Callback;
 static Callback callbacks[CALLBACKS];
-static pthread_mutex_t callbacks_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t callbacks_cond = PTHREAD_COND_INITIALIZER;
-static _Thread_local int callback_current_slot = -1;
 static W callback_run(int slot, W a0, W a1, W a2, W a3) {
-    pthread_mutex_lock(&callbacks_lock);
     Callback *c = &callbacks[slot];
-    if (c->used != 1) { pthread_mutex_unlock(&callbacks_lock); return 0; }
-    Callback snap = *c;
-    c->active++;
-    pthread_mutex_unlock(&callbacks_lock);
-    int prev_slot = callback_current_slot;
-    callback_current_slot = slot;
-    W ret = 0;
-    if (snap.size == -32) {
+    if (c->size == -32) {
         W words[4] = {a0, a1, a2, a3};
-        if (snap.records) {
+        if (c->records) {
             Record *r = malloc(sizeof(Record) + 32);
             if (r) {
-                r->tag = snap.tag; r->size = 32; memcpy(r->data, words, 32);
-                r->next = atomic_load(&snap.records->head);
-                while (!atomic_compare_exchange_weak(&snap.records->head, &r->next, r)) {}
+                r->tag = c->tag; r->size = 32; memcpy(r->data, words, 32);
+                r->next = atomic_load(&c->records->head);
+                while (!atomic_compare_exchange_weak(&c->records->head, &r->next, r)) {}
             }
         }
-        if (a1 == snap.first || !snap.target) ret = (W)snap.result;
-        else ret = ((W (*)(W, W, W, W))(uintptr_t)snap.target)(a0, a1, a2, a3);
-    } else {
-        void *arg = (void *)(uintptr_t)a1;
-        int answer = (int)snap.result;
-        if (snap.target) answer = ((int (*)(W, W))(uintptr_t)snap.target)(snap.first, (W)(uintptr_t)arg) == 0 ? (int)snap.result : 0;
-        if (snap.size != 0 && snap.records) {
-            /* -8 records the integer-class callback argument itself, including zero. */
-            int64_t size = snap.size == -8 ? 8 : arg && snap.size > 0 ? snap.size : 0;
-            Record *r = malloc(sizeof(Record) + (size_t)size);
-            if (!r) answer = 0;
-            else {
-                r->tag = snap.tag; r->size = size;
-                if (snap.size == -8) { W word = (W)(uintptr_t)arg; memcpy(r->data, &word, 8); }
-                else if (size) memcpy(r->data, arg, (size_t)size);
-                r->next = atomic_load(&snap.records->head);
-                while (!atomic_compare_exchange_weak(&snap.records->head, &r->next, r)) {}
-            }
-        }
-        ret = (W)(unsigned)answer;
+        if (a1 == c->first || !c->target) return (W)c->result;
+        return ((W (*)(W, W, W, W))(uintptr_t)c->target)(a0, a1, a2, a3);
     }
-    callback_current_slot = prev_slot;
-    pthread_mutex_lock(&callbacks_lock);
-    if (--c->active == 0 && c->used == 2) pthread_cond_broadcast(&callbacks_cond);
-    pthread_mutex_unlock(&callbacks_lock);
-    return ret;
+    void *arg = (void *)(uintptr_t)a1;
+    int answer = (int)c->result;
+    if (c->target) answer = ((int (*)(W, W))(uintptr_t)c->target)(c->first, (W)(uintptr_t)arg) == 0 ? (int)c->result : 0;
+    if (c->size != 0 && c->records) {
+        /* -8 records the integer-class callback argument itself, including zero. */
+        int64_t size = c->size == -8 ? 8 : arg && c->size > 0 ? c->size : 0;
+        Record *r = malloc(sizeof(Record) + (size_t)size);
+        if (!r) return 0;
+        r->tag = c->tag; r->size = size;
+        if (c->size == -8) { W word = (W)(uintptr_t)arg; memcpy(r->data, &word, 8); }
+        else if (size) memcpy(r->data, arg, (size_t)size);
+        r->next = atomic_load(&c->records->head);
+        while (!atomic_compare_exchange_weak(&c->records->head, &r->next, r)) {}
+    }
+    return (W)(unsigned)answer;
 }
 #define SLOT(i) static W callback_##i(W a0, W a1, W a2, W a3) { return callback_run(i, a0, a1, a2, a3); }
 SLOT(0) SLOT(1) SLOT(2) SLOT(3) SLOT(4) SLOT(5) SLOT(6) SLOT(7)
@@ -484,34 +465,24 @@ static W (*const slots[CALLBACKS])(W, W, W, W) = {
 /* A free slot set up as above: its function's address, or 0 when all are taken. */
 int64_t gizlang_native_callback(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t first, int64_t size, int64_t result, int64_t tag, int64_t records) {
     (void)status; (void)ctx;
-    pthread_mutex_lock(&callbacks_lock);
     for (int i = 0; i < CALLBACKS; i++) {
-        if (callbacks[i].used != 0 || callbacks[i].active != 0) continue;
+        int free = 0;
+        if (!atomic_compare_exchange_strong(&callbacks[i].used, &free, 1)) continue;
         Callback *c = &callbacks[i];
         c->target = (W)target; c->first = (W)first; c->size = size; c->result = result; c->tag = tag;
         c->records = (Records *)(uintptr_t)records;
-        c->used = 1;
-        pthread_mutex_unlock(&callbacks_lock);
         return (int64_t)(uintptr_t)slots[i];
     }
-    pthread_mutex_unlock(&callbacks_lock);
     return 0;
 }
 /* Frees the slot of the function at ADDRESS. */
 int64_t gizlang_native_uncallback(int32_t *status, Gizlang_Context *ctx, int64_t address) {
     (void)status; (void)ctx;
-    pthread_mutex_lock(&callbacks_lock);
     for (int i = 0; i < CALLBACKS; i++) {
         if ((int64_t)(uintptr_t)slots[i] != address) continue;
-        callbacks[i].used = 2;
-        if (callback_current_slot != i) {
-            while (callbacks[i].active > 0) pthread_cond_wait(&callbacks_cond, &callbacks_lock);
-        }
         callbacks[i].target = 0; callbacks[i].records = NULL;
-        callbacks[i].used = 0;
-        break;
+        atomic_store(&callbacks[i].used, 0);
     }
-    pthread_mutex_unlock(&callbacks_lock);
     return 0;
 }
 /* A new, empty list of records; gizlang_native_unrecord frees it and what it holds. */
@@ -540,11 +511,7 @@ void gizlang_native_recorded(int32_t *status, Gizlang_Context *ctx, int64_t reco
     int64_t at = 0;
     while (list) {
         Record *next = list->next;
-        if (data) {
-            memcpy(data + at, &list->tag, 8);
-            memcpy(data + at + 8, &list->size, 8);
-            if (list->size > 0) memcpy(data + at + 16, list->data, (size_t)list->size);
-        }
+        if (data) { memcpy(data + at, &list->tag, 8); memcpy(data + at + 8, &list->size, 8); memcpy(data + at + 16, list->data, (size_t)list->size); }
         at += 16 + list->size;
         free(list); list = next;
     }

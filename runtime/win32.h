@@ -66,16 +66,10 @@ static inline int munmap(void *address, size_t length) {
     while (at < end) {
         MEMORY_BASIC_INFORMATION region;
         if (!VirtualQuery(at, &region, sizeof(region)) || region.State == MEM_FREE) { errno = EINVAL; return -1; }
-        char *base = (char *)region.AllocationBase, *next = base;
+        char *base = (char *)region.AllocationBase, *next = at;
         while (VirtualQuery(next, &region, sizeof(region)) && region.AllocationBase == base) next = (char *)region.BaseAddress + region.RegionSize;
-        if (at == base && next <= end) {
-            if (!VirtualFree(base, 0, MEM_RELEASE)) { errno = EINVAL; return -1; }
-            at = next;
-        } else {
-            char *part_end = end < next ? end : next;
-            if (!VirtualFree(at, (size_t)(part_end - at), MEM_DECOMMIT)) { errno = EINVAL; return -1; }
-            at = part_end;
-        }
+        if (!VirtualFree(base, 0, MEM_RELEASE)) { errno = EINVAL; return -1; }
+        at = next;
     }
     return 0;
 }
@@ -87,15 +81,9 @@ static inline int mprotect(void *address, size_t length, int prot) {
 /* MADV_DONTNEED decommits and commits again: the pages return to the system and read as zero after, as on Linux.
  * MADV_FREE is MEM_RESET: the system may drop the contents instead of writing them out, as on Linux. */
 static inline int madvise(void *address, size_t length, int advice) {
-    MEMORY_BASIC_INFORMATION region;
-    DWORD protect = PAGE_READWRITE;
-    if (VirtualQuery(address, &region, sizeof(region))) {
-        if (region.State == MEM_COMMIT && region.Protect && !(region.Protect & PAGE_GUARD)) protect = region.Protect;
-        else if (region.AllocationProtect) protect = region.AllocationProtect;
-    }
-    if (advice == MADV_FREE) return VirtualAlloc(address, length, MEM_RESET, protect) ? 0 : (errno = EINVAL, -1);
+    if (advice == MADV_FREE) return VirtualAlloc(address, length, MEM_RESET, PAGE_READWRITE) ? 0 : (errno = EINVAL, -1);
     if (advice != MADV_DONTNEED) return 0;
-    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, protect)) { errno = EINVAL; return -1; }
+    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, PAGE_READWRITE)) { errno = EINVAL; return -1; }
     return 0;
 }
 
