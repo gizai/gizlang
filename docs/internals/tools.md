@@ -295,7 +295,9 @@ function of the record's name (`trb(at)`) views it at an address; `load32(t + TR
 value wider than its field, so the mask keeps the old truncation; a literal that fits takes none). A constant that
 something else reads stays beside the record. The pass reads every file given before it rewrites one: a record that another
 file reads (by `import {TRB_STATUS}` or `Ns.TRB_STATUS`) is exported with its function, that file's accesses go
-through it, and the exported constant stays. A group keeps its text when its fields overlap, when a constant is
+through it, and the exported constant stays. A constant that stays takes its field's offset as its value
+(`export const TRB_STATUS = offsetOf<Trb>("status");`), so the record owns the number; the pass does the same for a
+constant that stands in the block after a record written before and repeats a field's offset. A group keeps its text when its fields overlap, when a constant is
 accessed at two widths, or when the record's name is taken or unknown, and the pass prints each such group with its
 reason (`kernel/cow.giz: cow.J_NEXT and 22 more stay: ...`). A person names such a group by its file and first
 constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. A constant that is not a
