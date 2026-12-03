@@ -50,7 +50,9 @@ The [compiler contract](../internals/compiler.md#freestanding-and-kernel-images)
 is the source for reset requests, linker symbols and PSCI startup.
 
 `gizlang/linux` owns Linux LP64 wire identities, syscall-number decoding and
-record packing for x86-64, AArch64 and RV64. A kernel decodes a native number to
+record packing for x86-64, AArch64 and RV64; it stays portable. Native code reads
+the Linux structs (`timespec`, `iovec`, `msghdr`, `statx`, ...) through the
+`@Packed` records of `gizlang/linux/abi`. A kernel decodes a native number to
 a named operation before applying shared syscall policy. Seccomp still receives
 the original number and audit architecture; a restarted call keeps its original
 number. These ABI facts do not provide an MMU, signal frame, scheduler or driver
