@@ -139,6 +139,16 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
   `Color[6]` is the name of the member with that value, or `""` when no member has it.
 - A union of literals (`"a" | "b"`, `1 | 2`, `true | false`), which may start with `|`, is the type of its literals.
   Literals of two types in one union are `E_TYPE`.
+- A place written with a union of string literals (a field, a parameter, a local, a constant, a function's result),
+  directly or by the name of an alias of one, holds only those literals. A write to it is `E_TYPE` when the value is a
+  text the code does not say is one of them: a literal the union does not have; a read of a place written `string`, or
+  with a union that has another literal; a template or a `+`; a local that is never written again and holds such a
+  value; `c ? x : y` with such a value. A function that tests the text and returns the literal it found
+  (`if (text === "vm") { return "vm"; }`) turns a `string` into one. A value that comes through a generic function
+  (`option.valueOr("a")`) and `x as T` are not checked. A place of a union reads as a `string`.
+- `x === "c"` and `x !== "c"`, where x reads such a place and the union has no "c", are `E_TYPE`.
+- The derived readers (`Json.decodeValue`, `Wire.decode`) of a record refuse a text that is none of the literals of the
+  field's union. A union inside a type argument (`Vec<"a" | "b">`) is a `string` without these checks.
 - `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are gizlang/core's `Tuple2` to `Tuple6`, records of
   `first`, `second`, ... `sixth`. `[a, b]` where a tuple is expected makes one; `t[i]` with a literal `i` reads item i;
   `const [a, , c] = e;` (or `let`) binds the items of a tuple or the cells of a Vec, a hole skipping one.
