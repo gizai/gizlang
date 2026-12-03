@@ -43,6 +43,7 @@ shape. Thus you do not need to add a new test to a list.
 A case folder, a suite folder or a folder of test files that needs something that not every host has contains a `needs` file: one capability
 a line, for example `node` (it starts Node: a foreign module, `giz wasm`, the edge host),
 `gdb` (the debugger on the PATH), `jit` (the LLVM shared library the live JIT loads),
+`fuse` (the mount helper `fusermount3` mounts for the slot user and sends the device back; a container whose host confines the helper lacks it),
 `xtensa` (Espressif's clang at `~/opt/gizos-emulators/xtensa/esp-clang`, or `GIZLANG_XTENSA_CLANG`),
 `cuda` (an NVIDIA GPU; a host runs one cuda job at a time) or a system: `linux`, `macos` or `windows`. A system is
 needed when the subject is that system's (/proc, FUSE, glibc, ELF tools, the fleet launcher) or its test uses that
