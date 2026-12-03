@@ -21,7 +21,9 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/resource.h>
-#include <ucontext.h>
+#if defined(__riscv)
+#include <ucontext.h> /* the one Linux machine whose saved registers are read by name (gizlang_ucontext_regs) */
+#endif
 #endif
 #if defined(__APPLE__)
 #include <sys/resource.h>
