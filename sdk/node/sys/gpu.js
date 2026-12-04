@@ -4,213 +4,43 @@
 // Node leaf of the GPU sys module (sdk/sys/gpu.giz). Not on node: EGL and OpenGL ES are C libraries, and node:* has
 // no equivalent.
 
-export function eglGetPlatformDisplay() { throw new Error("not on node: eglGetPlatformDisplay"); }
-export function eglGetDisplay() { throw new Error("not on node: eglGetDisplay"); }
-export function eglInitialize() { throw new Error("not on node: eglInitialize"); }
-export function eglTerminate() { throw new Error("not on node: eglTerminate"); }
-export function eglBindAPI() { throw new Error("not on node: eglBindAPI"); }
-export function eglChooseConfig() { throw new Error("not on node: eglChooseConfig"); }
-export function eglCreateContext() { throw new Error("not on node: eglCreateContext"); }
-export function eglDestroyContext() { throw new Error("not on node: eglDestroyContext"); }
-export function eglMakeCurrent() { throw new Error("not on node: eglMakeCurrent"); }
-export function eglGetError() { throw new Error("not on node: eglGetError"); }
-export function eglGetProcAddress() { throw new Error("not on node: eglGetProcAddress"); }
-export function eglCreateImage() { throw new Error("not on node: eglCreateImage"); }
-export function eglDestroyImage() { throw new Error("not on node: eglDestroyImage"); }
-export function glActiveTexture() { throw new Error("not on node: glActiveTexture"); }
-export function glAttachShader() { throw new Error("not on node: glAttachShader"); }
-export function glBindAttribLocation() { throw new Error("not on node: glBindAttribLocation"); }
-export function glBindBuffer() { throw new Error("not on node: glBindBuffer"); }
-export function glBindFramebuffer() { throw new Error("not on node: glBindFramebuffer"); }
-export function glBindRenderbuffer() { throw new Error("not on node: glBindRenderbuffer"); }
-export function glBindTexture() { throw new Error("not on node: glBindTexture"); }
-export function glBlendColor() { throw new Error("not on node: glBlendColor"); }
-export function glBlendEquation() { throw new Error("not on node: glBlendEquation"); }
-export function glBlendEquationSeparate() { throw new Error("not on node: glBlendEquationSeparate"); }
-export function glBlendFunc() { throw new Error("not on node: glBlendFunc"); }
-export function glBlendFuncSeparate() { throw new Error("not on node: glBlendFuncSeparate"); }
-export function glBufferData() { throw new Error("not on node: glBufferData"); }
-export function glBufferSubData() { throw new Error("not on node: glBufferSubData"); }
-export function glCheckFramebufferStatus() { throw new Error("not on node: glCheckFramebufferStatus"); }
-export function glClear() { throw new Error("not on node: glClear"); }
-export function glClearColor() { throw new Error("not on node: glClearColor"); }
-export function glClearDepthf() { throw new Error("not on node: glClearDepthf"); }
-export function glClearStencil() { throw new Error("not on node: glClearStencil"); }
-export function glColorMask() { throw new Error("not on node: glColorMask"); }
-export function glCompileShader() { throw new Error("not on node: glCompileShader"); }
-export function glCompressedTexImage2D() { throw new Error("not on node: glCompressedTexImage2D"); }
-export function glCompressedTexSubImage2D() { throw new Error("not on node: glCompressedTexSubImage2D"); }
-export function glCopyTexImage2D() { throw new Error("not on node: glCopyTexImage2D"); }
-export function glCopyTexSubImage2D() { throw new Error("not on node: glCopyTexSubImage2D"); }
-export function glCreateProgram() { throw new Error("not on node: glCreateProgram"); }
-export function glCreateShader() { throw new Error("not on node: glCreateShader"); }
-export function glCullFace() { throw new Error("not on node: glCullFace"); }
-export function glDeleteBuffers() { throw new Error("not on node: glDeleteBuffers"); }
-export function glDeleteFramebuffers() { throw new Error("not on node: glDeleteFramebuffers"); }
-export function glDeleteProgram() { throw new Error("not on node: glDeleteProgram"); }
-export function glDeleteRenderbuffers() { throw new Error("not on node: glDeleteRenderbuffers"); }
-export function glDeleteShader() { throw new Error("not on node: glDeleteShader"); }
-export function glDeleteTextures() { throw new Error("not on node: glDeleteTextures"); }
-export function glDepthFunc() { throw new Error("not on node: glDepthFunc"); }
-export function glDepthMask() { throw new Error("not on node: glDepthMask"); }
-export function glDepthRangef() { throw new Error("not on node: glDepthRangef"); }
-export function glDetachShader() { throw new Error("not on node: glDetachShader"); }
-export function glDisable() { throw new Error("not on node: glDisable"); }
-export function glDisableVertexAttribArray() { throw new Error("not on node: glDisableVertexAttribArray"); }
-export function glDrawArrays() { throw new Error("not on node: glDrawArrays"); }
-export function glDrawElements() { throw new Error("not on node: glDrawElements"); }
-export function glEnable() { throw new Error("not on node: glEnable"); }
-export function glEnableVertexAttribArray() { throw new Error("not on node: glEnableVertexAttribArray"); }
-export function glFinish() { throw new Error("not on node: glFinish"); }
-export function glFlush() { throw new Error("not on node: glFlush"); }
-export function glFramebufferRenderbuffer() { throw new Error("not on node: glFramebufferRenderbuffer"); }
-export function glFramebufferTexture2D() { throw new Error("not on node: glFramebufferTexture2D"); }
-export function glFrontFace() { throw new Error("not on node: glFrontFace"); }
-export function glGenBuffers() { throw new Error("not on node: glGenBuffers"); }
-export function glGenerateMipmap() { throw new Error("not on node: glGenerateMipmap"); }
-export function glGenFramebuffers() { throw new Error("not on node: glGenFramebuffers"); }
-export function glGenRenderbuffers() { throw new Error("not on node: glGenRenderbuffers"); }
-export function glGenTextures() { throw new Error("not on node: glGenTextures"); }
-export function glGetActiveAttrib() { throw new Error("not on node: glGetActiveAttrib"); }
-export function glGetActiveUniform() { throw new Error("not on node: glGetActiveUniform"); }
-export function glGetAttribLocation() { throw new Error("not on node: glGetAttribLocation"); }
-export function glGetError() { throw new Error("not on node: glGetError"); }
-export function glGetFloatv() { throw new Error("not on node: glGetFloatv"); }
-export function glGetIntegerv() { throw new Error("not on node: glGetIntegerv"); }
-export function glGetProgramInfoLog() { throw new Error("not on node: glGetProgramInfoLog"); }
-export function glGetProgramiv() { throw new Error("not on node: glGetProgramiv"); }
-export function glGetShaderInfoLog() { throw new Error("not on node: glGetShaderInfoLog"); }
-export function glGetShaderPrecisionFormat() { throw new Error("not on node: glGetShaderPrecisionFormat"); }
-export function glGetShaderiv() { throw new Error("not on node: glGetShaderiv"); }
-export function glGetString() { throw new Error("not on node: glGetString"); }
-export function glGetUniformLocation() { throw new Error("not on node: glGetUniformLocation"); }
-export function glGetUniformfv() { throw new Error("not on node: glGetUniformfv"); }
-export function glGetUniformiv() { throw new Error("not on node: glGetUniformiv"); }
-export function glGetVertexAttribfv() { throw new Error("not on node: glGetVertexAttribfv"); }
-export function glGetVertexAttribiv() { throw new Error("not on node: glGetVertexAttribiv"); }
-export function glGetTexParameteriv() { throw new Error("not on node: glGetTexParameteriv"); }
-export function glGetBufferParameteriv() { throw new Error("not on node: glGetBufferParameteriv"); }
-export function glGetRenderbufferParameteriv() { throw new Error("not on node: glGetRenderbufferParameteriv"); }
-export function glGetFramebufferAttachmentParameteriv() { throw new Error("not on node: glGetFramebufferAttachmentParameteriv"); }
-export function glHint() { throw new Error("not on node: glHint"); }
-export function glIsEnabled() { throw new Error("not on node: glIsEnabled"); }
-export function glLineWidth() { throw new Error("not on node: glLineWidth"); }
-export function glLinkProgram() { throw new Error("not on node: glLinkProgram"); }
-export function glPixelStorei() { throw new Error("not on node: glPixelStorei"); }
-export function glPolygonOffset() { throw new Error("not on node: glPolygonOffset"); }
-export function glReadPixels() { throw new Error("not on node: glReadPixels"); }
-export function glRenderbufferStorage() { throw new Error("not on node: glRenderbufferStorage"); }
-export function glSampleCoverage() { throw new Error("not on node: glSampleCoverage"); }
-export function glScissor() { throw new Error("not on node: glScissor"); }
-export function glShaderSource() { throw new Error("not on node: glShaderSource"); }
-export function glStencilFunc() { throw new Error("not on node: glStencilFunc"); }
-export function glStencilFuncSeparate() { throw new Error("not on node: glStencilFuncSeparate"); }
-export function glStencilMask() { throw new Error("not on node: glStencilMask"); }
-export function glStencilMaskSeparate() { throw new Error("not on node: glStencilMaskSeparate"); }
-export function glStencilOp() { throw new Error("not on node: glStencilOp"); }
-export function glStencilOpSeparate() { throw new Error("not on node: glStencilOpSeparate"); }
-export function glTexImage2D() { throw new Error("not on node: glTexImage2D"); }
-export function glTexParameterf() { throw new Error("not on node: glTexParameterf"); }
-export function glTexParameteri() { throw new Error("not on node: glTexParameteri"); }
-export function glTexSubImage2D() { throw new Error("not on node: glTexSubImage2D"); }
-export function glUniform1f() { throw new Error("not on node: glUniform1f"); }
-export function glUniform2f() { throw new Error("not on node: glUniform2f"); }
-export function glUniform3f() { throw new Error("not on node: glUniform3f"); }
-export function glUniform4f() { throw new Error("not on node: glUniform4f"); }
-export function glUniform1i() { throw new Error("not on node: glUniform1i"); }
-export function glUniform2i() { throw new Error("not on node: glUniform2i"); }
-export function glUniform3i() { throw new Error("not on node: glUniform3i"); }
-export function glUniform4i() { throw new Error("not on node: glUniform4i"); }
-export function glUniform1fv() { throw new Error("not on node: glUniform1fv"); }
-export function glUniform2fv() { throw new Error("not on node: glUniform2fv"); }
-export function glUniform3fv() { throw new Error("not on node: glUniform3fv"); }
-export function glUniform4fv() { throw new Error("not on node: glUniform4fv"); }
-export function glUniform1iv() { throw new Error("not on node: glUniform1iv"); }
-export function glUniform2iv() { throw new Error("not on node: glUniform2iv"); }
-export function glUniform3iv() { throw new Error("not on node: glUniform3iv"); }
-export function glUniform4iv() { throw new Error("not on node: glUniform4iv"); }
-export function glUniformMatrix2fv() { throw new Error("not on node: glUniformMatrix2fv"); }
-export function glUniformMatrix3fv() { throw new Error("not on node: glUniformMatrix3fv"); }
-export function glUniformMatrix4fv() { throw new Error("not on node: glUniformMatrix4fv"); }
-export function glUseProgram() { throw new Error("not on node: glUseProgram"); }
-export function glValidateProgram() { throw new Error("not on node: glValidateProgram"); }
-export function glVertexAttrib1f() { throw new Error("not on node: glVertexAttrib1f"); }
-export function glVertexAttrib2f() { throw new Error("not on node: glVertexAttrib2f"); }
-export function glVertexAttrib3f() { throw new Error("not on node: glVertexAttrib3f"); }
-export function glVertexAttrib4f() { throw new Error("not on node: glVertexAttrib4f"); }
-export function glVertexAttribPointer() { throw new Error("not on node: glVertexAttribPointer"); }
-export function glViewport() { throw new Error("not on node: glViewport"); }
-export function glBindVertexArray() { throw new Error("not on node: glBindVertexArray"); }
-export function glGenVertexArrays() { throw new Error("not on node: glGenVertexArrays"); }
-export function glDeleteVertexArrays() { throw new Error("not on node: glDeleteVertexArrays"); }
-export function glDrawArraysInstanced() { throw new Error("not on node: glDrawArraysInstanced"); }
-export function glDrawElementsInstanced() { throw new Error("not on node: glDrawElementsInstanced"); }
-export function glDrawRangeElements() { throw new Error("not on node: glDrawRangeElements"); }
-export function glVertexAttribDivisor() { throw new Error("not on node: glVertexAttribDivisor"); }
-export function glVertexAttribIPointer() { throw new Error("not on node: glVertexAttribIPointer"); }
-export function glVertexAttribI4i() { throw new Error("not on node: glVertexAttribI4i"); }
-export function glVertexAttribI4ui() { throw new Error("not on node: glVertexAttribI4ui"); }
-export function glDrawBuffers() { throw new Error("not on node: glDrawBuffers"); }
-export function glReadBuffer() { throw new Error("not on node: glReadBuffer"); }
-export function glTexImage3D() { throw new Error("not on node: glTexImage3D"); }
-export function glTexSubImage3D() { throw new Error("not on node: glTexSubImage3D"); }
-export function glCompressedTexImage3D() { throw new Error("not on node: glCompressedTexImage3D"); }
-export function glCopyTexSubImage3D() { throw new Error("not on node: glCopyTexSubImage3D"); }
-export function glTexStorage2D() { throw new Error("not on node: glTexStorage2D"); }
-export function glTexStorage3D() { throw new Error("not on node: glTexStorage3D"); }
-export function glBlitFramebuffer() { throw new Error("not on node: glBlitFramebuffer"); }
-export function glRenderbufferStorageMultisample() { throw new Error("not on node: glRenderbufferStorageMultisample"); }
-export function glFramebufferTextureLayer() { throw new Error("not on node: glFramebufferTextureLayer"); }
-export function glInvalidateFramebuffer() { throw new Error("not on node: glInvalidateFramebuffer"); }
-export function glInvalidateSubFramebuffer() { throw new Error("not on node: glInvalidateSubFramebuffer"); }
-export function glGetUniformBlockIndex() { throw new Error("not on node: glGetUniformBlockIndex"); }
-export function glUniformBlockBinding() { throw new Error("not on node: glUniformBlockBinding"); }
-export function glGetActiveUniformBlockiv() { throw new Error("not on node: glGetActiveUniformBlockiv"); }
-export function glGetActiveUniformBlockName() { throw new Error("not on node: glGetActiveUniformBlockName"); }
-export function glGetActiveUniformsiv() { throw new Error("not on node: glGetActiveUniformsiv"); }
-export function glGetUniformIndices() { throw new Error("not on node: glGetUniformIndices"); }
-export function glBindBufferBase() { throw new Error("not on node: glBindBufferBase"); }
-export function glBindBufferRange() { throw new Error("not on node: glBindBufferRange"); }
-export function glCopyBufferSubData() { throw new Error("not on node: glCopyBufferSubData"); }
-export function glMapBufferRange() { throw new Error("not on node: glMapBufferRange"); }
-export function glUnmapBuffer() { throw new Error("not on node: glUnmapBuffer"); }
-export function glUniform1ui() { throw new Error("not on node: glUniform1ui"); }
-export function glUniform2ui() { throw new Error("not on node: glUniform2ui"); }
-export function glUniform3ui() { throw new Error("not on node: glUniform3ui"); }
-export function glUniform4ui() { throw new Error("not on node: glUniform4ui"); }
-export function glUniform1uiv() { throw new Error("not on node: glUniform1uiv"); }
-export function glUniform2uiv() { throw new Error("not on node: glUniform2uiv"); }
-export function glUniform3uiv() { throw new Error("not on node: glUniform3uiv"); }
-export function glUniform4uiv() { throw new Error("not on node: glUniform4uiv"); }
-export function glUniformMatrix2x3fv() { throw new Error("not on node: glUniformMatrix2x3fv"); }
-export function glUniformMatrix3x2fv() { throw new Error("not on node: glUniformMatrix3x2fv"); }
-export function glUniformMatrix2x4fv() { throw new Error("not on node: glUniformMatrix2x4fv"); }
-export function glUniformMatrix4x2fv() { throw new Error("not on node: glUniformMatrix4x2fv"); }
-export function glUniformMatrix3x4fv() { throw new Error("not on node: glUniformMatrix3x4fv"); }
-export function glUniformMatrix4x3fv() { throw new Error("not on node: glUniformMatrix4x3fv"); }
-export function glClearBufferfv() { throw new Error("not on node: glClearBufferfv"); }
-export function glClearBufferiv() { throw new Error("not on node: glClearBufferiv"); }
-export function glClearBufferuiv() { throw new Error("not on node: glClearBufferuiv"); }
-export function glClearBufferfi() { throw new Error("not on node: glClearBufferfi"); }
-export function glGetFragDataLocation() { throw new Error("not on node: glGetFragDataLocation"); }
-export function glGenSamplers() { throw new Error("not on node: glGenSamplers"); }
-export function glDeleteSamplers() { throw new Error("not on node: glDeleteSamplers"); }
-export function glBindSampler() { throw new Error("not on node: glBindSampler"); }
-export function glSamplerParameteri() { throw new Error("not on node: glSamplerParameteri"); }
-export function glSamplerParameterf() { throw new Error("not on node: glSamplerParameterf"); }
-export function glGenQueries() { throw new Error("not on node: glGenQueries"); }
-export function glDeleteQueries() { throw new Error("not on node: glDeleteQueries"); }
-export function glBeginQuery() { throw new Error("not on node: glBeginQuery"); }
-export function glEndQuery() { throw new Error("not on node: glEndQuery"); }
-export function glGetQueryObjectuiv() { throw new Error("not on node: glGetQueryObjectuiv"); }
-export function glFenceSync() { throw new Error("not on node: glFenceSync"); }
-export function glClientWaitSync() { throw new Error("not on node: glClientWaitSync"); }
-export function glDeleteSync() { throw new Error("not on node: glDeleteSync"); }
-export function glGenTransformFeedbacks() { throw new Error("not on node: glGenTransformFeedbacks"); }
-export function glDeleteTransformFeedbacks() { throw new Error("not on node: glDeleteTransformFeedbacks"); }
-export function glBindTransformFeedback() { throw new Error("not on node: glBindTransformFeedback"); }
-export function glBeginTransformFeedback() { throw new Error("not on node: glBeginTransformFeedback"); }
-export function glEndTransformFeedback() { throw new Error("not on node: glEndTransformFeedback"); }
-export function glTransformFeedbackVaryings() { throw new Error("not on node: glTransformFeedbackVaryings"); }
-export function glGetInternalformativ() { throw new Error("not on node: glGetInternalformativ"); }
-export function glGetStringi() { throw new Error("not on node: glGetStringi"); }
+import { stub } from "./handles.js";
+
+export const {
+    eglGetPlatformDisplay, eglGetDisplay, eglInitialize, eglTerminate, eglBindAPI, eglChooseConfig, eglCreateContext,
+    eglDestroyContext, eglMakeCurrent, eglGetError, eglGetProcAddress, eglCreateImage, eglDestroyImage,
+    glActiveTexture, glAttachShader, glBindAttribLocation, glBindBuffer, glBindFramebuffer, glBindRenderbuffer,
+    glBindTexture, glBlendColor, glBlendEquation, glBlendEquationSeparate, glBlendFunc, glBlendFuncSeparate,
+    glBufferData, glBufferSubData, glCheckFramebufferStatus, glClear, glClearColor, glClearDepthf, glClearStencil,
+    glColorMask, glCompileShader, glCompressedTexImage2D, glCompressedTexSubImage2D, glCopyTexImage2D,
+    glCopyTexSubImage2D, glCreateProgram, glCreateShader, glCullFace, glDeleteBuffers, glDeleteFramebuffers,
+    glDeleteProgram, glDeleteRenderbuffers, glDeleteShader, glDeleteTextures, glDepthFunc, glDepthMask,
+    glDepthRangef, glDetachShader, glDisable, glDisableVertexAttribArray, glDrawArrays, glDrawElements, glEnable,
+    glEnableVertexAttribArray, glFinish, glFlush, glFramebufferRenderbuffer, glFramebufferTexture2D, glFrontFace,
+    glGenBuffers, glGenerateMipmap, glGenFramebuffers, glGenRenderbuffers, glGenTextures, glGetActiveAttrib,
+    glGetActiveUniform, glGetAttribLocation, glGetError, glGetFloatv, glGetIntegerv, glGetProgramInfoLog,
+    glGetProgramiv, glGetShaderInfoLog, glGetShaderPrecisionFormat, glGetShaderiv, glGetString, glGetUniformLocation,
+    glGetUniformfv, glGetUniformiv, glGetVertexAttribfv, glGetVertexAttribiv, glGetTexParameteriv,
+    glGetBufferParameteriv, glGetRenderbufferParameteriv, glGetFramebufferAttachmentParameteriv, glHint, glIsEnabled,
+    glLineWidth, glLinkProgram, glPixelStorei, glPolygonOffset, glReadPixels, glRenderbufferStorage, glSampleCoverage,
+    glScissor, glShaderSource, glStencilFunc, glStencilFuncSeparate, glStencilMask, glStencilMaskSeparate,
+    glStencilOp, glStencilOpSeparate, glTexImage2D, glTexParameterf, glTexParameteri, glTexSubImage2D, glUniform1f,
+    glUniform2f, glUniform3f, glUniform4f, glUniform1i, glUniform2i, glUniform3i, glUniform4i, glUniform1fv,
+    glUniform2fv, glUniform3fv, glUniform4fv, glUniform1iv, glUniform2iv, glUniform3iv, glUniform4iv,
+    glUniformMatrix2fv, glUniformMatrix3fv, glUniformMatrix4fv, glUseProgram, glValidateProgram, glVertexAttrib1f,
+    glVertexAttrib2f, glVertexAttrib3f, glVertexAttrib4f, glVertexAttribPointer, glViewport, glBindVertexArray,
+    glGenVertexArrays, glDeleteVertexArrays, glDrawArraysInstanced, glDrawElementsInstanced, glDrawRangeElements,
+    glVertexAttribDivisor, glVertexAttribIPointer, glVertexAttribI4i, glVertexAttribI4ui, glDrawBuffers,
+    glReadBuffer, glTexImage3D, glTexSubImage3D, glCompressedTexImage3D, glCopyTexSubImage3D, glTexStorage2D,
+    glTexStorage3D, glBlitFramebuffer, glRenderbufferStorageMultisample, glFramebufferTextureLayer,
+    glInvalidateFramebuffer, glInvalidateSubFramebuffer, glGetUniformBlockIndex, glUniformBlockBinding,
+    glGetActiveUniformBlockiv, glGetActiveUniformBlockName, glGetActiveUniformsiv, glGetUniformIndices,
+    glBindBufferBase, glBindBufferRange, glCopyBufferSubData, glMapBufferRange, glUnmapBuffer, glUniform1ui,
+    glUniform2ui, glUniform3ui, glUniform4ui, glUniform1uiv, glUniform2uiv, glUniform3uiv, glUniform4uiv,
+    glUniformMatrix2x3fv, glUniformMatrix3x2fv, glUniformMatrix2x4fv, glUniformMatrix4x2fv, glUniformMatrix3x4fv,
+    glUniformMatrix4x3fv, glClearBufferfv, glClearBufferiv, glClearBufferuiv, glClearBufferfi, glGetFragDataLocation,
+    glGenSamplers, glDeleteSamplers, glBindSampler, glSamplerParameteri, glSamplerParameterf, glGenQueries,
+    glDeleteQueries, glBeginQuery, glEndQuery, glGetQueryObjectuiv, glFenceSync, glClientWaitSync, glDeleteSync,
+    glGenTransformFeedbacks, glDeleteTransformFeedbacks, glBindTransformFeedback, glBeginTransformFeedback,
+    glEndTransformFeedback, glTransformFeedbackVaryings, glGetInternalformativ, glGetStringi,
+} = stub("not on node");
