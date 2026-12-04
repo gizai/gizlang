@@ -44,7 +44,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `Store eviction` | `tools/cli/files.giz` | The one eviction policy of the machine store ($GIZLANG_CACHE): seven days unused, at most once a day | `pruneArtifacts`, `pruneEntries` |
 | `Unit key` | `tools/cli/build.giz` | The key of a compiled program or unit in the store: its sources, the toolchain and the link recipe | `unitKey` |
 | `Shared-cache signature` | `tools/cli/buildstore.giz` | The signature of a store entry that another machine may use (GIZLANG_SHARED_CACHE, GIZLANG_TRUSTED_KEYS) | `sharedMessage`, `signBuilt`, `verifyShared` |
-| `Program link` | `tools/cli/build.giz` | Linking IR and objects into an executable for one target and profile | `linkParts`, `optimizedLink` |
+| `Program link` | `tools/cli/build.giz` | Linking IR and objects into an executable for one target and profile | `linkParts` |
 | `SQL identifier` | `sdk/core/text.giz` | One SQL delimited identifier: the name quoted, with its embedded quotes doubled | `quoteIdentifier` |
 | `Hex` | `sdk/core/text.giz` | Lowercase hexadecimal of bytes, and its strict decoder | `hexEncode`, `hexDecode` |
 | `Aggregate names` | `model/sql/aggnames.giz` | Which SQL function names are aggregates: the parser, the binder and the catalog checks read them here | `isAggregate`, `isAggregateCall` |
