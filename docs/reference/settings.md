@@ -108,7 +108,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_TASK_STACK` | Bytes of stack for each task; values under 64 KiB are ignored, and by default each task gets 8 MiB. | program |
 | `GIZLANG_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
 | `GIZLANG_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
-| `FRAMERS` | Origins, separated by spaces, that may show the pages of a gizapp server in a frame (`Serving.framers`); the GizDesk sets it for a game it plays. Unset: only its own origin. | program |
+| `FRAMERS` | Origins, separated by spaces, that may show the pages of a gizapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
 | `GIZ_ADMIN` | The user who manages the thread of the comments example. | program |
 | `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that gizlang/webrtc opens. Unset: libdatachannel.so.0.24. | program |
 
