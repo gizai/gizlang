@@ -15,7 +15,7 @@ import net from "node:net";
 // The channels of the JavaScript runtime: the one queue that channels have (Lang's runtime.js). Not a copy here.
 import * as runtime from "../runtime.js";
 // The handle table and the kinds of every Node leaf (handles.js): one table, so a handle reads the same way in each leaf.
-import { handles, openHandle, handleOf, SYSTEM, STANDARD, DIRECTORY, FILE, ENTRIES, LISTENER, TCP, READY, CHANNEL } from "./handles.js";
+import { handles, openHandle, handleOf, stub, SYSTEM, STANDARD, DIRECTORY, FILE, ENTRIES, LISTENER, TCP, READY, CHANNEL } from "./handles.js";
 
 export const TIME_OMIT = 1073741822;
 export const DIRENT_UNKNOWN = 0;
@@ -967,10 +967,6 @@ export function listDirectory(path) {
     }
 }
 
-// Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
-export function gizlang_system_process_memory(system, pid) { throw new Error("not yet on node: gizlang_system_process_memory"); }
-export function gizlang_system_cpus(system) { throw new Error("not yet on node: gizlang_system_cpus"); }
-export function gizlang_system_process_usage(system) { throw new Error("not yet on node: gizlang_system_process_usage"); }
 // What a stat of an entry says (fs.c stat_values): its size, when it changed in milliseconds, its kind (0 a file, 1 a
 // directory, 2 a link, 3 another) and its mode.
 function statInfo(info) {
@@ -996,20 +992,6 @@ export function gizlang_system_path_info(system, path) {
     if (path === "" || path.includes("\0")) { return noInfo(EINVAL); }
     try { return statInfo(fs.lstatSync(path)); } catch (error) { return noInfo(failed(error)); }
 }
-export function gizlang_system_file_touch(file) { throw new Error("not yet on node: gizlang_system_file_touch"); }
-export function gizlang_system_copy_file(from, to) { throw new Error("not yet on node: gizlang_system_copy_file"); }
-export function gizlang_system_attribute(dir, path, name) { throw new Error("not yet on node: gizlang_system_attribute"); }
-export function gizlang_system_set_attribute(dir, path, name, value) { throw new Error("not yet on node: gizlang_system_set_attribute"); }
-export function gizlang_system_watch(dir, path) { throw new Error("not yet on node: gizlang_system_watch"); }
-export function gizlang_system_watch_add(watch, dir, path) { throw new Error("not yet on node: gizlang_system_watch_add"); }
-export function gizlang_system_clone_file(dir, destination, from, to, immutable) { throw new Error("not yet on node: gizlang_system_clone_file"); }
-export function gizlang_system_stage(dir, name) { throw new Error("not yet on node: gizlang_system_stage"); }
-export function gizlang_system_sync_filesystem(dir) { throw new Error("not yet on node: gizlang_system_sync_filesystem"); }
-export function gizlang_system_file_lock(file) { throw new Error("not yet on node: gizlang_system_file_lock"); }
-export function gizlang_system_file_lock_wait(file) { throw new Error("not yet on node: gizlang_system_file_lock_wait"); }
-export function gizlang_system_temporary(system) { throw new Error("not yet on node: gizlang_system_temporary"); }
-export function gizlang_system_temporary_path(dir) { throw new Error("not yet on node: gizlang_system_temporary_path"); }
-export function gizlang_system_executable_path(system) { throw new Error("not yet on node: gizlang_system_executable_path"); }
 // The program's source is the file node, bun or deno runs (app.ts), as GIZLANG_SOURCE names it for `giz app.ts`.
 export function gizlang_source_named() { return process.argv[1] ?? ""; }
 // The arguments after the program: node, bun or deno puts the runtime and the script before them.
@@ -1030,21 +1012,6 @@ export function gizlang_system_open_path(system, path, mode) {
         return openHandle(FILE, { fd: fs.openSync(path, openFlags(mode), FILE_MODE), offset: 0, permissions: mode & PERMISSION_MASK });
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_peer_closed(descriptor) { throw new Error("not yet on node: gizlang_system_peer_closed"); }
-export function gizlang_system_descriptor(stream) { throw new Error("not yet on node: gizlang_system_descriptor"); }
-export function gizlang_system_try_write(stream, data) { throw new Error("not yet on node: gizlang_system_try_write"); }
-export function gizlang_system_write_queued(stream, data) { throw new Error("not yet on node: gizlang_system_write_queued"); }
-export function gizlang_system_unsent(stream) { throw new Error("not yet on node: gizlang_system_unsent"); }
-export function gizlang_system_read_many(file, parts) { throw new Error("not yet on node: gizlang_system_read_many"); }
-export function gizlang_system_listen_unix(system, path) { throw new Error("not yet on node: gizlang_system_listen_unix"); }
-export function gizlang_system_connect_unix(system, path) { throw new Error("not yet on node: gizlang_system_connect_unix"); }
-export function gizlang_system_backlog(listener, capacity) { throw new Error("not yet on node: gizlang_system_backlog"); }
-export function gizlang_system_bind(system, host, port) { throw new Error("not yet on node: gizlang_system_bind"); }
-export function gizlang_system_send(socket, host, port, data) { throw new Error("not yet on node: gizlang_system_send"); }
-export function gizlang_system_receive(socket, limit) { throw new Error("not yet on node: gizlang_system_receive"); }
-export function gizlang_system_datagram_option(socket, which, value) { throw new Error("not yet on node: gizlang_system_datagram_option"); }
-export function gizlang_system_sender(socket) { throw new Error("not yet on node: gizlang_system_sender"); }
-export function gizlang_system_sender_port(socket) { throw new Error("not yet on node: gizlang_system_sender_port"); }
 // The peer of a connection as an address (runtime/system.c gizlang_system_peer); a PROXY header fixes it once.
 export function gizlang_system_peer(stream) {
     const entry = handleOf(stream, STANDARD, FILE, TCP);
@@ -1067,79 +1034,38 @@ export function gizlang_system_listener_proxy(listener, on) {
     handleOf(listener, LISTENER).proxy = on !== 0;
     return 1;
 }
-export function gizlang_system_stream_pair(system) { throw new Error("not yet on node: gizlang_system_stream_pair"); }
-export function gizlang_system_unread(stream, data) { throw new Error("not yet on node: gizlang_system_unread"); }
-export function gizlang_system_read_cancel(stream) { throw new Error("not yet on node: gizlang_system_read_cancel"); }
-export function gizlang_system_reset_on_close(stream) { throw new Error("not yet on node: gizlang_system_reset_on_close"); }
-export function gizlang_system_signals(ids) { throw new Error("not yet on node: gizlang_system_signals"); }
-export function gizlang_system_signals_next(handle) { throw new Error("not yet on node: gizlang_system_signals_next"); }
-export function gizlang_system_signals_close(handle) { throw new Error("not yet on node: gizlang_system_signals_close"); }
-export function gizlang_system_import_descriptor(system, descriptor, mode) { throw new Error("not yet on node: gizlang_system_import_descriptor"); }
-export function gizlang_system_duplicate(stream, mode) { throw new Error("not yet on node: gizlang_system_duplicate"); }
-export function gizlang_system_release(stream) { throw new Error("not yet on node: gizlang_system_release"); }
-export function gizlang_system_adopt(system, descriptor) { throw new Error("not yet on node: gizlang_system_adopt"); }
-export function gizlang_system_socket(system) { throw new Error("not yet on node: gizlang_system_socket"); }
-export function gizlang_system_socket_connect(stream, host, port) { throw new Error("not yet on node: gizlang_system_socket_connect"); }
-export function gizlang_system_spawn(system, program, args, stdin, stdout, stderr, cwd, hasCwd, environment, inheritEnvironment) { throw new Error("not yet on node: gizlang_system_spawn"); }
-export function gizlang_system_exec(system, program, args, environment) { throw new Error("not yet on node: gizlang_system_exec"); }
-export function gizlang_system_handed(system, index) { throw new Error("not yet on node: gizlang_system_handed"); }
-export function gizlang_system_own_pipe(stream) { throw new Error("not yet on node: gizlang_system_own_pipe"); }
-export function gizlang_system_own_stream(stream, mode) { throw new Error("not yet on node: gizlang_system_own_stream"); }
-export function gizlang_system_child_pipe(child, index) { throw new Error("not yet on node: gizlang_system_child_pipe"); }
-export function gizlang_system_child_pid(child) { throw new Error("not yet on node: gizlang_system_child_pid"); }
-export function gizlang_system_child_wait(child) { throw new Error("not yet on node: gizlang_system_child_wait"); }
-export function gizlang_system_child_status(child, signal) { throw new Error("not yet on node: gizlang_system_child_status"); }
-export function gizlang_system_child_kill(child, signal) { throw new Error("not yet on node: gizlang_system_child_kill"); }
-export function gizlang_system_kill(system, pid, signal) { throw new Error("not yet on node: gizlang_system_kill"); }
-export function gizlang_uring_ring(entries) { throw new Error("not on node: gizlang_uring_ring"); }
-export function gizlang_uring_close(ring) { throw new Error("not on node: gizlang_uring_close"); }
-export function gizlang_uring_command(ring, fd, op, userData, w0, w1, w2, w3) { throw new Error("not on node: gizlang_uring_command"); }
-export function gizlang_uring_enter(ring, wait) { throw new Error("not on node: gizlang_uring_enter"); }
-export function gizlang_uring_next(ring) { throw new Error("not on node: gizlang_uring_next"); }
-export function gizlang_uring_map(fd, offset, length, writable, alignment) { throw new Error("not on node: gizlang_uring_map"); }
-export function gizlang_uring_unmap(address, length) { throw new Error("not on node: gizlang_uring_unmap"); }
-export function gizlang_system_is_terminal(system, fd) { throw new Error("not yet on node: gizlang_system_is_terminal"); }
-export function gizlang_system_terminal_size(system, fd) { throw new Error("not yet on node: gizlang_system_terminal_size"); }
-export function gizlang_system_terminal_state(system, fd) { throw new Error("not yet on node: gizlang_system_terminal_state"); }
-export function gizlang_system_terminal_restore(system, fd, state) { throw new Error("not yet on node: gizlang_system_terminal_restore"); }
-export function gizlang_system_terminal_raw(system, fd) { throw new Error("not yet on node: gizlang_system_terminal_raw"); }
-export function gizlang_system_errors_to(system, path) { throw new Error("not yet on node: gizlang_system_errors_to"); }
-export function gizlang_system_user(system, uid) { throw new Error("not yet on node: gizlang_system_user"); }
-export function gizlang_system_credentials(system) { throw new Error("not yet on node: gizlang_system_credentials"); }
-export function gizlang_system_user_id(system, name, group) { throw new Error("not yet on node: gizlang_system_user_id"); }
-export function gizlang_system_set_credential(system, which, id) { throw new Error("not yet on node: gizlang_system_set_credential"); }
-export function gizlang_system_set_groups(system, ids) { throw new Error("not yet on node: gizlang_system_set_groups"); }
-export function gizlang_system_init_groups(system, user, group) { throw new Error("not yet on node: gizlang_system_init_groups"); }
-export function gizlang_system_interfaces(system) { throw new Error("not yet on node: gizlang_system_interfaces"); }
 /** uname as the native runtime gives it: "HOSTNAME\nSYSNAME\nRELEASE\nVERSION\nMACHINE". */
 export function gizlang_system_host(system) {
     const text = `${os.hostname()}\n${os.type()}\n${os.release()}\n${os.version()}\n${os.machine()}`;
     return { data: new TextEncoder().encode(text), error: 0 };
 }
-export function gizlang_system_load(system) { throw new Error("not yet on node: gizlang_system_load"); }
-export function gizlang_system_priority(system, pid) { throw new Error("not yet on node: gizlang_system_priority"); }
-export function gizlang_system_set_priority(system, pid, priority) { throw new Error("not yet on node: gizlang_system_set_priority"); }
-export function gizlang_system_parallelism(system) { throw new Error("not yet on node: gizlang_system_parallelism"); }
-export function gizlang_system_parent(system) { throw new Error("not yet on node: gizlang_system_parent"); }
-export function gizlang_system_environment_all(system) { throw new Error("not yet on node: gizlang_system_environment_all"); }
-export function statPath(path, follow) { throw new Error("not yet on node: statPath"); }
-export function statFile(fd) { throw new Error("not yet on node: statFile"); }
-export function statFileSystem(path) { throw new Error("not yet on node: statFileSystem"); }
-export function openFile(path, flags, mode) { throw new Error("not yet on node: openFile"); }
-export function readFile(fd, count, position) { throw new Error("not yet on node: readFile"); }
-export function syncFile(fd, dataOnly) { throw new Error("not yet on node: syncFile"); }
-export function truncateFile(fd, length) { throw new Error("not yet on node: truncateFile"); }
-export function processId() { throw new Error("not yet on node: processId"); }
-export function pageSize() { throw new Error("not on node: pageSize"); }
-export function removeDirectory(path) { throw new Error("not yet on node: removeDirectory"); }
-export function makeTemporaryDir(template) { throw new Error("not yet on node: makeTemporaryDir"); }
-export function renamePath(from, to) { throw new Error("not yet on node: renamePath"); }
-export function hardLink(from, to) { throw new Error("not yet on node: hardLink"); }
-export function readLink(path) { throw new Error("not yet on node: readLink"); }
-export function realPathOf(path) { throw new Error("not yet on node: realPathOf"); }
-export function changeMode(path, mode) { throw new Error("not yet on node: changeMode"); }
-export function changeModeFile(fd, mode) { throw new Error("not yet on node: changeModeFile"); }
-export function changeOwnerPath(path, uid, gid, follow) { throw new Error("not yet on node: changeOwnerPath"); }
-export function changeOwnerFile(fd, uid, gid) { throw new Error("not yet on node: changeOwnerFile"); }
-export function setTimesPath(path, atimeNs, mtimeNs, follow) { throw new Error("not yet on node: setTimesPath"); }
-export function setTimesFile(fd, atimeNs, mtimeNs) { throw new Error("not yet on node: setTimesFile"); }
+
+// Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
+export const {
+    gizlang_uring_ring, gizlang_uring_close, gizlang_uring_command, gizlang_uring_enter, gizlang_uring_next,
+    gizlang_uring_map, gizlang_uring_unmap, pageSize,
+} = stub("not on node");
+export const {
+    gizlang_system_process_memory, gizlang_system_cpus, gizlang_system_process_usage, gizlang_system_file_touch,
+    gizlang_system_copy_file, gizlang_system_attribute, gizlang_system_set_attribute, gizlang_system_watch,
+    gizlang_system_watch_add, gizlang_system_clone_file, gizlang_system_stage, gizlang_system_sync_filesystem,
+    gizlang_system_file_lock, gizlang_system_file_lock_wait, gizlang_system_temporary, gizlang_system_temporary_path,
+    gizlang_system_executable_path, gizlang_system_peer_closed, gizlang_system_descriptor, gizlang_system_try_write,
+    gizlang_system_write_queued, gizlang_system_unsent, gizlang_system_read_many, gizlang_system_listen_unix,
+    gizlang_system_connect_unix, gizlang_system_backlog, gizlang_system_bind, gizlang_system_send,
+    gizlang_system_receive, gizlang_system_datagram_option, gizlang_system_sender, gizlang_system_sender_port,
+    gizlang_system_stream_pair, gizlang_system_unread, gizlang_system_read_cancel, gizlang_system_reset_on_close,
+    gizlang_system_signals, gizlang_system_signals_next, gizlang_system_signals_close,
+    gizlang_system_import_descriptor, gizlang_system_duplicate, gizlang_system_release, gizlang_system_adopt,
+    gizlang_system_socket, gizlang_system_socket_connect, gizlang_system_spawn, gizlang_system_exec,
+    gizlang_system_handed, gizlang_system_own_pipe, gizlang_system_own_stream, gizlang_system_child_pipe,
+    gizlang_system_child_pid, gizlang_system_child_wait, gizlang_system_child_status, gizlang_system_child_kill,
+    gizlang_system_kill, gizlang_system_is_terminal, gizlang_system_terminal_size, gizlang_system_terminal_state,
+    gizlang_system_terminal_restore, gizlang_system_terminal_raw, gizlang_system_errors_to, gizlang_system_user,
+    gizlang_system_credentials, gizlang_system_user_id, gizlang_system_set_credential, gizlang_system_set_groups,
+    gizlang_system_init_groups, gizlang_system_interfaces, gizlang_system_load, gizlang_system_priority,
+    gizlang_system_set_priority, gizlang_system_parallelism, gizlang_system_parent, gizlang_system_environment_all,
+    statPath, statFile, statFileSystem, openFile, readFile, syncFile, truncateFile, processId, removeDirectory,
+    makeTemporaryDir, renamePath, hardLink, readLink, realPathOf, changeMode, changeModeFile, changeOwnerPath,
+    changeOwnerFile, setTimesPath, setTimesFile,
+} = stub("not yet on node");

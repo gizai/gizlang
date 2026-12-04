@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import tls from "node:tls";
 import crypto from "node:crypto";
-import { handles, openHandle, handleOf, TCP, CREDENTIALS } from "./handles.js";
+import { handles, openHandle, handleOf, stub, TCP, CREDENTIALS } from "./handles.js";
 
 
 const EINVAL = -os.constants.errno.EINVAL;
@@ -214,24 +214,14 @@ export async function gizlang_tls_session(stream) {
 // The OCSP staple of a credentials entry is not on node: the Node TLSSocket has no OCSPRequest event to answer.
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
-export function gizlang_tls_ocsp_staple(credentials, response, chain) { throw new Error("not yet on node: gizlang_tls_ocsp_staple"); }
+export const { gizlang_tls_ocsp_staple } = stub("not yet on node");
 
 // The sys module wrappers: the same work as the natives they call (sdk/sys/tls.giz).
 export async function client(stream, host, authority, protocols) { return gizlang_tls_client(stream, host, authority, protocols); }
 export async function server(stream, credentials, lazy) { return gizlang_tls_server(stream, credentials, lazy); }
-// The engine callbacks of runtime/tls.c pass addresses, which mean nothing on node: each one is a throw, with its arity.
-export function gizlang_tls_begin(host, hostLength, authority, authorityLength, system, systemLength, now, random, unchecked, protocols, protocolsLength) { throw new Error("not on node: gizlang_tls_begin"); }
-export function gizlang_tls_accept(chain, chainLength, key, keyLength, staple, stapleLength, random, named) { throw new Error("not on node: gizlang_tls_accept"); }
-export function gizlang_tls_name(id, into, limit) { throw new Error("not on node: gizlang_tls_name"); }
-export function gizlang_tls_choose(id, chain, chainLength, key, keyLength, staple, stapleLength) { throw new Error("not on node: gizlang_tls_choose"); }
-export function gizlang_tls_check(chain, chainLength, key, keyLength) { throw new Error("not on node: gizlang_tls_check"); }
-export function gizlang_tls_mark() { throw new Error("not on node: gizlang_tls_mark"); }
-export function gizlang_tls_output(id, into, limit) { throw new Error("not on node: gizlang_tls_output"); }
-export function gizlang_tls_feed(id, from, length) { throw new Error("not on node: gizlang_tls_feed"); }
-export function gizlang_tls_eof(id) { throw new Error("not on node: gizlang_tls_eof"); }
-export function gizlang_tls_peer(id, index, into, limit) { throw new Error("not on node: gizlang_tls_peer"); }
-export function gizlang_tls_verdict(id, verify, checked) { throw new Error("not on node: gizlang_tls_verdict"); }
-export function gizlang_tls_plain(id, into, limit) { throw new Error("not on node: gizlang_tls_plain"); }
-export function gizlang_tls_describe(id, into, limit) { throw new Error("not on node: gizlang_tls_describe"); }
-export function gizlang_tls_send(id, from, length) { throw new Error("not on node: gizlang_tls_send"); }
-export function gizlang_tls_end(id, close) { throw new Error("not on node: gizlang_tls_end"); }
+// The engine callbacks of runtime/tls.c pass addresses, which mean nothing on node.
+export const {
+    gizlang_tls_begin, gizlang_tls_accept, gizlang_tls_name, gizlang_tls_choose, gizlang_tls_check, gizlang_tls_mark,
+    gizlang_tls_output, gizlang_tls_feed, gizlang_tls_eof, gizlang_tls_peer, gizlang_tls_verdict, gizlang_tls_plain,
+    gizlang_tls_describe, gizlang_tls_send, gizlang_tls_end,
+} = stub("not on node");

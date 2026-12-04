@@ -43,3 +43,7 @@ export function handleOf(handle, ...kinds) {
     }
     return entry;
 }
+/** Returns a Proxy whose properties are throwing stub functions for unsupported Node sys exports. */
+export const stub = (prefix) => new Proxy({}, {
+    get: (_, name) => () => { throw new Error(`${prefix}: ${String(name)}`); },
+});

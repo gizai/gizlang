@@ -4,7 +4,7 @@
 // thrown as strings with the reason the libcrypto path gives (lastErrorText reads the last one).
 import crypto from "node:crypto";
 // The shared handle table (handles.js): a crypto object is an entry of kind CRYPTO, and a release deletes the entry.
-import { handles, openHandle, handleOf, CRYPTO } from "./handles.js";
+import { handles, openHandle, handleOf, stub, CRYPTO } from "./handles.js";
 
 
 let lastError = "unknown error";
@@ -430,6 +430,4 @@ export function gizlang_sha256_blocks(state, data, from, blocks) {
 export function gizlang_machine_crypto() { return 0; }
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
-export function keyFromParams(kind, selection, params) { throw new Error("not yet on node: keyFromParams"); }
-export function keyRegenerate(key) { throw new Error("not yet on node: keyRegenerate"); }
-export function keySetText(key, name, value) { throw new Error("not yet on node: keySetText"); }
+export const { keyFromParams, keyRegenerate, keySetText } = stub("not yet on node");
