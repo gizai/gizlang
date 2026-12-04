@@ -200,7 +200,9 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   user of it (`examples/games/host/service.giz`): the studio panel of the running world (`gizgame` `builder`, a
   `gizlang/ui` view with a tab for the agent's talk, the libraries and the scene's things) asks the world's
   service (its world file's `service`), shows the agent's words and steps as they come, and the edits of the answer
-  (`gizgame/made` `WorldOp`) are applied there.
+  (`gizgame/made` `WorldOp`) are applied there. The other way, a designer of worlds asks the host what its engine
+  plays: the host program makes `gizgame/made` `EngineFacts` from its own play records (`examples/games/host/studio.giz`
+  `facts`), and its page's server answers them at `/engine.json`, with the engine's revision as the ETag.
 - **Multiplayer.** A game with a `room` (`Game.room`, the game's `gizgame` `Net.Seats`; `Net.seatsOf` makes them of
   a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
   `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
