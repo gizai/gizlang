@@ -84,8 +84,6 @@ void gizlang_memory_census_fault(Gizlang_Context *,int64_t top,int (*sink)(void 
  * copied into the caller's buffers before the borrow ends. A later store or
  * collection cannot invalidate its strings/vectors. Refs within the result
  * keep identity and must be rooted by the caller at every safepoint. */
-int32_t gizlang_services_ref_create(Gizlang_Context *,const Gizlang_HeapType *,const void *,Gizlang_Ref *);
-int32_t gizlang_services_ref_load(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
 int32_t gizlang_services_ref_take(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void *out,uint64_t size);
 int32_t gizlang_services_ref_lend(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,void **payload);
 int32_t gizlang_services_ref_return(Gizlang_Context *,Gizlang_Ref);
@@ -93,7 +91,6 @@ int32_t gizlang_services_ref_upgrade(Gizlang_Context *,Gizlang_Ref,const Gizlang
 int64_t gizlang_memory_collections(int32_t *status,Gizlang_Context *);
 int64_t gizlang_memory_expand(int32_t *status,Gizlang_Context *,int64_t payload);
 int64_t gizlang_memory_pin(int32_t *status,Gizlang_Context *,int64_t reference,int64_t pinning);
-int32_t gizlang_services_ref_store(Gizlang_Context *,Gizlang_Ref,const Gizlang_HeapType *,const void *);
 /* ref_load and ref_store without the layout walks, for a compiler that dups
  * and drops by type: copy gives the bits (the caller dups them); swap stores
  * an owned value as is and gives the old bits to OLD (the caller drops them;
