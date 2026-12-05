@@ -100,13 +100,13 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_TILE_CHECK` | A bound such as 1e-4 (1 means 1e-4): each Tile kernel that runs on a GPU also runs on the CPU, and the first output whose relative error passes the bound stops the program with the kernel, its sizes, the worst element and the IR with each node's layout. Unset, nothing is checked. Kernels launched by address (`runAt`) are not checked. | program |
 | `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `GIZLANG_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
-| `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program |
+| `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program, profile |
 | `GIZLANG_PROFILE_DIR` | Folder that holds the profile sessions of giz profile, one private folder each; by default it is the profile folder in the cache. | profile |
-| `GIZLANG_PROFILE_FILES` | The folder, relative to the profile's, that keeps the files a process runs code from. The default is files. | program |
-| `GIZLANG_PROFILE_GPU` | kernels: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). | program |
-| `GIZLANG_PROFILE_HZ` | Samples per second of each thread's CPU time, at most 10000; by default 997. | program |
-| `GIZLANG_PROFILE_LIMIT` | The bytes at which a profile file stops. The default is 1 GiB. | program |
-| `GIZLANG_PROFILE_START` | paused starts the recording paused; the control file beside the profile takes record, pause and end. | program |
+| `GIZLANG_PROFILE_FILES` | The folder, relative to the profile's, that keeps the files a process runs code from. The default is files. | program, profile |
+| `GIZLANG_PROFILE_GPU` | kernels: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). | program, profile |
+| `GIZLANG_PROFILE_HZ` | Samples per second of each thread's CPU time, at most 10000; by default 997. | program, profile |
+| `GIZLANG_PROFILE_LIMIT` | The bytes at which a profile file stops. The default is 1 GiB. | program, profile |
+| `GIZLANG_PROFILE_START` | paused starts the recording paused; write record, pause or end into the file named control in the profile file's folder. | program, profile |
 | `GIZLANG_TASK_STACK` | Bytes of stack for each task; values under 64 KiB are ignored, and by default each task gets 8 MiB. | program |
 | `GIZLANG_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
 | `GIZLANG_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
