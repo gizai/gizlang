@@ -1268,6 +1268,7 @@ int32_t gizlang_io_resolve(Gizlang_IO *runtime,const char *host,uint64_t world,c
     if(error){free(operation->request.pool.host);release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
+static void ignore_close(void *user, Gizlang_IOResult result){(void)user;(void)result;}
 static void tcp_closed(uv_handle_t *handle) {
     Gizlang_TCP *tcp=handle->data;
     Gizlang_IOCallback callback=tcp->close_callback;void *user=tcp->close_user;
@@ -1581,7 +1582,7 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     if(detached){process->result=(Gizlang_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
     return 0;
 fail_pipes:
-    for(int i=0;i<3;i++)if(pipes[i]){gizlang_tcp_close(pipes[i],world,NULL,NULL);pipes[i]=NULL;}
+    for(int i=0;i<3;i++)if(pipes[i]){gizlang_tcp_close(pipes[i],world,ignore_close,NULL);pipes[i]=NULL;}
     return fail_code;
 }
 uint64_t gizlang_io_process_profile(Gizlang_ChildProcess *process){return process?process->profile_id:0;}
