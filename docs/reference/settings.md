@@ -27,6 +27,8 @@ fails when the code reads a variable that the table does not have.
 | Variable | Effect | Read by |
 | --- | --- | --- |
 | `GIZLANG_ASSETS` | Folder of the asset store, objects named by their sha256, which keeps the files a tool made; unset, it is /assets on a host that has it, else none. | assets, run, test |
+| `GIZLANG_ASSETS_FROM` | Address of the central asset store, for a host with no store of its own: an object is read from this address followed by its sha256 and kept in the cache; unset, the host has no central store. | assets, run, program |
+| `GIZLANG_ASSETS_KEEP` | Most bytes the cache folder may hold of the objects that the central store (GIZLANG_ASSETS_FROM) brought, past which the ones used longest ago go; unset or 0, no cap. | assets, run, program |
 | `GIZLANG_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
 | `GIZLANG_BUILD_LEVEL` | Optimization level of builds, -O0, -O1 or -O2; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
 | `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
