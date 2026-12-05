@@ -2607,6 +2607,48 @@ export function Gpu.writeMapped(self: Gpu, m: Mapped, data: bytes, at: i64 = 0):
     if (m._device !== undefined) { self.writeBytes(m._device!, data, at); return; }
     self._nat.write(m.address + u64(at), data);
 }
+/** The small reads of one half of Gpu.readFiles: per read its file, the host address it is read to, its offset and
+ * size in the file, and the device address it is copied to. */
+type SmallReads = { fds: Vec<i64>; hosts: Vec<u64>; offsets: Vec<i64>; sizes: Vec<i64>; targets: Vec<u64>; };
+function noSmall(): SmallReads { return { fds: [], hosts: [], offsets: [], sizes: [], targets: [] }; }
+/** The reads a thread of smallReads takes at least. */
+const READ_SHARE: i64 = 64;
+/** Reads `s` (smallReads) from `from` to before `to` with pread at `f`; false where a read came short. */
+function readParts(f: u64, s: SmallReads, from: i64, to: i64): bool {
+    for (const i of range(from, to)) {
+        let done: i64 = 0;
+        while (done < s.sizes[i]) {
+            const r = i64(native().call(
+                f, [u64(s.fds[i]), s.hosts[i] + u64(done), u64(s.sizes[i] - done), u64(s.offsets[i] + done)]
+            ));
+            if (r <= 0) { return false; }
+            done += r;
+        }
+    }
+    return true;
+}
+/** Reads the small reads of a half and starts their copies to the device: threads read a share each, as the page
+ * cache gives one thread 2.8 GB/s (fileBytes). One by one on the calling thread, the 1,621 page files of a kept chat
+ * (207 MB) took 75 ms from the page cache and 130 ms from the drive. */
+function smallReads(self: Gpu, s: SmallReads): void throws string {
+    const count = s.fds.length;
+    if (count === 0) { return; }
+    const f = try libcOf(self, "pread");
+    const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), count / READ_SHARE));
+    const each = (count + shares - 1) / shares;
+    let threads: Vec<Task.Thread<bool>> = [];
+    for (const i of range(1, shares)) {
+        const from = i * each; const to = Math.minI64(count, from + each);
+        if (from < to) { threads.push(Task.thread((): bool => readParts(f, s, from, to))); }
+    }
+    let all = readParts(f, s, 0, Math.minI64(count, each));
+    for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
+    if (!all) { throw "a read of a file batch came short"; }
+    for (const j of range(0, count)) {
+        check(self._nat.call(calls(self).copyAsync, [s.targets[j], s.hosts[j], u64(s.sizes[j]), self._side]),
+            "copy to device")!;
+    }
+}
 /** One read of Gpu.readFiles: `size` bytes of the open file `fd` from byte `offset` into `buffer` from byte `at`. */
 export type FileRead = { fd: i64; buffer: Buffer; at: i64; offset: i64; size: i64; };
 /** Starts each of `reads` into its buffer once the kernels launched before are done (they may still read the buffers);
@@ -2628,6 +2670,15 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
     let most: i64 = 0; for (const r of reads) { most = Math.maxI64(most, r.size); }
     if (most === 0) { return true; }
     const piece = Math.minI64(most, UPLOAD_PIECE);
+    // The kernel starts all the small reads now (POSIX_FADV_WILLNEED), so files that are not in the page cache come
+    // from the drive together and not as the threads of smallReads reach them. One by one, the page files of a kept
+    // chat of 26K tokens held the thread that steps every request for a second.
+    if (reads.length > 1) {
+        try {
+            const advise = try libcOf(self, "posix_fadvise");
+            for (const r of reads) { if (r.size <= READ_PART) { nat.call(advise, [u64(r.fd), u64(r.offset), u64(r.size), 3u]); } }
+        } catch {}
+    }
     // The copies of the call before may still read the halves.
     check(nat.call(calls(self).streamSync, [self._side]), "copy to device")!;
     const halves = grownBlock(self, self._reads, 2 * piece);
@@ -2635,12 +2686,13 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
     check(nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event")!;
     check(nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event")!;
     const since = Profile.recording() ? self.now() : 0;
-    // `used` bytes of half `turn % 2` are read.
-    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0;
+    // `used` bytes of half `turn % 2` are read. The small reads of a half wait in `small` and are read together.
+    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0; let small = noSmall();
     for (const r of reads) {
         let done: i64 = 0;
         while (done < r.size) {
             if (used === piece) {
+                try smallReads(self, small); small = noSmall();
                 // An event after the half's copies: the half is read again once they are done, while the other
                 // half's copies still run. A wait for the side stream waited for those too, so from the third half on
                 // the CPU read only while the GPU copied nothing.
@@ -2654,12 +2706,18 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
             }
             const n = Math.minI64(piece - used, r.size - done);
             const at = halves + u64((turn % 2) * piece + used);
-            try fileBytes(self, r.fd, at, r.offset + done, n, false);
-            check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]),
-                "copy to device")!;
+            if (n <= READ_PART) {
+                small.fds.push(r.fd); small.hosts.push(at); small.offsets.push(r.offset + done); small.sizes.push(n);
+                small.targets.push(r.buffer.address() + u64(r.at + done));
+            } else {
+                try fileBytes(self, r.fd, at, r.offset + done, n, false);
+                check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]),
+                    "copy to device")!;
+            }
             done += n; used += n; moved += n;
         }
     }
+    try smallReads(self, small);
     copied(self, since, moved, "file to device");
     return true;
 }
