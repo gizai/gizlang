@@ -1603,6 +1603,8 @@ export function Gpu.memory(self: Gpu): DeviceMemory throws GpuError {
     }
     return { free: free, total: total };
 }
+/** Zero-based driver device ordinal of this GPU (for multi-GPU telemetry and topology). */
+export function Gpu.ordinal(self: Gpu): i64 { return calls(self).ordinal; }
 /** Whether `self` can access `other`'s memory directly over peer-to-peer (NVLink / PCIe P2P). */
 export function Gpu.canPeer(self: Gpu, other: Gpu): bool {
     const c = calls(self); const oc = calls(other);
@@ -1613,8 +1615,9 @@ export function Gpu.canPeer(self: Gpu, other: Gpu): bool {
     if (self._nat.call(c.peerCan, [self._scratch, u64(c.ordinal), u64(oc.ordinal)]) !== 0u) { return false; }
     return (word(self._nat, self._scratch) & DRIVER_U32_MASK) !== 0u;
 }
-/** Copies `bytes` directly from `src` on `srcGpu` into `dst` on `self` over peer-to-peer DMA; returns false when P2P
- * is unavailable so the caller can fall back to host staging. */
+/** Copies `bytes` directly from `src` on `srcGpu` into `dst` on `self` over asynchronous peer-to-peer DMA using
+ * cross-device stream event synchronization (CUDA and HIP); returns false when P2P is unavailable so the caller can
+ * fall back to host staging. */
 export function Gpu.copyPeer(
     self: Gpu, dst: Buffer, srcGpu: Gpu, src: Buffer, bytes: i64, dstOffset: i64 = 0, srcOffset: i64 = 0
 ): bool {
@@ -1627,13 +1630,99 @@ export function Gpu.copyPeer(
             // 0 = CUDA_SUCCESS, 704 = CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED.
             if (st !== 0u && st !== 704u) { return false; }
         }
-        try { srcGpu.sync(); } catch { return false; }
+        // Asynchronous cross-device handoff: record event on srcGpu stream, wait on self stream (zero host stall).
+        if (oc.eventRecord !== 0u && c.streamWait !== 0u && srcGpu._ahead !== 0u) {
+            srcGpu.enter();
+            if (srcGpu._nat.call(oc.eventRecord, [srcGpu._ahead, srcGpu._stream]) !== 0u) { return false; }
+            self.enter();
+            if (self._nat.call(c.streamWait, [self._stream, srcGpu._ahead, 0u]) !== 0u) { return false; }
+        } else {
+            try { srcGpu.sync(); } catch { return false; }
+            self.enter();
+        }
         const rc = self._nat.call(c.copyPeer, [
             dst.address() + u64(dstOffset), c.context, src.address() + u64(srcOffset), oc.context, u64(bytes),
             self._stream
         ]);
         return rc === 0u;
     }
+    if (self.kind === "hip") {
+        self.enter();
+        if (c.peerEnable !== 0u) {
+            const st = self._nat.call(c.peerEnable, [u64(oc.ordinal), 0u]);
+            // 0 = hipSuccess, 704 = hipErrorPeerAccessAlreadyEnabled.
+            if (st !== 0u && st !== 704u) { return false; }
+        }
+        if (oc.eventRecord !== 0u && c.streamWait !== 0u && srcGpu._ahead !== 0u) {
+            srcGpu.enter();
+            if (srcGpu._nat.call(oc.eventRecord, [srcGpu._ahead, srcGpu._stream]) !== 0u) { return false; }
+            self.enter();
+            if (self._nat.call(c.streamWait, [self._stream, srcGpu._ahead, 0u]) !== 0u) { return false; }
+        } else {
+            try { srcGpu.sync(); } catch { return false; }
+            self.enter();
+        }
+        const rc = self._nat.call(c.copyPeer, [
+            dst.address() + u64(dstOffset), u64(c.ordinal), src.address() + u64(srcOffset), u64(oc.ordinal),
+            u64(bytes), self._stream
+        ]);
+        return rc === 0u;
+    }
+    return false;
+}
+/** Elementwise F32 in-place vector addition kernel (`dst[i] += src[i]`) for multi-GPU P2P all-reduce. */
+function peerAddKernel(): K.Kernel {
+    let k = K.kernel("peer_add_f32", 256);
+    const dst = k.buffer("dst", K.E_F32); const src = k.buffer("src", K.E_F32);
+    const n = k.scalar("n");
+    const i = k.global();
+    k.when(k.lt(i, n));
+    k.store(dst, i, k.add(k.load(dst, i), k.load(src, i)));
+    k.end();
+    return k;
+}
+/** Multi-GPU tensor/expert-parallel all-reduce sum over F32 buffers `bufs` (`count` floats on each GPU in `gpus`).
+ * Uses zero-host-copy P2P gather-reduce-broadcast when all peers support direct access, falling back to host staging
+ * otherwise. Returns true when the direct P2P path was used. */
+export function allReduceSum(gpus: Vec<Gpu>, bufs: Vec<Buffer>, count: i64): bool throws GpuError {
+    assert(gpus.length === bufs.length);
+    const n = gpus.length;
+    if (n <= 1 || count <= 0) { return true; }
+    let allPeer = true;
+    for (const r of range(1, n)) {
+        if (!gpus[0].canPeer(gpus[r]) || !gpus[r].canPeer(gpus[0])) { allPeer = false; break; }
+    }
+    if (allPeer) {
+        const root = gpus[0];
+        root.enter();
+        const tmp = try root.buffer(count);
+        const addK = root.compile("hw peer_add_f32", (): K.Kernel => peerAddKernel());
+        for (const r of range(1, n)) {
+            if (!root.copyPeer(tmp, gpus[r], bufs[r], count * 4)) { allPeer = false; break; }
+            root.enter();
+            root.launch(addK, (count + 255) / 256, 256, [bufs[0].address(), tmp.address(), u64(count)])!;
+        }
+        if (allPeer) {
+            for (const r of range(1, n)) {
+                gpus[r].copyPeer(bufs[r], root, bufs[0], count * 4);
+            }
+            root.enter();
+            return true;
+        }
+    }
+    // Host-staged exact sum fallback when P2P is unavailable.
+    let acc: Vec<f64> = new Array(count).fill(0.0);
+    for (const r of range(0, n)) {
+        gpus[r].enter();
+        const vals = gpus[r].download(bufs[r], count);
+        for (const i of range(0, count)) { acc[i] += f64(vals[i]); }
+    }
+    const out: Vec<f32> = acc.map<f32>((v): f32 => v);
+    for (const r of range(0, n)) {
+        gpus[r].enter();
+        gpus[r].write(bufs[r], out);
+    }
+    gpus[0].enter();
     return false;
 }
 /** A device copy of `data`. */
