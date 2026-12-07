@@ -3,7 +3,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -155,6 +155,105 @@ export async function runToolchain(program, args) {
   const env = program === 'gizlang' ? { ...process.env, GIZ_COMMAND: 'giz' } : process.env
   const ran = spawnSync(file, args, { stdio: 'inherit', env })
   if (ran.error) throw new Error(`cannot run ${file}: ${ran.error.message}`)
+  if (ran.signal) process.kill(process.pid, ran.signal)
+  process.exitCode = ran.status ?? 1
+}
+
+// Standalone binary-only AI inference runtime (`giz serve`, `giz ai ...`, `giz pull`, `giz monitor`).
+// Downloads only the single compiled native executable (zero source files, zero login, zero telemetry),
+// verifies its SHA-256 digest against https://gizstack.com/ai/releases, and executes it directly.
+const AI_COMMANDS = new Set(['ai', 'serve', 'pull', 'monitor'])
+
+export function aiCommand(command) {
+  return AI_COMMANDS.has(command)
+}
+
+export function aiRoot(env = process.env) {
+  return env.GIZ_AI_INSTALL || path.join(os.homedir(), '.giz-ai')
+}
+
+export function installedAiBinary(env = process.env) {
+  if (env.GIZ_AI_BIN) return env.GIZ_AI_BIN
+  return path.join(aiRoot(env), 'bin', windows ? 'giz.exe' : 'giz')
+}
+
+export function aiTarget(platform = process.platform, arch = process.arch) {
+  const cpu = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : arch === 'x64' || arch === 'x86_64' ? 'x86_64' : ''
+  if (!cpu) return ''
+  if (platform === 'win32') return `${cpu}-pc-windows-gnu`
+  if (platform === 'darwin') return `${cpu}-apple-darwin`
+  if (platform === 'linux') {
+    const musl = existsSync('/lib/ld-musl-x86_64.so.1') || existsSync('/lib/ld-musl-aarch64.so.1')
+    return `${cpu}-unknown-linux-${musl ? 'musl' : 'gnu'}`
+  }
+  return ''
+}
+
+function assertAllowedAiUrl(raw) {
+  const parsed = new URL(raw)
+  const local = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname.toLowerCase())
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && local)) {
+    throw new Error(`refusing non-HTTPS AI runtime URL: ${raw}`)
+  }
+  return parsed.href
+}
+
+async function ensureAiBinary(env = process.env) {
+  const bin = installedAiBinary(env)
+  if (existsSync(bin)) return bin
+  if (env.GIZ_AI_BIN) {
+    throw new Error(`GIZ_AI_BIN points to a missing file: ${bin}`)
+  }
+  const site = (env.GIZ_AI_SITE || SITE).replace(/\/+$/, '')
+  const catalogUrl = assertAllowedAiUrl(`${site}/ai/releases`)
+  const target = aiTarget()
+  if (!target) {
+    throw new Error(`unsupported platform for giz-ai runtime: ${process.platform}/${process.arch} (see ${SITE}/qwen4)`)
+  }
+  const resp = await fetch(catalogUrl, { signal: AbortSignal.timeout(30_000) })
+  if (!resp.ok) {
+    throw new Error(`cannot read AI runtime catalog: HTTP ${resp.status} from ${catalogUrl}`)
+  }
+  const entries = await resp.json()
+  if (!Array.isArray(entries)) throw new Error('AI runtime catalog is not a JSON array')
+  let entry = entries.find((item) => item && item.target === target && /^[0-9a-f]{64}$/.test(String(item.sha256 || '')))
+  if (!entry && target === 'aarch64-apple-darwin') {
+    entry = entries.find((item) => item && item.target === 'x86_64-apple-darwin' && /^[0-9a-f]{64}$/.test(String(item.sha256 || '')))
+  }
+  if (!entry) {
+    const available = entries.map((item) => `${item?.target} (${item?.version})`).join(', ')
+    throw new Error(`no giz-ai binary published for ${target} yet (available: ${available || 'none'}; see ${SITE}/qwen4)`)
+  }
+  const digest = String(entry.sha256).toLowerCase()
+  const binUrl = assertAllowedAiUrl(`${site}/ai/bin/${digest}`)
+  process.stderr.write(`Downloading giz-ai ${entry.version} (${entry.target}, binary-only runtime)...\n`)
+  const dl = await fetch(binUrl, { signal: AbortSignal.timeout(10 * 60_000) })
+  if (!dl.ok) throw new Error(`cannot download giz-ai binary: HTTP ${dl.status} from ${binUrl}`)
+  const data = Buffer.from(await dl.arrayBuffer())
+  const actual = createHash('sha256').update(data).digest('hex')
+  if (actual !== digest) {
+    throw new Error(`giz-ai binary SHA-256 mismatch: expected ${digest}, got ${actual}`)
+  }
+  const dir = path.dirname(bin)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${bin}.tmp-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(tmp, data)
+    if (!windows) chmodSync(tmp, 0o755)
+    renameSync(tmp, bin)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch {}
+    throw error
+  }
+  const mb = Math.round(data.length / (1024 * 1024))
+  process.stderr.write(`Installed giz-ai ${entry.version} (${mb} MB, SHA-256 verified) to ${bin}\n`)
+  return bin
+}
+
+export async function runAiRuntime(args, env = process.env) {
+  const bin = await ensureAiBinary(env)
+  const ran = spawnSync(bin, args, { stdio: 'inherit', env })
+  if (ran.error) throw new Error(`cannot run ${bin}: ${ran.error.message}`)
   if (ran.signal) process.kill(process.pid, ran.signal)
   process.exitCode = ran.status ?? 1
 }

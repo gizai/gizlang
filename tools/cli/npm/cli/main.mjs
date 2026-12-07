@@ -4,7 +4,7 @@
 
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
-import { GROUPS, INSTALL_SENTINEL, installedProgram, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
+import { GROUPS, INSTALL_SENTINEL, aiCommand, checkoutToolchain, installedProgram, runAiRuntime, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -1128,7 +1128,13 @@ http uses the client's own OAuth login. Install the chosen client first.`
   giz auth logout`
   return `Giz CLI — AI models, Drive, and Computer from any terminal
 
-Usage
+Local AI (binary-only runtime, zero login, zero telemetry — auto-downloaded & SHA-256 verified on first use)
+  giz serve MODEL [--port 8000]          Serve a local model (OpenAI, Anthropic, MCP APIs)
+  giz ai chat MODEL [PROMPT]             Chat with a local model in the terminal
+  giz pull MODEL                         Download weights into local model cache
+  giz monitor                            Live GPU VRAM, KV cache, and throughput dashboard
+
+Giz Cloud
 ${GIZ_LINES.map((line) => `  ${line}`).join('\n')}
 
 Use giz COMMAND --help for parameters and examples.
@@ -1192,6 +1198,10 @@ function gizCommand(name) {
 async function main() {
   const { positionals, options } = parse(process.argv.slice(2))
   const [first, second] = positionals
+  if (first && aiCommand(first) && !process.env.GIZ_TOOLCHAIN && !checkoutToolchain()) {
+    await runAiRuntime(process.argv.slice(2))
+    return
+  }
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
     await runToolchain('gizlang', process.argv.slice(2))
