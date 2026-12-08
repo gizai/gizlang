@@ -160,7 +160,7 @@ int64_t gizlang_native_run_plugin(
             pos = end + 1;
         }
     }
-    void *library = native_load(path, RTLD_NOW | RTLD_LOCAL);
+    void *library = native_load(path, RTLD_NOW | RTLD_GLOBAL);
     if (path != small_path) free(path);
     if (!library) { native_failed("the plugin does not load"); return -1; }
     Gizlang_Entry entry = (Gizlang_Entry)dlsym(library, "gizlang_entry");
@@ -214,7 +214,7 @@ void *gizlang_native_find(const char *text) {
         char path[4096];
         if (n < sizeof(path)) {
             memcpy(path, at, n); path[n] = 0;
-            void *library = native_load(path, RTLD_NOW | RTLD_LOCAL);
+            void *library = native_load(path, RTLD_NOW | RTLD_GLOBAL);
             void *bound = library ? dlsym(library, name) : NULL;
             if (bound) return bound;
             if (library) dlclose(library);
