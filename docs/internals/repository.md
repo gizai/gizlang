@@ -65,6 +65,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `game` | `game/` | Games: archetype and field-column storage, entity identity, fixed steps, systems, scenes, editor transactions, the Game and its view, online worlds, talk rooms and their minds | @gizai/apps | `ai-agent`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `game/*.giz` |
 | `app-surface` | `app/surface.giz`, `app/netplay.giz` | Surface programs in a page of GizApp (Canvas2D, WebGPU, WebGL) and the players of a networked game on its server: the one unit of gizapp that knows gizgame. An internal build unit of gizapp. | @gizai/apps | `app`, `app-client`, `game`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `app/surface.giz`, `app/netplay.giz` |
 | `app-host` | `app/host.giz`, `app/tui.giz`, `app/window.giz`, `app/play.giz`, `app/arcade.giz` | GizApp's terminal and window front ends on its application host and GizBrowser, and surface programs in a window. An internal build unit of gizapp. | @gizai/apps | `browser`, `app`, `app-client`, `app-surface`, `game`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `app/host.giz`, `app/tui.giz`, `app/window.giz`, `app/play.giz`, `app/arcade.giz` |
+| `game-host` | `game/host/` | Universal data-driven game host and studio runtime: plays any world.json by genre with pure-data catalogs and cluster arcade server | @gizai/apps | `app-host`, `app-surface`, `game`, `ai-agent`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | none |
 | `browser` | `browser/` | GizBrowser (`gizbrowser`): the browser engine. HTML, CSS, style, layout and paint to pixels, with no operating system call of its own | @gizai/browser; `browser/app/`: @gizai/apps | `vm`, `app-client`, `sdk-media`, `sdk-net`, `sdk-format`, `sdk` | `browser/*.giz` |
 | `browser-app` | `browser/app/` | GizBrowser, the desktop web browser: a window of tabs on the engine (gizapp/window), its own pages a GizApp app | @gizai/apps | `app-host`, `app`, `browser`, `db-app`, `model`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | none |
 | `desk-tools` | `desk/feature.giz`, `desk/places.giz`, `desk/hosts.giz`, `desk/computers.giz`, `desk/drive/` | GizDesk's tool contracts, Drive, conversation folders, and computers | @gizai/desk | `app`, `compute`, `db`, `model`, `fs`, `ai-agent`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `desk/feature.giz`, `desk/places.giz`, `desk/hosts.giz`, `desk/computers.giz`, `desk/drive/*.giz`, `desk/drive/view.ghtml` |
@@ -117,6 +118,7 @@ app -> app-client, compute, model, sdk-sql, sdk-net, sdk-format, sdk
 game -> ai-agent, sdk-media, sdk-net, sdk-format, sdk
 app-surface -> app, app-client, game, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
 app-host -> browser, app, app-client, app-surface, game, sdk-media, sdk-net, sdk-format, sdk
+game-host -> app-host, app-surface, game, ai-agent, sdk-media, sdk-net, sdk-format, sdk
 browser -> vm, app-client, sdk-media, sdk-net, sdk-format, sdk
 browser-app -> app-host, app, browser, db-app, model, sdk-media, sdk-sql, sdk-net, sdk-format, sdk
 desk-tools -> app, compute, db, model, fs, ai-agent, sdk-sql, sdk-net, sdk-format, sdk
