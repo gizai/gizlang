@@ -14,13 +14,17 @@
 # activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
+#   --profile PROFILE      install profile: minimal (default, <10 MB), ai, dev, or full
+#   --full                 shorthand for --profile full (install all components up front)
+#   --with C1,C2,...       install additional components up front (e.g. llm,db,compiler)
+#   --yes                  approve component downloads without interactive prompting
 #   --version VERSION      install this published version (default: the newest)
 #   --no-modify-path       do not add the bin directory to shell profiles
 #   --installer FILE       use this downloaded installer (the npm and Homebrew
 #                          packages carry it); its SHA-256 is checked the same way
 #   --if-missing           do nothing when this version is installed already
 #                          (the package wrappers run it before each command)
-# Environment: @VARIABLES@_INSTALL (default ~/@HOME@), NO_MODIFY_PATH=1, NO_NEXT=1
+# Environment: @VARIABLES@_INSTALL (default ~/@HOME@), GIZ_PROFILE, GIZ_YES=1, NO_MODIFY_PATH=1, NO_NEXT=1
 #   (no next command: the npm package runs the one it was given).
 #
 # Everything runs inside main(), called on the last line, so a download that
@@ -82,8 +86,8 @@ Use the browser Playground meanwhile: $SITE/play. Release status: $SITE/download
 
 download() { # URL FILE
 	if command -v curl >/dev/null 2>&1; then
-		if [ -n "$KEY" ]; then curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -H "Authorization: Bearer $KEY" -o "$2" "$1"
-		else curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; fi
+		if [ -n "$KEY" ]; then curl --proto '=https' --tlsv1.2 --compressed -fsSL --retry 3 -H "Authorization: Bearer $KEY" -o "$2" "$1"
+		else curl --proto '=https' --tlsv1.2 --compressed -fsSL --retry 3 -o "$2" "$1"; fi
 	elif command -v wget >/dev/null 2>&1; then
 		if [ -n "$KEY" ]; then wget --https-only -q --header="Authorization: Bearer $KEY" -O "$2" "$1"
 		else wget --https-only -q -O "$2" "$1"; fi
@@ -186,19 +190,30 @@ resolve_access() {
 main() {
 	wanted=""
 	local_installer=""
+	profile="${GIZ_PROFILE:-minimal}"
+	with_components=""
+	auto_yes="${GIZ_YES:-0}"
 	if_missing=0
 	path_changes=1
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
 	while [ $# -gt 0 ]; do
 		case "$1" in
+			--profile) [ $# -ge 2 ] || fail "--profile needs a value (minimal, ai, dev, full)"; profile=$2; shift 2 ;;
+			--full) profile="full"; shift ;;
+			--with) [ $# -ge 2 ] || fail "--with needs a comma-separated component list"; with_components=$2; shift 2 ;;
+			--yes | -y) auto_yes=1; shift ;;
 			--version) [ $# -ge 2 ] || fail "--version needs a value"; wanted=$2; shift 2 ;;
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;
-			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
+			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--profile minimal|ai|dev|full] [--full] [--with C1,C2] [--yes] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
 			*) fail "unknown option: $1 (see $SITE/docs/quickstart)" ;;
 		esac
 	done
+	case "$profile" in
+		minimal | ai | dev | full) ;;
+		*) fail "unknown --profile: $profile (expected: minimal, ai, dev, full)" ;;
+	esac
 	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
@@ -247,6 +262,14 @@ main() {
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
+	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then
+		comp_args=""
+		if [ "$profile" != "minimal" ]; then comp_args="--profile $profile"; fi
+		if [ -n "$with_components" ]; then comp_args="$comp_args $with_components"; fi
+		if [ "$auto_yes" = 1 ] || [ "$profile" = "full" ]; then comp_args="$comp_args --yes"; fi
+		# shellcheck disable=SC2086
+		"$root/bin/@COMMAND@" component add $comp_args || fail "component installation failed for profile=$profile"
+	fi
 	next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
 	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)

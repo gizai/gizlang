@@ -6,7 +6,8 @@
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
-#   GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT (no next command: the npm package runs the one it was given).
+#   GIZ_PROFILE (minimal|ai|dev|full, default minimal), GIZ_WITH (comma-separated components),
+#   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -31,8 +32,17 @@
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		Write-Host "Downloading the Gizlang $Version installer for $Target"
-		Invoke-WebRequest -UseBasicParsing -Headers $Headers -Uri "$Site/objects/sha256/$Digest" -OutFile $Installer
+		$Profile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { 'minimal' }
+		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $Profile)"
+		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
+		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+		if ($Token -ne '') { $Req.Headers.Add('Authorization', "Bearer $Token") }
+		$Resp = $Req.GetResponse()
+		try {
+			$In = $Resp.GetResponseStream()
+			$Out = [IO.File]::Create($Installer)
+			try { $In.CopyTo($Out) } finally { $Out.Dispose(); $In.Dispose() }
+		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
 		& $Installer --root $Root
@@ -45,6 +55,14 @@
 	}
 	$env:Path = "$Bin;$env:Path"
 	& (Join-Path $Bin '@COMMAND@.exe') --version
+	if ($Profile -ne 'minimal' -or $env:GIZ_WITH) {
+		$CompArgs = @('component', 'add')
+		if ($Profile -ne 'minimal') { $CompArgs += @('--profile', $Profile) }
+		if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
+		if ($env:GIZ_YES -eq '1' -or $Profile -eq 'full') { $CompArgs += '--yes' }
+		& (Join-Path $Bin '@COMMAND@.exe') @CompArgs
+		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$Profile" }
+	}
 	Write-Host ''
 	if (-not $env:NO_NEXT) { Write-Host 'Next:  @COMMAND@ init hello; cd hello; @COMMAND@ run main.giz' }
 	Write-Host "Docs:  $Site/docs/quickstart"
