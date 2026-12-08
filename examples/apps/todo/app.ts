@@ -5,7 +5,7 @@
 // open tab shows a change by itself. Run it with no build: `node app.ts` or `bun app.ts`, then open
 // http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names
 // another database.
-import { app } from "gizapp";
+import { app } from "@giz/app";
 import { Todo } from "./model.ts";
 
 app({ tables: [Todo] }).listen(8080);
