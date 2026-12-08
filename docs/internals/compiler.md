@@ -557,10 +557,10 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 
 | Import | File |
 | --- | --- |
-| `gizdb`, `gizapp`, `gizvm`, `gizdesk` | `db/main.giz`, `app/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
-| `gizdb/PATH`, `gizapp/PATH`, `gizfs/PATH`, `gizai/PATH`, `gizhw/PATH`, `gizbrowser/PATH`, `gizgame/PATH` | `db/PATH.giz`, …: for example `gizai/tensor/core` is `ai/tensor/core.giz`; `gizgame/world` is `game/world.giz`. |
+| `@giz/db`, `@giz/app`, `@giz/vm`, `@giz/desk` | `db/main.giz`, `app/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
+| `@giz/db/PATH`, `@giz/app/PATH`, `@giz/fs/PATH`, `@giz/ai/PATH`, `@giz/hw/PATH`, `@giz/browser/PATH`, `@giz/game/PATH` | `db/PATH.giz`, …: for example `@giz/ai/tensor/core` is `ai/tensor/core.giz`; `@giz/game/world` is `game/world.giz`. |
 
-- `gizlang/NAME` is only the standard library (the SDK). A dependency cannot take a library's name.
+- `gizlang/NAME` is only the standard library (the SDK). Scoped `@giz/*` packages resolve via `giz.work` / `giz.json` manifests (and installed `.giz/deps` or profile components).
 
 - The CLI finds these files when it reads the imports of a script (`sources.giz libraryFile`). It
   gives each one the module name `_gizlang_lib_` + the folder path, with `/` as `__`

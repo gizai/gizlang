@@ -15,6 +15,7 @@ Developer toolchain, CLI, language server, debugger, profiler, package manager, 
 - `tools/repl/`, `tools/codec/`: interactive REPL (`libgiz_tool_repl.so`) and JSON codec generator (`libgiz_tool_codec.so`).
 - `tools/cli/debug.giz`, `tools/cli/debuginfo.giz`: debugger commands and DWARF debug information.
 - `tools/perf/`: low-overhead sampling profiler, flamegraph/critical-path analyzer, and session comparator (`bin/gizlang profile`).
+- `tools/metal/`: fake Objective-C/Metal runtime (`fake_metal.giz`) and MSL syntax checker (`syntax.giz`, `metal_stdlib`) shared by hardware and AI Metal tests.
 - `tools/distribution/` (`package: release`, `package: distribution`): Ed25519-signed release envelopes, modular `@giz/*` component graph (`components.giz`), package/CAS store rules (`packages.giz`), cross-target sysroots, Mach-O/ELF packaging, and installer generation.
 - `tools/conformance/`: external specification test harnesses (Test262, TypeScript, CPython, Node.js, WebAssembly spec, SQL logic tests).
 

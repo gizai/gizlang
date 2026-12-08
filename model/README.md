@@ -1,12 +1,12 @@
-# gizmodel
+# @giz/model
 
-GizModel (`model/`): the application data modeling, policy enforcement, and multi-dialect SQL AST/parser layer built on `gizlang/sql` and `gizfs`.
+GizModel (`model/`): the application data modeling, policy enforcement, and multi-dialect SQL AST/parser layer built on `gizlang/sql`.
 
 ```ts
-import * as Model from "gizmodel/model";
-import * as Policy from "gizmodel/policy";
-import * as Data from "gizmodel/data";
-import * as Query from "gizmodel/query";
+import * as Model from "@giz/model/model";
+import * as Policy from "@giz/model/policy";
+import * as Data from "@giz/model/data";
+import * as Query from "@giz/model/query";
 ```
 
 ## Layout
