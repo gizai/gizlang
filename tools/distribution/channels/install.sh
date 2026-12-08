@@ -14,7 +14,7 @@
 # activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
-#   --profile PROFILE      install profile: full (default), minimal (<10 MB), ai, or dev
+#   --profile PROFILE      install profile: minimal (default, <10 MB), ai, dev, or full
 #   --full                 shorthand for --profile full (install all components up front)
 #   --with C1,C2,...       install additional components up front (e.g. llm,db,compiler)
 #   --yes                  approve component downloads without interactive prompting
@@ -190,7 +190,7 @@ resolve_access() {
 main() {
 	wanted=""
 	local_installer=""
-	profile="${GIZ_PROFILE:-full}"
+	profile="${GIZ_PROFILE:-minimal}"
 	with_components=""
 	auto_yes="${GIZ_YES:-0}"
 	if_missing=0
