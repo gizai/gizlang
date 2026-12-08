@@ -759,7 +759,30 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
     fprintf(stderr,"gizlang: %s: %s\n",argv[1],strerror(errno));_exit(127);
 }
 #endif
+int gizlang_live_program(char *generation,size_t room);
 int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
+#if !defined(_WIN32)
+    /* When single bin/gizlang is hard-linked beside EXE.program (hostedProgram) or invoked as
+     * a live host (--prebuilt, --run-tests, _live_exec), dispatch directly into gizlangLiveMain
+     * with zero separate live binary duplication. */
+    extern int32_t gizlangLiveMain(int32_t argc, char **argv) __attribute__((weak));
+    static int live_entered = 0;
+    if (!live_entered && gizlangLiveMain) {
+        char live_gen[4096];
+        if (gizlang_live_program(live_gen, sizeof live_gen) == 1) {
+            live_entered = 1;
+            return gizlangLiveMain(argc, argv);
+        }
+        if (argc >= 2 && argv && argv[1] && (strcmp(argv[1], "--prebuilt") == 0 || strcmp(argv[1], "--run-tests") == 0)) {
+            live_entered = 1;
+            return gizlangLiveMain(argc, argv);
+        }
+        if (argc >= 4 && argv && argv[1] && strcmp(argv[1], "_live_exec") == 0) {
+            live_entered = 1;
+            return gizlangLiveMain(argc - 1, argv + 1);
+        }
+    }
+#endif
     gizlang_spawn_dies_with_parent=1;
     gizlang_limits_enter_if_asked();  /* before any of its code: nothing starts outside */
     (void)gizlang_cpu_level();  /* a wrong GIZLANG_CPU stops the program here, not at its first vector call */
