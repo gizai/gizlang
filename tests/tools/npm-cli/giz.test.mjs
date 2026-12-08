@@ -484,7 +484,7 @@ test('Gizlang commands and gizdb run the installed toolchain; an unknown command
   }
   await assert.rejects(exec(process.execPath, [cli, 'run', 'main.giz', '--json'], { env }), (error) => error.code === 3 && error.stdout === 'gizlang run main.giz --json\n')
   await assert.rejects(exec(process.execPath, [cli, 'help', 'deploy'], { env }), (error) => error.code === 3 && error.stdout === 'gizlang help deploy\n')
-  const gizdb = fileURLToPath(new URL('../cli/gizdb.mjs', import.meta.url))
+  const gizdb = fileURLToPath(new URL('../../../tools/cli/npm/cli/gizdb.mjs', import.meta.url))
   await assert.rejects(exec(process.execPath, [gizdb, 'serve', '--port', '5432'], { env }), (error) => error.code === 3 && error.stdout === 'gizdb serve --port 5432\n')
   // giz.ai's own commands stay here.
   const { stdout } = await exec(process.execPath, [cli, 'credits', '--help'], { env })
@@ -506,7 +506,7 @@ test('GIZ_TOOLCHAIN runs a checkout\'s gizlang as giz, installs nothing, and --v
 test('help lists the toolchain commands from the generated table without the toolchain; --version names both', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'giz-cli-list-'))
   const env = { ...process.env, HOME: home, GIZ_INSTALL: path.join(home, '.giz') }
-  const table = JSON.parse(await readFile(new URL('../cli/gizlang-commands.json', import.meta.url), 'utf8'))
+  const table = JSON.parse(await readFile(new URL('../../../tools/cli/npm/cli/gizlang-commands.json', import.meta.url), 'utf8'))
   const daily = table.groups.find((group) => group.name === 'Daily work').commands.map((command) => command.name)
   assert.ok(['init', 'run', 'check', 'test', 'build'].every((name) => daily.includes(name)))
   for (const args of [['--help'], ['help']]) {
