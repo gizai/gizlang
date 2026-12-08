@@ -46,7 +46,7 @@ To run one command without an install: `npx @gizai/cli run main.giz`.
 
 The base installation (`@giz/core`, ~5.4 MiB download / 20 MB on disk) ships one zero-glibc static-pie executable
 (`gizlang`) that loads modular `.so` components (`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`,
-`@giz/vm`, `@giz/desk`) on demand via `gizlang component add` with zero runtime duplication. For example, a complete
+`@giz/vm`, `@giz/desk`) on demand via `giz component add` with zero runtime duplication. For example, a complete
 local LLM install (`--profile ai`) is ~10.9 MiB download / ~42 MB on disk (`core` + `hw` + `ai-core` + `llm`, with
 zero storage, web, or multimodal dependencies). See [Packages and components](guides/packages.md).
 
@@ -71,7 +71,7 @@ cd hello
 | `main.test.giz` | Its test |
 | `giz.json` | The package manifest, entry file, and toolchain version |
 
-`gizlang init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
+`giz init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
 
 ## 3. Run it
 
@@ -136,8 +136,8 @@ runtime library. To copy a macOS executable to a machine without the toolchain, 
 
 | Task | How |
 | --- | --- |
-| Upgrade | `gizlang component upgrade --yes` (or `npm install -g @gizai/cli@latest` for the `giz` wrapper) |
-| Pin a project's version | `gizlang init` writes `giz.json` (TypeScript templates use the `gizlang` section of `package.json`). `GIZ_VERSION=VERSION` selects a version for one command. |
+| Upgrade | `giz component upgrade --yes` (or `npm install -g @gizai/cli@latest` for the npm package) |
+| Pin a project's version | `giz init` writes `giz.json` (TypeScript templates use the `gizlang` section of `package.json`). `GIZ_VERSION=VERSION` selects a version for one command. |
 | Use an editor | `giz vscode` installs the Gizlang extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `giz lsp` and `giz debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
 | Uninstall | `npm uninstall -g @gizai/cli`, then remove `~/.giz`. |
 

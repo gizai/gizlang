@@ -55,6 +55,9 @@
 	}
 	$env:Path = "$Bin;$env:Path"
 	& (Join-Path $Bin '@COMMAND@.exe') --version
+	if ('@COMMAND@' -ne 'giz' -and -not (Test-Path (Join-Path $Bin 'giz.exe'))) {
+		Copy-Item (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe') -ErrorAction SilentlyContinue
+	}
 	if ($Profile -ne 'minimal' -or $env:GIZ_WITH) {
 		$CompArgs = @('component', 'add')
 		if ($Profile -ne 'minimal') { $CompArgs += @('--profile', $Profile) }
@@ -64,6 +67,6 @@
 		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$Profile" }
 	}
 	Write-Host ''
-	if (-not $env:NO_NEXT) { Write-Host 'Next:  @COMMAND@ init hello; cd hello; @COMMAND@ run main.giz' }
+	if (-not $env:NO_NEXT) { Write-Host 'Next:  giz init hello; cd hello; giz run main.giz' }
 	Write-Host "Docs:  $Site/docs/quickstart"
 }

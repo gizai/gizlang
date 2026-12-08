@@ -15,7 +15,7 @@
 Gizlang compiles `.giz` programs through LLVM to native code. This repository holds the open-source Apache-2.0 language,
 compiler, runtime, standard library, developer tools, GizModel, GizApp, GizBrowser, GizHW and polyglot VM. Official
 platform components (`@giz/llm`, `@giz/db`, `@giz/fs`, `@giz/compute`, `@giz/game`, `@giz/desk`) install on demand into
-the same single-binary toolchain via `gizlang component add`.
+the same single-binary toolchain via `giz component add`.
 
 The platform has one contract across the stack: typed source is the source of truth. A model can drive storage,
 validation, forms and live views; a typed function can become an agent tool; the same compiler checks the program,
@@ -27,16 +27,12 @@ Use the [Playground](https://gizstack.com/play) without installing anything, or 
 Todo application template:
 
 ```sh
-# Standalone single-binary install (no Node.js required):
-curl -fsSL https://gizstack.com/install | sh
-gizlang init my-app --template todo
-cd my-app && gizlang live app.ts
-
-# Or via npm (installs the `giz` CLI wrapper):
 npm install -g @gizai/cli
 giz init my-app --template todo
 cd my-app && giz live app.ts
 ```
+
+Without Node.js (standalone 5.4 MiB zero-glibc binary for CI, servers, or containers): `curl -fsSL https://gizstack.com/install | sh` (see [Quickstart](docs/quickstart.md)).
 
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
