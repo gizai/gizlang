@@ -144,12 +144,12 @@ if not contains -- "$bin" \$PATH; set -gx PATH "$bin" \$PATH; end
 ENV
 	line=". \"$root/env\""
 	zshrc="${ZDOTDIR:-$HOME}/.zshrc"
-	for profile in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" "$zshrc"; do
-		case "$profile" in
-			"$HOME/.bash_profile") [ -f "$profile" ] || continue ;;
-			"$zshrc") [ -f "$profile" ] || command -v zsh >/dev/null 2>&1 || continue ;;
+	for rc_file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" "$zshrc"; do
+		case "$rc_file" in
+			"$HOME/.bash_profile") [ -f "$rc_file" ] || continue ;;
+			"$zshrc") [ -f "$rc_file" ] || command -v zsh >/dev/null 2>&1 || continue ;;
 		esac
-		add_line "$profile" "$line"
+		add_line "$rc_file" "$line"
 	done
 	if command -v fish >/dev/null 2>&1 || [ -d "$HOME/.config/fish" ]; then
 		mkdir -p "$HOME/.config/fish/conf.d"
@@ -259,7 +259,7 @@ main() {
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
-	if [ "@COMMAND@" != "giz" ] && [ ! -e "$root/bin/giz" ]; then
+	if [ "@COMMAND@" != "giz" ]; then
 		ln -sf "@COMMAND@" "$root/bin/giz" 2>/dev/null || true
 	fi
 	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then

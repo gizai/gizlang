@@ -32,8 +32,8 @@
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		$Profile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { '@DEFAULT_PROFILE@' }
-		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $Profile)"
+		$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { '@DEFAULT_PROFILE@' }
+		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $InstallProfile)"
 		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
 		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
 		if ($Token -ne '') { $Req.Headers.Add('Authorization', "Bearer $Token") }
@@ -55,16 +55,16 @@
 	}
 	$env:Path = "$Bin;$env:Path"
 	& (Join-Path $Bin '@COMMAND@.exe') --version
-	if ('@COMMAND@' -ne 'giz' -and -not (Test-Path (Join-Path $Bin 'giz.exe'))) {
-		Copy-Item (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe') -ErrorAction SilentlyContinue
+	if ('@COMMAND@' -ne 'giz') {
+		Copy-Item -Force (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe') -ErrorAction SilentlyContinue
 	}
-	if ($Profile -ne 'minimal' -or $env:GIZ_WITH) {
+	if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
 		$CompArgs = @('component', 'add')
-		if ($Profile -ne 'minimal') { $CompArgs += @('--profile', $Profile) }
+		if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
 		if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
-		if ($env:GIZ_YES -eq '1' -or $Profile -eq 'full') { $CompArgs += '--yes' }
+		if ($env:GIZ_YES -eq '1' -or $InstallProfile -eq 'full') { $CompArgs += '--yes' }
 		& (Join-Path $Bin '@COMMAND@.exe') @CompArgs
-		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$Profile" }
+		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
 	}
 	Write-Host ''
 	if (-not $env:NO_NEXT) { Write-Host 'Next:  giz init hello; cd hello; giz run main.giz' }
