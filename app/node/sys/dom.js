@@ -319,6 +319,7 @@ const host = {
   },
   online: () => navigator.onLine,
   hidden: () => D.visibilityState == "hidden",
+  prefersDark: () => matchMedia("(prefers-color-scheme:dark)").matches,
   stored: (key) => {
     try {
       const v = localStorage.getItem(key);
