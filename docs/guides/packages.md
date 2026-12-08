@@ -23,7 +23,8 @@ exposes `giz`, which delegates toolchain commands to `gizlang`).
 
 ### Manage components
 
-Install a minimal base or add capabilities on demand. Every download shows its package, version, size, and
+The default install (`--profile full`) installs all official components up front; or start with `--profile minimal`
+and add capabilities on demand. Every download shows its package, version, size, and
 Ed25519 signer and requires explicit approval (`[y/N]`, `--yes`, or `GIZ_YES=1`). Non-interactive environments
 and `GIZ_OFFLINE=1` never download silently.
 
@@ -42,7 +43,7 @@ gizlang component gc                         # reclaim unreferenced blobs from ~
 | `minimal` | `core` (`bin/gizlang` + package/component manager) | ~5.4 MiB download / ~20 MB disk |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) | ~10.9 MiB download / ~42 MB disk |
 | `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) | ~92 MiB download |
-| `full` | All 25 official `@giz/*` components | ~245 MiB download |
+| `full` *(default)* | All 25 official `@giz/*` components | ~245 MiB download |
 
 ## Declare a package (`giz.json`)
 
