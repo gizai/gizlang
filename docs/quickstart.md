@@ -33,8 +33,8 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script installs the standalone single-binary toolchain (`gizlang` and `gizdb`)
-without colliding with the `giz` product CLI:
+Without Node.js, the install script installs the standalone zero-glibc single-binary toolchain (`gizlang`, plus the
+thin `gizdb` command wrapper when `@giz/db` is installed) without colliding with the `giz` product CLI:
 
 ```sh
 curl -fsSL https://gizstack.com/install | sh
@@ -44,16 +44,18 @@ curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-The base installation ships one zero-glibc static-pie executable (`gizlang`) with modular `.so` components
-(`@giz/llm`, `@giz/compiler`, `@giz/db`, `@giz/ide`, `@giz/game`, `@giz/vm`, `@giz/desk`) installed on demand
-via `gizlang component add` with zero runtime duplication; see [Packages and components](guides/packages.md).
+The base installation (`@giz/core`, ~5.4 MiB download / 20 MB on disk) ships one zero-glibc static-pie executable
+(`gizlang`) that loads modular `.so` components (`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`,
+`@giz/vm`, `@giz/desk`) on demand via `gizlang component add` with zero runtime duplication. For example, a complete
+local LLM install (`--profile ai`) is ~10.9 MiB download / ~42 MB on disk (`core` + `hw` + `ai-core` + `llm`, with
+zero storage, web, or multimodal dependencies). See [Packages and components](guides/packages.md).
 
 ### Platforms
 
-The published toolchain runs on Linux x86-64 (glibc 2.27 or later), Windows x64 and Intel macOS 11 or later.
-macOS uses Apple's Command Line Tools to compile and link programs. An Apple Silicon release is not published yet;
-use the [Playground](https://gizstack.com/play) or a supported machine. A program built for
-Linux x86-64 or ARM64 is static, with the Gizlang C library in it. The
+On Linux x86-64, `bin/gizlang` is a zero-glibc static-pie executable (no system glibc runtime required). Windows x64
+and Intel macOS 11 or later are also published; macOS uses Apple's Command Line Tools to compile and link programs. An
+Apple Silicon release is not published yet; use the [Playground](https://gizstack.com/play) or a supported machine. A
+program built for Linux x86-64 or ARM64 is static, with the Gizlang C library in it. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
@@ -134,8 +136,8 @@ runtime library. To copy a macOS executable to a machine without the toolchain, 
 
 | Task | How |
 | --- | --- |
-| Upgrade | `npm install -g @gizai/cli@latest` |
-| Pin a project's version | `giz init` puts `"version"` in the `gizlang` section of `package.json`. `giz` then runs that version in the folder and below, and installs it on first use. `GIZ_VERSION=VERSION` selects a version for one command. |
+| Upgrade | `gizlang component upgrade --yes` (or `npm install -g @gizai/cli@latest` for the `giz` wrapper) |
+| Pin a project's version | `gizlang init` writes `giz.json` (TypeScript templates use the `gizlang` section of `package.json`). `GIZ_VERSION=VERSION` selects a version for one command. |
 | Use an editor | `giz vscode` installs the Gizlang extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `giz lsp` and `giz debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
 | Uninstall | `npm uninstall -g @gizai/cli`, then remove `~/.giz`. |
 

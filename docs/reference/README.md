@@ -17,10 +17,10 @@ The written specifications are in this folder. The command line, the standard li
 | [Compile errors and run-time faults](language.md#diagnostics) | Every error code and fault code |
 | [SQL functions](sql.md) | Every SQL function that GizDB runs, by subject |
 | [Language model formats](llm-formats.md) | Every model, weight and KV format the language model stack reads, runs and writes; the model folder byte by byte |
-| [Standard library](https://gizstack.com/docs/reference/sdk) | Every `gizlang:NAME` module with its public declarations (generated) |
+| [Standard library](https://gizstack.com/docs/reference/sdk) | Every `gizlang/NAME` module with its public declarations (generated) |
 | [gizdb](https://gizstack.com/docs/reference/gizdb) | The database: open, query, typed queries, the server (generated) |
 | [gizapp](https://gizstack.com/docs/reference/gizapp) | The web framework: pages, models, actions, live views (generated) |
 | [gizfs](https://gizstack.com/docs/reference/gizfs) | Buckets and objects, embedded or on a range of machines (generated) |
 | [gizai](https://gizstack.com/docs/reference/gizai) | Tensors, gradients, kernels and models (generated) |
 | [gizhw](https://gizstack.com/docs/reference/gizhw) | GPUs, NPUs, cameras, audio, codecs and other devices (generated) |
-| [Game simulation](https://github.com/gizai/gizlang/blob/main/game/README.md) | World, components, fixed ticks, scenes and editing transactions; rendering and browser surfaces use the shared SDK and GizApp |
+| [Game simulation](../guides/games.md) | World, components, fixed ticks, scenes and editing transactions; rendering and browser surfaces use the shared SDK and GizApp |

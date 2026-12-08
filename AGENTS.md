@@ -77,7 +77,6 @@ bin/gizlang profile run -- CMD     # record CMD; then explain, phases, critical-
 bin/gizlang debug FILE.giz ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
 bin/gizlang structure              # package imports, concepts and test data against structure/ (0 violations)
 bin/giz auth login                 # giz.ai's commands (tools/cli/npm, Node.js); bin/giz hands the rest to bin/gizlang
-bin/gizlang tools/browser/guidebook.giz BASE docs/images/guidebook [NAME...]  # retake the guidebook's GizDesk screenshots from a running Desk
 ```
 
 - Work in the one main checkout. Make no copy of the tree: no clone, export or temporary folder of it, on this host or

@@ -15,9 +15,11 @@ the `https://gizstack.com/packages` registry API, and supply-chain verification.
 A Gizlang installation puts one primary executable on your `PATH`: `gizlang` (the `@gizai/cli` npm wrapper also
 exposes `giz`, which delegates toolchain commands to `gizlang`).
 
-- **Single zero-glibc host (`bin/gizlang`)**: holds the CLI, live-reload host, core standard library, runtime, TLS, and SQLite once (stripped; 3D/window/media SDK lives in `@giz/sdk-media` so headless/LLM installs stay lean).
-- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`) is compiled once and shared via `DT_NEEDED`.
-- **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
+- **Ultra-thin zero-glibc host (`bin/gizlang`, `@giz/core`, ~5.4 MiB download / 20 MB disk)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
+- **Developer CLI plugin (`libgiz_tool_dev.so`, inside `@giz/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@giz/compiler` is installed.
+- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/ai-ml`, `@giz/ai-agent`, `@giz/llm`, `@giz/ai`, `@giz/ai-train`, `@giz/compute`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`, `@giz/desk`) is compiled once and linked via exact `DT_NEEDED` dependencies. Extended non-LLM SDK modules (3D/glTF/meshdraw/SQL/SQLite/HTML/CSV/Protobuf/window/audio/camera) live in `@giz/sdk-media` so headless/LLM installs stay minimal.
+- **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`dev`, `llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
+- **Unified profile `lib/` + native `RPATH`**: installing components hardlinks all active `.so` files from `~/.giz/store` into `${profileRoot}/lib/` with zero extra disk copies; every `.so` carries native relative `RPATH` (`$ORIGIN/../../../lib` on Linux, `@loader_path/../../../lib` on macOS). All archives are compressed with `zstd -19`.
 
 ### Manage components
 
@@ -35,12 +37,12 @@ gizlang component remove ai-media            # remove a component from the activ
 gizlang component gc                         # reclaim unreferenced blobs from ~/.giz/store
 ```
 
-| Profile | Included components |
-| --- | --- |
-| `minimal` | `core` (`bin/gizlang` + package manager) |
-| `ai` | `core`, `llm` (plus shared `hw`, `ai-core` — zero `fs`, zero `model`, zero multimodal) |
-| `dev` | `core`, `compiler`, `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) |
-| `full` | All official `@giz/*` components |
+| Profile | Included components | Typical Linux x86-64 footprint |
+| --- | --- | --- |
+| `minimal` | `core` (`bin/gizlang` + package/component manager) | ~5.4 MiB download / ~20 MB disk |
+| `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) | ~10.9 MiB download / ~42 MB disk |
+| `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) | ~92 MiB download |
+| `full` | All 25 official `@giz/*` components | ~245 MiB download |
 
 ## Declare a package (`giz.json`)
 

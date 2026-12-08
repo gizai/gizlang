@@ -18,14 +18,13 @@ shape. Thus you do not need to add a new test to a list.
 |---|---|
 | `language/` | The language: `core/` (the numbered cases of the specification), `values/`, `types/`, `functions/`, `control/`, `ownership/`, `syntax/`, `markup/`, `programs/`, `node/` (idiomatic TypeScript programs that print what Node prints), `corpus/` (generated programs), `graphs/` (graph input), `packages/` (manifests and dependencies). |
 | `language/typescript/` | TypeScript forms lowered onto the core: templates, conditional and coalescing expressions, arrows, switch, braceless bodies, logical assignment, call spread, const contents, numeric literals and separators, union narrowing, `for (;;)` loops and `++`, destructuring, optional values (`x?: T`, `T \| undefined`, `?.`, `!`) and parameter defaults. |
-| `sdk/MODULE/` | Each `gizlang:MODULE`. |
+| `sdk/MODULE/` | Each `gizlang/MODULE`. |
 | `compiler/MODULE/` | Compiler module tests, including npm resolution and lockfile readers. |
 | `runtime/` | `system/` (files, network, processes, TLS), `tasks/` (tasks, channels, cells, threads, parallel), `ffi/` (C calls). |
-| `tools/NAME/` | Each command: `codec`, `edit`, `faults`, `levels` (portable CPU levels), `live`, `lsp`, `repl`, `scripts`, `stable`, `units`, `wasm32`. |
-| `db/` | GizDB and the PostgreSQL protocol (`sdk/postgres/cluster/` runs the client against a real server). `db/execution/`, `db/kafka/` and `db/replication/` are nested scenario suites that the runner finds independently. |
-| `app/` | The web platform. `browser/app/` runs the browser app's journeys in a real browser, on desktop and phone, through the DevTools protocol (`cdp.giz`). |
+| `hw/`, `model/`, `vm/` | Hardware discovery and codecs, typed data models and SQL dialects, and JS/TS/Python/Wasm/Lua virtual machines. |
+| `tools/NAME/` | Each command and distribution suite: `codec`, `debug`, `distribution`, `doc`, `edit`, `faults`, `levels` (portable CPU levels), `live`, `lsp`, `npm`, `repl`, `scripts`, `stable`, `structure`, `units`, `vscode`, `wasm32`. |
+| `app/`, `browser/` | GizApp web platform and GizBrowser engine journeys (including real browser tests via DevTools protocol `cdp.giz`). |
 | `examples/` | That each official program in `examples/` builds with no warning and the apps pass their tests. `giz test` also runs each recipe of `examples/` as a golden case: its `// expect:` lines. |
-| `docs/` | That each runnable example of the docs prints what its page says. |
 | `bench/` | That the benchmarks still build and agree. |
 
 ## How to run tests

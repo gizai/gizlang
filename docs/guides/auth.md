@@ -19,7 +19,7 @@ pages, and it passes the words and the actions to the components.
 ## Run a complete sign-in app
 
 After [installing the toolchain](../quickstart.md), copy the
-[Atlas example](https://github.com/gizai/gizlang/tree/main/examples/apps/atlas) into an empty project folder. Its
+Atlas reference app (`examples/apps/atlas`) into an empty project folder. Its
 `app.ts` turns sign-in on when a password and a stable session secret are set:
 
 ```sh

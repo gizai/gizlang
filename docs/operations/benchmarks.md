@@ -84,8 +84,7 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.giz`. A local res
 ### GizDB: typed records in a program
 
 One million typed records go in through `Db.insertAll` and come back through `Query`, with the engine in the program's
-process, in memory and on disk. Polars and DuckDB do the same work in Python
-([README](https://github.com/gizai/gizlang/blob/main/bench/db/records/README.md)).
+process, in memory and on disk. Polars and DuckDB do the same work in Python (`bench/db/records/README.md`).
 
 :::bench{suite="db/records"}
 :::
@@ -205,7 +204,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/js/README.md)) |
 | `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/langarena/README.md)) |
 | `ai/llm`, `ai/serving`, `ai/diffusion` | vLLM, MAX, ComfyUI, WanGP | a GPU and the model files that each README names |
-| `agent/terminal` | Codex CLI | a Docker host and Terminal-Bench 2.1 runs ([README](https://github.com/gizai/gizlang/blob/main/bench/agent/terminal/README.md)) |
+| `agent/terminal` | Codex CLI | a Docker host and Terminal-Bench 2.1 runs (`bench/agent/terminal/README.md`) |
 
 The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it once:
 
@@ -213,7 +212,7 @@ The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it
 bin/gizlang bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, ClickBench 10M, into ~/gizdb-bench
 ```
 
-`GIZDB_BENCH_DATA` moves the folder. [bench/db/README.md](https://github.com/gizai/gizlang/blob/main/bench/db/README.md) lists every setting.
+`GIZDB_BENCH_DATA` moves the folder (`bench/db/README.md` lists every setting).
 
 ### 3. Run
 

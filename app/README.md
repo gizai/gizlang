@@ -11,7 +11,7 @@ separate package or import name. A web server does not build or load the rendere
   over SQLite or PostgreSQL.
 - An optional browser kernel adds interaction to the pages that need it. Static pages do not need it.
 - Kernel transfer size and application costs must name the measured revision.
-- [bench/app](../bench/app/app/README.md) contains dated comparisons with other stacks.
+- `bench/app/app/README.md` contains dated comparisons with other stacks.
 
 | Topic | Owner |
 | --- | --- |
@@ -206,9 +206,9 @@ as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented
 the device's answers: the validation of the frame's commands and a timing readback), declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
-[Collect](../examples/games/collect), [Nebula Drift](../examples/games/nebula), [Skyshard](../examples/games/skyshard) and
-[Emberwood](../examples/games/emberwood) use this host with a game World. [Model viewer](../examples/apps/viewer)
-uses it without importing `gizgame`. Neither creates another server, loader, asset graph or browser runtime.
+Collect (`examples/games/collect`), Nebula Drift (`examples/games/nebula`), Skyshard (`examples/games/skyshard`) and
+Emberwood (`examples/games/emberwood`) use this host with a game World. Model viewer (`examples/apps/viewer`)
+uses it without importing `@giz/game`. Neither creates another server, loader, asset graph or browser runtime.
 
 ## Offline apps
 
@@ -247,19 +247,19 @@ reference app, and [tests/app/hosts](../tests/app/hosts/run.giz) runs it on each
 
 ## The reference app
 
-[Atlas](../examples/apps/atlas) is the complete app on GizApp: pages, live reads, an Action of its own, sign-in and
-per-deal grants through the Gate. `bin/gizlang tests/app/run.giz` drives it end to end as a built server.
+Atlas (`examples/apps/atlas`) is the complete app on GizApp: pages, live reads, an Action of its own, sign-in and
+per-deal grants through the Gate. `tests/app/run.giz` drives it end to end as a built server.
 
 ## Terminal and window apps
 
-`gizapp/host` serves the app on a Unix socket of the run and starts its front end. The app does not know its front end;
+`@giz/app/host` serves the app on a Unix socket of the run and starts its front end. The app does not know its front end;
 the program's `main` joins the two.
 
 ```gizlang
-import * as Host from "gizapp/host";
-import * as Tui from "gizapp/tui";
-import * as Pages from "gizapp/pages";
-import * as Local from "gizdb/app";
+import * as Host from "@giz/app/host";
+import * as Tui from "@giz/app/tui";
+import * as Pages from "@giz/app/pages";
+import * as Local from "@giz/db/app";
 
 function pages(): Pages.Site {
     return Pages.site([Pages.markdown("/", "# Notes")], [], []);

@@ -12,9 +12,10 @@
 
 </div>
 
-Gizlang compiles `.giz` programs through LLVM to native code. GizApp, GizDB, GizFS and GizAI are libraries in the
-same toolchain: start with one process and an embedded database, then connect external databases, storage, models or
-agent tools when the application needs them.
+Gizlang compiles `.giz` programs through LLVM to native code. This repository holds the open-source Apache-2.0 language,
+compiler, runtime, standard library, developer tools, GizModel, GizApp, GizBrowser, GizHW and polyglot VM. Official
+platform components (`@giz/llm`, `@giz/db`, `@giz/fs`, `@giz/compute`, `@giz/game`, `@giz/desk`) install on demand into
+the same single-binary toolchain via `gizlang component add`.
 
 The platform has one contract across the stack: typed source is the source of truth. A model can drive storage,
 validation, forms and live views; a typed function can become an agent tool; the same compiler checks the program,
@@ -26,6 +27,8 @@ Use the [Playground](https://gizstack.com/play) without installing anything, or 
 Todo application template:
 
 ```sh
+curl -fsSL https://gizstack.com/install | sh
+# Or via npm (adds the `giz` product CLI wrapper):
 npm install -g @gizai/cli
 giz init my-app --template todo
 cd my-app
@@ -35,9 +38,11 @@ giz live app.ts
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
-The published toolchain runs on Linux x86-64 with glibc 2.27 or later, Windows x64 and Intel macOS 11 or later.
-macOS needs Apple's Command Line Tools (`xcode-select --install`). See
-[installation and platform requirements](docs/quickstart.md) before installing.
+The base installation is one zero-glibc static-pie Linux x86-64 binary (`gizlang`, ~5.4 MiB download / 20 MB on disk)
+that loads modular `.so` components (`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`, `@giz/vm`,
+`@giz/desk`) on demand with zero runtime duplication. Windows x64 and Intel macOS 11+ (with Apple's Command Line Tools,
+`xcode-select --install`) are also published. See [installation and platform requirements](docs/quickstart.md) and
+[Packages and components](docs/guides/packages.md) before installing.
 
 ## Choose a path
 
@@ -81,7 +86,7 @@ The shortest source checkout loop is:
 
 ```sh
 bin/gizlang bootstrap
-bin/gizlang test tests/docs/run.giz
+bin/gizlang test language
 bin/gizlang structure
 ```
 
@@ -95,8 +100,8 @@ Gizlang is pre-1.0 (`0.y.z`); language and runtime contracts can change before 1
 records user-visible changes. The compiler and runtime have not had an independent security review. Do not run
 untrusted code in the same process as sensitive data.
 
-GizDesk is an AGPL-3.0-only application built from Gizlang. GizStack is the separately operated cloud service; neither
-is required to use the language and libraries.
+GizStack is the separately operated cloud platform and hosts the official `@giz/*` package registry; neither a cloud
+account nor any optional component is required to build and run Gizlang programs locally.
 
 ## Community and license
 
