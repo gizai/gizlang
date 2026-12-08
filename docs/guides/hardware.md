@@ -18,10 +18,10 @@ An empty list is not a claim that the host has no devices.
 | Task | Owner | Next step |
 | --- | --- | --- |
 | CPU features, caches and memory nodes | `gizlang/machine` | [System internals](../internals/system.md) |
-| Discover devices, sensors and board readings | `gizhw/device` | [Hardware reference](https://gizstack.com/docs/reference/gizhw) |
+| Discover devices, sensors and board readings | `@giz/hw/device` | [Hardware reference](https://gizstack.com/docs/reference/hw) |
 | Allocate device memory and execute compute kernels | `gizhw/gpu`, `gizhw/kernel` | [GPU tensors](compute.md#step-2-the-same-work-on-a-gpu) |
 | Tensor math, gradients and model execution | `gizai` | [Compute and generative AI](compute.md) |
-| Cameras, audio, video codecs, input, TPM and RDMA | The corresponding `gizhw` module | [Hardware reference](https://gizstack.com/docs/reference/gizhw) |
+| Cameras, audio, video codecs, input, TPM and RDMA | The corresponding `@giz/hw` module | [Hardware reference](https://gizstack.com/docs/reference/hw) |
 | File, socket or process I/O | `gizlang/system` | [Language guide](language.md#files-and-the-network) |
 
 Device nodes and drivers have operating-system permissions. Pass the required `System` or opened device to the

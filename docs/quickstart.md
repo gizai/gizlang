@@ -33,8 +33,8 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script installs the standalone zero-glibc single-binary toolchain (`gizlang`, plus the
-thin `gizdb` command wrapper when `@giz/db` is installed) without colliding with the `giz` product CLI:
+Without Node.js, the install script installs the standalone zero-glibc single-binary toolchain (`giz`, with `gizlang`
+as a compatible alias):
 
 ```sh
 curl -fsSL https://gizstack.com/install | sh
@@ -61,7 +61,7 @@ program built for Linux x86-64 or ARM64 is static, with the Gizlang C library in
 ## 2. Make a project
 
 ```sh
-gizlang init hello
+giz init hello
 cd hello
 ```
 
