@@ -329,6 +329,7 @@ const host = {
   },
   store: (key, v) => { try { localStorage.setItem(key, v); } catch {} },
   cookie: (name, v) => {
+    prefetchCache.clear();
     D.cookie = name + "=" + encodeURIComponent(v) + "; Path=/; Max-Age=31536000; SameSite=Lax" + (location.protocol == "https:" ? "; Secure" : "");
   },
   now: () => performance.now(),

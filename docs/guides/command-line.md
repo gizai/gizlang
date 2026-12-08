@@ -47,7 +47,7 @@ Commands:
 
 ## Make a project
 
-`gizlang init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
+`giz init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
 `main.test.giz`) and writes a `giz.json` manifest naming the package, entry file, and toolchain version.
 `--template todo` copies the live todo app (`examples/apps/todo`), `visits` an API over SQL
 (`examples/app/service`), and `desk` the GizDesk application. TypeScript (`app.ts`) templates keep `package.json`
@@ -112,7 +112,7 @@ took 0.66 s and the second run took 0.08 s.
 
 ### A package project
 
-Use `giz.json` for scoped dependencies, lockfiles (`giz.lock`), modular components (`gizlang component`),
+Use `giz.json` for scoped dependencies, lockfiles (`giz.lock`), modular components (`giz component`),
 and registry publication. The [Packages and components guide](packages.md) owns the manifest, components,
 registries, supply-chain security, and npm packages.
 
