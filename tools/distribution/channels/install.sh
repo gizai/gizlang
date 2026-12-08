@@ -3,10 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Install Gizlang: curl -fsSL https://gizstack.com/install | sh
-# While gizstack.com is in private preview, the command on your signed-in page adds
-# -H "Authorization: Bearer TOKEN": the script served for it carries that access token
-# and stores it in ~/.config/gizstack/access-token, where the installer and
-# `giz upgrade` read it.
+# Profiles: --profile @PROFILES_PIPE@ (default: @DEFAULT_PROFILE@; use --profile ai for native GPU inference)
 #
 # This script downloads the official installer for your platform from its
 # content address, checks its SHA-256 against that address and runs it. The
