@@ -13,7 +13,7 @@
 // line. What to do when is the plain functions below, which `node --test` (or `giz run`) covers without a browser or a
 // microphone (voice.test.js). The page serves this one file as it is: no imports, no build.
 
-export const LOUD = 0.04; // the RMS level a voice passes, of 1
+export const LOUD = 0.015; // the RMS level a voice passes, of 1 (works with browser AGC + noiseSuppression)
 export const START_MS = 120; // loud for this long: the person speaks
 export const PAUSE_MS = 800; // quiet for this long: the utterance ended
 
@@ -114,7 +114,13 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
       this.button.dataset.wired = "1";
       this.button.addEventListener("click", () => {
         if (this.opening) return;
-        if (this.stream) this.end(); else if (this.dataset.call) this.call(); else this.begin();
+        if (this.stream) {
+          if (this.recorder?.state === "recording") { this.finish(); } else { this.end(); }
+        } else if (this.dataset.call) {
+          this.call();
+        } else {
+          this.begin();
+        }
       });
     }
   }
@@ -156,6 +162,9 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
   async begin() {
     if (!(await this.microphone())) return;
     this.audio = new AudioContext();
+    if (this.audio.state === "suspended") {
+      try { await this.audio.resume(); } catch {}
+    }
     this.meter = this.audio.createAnalyser();
     this.meter.fftSize = 1024;
     this.audio.createMediaStreamSource(this.stream).connect(this.meter);
@@ -213,6 +222,20 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     this.speaking = loud > LOUD / 2;
     if (this.speaking) this.show("speaking", loud * 400);
   }
+  /** Stops an active recording and sends it before closing the microphone (manual stop button press). */
+  finish() {
+    cancelAnimationFrame(this.frame);
+    const rec = this.recorder;
+    if (rec?.state === "recording") {
+      const prev = rec.onstop;
+      rec.onstop = () => {
+        try { prev?.(); } finally { this.end(); }
+      };
+      rec.stop();
+      return;
+    }
+    this.end();
+  }
   end() {
     if (this.socket) { this.socket.onclose = null; this.socket.close(); this.socket = null; }
     this.tap?.disconnect();
@@ -249,7 +272,7 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
       const type = chunks[0]?.type || "audio/webm";
       this.send(new File(chunks, `voice.${type.includes("ogg") ? "ogg" : type.includes("mp4") ? "m4a" : "webm"}`, { type }));
     };
-    this.recorder.start();
+    this.recorder.start(250);
   }
   // The recording goes to the file input, which the kernel sends; "said" asks the page to post it as a message.
   send(file) {
