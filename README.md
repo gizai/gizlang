@@ -27,12 +27,15 @@ Use the [Playground](https://gizstack.com/play) without installing anything, or 
 Todo application template:
 
 ```sh
+# Standalone single-binary install (no Node.js required):
 curl -fsSL https://gizstack.com/install | sh
-# Or via npm (adds the `giz` product CLI wrapper):
+gizlang init my-app --template todo
+cd my-app && gizlang live app.ts
+
+# Or via npm (installs the `giz` CLI wrapper):
 npm install -g @gizai/cli
 giz init my-app --template todo
-cd my-app
-giz live app.ts
+cd my-app && giz live app.ts
 ```
 
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
@@ -85,6 +88,9 @@ Read [the contributor guide](CONTRIBUTING.md#build-and-test) for prerequisites, 
 The shortest source checkout loop is:
 
 ```sh
+# Ubuntu 24.04 / Debian 12+ prerequisites:
+sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
+
 bin/gizlang bootstrap
 bin/gizlang test language
 bin/gizlang structure
