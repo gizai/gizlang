@@ -27,7 +27,7 @@
 	$ACCESS=''
 	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
-	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
+	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } elseif ($env:GIZLANG_INSTALL) { $env:GIZLANG_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
@@ -58,11 +58,13 @@
 	if ('@COMMAND@' -ne 'giz') {
 		Copy-Item -Force (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe') -ErrorAction SilentlyContinue
 	}
+	Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
 	if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
 		$CompArgs = @('component', 'add')
 		if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
 		if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
-		if ($env:GIZ_YES -eq '1' -or $InstallProfile -eq 'full') { $CompArgs += '--yes' }
+		# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
+		$CompArgs += '--yes'
 		& (Join-Path $Bin '@COMMAND@.exe') @CompArgs
 		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
 	}
