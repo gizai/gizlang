@@ -271,32 +271,24 @@ The compiler applies these alias rules:
   seen everywhere.
 - Modules may import each other in a cycle. A cycle of constant initializers that read each other is `E_CONSTANT`.
 - `import ... from "gizlang/memory"` selects an SDK module.
-- A package may pin the sha256 of each own source in the `gizlang` section of `package.json`. A pinned
-  source must match its pin (`E_PACKAGE_INTEGRITY`). An unpinned one is read as it is: its folder's owner
-  (git, an editor) already owns its bytes. A dependency's sources are always pinned.
-- The `dependencies` of a package are package folders inside it
-  (`{"geo": {"path": "vendor/geo", "sha256": ...}}`). The sha256 of each dependency's
-  `package.json` pins it, and that file pins its sources. Thus one hash fixes the whole
-  closure, and two versions never meet as one name.
-- `"geo/shapes"` imports the module `shapes` of `geo`. Inside `geo`, its own modules and
-  dependencies have names as from its root. The compiler does not load the entry of a dependency.
+- A package is a folder with a `giz.json` manifest (`@scope/name`, SemVer `version`, `kind`, `exports`,
+  `permissions`, `dependencies`). `gizlang get` resolves SemVer ranges with a backtracking PubGrub solver,
+  writes exact SHA-256 and Ed25519 pins to `giz.lock`, and materializes dependencies into `.giz/deps/<scope>/<name>`
+  by hardlinking from `~/.giz/store`.
+- `"@acme/geometry/shapes"` imports the exported module `shapes` of `@acme/geometry` from `.giz/deps/acme/geometry`.
+  Inside a dependency, relative imports resolve from its root; the compiler does not load a dependency's `entry`.
 
-#### Registry requirements
+#### Registry and verification
 
-- `"requires": {"geo": "1.2.0"}` names the lowest versions that a package needs from a registry.
-- The registry is `$GIZLANG_REGISTRY`. It is a folder of `NAME/VERSION` packages, or that
-  folder served as is over HTTP. A version is immutable after `giz publish`.
-- `giz get` gets the `package.json` of a version, then each source that it pins. It
-  checks each source against its sha256.
-- `giz get DIR [geo@1.3.0]` raises requirements. For each name it selects the highest
-  version that the requirement graph asks for (minimal version selection: the build changes
-  only when a requirement changes). It puts each selected version in the `vendor/` folder of
-  each package that requires it, and refreshes the pins.
-- A new major version is a new name.
-- npm resolves `npm:NAME@SPEC` items. `giz get` runs `npm install` in `DIR`. npm records
-  them in the `dependencies` and lock file of that `package.json`, and installs them in
-  `DIR/node_modules`, where `Vm.javascript().load("NAME")` finds them
-  ([SYSTEM](../internals/system.md#javascript-and-python)).
+- The default registry is `https://gizstack.com/packages` (overridable via `GIZLANG_REGISTRY`). Every published
+  version is immutable and recorded in the append-only hash-chained transparency log (`GET /packages/sum.log`).
+- Official `@giz/*` packages require an Ed25519 signature from a pinned official root key. Public third-party
+  packages are limited to `source` or sandboxed `wasm` and pin their first signing key (TOFU).
+- `gizlang get --frozen DIR` installs exact blobs from `giz.lock` with SHA-256 and Ed25519 verification without
+  querying sparse indices. `gizlang search`, `gizlang yank`, `gizlang publish` (`--wasm`, `--compiled`),
+  `gizlang verify-log`, and `gizlang component` share this same registry; see [Packages and components](../guides/packages.md).
+- `npm:NAME@SPEC` items install via `npm install --save-exact --ignore-scripts` into `DIR/node_modules`, where
+  `Vm.javascript().load("NAME")` finds them ([SYSTEM](../internals/system.md#javascript-and-python)).
 
 ## Comments, docs, annotations and aliases
 
@@ -2373,7 +2365,7 @@ to this table.
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly, or the file does not see it (see Modules). | Check the name and the receiver type: `export function Type.name(self: Type, ...)`; import the module the error names. |
 | `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizapp`, `gizlang/http`). |
-| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or pin problem. | Fix `package.json`, then run `giz pin` to write the pins again. |
+| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or lockfile integrity problem. | Fix `giz.json` or run `gizlang get DIR` to refresh `giz.lock`. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |
 | `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
