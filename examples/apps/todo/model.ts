@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-import { schema, key, text, flag } from "gizapp";
+import { schema, key, text, flag } from "@giz/app";
 
 /** A thing to do. The key is made when the row is added and sorts by time. */
 export type Todo = { id: string; text: string; done: boolean };
