@@ -6,7 +6,7 @@
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
-#   GIZ_PROFILE (minimal|ai|dev|full, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
+#   GIZ_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
 #   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
