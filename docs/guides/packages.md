@@ -42,7 +42,7 @@ gizlang component gc                         # reclaim unreferenced blobs from ~
 | `minimal` | `core` (`bin/gizlang` + package/component manager) | ~5.4 MiB download / ~20 MB disk |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) | ~10.9 MiB download / ~42 MB disk |
 | `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) | ~92 MiB download |
-| `full` | All 25 official `@giz/*` components | ~245 MiB download |
+| `full` | All 24 runtime, compiler, domain, and tool components (zero static-archive duplication; add optional `static-libs` on demand for standalone static builds with domain libraries) | ~165 MiB download |
 
 ## Declare a package (`giz.json`)
 
