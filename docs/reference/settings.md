@@ -3,10 +3,10 @@ description: Every environment variable that Gizlang, its libraries and its tool
 ---
 # Settings
 
-A program, a library or the `giz` command reads the settings below from the environment. A setting has one name, its
-environment variable; a flag is for what one command line does. `giz env` prints each setting with its value,
-`giz env NAME` one in full, and `giz help COMMAND` those that change a command. A project's own settings are in its
-`package.json` ([the manifest](../guides/packages.md#declare-the-manifest)).
+A program, a library or the `gizlang` command reads the settings below from the environment. A setting has one name, its
+environment variable; a flag is for what one command line does. `gizlang env` prints each setting with its value,
+`gizlang env NAME` one in full, and `gizlang help COMMAND` those that change a command. A project's own settings are in its
+`giz.json` or `package.json` ([the manifest](../guides/packages.md#project-manifest-gizjson)).
 
 The tables are written from the table of the command line (`tools/cli/settings.giz`). The docs suite (`tests/docs`)
 fails when the code reads a variable that the table does not have.
@@ -19,6 +19,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZ_ACCESS_TOKEN` | Access token of the gizstack.com private preview, for the installer, giz upgrade and package reads; unset, it comes from ~/.config/gizstack/access-token. | upgrade |
 | `GIZ_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is ~/.giz. | upgrade |
+| `GIZ_TARGET` | Override the target triple (for example x86_64-unknown-linux-gnu or aarch64-apple-darwin) used when resolving or publishing binary package artifacts. | get, component, publish |
 | `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over gizlang.version of package.json. |  |
 | `GIZLANG_AUTO_INSTALL` | Set to 1 to allow the launcher to download and install a toolchain version pinned by a project's package.json without an interactive prompt. |  |
 
