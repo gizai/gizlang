@@ -205,7 +205,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZ_HOME` | Root directory of the modular Gizlang installation and global CAS store (default: ~/.giz). | component, get, publish |
 | `GIZ_STORE` | Global content-addressed package store directory (default: $GIZ_HOME/store). | component, get |
-| `GIZ_PROFILE` | Default component install profile: minimal, ai, dev, or full. | component |
+| `GIZ_PROFILE` | Default component install profile: minimal, ai, dev, or full (default: minimal). | component |
 | `GIZ_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `GIZ_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
 | `GIZLANG_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `giz publish` to sign packages. | publish |
