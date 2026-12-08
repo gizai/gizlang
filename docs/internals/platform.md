@@ -35,7 +35,6 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `Policy` | `model/policy.giz` | Grants and the row and field rules that the data layer enforces (the one list of who may do what) | `Policy` |
 | `Operation` | `model/model.giz` | Every change as a typed input and result with risk, idempotency, approval, audit and meter | `Operation` |
 | `Shape` | `model/model.giz` | The one type source that a table, a form and a view all follow | `Shape` |
-| `Change feed` | `db/core/journal.giz`, `db/kv/local.giz` | The committed change feed for live queries, notifications, search and automations: the SQL journal's rows, and the KV engine's keys by revision (two engines share no storage) | `Change`, `ChangeFeed`, `Feed` |
 | `HTTP server` | `app/app.giz`, `sdk/net/http.giz`, `sdk/net/tls.giz` | The one HTTP server loop: GizApp serves, on the standard library server. A hosted app does not write a second loop | `HttpServer` |
 | `TLS` | `sdk/net/tls.giz` | TLS for clients and servers, and its certificate chain and keys | `Tls`, `TlsStream`, `TlsServer` |
 | `QUIC` | `sdk/net/quic.giz` | The QUIC transport (RFC 9000) under HTTP/3: endpoints, connections, streams and packet protection | `initialSecrets` |
