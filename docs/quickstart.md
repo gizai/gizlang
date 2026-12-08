@@ -33,13 +33,21 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script installs the standalone zero-glibc single-binary toolchain (`giz`, with `gizlang`
+Without Node.js, the install script installs the standalone native single-binary toolchain (`giz`, with `gizlang`
 as a compatible alias):
 
 ```sh
+# Linux & macOS (bash / zsh / sh)
 curl -fsSL https://gizstack.com/install | sh
 # Optional profiles: --profile minimal | ai | dev | full
 curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
+```
+
+```powershell
+# Windows x64 (PowerShell 5.1 / 7+)
+irm https://gizstack.com/install.ps1 | iex
+# Optional profile:
+$env:GIZ_PROFILE = "dev"; irm https://gizstack.com/install.ps1 | iex
 ```
 
 - **Docker, CI, and non-interactive (non-TTY) shells**: on-demand component downloads ask for explicit consent in interactive terminals and fail fast without a TTY. Pass `GIZ_YES=1` (or `--yes` on `giz component add`) to approve automatically:

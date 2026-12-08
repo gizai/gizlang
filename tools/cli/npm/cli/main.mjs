@@ -1221,6 +1221,16 @@ async function main() {
   }
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
+    // Print built-in command synopsis for `--help` / `help CMD` without triggering a 48 MB toolchain download.
+    if ((first === 'help' || options.help === true) && !existsSync(installedProgram('gizlang'))) {
+      for (const group of GROUPS) {
+        const entry = group.commands.find((c) => c.name === asked)
+        if (entry) {
+          console.log(`usage: giz ${entry.synopsis}\n\n${entry.summary}\n\nDocs: https://gizstack.com/docs`)
+          return
+        }
+      }
+    }
     await runToolchain('gizlang', process.argv.slice(2))
     return
   }

@@ -730,7 +730,23 @@ static const char *variable(int32_t *status, int64_t system, int64_t address, in
     if (!find(status, system, 1u << SYSTEM)) return NULL;
     const char *text = gizlang_cstring(name, sizeof(name), address, length);
     if (!text) return NULL;
+#ifdef _WIN32
+    static GIZLANG_TLS char wide_value_utf8[32768];
+    wchar_t wname[GIZLANG_FS_PATH_BYTES];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, text, -1, wname, (int)(sizeof(wname) / sizeof(wname[0])));
+    const wchar_t *wval = wn > 0 ? _wgetenv(wname) : NULL;
+    const char *value = NULL;
+    if (wval) {
+        if (wval[0] == L'\0') {
+            wide_value_utf8[0] = '\0';
+            value = wide_value_utf8;
+        } else if (utf8_of(wval, -1, wide_value_utf8, (int)sizeof(wide_value_utf8)) > 0) {
+            value = wide_value_utf8;
+        }
+    }
+#else
     const char *value = getenv(text);
+#endif
     char seen[2 * GIZLANG_FS_PATH_BYTES + 2]; int n = snprintf(seen, sizeof(seen), value ? "%s=%s" : "%s", text, value ? value : "");
     gizlang_inputs_note('e', -1, seen, n < 0 ? 0 : (size_t)n < sizeof(seen) ? (size_t)n : sizeof(seen) - 1);
     return value;
@@ -2334,10 +2350,56 @@ static char **unpack(char *data,size_t size,size_t prefix) {
     return list;
 }
 /* The environment of a new program (System.spawn, System.exec): ADDS (NAME=VALUE; the last of a name wins), then,
- * when INHERIT, this process's entries that ADDS does not replace. An explicitly empty environment never copies
- * platform secrets. NULL with *ERROR set when an entry has no name or memory runs out. */
-static char **environment_with(char **adds,int inherit,int spawned,int64_t *error){
-    size_t inherited=0,added=0;if(inherit&&environ)while(environ[inherited])inherited++;while(adds[added])added++;
+ * when INHERIT, this process's entries that ADDS does not replace. On Windows, reads GetEnvironmentStringsW() as UTF-8
+ * instead of ANSI `environ` so non-ASCII (e.g. CP949/Unicode) values never trigger UV_EINVAL in uv_spawn.
+ * An explicitly empty environment never copies platform secrets. NULL with *ERROR set when an entry has no name or memory runs out. */
+static char **environment_with(char **adds,int inherit,int spawned,char **owned_block,int64_t *error){
+    *owned_block=NULL;
+    size_t added=0;while(adds[added])added++;
+#ifdef _WIN32
+    char **inherited_list=NULL;size_t inherited=0;
+    if(inherit){
+        wchar_t *block=GetEnvironmentStringsW();
+        if(block){
+            size_t room=1,entries=0;
+            for(wchar_t *at=block;*at;at+=wcslen(at)+1){
+                if(at[0]==L'='||!wcschr(at,L'='))continue;
+                room+=wcslen(at)*3+1;entries++;
+            }
+            char *buf=malloc(room);
+            inherited_list=calloc(entries+1,sizeof(*inherited_list));
+            if(!buf||!inherited_list){free(buf);free(inherited_list);FreeEnvironmentStringsW(block);*error=UV_ENOMEM;return NULL;}
+            size_t used=0;
+            for(wchar_t *at=block;*at;at+=wcslen(at)+1){
+                if(at[0]==L'='||!wcschr(at,L'='))continue;
+                int n=utf8_of(at,-1,buf+used,(int)(room-used));
+                if(n<=0)continue;
+                inherited_list[inherited++]=buf+used;
+                used+=(size_t)n+1;
+            }
+            FreeEnvironmentStringsW(block);
+            *owned_block=buf;
+        }
+    }
+    char **env=calloc(inherited+added+1,sizeof(*env));
+    if(!env){free(inherited_list);free(*owned_block);*owned_block=NULL;*error=UV_ENOMEM;return NULL;}
+    size_t count=0;
+    for(size_t i=0;i<added;i++){
+        char *equals=strchr(adds[i],'=');if(!equals||equals==adds[i]){free(env);free(inherited_list);free(*owned_block);*owned_block=NULL;*error=UV_EINVAL;return NULL;}
+        size_t name=(size_t)(equals-adds[i])+1;int replaced=0;
+        for(size_t j=i+1;j<added;j++)if(!_strnicmp(adds[i],adds[j],name))replaced=1;
+        if(!replaced)env[count++]=adds[i];
+    }
+    for(size_t i=0;i<inherited;i++){
+        int replaced=0;
+        if(spawned&&!_strnicmp(inherited_list[i],"GIZLANG_HANDED=",15))continue;
+        for(size_t j=0;j<added;j++){size_t name=(size_t)(strchr(adds[j],'=')-adds[j])+1;if(!_strnicmp(inherited_list[i],adds[j],name))replaced=1;}
+        if(!replaced)env[count++]=inherited_list[i];
+    }
+    free(inherited_list);
+    return env;
+#else
+    size_t inherited=0;if(inherit&&environ)while(environ[inherited])inherited++;
     char **env=calloc(inherited+added+1,sizeof(*env));if(!env){*error=UV_ENOMEM;return NULL;}
     size_t count=0;
     for(size_t i=0;i<added;i++){
@@ -2355,6 +2417,7 @@ static char **environment_with(char **adds,int inherit,int spawned,int64_t *erro
         if(!replaced)env[count++]=environ[i];
     }
     return env;
+#endif
 }
 int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t system,
     int64_t pa,int64_t pl,int64_t aa,int64_t al,int64_t in,int64_t out,int64_t err,
@@ -2379,7 +2442,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     }
     char *program=malloc((size_t)pl+1),*cwd=malloc((size_t)cl+1);
     char *argdata=malloc((size_t)al+1),*envdata=malloc((size_t)el+1);
-    char **args=NULL,**adds=NULL,**env=NULL;
+    char **args=NULL,**adds=NULL,**env=NULL,*env_block=NULL;
     int64_t result=UV_ENOMEM;
     if(!program||!cwd||!argdata||!envdata)goto done;
     if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl||!gizlang_cstring(cwd,(size_t)cl+1,ca,cl)){result=UV_EINVAL;goto done;}
@@ -2432,7 +2495,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
         adds[kept++]=adds[i];if(!adds[i])break;
     }
     /* Runtime process grants above remain ordinary explicit additions. */
-    env=environment_with(adds,inherit_environment,1,&result);if(!env)goto done;
+    env=environment_with(adds,inherit_environment,1,&env_block,&result);if(!env)goto done;
     Stream *handle=create(context,status,CHILD);if(!handle){result=0;goto done;}
     Child *child=calloc(1,sizeof(*child));
     if(!child){close_stream(context,handle);goto done;}
@@ -2450,7 +2513,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     }else result=handle_of(handle);
 done:
     if(cgroup_made)gizlang_limits_remove(cgroup_entry+15);
-    free(program);free(cwd);free(argdata);free(envdata);free(args);free(adds);free(env);return result;
+    free(program);free(cwd);free(argdata);free(envdata);free(args);free(adds);free(env);free(env_block);return result;
 }
 /* System.exec: this process becomes PROGRAM (found on PATH as spawn finds it) with ARGS and the environment of
  * environment_with, so its PID, signals, handed listeners and exit status are the program's own. The new image
@@ -2500,7 +2563,7 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     if(!find(status,system,1u<<SYSTEM))return 0;
     if(!gizlang_span_ok(pa,pl)||!gizlang_span_ok(aa,al)||!gizlang_span_ok(ea,el))return UV_EINVAL;
     char *program=malloc((size_t)pl+1),*argdata=malloc((size_t)al+1),*envdata=malloc((size_t)el+1);
-    char **args=NULL,**adds=NULL,**env=NULL;int64_t result=UV_ENOMEM;
+    char **args=NULL,**adds=NULL,**env=NULL,*env_block=NULL;int64_t result=UV_ENOMEM;
     if(!program||!argdata||!envdata)goto done;
     if(!gizlang_cstring(program,(size_t)pl+1,pa,pl)||!pl){result=UV_EINVAL;goto done;}
     if(al>0)memcpy(argdata,(void *)(uintptr_t)aa,(size_t)al);
@@ -2508,7 +2571,7 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     args=unpack(argdata,(size_t)al,1);adds=unpack(envdata,(size_t)el,0);
     if(!args||!adds){result=UV_EINVAL;goto done;}
     args[0]=program;
-    env=environment_with(adds,1,0,&result);if(!env)goto done;
+    env=environment_with(adds,1,0,&env_block,&result);if(!env)goto done;
     fflush(NULL);
 #ifdef _WIN32
     /* Windows replaces no process image: PROGRAM runs as a child on this console, and this process exits with its
@@ -2546,7 +2609,7 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
     result=-errno;
 #endif
 done:
-    free(program);free(argdata);free(envdata);free(args);free(adds);free(env);return result;
+    free(program);free(argdata);free(envdata);free(args);free(adds);free(env);free(env_block);return result;
 }
 int64_t gizlang_system_child_pipe(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t index) {
     (void)context;Stream *stream=find(status,handle,1u<<CHILD);
