@@ -195,7 +195,8 @@ main() {
 	local_installer=""
 	profile="${GIZ_PROFILE:-@DEFAULT_PROFILE@}"
 	with_components=""
-	auto_yes="${GIZ_YES:-0}"
+	auto_yes=0
+	case "${GIZ_YES:-0}" in 1|true|TRUE|yes|YES) auto_yes=1 ;; esac
 	if_missing=0
 	path_changes=1
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
@@ -205,7 +206,7 @@ main() {
 			--full) profile="full"; shift ;;
 			--with) [ $# -ge 2 ] || fail "--with needs a comma-separated component list"; with_components=$2; shift 2 ;;
 			--yes | -y) auto_yes=1; shift ;;
-			--version) [ $# -ge 2 ] || fail "--version needs a value"; wanted=$2; shift 2 ;;
+			--version) [ $# -ge 2 ] || fail "--version needs a value"; wanted=$2; [ "$wanted" = "latest" ] && wanted=""; shift 2 ;;
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;

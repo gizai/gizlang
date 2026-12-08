@@ -20,19 +20,29 @@
 	function Fail($Message) { throw "@COMMAND@-install: $Message" }
 	$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
 	$Target = "$Arch-pc-windows-gnu"
-	$Wanted = "$env:@VARIABLES@_VERSION"
+	$Wanted = if ($env:@VARIABLES@_VERSION) { $env:@VARIABLES@_VERSION.Trim() } else { '' }
+	if ($Wanted -eq 'latest') { $Wanted = '' }
+	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
+	$ValidProfiles = @('minimal', 'ai', 'dev', 'full')
+	if ($ValidProfiles -notcontains $InstallProfile) {
+		Fail "unknown GIZ_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
+	}
 	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
 	if (-not $Row) { Fail "no Gizlang release for $Target $Wanted. Supported platforms: $Site/download" }
 	$Version = $Row[1]; $Digest = $Row[2]
 	$ACCESS=''
 	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { $ACCESS }
+	if ($Token -eq '') {
+		$TokenFile = Join-Path $env:USERPROFILE '.config\gizstack\access-token'
+		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
+	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
 	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } elseif ($env:GIZLANG_INSTALL) { $env:GIZLANG_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
+	if (-not [IO.Path]::IsPathRooted($Root)) { Fail "GIZ_INSTALL must be an absolute path: $Root" }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { '@DEFAULT_PROFILE@' }
 		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $InstallProfile)"
 		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
 		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
@@ -55,8 +65,13 @@
 	}
 	$env:Path = "$Bin;$env:Path"
 	& (Join-Path $Bin '@COMMAND@.exe') --version
+	if ($LASTEXITCODE -ne 0) { Fail "installed @COMMAND@.exe failed verification (exit $LASTEXITCODE)" }
 	if ('@COMMAND@' -ne 'giz') {
-		Copy-Item -Force (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe') -ErrorAction SilentlyContinue
+		try {
+			Copy-Item -Force (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe')
+		} catch {
+			Write-Warning "Could not refresh $(Join-Path $Bin 'giz.exe') (it may be in use): $($_.Exception.Message)"
+		}
 	}
 	Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
 	if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {

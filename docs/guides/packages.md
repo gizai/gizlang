@@ -7,9 +7,6 @@ This guide is the single reference for Gizlang's unified package and component s
 the global content-addressed store (`~/.giz/store`), modular toolchain components (`giz component`),
 the `https://gizstack.com/packages` registry API, and supply-chain verification.
 
-:::status{of="packages"}
-:::
-
 ## One binary, modular components, zero duplication
 
 A Gizlang installation puts one primary executable on your `PATH`: `gizlang` (the `@gizai/cli` npm wrapper also
