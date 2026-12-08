@@ -13,9 +13,8 @@ Thank you for contributing to Gizlang. Bug reports, root-cause fixes, tests, ben
 Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack shared concepts and [docs/internals/repository.md](docs/internals/repository.md) for the package dependency graph (`structure/packages`), single-owner concepts (`structure/concepts`), and code ownership (`structure/owners`). Every package directory has its own `README.md`:
 
 - Core toolchain: [compiler](compiler/README.md), [runtime](runtime/README.md), [sdk](sdk/README.md), [tools](tools/README.md)
-- Data & storage: [model](model/README.md), [db](db/README.md), [fs](fs/README.md)
-- Compute & hardware: [ai](ai/README.md), [hw](hw/README.md)
-- Web, UI & polyglot VM: [web](app/README.md), [browser](browser/README.md), [apps](app/README.md), [vm](vm/README.md), [desk](desk/README.md)
+- Data & hardware: [model](model/README.md), [hw](hw/README.md)
+- Web, UI & polyglot VM: [web](app/README.md), [browser](browser/README.md), [apps](app/README.md), [vm](vm/README.md)
 
 ## Build and test
 
@@ -56,7 +55,7 @@ holds the engineering rules for people and coding agents. Read both before a cha
 
 Every commit must carry a `Signed-off-by` line certifying the [Developer Certificate of Origin](https://developercertificate.org) (`git commit -s`).
 
-- Repository code is licensed under Apache-2.0 ([LICENSE](LICENSE)), except `desk/` and `tests/desk/` which are licensed under AGPL-3.0-only ([desk/LICENSE](desk/LICENSE)).
+- Repository code is licensed under Apache-2.0 ([LICENSE](LICENSE)).
 - Every source file (`.giz`, `.ghtml`, `.c`, `.h`), `*.test.giz`, and `run.giz` starts with the SPDX header of its directory; `REUSE.toml` covers documentation, configuration, and golden fixtures.
 
 ## Pull request review
