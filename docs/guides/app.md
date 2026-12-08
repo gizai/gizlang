@@ -19,7 +19,7 @@ you walk through a model, its pages, an Action, sign-in and grants, and the test
 ## What GizApp is
 
 GizApp is the `gizapp` library shipped with the toolchain, so a project needs no other
-installation. Import the web library as `gizapp`, the data library as `gizdb:NAME` and standard modules as `gizlang:NAME`:
+installation. Import the web library as `gizapp`, the data library as `gizdb` (`@giz/db`) and standard modules as `gizlang/NAME`:
 
 | Module | Use it for |
 | --- | --- |
@@ -48,7 +48,7 @@ syntax as TSX; its descriptive name is GSX. Both compile to the writes of `gizla
 :::status{of="gizapp"}
 :::
 
-You walk through Atlas, the reference app in [examples/apps/atlas](https://github.com/gizai/gizlang/tree/main/examples/apps/atlas):
+You walk through Atlas, the reference app (`examples/apps/atlas`):
 a revenue workspace of deals with a live overview, an editable grid, a page for each deal, a Markdown page, an admin
 screen, sign-in, per-deal grants, one Action of its own and an agent's tools. One schema gives the table, the forms
 and their checks, the admin screens and the tools. The same pages on `gizlang/http` alone, without a model, are

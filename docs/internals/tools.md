@@ -131,17 +131,17 @@ same hash, the same program and every unit library it loads in the cache answer 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
 can be regenerated after a crash. User data retains durable publication by default.
 
-| Piece | Source checkout | Installed release (`~/.giz/versions/ID`) |
+| Piece | Source checkout | Installed release (`~/.giz/profiles/default`) |
 | --- | --- | --- |
-| Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang`, the launcher of the active version (`~/.giz/active-toolchain`) |
-| Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` |
-| Command line | `tools/cli/main.giz`, built once for each compiler | the same program, built |
-| Developer tools (`repl`, `lsp`, `bind`, `codec`, `storage`, `assets`, `games`, `ai`, `vm`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `libexec/gizlang/NAME` |
-| Live host | built from `compiler/` and `runtime/` | `libexec/gizlang/live` |
-| C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools) |
-| Runtime, SDK and libraries | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (archives, SQLite and the sysroot), `lib/gizlang/libraries` |
-| Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, the VS Code extension) |
-| Integrity | git | `release.json`: each file with its size and SHA-256, signed |
+| Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang` (`@giz/core`, `tools/cli/host.giz`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
+| Developer CLI | `tools/cli/main.giz`, built once for each compiler | `lib/gizlang/tools/libgiz_tool_dev.so` (`tools/dev/main.giz`, inside `@giz/compiler`), loaded in-process via `dlopen` |
+| Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` (inside `@giz/compiler`) |
+| Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/gizlang/tools/libgiz_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
+| Shared domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@giz/*` domains | `lib/gizlang/domain/libgiz_*.so` (installed per `@giz/*` component, zero duplicated runtime bytes) |
+| C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@giz/native`) |
+| Runtime, SDK and static archives | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (sysroot and runtime in `@giz/native`; optional static domain archives in `@giz/static-libs`) |
+| Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, VS Code extension in `@giz/ide`) |
+| Integrity | git | Ed25519-signed profiles and release manifests, pinned root public keys in `bin/gizlang`, and append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
 `bin/gizlang` stores what it builds in `$GIZLANG_CACHE` (default `~/.cache/gizlang`), which every checkout on the machine
 shares:

@@ -961,29 +961,30 @@ Import an SDK module by name: `import {join} from "gizlang/text";`. The SDK modu
 in Gizlang, unless this section says otherwise. Tasks, files, the network, native libraries
 and live state are in [SYSTEM](../internals/system.md).
 
-The module `gizlang:NAME` is the file `sdk/LAYER/NAME.giz`, as `sdk/package.json` gives its path. The layers are
-packages of `PACKAGES`, and a module imports only its own layer and those below it:
+The module `gizlang/NAME` is the file `sdk/LAYER/NAME.giz`, as `sdk/package.json` gives its path. The layers are
+packages of `structure/packages`, and a module imports only its own layer and those below it:
 
 | Layer | Holds |
 | --- | --- |
 | `sdk/core/` | Language values, text, collections, system, tasks, time, JSON, crypto, compression, regex, locale |
 | `sdk/format/` | CSV, HTML, PDF, images, protobuf, journal, erasure codes |
 | `sdk/net/` | HTTP 1-3, TLS, gRPC, mesh, gateway, ACME, metrics, the model hub client, workers |
+| `sdk/media/`, `sdk/window/` | Audio, cameras, media playback, and desktop windows |
 | `sdk/sql/` | PostgreSQL, SQLite and ODBC clients |
 
 A package outside the SDK names the layers it imports in its `depends`.
 
-Hardware and models are toolchain libraries, imported by their own names as GizDB is ([COMPILER](../internals/compiler.md)
+Hardware and domain packages are imported by their own names ([COMPILER](../internals/compiler.md)
 "Library modules"). Their sections below use those names.
 
-| Library | Folder | Holds |
+| Library | Import prefix | Holds |
 | --- | --- | --- |
-| `gizhw:NAME` | `hw/` | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
-| `gizai:NAME` | `ai/` | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
-| `gizgame:NAME` | `game/` | Entity/component state, fixed-step simulation, scenes, prefabs and bindings to shared graphics animation |
+| GizHW | `gizhw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
+| GizAI | `gizai/NAME` (`@giz/ai`, `@giz/llm`) | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
+| GizGame | `gizgame/NAME` (`@giz/game`) | Entity/component state, fixed-step simulation, scenes, prefabs and bindings to shared graphics animation |
 
 `gizai` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
-`gizlang:` is the SDK, and a library name is a toolchain library, which no dependency can take.
+`gizlang/` is the SDK, and official `@giz/*` (or toolchain library) names resolve to their installed packages.
 
 ### `gizlang/core`
 

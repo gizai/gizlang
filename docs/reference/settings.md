@@ -34,6 +34,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_BUILD_LEVEL` | Optimization level of builds: -O0, -O1, -O2, -Os, or -Oz; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
 | `GIZLANG_LTO` | Link-time optimization mode for size builds (`thin` enables -flto=thin). | build |
 | `GIZLANG_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys appended to the pinned official root keys when verifying @giz/* packages and signed profiles. | packages |
+| `GIZLANG_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
 | `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
@@ -91,6 +92,10 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZ_RELAY_URL` | Relay server URL for `giz remote` outbound tunnel sessions. | remote, program |
+| `GIZ_RELAY_NODE` | Node identifier advertised by `giz remote` when connecting to a relay (default: host name). | remote, program |
+| `GIZ_RELAY_TOKEN` | Bearer token authenticating a `giz remote` node to its relay server. | remote, program |
+| `GIZ_REMOTE_PIN` | Optional PIN protecting remote access to a running GizDesk instance. | desk, program |
 | `GIZLANG_MODELS` | Folder of model files (gizlang/hub); unset, it is models in the user's data folder ($XDG_DATA_HOME/gizlang or ~/.local/share/gizlang). Model files are data, so the cache's prune and size budget never count them. | run |
 | `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
@@ -184,6 +189,8 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZ_ASSETS_API` | Base URL of the unified asset database API (default: https://gizstack.com/api/assets). | assets, program |
+| `GIZ_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.gizstack.com/files/). | assets, program |
 | `GIZSTACK_TOKEN` | A GizStack token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
 | `GIZSTACK_URL` | The GizStack address for deploy, api, ssh-proxy and the AI gateway. Unset: https://gizstack.com. | ai, api, deploy, ssh-proxy |
 | `GIZ_CONFIG` | File that keeps the sign-in; unset, it is ~/.config/giz/credentials.json. | auth |
@@ -196,6 +203,12 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZ_HOME` | Root directory of the modular Gizlang installation and global CAS store (default: ~/.giz). | component, get, publish |
+| `GIZ_STORE` | Global content-addressed package store directory (default: $GIZ_HOME/store). | component, get |
+| `GIZ_PROFILE` | Default component install profile: minimal, ai, dev, or full. | component |
+| `GIZ_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
+| `GIZ_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
+| `GIZLANG_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `giz publish` to sign packages. | publish |
 | `GIZLANG_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `GIZLANG_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://gizstack.com/packages. | get, publish |
 | `GIZLANG_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |

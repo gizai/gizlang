@@ -59,7 +59,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 
 ## Dependency Direction
 
-Packages form a strict directed acyclic graph (DAG) from the compiler and core SDK at the bottom to `app`, `desk`, `tests`, `bench`, and `examples` at the top:
+Packages form a strict directed acyclic graph (DAG) from the compiler and core SDK at the bottom to `app`, `browser-app`, `tests`, `bench`, and `examples` at the top:
 
 <!-- structure:direction -->
 

@@ -14,7 +14,7 @@ Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack sh
 
 - Core toolchain: [compiler](compiler/README.md), [runtime](runtime/README.md), [sdk](sdk/README.md), [tools](tools/README.md)
 - Data & hardware: [model](model/README.md), [hw](hw/README.md)
-- Web, UI & polyglot VM: [web](app/README.md), [browser](browser/README.md), [apps](app/README.md), [vm](vm/README.md)
+- Web, UI & polyglot VM: [app](app/README.md), [browser](browser/README.md), [vm](vm/README.md)
 
 ## Build and test
 
@@ -33,12 +33,12 @@ bin/gizlang test FILE.test.giz         # run a single test file
 bin/gizlang test NAME                  # run all cases and scenario suites under tests/NAME
 bin/gizlang fmt FILE.giz               # apply canonical formatting and semantics-checked modernizations
 bin/gizlang structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
-bin/gizlang test docs                  # verify documentation links, anchors, error codes, settings, SQL catalog, and examples
+bin/gizlang test language              # run the language specification test suite
 ```
 
 `bin/gizlang` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
-When running GizDesk or GizApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
+When running GizApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
 
 ```sh
 npm --prefix app/components install && npm --prefix app/components run build

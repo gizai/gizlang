@@ -63,7 +63,7 @@ The Shape is the one type source:
 
 ## Try the model in one file
 
-[`examples/data/model.giz`](https://github.com/gizai/gizlang/blob/main/examples/data/model.giz) uses a record type with no web app. It reads the Shape,
+`examples/data/model.giz` uses a record type with no web app. It reads the Shape,
 makes the table for SQLite, checks a form with two problems, and turns a record into a row and the row into JSON:
 `giz examples/data/model.giz`. Its `// expect:` lines are its output, and a test checks them.
 
