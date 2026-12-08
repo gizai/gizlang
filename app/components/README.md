@@ -174,7 +174,7 @@ Each element enhances a table that the server wrote; without its module the tabl
   of a view sorted by it are dragged to a new place by their numbers. With `data-edit` on a writable view, an edit, a
   paste, a fill, an insert or a delete is one transaction of the view, which checks each changed cell's old value. `data-spec` is the
   starting ViewSpec, `data-state` the id of a page field that keeps the current one, and `data-link` a group of elements whose picks filter
-  one another (the `giz-link` event). Its decisions are plain functions, which `node --test giz-grid.test.js` covers.
+  one another (the `giz-link` event). Its decisions are plain functions, which `tests/app/components/giz-grid.test.mjs` covers.
 - `src/chart.js` is `giz-chart`: ECharts draws the table that `Visual.figure` writes in the element,
   in its shadow root. Without the module, the server's SVG of the same table is the chart. A patch
   that changes the table draws the chart again. With `data-src` it draws a view instead: `data-mark`, `data-x`, `data-y`, `data-series`
@@ -185,7 +185,7 @@ Each element enhances a table that the server wrote; without its module the tabl
   a pause, sent through the element's file input and told with a `said` event (the page posts `Chat.spoken`). The
   sentences of the spoken answer (`<li data-url>`, Speech rows) play in order as they come. Talking over the answer
   stops the playing and fires `stop` (the page's `halt()`). Its decisions are plain functions in the same
-  file, which `node --test` (or `giz run`) covers in `src/voice.test.js`. It has no imports, so a page serves the
+  file, which `tests/app/components/voice.test.mjs` covers. It has no imports, so a page serves the
   file as it is, with no build.
 
 To build, run `pnpm install --frozen-lockfile && pnpm build` in this folder. It writes `dist/chart.js`, `dist/desktop.js`,
