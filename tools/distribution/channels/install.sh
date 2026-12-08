@@ -198,7 +198,7 @@ main() {
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--profile) [ $# -ge 2 ] || fail "--profile needs a value (minimal, ai, dev, full)"; profile=$2; shift 2 ;;
+			--profile) [ $# -ge 2 ] || fail "--profile needs a value (@PROFILES_CSV@)"; profile=$2; shift 2 ;;
 			--full) profile="full"; shift ;;
 			--with) [ $# -ge 2 ] || fail "--with needs a comma-separated component list"; with_components=$2; shift 2 ;;
 			--yes | -y) auto_yes=1; shift ;;
@@ -206,13 +206,13 @@ main() {
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;
-			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--profile minimal|ai|dev|full] [--full] [--with C1,C2] [--yes] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
+			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--profile @PROFILES_PIPE@] [--full] [--with C1,C2] [--yes] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
 			*) fail "unknown option: $1 (see $SITE/docs/quickstart)" ;;
 		esac
 	done
 	case "$profile" in
 		minimal | ai | dev | full) ;;
-		*) fail "unknown --profile: $profile (expected: minimal, ai, dev, full)" ;;
+		*) fail "unknown --profile: $profile (expected: @PROFILES_CSV@)" ;;
 	esac
 	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	if [ -z "$root" ]; then
