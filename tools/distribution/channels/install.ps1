@@ -21,7 +21,10 @@
 	$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
 	$Target = "$Arch-pc-windows-gnu"
 	$Wanted = if ($env:@VARIABLES@_VERSION) { $env:@VARIABLES@_VERSION.Trim() } else { '' }
-	if ($Wanted -eq 'latest') { $Wanted = '' }
+	if ($Wanted -eq 'latest') {
+		$Wanted = ''
+		Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue
+	}
 	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
 	$ValidProfiles = @('minimal', 'ai', 'dev', 'full')
 	if ($ValidProfiles -notcontains $InstallProfile) {
