@@ -18,11 +18,10 @@ builds with no warning. Run the commands from the root of a checkout.
 | Cancellation and time limits | [runtime/cancel.giz](runtime/cancel.giz) | `giz examples/runtime/cancel.giz` | `Task.cancel`, `Task.within` |
 | An API service | [app/service](app/service) | `giz examples/app/service/app.ts` | One handler over SQL (`--template visits`) |
 | HTTP below GizApp | [app/http](app/http) | `giz examples/app/http/main.giz` | Routes, markup, forms |
-| Devices and sensors | [systems/devices.giz](systems/devices.giz) | `giz examples/systems/devices.giz` | `gizhw` |
+| Devices and sensors | [systems/devices.giz](systems/devices.giz) | `giz examples/systems/devices.giz` | `@giz/hw` |
 | Calling C | [systems/ffi.giz](systems/ffi.giz) | `giz examples/systems/ffi.giz` | `declare function` |
 | Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
 | A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
-| Data-driven worlds | [games](games) | `examples/games/duel`, `threekingdoms`, `village` | Pure-data world declarations |
 
 
 ## The command line on these recipes

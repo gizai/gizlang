@@ -18,9 +18,10 @@ The written specifications are in this folder. The command line, the standard li
 | [SQL functions](sql.md) | Every SQL function that GizDB runs, by subject |
 | [Language model formats](llm-formats.md) | Every model, weight and KV format the language model stack reads, runs and writes; the model folder byte by byte |
 | [Standard library](https://gizstack.com/docs/reference/sdk) | Every `gizlang/NAME` module with its public declarations (generated) |
-| [gizdb](https://gizstack.com/docs/reference/gizdb) | The database: open, query, typed queries, the server (generated) |
-| [gizapp](https://gizstack.com/docs/reference/gizapp) | The web framework: pages, models, actions, live views (generated) |
-| [gizfs](https://gizstack.com/docs/reference/gizfs) | Buckets and objects, embedded or on a range of machines (generated) |
-| [gizai](https://gizstack.com/docs/reference/gizai) | Tensors, gradients, kernels and models (generated) |
-| [gizhw](https://gizstack.com/docs/reference/gizhw) | GPUs, NPUs, cameras, audio, codecs and other devices (generated) |
+| [@giz/model](https://gizstack.com/docs/reference/model) | Application data layer: shapes, typed queries, sources, policies and search (generated) |
+| [@giz/app](https://gizstack.com/docs/reference/app) | Web framework: pages, models, actions, live views (generated) |
+| [@giz/hw](https://gizstack.com/docs/reference/hw) | GPUs, NPUs, cameras, audio, codecs and other devices (generated) |
+| [@giz/db](https://gizstack.com/docs/reference/db) | Database: open, query, typed queries, the server (generated) |
+| [@giz/fs](https://gizstack.com/docs/reference/fs) | Buckets and objects, embedded or on a range of machines (generated) |
+| [@giz/ai](https://gizstack.com/docs/reference/ai) | Tensors, gradients, kernels and models (generated) |
 | [Game simulation](../guides/games.md) | World, components, fixed ticks, scenes and editing transactions; rendering and browser surfaces use the shared SDK and GizApp |
