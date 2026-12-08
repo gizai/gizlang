@@ -1,261 +1,155 @@
 ---
-description: "Gizlang packages: the manifest, pins, dependencies, publication to a registry, offline validation and npm packages."
+description: "Gizlang packages, modular toolchain components, giz.json, giz.lock, the unified registry, and supply-chain security."
 ---
-# Packages
+# Packages and components
 
-This guide is for developers who share code between projects. It shows how to declare a package, pin its sources, add
-a dependency, publish a version and check a package offline.
-
-A Gizlang package is a folder with a `package.json` manifest. `giz init` writes one. A source imports another
-file of the folder by its relative path (`import {area} from "./shapes.giz";`), with no entry in the manifest. A pin
-(the SHA-256 of a source) is optional: with pins, a build reads exactly the bytes that you reviewed.
+This guide is the single reference for Gizlang's unified package and component system: `giz.json`, `giz.lock`,
+the global content-addressed store (`~/.giz/store`), modular toolchain components (`gizlang component`),
+the `https://gizstack.com/packages` registry API, and supply-chain verification.
 
 :::status{of="packages"}
 :::
 
-## Complete a local package workflow
+## One binary, modular components, zero duplication
 
-Create `app/vendor/geo`. The library is inside the consumer's dependency tree. Write these files; the `.giz`
-snippets are files of this package layout, not independent programs:
+A Gizlang installation puts one primary executable on your `PATH`: `gizlang` (the `@gizai/cli` npm wrapper also
+exposes `giz`, which delegates toolchain commands to `gizlang`).
 
-`app/vendor/geo/shapes.giz`:
+- **Single zero-glibc host (`bin/gizlang`)**: holds the CLI, live-reload host, standard library, runtime, TLS, and SQLite once.
+- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`) is compiled once and shared via `DT_NEEDED`.
+- **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
 
-```ts
-export function area(side: i64): i64 { return side * side; }
-```
+### Manage components
 
-`app/vendor/geo/package.json`:
-
-```json
-{"name":"geo","version":"1.0.0","gizlang":{"modules":{"shapes":{"path":"shapes.giz"}}}}
-```
-
-`app/main.giz`:
-
-```ts
-import {area} from "geo/shapes";
-function main(): void { console.log(string(area(3))); }
-```
-
-`app/package.json`:
-
-```json
-{"name":"app","version":"1.0.0","gizlang":{"entry":{"path":"main.giz"},"modules":{},"dependencies":{"geo":{"path":"vendor/geo"}}}}
-```
-
-From the folder containing `app`, pin the tree, validate it offline and run the consumer:
+Install a minimal base or add capabilities on demand. Every download shows its package, version, size, and
+Ed25519 signer and requires explicit approval (`[y/N]`, `--yes`, or `GIZ_YES=1`). Non-interactive environments
+and `GIZ_OFFLINE=1` never download silently.
 
 ```sh
-giz pin app
-giz get --frozen app
-giz app/package.json
+gizlang component list                       # list all official @giz/* components and status
+gizlang component add llm                    # install @giz/llm and its shared domain libraries (@giz/hw, @giz/model, @giz/ai-core)
+gizlang component add --profile dev --yes    # install minimal, ai, dev, or full profile
+gizlang component info llm                   # inspect installed version, target, blob SHA-256, and signature
+gizlang component upgrade --yes              # upgrade installed components atomically via CAS
+gizlang component remove ai-media            # remove a component from the active profile
+gizlang component gc                         # reclaim unreferenced blobs from ~/.giz/store
 ```
 
-The program prints `9`. Change `area(3)` to `area(4)`, run `giz pin app` again and verify `16`.
-Pins detect edited bytes. Refresh them when you accept a source change.
-
-Local source use needs no account. Registry publication needs credentials for the registry you choose.
-
-## Declare the manifest
-
-The `gizlang` section of `package.json` declares the package. The compiler reads the same contract.
-
-```json
-{
-  "name": "geo",
-  "version": "1.0.0",
-  "gizlang": {
-    "entry": { "path": "main.giz" },
-    "modules": { "shapes": { "path": "shapes.giz" } }
-  },
-  "license": "MIT"
-}
-```
-
-| Key | Meaning |
+| Profile | Included components |
 | --- | --- |
-| `name`, `version` | The package identity. `giz publish` uses them. |
-| `gizlang.version` | The toolchain release that runs the project; `giz` installs and runs it in the folder and below ([install](../quickstart.md#keep-the-toolchain-current)). `giz init` from a release writes it. |
-| `gizlang.entry` | The executable entry source, with an optional `sha256` pin. Omit it for a module-only library. |
-| `gizlang.modules` | Optional: the sources that other packages import by name (`"shapes"`), each with an optional pin. A relative import (`"./shapes.giz"`) needs no entry. |
-| `gizlang.requires` | The lowest registry versions that the package needs, for example `{"geo": "1.0.0"}`. `giz get` writes it. |
-| `gizlang.dependencies` | Package folders inside this package (`vendor/NAME`), each pinned by the sha256 of its `package.json`. `giz get` writes it. |
-| `native` (on an entry or module) | The C libraries that the source can declare, for example `"native": ["m"]`. |
+| `minimal` | `core` (`bin/gizlang` + package manager) |
+| `ai` | `core`, `llm` (plus shared `hw`, `model`, `ai-core`) |
+| `dev` | `core`, `compiler`, `native`, `ide` |
+| `full` | All official `@giz/*` components |
 
-A package declares an entry or at least one public module. A module imports another module of its package by name
-(`"shapes"`), or a module of a dependency as `"geo/shapes"`.
+## Declare a package (`giz.json`)
 
-## Pin the sources
-
-A source of your package needs no pin: the compiler reads it from your folder. A source that has a
-sha256 pin must match it. When you change a pinned source, its pin becomes stale, and the package does
-not compile:
-
-```text
-app/3:252: error E_PACKAGE_INTEGRITY: package manifest or pin problem
-```
-
-`giz pin DIR` refreshes the pins of `DIR/package.json`, and of the manifests in its dependency folders first. It prints
-nothing and exits with status 0. Then `DIR/package.json` contains the pins:
-
-```json
-    "entry": {
-      "path": "main.giz",
-      "sha256": "d4f817e71aebdbbe930308588ec05fe6c5ad2cbcb4d2b47033d55681dc10a611"
-    },
-```
-
-A package that you publish needs its pins, because it becomes a dependency of other packages, and every source of a
-dependency is pinned.
-
-## Choose a registry
-
-The registry is `$GIZLANG_REGISTRY`. It is one of these:
-
-- a local folder of `NAME/VERSION` packages;
-- that folder served over HTTP or HTTPS.
-
-When `GIZLANG_REGISTRY` is not set, the registry is `https://gizstack.com/packages`. A version
-never changes after its publication.
-
-The examples below use a local folder registry:
-
-```sh
-export GIZLANG_REGISTRY="$PWD/registry"
-```
-
-## Publish a package
-
-`giz publish DIR` publishes the package in DIR under the `name` and `version` of its
-manifest. Pin the package first (`giz pin DIR`).
-
-```sh
-giz publish geo
-```
-
-```text
-geo@1.0.0
-```
-
-The optional second argument asserts the identity. A different identity fails:
-
-```sh
-giz publish geo geo@2.0.0
-```
-
-```text
-gizlang: publish identity does not match package.json
-```
-
-A version that exists already fails:
-
-```text
-gizlang: geo@1.0.0 is published already or publication failed; a version never changes
-```
-
-The local registry now has `registry/geo/1.0.0/` with `package.json`, `main.giz` and
-`shapes.giz`.
-
-Publication to an HTTPS registry needs `GIZLANG_REGISTRY_TOKEN`, `GIZLANG_REGISTRY_ORG` and
-`GIZLANG_REGISTRY_VISIBILITY=public` or `private`. Without them, the command stops with
-"set GIZLANG_REGISTRY_TOKEN, GIZLANG_REGISTRY_ORG and GIZLANG_REGISTRY_VISIBILITY=public|private
-to publish". Your [terminal token](https://gizstack.com/token) page prints the three settings after you sign in.
-
-- A version is immutable. A yank hides it from new resolutions only.
-- Public or private, source or compiled: you choose each one.
-- You keep your code and choose its license. The [Gizlang license](https://gizstack.com/license) covers the
-  toolchain, not your packages.
-
-## Add a dependency
-
-Make a package `app` that uses `geo`. `app/main.giz`:
-
-```typescript gizlang error=E_MODULE
-import {Point, distance} from "geo/shapes";
-function main(): void {
-    console.log(string(distance(Point(6.0, 8.0))));
-}
-```
-
-`app/package.json`:
+Every Gizlang package uses a scoped name `@scope/name`, SemVer 2.0 version (`MAJOR.MINOR.PATCH`), and a root
+`giz.json` manifest. `gizlang init hello` creates one automatically for Gizlang projects (TypeScript `app.ts`
+templates keep `package.json` for Node/npm compatibility).
 
 ```json
 {
-  "name": "app",
-  "private": true,
-  "gizlang": {
-    "entry": { "path": "main.giz", "sha256": "" },
-    "modules": {}
+  "name": "@acme/geometry",
+  "version": "1.0.0",
+  "kind": "source",
+  "description": "Fast 2D geometry helpers",
+  "entry": "main.giz",
+  "exports": {
+    ".": "./main.giz",
+    "./shapes": "./shapes.giz"
+  },
+  "permissions": [],
+  "dependencies": {
+    "@acme/math": "^1.0.0"
   }
 }
 ```
 
-`giz get DIR NAME@VERSION` raises the requirement, puts the selected version in
-`DIR/vendor/`, and refreshes the pins. It prints each selected package.
+| Field | Meaning |
+| --- | --- |
+| `name` | Scoped package identity `@scope/name` (lowercase ASCII, digits, single hyphens). |
+| `version` | Immutable SemVer 2.0 version (`MAJOR.MINOR.PATCH`). |
+| `kind` | Payload kind: `source` (default), `wasm`, `compiled`, `tool`, or `hybrid`. |
+| `entry` | Optional executable entry file for programs. |
+| `exports` | Public module map exposed to consumers (e.g. `import {area} from "@acme/geometry/shapes"`). |
+| `bin` | Optional CLI executable map for `tool` packages. |
+| `permissions` | Declared capabilities (`fs`, `net`, `gpu`, `ffi`, `process`, `env`). Install scripts never exist or run. |
+| `dependencies` | Scoped SemVer constraints (`^1.2.0`, `>=1.0.0`, `1.2.3`, `*`). |
+
+## Daily package workflow
 
 ```sh
-giz get app geo@1.0.0
-giz app/package.json
+# 1. Create a new project with giz.json
+gizlang init hello && cd hello
+
+# 2. Search packages in the registry
+gizlang search geometry
+
+# 3. Resolve dependencies via PubGrub, write giz.lock, verify signatures & sum.log, and hardlink from ~/.giz/store
+gizlang get . @acme/geometry@^1.0.0
+
+# 4. Strict reproducible install from giz.lock (no sparse index resolution; works offline when cached in ~/.giz/store)
+gizlang get --frozen .
+
+# 5. Publish a source package (single deterministic .tar.zst blob, optionally Ed25519-signed via GIZLANG_SIGNING_KEY)
+gizlang publish ./geometry
+
+# 6. Publish a Tier-2 sandboxed WebAssembly package (.gizi public interfaces + compiled .wasm)
+gizlang publish --wasm ./wasm-plugin
+
+# 7. Publish a closed-source multi-OS compiled package (.gizi public interfaces + target artifacts)
+gizlang publish --compiled ./closed-lib
+
+# 8. Yank a broken version (existing giz.lock pins remain fetchable; new resolutions skip it)
+gizlang yank @acme/geometry@1.0.0
+
+# 9. Independently verify the entire hash-chained transparency log
+gizlang verify-log
 ```
 
-```text
-geo 1.0.0
-10
-```
+Resolved packages materialize into `.giz/deps/<scope>/<name>/` as hardlinks from the global content-addressed
+store (`~/.giz/store/sha256/<digest>/`), so projects sharing a dependency use zero extra disk space.
 
-The manifest now has `requires` and `dependencies`:
+### npm interoperability
 
-```json
-    "requires": {
-      "geo": "1.0.0"
-    },
-    "dependencies": {
-      "geo": {
-        "path": "vendor/geo",
-        "sha256": "75009ea412cc175d868e6fd2280ea329ccf16084f5c063acd588a5d01d89fa4a"
-      }
-    }
-```
-
-- For each name, `get` selects the highest version that the requirement graph asks for
-  (minimal version selection). The build changes only when a requirement changes.
-- A new major version is a new name.
-- Run `giz get DIR` again with no versions to restore the requirements and refresh the
-  pins. This reads the registry. With the default registry, `get` stops with an error when the
-  registry does not have a required package (for example
-  `gizlang: package.json: registry returned HTTP 404`).
-
-## Validate a package offline
-
-`giz get --frozen DIR` validates the pinned package closure that is on disk. It does not
-write files, select versions or use the network. Use it in CI and before a release.
+To install an npm package for the JavaScript/TypeScript VM, prefix it with `npm:`:
 
 ```sh
-giz get --frozen app
+gizlang get . npm:zod@3.24.0
 ```
 
-```text
-geo 1.0.0
-```
+`gizlang get` runs `npm install --save-exact --ignore-scripts` into `node_modules`. Install scripts never run.
 
-A missing or changed source fails:
+## Registry and HTTP API
 
-```text
-gizlang: vendor/geo/shapes.giz is missing or does not match its sha256
-```
+The default registry is `https://gizstack.com/packages`. Set `GIZLANG_REGISTRY` to use a private mirror or a
+local directory path for offline testing.
 
-## Add an npm package
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /packages` | Public JSON catalog (`gizpkg.catalog.v1`) with links to `sum.log` and signed profiles. |
+| `GET /packages/index/{scope}/{name}.json` | Sparse Index (1 RTT, `ETag` / `304 Not Modified`, `zstd`/`gzip`). |
+| `GET /packages/blobs/sha256/{sha256}.tar.zst` | Immutable content-addressed package archive (`Cache-Control: immutable`). |
+| `GET /packages/profiles/{channel}.json` | Ed25519-signed official component profile (`stable`, `minimal`, `ai`, `dev`, `full`). |
+| `GET /packages/sum.log` | Append-only SHA-256 hash-chained transparency log of every published artifact. |
+| `GET /packages/search?q=QUERY` | Search readable packages (private packages are strictly isolated by authorization). |
+| `POST /packages/publish` | Publish a verified `.tar.zst` archive (merges multi-OS `artifacts[]` per version). |
+| `POST /packages/yank/{scope}/{name}/{version}` | Mark a version yanked without breaking immutable blobs. |
 
-`giz get DIR npm:NAME@SPEC` runs `npm install --prefix DIR --save-exact --ignore-scripts` and records the package in
-the npm `dependencies` of `DIR/package.json`. Installation scripts never run. [TypeScript and npm](javascript-python.md)
-shows how a program uses it.
+## Supply-chain security (3-tier trust model)
 
-## Run a Playground project
+Every package install enforces cryptographic integrity with zero post-install scripts:
 
-The [Playground](https://gizstack.com/play) exports an ordinary project: `main.giz` and its pinned `package.json`.
-Save both in one folder and run `giz package.json`.
-
-## Next steps
-
-- [Command line](command-line.md): run, test, build and deploy a package.
-- [Language reference: imports](../reference/language.md): the exact import rules.
+1. **Tier 1 — Official `@giz/*` packages**: write-protected to the official release pipeline only. Clients pin
+   the official Ed25519 root public keys in `bin/gizlang` and refuse any unsigned or untrusted `@giz/*` artifact.
+2. **Tier 2 — Public third-party packages (`@scope/name`)**:
+   - Scope ownership is enforced (`@scope` must match the authenticated organization).
+   - Public third-party packages are restricted to auditable `source` or sandboxed `wasm` payloads (raw unverified native binaries are rejected from public visibility).
+   - **TOFU publisher key pinning**: once a package publishes with an Ed25519 signature, its public key is pinned in the Sparse Index (`publisher_key`); subsequent versions signed by a different key or without a signature are rejected with HTTP `403 publisher_key_mismatch`.
+3. **Tier 3 — Private organization binaries (`visibility: private`)**: organizations may publish closed-source
+   `compiled`, `hybrid`, or `tool` packages containing zero-body `.gizi` public interfaces and multi-OS
+   `artifacts[]` for internal team distribution.
+4. **Append-only transparency log (`sum.log`)**: every publish appends a hash-chained entry
+   (`seq prev_hash name version target blob_sha256 manifest_sha256 sig entry_hash`). `gizlang get`,
+   `gizlang component add`, and `gizlang verify-log` verify the full chain and blob inclusion.

@@ -33,13 +33,20 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script gives the same toolchain (the `gizlang` and `gizdb` commands, without the
-giz.ai commands of the npm package): `curl -fsSL https://gizstack.com/install | sh`.
+Without Node.js, the install script installs the standalone single-binary toolchain (`gizlang` and `gizdb`)
+without colliding with the `giz` product CLI:
+
+```sh
+curl -fsSL https://gizstack.com/install | sh
+# Optional profiles: --profile minimal | ai | dev | full
+curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
+```
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-One install gives the compiler, the standard library, the libraries (gizdb, gizapp, gizfs, gizai, gizhw), the test
-runner, the formatter, the language server, live code swap and the GizDB server.
+The base installation ships one zero-glibc static-pie executable (`gizlang`) with modular `.so` components
+(`@giz/llm`, `@giz/compiler`, `@giz/db`, `@giz/ide`, `@giz/game`, `@giz/vm`, `@giz/desk`) installed on demand
+via `gizlang component add` with zero runtime duplication; see [Packages and components](guides/packages.md).
 
 ### Platforms
 
@@ -52,7 +59,7 @@ Linux x86-64 or ARM64 is static, with the Gizlang C library in it. The
 ## 2. Make a project
 
 ```sh
-giz init hello
+gizlang init hello
 cd hello
 ```
 
@@ -60,9 +67,9 @@ cd hello
 | --- | --- |
 | `main.giz` | The program |
 | `main.test.giz` | Its test |
-| `package.json` | The entry file and the toolchain version |
+| `giz.json` | The package manifest, entry file, and toolchain version |
 
-`giz init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
+`gizlang init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
 
 ## 3. Run it
 
