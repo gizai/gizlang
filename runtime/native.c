@@ -25,6 +25,7 @@
 #endif
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #if defined(__linux__)
 #include <errno.h>
@@ -202,6 +203,44 @@ int64_t gizlang_native_run_plugin(
     free(args_copy);
     if (*status) return 0;
     return (int64_t)gizlang_main_status(result, kind);
+}
+/* Preloads libgiz_sdk-media into global symbol scope beside the thin bin/gizlang executable so live generations
+ * resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
+void gizlang_live_preload_sdk(void) {
+#if !defined(_WIN32)
+    static int loaded = 0;
+    if (loaded) return;
+    loaded = 1;
+    char exe[4096];
+    ssize_t n = -1;
+#if defined(__linux__)
+    n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) == 0) n = (ssize_t)strlen(exe);
+#endif
+    if (n <= 0 || (size_t)n >= sizeof(exe)) return;
+    exe[n] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (!slash) return;
+    *slash = '\0';
+    char *parent = strrchr(exe, '/');
+    if (!parent) return;
+    *parent = '\0';
+#if defined(__APPLE__)
+    const char *ext = "dylib";
+#else
+    const char *ext = "so";
+#endif
+    const char *rels[2] = { "/lib/gizlang/domain/libgiz_sdk-media.", "/lib/libgiz_sdk-media." };
+    for (int i = 0; i < 2; i++) {
+        char candidate[4096];
+        int len = snprintf(candidate, sizeof(candidate), "%s%s%s", exe, rels[i], ext);
+        if (len > 0 && (size_t)len < sizeof(candidate) && access(candidate, R_OK) == 0) {
+            if (dlopen(candidate, RTLD_NOW | RTLD_GLOBAL) != NULL) return;
+        }
+    }
+#endif
 }
 /* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
  * libraries that defines it, which stays open; 0 when none does. TEXT holds the library names, then the function's
