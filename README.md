@@ -35,12 +35,6 @@ giz live app.ts
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
 
-Or launch [GizDesk](desk/README.md), the open-source local AI agent workspace (chat, Drive, Data Studio, Models, Games and SSH computers), directly:
-
-```sh
-giz desk
-```
-
 The published toolchain runs on Linux x86-64 with glibc 2.27 or later, Windows x64 and Intel macOS 11 or later.
 macOS needs Apple's Command Line Tools (`xcode-select --install`). See
 [installation and platform requirements](docs/quickstart.md) before installing.
@@ -75,11 +69,9 @@ belong to [Operations](docs/operations/benchmarks.md); they are never product gu
 | --- | --- | --- |
 | Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
 | Development tools | [`tools`](tools/README.md) | `giz init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
-| Data model and GizDB | [`model`](model/README.md) · [`db`](db/README.md) | Typed schemas and policies, MVCC transactions, columnar analytics, multi-dialect SQL, HNSW vector search, Redis/KV protocol, `pgml` and change streams |
+| Data model | [`model`](model/README.md) | Typed schemas, policies, multi-dialect SQL parsing/rendering and typed data access over `gizlang/sql` |
 | GizApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.ghtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, terminal and window front ends, and HTML5/CSS engine |
-| GizFS | [`fs`](fs/README.md) | Raft-replicated storage ranges, POSIX files, S3 objects, snapshot block volumes, FUSE/ublk mounts and Reed-Solomon erasure coding |
-| GizAI and GizHW | [`ai`](ai/README.md) · [`hw`](hw/README.md) | Tensors, autograd, CUDA/Vulkan/Metal GPU kernels, classical ML, LLM/diffusion/video/speech models and hardware telemetry |
-| Agent workspace | [`desk`](desk/README.md) | GizDesk workspace, durable agent runs, typed tools, MCP/A2A connections, Incus computer cells, Drive and Data Studio |
+| GizHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU hardware discovery, kernels, video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libgizpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libgiznapi`) coroutine bridges |
 
 ## Build from source
@@ -113,5 +105,4 @@ Ask questions in [Discussions](https://github.com/gizai/gizlang/discussions), re
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, and
 [GOVERNANCE.md](GOVERNANCE.md) for who decides and how releases are made.
 
-The language and repository are Apache-2.0 ([LICENSE](LICENSE)). GizDesk is AGPL-3.0-only
-([desk/LICENSE](desk/LICENSE)). Shipped components retain their licenses in [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).
+The language and repository are Apache-2.0 ([LICENSE](LICENSE)). Shipped components retain their licenses in [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).
