@@ -42,6 +42,15 @@ curl -fsSL https://gizstack.com/install | sh
 curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
 ```
 
+- **Docker, CI, and non-interactive (non-TTY) shells**: on-demand component downloads ask for explicit consent in interactive terminals and fail fast without a TTY. Pass `GIZ_YES=1` (or `--yes` on `giz component add`) to approve automatically:
+
+```sh
+GIZ_YES=1 curl -fsSL https://gizstack.com/install | sh -s -- --profile ai
+GIZ_YES=1 giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
+```
+
+- **Avoiding `giz` PATH conflicts**: use either the native installer (`~/.giz/bin/giz`) **or** npm (`@gizai/cli`), not both at once. If you installed both, run `npm uninstall -g @gizai/cli` (recommended for zero-Node native speed) or put `export PATH="$HOME/.giz/bin:$PATH"` ahead of npm's global bin directory.
+
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
 The base installation (`@giz/core`, ~5.4 MiB download / 20 MB on disk) ships one zero-glibc static-pie executable

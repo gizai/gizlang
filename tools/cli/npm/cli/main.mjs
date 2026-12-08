@@ -1211,6 +1211,14 @@ function gizCommand(name) {
 async function main() {
   const { positionals, options } = parse(process.argv.slice(2))
   const [first, second] = positionals
+  if (positionals.length === 0 && !options.help && !options.version) {
+    const unknown = Object.keys(options).find((k) => !['help', 'h', 'version', 'v', 'json', 'base-url', 'org'].includes(k))
+    if (unknown) {
+      console.error(`giz: unknown flag --${unknown}\nRun \`giz help\` for usage.`)
+      process.exitCode = 2
+      return
+    }
+  }
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
     await runToolchain('gizlang', process.argv.slice(2))

@@ -4,7 +4,7 @@ description: "Gizlang packages, modular toolchain components, giz.json, giz.lock
 # Packages and components
 
 This guide is the single reference for Gizlang's unified package and component system: `giz.json`, `giz.lock`,
-the global content-addressed store (`~/.giz/store`), modular toolchain components (`gizlang component`),
+the global content-addressed store (`~/.giz/store`), modular toolchain components (`giz component`),
 the `https://gizstack.com/packages` registry API, and supply-chain verification.
 
 :::status{of="packages"}
@@ -47,7 +47,7 @@ gizlang component gc                         # reclaim unreferenced blobs from ~
 ## Declare a package (`giz.json`)
 
 Every Gizlang package uses a scoped name `@scope/name`, SemVer 2.0 version (`MAJOR.MINOR.PATCH`), and a root
-`giz.json` manifest. `gizlang init hello` creates one automatically for Gizlang projects (TypeScript `app.ts`
+`giz.json` manifest. `giz init hello` creates one automatically for Gizlang projects (TypeScript `app.ts`
 templates keep `package.json` for Node/npm compatibility).
 
 ```json
@@ -121,7 +121,7 @@ To install an npm package for the JavaScript/TypeScript VM, prefix it with `npm:
 gizlang get . npm:zod@3.24.0
 ```
 
-`gizlang get` runs `npm install --save-exact --ignore-scripts` into `node_modules`. Install scripts never run.
+`giz get` runs `npm install --save-exact --ignore-scripts` into `node_modules`. Install scripts never run.
 
 ## Registry and HTTP API
 
@@ -153,5 +153,5 @@ Every package install enforces cryptographic integrity with zero post-install sc
    `compiled`, `hybrid`, or `tool` packages containing zero-body `.gizi` public interfaces and multi-OS
    `artifacts[]` for internal team distribution.
 4. **Append-only transparency log (`sum.log`)**: every publish appends a hash-chained entry
-   (`seq prev_hash name version target blob_sha256 manifest_sha256 sig entry_hash`). `gizlang get`,
-   `gizlang component add`, and `gizlang verify-log` verify the full chain and blob inclusion.
+   (`seq prev_hash name version target blob_sha256 manifest_sha256 sig entry_hash`). `giz get`,
+   `giz component add`, and `giz verify-log` verify the full chain and blob inclusion.

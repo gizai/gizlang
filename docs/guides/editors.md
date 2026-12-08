@@ -28,7 +28,7 @@ This runs `code --install-extension` on the release's `share/gizlang/vscode/gizl
 leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code it says how to install it on your system.
 With only `@gizai/cli` installed, `giz vscode` first installs the toolchain.
 
-The extension starts `gizlang lsp` and `gizlang debug --dap`. It adds the Test Explorer, the `giz` task type with a problem
+The extension starts `giz lsp` and `giz debug --dap`. It adds the Test Explorer, the `giz` task type with a problem
 matcher, and the Run, Debug, Check and Test File commands. When `gizlang` is not on `PATH` or in `~/.giz/bin`, set `gizlang.path` to it; the
 extension says so when the server does not start.
 

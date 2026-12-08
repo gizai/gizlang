@@ -272,7 +272,7 @@ The compiler applies these alias rules:
 - Modules may import each other in a cycle. A cycle of constant initializers that read each other is `E_CONSTANT`.
 - `import ... from "gizlang/memory"` selects an SDK module.
 - A package is a folder with a `giz.json` manifest (`@scope/name`, SemVer `version`, `kind`, `exports`,
-  `permissions`, `dependencies`). `gizlang get` resolves SemVer ranges with a backtracking PubGrub solver,
+  `permissions`, `dependencies`). `giz get` resolves SemVer ranges with a backtracking PubGrub solver,
   writes exact SHA-256 and Ed25519 pins to `giz.lock`, and materializes dependencies into `.giz/deps/<scope>/<name>`
   by hardlinking from `~/.giz/store`.
 - `"@acme/geometry/shapes"` imports the exported module `shapes` of `@acme/geometry` from `.giz/deps/acme/geometry`.
@@ -284,9 +284,9 @@ The compiler applies these alias rules:
   version is immutable and recorded in the append-only hash-chained transparency log (`GET /packages/sum.log`).
 - Official `@giz/*` packages require an Ed25519 signature from a pinned official root key. Public third-party
   packages are limited to `source` or sandboxed `wasm` and pin their first signing key (TOFU).
-- `gizlang get --frozen DIR` installs exact blobs from `giz.lock` with SHA-256 and Ed25519 verification without
-  querying sparse indices. `gizlang search`, `gizlang yank`, `gizlang publish` (`--wasm`, `--compiled`),
-  `gizlang verify-log`, and `gizlang component` share this same registry; see [Packages and components](../guides/packages.md).
+- `giz get --frozen DIR` installs exact blobs from `giz.lock` with SHA-256 and Ed25519 verification without
+  querying sparse indices. `giz search`, `giz yank`, `giz publish` (`--wasm`, `--compiled`),
+  `giz verify-log`, and `giz component` share this same registry; see [Packages and components](../guides/packages.md).
 - `npm:NAME@SPEC` items install via `npm install --save-exact --ignore-scripts` into `DIR/node_modules`, where
   `Vm.javascript().load("NAME")` finds them ([SYSTEM](../internals/system.md#javascript-and-python)).
 
@@ -2366,7 +2366,7 @@ to this table.
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly, or the file does not see it (see Modules). | Check the name and the receiver type: `export function Type.name(self: Type, ...)`; import the module the error names. |
 | `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizapp`, `gizlang/http`). |
-| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or lockfile integrity problem. | Fix `giz.json` or run `gizlang get DIR` to refresh `giz.lock`. |
+| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or lockfile integrity problem. | Fix `giz.json` or run `giz get DIR` to refresh `giz.lock`. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |
 | `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
