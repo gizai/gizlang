@@ -495,7 +495,7 @@ export function secure(): Stream throws IoError {
 - Explicit trust refuses empty bundles and HTTP before it connects. It checks the URL host. It
   never uses the system roots in place of the given authority.
 - `client` is the separate operation with system roots.
-- `tests/runtime/system/tls-authority/run.giz` verifies these limits and real TLS requests
+- `tests/sdk/tls/authority/run.giz` verifies these limits and real TLS requests
   with the test credentials on Linux.
 
 ### System roots
@@ -1058,7 +1058,7 @@ answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same r
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
 0). `Server.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
 `alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
-handshake offers it. `tests/runtime/system/http3.giz` runs a client and a server of its own against each other.
+handshake offers it. `tests/sdk/http/http3.giz` runs a client and a server of its own against each other.
 
 ### Gateway
 
