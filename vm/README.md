@@ -1,10 +1,10 @@
-# gizvm
+# @giz/vm
 
 GizVM (`vm/`): the polyglot virtual machine for JavaScript (ES2025), TypeScript, Python 3, WebAssembly (including 128-bit SIMD), and embedded Lua 5.1.
 
 ```ts
-import * as Vm from "gizvm/main";
-import * as Lua from "gizvm/lua";
+import * as Vm from "@giz/vm";
+import * as Lua from "@giz/vm/lua";
 ```
 
 ## Layout

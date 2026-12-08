@@ -1,11 +1,11 @@
-# gizhw
+# @giz/hw
 
 GizHW (`hw/`): hardware discovery, telemetry, GPU compute kernels, hardware video codecs, and device interfaces for Gizlang.
 
 ```ts
-import * as Gpu from "gizhw/gpu";
-import * as Kernel from "gizhw/kernel";
-import * as Device from "gizhw/device";
+import * as Gpu from "@giz/hw/gpu";
+import * as Kernel from "@giz/hw/kernel";
+import * as Device from "@giz/hw/device";
 ```
 
 ## Layout
@@ -17,7 +17,7 @@ import * as Device from "gizhw/device";
 
 ## Architectural Rules
 
-- `gizhw:NAME` resolves to `hw/NAME.giz`. Audio and camera streams belong to the SDK (`gizlang/audio`, `gizlang/camera`).
+- `@giz/hw/NAME` resolves to `hw/NAME.giz`. Audio and camera streams belong to the SDK (`gizlang/audio`, `gizlang/camera`).
 - `hw` depends only on `sdk` and `sdk-format` ([packages](../structure/packages)).
 
 ## Documentation

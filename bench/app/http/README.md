@@ -10,7 +10,7 @@ This folder measures keep-alive HTTP/1.1 serving: plaintext, static files, gzip,
 | `server.giz` | The Gizlang server in all measurements. It returns `hello ` and the request path. With more arguments it also serves files, gzip, a reverse proxy and TLS, on the routes of the nginx and Caddy comparison. |
 | `server.ts` | The Bun comparison server. It returns the same text. |
 | `router.giz` | Route matching at 10 to 4,096 routes: compile time and ns for each resolve (WEB-ARCHITECTURE §11). |
-| `load.c` | The epoll load generator for these results and the server results in [bench/app](../app/README.md). |
+| `load.c` | The epoll load generator for these results and the GizApp server benchmarks (`bench/app/app/README.md`). |
 
 The Rust hyper comparison source is not in this folder. nginx, Caddy and wrk are external tools (see Run).
 
