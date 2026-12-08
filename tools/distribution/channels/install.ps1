@@ -24,9 +24,9 @@
 	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
 	if (-not $Row) { Fail "no Gizlang release for $Target $Wanted. Supported platforms: $Site/download" }
 	$Version = $Row[1]; $Digest = $Row[2]
-	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { '' }
+	$ACCESS=''
+	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
-	$Headers = if ($Token -ne '') { @{ Authorization = "Bearer $Token" } } else { @{} }
 	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null

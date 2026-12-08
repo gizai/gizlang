@@ -51,7 +51,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 ## Learning policy
 
 [`learning.md`](learning.md) is a learning index, not a second specification. It contains role-based paths and links to the examples index and to complete labs.
-Long labs live under [`labs/`](labs/), where they can be read and tested as complete documents. Learning
+Long labs live under [Learning & labs](learning.md), where they can be read and tested as complete documents. Learning
 must not contain one-file-per-chapter fragments or restate a complete language, SQL, web, database or runtime reference.
 When a lab and a canonical page disagree, the canonical page and its tests win.
 
