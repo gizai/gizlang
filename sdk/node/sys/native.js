@@ -6,6 +6,7 @@
 function absent(name) { return () => { throw new Error(`not on node: ${name}`); }; }
 export const gizlang_native_open = absent("gizlang_native_open");
 export const gizlang_native_symbol = absent("gizlang_native_symbol");
+export const gizlang_native_run_plugin = absent("gizlang_native_run_plugin");
 export const gizlang_native_error = absent("gizlang_native_error");
 export const gizlang_native_call = absent("gizlang_native_call");
 export const gizlang_native_syscall = absent("gizlang_native_syscall");
