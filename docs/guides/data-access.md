@@ -20,8 +20,8 @@ on a trusted `Db`, on a scoped `Db` (`db.as`) and inside a transaction.
 ## Open, write and read
 
 ```typescript gizlang title="tasks.giz"
-import * as Model from "gizmodel/model";
-import * as Data from "gizmodel/data";
+import * as Model from "@giz/model/model";
+import * as Data from "@giz/model/data";
 
 @Model.Table("tasks")
 type Task = { @Model.Key id: string; title: string; done: bool; owner: string; tries: i64; @Model.Version rev: i64; };
@@ -69,8 +69,8 @@ never cut; without it a read has no limit).
 | `Embedded.memory()` | Memory; a new, empty database with no name | Gone | Gone |
 
 ```typescript gizlang
-import * as Embedded from "gizdb/local";
-import * as Data from "gizmodel/data";
+import * as Embedded from "@giz/db/local";
+import * as Data from "@giz/model/data";
 
 const served = Embedded.memory()!;                       // or Embedded.serve("data")!
 const db = Data.open("", { engine: served.engine })!;
@@ -112,8 +112,8 @@ side. The condition is one lambda over that type, so it compares fields of both 
 `filter` has: comparisons, `&&`, `||`, `!`, arithmetic, null tests and the text methods.
 
 ```typescript gizlang
-import * as Model from "gizmodel/model";
-import * as Data from "gizmodel/data";
+import * as Model from "@giz/model/model";
+import * as Data from "@giz/model/data";
 
 @Model.Table("people")
 type Person = { @Model.Key person: i64; name: string; city: string; boss: i64; };
@@ -254,8 +254,8 @@ GizApp's forms and grids have a `Shape` and no type. They use the row verbs of t
 `q.watch()` follows the records that `q` selects. Open it before you read them.
 
 ```typescript gizlang
-import * as Model from "gizmodel/model";
-import * as Data from "gizmodel/data";
+import * as Model from "@giz/model/model";
+import * as Data from "@giz/model/data";
 
 @Model.Table("tasks")
 type Task = { @Model.Key id: string; title: string; done: bool; };

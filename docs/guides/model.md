@@ -25,8 +25,8 @@ relations and input rules. Each field type gives the column type and the input d
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
-import * as Model from "gizmodel/model";
-import {Dec} from "gizdb";
+import * as Model from "@giz/model/model";
+import {Dec} from "@giz/db";
 
 /** An order of a customer. */
 @Model.Table("orders") @Model.Submit("Save")
@@ -102,7 +102,7 @@ An action is a function of the app's context and an input record. It gives a rec
 registry is a function in your code, and the web layer, the agent tools and the tests read the same list:
 
 ```typescript gizlang
-import * as Model from "gizmodel/model";
+import * as Model from "@giz/model/model";
 
 export type Session = { actor: string; };
 type Rename = { id: i64; name: string; };

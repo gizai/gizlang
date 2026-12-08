@@ -53,7 +53,7 @@ export function installedProgram(program, env = process.env) {
 
 /** Whether `giz COMMAND` is the toolchain's: one of its commands, a program file, or anything once it is there. */
 export function toolchainCommand(command) {
-  return COMMANDS.has(command) || /\.(giz|gizgraph)$|(^|[\\/])package\.json$/.test(command) || existsSync(programFile('gizlang'))
+  return COMMANDS.has(command) || /\.(giz|gizgraph)$|(^|[\\/])(giz|package)\.json$/.test(command) || existsSync(programFile('gizlang'))
 }
 
 /** The toolchain's identity (`gizlang version`), what it said when that failed, or undefined when it is not there.

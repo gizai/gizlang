@@ -1626,9 +1626,9 @@ the module chooses threads, layouts, workgroup memory, barriers, bounds masks an
 the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
 
 ```typescript gizlang
-import * as T from "gizai/tensor/core";
-import * as Tile from "gizai/tile/ir";
-import {kernel} from "gizai/tile/launch";
+import * as T from "@giz/ai/tensor/core";
+import * as Tile from "@giz/ai/tile/ir";
+import {kernel} from "@giz/ai/tile/launch";
 
 /** relu(a b): a is [m, k], b is [k, n], c ([m, n]) receives it. */
 const PRODUCT_RELU = kernel((p: Tile.Program, args: Vec<f64>): void => {

@@ -64,7 +64,7 @@ and their checks, the admin screens and the tools. The same pages on `gizlang/ht
 A model is a record type and its schema, in `model.ts`:
 
 ```typescript file="examples/apps/atlas/model.ts"
-import { schema, key, text, flag, number } from "gizapp";
+import { schema, key, text, flag, number } from "@giz/app";
 
 /** One deal of the revenue workspace. */
 export type Deal = {
@@ -121,7 +121,7 @@ form calls the app's own Action:
 
 ```html file="examples/apps/atlas/pages/deals/[id].ghtml"
 <script>
-import {Field, controlId, describedBy} from "gizapp";
+import {Field, controlId, describedBy} from "@giz/app";
 import {Deal} from "../../model.ts";
 import {share} from "../../share.giz";
 
@@ -172,11 +172,11 @@ An Action is the one way to make a change that is more than a table write. Its i
 person of the request, and a page's form, an agent's tool and the JSON API reach the same Action:
 
 ```gizlang file="examples/apps/atlas/share.giz"
-import * as Model from "gizmodel/model";
-import * as Gate from "gizmodel/gate";
-import * as Policy from "gizmodel/policy";
+import * as Model from "@giz/model/model";
+import * as Gate from "@giz/model/gate";
+import * as Policy from "@giz/model/policy";
 import * as Security from "gizlang/security";
-import {Auth, Data, Pages} from "gizapp";
+import {Auth, Data, Pages} from "@giz/app";
 import {Deal} from "./model.ts";
 
 /** Who gets a deal, and as what: a "viewer" reads it, an "editor" also changes it. */
@@ -223,10 +223,10 @@ export function share(): Model.Action<Pages.Context, Share, Share> {
 
 ```gizlang file="examples/apps/atlas/main.giz"
 import * as Path from "gizlang/path";
-import * as Local from "gizdb/app";
-import {Pages} from "gizapp";
-import * as Host from "gizapp/host";
-import * as Tui from "gizapp/tui";
+import * as Local from "@giz/db/app";
+import {Pages} from "@giz/app";
+import * as Host from "@giz/app/host";
+import * as Tui from "@giz/app/tui";
 import {site} from "./pages/.routes";
 import {Deal} from "./model.ts";
 import {share} from "./share.giz";
@@ -267,8 +267,8 @@ The same app in TypeScript, without its own Action, runs on giz, Node, Bun and D
 ```typescript file="examples/apps/atlas/app.ts"
 // With APP_PASSWORD (12+ characters) and APP_SESSION_SECRET (32+ characters) set, the owner signs in at /auth/sign-in
 // as owner@example.com. The share action is the Gizlang entry's (main.giz).
-import { app } from "gizapp";
-import type { Owner } from "gizapp";
+import { app } from "@giz/app";
+import type { Owner } from "@giz/app";
 import { Deal } from "./model.ts";
 
 const password = process.env.APP_PASSWORD ?? "";
@@ -293,10 +293,10 @@ curl http://127.0.0.1:8080/_tools
 directory, with no server:
 
 ```gizlang file="examples/apps/atlas/main.test.giz"
-import * as Model from "gizmodel/model";
+import * as Model from "@giz/model/model";
 import * as Http from "gizlang/http";
 import {expect, test} from "gizlang/test";
-import {Auth} from "gizapp";
+import {Auth} from "@giz/app";
 import {Deal as DealModel} from "./model.ts";
 import {atlas} from "./main.giz";
 
@@ -551,7 +551,7 @@ exactly the field names of `P`. The program stops at start-up, not at the first 
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Server from "gizapp/server";
+import * as Server from "@giz/app/server";
 
 type Site = { name: string; };
 type Thread = { target: string; page: i64; };
@@ -725,7 +725,7 @@ file was chosen like any other value.
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
-import {Submit, File} from "gizmodel/model";
+import {Submit, File} from "@giz/model/model";
 
 @Submit("Send")
 export type Attach = {
@@ -763,7 +763,7 @@ body { margin: 0; font-family: system-ui, sans-serif; }
 
 ```typescript gizlang
 import {text as siteStyle} from "./site.css";
-import {Assets} from "gizapp";
+import {Assets} from "@giz/app";
 
 export function style(): string { return Assets.minifyStyle(siteStyle); }
 ```
@@ -818,7 +818,7 @@ GizApp includes accessible components in `gizapp` that render standard HTML cont
 
 ```html
 <script>
-import {Field, Check, Chip, Dialog, controlId, describedBy} from "gizapp";
+import {Field, Check, Chip, Dialog, controlId, describedBy} from "@giz/app";
 
 let openDialog: bool = false;
 </script>
@@ -865,7 +865,7 @@ layout. The marks come from the same engine, so a result never marks words that 
 
    ```html
    <script>
-   import {Marked} from "gizapp";
+   import {Marked} from "@giz/app";
    const notes = table<Note>("id desc");
    let q = "" @url;
    const sought = q.trim();
@@ -1096,7 +1096,7 @@ Every page then preloads the fonts and links their faces, with `font-display: sw
 const hero = Web.Assets.picture(heroBytes, [480, 960, 1600])!;
 const inter = Web.Assets.font("Inter", "100 900", "normal", interBytes)!;
 const shell = Server.media(Server.shell("en", handlers, style), [hero], [inter]);
-// In a page (`import {Picture} from "gizapp"`): the browser takes the file that `sizes` and the screen need.
+// In a page (`import {Picture} from "@giz/app"`): the browser takes the file that `sizes` and the screen need.
 <Picture picture={hero} alt="The dashboard" sizes="(min-width: 60rem) 50vw, 100vw" eager={true}/>
 ```
 
@@ -1110,7 +1110,7 @@ and writes the answers to `dir`. The same routes and the same HTML writer make t
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Server from "gizapp/server";
+import * as Server from "@giz/app/server";
 
 /** The function that your server passes to `Http.serve`. */
 function handle(request: Http.Request): Http.Response { return Http.text(Http.STATUS_OK, "a page"); }
@@ -1195,7 +1195,7 @@ It answers in the handler's place, or gives `Option.none()` to let the route run
 ```typescript gizlang
 import {Option} from "gizlang/core";
 import * as Http from "gizlang/http";
-import * as Server from "gizapp/server";
+import * as Server from "@giz/app/server";
 
 type Site = { secret: bytes; };
 
@@ -1227,7 +1227,7 @@ that makes more than `limit` requests within `windowMs` milliseconds. Other clie
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
-import * as Server from "gizapp/server";
+import * as Server from "@giz/app/server";
 
 type Site = { name: string; };
 
@@ -1408,9 +1408,9 @@ GizApp has a CMS: Markdown collections checked by a model, menus from one `nav.m
 ```typescript gizlang
 import {Dir} from "gizlang/system";
 import {Html} from "gizlang/html";
-import * as Model from "gizmodel/model";
-import * as Web from "gizapp";
-import {Content} from "gizapp";
+import * as Model from "@giz/model/model";
+import * as Web from "@giz/app";
+import {Content} from "@giz/app";
 
 /** The pages under docs/ of ROOT, with the nav in nav.md: SHAPE types their frontmatter. */
 export function docs(root: Dir, shape: Model.Shape, layout: (view: Content.View) => Html, labels: Web.Labels): Content.Loaded {

@@ -30,7 +30,7 @@ my-todo-app/
 `model.ts` declares one table, as a type and its schema value:
 
 ```typescript file="examples/apps/todo/model.ts"
-import { schema, key, text, flag } from "gizapp";
+import { schema, key, text, flag } from "@giz/app";
 
 /** A thing to do. The key is made when the row is added and sorts by time. */
 export type Todo = { id: string; text: string; done: boolean };
@@ -47,7 +47,7 @@ The script of `pages/index.ghtml` declares the state of the page:
 
 ```html
 <script>
-import {Field, Check, Chip, controlId, describedBy} from "gizapp";
+import {Field, Check, Chip, controlId, describedBy} from "@giz/app";
 import {Todo} from "../model.ts";
 
 let filter: string = url("all");
@@ -93,7 +93,7 @@ header, the filter, the empty state and its own layout. The [GizApp guide](../gu
 // open tab shows a change by itself. Run it with no build: `node app.ts` or `bun app.ts`, then open
 // http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names
 // another database.
-import { app } from "gizapp";
+import { app } from "@giz/app";
 import { Todo } from "./model.ts";
 
 app({ tables: [Todo] }).listen(8080);
