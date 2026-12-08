@@ -6,7 +6,7 @@
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
-#   GIZ_PROFILE (full|minimal|ai|dev, default full), GIZ_WITH (comma-separated components),
+#   GIZ_PROFILE (minimal|ai|dev|full, default minimal), GIZ_WITH (comma-separated components),
 #   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
@@ -32,7 +32,7 @@
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		$Profile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { 'full' }
+		$Profile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE } else { 'minimal' }
 		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $Profile)"
 		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
 		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate

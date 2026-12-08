@@ -38,18 +38,17 @@ thin `gizdb` command wrapper when `@giz/db` is installed) without colliding with
 
 ```sh
 curl -fsSL https://gizstack.com/install | sh
-# Optional lean profiles: --profile minimal | ai | dev (default: full)
+# Optional profiles: --profile minimal | ai | dev | full
 curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
 ```
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-The default installation (`--profile full`) installs all official `@giz/*` components up front. For lean deployments,
-use `--profile minimal` (`@giz/core`, ~5.4 MiB download / 20 MB on disk) and add modular `.so` components
-(`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`, `@giz/vm`, `@giz/desk`) on demand via
-`gizlang component add` with zero runtime duplication. For example, a complete local LLM install (`--profile ai`) is
-~10.9 MiB download / ~42 MB on disk (`core` + `hw` + `ai-core` + `llm`, with zero storage, web, or multimodal
-dependencies). See [Packages and components](guides/packages.md).
+The base installation (`@giz/core`, ~5.4 MiB download / 20 MB on disk) ships one zero-glibc static-pie executable
+(`gizlang`) that loads modular `.so` components (`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`,
+`@giz/vm`, `@giz/desk`) on demand via `gizlang component add` with zero runtime duplication. For example, a complete
+local LLM install (`--profile ai`) is ~10.9 MiB download / ~42 MB on disk (`core` + `hw` + `ai-core` + `llm`, with
+zero storage, web, or multimodal dependencies). See [Packages and components](guides/packages.md).
 
 ### Platforms
 
