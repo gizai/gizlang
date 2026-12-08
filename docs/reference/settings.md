@@ -6,7 +6,7 @@ description: Every environment variable that Gizlang, its libraries and its tool
 A program, a library or the `gizlang` command reads the settings below from the environment. A setting has one name, its
 environment variable; a flag is for what one command line does. `gizlang env` prints each setting with its value,
 `gizlang env NAME` one in full, and `gizlang help COMMAND` those that change a command. A project's own settings are in its
-`giz.json` or `package.json` ([the manifest](../guides/packages.md#project-manifest-gizjson)).
+`giz.json` or `package.json` ([the manifest](../guides/packages.md#declare-a-package-gizjson)).
 
 The tables are written from the table of the command line (`tools/cli/settings.giz`). The docs suite (`tests/docs`)
 fails when the code reads a variable that the table does not have.

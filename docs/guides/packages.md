@@ -15,8 +15,8 @@ the `https://gizstack.com/packages` registry API, and supply-chain verification.
 A Gizlang installation puts one primary executable on your `PATH`: `gizlang` (the `@gizai/cli` npm wrapper also
 exposes `giz`, which delegates toolchain commands to `gizlang`).
 
-- **Single zero-glibc host (`bin/gizlang`)**: holds the CLI, live-reload host, standard library, runtime, TLS, and SQLite once.
-- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`) is compiled once and shared via `DT_NEEDED`.
+- **Single zero-glibc host (`bin/gizlang`)**: holds the CLI, live-reload host, core standard library, runtime, TLS, and SQLite once (stripped; 3D/window/media SDK lives in `@giz/sdk-media` so headless/LLM installs stay lean).
+- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`) is compiled once and shared via `DT_NEEDED`.
 - **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
 
 ### Manage components
@@ -27,7 +27,7 @@ and `GIZ_OFFLINE=1` never download silently.
 
 ```sh
 gizlang component list                       # list all official @giz/* components and status
-gizlang component add llm                    # install @giz/llm and its shared domain libraries (@giz/hw, @giz/model, @giz/ai-core)
+gizlang component add llm                    # install @giz/llm and its lean runtime libraries (@giz/hw, @giz/ai-core)
 gizlang component add --profile dev --yes    # install minimal, ai, dev, or full profile
 gizlang component info llm                   # inspect installed version, target, blob SHA-256, and signature
 gizlang component upgrade --yes              # upgrade installed components atomically via CAS
@@ -38,8 +38,8 @@ gizlang component gc                         # reclaim unreferenced blobs from ~
 | Profile | Included components |
 | --- | --- |
 | `minimal` | `core` (`bin/gizlang` + package manager) |
-| `ai` | `core`, `llm` (plus shared `hw`, `model`, `ai-core`) |
-| `dev` | `core`, `compiler`, `native`, `ide` |
+| `ai` | `core`, `llm` (plus shared `hw`, `ai-core` — zero `fs`, zero `model`, zero multimodal) |
+| `dev` | `core`, `compiler`, `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) |
 | `full` | All official `@giz/*` components |
 
 ## Declare a package (`giz.json`)
