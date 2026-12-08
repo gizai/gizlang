@@ -153,7 +153,9 @@ out itself when no other thread is writing; otherwise the record is dropped and 
 
 ## Ask the profile
 
-`resource S gpu --kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
+`resource S gpu` groups launches into semantic stages (`moe`, `gdn`, `hc`, `gemm`, `qsa`, `head`, `draft`, `ple`, `norm`)
+with roofline throughput (GB/s and TOP/s) and reports inter-kernel idle gaps (`launchGap`) to separate host launch
+latency from kernel compute. `resource S gpu --kernels` includes each kernel's minimum, median (`p50Ns`), nearest-rank 95th percentile (`p95Ns`) and maximum
 recorded duration beside its mean. Use the spread to see clock ramp-up and outliers before comparing small kernels.
 HIP and CUDA report resident workgroups per driver scheduling unit and the device's unit count in each kept kernel's
 usage. HIP uses WGPs on a GPU in WGP mode; one WGP contains two compute units.
@@ -349,7 +351,8 @@ Pick the cheapest measure that answers the question. Make one change at a time, 
 the measure.
 
 - **A session a side.** `giz profile run --repeat 5` records each side; `compare BASE NEW` gives the change with its
-  interval and effect size, the cold first run apart. `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
+  interval and effect size, the cold first run apart (`compare BASE NEW --measure gpu` breaks down GPU busy time,
+  CUDA Graph coverage, launch gaps, semantic stages, kernel families and graph shapes). `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
   records the new side and judges it in one call (exit 3 when it regressed).
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
   subtract, so that start-up is not spread over the work. For HTTP: `bin/gizlang bench/app/http/run.giz instructions PORT
