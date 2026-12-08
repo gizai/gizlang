@@ -108,10 +108,10 @@ the two cards side by side.
 `main.giz` puts the brand over the default theme and serves the site:
 
 ```typescript gizlang title="main.giz"
-import * as Web from "gizapp";
-import * as Pages from "gizapp/pages";
-import * as Local from "gizdb/app";
-import * as Tokens from "gizapp/tokens";
+import * as Web from "@giz/app";
+import * as Pages from "@giz/app/pages";
+import * as Local from "@giz/db/app";
+import * as Tokens from "@giz/app/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
@@ -237,8 +237,8 @@ the code colors) below 4.5:1 is an error that names the pair and the ratio. A co
 `Web.uiTheme()` is the default base and its dark overlay. Add your themes after it:
 
 ```typescript gizlang title="theme.giz"
-import * as Web from "gizapp";
-import * as Tokens from "gizapp/tokens";
+import * as Web from "@giz/app";
+import * as Tokens from "@giz/app/tokens";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {

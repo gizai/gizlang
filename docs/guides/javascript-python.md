@@ -94,7 +94,7 @@ export const PI = 3.141592653589793;
 import {area, greet} from "./shapes.ts";
 import {mean, double_it, FACTOR} from "./stats.py";
 import {add, PI} from "./math.js";
-import {Value} from "gizvm";
+import {Value} from "@giz/vm";
 
 function main(): void {
     // Typed TypeScript and Python functions use native Gizlang types directly:

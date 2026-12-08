@@ -294,11 +294,11 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 the files, the tokens and the version, so an unchanged site never starts the compiler.
 
 ```typescript gizlang
-import * as Web from "gizapp";
-import * as Pages from "gizapp/pages";
-import * as Local from "gizdb/app";
-import * as Tailwind from "gizapp/tailwind";
-import * as Tokens from "gizapp/tokens";
+import * as Web from "@giz/app";
+import * as Pages from "@giz/app/pages";
+import * as Local from "@giz/db/app";
+import * as Tailwind from "@giz/app/tailwind";
+import * as Tokens from "@giz/app/tokens";
 
 /** The pages of the site. Each server thread makes its own. */
 function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
@@ -351,8 +351,8 @@ The module `.tables` of a folder is written the same way: `tables()` is the Shap
 names no page and no table by hand:
 
 ```
-import * as Pages from "gizapp/pages";
-import * as Local from "gizdb/app";
+import * as Pages from "@giz/app/pages";
+import * as Local from "@giz/db/app";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
@@ -443,7 +443,7 @@ the `.giz` framework, which `giz publish --npm` generates as ES modules. `giz ap
 (below). [examples/apps/todo](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/) is such an app:
 
 ```
-app.ts          import { app } from "gizapp"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
+app.ts          import { app } from "@giz/app"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
 model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
 package.json    { "type": "module", "dependencies": { "gizapp": "*" } }
 pages/          the site of §7: _layout.ghtml, index.ghtml, [slug].ghtml, about.md, 404.ghtml, api/[id].ts, …
