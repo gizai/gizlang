@@ -744,7 +744,7 @@ same SQL from `Views.cache` (one per host, least recently read dropped first pas
 scope (`Cache.clear`). The SQL holds the rules, so one key serves everyone. The dialects are PostgreSQL, MySQL, SQLite, SQL Server,
 Oracle, DuckDB, ClickHouse, Snowflake and BigQuery (`gizmodel/sql/types/dialect`).
 `Views.selectSql` and `Views.editSql` give the same SQL to a program that runs it its own way (a reviewed batch). Tests:
-`tests/app/view.test.giz`, `app/components/giz-grid.test.js`, and `tests/app/grid` (3,000 rows imported through the view, in a browser, desktop and
+`tests/app/view.test.giz`, `tests/app/components/giz-grid.test.mjs`, and `tests/app/grid` (3,000 rows imported through the view, in a browser, desktop and
 phone: both layers, the ARIA grid, keys, the jump to the end, the timeline). Measurements: `bench/app/view`.
 
 The element `giz-grid` (`app/components/giz-grid.js`, served by `gridScript`) is the client of a view. It holds no view
