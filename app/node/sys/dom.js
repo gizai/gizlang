@@ -336,9 +336,14 @@ const host = {
   cancel: (t) => clearTimeout(t),
   fetch: (method, url, headers, body, done) => {
     const { h, cache } = headersOf(headers);
+    if (method == "GET" && cache != "no-store") {
+      const hit = takePrefetch(url);
+      if (hit) { hit.then(done); return; }
+    }
     send(url, { method, headers: h, cache, body: method == "GET" || method == "HEAD" ? undefined : body }, done);
   },
   post: (url, headers, f, by, picked, keepalive, done) => {
+    prefetchCache.clear();
     const formEl = at(f);
     const { h, cache } = headersOf(headers), all = [...new FormData(formEl, by < 0 ? undefined : at(by))],
       kept = picked.length ? all.filter((_, i) => picked.includes(i)) : all;
@@ -359,6 +364,7 @@ const host = {
     });
   },
   upload: (url, f, by, progress, done) => {
+    prefetchCache.clear();
     const formEl = at(f);
     const x = new XMLHttpRequest();
     const finish = () => {
@@ -427,10 +433,62 @@ const eventOf = (e, type) => ({
     : (e.dataTransfer || e.clipboardData) ? (e.dataTransfer || e.clipboardData).files.length : 0,
 });
 
+// Lightweight hover/pointerdown prefetch cache (max 8 entries, 15s TTL) so zero-hydration SSR links feel instant.
+const PREFETCH_TTL_MS = 15000;
+const PREFETCH_MAX = 8;
+const prefetchCache = new Map();
+let prefetchTimer = 0;
+
+function prefetchable(a) {
+  if (!a || a.hasAttribute("target") || a.hasAttribute("download") || a.hasAttribute("data-hard") || a.hasAttribute("data-frame")) return "";
+  const raw = a.getAttribute("href");
+  if (!raw || raw[0] == "#") return "";
+  try {
+    const u = new URL(raw, D.baseURI);
+    if (u.origin != location.origin) return "";
+    if (u.pathname == "/logout" || u.pathname.startsWith("/auth/")) return "";
+    if (u.pathname == location.pathname && u.search == location.search) return "";
+    return u.href;
+  } catch { return ""; }
+}
+
+function warmPrefetch(url) {
+  const now = performance.now();
+  const prev = prefetchCache.get(url);
+  if (prev && now - prev.at < PREFETCH_TTL_MS) return;
+  if (prefetchCache.size >= PREFETCH_MAX) prefetchCache.delete(prefetchCache.keys().next().value);
+  const p = new Promise((resolve) => {
+    send(url, { method: "GET", headers: { accept: "text/html, application/xhtml+xml" } }, resolve);
+  });
+  prefetchCache.set(url, { at: now, p });
+}
+
+function takePrefetch(url) {
+  const full = host.resolve(url, D.baseURI);
+  const hit = prefetchCache.get(full);
+  if (!hit) return null;
+  prefetchCache.delete(full);
+  return performance.now() - hit.at < PREFETCH_TTL_MS ? hit.p : null;
+}
+
 /** Starts the page client: MAKE makes it of this page and window; STALE names the header of a stale refusal. */
 export function start(make, staleHeader) {
   stale = staleHeader;
   const k = make(page, host);
+  // Speculative prefetch on hover (50ms intent) or immediate on pointerdown/touchstart for instant SPA-speed SSR transitions.
+  addEventListener("pointerover", (e) => {
+    const a = e.target && e.target.closest && e.target.closest("a[href]");
+    const url = prefetchable(a);
+    if (!url) return;
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(() => warmPrefetch(url), 50);
+  }, { passive: true });
+  addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target && e.target.closest && e.target.closest("a[href]");
+    const url = prefetchable(a);
+    if (url) warmPrefetch(url);
+  }, { passive: true });
   // Each event after the page's listeners, as a listener on the window hears it; a dialog's close and a toggle do not
   // bubble, so the window hears them first (capture).
   for (const type of ["click", "submit", "change", "input", "keydown", "contextmenu", "dragstart", "dragend", "dragover", "dragleave", "drop", "paste", "close", "toggle"]) {

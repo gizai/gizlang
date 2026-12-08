@@ -1162,7 +1162,7 @@ Global options
   --org ORGANIZATION     Organization id to work in (or GIZ_ORGANIZATION)
   --no-open              Print the login URL without opening a browser
 
-Docs: https://www.giz.ai/mcp/`
+Docs: https://gizstack.com/docs`
 }
 
 // The toolchain's public commands by group, as its own help shows them, from the generated table (toolchain.mjs GROUPS),
