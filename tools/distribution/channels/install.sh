@@ -128,7 +128,10 @@ shorten_home() {
 
 add_line() { # FILE LINE: append LINE once
 	if [ -f "$1" ] && grep -qxF "$2" "$1"; then return; fi
-	printf '\n%s\n' "$2" >>"$1" && changed="$changed $1"
+	if printf '\n%s\n' "$2" >>"$1"; then
+		short_p=$(shorten_home "$1")
+		changed="${changed:+$changed }$short_p"
+	fi
 }
 
 # One line in each profile sources $root/env, which adds bin to PATH once.
@@ -144,8 +147,10 @@ if not contains -- "$bin" \$PATH; set -gx PATH "$bin" \$PATH; end
 ENV
 	line=". \"$root/env\""
 	zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+	os_now=$(uname -s 2>/dev/null || echo "")
 	for rc_file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" "$zshrc"; do
 		case "$rc_file" in
+			"$HOME/.profile" | "$HOME/.bashrc") [ "$os_now" != "Darwin" ] || [ -f "$rc_file" ] || continue ;;
 			"$HOME/.bash_profile") [ -f "$rc_file" ] || continue ;;
 			"$zshrc") [ -f "$rc_file" ] || command -v zsh >/dev/null 2>&1 || continue ;;
 		esac
@@ -179,7 +184,8 @@ resolve_access() {
 	KEY=$ACCESS
 	if [ -z "$KEY" ]; then KEY=$(printf '%s' "${GIZ_ACCESS_TOKEN:-}" | tr -d ' \t\r\n'); fi
 	if [ -z "$KEY" ] && [ -n "${HOME:-}" ]; then
-		KEY=$(tr -d ' \t\r\n' 2>/dev/null <"${XDG_CONFIG_HOME:-$HOME/.config}/gizstack/access-token")
+		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack/access-token"
+		if [ -r "$token_file" ]; then KEY=$(tr -d ' \t\r\n' <"$token_file" 2>/dev/null); fi
 	fi
 	case "$KEY" in *[!0-9a-z_]*) KEY='' ;; esac
 }
@@ -211,7 +217,7 @@ main() {
 		minimal | ai | dev | full) ;;
 		*) fail "unknown --profile: $profile (expected: @PROFILES_CSV@)" ;;
 	esac
-	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
+	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-${GIZLANG_INSTALL:-}}"; home=@HOME@
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
 		root="$HOME/$home"
@@ -243,8 +249,7 @@ main() {
 	else
 		resolve_access
 		if ! download "$SITE/objects/sha256/$digest" "$installer"; then
-			[ -n "$KEY" ] || fail "the installer download was refused: $name is in private preview. Signed in at $SITE, your install command on $SITE/download carries your access key (or set GIZ_ACCESS_TOKEN). No invitation yet: $SITE/access-request"
-			fail "the installer download failed: $SITE/objects/sha256/$digest"
+			fail "the installer download failed: $SITE/objects/sha256/$digest (check network or retry; if private access is required, set GIZ_ACCESS_TOKEN)"
 		fi
 	fi
 	actual=$(sha256 "$installer")
@@ -262,11 +267,13 @@ main() {
 	if [ "@COMMAND@" != "giz" ]; then
 		ln -sf "@COMMAND@" "$root/bin/giz" 2>/dev/null || true
 	fi
+	printf 'gizlang %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
 	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then
 		comp_args=""
 		if [ "$profile" != "minimal" ]; then comp_args="--profile $profile"; fi
 		if [ -n "$with_components" ]; then comp_args="$comp_args $with_components"; fi
-		if [ "$auto_yes" = 1 ] || [ "$profile" = "full" ]; then comp_args="$comp_args --yes"; fi
+		# Explicitly requesting --profile ai|dev|full or --with on the install script is explicit consent (piped stdin has no TTY).
+		comp_args="$comp_args --yes"
 		# shellcheck disable=SC2086
 		"$root/bin/@COMMAND@" component add $comp_args || fail "component installation failed for profile=$profile"
 	fi
@@ -277,9 +284,7 @@ main() {
 	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown).$next"
 	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
-		shown_changed=""
-		for p in $changed; do shown_changed="$shown_changed $(shorten_home "$p")"; done
-		say "Added $shown/bin to PATH in:$shown_changed. Open a new terminal, or run: source $(shorten_home "$rc")"
+		say "Added $shown/bin to PATH in: $changed. Open a new terminal, or run: source $(shorten_home "$rc")"
 	fi
 }
 
