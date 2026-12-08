@@ -262,6 +262,9 @@ main() {
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
+	if [ "@COMMAND@" != "giz" ] && [ ! -e "$root/bin/giz" ]; then
+		ln -sf "@COMMAND@" "$root/bin/giz" 2>/dev/null || true
+	fi
 	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then
 		comp_args=""
 		if [ "$profile" != "minimal" ]; then comp_args="--profile $profile"; fi
@@ -270,7 +273,7 @@ main() {
 		# shellcheck disable=SC2086
 		"$root/bin/@COMMAND@" component add $comp_args || fail "component installation failed for profile=$profile"
 	fi
-	next="@COMMAND@ init hello && cd hello && @COMMAND@ run main.giz"
+	next="giz init hello && cd hello && giz run main.giz"
 	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
 	if [ -n "${NO_NEXT:-}" ]; then next=""; else next=" Next: $next"; fi

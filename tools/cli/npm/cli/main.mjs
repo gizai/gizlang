@@ -458,16 +458,27 @@ async function invoke(baseUrl, tool, input) {
   return await api(baseUrl, `/api/tools/${encodeURIComponent(tool)}`, input)
 }
 
+function mcpEndpoint(baseUrl, target = 'gizai') {
+  if (target === 'gizstack') {
+    return new URL('/v1/mcp', process.env.GIZSTACK_URL || GIZSTACK_RESOURCE).href
+  }
+  if (target !== 'gizai') {
+    throw new CliError(`Unsupported MCP target "${target}".`, 'Supported targets: gizai, gizstack')
+  }
+  return new URL('/api/mcp', baseUrl).href
+}
+
 // The MCP SDK loads only for the commands that use it: a toolchain command starts without it.
-async function mcpTransport(baseUrl) {
+async function mcpTransport(baseUrl, target = 'gizai') {
   const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
-  return new StreamableHTTPClientTransport(new URL('/api/mcp', baseUrl), {
+  const endpoint = new URL(mcpEndpoint(baseUrl, target))
+  return new StreamableHTTPClientTransport(endpoint, {
     fetch: (url, init) => authenticatedFetch(baseUrl, url, init)
   })
 }
 
-async function serveMcp(baseUrl) {
-  const remote = await mcpTransport(baseUrl)
+async function serveMcp(baseUrl, target = 'gizai') {
+  const remote = await mcpTransport(baseUrl, target)
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
   const stdio = new StdioServerTransport()
   try {
@@ -886,17 +897,17 @@ async function runCommand(baseUrl, positionals, options) {
   }
 
   if (command === 'mcp' && subcommand === 'url') {
-    return { kind: 'message', value: new URL('/api/mcp', baseUrl).href }
+    return { kind: 'message', value: mcpEndpoint(baseUrl, options.target || 'gizai') }
   }
   if (command === 'mcp' && subcommand === 'serve') {
-    await serveMcp(baseUrl)
+    await serveMcp(baseUrl, options.target || 'gizai')
     return
   }
   if (command === 'mcp' && subcommand === 'check') {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
     const client = new Client({ name: 'giz-cli', version: CLI_VERSION })
     try {
-      await client.connect(await mcpTransport(baseUrl))
+      await client.connect(await mcpTransport(baseUrl, options.target || 'gizai'))
       const { tools } = await client.listTools()
       if (!tools.length) throw new CliError('Giz MCP returned zero tools.', 'Check your Giz connection and scopes.')
       return { kind: 'result', value: { server: client.getServerVersion(), tools: tools.map((tool) => tool.name) } }
@@ -907,11 +918,13 @@ async function runCommand(baseUrl, positionals, options) {
     if (!['codex', 'claude'].includes(client)) throw new CliError(`Unsupported MCP client "${client}".`, 'Supported clients: codex, claude')
     const transport = options.transport || 'stdio'
     if (!['stdio', 'http'].includes(transport)) throw new CliError('MCP transport must be stdio or http.')
-    const endpoint = new URL('/api/mcp', baseUrl).href
+    const mcpTarget = options.target || 'gizai'
+    const endpoint = mcpEndpoint(baseUrl, mcpTarget)
+    const serverName = mcpTarget === 'gizstack' ? 'gizstack' : 'giz'
     const target = transport === 'stdio'
-      ? ['--env', `GIZ_CONFIG=${configPath}`, '--', process.execPath, fileURLToPath(import.meta.url), 'mcp', 'serve', '--base-url', baseUrl]
+      ? ['--env', `GIZ_CONFIG=${configPath}`, '--', process.execPath, fileURLToPath(import.meta.url), 'mcp', 'serve', '--base-url', baseUrl, '--target', mcpTarget]
       : client === 'codex' ? ['--url', endpoint, '--oauth-resource', endpoint] : [endpoint]
-    runExternal(client, ['mcp', 'add', ...(client === 'claude' ? ['--scope', 'user', '--transport', transport] : []), 'giz', ...target],
+    runExternal(client, ['mcp', 'add', ...(client === 'claude' ? ['--scope', 'user', '--transport', transport] : []), serverName, ...target],
       `Install ${client === 'codex' ? 'Codex: npm install -g @openai/codex' : 'Claude Code: npm install -g @anthropic-ai/claude-code'}`, transport === 'http')
     return { kind: 'message', value: `Giz was added to ${client} (${transport}). ${transport === 'stdio'
       ? 'Run giz auth login, then giz mcp check --json before starting a headless session.'

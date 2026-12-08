@@ -4,6 +4,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -37,12 +38,44 @@ export function checkoutToolchain(from = process.cwd()) {
   }
 }
 
+const require = createRequire(import.meta.url)
+
+/** Platform-specific native binary package name (`@gizai/cli-<os>-<arch>`) installed via optionalDependencies. */
+export function platformPackageName(platform = process.platform, arch = process.arch) {
+  const key = `${platform}-${arch}`
+  const table = {
+    'linux-x64': '@gizai/cli-linux-x64',
+    'linux-arm64': '@gizai/cli-linux-arm64',
+    'darwin-x64': '@gizai/cli-darwin-x64',
+    'darwin-arm64': '@gizai/cli-darwin-arm64',
+    'win32-x64': '@gizai/cli-win32-x64',
+  }
+  return table[key]
+}
+
+/** Resolves a bundled native binary from an optional platform package before falling back to ~/.giz/bin. */
+export function bundledProgram(program) {
+  const pkg = platformPackageName()
+  if (!pkg) return undefined
+  try {
+    const pkgJson = require.resolve(`${pkg}/package.json`)
+    const bin = path.join(path.dirname(pkgJson), 'bin', program + (windows ? '.exe' : ''))
+    if (existsSync(bin)) return bin
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
 /** The file of PROGRAM (gizlang or gizdb): for gizlang, GIZ_TOOLCHAIN when it is set, else the toolchain of the
- * checkout around the current folder (checkoutToolchain); else the installed one. */
+ * checkout around the current folder (checkoutToolchain), else a bundled optionalDependencies native binary,
+ * else the installed one in ~/.giz/bin. */
 function programFile(program, env = process.env) {
   if (program === 'gizlang' && env.GIZ_TOOLCHAIN) return env.GIZ_TOOLCHAIN
   const checkout = program === 'gizlang' ? checkoutToolchain() : undefined
   if (checkout) return checkout
+  const bundled = bundledProgram(program)
+  if (bundled) return bundled
   return installedProgram(program, env)
 }
 
