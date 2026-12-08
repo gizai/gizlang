@@ -10,6 +10,7 @@
  * every driver API this serves (CUDA driver, Vulkan, HSA) takes those, and a
  * kernel Gizlang generates takes its arguments as one array of words. */
 #include "runtime.h"
+#include "process.h"
 #include "value_layout.h"
 #include "replay.h"
 #ifdef _WIN32
@@ -110,6 +111,97 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
     if (!symbol) native_failed("the symbol is not there");
     if (name != small) free(name);
     return (int64_t)(uintptr_t)symbol;
+}
+/* Loads a compiled Gizlang shared plugin at PATH, applies optional NUL-separated KEY=VALUE
+ * environment entries in ENV, binds NUL-separated ARGS to sys.arguments(), and runs its
+ * gizlang_entry in-process on the current World. Returns the plugin's exit code (0..255),
+ * or -1 if dlopen failed, or -2 if gizlang_entry is absent (leaving Native.error() set). */
+int64_t gizlang_native_run_plugin(
+    int32_t *status, Gizlang_Context *ctx,
+    int64_t path_addr, int64_t path_len,
+    int64_t args_addr, int64_t args_len,
+    int64_t env_addr, int64_t env_len
+) {
+    if (path_len <= 0 || !gizlang_span_ok((uint64_t)path_addr, path_len)) {
+        native_failed("invalid plugin path"); return -1;
+    }
+    if (args_len < 0 || (args_len > 0 && !gizlang_span_ok((uint64_t)args_addr, args_len))) {
+        native_failed("invalid plugin arguments"); return -1;
+    }
+    if (env_len < 0 || (env_len > 0 && !gizlang_span_ok((uint64_t)env_addr, env_len))) {
+        native_failed("invalid plugin environment"); return -1;
+    }
+    char small_path[512];
+    char *path = terminated((const void *)(uintptr_t)path_addr, path_len, small_path, sizeof(small_path));
+    if (!path) { native_failed("out of memory"); return -1; }
+    if (env_len > 0) {
+        const char *env_raw = (const char *)(uintptr_t)env_addr;
+        int64_t pos = 0;
+        while (pos < env_len) {
+            int64_t end = pos;
+            while (end < env_len && env_raw[end] != '\0') end++;
+            if (end > pos) {
+                char *pair = (char *)malloc((size_t)(end - pos) + 1);
+                if (pair) {
+                    memcpy(pair, env_raw + pos, (size_t)(end - pos));
+                    pair[end - pos] = '\0';
+                    char *eq = strchr(pair, '=');
+                    if (eq && eq > pair) {
+                        *eq = '\0';
+#ifdef _WIN32
+                        _putenv_s(pair, eq + 1);
+#else
+                        setenv(pair, eq + 1, 1);
+#endif
+                    }
+                    free(pair);
+                }
+            }
+            pos = end + 1;
+        }
+    }
+    void *library = native_load(path, RTLD_NOW | RTLD_LOCAL);
+    if (path != small_path) free(path);
+    if (!library) { native_failed("the plugin does not load"); return -1; }
+    Gizlang_Entry entry = (Gizlang_Entry)dlsym(library, "gizlang_entry");
+    if (!entry) { native_failed("the plugin has no gizlang_entry"); return -2; }
+    int32_t *kind_ptr = (int32_t *)dlsym(library, "gizlang_entry_kind");
+    int32_t kind = kind_ptr ? *kind_ptr : 0;
+    int argc = 0;
+    char *args_copy = NULL;
+    char **argv = NULL;
+    if (args_len > 0) {
+        args_copy = (char *)malloc((size_t)args_len + 1);
+        if (!args_copy) { native_failed("out of memory"); return -1; }
+        memcpy(args_copy, (const void *)(uintptr_t)args_addr, (size_t)args_len);
+        args_copy[args_len] = '\0';
+        int64_t pos = 0;
+        while (pos < args_len) {
+            argc++;
+            while (pos < args_len && args_copy[pos] != '\0') pos++;
+            pos++;
+        }
+        argv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));
+        if (!argv) { free(args_copy); native_failed("out of memory"); return -1; }
+        int idx = 0;
+        pos = 0;
+        while (pos < args_len && idx < argc) {
+            argv[idx++] = args_copy + pos;
+            while (pos < args_len && args_copy[pos] != '\0') pos++;
+            pos++;
+        }
+        argv[idx] = NULL;
+    }
+    int prev_argc = 0;
+    char **prev_argv = NULL;
+    gizlang_system_arguments_get(&prev_argc, &prev_argv);
+    gizlang_system_arguments(argc, argv);
+    int64_t result = entry(status, ctx);
+    gizlang_system_arguments(prev_argc, prev_argv);
+    free(argv);
+    free(args_copy);
+    if (*status) return 0;
+    return (int64_t)gizlang_main_status(result, kind);
 }
 /* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
  * libraries that defines it, which stays open; 0 when none does. TEXT holds the library names, then the function's

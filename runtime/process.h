@@ -63,6 +63,7 @@ typedef int32_t (*Gizlang_ThreadHook)(void *user, Gizlang_Context *, int phase);
 int32_t gizlang_process_thread(Gizlang_ThreadRun,void *box,int64_t *held,int *ran,char **report,Gizlang_ThreadHook hook,void *user);
 /* The arguments after the program name, as its System gives them (runtime/system.c). */
 void gizlang_system_arguments(int count,char **values);
+void gizlang_system_arguments_get(int *count,char ***values);
 /* Unbind the process call's named live state (runtime/state.giz). */
 void gizlang_live_release(Gizlang_Heap *);
 int gizlang_test_main(int argc,char **argv,const Gizlang_Test *,int32_t count);

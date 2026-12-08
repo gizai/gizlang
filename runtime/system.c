@@ -167,6 +167,10 @@ static int argument_count;
 static char **argument_values;
 
 void gizlang_system_arguments(int count, char **values) { argument_count = count; argument_values = values; }
+void gizlang_system_arguments_get(int *count, char ***values) {
+    if (count) *count = argument_count;
+    if (values) *values = argument_values;
+}
 
 /* A handle is {generation, thread tag (12 bits), index + 1 (20 bits)}: the
  * tag names the OS thread whose table minted it, so a handle a Task.thread
