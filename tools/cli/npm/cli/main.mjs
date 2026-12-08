@@ -4,7 +4,7 @@
 
 import { computerIdentity, managedRevision } from './computer-identity.mjs'
 import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './update.mjs'
-import { GROUPS, INSTALL_SENTINEL, aiCommand, checkoutToolchain, installedProgram, runAiRuntime, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
+import { GROUPS, INSTALL_SENTINEL, checkoutToolchain, installedProgram, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -1198,10 +1198,6 @@ function gizCommand(name) {
 async function main() {
   const { positionals, options } = parse(process.argv.slice(2))
   const [first, second] = positionals
-  if (first && aiCommand(first) && !process.env.GIZ_TOOLCHAIN && !checkoutToolchain()) {
-    await runAiRuntime(process.argv.slice(2))
-    return
-  }
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
     await runToolchain('gizlang', process.argv.slice(2))
