@@ -81,7 +81,16 @@ function programFile(program, env = process.env) {
 
 /** The file of PROGRAM (gizlang or gizdb) in the installed toolchain. */
 export function installedProgram(program, env = process.env) {
-  return path.join(toolchainRoot(env), 'bin', program + (windows ? '.exe' : ''))
+  const ext = windows ? '.exe' : ''
+  const binDir = path.join(toolchainRoot(env), 'bin')
+  if (program === 'gizlang') {
+    const primary = path.join(binDir, 'giz' + ext)
+    if (existsSync(primary)) return primary
+    const legacy = path.join(binDir, 'gizlang' + ext)
+    if (existsSync(legacy)) return legacy
+    return primary
+  }
+  return path.join(binDir, program + ext)
 }
 
 /** Whether `giz COMMAND` is the toolchain's: one of its commands, a program file, or anything once it is there. */

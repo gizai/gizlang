@@ -335,8 +335,8 @@ static void profile_submit(Gizlang_IOOp *operation){
 static int64_t profile_piped(Gizlang_TCP *tcp){return tcp&&((uv_handle_t *)&tcp->pipe)->type==UV_NAMED_PIPE?2048:0;}
 static int profile_descriptor(Gizlang_TCP *tcp,Gizlang_UDP *udp,int fd){
     uv_os_fd_t descriptor;
-    if(tcp&&!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor))return (int)descriptor;
-    if(udp&&!uv_fileno((uv_handle_t *)&udp->handle,&descriptor))return (int)descriptor;
+    if(tcp&&!uv_fileno((uv_handle_t *)&tcp->handle,&descriptor))return (int)(intptr_t)descriptor;
+    if(udp&&!uv_fileno((uv_handle_t *)&udp->handle,&descriptor))return (int)(intptr_t)descriptor;
     return fd;
 }
 /* A resolve's name: kept by resolved until its completion's record, on the loop's thread. */
