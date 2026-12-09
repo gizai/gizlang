@@ -3263,36 +3263,6 @@ void gizlang_system_host(int32_t *status, Gizlang_Context *context, int64_t syst
 #endif
     system_text(status, context, text, n > 0 && (size_t)n < sizeof text ? (size_t)n : 0, 0, out);
 }
-#if defined(__linux__)
-/* AVAILABLE no more than the room under each cgroup v2 memory.max of this process, its group's and its ancestors' (a
- * systemd scope, a container): its limit less what it holds but could not reclaim (inactive file pages). MemAvailable is
- * the host's: ThinLTO took 16 jobs from it in an 8 GiB scope, and the kernel killed the link (2026-11-18). */
-static void cgroup_room(uint64_t *available) {
-    char group[2048] = "", path[2300], line[256]; FILE *file = fopen("/proc/self/cgroup", "r");
-    while (file && fgets(line, sizeof line, file)) {
-        if (!strncmp(line, "0::", 3)) { snprintf(group, sizeof group, "%s", line + 3); group[strcspn(group, "\n")] = 0; }
-    }
-    if (file) fclose(file);
-    if (group[0] != '/') return;
-    for (;;) {
-        unsigned long long max = 0, current = 0, inactive = 0;
-        snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", strcmp(group, "/") ? group : "");
-        file = fopen(path, "r"); int limited = file && fscanf(file, "%llu", &max) == 1; if (file) fclose(file);
-        if (limited) {
-            snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.current", strcmp(group, "/") ? group : "");
-            file = fopen(path, "r"); if (file && fscanf(file, "%llu", &current) != 1) current = 0; if (file) fclose(file);
-            snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.stat", strcmp(group, "/") ? group : "");
-            file = fopen(path, "r");
-            while (file && fgets(line, sizeof line, file)) { if (sscanf(line, "inactive_file %llu", &inactive) == 1) break; }
-            if (file) fclose(file);
-            uint64_t held = current > inactive ? current - inactive : 0, room = max > held ? max - held : 0;
-            if (room < *available) *available = room;
-        }
-        if (!strcmp(group, "/")) break;
-        char *slash = strrchr(group, '/'); if (slash == group) group[1] = 0; else *slash = 0;
-    }
-}
-#endif
 /* System.loadAverage, uptime and memoryInfo: "ONE FIVE FIFTEEN UPTIME TOTAL AVAILABLE", the load averages (0 on
  * Windows, which has none), seconds since boot and bytes of physical memory (Linux MemAvailable, macOS free and inactive
  * pages, Windows available physical memory). */
@@ -3314,7 +3284,9 @@ void gizlang_system_load(int32_t *status, Gizlang_Context *context, int64_t syst
         else if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) available = kib * 1024;
     }
     if (file) fclose(file);
-    cgroup_room(&available);
+    /* No more than the room of the process's cgroups (memory.giz hostRoom): MemAvailable is the host's, and ThinLTO
+     * took 16 jobs from it in an 8 GiB scope, and the kernel killed the link (2026-11-18). */
+    { int64_t room = gizlang_memory_room(); if (room >= 0 && (uint64_t)room < available) available = (uint64_t)room; }
     struct sysinfo info;
     if ((!total || !available) && !sysinfo(&info)) {
         if (!total) total = (uint64_t)info.totalram * info.mem_unit;
