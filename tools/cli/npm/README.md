@@ -1,49 +1,90 @@
-# Giz CLI
+# Giz CLI (`@gizai/cli`)
 
-The official command-line interface for [giz.ai](https://www.giz.ai). Run Giz text, image, video and audio models, manage Drive files, tables, Apps and Computers, and connect Claude Code, Codex and other AI agents to your Giz account, all from a terminal.
+**Zero Python · Zero PyTorch · Zero Telemetry · 100% Local Single Binary.**
 
-[Documentation](https://www.giz.ai/mcp/) · [giz.ai](https://www.giz.ai) · [Sign up](https://www.giz.ai)
+Run native local LLM and media inference across **NVIDIA CUDA**, **AMD ROCm/HIP**, **Apple Silicon Metal**, and **CPU**, with a built-in localhost Web Console and drop-in OpenAI / Anthropic / MCP APIs — plus the open-source [Gizlang](https://github.com/gizai/gizlang) native toolchain (`giz init`, `check`, `run`, `test`, `build`, `live`).
+
+**No account, no login, and no cloud connection required for local inference or development.**
+
+[GitHub (Apache-2.0)](https://github.com/gizai/gizlang) · [Benchmarks & Inference](https://gizstack.com/inference) · [Docs](https://gizstack.com/docs) · [Models on Hugging Face](https://huggingface.co/gizai) · [giz.ai](https://www.giz.ai)
 
 ## Install
 
-Requires Node.js 20.12 or later and a [giz.ai](https://www.giz.ai) account.
+Choose either the standalone native binary (no Node.js needed) or npm:
+
+### Direct native binary (recommended on Linux & macOS — zero Node.js, zero glibc)
+
+```bash
+# Linux x86-64 & macOS (Apple Silicon arm64 / Intel x86-64)
+curl -fsSL https://gizstack.com/install | sh
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://gizstack.com/install.ps1 | iex
+```
+
+### Via npm (Linux, macOS & Windows — Node.js 20.12+)
 
 ```bash
 npm install -g @gizai/cli
 giz --version
 ```
 
-Update later with `giz update` (or `npm install -g @gizai/cli`).
+> **How `@gizai/cli` works:** On the first local toolchain or inference command, `giz` downloads the Ed25519 + SHA-256 verified native binary for your OS into `~/.giz` (`GIZ_INSTALL`), showing its size first. Nothing runs in the background, and zero telemetry is collected.
 
-## Quick start
+Update later with `giz upgrade` (native binary) or `giz update` / `npm install -g @gizai/cli`.
+
+## Local LLM inference (100% offline, no account)
+
+```bash
+# Check local CPU/GPU hardware and runtime readiness
+giz doctor
+
+# Serve Qwen4-35B-A3B NVFP4 directly from Hugging Face
+# Auto-adapts from 32 GB RTX 5090 (9,303 tok/s) to 16 GB GPUs, AMD Strix Halo UMA & 8 GB laptops
+giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
+
+# Or try a small local model on any laptop or CPU
+giz serve Qwen/Qwen3.5-0.8B --port 8000
+
+# List built-in local model aliases and cached models
+giz ai models
+```
+
+Every `giz serve` instance automatically exposes on `http://127.0.0.1:8000`:
+- **Built-in localhost Web Console** (`Playground`, `Models` Hugging Face hot-swap, `Monitor` with 1-click benchmarks & live GPU/KV telemetry, and copy-ready `API` snippets)
+- **OpenAI API** (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
+- **Anthropic Messages API** (`/v1/messages` — drop-in for Claude Code)
+- **Local MCP endpoint** (`/mcp`)
+
+## Local Gizlang toolchain (Apache-2.0, no account)
+
+Compile TypeScript-syntax `.giz` programs natively through LLVM with zero Python or Node runtime overhead:
+
+```bash
+giz init hello && cd hello
+giz check main.giz
+giz run main.giz
+giz test
+giz build main.giz
+```
+
+## Optional: GizStack & giz.ai cloud account (`giz auth login`)
+
+Everything above runs **100% locally without an account**. If you also want hosted cloud models, Drive, Computers, Apps, or cloud MCP tools on [gizstack.com](https://gizstack.com) / [giz.ai](https://www.giz.ai), sign in once:
 
 ```bash
 giz auth login                                   # opens your browser, one-time sign-in
-giz chat gpt-6-luna "Say hello in Korean"        # chat with a text model
+giz chat gpt-6-luna "Say hello in Korean"        # hosted cloud text model
 giz generate image "A paper observatory at blue hour"
-giz credits                                      # check your balance
+giz credits                                      # check hosted balance
 giz --help                                       # every command
 ```
 
-## Gizlang
+Full cloud account & MCP guide: [Use your Giz account from the command line](https://github.com/gizai/gizlang/blob/main/docs/guides/giz-account.md).
 
-The same `giz` runs [Gizlang](https://gizstack.com/docs) and GizStack. The native toolchain is not part of this
-package: the first Gizlang command installs it for your OS into `~/.giz` (`GIZ_INSTALL`), with its size shown first.
-
-```bash
-giz init hello && cd hello    # installs the toolchain once, then creates the project
-giz run main.giz
-giz deploy                    # signs in with the same giz auth login
-gizdb serve --dir ~/gizdb-data --port 5432
-```
-
-## More
-
-Running models and media jobs, Drive, workspace tables, Computers, Apps, plugins and the MCP server for Claude Code,
-Codex and other agents are in the guide [Use your Giz account from the command line](https://github.com/gizai/gizlang/blob/main/docs/guides/giz-account.md).
-`giz --help` lists every command.
-
-## Authentication and security
+## Authentication and security (optional cloud login)
 
 - `giz auth login` uses browser OAuth with a loopback callback; the CLI never sees or stores your password.
 - Credentials are stored as JSON in `~/.config/giz/credentials.json` with mode `0600` (owner only), written atomically. `GIZ_CONFIG` overrides the path. `giz auth logout` revokes the token and removes the file.
