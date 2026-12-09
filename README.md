@@ -56,7 +56,7 @@ and [Packages and components](docs/guides/packages.md).
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Move an existing application | [Migrate](docs/guides/migrate.md) |
+| Move an existing application to GizStack | [Migrate](https://gizstack.com/docs/platform/migrate) |
 | Use your Giz account from the command line | [Giz account](docs/guides/giz-account.md) |
 | Run a complete example | [Labs](docs/labs/) |
 | Run language models, or use GizStack products | [GizInfer](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |

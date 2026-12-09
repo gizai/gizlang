@@ -980,10 +980,9 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 | Library | Import prefix | Holds |
 | --- | --- | --- |
 | GizHW | `gizhw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
-| GizAI | `gizai/NAME` (`@giz/ai`, `@giz/llm`) | Tensors and network operations, autograd, networks, classical ML, tokenizers, LLM, diffusion, video, ONNX, the AI client |
-| GizGame | `gizgame/NAME` (`@giz/game`) | Entity/component state, fixed-step simulation, scenes, prefabs and bindings to shared graphics animation |
 
-`gizai` imports `gizhw` and the SDK; `gizhw` imports only the SDK. An import prefix says where a module resolves:
+`gizhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
+[gizstack.com](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
 `gizlang/` is the SDK, and official `@giz/*` (or toolchain library) names resolve to their installed packages.
 
 ### `gizlang/core`
@@ -1477,96 +1476,6 @@ coefficient row of `parity`.
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
   AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `gizai/tensor/*`
-
-`gizai/tensor/core` has the Tensor and its CPU operations; `random` (Philox keys), `lazy` (fused chains), `gpu`,
-`mma` (matrix-core products) and `reduce` (GPU reductions) are the other modules of the folder.
-
-A `Tensor<T = f32>` holds an n-dimensional array of any element type; `Tensor` alone is `Tensor<f32>`. A tensor's data
-is row-major `data` on the host, or a GPU buffer with empty `data` (f32 and its storage types, f64 and i64).
-
-- Any element type (f64, i64, narrow types, bool, `Complex<f64>`, records) has the generic operations: make one with
-  `Tensor.of(shape, data)`, `Tensor.full`, `Tensor.zeros` or `Tensor.identity`. A tensor of another type than f32
-  may be a view of a buffer: a stride for each axis (`strides()`, in elements) and an `offset()`. `slice`, `stepped`
-  (a step, also negative), `at`, `permute`, `transpose` and `broadcastTo` (stride 0) copy nothing, and `reshape`
-  copies nothing on contiguous data. A tensor is a value: `set` copies a shared buffer first, so a write never shows
-  through another view. `map`, `zipWith`, `+ - * /` (broadcasting as NumPy does), `sum()` and `matmul` read any
-  view in place. Each numeric operation takes the least bound it uses: `sum` Semiring, `neg` Ring, `add` and `div` Field.
-- `on(gpu)` moves a `Tensor<f64>`, `Tensor<i64>` or `Tensor<i32>` to a GPU in its own type (`DeviceElement`), and
-  `host()` back. There `+ - * /`, `maximum`, `minimum`, `neg` and `abs` run as one kernel, and a host operand (a
-  scalar, a row) goes to the other operand's GPU in its own type. `sum()` adds in parts of 4096 and `matmul` adds each
-  element's products in order, so integer results equal the host's. `Tensor<f64>`'s `sqrt` is correctly rounded on
-  both, and its `exp` and `log` on a GPU are within 1 and 2 ulp of the host's. Apple GPUs have no f64: there an f64
-  is a pair of f32 (about 48 significant bits).
-- `gizai/tensor/linalg` is the linear algebra of `Tensor<f64>` matrices (any view), as numpy.linalg: `cholesky`,
-  `choleskySolve`, `eigh` (cyclic Jacobi, eigenvalues descending), `solveSymmetric` (Cholesky, else the
-  pseudo-inverse), `pseudoSolve` and `principalComponents`. A product is `matmul` (xᵀx is
-  `x.transpose().matmul(x)`). `Sparse.of` assembles a sparse matrix in compressed rows from entries; its `matmul`
-  multiplies a vector, and `conjugateGradient` solves its symmetric positive definite systems with the diagonal as the
-  preconditioner.
-- `gizai/tensor/stats` is the statistics of a tensor of any `T extends Real` (a number with an f64 value: `toF64`),
-  as numpy: `mean`, `variance(ddof)`, `quantile(q)` (closest ranks interpolated), `median` and `meanAlong(axis)`. Each
-  computes in f64 and gives f64. `gizlang/stats` keeps the forms over a sequence that is not a tensor.
-- `Tensor<f32>` keeps its own methods of those names (lanes, FMA tiles, the GPU, the lazy graph), chosen by static
-  dispatch, also inside generic code. Its views are contiguous copies, so its kernels always read `data` row-major.
-
-- Make a tensor with `tensor(shape, values)`, `fromData(shape, f32s)`, `full`, `zeros`,
-  `ones`, `scalar` or `arange`.
-- Examine it with `reshape` (one `-1` is inferred), `transpose` (2-d), `get`, `size` and `rank`.
-- Element-wise `add`, `sub`, `mul`, `div` (the operators `+ - * /`, with a tensor or a number on either side),
-  `maximum` and `minimum` broadcast as
-  NumPy does.
-- `neg`, `abs`, `sqrt`, `square`, `exp`, `log`, `tanh`, `sigmoid`, `relu`, `gelu` and `geluErf` take
-  one tensor. `exp`, `log` and `tanh` use Cephes polynomials. `gelu` uses the tanh approximation, and `geluErf`
-  the erf form (torch's default) with Eigen's f32 erf.
-- A host result of these is pending until it is read (`evaluated()` is false): the next one joins its chain, and the
-  first read runs it fused: one pass over the output in blocks,
-  on every core when it is large, with no intermediate tensors. `lazy(t)` builds a chain by hand.
-- `sum(policy)`, `mean` and `max` reduce every element to an `f64`. `Reduction.strict()` adds in `f64` lanes
-  (exact for integer data below 2^53). `deterministic()` and `fast()` add in `f32` lanes.
-  Each policy splits at fixed offsets, so a sum never depends on the core count.
-- `sumTo(shape)` and `maxTo(shape)` reduce the axes that `shape` keeps as 1 (or leaves out in front, as
-  broadcasting does): `x.sumTo([b, 1])` sums each row of a (b, n) tensor, `x.maxTo([1, n])` takes each column's
-  largest element. A row sum adds as `Reduction.strict()`; other sums add in index order in `f32`. `maxTo`
-  ignores NaN: it gives -Infinity where every element is NaN or the axis is empty.
-- `softmax` is over the last axis.
-- `attention(q, k, v, scale, causal, rate, key)` is scaled dot-product attention over (b, t, d) tensors. It keeps
-  no (tq, tk) score matrix: it takes the keys in blocks of 16 with an online softmax, in f32x16 lanes on every core
-  or in one GPU kernel, with the same bits in both places. `causal` hides key j from query i when j > i + tk - tq
-  (a KV cache has tq < tk). A `rate` above 0 drops weights with the mask that `dropout` draws for them.
-  `causalMask(tq, tk)` is that mask as an additive tensor.
-- `matmul` multiplies `(..., m, k)` by `(k, n)` with packed 6x32 FMA tiles. From 2^21
-  multiply-adds, it runs in row blocks on every core.
-- `matmulT(a, transposeA, b, transposeB)` reads either side transposed in place, with no copy.
-- Rows and layout: `take` and `addRows`, `slice`, `concat` and `permute`, `batchMatmul`.
-- `gizai/netops/*` has the network operations on these tensors, in the same placement and order rules:
-  `attention` and `causalMask`, `layerNorm` and its gradient, label `crossEntropyRows` and `crossEntropyGrad`,
-  keyed `dropout`, `im2col` and `col2im`, convolution and pooling, `groupNorm`, `argmax`, and the packed, 8-bit
-  and INT8-row forms that gizai/parts/dit uses.
-
-GPU placement:
-
-- The same tensor runs on a GPU (`gizhw/gpu`). `t.on(gpu)` moves it. `host()` brings the
-  `f32` values back. `gpu()` gives its placement and `dtype()` its storage type.
-- `cast(F16)` and `cast(BF16)` round GPU storage to nearest even. Host storage stays F32.
-- `lazy(t).eval()` dispatches to the GPU of the tensor and emits one kernel.
-- `matmul`, `sum(policy)`, `sumTo`, `maxTo`, `softmax()` and `attention` use the same API in either
-  place. They do the CPU operations in the CPU order, so the results are the same bits as
-  on the CPU. Zeros from `max` and `min` can have a different sign, as on the CPU between
-  -O0 and -O2. F16 and BF16 `matmul` of one type runs on the matrix cores (AMD RDNA 3 and 4 WMMA, NVIDIA
-  sm_80+ `mma.sync`): the products are exact in f32, but the sums are the hardware's, so each element is
-  within the f32 error bound of its k-term sum and not the CPU's bits.
-- Placement is explicit, as in PyTorch: `t.on(gpu)` moves a tensor to the GPU of `gizhw/gpu`'s `open`,
-  `t.host()` moves it back, and each operation runs where its operands are.
-- Recovery tests pass on the CPU and on the local AMD gfx1151 GPU. A CPU fallback in the GPU
-  test does not prove execution on the hardware.
-
-Random tensors come from keys, not from a hidden state:
-
-- `key(seed)` makes a `Key`. `k.split(n)` makes independent keys.
-- `uniform(k, shape, low, high)` and `normal(k, shape)` draw with Philox4x32-10. Word i comes
-  from the key and i only, so a draw is the same on any core count.
-
 ### `gizhw/gpu`
 
 `gizhw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
@@ -1611,102 +1520,6 @@ Random tensors come from keys, not from a hidden state:
   above 2^20 multiply-adds, keyed by shape, layout and dtype. All variants keep the same FMA order.
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
-
-### `gizai/tile/*`
-
-GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
-the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
-the CPU's cores, a GPU's tensors on that GPU. COMPUTE has the design.
-
-```typescript gizlang
-import * as T from "@giz/ai/tensor/core";
-import * as Tile from "@giz/ai/tile/ir";
-import {kernel} from "@giz/ai/tile/launch";
-
-/** relu(a b): a is [m, k], b is [k, n], c ([m, n]) receives it. */
-const PRODUCT_RELU = kernel((p: Tile.Program, args: Vec<f64>): void => {
-    const i = p.id(0); const j = p.id(1);
-    const A = p.read(0, [128, 32]); const B = p.read(1, [32, 128]);
-    const acc = p.fold(p.int(0), A.blocks(1), p.zeros([128, 128]),
-        (k: Tile.Index, acc: Tile.Tile): Tile.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
-    p.write(2, [128, 128]).put(acc.relu(), [i, j]);
-});
-export function productRelu(a: T.Tensor, b: T.Tensor, c: T.Tensor, m: i64, n: i64): T.Tensor {
-    return PRODUCT_RELU.run([Tile.cdiv(m, 128), Tile.cdiv(n, 128)], [a, b, c])[0];
-}
-```
-
-- `kernel(body)` makes a kernel value (a module constant); `K.run(grid, tensors, args)` runs `body` once per grid
-  point (1 to 3 sizes, axis 0 fastest). `read` and `write` name a tensor by its index in `tensors`; `args` (numbers)
-  are what may change the trace, never a captured value. It returns the tensors written, in the order of `write`.
-  All tensors of a launch are on the host or on one GPU; `runAt` takes raw GPU arrays.
-- `Program`: `id(axis)`, `count(axis)`, `int(n)`, `k(x)`, `zeros(shape)`, `full(shape, x)`, `iota(shape, axis)`,
-  `read(index, block)`, `write(index, block)`, `loop(from, to, inits, body)`, `fold(from, to, init, body)`. `kernel(body, schedule)` takes a `Schedule`
-  (`warps` 1 to 16, `stages` 1 to 4, 0 to let the compiler choose): how it runs, never what it computes.
-- `Tile`: a 1-d or 2-d block whose sizes are powers of two (at most 65536 elements); a 1-d tile is the row [1, C].
-  It computes in F32 and keeps the storage type of its values (`dtype`). `add sub mul div maximum minimum` broadcast
-  as numpy does; `lt le gt ge eq ne` give masks for `select`, `and`, `or`, `not`; `neg abs exp log sqrt rsqrt
-  sigmoid tanh gelu geluErf relu floor sin rint`; `sum(axis)`, `max(axis)`, `min(axis)` keep the axis as size 1; `dot`;
-  `transpose`; `to(dtype)` rounds to F32, F16, BF16 or FP8. `k(x)` is a constant in the tile's program.
-- `In.at(coords)` (from `read`) loads the block at block coordinates, `window(offsets)` at element offsets; `Out.put` and
-  `putWindow` store, with an optional mask of elements to write. Out-of-range elements read 0 and are not written. `blocks(axis)` and `dim(axis)` are `Index`es.
-- `Index`: `add sub mul div rem minimum maximum` and `k(n)`; `value()` is the index as a [1, 1] tile.
-- `dot` of F16 or BF16 operands of one type runs on matrix cores where `hasMma`; `acc.add(a.dot(b))` accumulates
-  there. Other operands use an exact F32 FMA product.
-- `TileKernel.tune(grid, tensors, args, schedules)` keeps the fastest schedule per GPU and shape class. `source(grid, storage,
-  kind, arch, warps, body)` returns the PTX or AMDGPU LLVM a launch would run, with no GPU.
-- The CPU gives a GPU's bits: reductions are the same pairwise tree, and an F32 `dot` the same FMA chain in k order
-  (matrix-core products excepted).
-
-### `gizai/grad` and `gizai/nn`
-
-`gizai/grad` calculates derivatives. A `Graph` records each operation on its `Var` values as
-it runs:
-
-- `input`, and `constant` for data that does not need a gradient.
-- The element-wise operations, `matmul`, `transpose`, `reshape`, `sum`, `mean`, `sumTo` and `maxTo` (ties share the
-  gradient evenly, as `torch.amax`). `logSoftmax` and `softmaxCrossEntropy` (soft targets) are made of these, so
-  they run on the GPU and have both modes.
-- Network operations: embedding, layer norm, GELU (both forms), attention, label cross-entropy, layout, batch
-  matmul, keyed dropout, convolution and pools. The network rules use `custom` and support
-  reverse mode.
-- `g.autocast(F16)` or `g.autocast(BF16)` runs the matrix products (`matmul`, batch matmul, convolution, in
-  both modes) on GPU operands in that type, on the matrix cores, as `torch.autocast`. Every other operation and
-  every gradient stays F32. On the CPU it changes nothing.
-- `g.backward(loss)` gives every gradient in one reverse walk (`grads.of(v)`). Broadcast
-  gradients are added back.
-- `g.tangent(inputs, directions, output)` gives the derivative along a direction in one
-  forward walk.
-- `g.custom(inputs, value, backward)` adds an operation with its own gradient.
-- `g.checkpoint(inputs, f)` keeps only the result of `f`, and runs `f` again for its gradient.
-
-`gizai/nn` trains with `gizai/grad`:
-
-- `linearInit` (the starting values of PyTorch) and `linear`, `mse`, `oneHot` and `accuracy`. Label
-  cross-entropy is `Graph.crossEntropy`.
-- `inputs` and `gradients` move between parameter lists and a `Graph`.
-- `adam(rate)`, `adamW(rate, decay)` and `muon(rate)`. Their `step(params, grads)` updates in fused passes.
-- `learner(run, matrices, rates, gpu, group)` steps any model: Muon for the hidden matrices, AdamW for the rest,
-  gradient accumulation, and data parallel ranks of `gizai/dist`. `Learner.descend(g, params, loss)` takes one step.
-- A `Run` holds the parameters, the optimizer state and the step. `Run.encode()` and `run(data)` write and read it
-  as one safetensors file, so a run goes on from it.
-- Decoder-only GPT (GPT-2's shape): `gptInit`, `gpt` and greedy `generate`. The model uses pre-norm causal
-  multi-head attention, learned positions and a 4x GELU MLP. A random key passed to `gpt` enables the configured
-  dropout. Its `stream` and `cells` hooks see each layer's stream and MLP activations, and the layer goes on with
-  what they give back. `generate` returns only the new tokens.
-- Safetensors files are `gizai/tensor/core`'s (`toSafetensors`, `fromSafetensors`). The BERT encoder and
-  sentence-transformers pooling are `gizai/llm/encoders` (`bert`, `encoderOf`, `Encoder.embed`). Language models
-  of any size train with `gizai/llm/learn` ([Training](https://gizstack.com/docs/platform/training)).
-
-### `gizai/tokenizer`
-
-- `parse(json)` reads a HuggingFace `tokenizer.json` with a WordPiece model, the BERT normalizer and pre-tokenizer,
-  a template, BERT or RoBERTa post-processor, added tokens and the truncation length. Another model type is an
-  error.
-- `Tokenizer.encode(text, limit)` gives the ids and the type ids. A `limit` of 0 uses the truncation of the file.
-  The special tokens of the template stay when the text is cut.
-- GizDB provides text chunking through `pgml.chunk` with `character`, `recursive_character`, `python`, `markdown` or
-  `latex` splitters (defaults: size 4000, overlap 200). See SQL ML.
 
 ### `gizlang/terminal`
 
@@ -1763,8 +1576,7 @@ it runs:
   reads its events as `Chunk`s (text, reasoning, tool call fragments, usage, the cost in nano-USD). `pieces` and
   `complete` give the text. `send(pool, base, post, headers)` posts any `Post`; an answer other than 200 is its `Refusal`.
 - `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
-  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options. `gizai/llm/*`, `gizai/agent`,
-  GizDesk's accounts and the OpenAI server of `gizai/serve` use these types, and GizStack's AI Gateway the wires.
+  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options.
 
 ### `gizlang/signin`
 
@@ -1807,15 +1619,6 @@ it runs:
   the unique name). `bus.request(call)` waits for the call's return and throws an error reply as `NAME: TEXT`;
   `bus.next()` is the next call or signal to serve; `bus.own(name)` owns a well-known name; `bus.listen(rule)` adds a
   match rule; `bus.send(message)` sends without waiting.
-
-### `gizai/onnx/*`
-
-- `encode(model, version)` is the ONNX file (IR 8, opset 17, ai.onnx.ml 3) of a `gizai/ml/*` model: linear models,
-  summed or averaged tree ensembles, PCA and k-means. Other estimators are an error.
-- `decode(data)` is the model of an ONNX file with one ai.onnx.ml LinearRegressor, LinearClassifier,
-  TreeEnsembleRegressor or TreeEnsembleClassifier. Its tree tests give the branch that ONNX Runtime gives after it
-  rounds the input to f32.
-- `portsOf(model)` gives the graph's inputs and outputs (`Port`: name, element type, dimensions; -1 is the row count).
 
 ### `gizlang/compress`
 

@@ -29,7 +29,7 @@ Each lab is a complete walkthrough that you can run.
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
-| Move an existing system | [Migration](guides/migrate.md) |
+| Move an existing system to GizStack | [Migration](https://gizstack.com/docs/platform/migrate) |
 | Access account services | [Giz account CLI](guides/giz-account.md) |
 | Run language models, or use other GizStack products | [GizInfer](https://gizstack.com/inference), [GizStack docs](https://gizstack.com/docs) |
 

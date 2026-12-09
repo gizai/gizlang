@@ -1,10 +1,11 @@
 ---
-description: Published measurements of Gizlang, GizApp, GizDB and its AI inference against widely used tools, and how to reproduce each one.
+description: Published measurements of the Gizlang toolchain, GizApp and the language against widely used tools, and how to reproduce each one.
 ---
 # Benchmarks
 
-This page holds every published measurement of Gizlang and its products against the tools they replace, and the
-steps to reproduce each one. All results are self-measured on our hardware. None is an official submission to a
+This page holds the published measurements of the Gizlang toolchain, GizApp and the language against the tools they
+replace, and the steps to reproduce each one. The measurements of the GizStack components (GizDB, GizInfer, agents) are
+on [gizstack.com](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 
 Each number comes from one file, `bench/results/AREA/SUITE.json`, which its suite writes. This page, the website and
@@ -48,60 +49,6 @@ of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/app
 :::bench{suite="app/frameworks"}
 :::
 
-### GizDB: analytics
-
-GizDB against DuckDB 1.5.6 on the same machine, CPUs and rows. A summary value is GizDB's time divided by DuckDB's,
-as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
-
-| Suite | GizDB / DuckDB |
-| --- | ---: |
-| ClickBench, 10M rows, 43 queries | {{bench.db-clickbench.10m-geomean.gizdb}} |
-| SSB SF10, 13 queries | {{bench.db-ssb.sf10-geomean.gizdb}} |
-| TPC-H SF10, 22 queries | {{bench.db-tpch.sf10-geomean.gizdb}} |
-
-Each value is the best of 3 rounds. A second set of 3 rounds on the same machine is in each row's note, and the
-difference between the two sets is the spread. The TPC-H SF1 table also includes PostgreSQL 16.
-
-The full ClickBench driver (`bench/db/clickbench/official.giz`) records no result unless every query has three finite
-times, load time and data size are present, and the concurrent run reports positive QPS and zero errors. Its untimed
-answer check adds output columns as tie breakers to the original ordering, with explicit NULL ordering, before LIMIT
-and OFFSET. It compares typed CSV cells against DuckDB: integers, decimals and text exactly, and finite floats within
-1e-12 absolute or 1e-9 relative error. NULL and empty text are distinct. The timed queries remain ClickBench's originals.
-TPC-H and ClickBench share that comparison in `bench/db/answer.giz`. A local result does not submit a benchmark.
-
-:::bench{suite="db/clickbench"}
-:::
-
-:::bench{suite="db/ssb"}
-:::
-
-:::bench{suite="db/tpch"}
-:::
-
-:::bench{suite="db/olap"}
-:::
-
-### GizDB: typed records in a program
-
-One million typed records go in through `Db.insertAll` and come back through `Query`, with the engine in the program's
-process, in memory and on disk. Polars and DuckDB do the same work in Python (`bench/db/records/README.md`).
-
-:::bench{suite="db/records"}
-:::
-
-### GizDB: transactions and durability
-
-:::bench{suite="db/pgbench"}
-:::
-
-:::bench{suite="db/reliability"}
-:::
-
-### GizDB: Redis protocol
-
-:::bench{suite="db/kv"}
-:::
-
 ### Live updates
 
 :::bench{suite="compiler/live"}
@@ -117,33 +64,6 @@ process, in memory and on disk. Polars and DuckDB do the same work in Python (`b
 
 :::bench{suite="compiler/js"}
 :::
-
-### AI inference
-
-:::bench{suite="ai/llm"}
-:::
-
-:::bench{suite="ai/serving"}
-:::
-
-:::bench{suite="ai/diffusion"}
-:::
-
-### Image classifier
-
-The four sizes of the image safety classifier ([Compute](https://gizstack.com/docs/platform/compute)) on `gizai/onnx/network`.
-
-Measured on 8 CPUs of a busy Ryzen AI Max+ 395 (2026-11-12, a release build, the best of 12 runs, the picture
-resized before): the probabilities of the four sizes are the reference runtime's (ONNX Runtime) within 0.000001 on
-the same input, and one picture takes 7.2 ms (XS), 9.0 ms (S), 12 ms (M) and 21.5 ms (L); on one CPU 19, 26, 35 and
-83 ms. The reference runtime takes 5.0, 5.5, 7.5 and 11.8 ms with 8 threads and 9, 14, 20 and 40 ms with one. The
-three convolutions of a block run as one node on a picture kept pixel first (XS: 204 nodes). What is left is in
-the product kernel itself (about 75 to 90 GMAC/s on one CPU; the reference reaches about 90 on the largest
-graph and loses less around it) and in the copies of each task's part into the result. A build that is not a
-release (`run --fast`, a test) has no AVX-512 copy of the vector kernels and takes about 20 times longer.
-
-On an RTX 4070 Ti SUPER the probabilities are the CPU's within 0.0000001 and one picture takes 21 ms (XS) to
-31 ms (L): a node is a kernel launch, and these graphs are small.
 
 ### Localization
 
@@ -161,15 +81,6 @@ The extra time is the site's own extra work, not the messages: the picker's thre
 negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µs). A translated message costs one integer comparison.
 `L.locale("ko")` takes 3.3 µs and Accept-Language matching 3.0 µs (binary search over the sorted CLDR tables; it was 16 µs).
 
-### Agents
-
-The Gizlang agent harness (`gizai/agent`) against Codex CLI, on the same model, the same 89 tasks of
-Terminal-Bench 2.1, and the same containers and time limits. Cost is the counted tokens at the model's list price.
-See [Agents](https://gizstack.com/docs/platform/agent).
-
-:::bench{suite="agent/terminal"}
-:::
-
 ## Reproducing a result
 
 ### 1. Get the same build
@@ -180,7 +91,7 @@ Each row names its commit. Measure that commit, or a later one:
 git clone https://github.com/gizai/gizlang && cd gizlang
 git checkout COMMIT
 bin/gizlang bench list                 # every suite and its published file
-bin/gizlang bench show db/clickbench   # the published rows, with their machine and commit
+bin/gizlang bench show app/http        # the published rows, with their machine and commit
 ```
 
 An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that need no product source.
@@ -195,30 +106,15 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/app/httparena/README.md)); network namespaces |
 | `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
-| `db/clickbench`, `db/ssb`, `db/tpch`, `db/olap` | DuckDB 1.5.6, PostgreSQL 16 | `bin/gizlang bench/db/data.giz all` (below), psql, PostgreSQL 16 for TPC-H SF1 |
-| `db/records` | Polars, DuckDB (Python) | `RECORDS_PYTHON`: a CPython with `polars`, `duckdb` and `numpy` |
-| `db/pgbench` | PostgreSQL 16 | `pgbench`, PostgreSQL 16 in `/usr/lib/postgresql`, the server of `data.giz gizdb` |
-| `db/reliability` | — | `GIZDB` (a built server) and `CRASH_DIR` (a folder on a real disk) |
-| `db/kv` | Redis, Valkey | `redis-server`, `valkey-server`, `redis-benchmark` |
 | `runtime/tasks` | Go | `go` |
 | `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/js/README.md)) |
 | `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/langarena/README.md)) |
-| `ai/llm`, `ai/serving`, `ai/diffusion` | vLLM, MAX, ComfyUI, WanGP | a GPU and the model files that each README names |
-| `agent/terminal` | Codex CLI | a Docker host and Terminal-Bench 2.1 runs (`bench/agent/terminal/README.md`) |
-
-The GizDB analytics data takes about 60 GB and an hour, mostly downloads. Run it once:
-
-```sh
-bin/gizlang bench/db/data.giz all      # the server, TPC-H SF1 and SF10, SSB SF10, ClickBench 10M, into ~/gizdb-bench
-```
-
-`GIZDB_BENCH_DATA` moves the folder (`bench/db/README.md` lists every setting).
 
 ### 3. Run
 
 ```sh
-bin/gizlang bench run db/clickbench              # the whole suite, printed beside the published rows
-bin/gizlang bench compare db/clickbench/10m-Q8   # one row beside its published value
+bin/gizlang bench run app/http                   # the whole suite, printed beside the published rows
+bin/gizlang bench compare app/http/plaintext     # one row beside its published value
 bin/gizlang bench run tools/firstrun --size quick
 ```
 
@@ -266,4 +162,4 @@ release builds) and the rules that past gains came from are in [Measure and impr
   readings. Neither `tests/` nor `bench/` imports the other.
 - `tests/bench/run.giz` builds every benchmark program, so a benchmark that no longer builds fails a test.
 - Answers are compared in Gizlang. A client for another system speaks its protocol (for example
-  `tests/db/oracle/golden.giz` over TNS), not a program in another language.
+  PostgreSQL's wire protocol), not a program in another language.
