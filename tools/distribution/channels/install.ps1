@@ -40,7 +40,7 @@
 		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
 	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
-	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } elseif ($env:GIZLANG_INSTALL) { $env:GIZLANG_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
+	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
 	if (-not [IO.Path]::IsPathRooted($Root)) { Fail "GIZ_INSTALL must be an absolute path: $Root" }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
