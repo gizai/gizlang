@@ -511,9 +511,10 @@ async function runCommand(baseUrl, positionals, options) {
     const result = await explicitUpdate({ version: CLI_VERSION, source: installSource() })
     return { kind: 'message', value: result.message }
   }
-  if (options.version === true) {
+  // `giz --version` and `giz version` give one answer, and neither downloads: `giz version` installed the toolchain.
+  if (options.version === true || command === 'version') {
     const revision = await managedRevision()
-    const toolchain = toolchainVersion() ?? `not installed (${toolchainRoot()})`
+    const toolchain = toolchainVersion() ?? `not installed yet in ${toolchainRoot()}; the first command that needs it installs it`
     return { kind: 'message', value: `@gizai/cli ${CLI_VERSION}${revision ? ` (region ${revision.trim()})` : ''}\nGizlang toolchain: ${toolchain}` }
   }
   if (!command || command === 'help' || options.help === true) {
