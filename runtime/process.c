@@ -815,6 +815,7 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
 #ifdef _WIN32
     argv=gizlang_win32_utf8_arguments(&argc);
     if(!argv){perror("giz");return 1;}
+    gizlang_win32_utf8_console();
 #endif
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
     gizlang_memory_begin();

@@ -47,6 +47,18 @@ static int widen(const char *text, wchar_t *out, int capacity) {
     for (wchar_t *at = out; *at; at++) if (*at == L'/') *at = L'\\';
     return n - 1;
 }
+/* The console's output code page while this program runs: UTF-8, as the text it prints is. In the ANSI page (949 on
+ * a Korean Windows) the console read the bytes of a UTF-8 character as other ones: a check mark showed as two "?".
+ * The page the shell had comes back at exit, so the programs after this one see the console they had. */
+static UINT console_page;
+static void console_page_back(void) { SetConsoleOutputCP(console_page); }
+void gizlang_win32_utf8_console(void) {
+    DWORD mode;
+    if (!GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) && !GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode)) return;
+    console_page = GetConsoleOutputCP();
+    if (console_page == CP_UTF8 || !SetConsoleOutputCP(CP_UTF8)) return;
+    atexit(console_page_back);
+}
 /* mingw's argv is in the ANSI code page, which loses non-ASCII arguments: the command line's words as UTF-8, each
  * malloc'd, the list NULL-terminated; NULL with errno set when memory runs out. */
 char **gizlang_win32_utf8_arguments(int *argc) {
