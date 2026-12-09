@@ -265,6 +265,9 @@ main() {
 	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
 
 	changed=""
+	# A root in the temporary folder outside the home (a trial install) goes away: a shell profile that sources it
+	# would fail in every later shell, so the profiles stay as they are.
+	case "$root" in "$HOME"/*) ;; "${TMPDIR:-/tmp}"/* | /tmp/*) path_changes=0 ;; esac
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	@VARIABLES@_VERSION="$version" "$root/bin/giz" --version >/dev/null || fail "$root/bin/giz does not run on this computer"
 	# Remove legacy duplicate gizlang binary/symlink from older installs so bin/ contains only giz.
