@@ -10,6 +10,15 @@
 // root; a mirror of the visible window is the ARIA grid, so assistive technology reads what is drawn.
 // It has no imports or client build: `Web.gridScript()` embeds the shared native control CSS. Its decisions are plain functions for tests.
 
+function execCopyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
+  document.body.appendChild(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch {}
+  document.body.removeChild(ta);
+  return ok;
+}
+
 // ---- frames ----
 
 /** The frame GZV1 as columns: `{ head, n, columns: [{ name, type, enc, nulls, values }] }` (app/view.giz `frame`). */
@@ -2335,12 +2344,7 @@ Object.assign(GizGrid.prototype, {
         const item = typeof ClipboardItem !== "undefined" ? new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }), "text/html": new Blob([toHTML(rows, head)], { type: "text/html" }) }) : null;
         return item ? navigator.clipboard.write([item]) : navigator.clipboard.writeText(text);
       }
-      const ta = document.createElement("textarea");
-      ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
-      document.body.appendChild(ta); ta.select();
-      let ok = false; try { ok = document.execCommand("copy"); } catch {}
-      document.body.removeChild(ta);
-      if (!ok) throw new Error("Copy blocked by browser.");
+      if (!execCopyText(text)) throw new Error("Copy blocked by browser.");
     }).then(() => this.announce("Copied"), (err) => this.fail(err));
   },
   paste(e) {
@@ -2359,13 +2363,7 @@ Object.assign(GizGrid.prototype, {
     const json = JSON.stringify(out, null, 2);
     try {
       if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(json); }
-      else {
-        const ta = document.createElement("textarea");
-        ta.value = json; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
-        document.body.appendChild(ta); ta.select();
-        const ok = document.execCommand("copy"); document.body.removeChild(ta);
-        if (!ok) throw new Error("Copy blocked by browser.");
-      }
+      else if (!execCopyText(json)) { throw new Error("Copy blocked by browser."); }
       this.announce(`${out.length} ${out.length === 1 ? "row" : "rows"} copied as JSON`);
     } catch (e) { this.fail(e); }
   },
