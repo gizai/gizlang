@@ -35,7 +35,7 @@ giz init my-app --template todo
 cd my-app && giz live app.ts
 ```
 
-Without Node.js (standalone 5.4 MiB zero-glibc binary for CI, servers, or containers): `curl -fsSL https://gizstack.com/install | sh` (see [Quickstart](docs/quickstart.md)).
+Without Node.js (one static binary for CI, servers, or containers): `curl -fsSL https://gizstack.com/install | sh` (see [Quickstart](docs/quickstart.md)).
 
 Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
 complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
