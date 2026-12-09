@@ -68,20 +68,28 @@
 	}
 	$env:Path = "$Bin;$env:Path"
 	$GizExe = Join-Path $Bin 'giz.exe'
-	& $GizExe --version
-	if ($LASTEXITCODE -ne 0) { Fail "installed giz.exe failed verification (exit $LASTEXITCODE)" }
-	# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
-	$LegacyExe = Join-Path $Bin 'gizlang.exe'
-	if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
-	Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
-	if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
-		$CompArgs = @('component', 'add')
-		if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
-		if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
-		# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
-		$CompArgs += '--yes'
-		& $GizExe @CompArgs
-		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
+	# Pin verification and component setup to the newly installed version so a package.json in the current directory never hijacks install.
+	$PrevVersion = $env:@VARIABLES@_VERSION
+	$env:@VARIABLES@_VERSION = $Version
+	try {
+		& $GizExe --version
+		if ($LASTEXITCODE -ne 0) { Fail "installed giz.exe failed verification (exit $LASTEXITCODE)" }
+		# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
+		$LegacyExe = Join-Path $Bin 'gizlang.exe'
+		if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
+		Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
+		if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
+			$CompArgs = @('component', 'add')
+			if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
+			if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
+			# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
+			$CompArgs += '--yes'
+			& $GizExe @CompArgs
+			if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
+		}
+	} finally {
+		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
+		else { $env:@VARIABLES@_VERSION = $PrevVersion }
 	}
 	Write-Host ''
 	if (-not $env:NO_NEXT) {
