@@ -417,8 +417,8 @@ system. The command emits link declarations and asks the driver for its link
 command. It does not run the linker. A missing component mapping, version or
 license text is an error. The toolchain holds the component mappings and their license texts.
 
-`giz build FILE` compiles FILE (a `.giz` file or a `package.json`) to a native executable
-for this CPU. It prints the path of the executable.
+`giz build [FILE]` compiles FILE (a `.giz` file or a `package.json`; by default the entry of `giz.json`) to a native executable
+for this CPU, in the current folder. It prints the path of the executable.
 
 ```sh
 giz build main.giz -o hello
