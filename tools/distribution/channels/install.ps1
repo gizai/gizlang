@@ -1,4 +1,4 @@
-﻿# SPDX-FileCopyrightText: 2026 Giz Inc.
+# SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 # Install Gizlang on Windows: irm https://gizstack.com/install.ps1 | iex
@@ -76,7 +76,7 @@
 						}
 					}
 				}
-				if ($IsTty) { [Console]::Write("`r" + (' ' * 86) + "`r") }
+				if ($IsTty) { [Console]::Write("`r" + (' ' * [Math]::Max(110, [Console]::WindowWidth - 1)) + "`r") }
 			} finally { $Out.Dispose(); $In.Dispose() }
 		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
@@ -121,7 +121,8 @@
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
 		else { $env:@VARIABLES@_VERSION = $PrevVersion }
 	}
-	$Check = if ($IsTty -and -not $env:NO_COLOR) { "$([char]27)[32m✓$([char]27)[0m" } else { '✓' }
+	$Mark = [char]0x2713
+	$Check = if ($IsTty -and -not $env:NO_COLOR) { "$([char]27)[32m$Mark$([char]27)[0m" } else { "$Mark" }
 	Write-Host "$Check Gizlang $Version installed ($GizExe)"
 	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
 	if (-not $env:NO_NEXT) {
