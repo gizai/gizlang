@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 Giz Inc.
+﻿# SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 # Install Gizlang on Windows: irm https://gizstack.com/install.ps1 | iex
@@ -44,27 +44,57 @@
 	if (-not [IO.Path]::IsPathRooted($Root)) { Fail "GIZ_INSTALL must be an absolute path: $Root" }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
+	$IsTty = -not [Console]::IsOutputRedirected
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		Write-Host "Downloading the Gizlang $Version installer for $Target (profile: $InstallProfile)"
 		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
 		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
 		if ($Token -ne '') { $Req.Headers.Add('Authorization', "Bearer $Token") }
 		$Resp = $Req.GetResponse()
 		try {
+			$Total = $Resp.ContentLength
 			$In = $Resp.GetResponseStream()
 			$Out = [IO.File]::Create($Installer)
-			try { $In.CopyTo($Out) } finally { $Out.Dispose(); $In.Dispose() }
+			$Buf = New-Object byte[] 65536
+			[long]$Done = 0
+			$LastDraw = [Environment]::TickCount
+			try {
+				while (($Read = $In.Read($Buf, 0, $Buf.Length)) -gt 0) {
+					$Out.Write($Buf, 0, $Read)
+					$Done += $Read
+					if ($IsTty -and ($Total -le 0 -or ([Environment]::TickCount - $LastDraw) -ge 80 -or $Done -eq $Total)) {
+						$LastDraw = [Environment]::TickCount
+						$DoneMb = [Math]::Round($Done / 1MB, 1)
+						if ($Total -gt 0) {
+							$Pct = [Math]::Min(100, [int](($Done * 100) / $Total))
+							$TotalMb = [Math]::Round($Total / 1MB, 1)
+							$Filled = [int]($Pct / 5)
+							$Bar = ('=' * $Filled) + (' ' * (20 - $Filled))
+							[Console]::Write("`r  Downloading Gizlang $Version ($Target)  [$Bar] $Pct%  $DoneMb / $TotalMb MB   ")
+						} else {
+							[Console]::Write("`r  Downloading Gizlang $Version ($Target)  $DoneMb MB   ")
+						}
+					}
+				}
+				if ($IsTty) { [Console]::Write("`r" + (' ' * 86) + "`r") }
+			} finally { $Out.Dispose(); $In.Dispose() }
 		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
-		& $Installer --root $Root
-		if ($LASTEXITCODE -ne 0) { Fail 'the installer failed; the previous version, if any, stays active' }
+		$Report = & $Installer --root $Root 2>&1
+		if ($LASTEXITCODE -ne 0) {
+			if ($Report) { $Report | ForEach-Object { [Console]::Error.WriteLine($_) } }
+			Fail 'the installer failed; the previous version, if any, stays active'
+		}
 	} finally { Remove-Item -Recurse -Force $Work }
 	$Bin = Join-Path $Root 'bin'
+	$PathAdded = $false
 	if (-not $env:NO_MODIFY_PATH) {
 		$UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-		if (($UserPath -split ';') -notcontains $Bin) { [Environment]::SetEnvironmentVariable('Path', "$Bin;$UserPath", 'User'); Write-Host "Added $Bin to your user PATH. Open a new terminal." }
+		if (($UserPath -split ';') -notcontains $Bin) {
+			[Environment]::SetEnvironmentVariable('Path', "$Bin;$UserPath", 'User')
+			$PathAdded = $true
+		}
 	}
 	$env:Path = "$Bin;$env:Path"
 	$GizExe = Join-Path $Bin 'giz.exe'
@@ -72,7 +102,7 @@
 	$PrevVersion = $env:@VARIABLES@_VERSION
 	$env:@VARIABLES@_VERSION = $Version
 	try {
-		& $GizExe --version
+		& $GizExe --version | Out-Null
 		if ($LASTEXITCODE -ne 0) { Fail "installed giz.exe failed verification (exit $LASTEXITCODE)" }
 		# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
 		$LegacyExe = Join-Path $Bin 'gizlang.exe'
@@ -91,10 +121,13 @@
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
 		else { $env:@VARIABLES@_VERSION = $PrevVersion }
 	}
-	Write-Host ''
+	$Check = if ($IsTty -and -not $env:NO_COLOR) { "$([char]27)[32m✓$([char]27)[0m" } else { '✓' }
+	Write-Host "$Check Gizlang $Version installed ($GizExe)"
+	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
 	if (-not $env:NO_NEXT) {
-		Write-Host 'Next:  giz init hello; cd hello; giz run main.giz'
-		Write-Host '   or: giz serve qwen3.5-0.8b'
+		Write-Host ''
+		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
+		Write-Host '     or: giz serve qwen3.5-0.8b'
+		Write-Host "  Docs:  $Site/docs/quickstart"
 	}
-	Write-Host "Docs:  $Site/docs/quickstart"
 }

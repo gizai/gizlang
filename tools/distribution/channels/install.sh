@@ -83,8 +83,10 @@ Use the browser Playground meanwhile: $SITE/play. Release status: $SITE/download
 
 download() { # URL FILE
 	if command -v curl >/dev/null 2>&1; then
-		if [ -n "$KEY" ]; then curl --proto '=https' --tlsv1.2 --compressed -fsSL --retry 3 -H "Authorization: Bearer $KEY" -o "$2" "$1"
-		else curl --proto '=https' --tlsv1.2 --compressed -fsSL --retry 3 -o "$2" "$1"; fi
+		curl_bar="-sS"
+		if [ -t 2 ] && [ -z "${CI:-}" ] && [ -z "${NO_NEXT:-}" ]; then curl_bar="--progress-bar"; fi
+		if [ -n "$KEY" ]; then curl --proto '=https' --tlsv1.2 --compressed -fL $curl_bar --retry 3 -H "Authorization: Bearer $KEY" -o "$2" "$1"
+		else curl --proto '=https' --tlsv1.2 --compressed -fL $curl_bar --retry 3 -o "$2" "$1"; fi
 	elif command -v wget >/dev/null 2>&1; then
 		if [ -n "$KEY" ]; then wget --https-only -q --header="Authorization: Bearer $KEY" -O "$2" "$1"
 		else wget --https-only -q -O "$2" "$1"; fi
@@ -277,14 +279,20 @@ main() {
 		# shellcheck disable=SC2086
 		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add $comp_args || fail "component installation failed for profile=$profile"
 	fi
-	next="giz init hello && cd hello && giz run main.giz (or: giz serve qwen3.5-0.8b)"
 	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
-	if [ -n "${NO_NEXT:-}" ]; then next=""; else next=" Next: $next"; fi
-	say "$name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown).$next"
+	check="✓"
+	if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then check=$(printf '\033[32m✓\033[0m'); fi
+	say "$check $name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown)"
 	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
-		say "Added $shown/bin to PATH in: $changed. Open a new terminal, or run: source $(shorten_home "$rc")"
+		say "  Added $shown/bin to PATH in: $changed (run: source $(shorten_home "$rc"))"
+	fi
+	if [ -z "${NO_NEXT:-}" ]; then
+		say ""
+		say "  Next:  giz init hello && cd hello && giz run main.giz"
+		say "     or: giz serve qwen3.5-0.8b"
+		say "  Docs:  $SITE/docs/quickstart"
 	fi
 }
 
