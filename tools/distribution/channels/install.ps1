@@ -76,7 +76,11 @@
 						}
 					}
 				}
-				if ($IsTty) { [Console]::Write("`r" + (' ' * [Math]::Max(110, [Console]::WindowWidth - 1)) + "`r") }
+				if ($IsTty) {
+					$W = 110
+					try { if ([Console]::WindowWidth -gt 1) { $W = [Math]::Max(110, [Console]::WindowWidth - 1) } } catch {}
+					[Console]::Write("`r" + (' ' * $W) + "`r")
+				}
 			} finally { $Out.Dispose(); $In.Dispose() }
 		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
@@ -92,13 +96,15 @@
 		if ($InstallCode -ne 0) {
 			Fail 'the installer failed; the previous version, if any, stays active'
 		}
-	} finally { Remove-Item -Recurse -Force $Work }
+	} finally { Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue }
 	$Bin = Join-Path $Root 'bin'
 	$PathAdded = $false
 	if (-not $env:NO_MODIFY_PATH) {
 		$UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-		if (($UserPath -split ';') -notcontains $Bin) {
-			[Environment]::SetEnvironmentVariable('Path', "$Bin;$UserPath", 'User')
+		$Entries = if ([string]::IsNullOrEmpty($UserPath)) { @() } else { $UserPath -split ';' }
+		if ($Entries -notcontains $Bin) {
+			$NewPath = if ([string]::IsNullOrEmpty($UserPath)) { $Bin } else { "$Bin;$UserPath" }
+			[Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
 			$PathAdded = $true
 		}
 	}
@@ -141,9 +147,12 @@
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
 		else { $env:@VARIABLES@_VERSION = $PrevVersion }
 	}
-	$Mark = [char]0x2713
-	$Check = if ($IsTty -and -not $env:NO_COLOR) { "$([char]27)[32m$Mark$([char]27)[0m" } else { "$Mark" }
-	Write-Host "$Check Gizlang $Version installed ($GizExe)"
+	if ($IsTty -and -not $env:NO_COLOR) {
+		Write-Host ([char]0x2713) -ForegroundColor Green -NoNewline
+		Write-Host " Gizlang $Version installed ($GizExe)"
+	} else {
+		Write-Host "OK Gizlang $Version installed ($GizExe)"
+	}
 	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
 	if (-not $env:NO_NEXT) {
 		Write-Host ''
