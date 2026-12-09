@@ -109,6 +109,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `GIZLANG_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `GIZLANG_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program, profile |
+| `GIZLANG_HELD_MS` | Milliseconds a task may hold its worker thread without a wait before the runtime reports it (default 100; 0 reports none). | program |
 | `GIZLANG_PROFILE_DIR` | Folder that holds the profile sessions of giz profile, one private folder each; by default it is the profile folder in the cache. | profile |
 | `GIZLANG_PROFILE_FILES` | The folder, relative to the profile's, that keeps the files a process runs code from. The default is files. | program, profile |
 | `GIZLANG_PROFILE_GPU` | kernels: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). | program, profile |
@@ -121,6 +122,7 @@ fails when the code reads a variable that the table does not have.
 | `FRAMERS` | Origins, separated by spaces, that may show the pages of a gizapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
 | `GIZ_ADMIN` | The user who manages the thread of the comments example. | program |
 | `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that gizlang/webrtc opens. Unset: libdatachannel.so.0.24. | program |
+| `GIZLANG_CONFINE_STRICT` | 1: a confined child fails to start when the kernel has no Landlock, in place of running with only its system-call filter. | program |
 
 ## Storage and database
 
