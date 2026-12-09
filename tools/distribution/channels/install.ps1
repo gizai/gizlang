@@ -67,15 +67,12 @@
 		if (($UserPath -split ';') -notcontains $Bin) { [Environment]::SetEnvironmentVariable('Path', "$Bin;$UserPath", 'User'); Write-Host "Added $Bin to your user PATH. Open a new terminal." }
 	}
 	$env:Path = "$Bin;$env:Path"
-	& (Join-Path $Bin '@COMMAND@.exe') --version
-	if ($LASTEXITCODE -ne 0) { Fail "installed @COMMAND@.exe failed verification (exit $LASTEXITCODE)" }
-	if ('@COMMAND@' -ne 'giz') {
-		try {
-			Copy-Item -Force (Join-Path $Bin '@COMMAND@.exe') (Join-Path $Bin 'giz.exe')
-		} catch {
-			Write-Warning "Could not refresh $(Join-Path $Bin 'giz.exe') (it may be in use): $($_.Exception.Message)"
-		}
-	}
+	$GizExe = Join-Path $Bin 'giz.exe'
+	& $GizExe --version
+	if ($LASTEXITCODE -ne 0) { Fail "installed giz.exe failed verification (exit $LASTEXITCODE)" }
+	# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
+	$LegacyExe = Join-Path $Bin 'gizlang.exe'
+	if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
 	Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
 	if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
 		$CompArgs = @('component', 'add')
@@ -83,10 +80,13 @@
 		if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
 		# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
 		$CompArgs += '--yes'
-		& (Join-Path $Bin '@COMMAND@.exe') @CompArgs
+		& $GizExe @CompArgs
 		if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
 	}
 	Write-Host ''
-	if (-not $env:NO_NEXT) { Write-Host 'Next:  giz init hello; cd hello; giz run main.giz' }
+	if (-not $env:NO_NEXT) {
+		Write-Host 'Next:  giz init hello; cd hello; giz run main.giz'
+		Write-Host '   or: giz serve qwen3.5-0.8b'
+	}
 	Write-Host "Docs:  $Site/docs/quickstart"
 }

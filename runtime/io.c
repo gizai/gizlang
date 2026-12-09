@@ -1374,21 +1374,39 @@ static Gizlang_TCP *pipe_create(Gizlang_IO *runtime, uint64_t world) {
 int32_t gizlang_io_standard(Gizlang_IO *runtime,uint64_t world,int fd,Gizlang_TCP **out) {
     *out=NULL;int check=owner(runtime);if(check)return check;
     if(runtime->handles>=runtime->max_pending)return GIZLANG_IO_LIMIT;
-    int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)return -errno;
     Gizlang_TCP *stream;
     int error=0;
     if(uv_guess_handle(fd)==UV_TTY){
         stream=calloc(1,sizeof(*stream));
-        if(!stream){close(duplicate);return UV_ENOMEM;}
+        if(!stream)return UV_ENOMEM;
+#ifdef _WIN32
+        /* On Windows, uv_tty_init duplicates the console HANDLE internally for fd 0..2 and leaves the CRT fd
+         * untouched; for fd > 2, uv_fileno returns a HANDLE (not a CRT fd), so compare against _get_osfhandle. */
+        int target_fd=fd;
+        if(fd>2){
+            target_fd=fcntl(fd,F_DUPFD_CLOEXEC,0);
+            if(target_fd<0){free(stream);return -errno;}
+        }
+        error=uv_tty_init(&runtime->loop,&stream->tty,target_fd,fd==0);
+        if(error){if(fd>2)close(target_fd);free(stream);return error;}
+        if(fd>2){
+            uv_os_fd_t retained;
+            if(!uv_fileno((uv_handle_t *)&stream->tty,&retained)&&retained!=(uv_os_fd_t)_get_osfhandle(target_fd))close(target_fd);
+        }
+#else
+        int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0);
+        if(duplicate<0){free(stream);return -errno;}
         error=uv_tty_init(&runtime->loop,&stream->tty,duplicate,fd==0);
         if(error){close(duplicate);free(stream);return error;}
         /* tty_init may reopen the terminal; its retained fd then differs
          * from our duplicate, which remains ours to close. */
         uv_os_fd_t retained;
         if(!uv_fileno((uv_handle_t *)&stream->tty,&retained)&&retained!=duplicate)close(duplicate);
+#endif
         stream->runtime=runtime;stream->world=world;stream->tty.data=stream;
         stream->connected=1;runtime->handles++;
     }else{
+        int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)return -errno;
         stream=pipe_create(runtime,world);
         if(!stream){close(duplicate);return UV_ENOMEM;}
         error=uv_pipe_open(&stream->pipe,duplicate);
