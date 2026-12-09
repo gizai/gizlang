@@ -25,6 +25,7 @@ import { gestures } from "./terminal/touch.js";
 import { Modifiers, shellQuote, tabTitles, newSessionId, ago } from "./terminal/keys.js";
 import { themeFor } from "./terminal/theme.js";
 import { load, save, History } from "./terminal/store.js";
+import { copyText, readText } from "./webcap.js";
 
 const KEEP = 6;
 const SHELLS = ["bash", "zsh", "sh", "fish", "dash", "ash"];
@@ -472,7 +473,7 @@ class GizTerminal extends HTMLElement {
   async pasteClipboard() {
     const p = this.pane(this.active);
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await readText();
       if (text) p.paste(text);
     } catch { this.say("The browser did not allow reading the clipboard. Use the paste shortcut of your keyboard.", 5000); }
   }
@@ -481,7 +482,7 @@ class GizTerminal extends HTMLElement {
     const p = this.pane(this.active);
     const text = p?.selection();
     if (!text) { this.say("Nothing is selected."); return; }
-    try { await navigator.clipboard.writeText(text); this.say("Copied"); } catch { this.say("The browser did not allow copying."); }
+    try { await copyText(text); this.say("Copied"); } catch { this.say("The browser did not allow copying."); }
   }
 
   focusTerminal() { if (this.compose.el.hidden) this.pane(this.active)?.focus(); else this.compose.focus(); }
@@ -712,7 +713,7 @@ class GizTerminal extends HTMLElement {
     const p = this.pane(this.active);
     const text = p ? p.text() : "";
     const pre = h("pre.gt-selectable", { tabindex: "0", text });
-    this.sheet("Select text", h("div.gt-selection", {}, pre, h("div.gt-actions", {}, h("button", { type: "button", text: "Copy all", onclick: async () => { try { await navigator.clipboard.writeText(text); this.say("Copied"); } catch { this.say("The browser did not allow copying."); } this.layer.close(); } }), h("button.gt-primary", { type: "button", text: "Done", onclick: () => this.layer.close() }))), { wide: true });
+    this.sheet("Select text", h("div.gt-selection", {}, pre, h("div.gt-actions", {}, h("button", { type: "button", text: "Copy all", onclick: async () => { try { await copyText(text); this.say("Copied"); } catch { this.say("The browser did not allow copying."); } this.layer.close(); } }), h("button.gt-primary", { type: "button", text: "Done", onclick: () => this.layer.close() }))), { wide: true });
     queueMicrotask(() => { pre.scrollTop = pre.scrollHeight; });
   }
 

@@ -11,6 +11,7 @@
 // A screen that asks for VNC's password gets the property `password`, set before the element is in the page.
 import RFB from "@novnc/novnc";
 import { asked } from "./terminal/link.js";
+import { copyText, getUserMedia } from "./webcap.js";
 
 const RATE = 48000;
 // The two audio paths in the audio thread: "play" takes interleaved stereo s16 chunks and plays them in order (a short queue, so the
@@ -80,7 +81,7 @@ class GizDesktop extends HTMLElement {
     this.rfb.addEventListener("connect", () => { this.say("open", ""); this.rfb.focus(); });
     this.rfb.addEventListener("disconnect", (e) => this.say("closed", e.detail.clean ? "The desktop closed." : "The connection to the desktop was lost."));
     // The remote clipboard goes to the person's, and a paste here goes to the remote one.
-    this.rfb.addEventListener("clipboard", (e) => navigator.clipboard?.writeText(e.detail.text).catch(() => {}));
+    this.rfb.addEventListener("clipboard", (e) => copyText(e.detail.text).catch(() => {}));
     this.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text && this.rfb) this.rfb.clipboardPasteFrom(text); }, { signal: this.ac.signal });
   }
 
@@ -174,7 +175,7 @@ class GizDesktop extends HTMLElement {
 
   // Send what the browser records: mono float blocks become s16 samples.
   async listen(url) {
-    const media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const media = await getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
     // A step that throws after the microphone opened turns it off again.
     try { return await this.record(url, media); } catch (e) { for (const t of media.getTracks()) t.stop(); throw e; }
   }

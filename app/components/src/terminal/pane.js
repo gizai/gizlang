@@ -12,6 +12,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { openShell } from "./link.js";
 import { typed, pasteData, clipboardWrite } from "./keys.js";
 import { themeFor } from "./theme.js";
+import { copyText } from "../webcap.js";
 
 const MOST_QUEUED = 4096;
 const PING_MS = 25000;
@@ -50,7 +51,7 @@ export class Pane extends EventTarget {
     this.term.onResize(() => this.sendSize());
     this.term.onBell(() => this.dispatchEvent(new Event("bell")));
     this.term.onTitleChange((t) => this.dispatchEvent(new CustomEvent("title", { detail: t })));
-    this.term.parser.registerOscHandler(52, (data) => { const text = clipboardWrite(data); if (text !== null) navigator.clipboard?.writeText(text).catch(() => {}); return true; });
+    this.term.parser.registerOscHandler(52, (data) => { const text = clipboardWrite(data); if (text !== null) copyText(text).catch(() => {}); return true; });
     this.term.attachCustomKeyEventHandler((e) => ctx.key(e, this));
     this.resizer = new ResizeObserver(() => this.refit());
     this.resizer.observe(this.screen);
