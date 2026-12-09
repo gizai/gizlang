@@ -1183,7 +1183,7 @@ async function uninstall(options) {
       throw new CliError(`Refusing to remove ${root}: not a dedicated Gizlang install folder.`)
     }
     if (!existsSync(path.join(root, INSTALL_SENTINEL)) || !existsSync(installedProgram('gizlang'))) {
-      throw new CliError(`${root} does not contain a Gizlang toolchain sentinel (${INSTALL_SENTINEL}) and bin/gizlang; nothing was removed.`)
+      throw new CliError(`${root} does not contain a Gizlang toolchain sentinel (${INSTALL_SENTINEL}) and bin/giz; nothing was removed.`)
     }
     if (options.yes !== true) {
       if (!process.stdin.isTTY) throw new CliError(`Removing ${root} needs a confirmation.`, 'Run: giz uninstall --yes')
