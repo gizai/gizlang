@@ -532,8 +532,8 @@ test('uninstall removes only the toolchain folder, after a confirmation, and nam
   assert.equal(existsSync(path.join(root, 'notes.txt')), true)
   await writeFile(path.join(root, '.giz-install'), 'gizlang-toolchain\n')
   await mkdir(path.join(root, 'bin'))
-  await writeFile(path.join(root, 'bin', 'gizlang'), '#!/bin/sh\necho 1.0.0\n')
-  await chmod(path.join(root, 'bin', 'gizlang'), 0o755)
+  await writeFile(path.join(root, 'bin', 'giz'), '#!/bin/sh\necho 1.0.0\n')
+  await chmod(path.join(root, 'bin', 'giz'), 0o755)
   const version = await exec(process.execPath, [cli, '--version'], { env })
   assert.match(version.stdout, /\nGizlang toolchain: 1\.0\.0\n/)
   // Without a terminal and without --yes it asks for --yes and removes nothing.
