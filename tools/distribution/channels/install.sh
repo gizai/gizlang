@@ -220,7 +220,7 @@ main() {
 		minimal | ai | dev | full) ;;
 		*) fail "unknown --profile: $profile (expected: @PROFILES_CSV@)" ;;
 	esac
-	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-${GIZLANG_INSTALL:-}}"; home=@HOME@
+	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
 		root="$HOME/$home"

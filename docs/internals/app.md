@@ -102,8 +102,8 @@ private. The web maintainers own this section. The database maintainers own the 
 
 | Import | Contents | Owner |
 | --- | --- | --- |
-| `gizapp` | The web framework: every export of [Exports of `gizapp`](#exports-of-gizapp) | web |
-| `gizapp/server` | The server under an app: [Exports of `gizapp/server`](#exports-of-gizappserver) | web |
+| `@giz/app` | The web framework: every export of [Exports of `@giz/app`](#exports-of-gizapp) | web |
+| `@giz/app/server` | The server under an app: [Exports of `@giz/app/server`](#exports-of-gizappserver) | web |
 | `gizapp/state` | How the code ghtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
 | `gizlang/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `gizlang/http`](#exports-of-gizlanghttp) | language (transport), web (policy) |
 | `gizlang/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
@@ -129,7 +129,7 @@ These exports are protocol policy, not framework. They have no page, session or 
 | Trace context (W3C `traceparent`) | `Trace`, `traceOf`, `traceparent` | `sdk/net/http.giz` |
 | Content-named assets | `Asset`, `asset` | `sdk/net/http.giz` |
 
-### Exports of `gizapp`
+### Exports of `@giz/app`
 
 `app/main.giz` is the module. It re-exports each name below from the private file in the "File"
 column. `tests/app/facade.test.giz` imports `gizapp` as an application does.
@@ -161,14 +161,14 @@ column. `tests/app/facade.test.giz` imports `gizapp` as an application does.
 | The default app of stored Shapes (namespace `Admin`) | `Admin.admin` (with its open function, the actor of a request), `Admin.override`, `Admin.routes` (pages and actions) and the default screens `Admin.list`, `Admin.detail`, `Admin.create` | `app/admin.giz` |
 | Row and field permissions of a Shape | `db.as`, `db.from`, `q.rows`, `q.count`, `db.createRow`, `db.saveRow`, `db.removeRow`, `db.install` over the gate | `model/gate.giz`, `model/data.giz` |
 
-### Exports of `gizapp/server`
+### Exports of `@giz/app/server`
 
 `app/server.giz` is the module: the server under an app. An app is written with `gizapp`; a host that serves
 pages by hand, its own shell, its own listening or sessions imports `gizapp/server`.
 
 | Concern | Public exports | File |
 | --- | --- | --- |
-| Page shell | `Shell`, `Sources`, `Offline`, `Identity`, `Media`, `Enhancement`, `Element` (a Web Component that app/components builds: its tag, module and style), `shell`, `sources`, `offline`, `identity`, `media` (the pictures and fonts of the asset graph: their files, the fonts preloaded and their faces linked on every page), `enhancement`, `built` (the elements app/components builds), `client`, `state`, `version`, `pageVersion`, `current`, `WORKER`, `SUBSCRIBE_MS` | `app/app.giz` |
+| Page shell | `Shell`, `Sources`, `Offline`, `Identity`, `Media`, `Enhancement`, `Element` (a Web Component that app/components builds: its tag, module and style), `shell`, `sources`, `offline`, `identity`, `head` (markup added to the head of every page, such as a page-view counter), `media` (the pictures and fonts of the asset graph: their files, the fonts preloaded and their faces linked on every page), `enhancement`, `built` (the elements app/components builds), `client`, `state`, `version`, `pageVersion`, `current`, `WORKER`, `SUBSCRIBE_MS` | `app/app.giz` |
 | Pages and streaming | `page` (a buffered document), `pageIn` (one with markup for its head), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.giz` |
 | Serving and events | `bind`, `listen`, `listenOn`, `listenOnSecure`, `Serving`, `serving`, `Event`, `Attr`, `Record`, `served` (the answer for an asset or the service worker of a `finished` shell), `finished` | `app/app.giz` |
 | Routes | `Handle` (a route's handler of the app context `C`), `route`, `Path`, `path`, `typed`, `link`, `prerender` (the answers of a function for a list of GET paths, written to a folder for `Http.files`), `limiter`, `Limiter.admits`, `limited` (a client over its request limit gets 429 with Retry-After; the client is the socket peer, or the last X-Forwarded-For value when the peer is a configured proxy) (a route whose parameters are the fields of a record: the handler gets the record and `link` takes it), `before` (one policy run ahead of every handler of a route table: it answers in the handler's place or lets the route run), `RenderCache`, `renderCache`, `RenderCache.route`, `RenderCache.invalidate` (the render cache, §6), `serve`; `TOOLS`, `SUBSCRIPTIONS` | `app/app.giz`, `app/kernel.giz` |
