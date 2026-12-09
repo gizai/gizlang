@@ -751,11 +751,15 @@ char *gizlang_win32_dlerror(void) { return dl_error; }
 void *gizlang_win32_dlopen(const char *path, int flags) {
     (void)flags;
     if (!path) return (void *)GetModuleHandleA(NULL);
-    /* UTF-8 with either separator; LOAD_WITH_ALTERED_SEARCH_PATH takes backslashes only. */
+    /* UTF-8 with either separator; LOAD_WITH_ALTERED_SEARCH_PATH is only valid for paths with a directory. */
     wchar_t wide[WIDE_PATH];
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, WIDE_PATH)) { snprintf(dl_error, sizeof dl_error, "%s: bad path", path); return NULL; }
-    for (wchar_t *at = wide; *at; at++) if (*at == L'/') *at = L'\\';
-    HMODULE library = LoadLibraryExW(wide, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    int has_dir = 0;
+    for (wchar_t *at = wide; *at; at++) {
+        if (*at == L'/') *at = L'\\';
+        if (*at == L'\\') has_dir = 1;
+    }
+    HMODULE library = LoadLibraryExW(wide, NULL, has_dir ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     if (!library) { snprintf(dl_error, sizeof dl_error, "%s: Windows error %lu", path, GetLastError()); return NULL; }
     const int64_t *count = (const int64_t *)(void *)GetProcAddress(library, "gizlang_unit_import_count");
     const char *const *names = (const char *const *)(void *)GetProcAddress(library, "gizlang_unit_import_names");
