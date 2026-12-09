@@ -264,6 +264,10 @@ main() {
 
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
+	# Self-heal a broken/legacy install root whose bin/giz exists without active-toolchain.
+	if [ ! -f "$root/active-toolchain" ] && [ -e "$root/bin/giz" ] && { [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
+		rm -f "$root/bin/giz" 2>/dev/null || true
+	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
 	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
 

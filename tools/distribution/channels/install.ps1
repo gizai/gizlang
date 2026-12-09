@@ -85,6 +85,13 @@
 		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
+		# Self-heal a broken/legacy install root whose bin\giz.exe exists without a valid active-toolchain pointer.
+		$ActivePtr = Join-Path $Root 'active-toolchain'
+		$ExistingBin = Join-Path $Root 'bin\giz.exe'
+		if ((Test-Path $ExistingBin) -and -not (Test-Path $ActivePtr)) {
+			Remove-Item -Force $ExistingBin -ErrorAction SilentlyContinue
+			Remove-Item -Force "$ExistingBin.old" -ErrorAction SilentlyContinue
+		}
 		$PrevEAP = $ErrorActionPreference
 		$ErrorActionPreference = 'Continue'
 		try {
