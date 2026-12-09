@@ -189,7 +189,9 @@ static void roots_folder(const char *path) {
     closedir(folder);
 }
 #endif
+static const Gizlang_StreamLayer engine_layer;
 static void engines_init(void) {
+    gizlang_stream_describes(&engine_layer);
     system_roots = malloc(MOST_ROOTS_BYTES);
     if (!system_roots) return;
 #ifdef _WIN32
@@ -316,6 +318,11 @@ static void engine_release(void *state) {
 }
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
 static const char *engine_describe(int64_t code) {
+#ifndef __APPLE__
+    // No bundle was found (a slim container image): every chain fails, and the text says what to install.
+    if (code == GIZLANG_TLS_VERIFY - 20 && system_roots_length == 0)
+        return "no trusted certificate authorities on this system: install ca-certificates, or set SSL_CERT_FILE";
+#endif
     static const struct { int64_t code; const char *text; } texts[] = {
         {GIZLANG_TLS_VERIFY - 9, "certificate is not yet valid"},
         {GIZLANG_TLS_VERIFY - 10, "certificate has expired"},
