@@ -54,12 +54,8 @@ detect_target() {
 	esac
 	case "$os" in
 		Linux)
-			libc=gnu
-			# The toolchain runs anywhere, but its compiler (LLVM) needs glibc 2.27 or later: on Alpine it found no clang.
-			if ls /lib/ld-musl-* >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then
-				fail "a musl system (Alpine) is not supported: the compiler needs glibc 2.27 or later. Use a glibc system or image (debian:bookworm-slim, ubuntu)"
-			fi
-			target="$arch-unknown-linux-$libc" ;;
+			# The Linux release is static, its LLVM too: one release runs on glibc and musl (Alpine) alike.
+			target="$arch-unknown-linux-gnu" ;;
 		Darwin)
 			target="$arch-apple-darwin" ;;
 		MINGW* | MSYS* | CYGWIN* | Windows_NT)
