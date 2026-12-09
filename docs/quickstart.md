@@ -61,18 +61,19 @@ GIZ_YES=1 giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-The base installation (`@giz/core`, ~5.4 MiB download / 20 MB on disk) ships one zero-glibc static-pie executable
-(`gizlang`) that loads modular `.so` components (`@giz/compiler`, `@giz/llm`, `@giz/db`, `@giz/ide`, `@giz/game`,
-`@giz/vm`, `@giz/desk`) on demand via `giz component add` with zero runtime duplication. For example, a complete
-local LLM install (`--profile ai`) is ~10.9 MiB download / ~42 MB on disk (`core` + `hw` + `ai-core` + `llm`, with
-zero storage, web, or multimodal dependencies). See [Packages and components](guides/packages.md).
+The base installation (`@giz/core`, about 5 MiB to download) is one static executable that loads the other
+components when a command first needs one. Each download shows its size first. The first `giz run` takes the
+compiler (`@giz/compiler`, 9 MiB, 35 MB on disk) and the native build tools (`@giz/native`, 98 MiB, 442 MB on disk:
+LLVM and the libraries a program links); later programs reuse them. A local LLM server (`--profile ai`) takes about
+11 MiB more. See [Packages and components](guides/packages.md).
 
 ### Platforms
 
-On Linux x86-64, `bin/gizlang` is a zero-glibc static-pie executable (no system glibc runtime required). Windows x64
-and Intel macOS 11 or later are also published; macOS uses Apple's Command Line Tools to compile and link programs. An
-Apple Silicon release is not published yet; use the [Playground](https://gizstack.com/play) or a supported machine. A
-program built for Linux x86-64 or ARM64 is static, with the Gizlang C library in it. The
+Releases are published for Linux x86-64, macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux the
+`giz` command is a static executable, but the compiler (LLVM) and the GPU drivers need glibc 2.27 or later (Ubuntu
+18.04, Debian 10, RHEL 8 or newer): a musl system such as Alpine is not supported. macOS uses Apple's Command Line
+Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is static, with the Gizlang C library in
+it. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
