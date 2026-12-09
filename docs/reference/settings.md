@@ -43,7 +43,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LIBUV_ARCHIVE` | Local libuv source archive used instead of a download, which must match the pinned hash; by default the cache copy is fetched when missing. | build, check, run, test, live |
 | `GIZLANG_NODE_LIB` | The folder of Node's lib/ for the VM, instead of the copy in the cache. | program |
 | `GIZLANG_NOTICES` | Set to off to hide the tool's progress lines, such as waits and SDK builds; by default the lines are shown. | build, test |
-| `GIZLANG_RUNTIME_STATIC` | Set to 1 to link the runtime statically, so a program runs on a machine without the toolchain; on Linux, the default is shared. | build, test |
 | `GIZLANG_SHARED_CACHE` | Folder of units and executables that other machines built, used when their signature is trusted; unset, there is no shared store. | build, check, run, test, live |
 | `GIZLANG_SIGNING_KEY` | File with a 32-byte Ed25519 seed; the machine signs what it builds for a shared store, and deploy signs with it. | build, check, run, test, live |
 | `GIZLANG_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none. Unset: no store. A machine saves it with giz env -w. | build, check, run, test, live |

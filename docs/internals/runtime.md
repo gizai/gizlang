@@ -10,8 +10,8 @@ staticRuntime). The CLI is one too: the bootstrap links a first CLI on the syste
 its own IR so (bin/gizlang `self_link`). A release ships them for its CPU as `lib/gizlang/TARGET/libgizlang_runtime.a`,
 `libc.o`, `libc.exports` and `include/`. The C library is exported to the shared objects the program loads
 (`libc.so.6` and its kin are the program), and a library a program declares loads at its first call. On macOS a
-program an installed toolchain builds loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its
-versions folder, and a fast (-O0) source build loads the build folder's; `GIZLANG_RUNTIME_STATIC=1` links the archive.
+fast program of an installed toolchain loads the release's `lib/gizlang/TARGET/libgizlang_runtime.dylib` from its
+versions folder, and a fast (-O0) source build loads the build folder's; a program to ship (-O2) links the archive.
 `bin/gizlang` builds the archive for the bootstrap links of the compiler and the first CLI. Windows: see [Windows](#windows).
 
 The runtime owns no language semantics. The compiler checks types, effects and borrows. The
