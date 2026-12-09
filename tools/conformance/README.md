@@ -42,13 +42,13 @@ bin/gizlang tools/conformance/conformance.giz wasm run --jobs 8                 
 | `--filter TEXT` | Run the cases whose path contains TEXT (npm: package names; sql regress: any of comma-separated TEXTs, and a TEXT that names a file of `sql/` outside the schedule, such as `numeric_big`, runs that file too). `--limit N` runs the first N. |
 | `--shard I/N` | Run only the cases at positions I, I+N, … of the sorted list (test262). `test262 merge --from DIR` merges the result files of the shards (`DIR/shard-I/results/`). |
 | `--jobs N`, `--timeout S` | Cases at once (4), and the time for each case (30 s; Node suite 120 s; npm 1,500 s). |
-| `--cache DIR` | The data folder. Default `~/.cache/conformance`, on a local disk: an install writes thousands of small files, and on NFS (`~/data`) one package took minutes. |
+| `--cache DIR` | The data folder. Default the machine cache's `tools/` (`$GIZLANG_CACHE/tools`), on a local disk: an install writes thousands of small files, and on NFS (`~/data`) one package took minutes. |
 | `--compiler`, `--cli`, `--node`, `--host`, `--packages`, `--candidates`, `--report` | Paths. See the header of `conformance.giz`. |
 | `--unsafe` | npm only. Run the package code as the current user, without the sandbox. |
 
 ## Data
 
-Everything is below `~/.cache/conformance`. Git never sees it.
+Everything is below the cache folder (`--cache`). Git never sees it. Node's and CPython's checkouts there are the ones the CLI uses.
 
 | Path | Content |
 | --- | --- |

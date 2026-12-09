@@ -290,8 +290,8 @@ renamed class, or an element of a child written without `:global`.
 
 **Tailwind v4.** `app/tailwind.giz` runs the official standalone compiler (no Node) over the files of the site and writes the style sheet of only the
 classes they use. The version is pinned in the module with the SHA-256 of each platform's executable: it is fetched once into
-`$GIZLANG_CACHE/tailwind/v4.3.3/`, checked, and run from there (`GIZLANG_TAILWIND` names an executable of your own). The sheet is kept by the content of
-the files, the tokens and the version, so an unchanged site never starts the compiler.
+`$GIZLANG_CACHE/tools/tailwind-v4.3.3/`, checked, and run from there (`GIZLANG_TAILWIND` names an executable of your own). The sheet is kept
+(gizlang/kept) by the content of the files, the tokens and the version, so an unchanged site never starts the compiler.
 
 ```typescript gizlang
 import * as Web from "@giz/app";
