@@ -48,8 +48,8 @@ giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
 # Or try a small local model on any laptop or CPU
 giz serve Qwen/Qwen3.5-0.8B --port 8000
 
-# List built-in local model aliases and cached models
-giz ai models
+# List detected local GPUs, NPUs, and CPU memory
+giz llm devices
 ```
 
 Every `giz serve` instance automatically exposes on `http://127.0.0.1:8000`:
