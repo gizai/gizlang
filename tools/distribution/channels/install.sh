@@ -278,7 +278,7 @@ main() {
 		# shellcheck disable=SC2086
 		"$root/bin/@COMMAND@" component add $comp_args || fail "component installation failed for profile=$profile"
 	fi
-	next="giz init hello && cd hello && giz run main.giz"
+	next="giz init hello && cd hello && giz run main.giz (or: giz serve qwen3.5-0.8b)"
 	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
 	if [ -n "${NO_NEXT:-}" ]; then next=""; else next=" Next: $next"; fi
