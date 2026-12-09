@@ -345,7 +345,7 @@ reports them on stderr and exits with status 70. Thus each test run is also a le
 ## Windows
 
 `x86_64-pc-windows-gnu` (Windows 10 1709+ x64, UCRT) builds with llvm-mingw:
-`bin/gizlang tools/native/payload.giz build x86_64-pc-windows-gnu ARCHIVES WORK OUT` writes `libgizlang_runtime.a`,
+`bin/gizlang tools/native/payload.giz build x86_64-pc-windows-gnu WORK` makes `libgizlang_runtime.a`,
 `libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, `target.o` and the libraries from pinned
 archives, and the payload of a Windows toolchain release (the Linux one comes from the same tool).
 The DLL holds the runtime, libuv and winpthreads, and imports only Windows' own DLLs (the tool refuses

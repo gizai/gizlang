@@ -79,8 +79,8 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 
 ## A release for macOS
 
-1. Build the payload on a Mac: `bin/gizlang tools/native/payload.giz build TARGET ARCHIVES WORK OUT`. The payload holds
-   the runtime archive, so rebuild it after each runtime change. An old payload links an old runtime.
+1. Build the payload on a Mac: `bin/gizlang tools/native/payload.giz build TARGET WORK` prints its folder last. It is
+   kept by the hash of what it is made of, the runtime too, so a runtime change builds another.
 2. Build the candidate from a committed tree. It compiles with `MACOS_CLANG` and checks itself end to end.
 3. A change of the Mach-O object form changes `MACHO_PARTS`, which changes every macOS cache key.
 
