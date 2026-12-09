@@ -264,8 +264,8 @@ main() {
 
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
-	# Self-heal a broken/legacy install root whose bin/giz exists without active-toolchain.
-	if [ ! -f "$root/active-toolchain" ] && [ -e "$root/bin/giz" ] && { [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
+	# Self-heal any stale or mismatched bin/giz inside an owned Gizlang root before running the verified installer.
+	if [ -e "$root/bin/giz" ] && { [ "$root" = "${HOME}/.giz" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
 		rm -f "$root/bin/giz" 2>/dev/null || true
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
