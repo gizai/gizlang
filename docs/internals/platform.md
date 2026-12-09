@@ -1,16 +1,16 @@
 ---
 description: "Unified platform architecture, single-owner concepts, and end-to-end dataflow across the Gizlang stack."
 ---
-# GizStack Platform Architecture
+# Gizlang platform architecture
 
-Gizlang provides a vertically integrated native software stack where language semantics, data models, storage engines, network protocols, user interfaces, and AI execution share a single source of truth. Rather than stitching together external ORMs, serialization schemas, message brokers, and web frameworks, one typed declaration drives the entire lifecycle from disk layout to live browser updates and agent tool invocations.
+Gizlang provides a vertically integrated native software stack where language semantics, data models, network protocols, user interfaces and devices share a single source of truth. Rather than stitching together external ORMs, serialization schemas, message brokers, and web frameworks, one typed declaration drives the entire lifecycle from disk layout to live browser updates and agent tool invocations.
 
 ## Architectural Principles
 
 1. **Single Source of Truth (`Shape`, `Policy`, `Operation`)**: A record definition in `gizmodel` simultaneously defines SQL table schemas, binary wire codecs, form validators, access control policies, and strongly typed agent tool signatures.
 2. **One Owner, One Copy**: Every cross-cutting concept has exactly one canonical implementation module enforced by `bin/gizlang structure` against `structure/concepts`. Higher layers extend or compose the owner module rather than introducing parallel abstractions.
 3. **Zero-Copy Native Execution**: Programs compile via LLVM to native machine code (`x86-64` with runtime dispatch for `v2`/`v3`/`v4` SIMD levels, `aarch64`, `riscv64`, and freestanding bare-metal targets) linked against a deterministic C/Gizlang runtime.
-4. **End-to-End Reactivity**: Committed transactions in [GizDB](database.md) and revision updates in [GizFS](storage.md) publish directly to the change feed, streaming incremental DOM patches over [GizApp](app.md) live views without polling.
+4. **End-to-End Reactivity**: Committed changes of a typed store publish directly to the change feed, streaming incremental DOM patches over [GizApp](app.md) live views without polling.
 
 ## End-to-End Stack Dataflow
 
@@ -18,11 +18,10 @@ Gizlang provides a vertically integrated native software stack where language se
 | --- | --- | --- | --- |
 | Language & Compiler | `compiler`, `compiler-driver` | Lexing, parsing, ownership/effect checking, LLVM IR emission, and sub-100ms live incremental rebuilds | [Compiler internals](compiler.md) |
 | Runtime & OS | `runtime`, `sdk` | Generational precise heap, task scheduler, `io_uring`/libuv I/O, freestanding C library, and per-process isolation and confinement | [Runtime](runtime.md), [Memory](memory.md), [System](system.md) |
-| Hardware & Compute | `hw`, `ai` | CPU/cache topology, CUDA/Vulkan/Metal GPU kernels, tensor autograd, LLM/diffusion inference, and classical ML | [Compute internals](compute.md), [Hardware guide](../guides/hardware.md) |
-| Storage Engine | `fs` | Raft-replicated storage ranges, Reed-Solomon erasure coding, content-addressed blobs, S3 gateway, and FUSE/ublk mounts | [Storage internals](storage.md) |
-| Data & Query Engine | `model`, `db`, `db-ml` | Typed relational/document/KV/vector engine, PostgreSQL wire protocol, HNSW vector search, and in-database ML (`pgml`) | [Database internals](database.md), [SQL ML](sql-ml.md) |
+| Hardware | `hw` | CPU/cache topology, CUDA/Vulkan/Metal GPU kernels, video codecs and device telemetry | [Hardware guide](../guides/hardware.md) |
+| Data model | `model` | Typed shapes, policies, multi-dialect SQL parsing and typed data access over SQL stores | [GizApp internals](app.md) |
 | GizApp & Browser | `app`, `browser` | `.ghtml` server-rendered & live views, design system tokens, terminal and window front ends, and zero-syscall HTML/CSS layout engine | [GizApp internals](app.md), [GHTML reference](../reference/ghtml.md) |
-| Polyglot VM & Workspace | `vm`, `vm-lua`, `desk` | JS/TS/Python/Wasm/Lua virtual machines, CPython/N-API coroutine bridges, and the GizDesk agent workspace | [VM internals](vm.md), [GizDesk guide](../guides/desk.md) |
+| Polyglot VM | `vm`, `vm-lua` | JS/TS/Python/Wasm/Lua virtual machines and CPython/N-API coroutine bridges | [VM internals](vm.md) |
 
 ## Shared Platform Concepts
 

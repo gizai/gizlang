@@ -34,7 +34,7 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 | CPUs, caches, memory facts | `runtime/machine.c`, `runtime/memory.giz` | sysctl and the Mach interfaces, never `/proc`. |
 | Processes | `runtime/process.c` | No parent-death signal: a guard that launchd adopts. The descriptor bound rises to the hard bound at start. Images and symbols come from the loader. |
 | Tests in one program | `runtime/process.c` | No fork: the tests run one after another in the process, each in its own World. A forked child without exec cannot reach system services (XPC). |
-| Confinement | [SYSTEM](system.md), [agent isolation](agent-isolation.md) | A sandbox profile (`sandbox_init`); reads are not confined. |
+| Confinement | [SYSTEM](system.md), agent isolation | A sandbox profile (`sandbox_init`); reads are not confined. |
 | TLS trust | [SYSTEM](system.md) | `SecTrust` with the SSL policy, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is set. |
 | Error codes | `runtime/system.c` `gizlang_error_portable` | macOS errno values differ from Linux ones. A code is mapped once, where a native returns it. |
 | Debugger | `tools/cli/debug.giz` | `lldb-dap`, found with `xcrun`. macOS has no gdb. |

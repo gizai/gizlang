@@ -32,5 +32,5 @@ process, and each part has one description:
 - [Confinement](docs/internals/system.md#confinement): a process that runs untrusted content (a browser's renderer, an
   agent's command), kept to some files and, if asked, off the network, on Linux, macOS and Windows.
 - [Resource limits](docs/internals/system.md#resource-limits): a child's memory, CPU and processes in a cgroup v2.
-- [Agent isolation](docs/internals/agent-isolation.md): what keeps a GizDesk agent to the folders that a person gave
+- Agent isolation: what keeps a GizDesk agent to the folders that a person gave
   it, and what does not.

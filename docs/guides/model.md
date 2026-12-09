@@ -6,7 +6,7 @@ description: Declare record models, validation, relations, schema migrations and
 This guide owns the record definition: one Gizlang type gives the table, its field rules,
 form inputs, JSON values and access policy. Use [Data access](data-access.md) to open
 external databases, run typed queries, handle transactions and subscribe to changes.
-For GizDB engine SQL and its server, use [GizDB](data.md).
+For GizDB engine SQL and its server, use [GizDB](https://gizstack.com/docs/platform/data).
 
 :::status{of="dal"}
 :::

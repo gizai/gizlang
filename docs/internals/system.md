@@ -746,7 +746,7 @@ The implementation is `runtime/isolate.c`.
 
 `confined: Confinement(reads, writes, network)` confines a child that runs untrusted content but
 needs the network, such as a browser's renderer (`browser/renderer.giz`) or an agent's command
-([Agent isolation](agent-isolation.md)). It works for every program, not only a Gizlang one.
+(Agent isolation). It works for every program, not only a Gizlang one.
 
 ```giz
 let o = spawnOptions();

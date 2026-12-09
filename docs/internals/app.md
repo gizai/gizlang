@@ -23,7 +23,7 @@ of its own process: the database engine (`db`) does not depend on GizApp.
 | Topic | Owner |
 | --- | --- |
 | Languages: messages, catalogs, request language | [Localization](localization.md) |
-| Durable data: identities, transactions, query dependencies | [GizDB](database.md) |
+| Durable data: identities, transactions, query dependencies | GizDB |
 
 The current product, documentation and diagnostics use English.
 
@@ -866,7 +866,7 @@ Development and production converge on one verified generation transition:
 - Canary admission, rollback, deterministic replay and observation use that transition.
 - Keep these identities different: declaration identity, meaning hash, memory layout, stored schema identity and artifact hash.
 - Code rollback is not data restore, and not compensation of external effects.
-- GizDB ([database](database.md)) owns the durable data contracts. The web layer uses them.
+- GizDB (database) owns the durable data contracts. The web layer uses them.
 
 ### Giz Apps on GizApp
 

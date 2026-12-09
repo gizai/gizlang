@@ -1616,7 +1616,7 @@ Random tensors come from keys, not from a hidden state:
 
 GPU kernels as ordinary Gizlang over tiles (blocks of elements). The program says what one block of the output is;
 the module chooses threads, layouts, workgroup memory, barriers, bounds masks and matrix cores. Host tensors run on
-the CPU's cores, a GPU's tensors on that GPU. [COMPUTE](../internals/compute.md#tile-programs) has the design.
+the CPU's cores, a GPU's tensors on that GPU. COMPUTE has the design.
 
 ```typescript gizlang
 import * as T from "@giz/ai/tensor/core";
@@ -1696,7 +1696,7 @@ it runs:
   what they give back. `generate` returns only the new tokens.
 - Safetensors files are `gizai/tensor/core`'s (`toSafetensors`, `fromSafetensors`). The BERT encoder and
   sentence-transformers pooling are `gizai/llm/encoders` (`bert`, `encoderOf`, `Encoder.embed`). Language models
-  of any size train with `gizai/llm/learn` ([Training](../guides/training.md)).
+  of any size train with `gizai/llm/learn` ([Training](https://gizstack.com/docs/platform/training)).
 
 ### `gizai/tokenizer`
 
@@ -1706,7 +1706,7 @@ it runs:
 - `Tokenizer.encode(text, limit)` gives the ids and the type ids. A `limit` of 0 uses the truncation of the file.
   The special tokens of the template stay when the text is cut.
 - GizDB provides text chunking through `pgml.chunk` with `character`, `recursive_character`, `python`, `markdown` or
-  `latex` splitters (defaults: size 4000, overlap 200). See [SQL ML](../internals/sql-ml.md).
+  `latex` splitters (defaults: size 4000, overlap 200). See SQL ML.
 
 ### `gizlang/terminal`
 

@@ -172,9 +172,7 @@ After the first program, choose the shortest path to a useful result.
 | Learn the language | [Language guide](guides/language.md) | Write typed native programs |
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [GizApp guide](guides/app.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
-| Query or operate data | [GizDB guide](guides/data.md) | Store and query application data |
-| Run language models | [Language models](guides/llm.md) | Chat, serve, convert and tune LLMs |
-| Run tensors and media models | [Compute guide](guides/compute.md) | Tensors, kernels, images and video |
-| Build an agent | [Agent guide](guides/agent.md) and [GizDesk lab](labs/gizdesk.md) | Connect models, tools and knowledge |
+| Use GPUs and devices | [Hardware guide](guides/hardware.md) | Kernels, tensors and devices from Gizlang |
+| Run language models | [GizInfer](https://gizstack.com/inference) | Serve and chat with models on your GPU |
 | Deploy an app | [Deploy to GizStack](https://gizstack.com/docs/platform/deploy) | Put an app at its own address |
 

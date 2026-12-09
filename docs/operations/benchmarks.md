@@ -131,7 +131,7 @@ process, in memory and on disk. Polars and DuckDB do the same work in Python (`b
 
 ### Image classifier
 
-The four sizes of the image safety classifier ([Compute](../guides/compute.md)) on `gizai/onnx/network`.
+The four sizes of the image safety classifier ([Compute](https://gizstack.com/docs/platform/compute)) on `gizai/onnx/network`.
 
 Measured on 8 CPUs of a busy Ryzen AI Max+ 395 (2026-11-12, a release build, the best of 12 runs, the picture
 resized before): the probabilities of the four sizes are the reference runtime's (ONNX Runtime) within 0.000001 on
@@ -165,7 +165,7 @@ negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µ
 
 The Gizlang agent harness (`gizai/agent`) against Codex CLI, on the same model, the same 89 tasks of
 Terminal-Bench 2.1, and the same containers and time limits. Cost is the counted tokens at the model's list price.
-See [Agents](../guides/agent.md).
+See [Agents](https://gizstack.com/docs/platform/agent).
 
 :::bench{suite="agent/terminal"}
 :::

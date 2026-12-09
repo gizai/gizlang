@@ -20,5 +20,5 @@ import * as Query from "@giz/model/query";
 ## Documentation
 
 - Guides: [Model your data](../docs/guides/model.md), [Data access](../docs/guides/data-access.md)
-- Reference: [SQL reference](../docs/reference/sql.md)
+- Reference: [SQL reference](https://gizstack.com/docs/platform/gizdb-sql)
 - Platform concepts: [GizStack platform](../docs/internals/platform.md), [Repository structure](../docs/internals/repository.md)

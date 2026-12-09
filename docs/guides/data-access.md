@@ -7,7 +7,7 @@ description: Read and write typed records on GizDB, PostgreSQL, SQLite and ODBC 
 :::
 
 This guide owns **data access**. [Model your data](model.md) defines records, validation and policies.
-[Use GizDB](data.md) covers the native engine, its SQL, indexes, search and protocols.
+[Use GizDB](https://gizstack.com/docs/platform/data) covers the native engine, its SQL, indexes, search and protocols.
 
 Data access has two values and nothing else to learn:
 
@@ -299,7 +299,7 @@ them: read each, or copy one into the other.
 
 `db.install` adds tables, indexes and missing columns, and renames a column that the type marks `@was`.
 A staged change with a backfill is in [Change the model](model.md#change-the-model). Backups, roles, TLS and
-quotas of a GizDB server are in the [server guide](gizdb-server.md).
+quotas of a GizDB server are in the [server guide](https://gizstack.com/docs/platform/gizdb-server).
 
 ## Troubleshooting
 
