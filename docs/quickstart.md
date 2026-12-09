@@ -60,11 +60,11 @@ GIZ_YES=1 giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
 
 To run one command without an install: `npx @gizai/cli run main.giz`.
 
-The base installation (`@giz/core`, about 5 MiB to download) is one static executable that loads the other
-components when a command first needs one. Each download shows its size first. The first `giz run` takes the
-compiler (`@giz/compiler`, 9 MiB, 35 MB on disk) and the native build tools (`@giz/native`, 98 MiB, 442 MB on disk:
-LLVM and the libraries a program links); later programs reuse them. A local LLM server (`--profile ai`) takes about
-11 MiB more. See [Packages and components](guides/packages.md).
+The base installation (`@giz/core`) is one static executable that loads the other components when a command first
+needs one; each download shows its size before it starts. The first `giz run` takes the compiler (`@giz/compiler`)
+and the native build tools (`@giz/native`: LLVM and the libraries a program links), the largest part; later programs
+reuse them. `giz component list` shows each component's download and disk size for this release. See
+[Packages and components](guides/packages.md).
 
 ### Platforms
 
