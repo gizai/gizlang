@@ -478,14 +478,12 @@ test('Gizlang commands and gizdb run the installed toolchain; an unknown command
   // No toolchain: a command that is no one's fails at once, without the install script.
   await assert.rejects(exec(process.execPath, [cli, 'balance', '--help'], { env }), (error) => error.code === 1 && /Unknown command "balance"/.test(error.stderr))
   await mkdir(path.join(home, '.giz', 'bin'), { recursive: true })
-  for (const program of ['gizlang', 'gizdb']) {
-    await writeFile(path.join(home, '.giz', 'bin', program), `#!/bin/sh\necho ${program} "$@"\nexit 3\n`)
-    await chmod(path.join(home, '.giz', 'bin', program), 0o755)
-  }
-  await assert.rejects(exec(process.execPath, [cli, 'run', 'main.giz', '--json'], { env }), (error) => error.code === 3 && error.stdout === 'gizlang run main.giz --json\n')
-  await assert.rejects(exec(process.execPath, [cli, 'help', 'deploy'], { env }), (error) => error.code === 3 && error.stdout === 'gizlang help deploy\n')
+  await writeFile(path.join(home, '.giz', 'bin', 'giz'), '#!/bin/sh\necho giz "$@"\nexit 3\n')
+  await chmod(path.join(home, '.giz', 'bin', 'giz'), 0o755)
+  await assert.rejects(exec(process.execPath, [cli, 'run', 'main.giz', '--json'], { env }), (error) => error.code === 3 && error.stdout === 'giz run main.giz --json\n')
+  await assert.rejects(exec(process.execPath, [cli, 'help', 'deploy'], { env }), (error) => error.code === 3 && error.stdout === 'giz help deploy\n')
   const gizdb = fileURLToPath(new URL('../../../tools/cli/npm/cli/gizdb.mjs', import.meta.url))
-  await assert.rejects(exec(process.execPath, [gizdb, 'serve', '--port', '5432'], { env }), (error) => error.code === 3 && error.stdout === 'gizdb serve --port 5432\n')
+  await assert.rejects(exec(process.execPath, [gizdb, 'serve', '--port', '5432'], { env }), (error) => error.code === 3 && error.stdout === 'giz db serve --port 5432\n')
   // giz.ai's own commands stay here.
   const { stdout } = await exec(process.execPath, [cli, 'credits', '--help'], { env })
   assert.match(stdout, /^Usage\n  giz credits/)
