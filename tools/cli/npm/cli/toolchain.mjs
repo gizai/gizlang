@@ -59,7 +59,16 @@ export function bundledProgram(program) {
   if (!pkg) return undefined
   try {
     const pkgJson = require.resolve(`${pkg}/package.json`)
-    const bin = path.join(path.dirname(pkgJson), 'bin', program + (windows ? '.exe' : ''))
+    const binDir = path.join(path.dirname(pkgJson), 'bin')
+    const ext = windows ? '.exe' : ''
+    if (program === 'gizlang' || program === 'giz') {
+      const primary = path.join(binDir, 'giz' + ext)
+      if (existsSync(primary)) return primary
+      const legacy = path.join(binDir, 'gizlang' + ext)
+      if (existsSync(legacy)) return legacy
+      return undefined
+    }
+    const bin = path.join(binDir, program + ext)
     if (existsSync(bin)) return bin
   } catch {
     return undefined
