@@ -179,7 +179,7 @@ The command table in `tools/cli/commands.giz` is the one source of the commands.
 the name, aliases, flags, operands, summary, examples, exit codes, the JSON output schema and the
 access (public, private or internal). These all come from it:
 
-- Dispatch. `gizlang` runs only a command in the table. An unknown command exits with status 2.
+- Dispatch. `giz` runs only a command in the table. An unknown command exits with status 2.
 - `giz help` lists every command by group (the repository's own only in a source checkout). `giz help COMMAND` and
   `giz COMMAND --help` show one command.
 - `giz completion bash`.
