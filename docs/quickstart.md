@@ -145,9 +145,7 @@ giz build main.giz -o hello
 ./hello
 ```
 
-The result is a native executable. On Linux it needs no runtime install. On macOS it loads the installed toolchain's
-runtime library. To copy a macOS executable to a machine without the toolchain, build with
-`GIZLANG_RUNTIME_STATIC=1 giz build main.giz -o hello`.
+The result is a native executable that holds the runtime: copy it to a machine without the toolchain and it runs.
 
 ## Keep the toolchain current
 

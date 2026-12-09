@@ -29,7 +29,7 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 | Frameworks | `tools/cli/build.giz` `MACOS_FRAMEWORKS` (and `bin/gizlang` `darwin_inputs` for the bootstrap) | Security and CoreFoundation. |
 | The compiler of a Mac build | `tools/distribution/native.giz` `MACOS_CLANG` | Apple clang of the Command Line Tools. A macOS toolchain ships no LLVM and no SDK. |
 | Targets | `tools/distribution/targets.giz` `apple` | The clang triple and the minimum version (11.0). |
-| The runtime library | [RUNTIME](runtime.md#files) | A program loads `libgizlang_runtime.dylib`; `GIZLANG_RUNTIME_STATIC=1` links the archive. |
+| The runtime library | [RUNTIME](runtime.md#files) | A fast program loads `libgizlang_runtime.dylib`; a program to ship (-O2, `giz build`) links the archive. |
 | Memory and code memory | `runtime/memory.giz` | No `MAP_FIXED_NOREPLACE` (a hint, then a check). Code memory is a `mach_vm_remap` alias: a shared mapping cannot be executed. `MADV_DONTNEED` frees nothing, so `nativeDiscard` maps over the pages. |
 | CPUs, caches, memory facts | `runtime/machine.c`, `runtime/memory.giz` | sysctl and the Mach interfaces, never `/proc`. |
 | Processes | `runtime/process.c` | No parent-death signal: a guard that launchd adopts. The descriptor bound rises to the hard bound at start. Images and symbols come from the loader. |
@@ -53,8 +53,8 @@ only a Mac shows. Each fact below has one owner in the code; this page names the
 
 - A program links with Apple clang and `ld64`. There is no `ld.lld` on a Mac, so a static Linux link
   (`x86_64-unknown-linux-none`, `Harness.staticBuild`) does not work there.
-- A fast (-O0) program loads the build folder's runtime dylib. A copy that must run without the toolchain is built
-  with `GIZLANG_RUNTIME_STATIC=1`.
+- A fast (-O0) program loads the build folder's runtime dylib. A program to ship (-O2) links the archive and runs
+  without the toolchain.
 - A shared object (a unit library, a live swap, a kernel) leaves the runtime's symbols to the program that loads it:
   link it with `loaderSymbols(linkOS(env))`, never with a flag list of your own.
 - Apple clang has no Wasm backend, so `--wasm` fails on a Mac.

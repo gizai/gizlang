@@ -401,9 +401,8 @@ this file when you distribute the program. Each notice gives the component,
 its source or system package version, its SPDX identifier and its full license
 text. The link inputs select the components. A library outside those inputs is
 not listed.
-The runtime includes libuv. A Linux program is static, so its driver adds no system input. On macOS the program
-loads the runtime from the toolchain's versions folder (`libgizlang_runtime.dylib`), so a copy that runs on a machine
-without the toolchain is built with `GIZLANG_RUNTIME_STATIC=1`, and the native driver adds system inputs.
+The runtime includes libuv. A built program links the runtime, so it runs on a machine without the toolchain. A Linux
+program is static, so its driver adds no system input; on macOS the native driver adds system inputs.
 The Wasm runtime has no third-party link inputs, so its notice file is empty.
 
 To print the native notices without building an executable, run:
