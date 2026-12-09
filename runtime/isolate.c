@@ -578,7 +578,15 @@ void gizlang_confine_if_asked(void) {
     const char *network = getenv("GIZLANG_CONFINE_NETWORK");
     int offline = network && strcmp(network, "0") == 0;
 #if defined(__linux__)
-    if (landlock(reads, writes) >= 0 && filter(0, offline) == 0) {
+    int confined = landlock(reads, writes);
+    if (confined == 1) {
+        const char *strict = getenv("GIZLANG_CONFINE_STRICT");
+        if (strict && strcmp(strict, "1") == 0) {
+            errno = ENOSYS;
+            confined = -1;
+        }
+    }
+    if (confined >= 0 && filter(0, offline) == 0) {
         unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
         return;
     }

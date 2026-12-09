@@ -50,6 +50,8 @@ static int name_matches(const char *pattern,const char *name){
     if(pattern[0]=='*'&&pattern[1]=='.'){
         size_t tail=strlen(pattern+1);
         if(length<=tail)return 0;
+        /* RFC 6125: wildcard matches a single DNS label only. */
+        if(memchr(name,'.',length-tail)!=NULL)return 0;
         name+=length-tail;pattern++;
     }
     for(;*pattern&&*name;pattern++,name++)if(fold((unsigned char)*pattern)!=fold((unsigned char)*name))return 0;
@@ -134,7 +136,7 @@ static EngineEntry engine_entry(EngineEntry _Atomic *slot, const char *name) {
 /* A handshake ends within HANDSHAKE_MS whatever each wait's timeout: a peer that sends a byte at a time holds no
  * engine longer. */
 enum { CHUNK = 16384, ENGINE_OPEN = 1, ENGINE_ENDED = 2, ENGINE_NAMED = 3, MOST_ROOTS_BYTES = 4 << 20, MOST_PEM_BYTES = 65536,
-       MOST_AUTHORITY_BYTES = 65536, HANDSHAKE_MS = 30000, UNTRUSTED = 27 };
+       MOST_AUTHORITY_BYTES = 65536, MOST_PLAIN_BYTES = 16 << 20, HANDSHAKE_MS = 30000, UNTRUSTED = 27 };
 typedef struct Engine {
     int64_t id;
     int64_t world;                        /* the mark of the World whose table holds the engine (gizlang_tls_mark) */
@@ -237,9 +239,22 @@ static int64_t engine_feed(int32_t *status, Gizlang_Context *context, Engine *en
     int64_t error = engine_flush(status, context, engine, handle);
     if (*status) return 0;
     for (;;) {
-        if (engine->start > 0 && engine->start == engine->end) engine->start = engine->end = 0;
+        if (engine->start > 0) {
+            if (engine->start == engine->end) {
+                engine->start = engine->end = 0;
+            } else if (engine->capacity - engine->end < CHUNK) {
+                memmove(engine->plain, engine->plain + engine->start, (size_t)(engine->end - engine->start));
+                engine->end -= engine->start;
+                engine->start = 0;
+            }
+        }
         if (engine->capacity - engine->end < CHUNK) {
+            if (engine->end + CHUNK > MOST_PLAIN_BYTES) {
+                engine->ended = GIZLANG_TLS_PROTOCOL - 22;
+                return engine->ended;
+            }
             int64_t capacity = engine->capacity ? engine->capacity * 2 : 2 * CHUNK;
+            if (capacity > MOST_PLAIN_BYTES) capacity = MOST_PLAIN_BYTES;
             uint8_t *grown = realloc(engine->plain, (size_t)capacity);
             if (!grown) { *status = GIZLANG_FAULT_MEMORY; return 0; }
             engine->plain = grown; engine->capacity = capacity;
