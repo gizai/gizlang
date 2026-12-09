@@ -282,10 +282,15 @@ main() {
 		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
-	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
+	kb=$(du -sk "$root" 2>/dev/null | cut -f 1)
+	if [ "${kb:-0}" -ge 1024 ]; then
+		size_text="$(( (kb + 512) / 1024 )) MB"
+	else
+		size_text="${kb:-0} KB"
+	fi
 	check="✓"
 	if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then check=$(printf '\033[32m✓\033[0m'); fi
-	say "$check $name $version installed ($(( (${kb:-0} + 512) / 1024 )) MB in $shown)"
+	say "$check $name $version installed ($size_text in $shown)"
 	# PATH text only when a profile changed: under --no-modify-path (the npm package) the command is already found.
 	if [ -n "$changed" ]; then
 		say "  Added $shown/bin to PATH in: $changed (run: source $(shorten_home "$rc"))"
