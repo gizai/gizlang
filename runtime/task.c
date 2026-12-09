@@ -514,6 +514,17 @@ static void switch_to(Gizlang_Scheduler *scheduler, Gizlang_Task *next) {
  * that listens: its clients wait then. A tool (the CLI computing beside a child's pipe) delays no one, and a line there
  * was noise in every run. */
 #define HELD_REPORT_MS 100
+#define HELD_COOLDOWN_MS 10000
+static int64_t held_limit_ms(void) {
+    static _Atomic int64_t cached = -1;
+    int64_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("GIZLANG_HELD_MS");
+    v = (env && env[0]) ? strtoll(env, NULL, 10) : HELD_REPORT_MS;
+    if (v < 0) v = 0;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v;
+}
 static _Atomic int64_t listening;
 void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
 /* Where a task's code is: its closure's site, or main for the process's root. */
@@ -639,8 +650,10 @@ static void held_notice(const char *has, int64_t id, const char *site, int64_t m
         (long long)ms, detail);
 }
 static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) {
+    int64_t limit = held_limit_ms();
+    if (limit <= 0) return;
     int64_t at = atomic_load_explicit(&scheduler->slice_at, memory_order_relaxed);
-    if (at > now || now - at < HELD_REPORT_MS || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
+    if (at > now || now - at < limit || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) return;
     /* A root with no live task (a Task.thread worker blocking on its disk) holds a thread no other task can use. */
     if (self == &scheduler->root && atomic_load_explicit(&scheduler->alive, memory_order_relaxed) == 0) return;
     /* A task that ended left the live ones; its joiners are counted as joining until they run. */
@@ -654,7 +667,12 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     if (waited >= 0) { off = (waited - scheduler->cpu_waited) / 1000000; scheduler->cpu_waited = waited; }
     if (off < 0) off = 0;
     if (off > now - at) off = now - at;
-    if (now - at - off < HELD_REPORT_MS) return;
+    if (now - at - off < limit) return;
+    /* Rate-limit repeated notices per thread (10 s cooldown) so bursty compute never floods stderr with identical lines. */
+    static GIZLANG_TLS int64_t last_notice_ms = 0;
+    static GIZLANG_TLS int64_t suppressed = 0;
+    if (last_notice_ms > 0 && now - last_notice_ms < HELD_COOLDOWN_MS) { suppressed++; return; }
+    int64_t skipped = suppressed; suppressed = 0; last_notice_ms = now;
     /* What the slice was: computing, or blocked in the kernel (a file, a lock, memory). The CPU time is since the
      * first slice of the millisecond this one began in. */
     int64_t ran = (cpu_used_ns() - scheduler->cpu_ns) / 1000000;
@@ -663,9 +681,14 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     pthread_mutex_lock(&watch_lock);
     if (scheduler->blocked_at == at) snprintf(seen, sizeof seen, ": %s", scheduler->blocked);
     pthread_mutex_unlock(&watch_lock);
-    char detail[320];
-    snprintf(detail, sizeof detail, " (%lld ms computing, %lld ms blocked in the kernel%s)",
-             (long long)ran, (long long)(now - at - off - ran), seen);
+    char detail[360];
+    if (skipped > 0) {
+        snprintf(detail, sizeof detail, " (%lld ms computing, %lld ms blocked in the kernel%s; +%lld similar suppressed)",
+                 (long long)ran, (long long)(now - at - off - ran), seen, (long long)skipped);
+    } else {
+        snprintf(detail, sizeof detail, " (%lld ms computing, %lld ms blocked in the kernel%s)",
+                 (long long)ran, (long long)(now - at - off - ran), seen);
+    }
     held_notice("", (long long)self->id, site_of(self), now - at - off, detail);
 }
 static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_t now) {

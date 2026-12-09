@@ -293,7 +293,26 @@ const host = {
     scrollTo(0, 0);
     for (const e of D.querySelectorAll("[data-scroll-reset], main")) if (e.scrollTop) e.scrollTop = 0;
   },
-  copy: (n, done) => navigator.clipboard.writeText(at(n).innerText).then(() => done(), () => 0),
+  copy: (n, done) => {
+    const text = at(n).innerText;
+    const fallback = () => {
+      const ta = D.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
+      D.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = D.execCommand("copy"); } catch {}
+      D.body.removeChild(ta);
+      if (ok) done();
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(() => done(), fallback);
+    } else {
+      fallback();
+    }
+  },
   confirm: (q) => confirm(q),
   sheets: (hrefs) => {
     const old = [...D.querySelectorAll("link[rel=stylesheet]:not([data-element])")];

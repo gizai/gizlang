@@ -2331,8 +2331,16 @@ Object.assign(GizGrid.prototype, {
     e?.preventDefault();
     this.matrix(withHead).then(({ rows, head }) => {
       const text = toTSV(head ? [head, ...rows] : rows);
-      const item = typeof ClipboardItem !== "undefined" ? new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }), "text/html": new Blob([toHTML(rows, head)], { type: "text/html" }) }) : null;
-      return item ? navigator.clipboard.write([item]) : navigator.clipboard.writeText(text);
+      if (navigator.clipboard && window.isSecureContext) {
+        const item = typeof ClipboardItem !== "undefined" ? new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }), "text/html": new Blob([toHTML(rows, head)], { type: "text/html" }) }) : null;
+        return item ? navigator.clipboard.write([item]) : navigator.clipboard.writeText(text);
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand("copy"); } catch {}
+      document.body.removeChild(ta);
+      if (!ok) throw new Error("Copy blocked by browser.");
     }).then(() => this.announce("Copied"), (err) => this.fail(err));
   },
   paste(e) {
@@ -2348,7 +2356,18 @@ Object.assign(GizGrid.prototype, {
     await this.model.rangeRows(q.r0, q.r1 - q.r0 + 1);
     const out = [];
     for (let r = q.r0; r <= q.r1; r++) out.push(Object.fromEntries(cols.map((c, j) => [c.name, this.model.cell(r, q.c0 + j).v ?? null])));
-    try { await navigator.clipboard.writeText(JSON.stringify(out, null, 2)); this.announce(`${out.length} ${out.length === 1 ? "row" : "rows"} copied as JSON`); } catch (e) { this.fail(e); }
+    const json = JSON.stringify(out, null, 2);
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(json); }
+      else {
+        const ta = document.createElement("textarea");
+        ta.value = json; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
+        document.body.appendChild(ta); ta.select();
+        const ok = document.execCommand("copy"); document.body.removeChild(ta);
+        if (!ok) throw new Error("Copy blocked by browser.");
+      }
+      this.announce(`${out.length} ${out.length === 1 ? "row" : "rows"} copied as JSON`);
+    } catch (e) { this.fail(e); }
   },
   async pasteText(text) {
     const objects = jsonRows(text);
@@ -2667,7 +2686,7 @@ Object.assign(GizGrid.prototype, {
       ["Copy", () => this.copy(null), { key: "Ctrl+C" }],
       ["Copy with headers", () => this.copy(null, true)],
       ["Copy as JSON", () => this.copyJSON()],
-      ["Paste", () => navigator.clipboard.readText().then((t) => this.pasteText(t), (err) => this.fail(err)), { key: "Ctrl+V", disabled: !edit }],
+      ["Paste", () => (navigator.clipboard?.readText && window.isSecureContext ? navigator.clipboard.readText() : Promise.reject(new Error("Clipboard paste requires HTTPS or localhost."))).then((t) => this.pasteText(t), (err) => this.fail(err)), { key: "Ctrl+V", disabled: !edit }],
       ["Clear", () => this.clear(), { key: "Del", disabled: !edit }],
       ["Undo", () => this.undo(), { key: "Ctrl+Z", disabled: !this.history.done.length }],
       ["Redo", () => this.redo(), { key: "Ctrl+Shift+Z", disabled: !this.history.undone.length }],
