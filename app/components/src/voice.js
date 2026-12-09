@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-import { getUserMedia } from "./webcap.js";
 // <giz-voice>: talk with an agent. The server writes in the element the sentences of the
 // spoken answers as <li data-url> (GizDesk Speech rows), a file input bound to the page's recording state, a
 // button[data-talk] holding the agent's orb (.ui-orb) and a [data-state] line for the screen reader. Pressed, the
@@ -151,7 +150,9 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
   async microphone() {
     this.opening = true;
     try {
-      const s = await getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      // A page on plain HTTP (not localhost) has no mediaDevices. This file is served alone, with no imports (webcap.js).
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("Microphone access requires HTTPS or localhost.");
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
       if (!this.isConnected) { for (const t of s.getTracks()) t.stop(); return false; }
       this.stream = s;
       return true;

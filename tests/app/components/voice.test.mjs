@@ -3,9 +3,17 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { listening, level, frame, arrived, next, shown, isVideo, pcm16, samples16, opening, scheduled, START_MS, PAUSE_MS } from "../../../app/components/src/voice.js";
 
 const speak = (st, from, ms, rms = 0.2) => { let did = []; for (let t = from; t <= from + ms; t += 20) { const d = frame(st, rms, t); if (d) did.push(d); } return did; };
+
+// A page serves voice.js alone at an address of its hash (Web.enhancement): an import of it resolves to no file there,
+// and the element is never defined (the Desk composer lost its talk button, 2026-12-09).
+test("the element's file imports nothing", () => {
+  const source = readFileSync(new URL("../../../app/components/src/voice.js", import.meta.url), "utf8");
+  assert.equal(/^\s*import\s/m.test(source), false);
+});
 
 test("a voice is recorded from when it lasts and sent after a pause", () => {
   const st = listening();
