@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 
-// The Gizlang toolchain (gizlang: init, run, build, test, deploy, … and gizdb) is a native program per OS. This
+// The Gizlang toolchain (giz: serve, llm, init, run, build, test, deploy, …) is a native program per OS. This
 // package carries none of it: the first command that needs it installs it by gizstack.com's own install script for
 // this OS after verifying its checksum (and Ed25519 signature when trusted keys are configured). Later runs execute
 // the installed program at once.
@@ -67,7 +67,7 @@ export function bundledProgram(program) {
   return undefined
 }
 
-/** The file of PROGRAM (gizlang or gizdb): for gizlang, GIZ_TOOLCHAIN when it is set, else the toolchain of the
+/** The file of PROGRAM (gizlang): GIZ_TOOLCHAIN when it is set, else the toolchain of the
  * checkout around the current folder (checkoutToolchain), else a bundled optionalDependencies native binary,
  * else the installed one in ~/.giz/bin. */
 function programFile(program, env = process.env) {
@@ -79,7 +79,7 @@ function programFile(program, env = process.env) {
   return installedProgram(program, env)
 }
 
-/** The file of PROGRAM (gizlang or gizdb) in the installed toolchain. */
+/** The file of PROGRAM in the installed toolchain. */
 export function installedProgram(program, env = process.env) {
   const ext = windows ? '.exe' : ''
   const binDir = path.join(toolchainRoot(env), 'bin')
@@ -183,7 +183,7 @@ async function install(root) {
   return ok
 }
 
-/** Runs PROGRAM (gizlang or gizdb) of the toolchain with ARGS, installing the toolchain first when it is missing.
+/** Runs PROGRAM of the toolchain with ARGS, installing the toolchain first when it is missing.
  * GIZ_COMMAND=giz: the toolchain's help and messages name `giz`, the command the person typed. */
 export async function runToolchain(program, args) {
   let file = programFile(program)

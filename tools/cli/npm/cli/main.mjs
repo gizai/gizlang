@@ -1139,7 +1139,7 @@ http uses the client's own OAuth login. Install the chosen client first.`
   giz auth login [--device]
   giz auth status
   giz auth logout`
-  return `Giz CLI — AI models, Drive, and Computer from any terminal
+  return `Giz CLI — Local AI inference, Gizlang toolchain, and Giz Cloud
 
 Local AI (binary-only runtime, zero login, zero telemetry — auto-downloaded & SHA-256 verified on first use)
   giz serve MODEL [--port 8000]          Serve a local model (OpenAI, Anthropic, MCP APIs)
@@ -1152,7 +1152,7 @@ ${GIZ_LINES.map((line) => `  ${line}`).join('\n')}
 
 Use giz COMMAND --help for parameters and examples.
 
-Gizlang (giz COMMAND; the toolchain is installed on first use, with its size shown; gizdb runs the database server)
+Gizlang (giz COMMAND; the toolchain is installed on first use, with its size shown)
 ${gizlangCommands()}
   Docs: https://gizstack.com/docs
 
