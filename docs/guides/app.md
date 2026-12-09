@@ -19,7 +19,8 @@ you walk through a model, its pages, an Action, sign-in and grants, and the test
 ## What GizApp is
 
 GizApp is the `gizapp` library shipped with the toolchain, so a project needs no other
-installation. Import the web library as `gizapp`, the data library as `gizdb` (`@giz/db`) and standard modules as `gizlang/NAME`:
+installation. Import the web library as `gizapp` and standard modules as `gizlang/NAME`; the GizDB data library (`@giz/db`,
+a separately installed component: `giz component add db`) is `gizdb`:
 
 | Module | Use it for |
 | --- | --- |

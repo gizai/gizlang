@@ -88,7 +88,7 @@ cd hello
 | `main.test.giz` | Its test |
 | `giz.json` | The package manifest, entry file, and toolchain version |
 
-`giz init my-desk --template desk` creates a standalone GizDesk AI agent workspace instead, `--template todo` a live web app and `--template visits` an API over SQL.
+`giz init my-app --template todo` creates a live web app instead, and `--template visits` an API over SQL.
 
 ## 3. Run it
 
