@@ -264,10 +264,9 @@ main() {
 
 	changed=""
 	if [ "$path_changes" = 1 ]; then modify_path; fi
-	"$root/bin/@COMMAND@" --version >/dev/null || fail "$root/bin/@COMMAND@ does not run on this computer"
-	if [ "@COMMAND@" != "giz" ]; then
-		ln -sf "@COMMAND@" "$root/bin/giz" 2>/dev/null || true
-	fi
+	"$root/bin/giz" --version >/dev/null || fail "$root/bin/giz does not run on this computer"
+	# Remove legacy duplicate gizlang binary/symlink from older installs so bin/ contains only giz.
+	if [ -e "$root/bin/gizlang" ] || [ -L "$root/bin/gizlang" ]; then rm -f "$root/bin/gizlang" 2>/dev/null || true; fi
 	printf 'gizlang %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
 	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then
 		comp_args=""
@@ -276,7 +275,7 @@ main() {
 		# Explicitly requesting --profile ai|dev|full or --with on the install script is explicit consent (piped stdin has no TTY).
 		comp_args="$comp_args --yes"
 		# shellcheck disable=SC2086
-		"$root/bin/@COMMAND@" component add $comp_args || fail "component installation failed for profile=$profile"
+		"$root/bin/giz" component add $comp_args || fail "component installation failed for profile=$profile"
 	fi
 	next="giz init hello && cd hello && giz run main.giz (or: giz serve qwen3.5-0.8b)"
 	shown=$(shorten_home "$root")

@@ -23,9 +23,9 @@ function settings() {
 function giz(): string {
   const set = settings().get<string>("path", "");
   if (set !== "" && set !== "gizlang") return set;
-  const program = process.platform === "win32" ? "giz.exe" : "gizlang";
+  const program = process.platform === "win32" ? "giz.exe" : "giz";
   const native = path.join(process.env.GIZ_INSTALL || path.join(os.homedir(), ".giz"), "bin", program);
-  return fs.existsSync(native) ? native : (process.platform === "win32" ? "giz" : "gizlang");
+  return fs.existsSync(native) ? native : "giz";
 }
 
 /** Starts giz lsp, after it stops the one that runs: the one path of the first start, the restart command and a
