@@ -472,7 +472,7 @@ test('help for a command that does not exist fails instead of printing the overv
   assert.match(stdout, /giz drive/)
 })
 
-test('Gizlang commands and gizdb run the installed toolchain; an unknown command installs nothing', { skip: process.platform === 'win32' }, async () => {
+test('Gizlang commands run the installed toolchain; an unknown command installs nothing', { skip: process.platform === 'win32' }, async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'giz-cli-toolchain-'))
   const env = { ...process.env, HOME: home, GIZ_INSTALL: path.join(home, '.giz') }
   // No toolchain: a command that is no one's fails at once, without the install script.
@@ -482,8 +482,7 @@ test('Gizlang commands and gizdb run the installed toolchain; an unknown command
   await chmod(path.join(home, '.giz', 'bin', 'giz'), 0o755)
   await assert.rejects(exec(process.execPath, [cli, 'run', 'main.giz', '--json'], { env }), (error) => error.code === 3 && error.stdout === 'giz run main.giz --json\n')
   await assert.rejects(exec(process.execPath, [cli, 'help', 'deploy'], { env }), (error) => error.code === 3 && error.stdout === 'giz help deploy\n')
-  const gizdb = fileURLToPath(new URL('../../../tools/cli/npm/cli/gizdb.mjs', import.meta.url))
-  await assert.rejects(exec(process.execPath, [gizdb, 'serve', '--port', '5432'], { env }), (error) => error.code === 3 && error.stdout === 'giz db serve --port 5432\n')
+  await assert.rejects(exec(process.execPath, [cli, 'db', 'serve', '--port', '5432'], { env }), (error) => error.code === 3 && error.stdout === 'giz db serve --port 5432\n')
   // giz.ai's own commands stay here.
   const { stdout } = await exec(process.execPath, [cli, 'credits', '--help'], { env })
   assert.match(stdout, /^Usage\n  giz credits/)
