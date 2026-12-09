@@ -1794,14 +1794,18 @@ int64_t gizlang_system_ready_wait(int32_t *status, Gizlang_Context *context, int
     }
 }
 
-static _Atomic(const Gizlang_StreamLayer *) described;  /* the last layer installed, for describe */
+static _Atomic(const Gizlang_StreamLayer *) described;  /* the layer that describes its codes (gizlang_stream_describes) */
 int64_t gizlang_stream_layer(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer, void *state) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream) return 0;
     if (stream->layer) return UV_EINVAL;
     stream->layer = layer; stream->layer_state = state;
-    atomic_store_explicit(&described, layer, memory_order_release);
     return 0;
+}
+/* LAYER describes its codes from now on: before its first stream, as a handshake fails before the layer is installed
+ * (no trusted roots read "unknown error"). */
+void gizlang_stream_describes(const Gizlang_StreamLayer *layer) {
+    atomic_store_explicit(&described, layer, memory_order_release);
 }
 void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);

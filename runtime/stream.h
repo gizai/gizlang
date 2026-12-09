@@ -29,6 +29,8 @@ typedef struct {
 int64_t gizlang_stream_layer(int32_t *status, int64_t handle, const Gizlang_StreamLayer *, void *state);
 /* The state of LAYER on a TCP stream, or NULL when the stream has another layer or none. */
 void *gizlang_stream_layer_state(int32_t *status, int64_t handle, const Gizlang_StreamLayer *layer);
+/* LAYER gives the text of its codes (gizlang_system_layer_describe), from its module's start. */
+void gizlang_stream_describes(const Gizlang_StreamLayer *layer);
 int64_t gizlang_stream_receive(int32_t *status, Gizlang_Context *, int64_t handle, void *into, int64_t limit);
 int64_t gizlang_stream_transmit(int32_t *status, Gizlang_Context *, int64_t handle, const void *data, int64_t length);
 /* A deadline on the monotonic clock (gizlang_clock_ms) that no read or write of a TCP stream passes; 0 removes it. */
