@@ -270,14 +270,16 @@ main() {
 	# Remove legacy duplicate gizlang binary/symlink from older installs so bin/ contains only giz.
 	if [ -e "$root/bin/gizlang" ] || [ -L "$root/bin/gizlang" ]; then rm -f "$root/bin/gizlang" 2>/dev/null || true; fi
 	printf 'gizlang %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
+	if [ -n "$with_components" ]; then
+		case "$with_components" in *[!a-z0-9,_-]*) fail "invalid --with component list: $with_components" ;; esac
+	fi
 	if [ "$profile" != "minimal" ] || [ -n "$with_components" ]; then
-		comp_args=""
-		if [ "$profile" != "minimal" ]; then comp_args="--profile $profile"; fi
-		if [ -n "$with_components" ]; then comp_args="$comp_args $with_components"; fi
+		set --
+		if [ "$profile" != "minimal" ]; then set -- "$@" --profile "$profile"; fi
+		if [ -n "$with_components" ]; then set -- "$@" "$with_components"; fi
 		# Explicitly requesting --profile ai|dev|full or --with on the install script is explicit consent (piped stdin has no TTY).
-		comp_args="$comp_args --yes"
-		# shellcheck disable=SC2086
-		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add $comp_args || fail "component installation failed for profile=$profile"
+		set -- "$@" --yes
+		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
 	kb=$(du -sk "$root/versions" 2>/dev/null | cut -f 1)
