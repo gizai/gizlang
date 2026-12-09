@@ -25,7 +25,7 @@ bin/gizlang tools/distribution/channels/packages.giz catalog.json OUT
 
 ## Where each channel lives
 
-The source repository is `github.com/gizai/gizlang` (Apache-2.0; `desk/` is AGPL-3.0-only). Generated channel files do not go into the source repository; each has its own home:
+The source repository is `github.com/gizai/gizlang` (Apache-2.0; the files that third parties wrote keep their own licenses, which REUSE.toml and LICENSES/ name). Generated channel files do not go into the source repository; each has its own home:
 
 | Channel | Home |
 | --- | --- |
