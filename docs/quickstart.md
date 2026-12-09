@@ -69,10 +69,10 @@ reuse them. `giz component list` shows each component's download and disk size f
 ### Platforms
 
 Releases are published for Linux x86-64, macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux the
-`giz` command is a static executable, but the compiler (LLVM) and the GPU drivers need glibc 2.27 or later (Ubuntu
-18.04, Debian 10, RHEL 8 or newer): a musl system such as Alpine is not supported. macOS uses Apple's Command Line
-Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is static, with the Gizlang C library in
-it. The
+toolchain, its compiler (LLVM) and the programs it builds are static: they run on any distribution, glibc or musl
+(Alpine). The GPU drivers (NVIDIA's, AMD's ROCm) are glibc libraries, so on a musl system models run on the CPU.
+macOS uses Apple's Command Line Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is
+static, with the Gizlang C library in it. The
 [release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
