@@ -367,17 +367,16 @@ the measure.
 Compare release builds, not debug builds. `giz build --release` builds one program at -O2 in minutes and reuses the
 cached units. Build the base and the change in the same checkout, each with its own `-o`.
 
-A database also needs its kernels. Without them every query runs on the interpreter. `--warmup` runs a warm-up against
-the server and links the kernels it uses:
+A program that makes code at run time (database kernels, functions built from text) also needs that code in the build.
+`--warmup COMMAND` runs the program with the arguments after `--` while the shell COMMAND runs, and compiles in each
+source the program met. The command waits for a server itself:
 
 ```sh
-bin/gizlang build --release --warmup "bin/gizlang bench/db/engine/warm.giz 47610" db/pg/main.giz -o build/gizdb-ab \
-    -- serve --port 47610 --bind 127.0.0.1 --dir build/warm-db
+giz build --release --warmup "curl -s --retry 20 --retry-connrefused localhost:47610/warm" server.giz \
+    -o build/server-ab -- --port 47610
 ```
 
-Before comparing, check that `pg_stat_gizdb` reports `kernel_units_linked` above 0 and no `kernel_misses` during the
-measured queries. Set `GIZLANG_CLI` to `bin/gizlang` while the server runs, so that a query shape the warm-up missed is
-compiled instead of interpreted.
+A request shape the warm-up did not meet still runs on the interpreter in the release.
 
 ## Principles
 

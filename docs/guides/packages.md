@@ -25,18 +25,18 @@ Ed25519 signer and requires explicit approval (`[y/N]`, `--yes`, or `GIZ_YES=1`)
 and `GIZ_OFFLINE=1` never download silently.
 
 ```sh
-gizlang component list                       # list all official @giz/* components and status
-gizlang component add llm                    # install @giz/llm and its lean runtime libraries (@giz/hw, @giz/ai-core)
-gizlang component add --profile dev --yes    # install minimal, ai, dev, or full profile
-gizlang component info llm                   # inspect installed version, target, blob SHA-256, and signature
-gizlang component upgrade --yes              # upgrade installed components atomically via CAS
-gizlang component remove ai-media            # remove a component from the active profile
-gizlang component gc                         # reclaim unreferenced blobs from ~/.giz/store
+giz component list                       # list all official @giz/* components and status
+giz component add llm                    # install @giz/llm and its lean runtime libraries (@giz/hw, @giz/ai-core)
+giz component add --profile dev --yes    # install minimal, ai, dev, or full profile
+giz component info llm                   # inspect installed version, target, blob SHA-256, and signature
+giz component upgrade --yes              # upgrade installed components atomically via CAS
+giz component remove ai-media            # remove a component from the active profile
+giz component gc                         # reclaim unreferenced blobs from ~/.giz/store
 ```
 
 | Profile | Included components | Typical Linux x86-64 footprint |
 | --- | --- | --- |
-| `minimal` | `core` (`bin/gizlang` + package/component manager) | ~5.4 MiB download / ~20 MB disk |
+| `minimal` | `core` (`bin/giz` + package/component manager) | ~5.4 MiB download / ~20 MB disk |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) | ~10.9 MiB download / ~42 MB disk |
 | `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) | ~92 MiB download |
 | `full` | All 24 runtime, compiler, domain, and tool components (zero static-archive duplication; add optional `static-libs` on demand for standalone static builds with domain libraries) | ~165 MiB download |
@@ -80,31 +80,31 @@ templates keep `package.json` for Node/npm compatibility).
 
 ```sh
 # 1. Create a new project with giz.json
-gizlang init hello && cd hello
+giz init hello && cd hello
 
 # 2. Search packages in the registry
-gizlang search geometry
+giz search geometry
 
 # 3. Resolve dependencies via PubGrub, write giz.lock, verify signatures & sum.log, and hardlink from ~/.giz/store
-gizlang get . @acme/geometry@^1.0.0
+giz get . @acme/geometry@^1.0.0
 
 # 4. Strict reproducible install from giz.lock (no sparse index resolution; works offline when cached in ~/.giz/store)
-gizlang get --frozen .
+giz get --frozen .
 
 # 5. Publish a source package (single deterministic .tar.zst blob, optionally Ed25519-signed via GIZLANG_SIGNING_KEY)
-gizlang publish ./geometry
+giz publish ./geometry
 
 # 6. Publish a Tier-2 sandboxed WebAssembly package (.gizi public interfaces + compiled .wasm)
-gizlang publish --wasm ./wasm-plugin
+giz publish --wasm ./wasm-plugin
 
 # 7. Publish a closed-source multi-OS compiled package (.gizi public interfaces + target artifacts)
-gizlang publish --compiled ./closed-lib
+giz publish --compiled ./closed-lib
 
 # 8. Yank a broken version (existing giz.lock pins remain fetchable; new resolutions skip it)
-gizlang yank @acme/geometry@1.0.0
+giz yank @acme/geometry@1.0.0
 
 # 9. Independently verify the entire hash-chained transparency log
-gizlang verify-log
+giz verify-log
 ```
 
 Resolved packages materialize into `.giz/deps/<scope>/<name>/` as hardlinks from the global content-addressed
@@ -115,7 +115,7 @@ store (`~/.giz/store/sha256/<digest>/`), so projects sharing a dependency use ze
 To install an npm package for the JavaScript/TypeScript VM, prefix it with `npm:`:
 
 ```sh
-gizlang get . npm:zod@3.24.0
+giz get . npm:zod@3.24.0
 ```
 
 `giz get` runs `npm install --save-exact --ignore-scripts` into `node_modules`. Install scripts never run.

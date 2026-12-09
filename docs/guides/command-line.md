@@ -54,7 +54,7 @@ Commands:
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
 ```sh
-gizlang init hello
+giz init hello
 ```
 
 ### A program of one or more files

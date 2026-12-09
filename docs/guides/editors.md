@@ -29,12 +29,12 @@ leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code
 With only `@gizai/cli` installed, `giz vscode` first installs the toolchain.
 
 The extension starts `giz lsp` and `giz debug --dap`. It adds the Test Explorer, the `giz` task type with a problem
-matcher, and the Run, Debug, Check and Test File commands. When `gizlang` is not on `PATH` or in `~/.giz/bin`, set `gizlang.path` to it; the
-extension says so when the server does not start.
+matcher, and the Run, Debug, Check and Test File commands. When `giz` is neither in `~/.giz/bin` nor on `PATH`, set
+`gizlang.path` to it; the extension says so when the server does not start.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `gizlang.path` | `gizlang` | The Gizlang toolchain. Left as `gizlang`, the installed `~/.giz/bin/gizlang` runs when it is there. |
+| `gizlang.path` | `gizlang` | The Gizlang toolchain. Left as `gizlang`, the installed `~/.giz/bin/giz` runs when it is there, else `giz` on `PATH`. |
 | `gizlang.server.args` | `["lsp"]` | The arguments that start the language server |
 | `gizlang.trace.server` | `off` | Trace the messages between VS Code and the server |
 

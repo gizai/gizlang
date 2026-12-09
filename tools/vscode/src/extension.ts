@@ -18,8 +18,8 @@ function settings() {
   return vscode.workspace.getConfiguration("gizlang");
 }
 
-// The toolchain, gizlang, in ~/.giz/bin (GIZ_INSTALL elsewhere), where the installer and the npm package's first
-// Gizlang command put it; else gizlang on PATH. The npm package's giz would start Node.js before every server and task.
+// The installed toolchain, ~/.giz/bin/giz (GIZ_INSTALL elsewhere), where the installer and the npm package's first
+// Gizlang command put it; else giz on PATH. The npm package's giz would start Node.js before every server and task.
 function giz(): string {
   const set = settings().get<string>("path", "");
   if (set !== "" && set !== "gizlang") return set;

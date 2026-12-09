@@ -10,17 +10,17 @@ and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) 
 All tools are Gizlang programs in `tools/`. `bin/gizlang` builds the toolchain (the compiler and the C runtime), then runs
 the Gizlang command line, `tools/cli/main.giz`, for every command.
 
-Two commands, one name each:
+The person types one command, `giz`. Three programs answer it:
 
-| Command | Program | Has |
+| Where | Program | Has |
 | --- | --- | --- |
-| `giz` | `@gizai/cli` (`tools/cli/npm`, Node.js); `bin/giz` in a checkout | giz.ai's commands (`auth`, `chat`, `generate`, …), and every other command through `gizlang` |
-| `gizlang` | the toolchain; `~/.giz/bin/gizlang` installed, `bin/gizlang` in a checkout | the Gizlang commands only |
+| `~/.giz/bin/giz` (the install script) | the native launcher of the installed toolchain; no Node.js | every command, giz.ai's (`auth`, `chat`, `generate`, …) included |
+| `giz` of npm | `@gizai/cli` (`tools/cli/npm`, Node.js) | installs `~/.giz` on the first Gizlang command and hands each command to `~/.giz/bin/giz` |
+| `bin/gizlang` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.giz` | every command; `bin/giz` is the npm program with `GIZ_TOOLCHAIN` set to it |
 
-`giz help` lists both. `giz` hands a command to `gizlang` with `GIZ_COMMAND=giz`, so the toolchain's help and messages
-name `giz`; run alone, they name `gizlang`. Installed, `giz` installs the toolchain on its first Gizlang command. In a
-checkout, `bin/giz` sets `GIZ_TOOLCHAIN` to its `bin/gizlang` and installs nothing but the package's locked dependencies
-once. Scripts, services and build hosts run `bin/gizlang` themselves: they need no Node.js.
+The help and the messages name the command the person typed: the launcher and the npm program pass `GIZ_COMMAND=giz`,
+and `bin/gizlang` of a checkout names itself. Scripts, services and build hosts run `~/.giz/bin/giz` or `bin/gizlang`
+themselves: they need no Node.js.
 
 A step of `bin/gizlang` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
 one) shows from its first moment: on a terminal a line that redraws in the form of `gizlang/progress`, which leaves

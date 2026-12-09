@@ -21,7 +21,7 @@ The npm package is the `giz` command line of giz.ai and GizStack. It holds no to
   The installer shows its download and installed sizes. It checks the SHA-256 and release signature (Ed25519) first.
 - The first build downloads the native compiler inputs and libraries once. The first Python program downloads its
   standard library. Each download shows its size before it starts.
-- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/gizlang`, as the VS Code
+- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/giz`, as the VS Code
   extension does. No administrator account is necessary. On macOS, install Apple's Command Line Tools first
   (`xcode-select --install`).
 
@@ -33,8 +33,7 @@ Two things go wrong with the Node.js of a Linux distribution (`apt install nodej
   Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
   on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
 
-Without Node.js, the install script installs the standalone native single-binary toolchain (`giz`, with `gizlang`
-as a compatible alias):
+Without Node.js, the install script installs the standalone native toolchain, `~/.giz/bin/giz`:
 
 ```sh
 # Linux & macOS (bash / zsh / sh)
