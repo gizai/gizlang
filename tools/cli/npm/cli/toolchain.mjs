@@ -186,9 +186,15 @@ async function install(root) {
 /** Runs PROGRAM (gizlang or gizdb) of the toolchain with ARGS, installing the toolchain first when it is missing.
  * GIZ_COMMAND=giz: the toolchain's help and messages name `giz`, the command the person typed. */
 export async function runToolchain(program, args) {
-  const file = programFile(program)
+  let file = programFile(program)
   if (!existsSync(file)) {
-    if (process.env.GIZ_TOOLCHAIN || !await install(toolchainRoot()) || !existsSync(file)) {
+    if (process.env.GIZ_TOOLCHAIN || !await install(toolchainRoot())) {
+      process.stderr.write(`The Gizlang toolchain is not installed, so giz ${args[0] || program} cannot run here. Supported platforms: ${SITE}/download\n`)
+      process.exitCode = 1
+      return
+    }
+    file = programFile(program)
+    if (!existsSync(file)) {
       process.stderr.write(`The Gizlang toolchain is not installed, so giz ${args[0] || program} cannot run here. Supported platforms: ${SITE}/download\n`)
       process.exitCode = 1
       return
