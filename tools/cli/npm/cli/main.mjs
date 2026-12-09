@@ -7,7 +7,7 @@ import { checkForUpdate, explicitUpdate, installSource, maybeNotify } from './up
 import { GROUPS, INSTALL_SENTINEL, checkoutToolchain, installedProgram, runToolchain, toolchainCommand, toolchainRoot, toolchainVersion } from './toolchain.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, openAsBlob, rmSync, statSync } from 'node:fs'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -75,10 +75,27 @@ async function readConfig() {
   }
 }
 
+// The config's lock: a folder beside it, made at once or not at all, at the path older versions lock too. A lock
+// left 30 s unchanged is a crashed command's; a live one is waited for up to a minute.
+async function lockConfig() {
+  const held = `${configPath}.lock`
+  for (let waited = 0; ; waited += 100) {
+    try {
+      await mkdir(held)
+      return () => rm(held, { recursive: true, force: true })
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
+    const since = statSync(held, { throwIfNoEntry: false })?.mtimeMs
+    if (since !== undefined && Date.now() - since > 30_000) { await rm(held, { recursive: true, force: true }); continue }
+    if (waited > 60_000) throw new CliError('Another giz command holds the giz config.', `If none runs, remove ${held}.`)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
 async function updateConfig(update) {
   await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 })
-  const { lock } = await import('proper-lockfile')
-  const release = await lock(configPath, { realpath: false, retries: { retries: 120, minTimeout: 100, maxTimeout: 500 } })
+  const release = await lockConfig()
   const temporary = `${configPath}.${randomBytes(8).toString('hex')}`
   try {
     const config = await update(await readConfig())
@@ -468,35 +485,88 @@ function mcpEndpoint(baseUrl, target = 'gizai') {
   return new URL('/api/mcp', baseUrl).href
 }
 
-// The MCP SDK loads only for the commands that use it: a toolchain command starts without it.
-async function mcpTransport(baseUrl, target = 'gizai') {
-  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
-  const endpoint = new URL(mcpEndpoint(baseUrl, target))
-  return new StreamableHTTPClientTransport(endpoint, {
-    fetch: (url, init) => authenticatedFetch(baseUrl, url, init)
-  })
+// MCP over Streamable HTTP (2025-06-18), relayed with fetch: a message is a POST; its answer is JSON, an event stream of
+// messages, or 202 for a notification; the server names its session once (Mcp-Session-Id) and each later POST repeats it.
+// The MCP SDK and its 90 dependencies did the same for this one relay.
+function mcpRelay(baseUrl, target = 'gizai') {
+  const endpoint = mcpEndpoint(baseUrl, target)
+  let session = ''
+  let version = ''
+  return async (message, deliver) => {
+    const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+    if (session) headers['mcp-session-id'] = session
+    if (version) headers['mcp-protocol-version'] = version
+    const response = await authenticatedFetch(baseUrl, endpoint, { method: 'POST', headers, body: JSON.stringify(message) })
+    session = response.headers.get('mcp-session-id') || session
+    if (response.status === 202) { await response.body?.cancel(); return }
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw new CliError(`Giz MCP answered HTTP ${response.status}.`, 'Run: giz auth status')
+    }
+    const answer = (one) => {
+      if (one.result?.protocolVersion) version = one.result.protocolVersion
+      deliver(one)
+    }
+    if (!(response.headers.get('content-type') || '').includes('text/event-stream')) {
+      const body = await response.json()
+      for (const one of Array.isArray(body) ? body : [body]) answer(one)
+      return
+    }
+    // An event's data lines, joined, are one message; a blank line ends the event.
+    let data = []
+    let rest = ''
+    const decoder = new TextDecoder()
+    for await (const chunk of response.body) {
+      rest += decoder.decode(chunk, { stream: true })
+      let end
+      while ((end = rest.indexOf('\n')) >= 0) {
+        const line = rest.slice(0, end).replace(/\r$/, '')
+        rest = rest.slice(end + 1)
+        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+        else if (line === '' && data.length) { answer(JSON.parse(data.join('\n'))); data = [] }
+      }
+    }
+    if (data.length) answer(JSON.parse(data.join('\n')))
+  }
 }
 
+// `giz mcp serve`: each line of stdin is a message to the server, each message back a line of stdout. Requests run at
+// once, side by side (a long tool call does not hold the next); a failed one answers its id with an error. The relay
+// ends with stdin, even with a request still open.
 async function serveMcp(baseUrl, target = 'gizai') {
-  const remote = await mcpTransport(baseUrl, target)
-  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
-  const stdio = new StdioServerTransport()
-  try {
-    await remote.start()
-    await new Promise((resolve, reject) => {
-      remote.onerror = stdio.onerror = reject
-      remote.onmessage = (message) => {
-        if (message.result?.protocolVersion) remote.setProtocolVersion(message.result.protocolVersion)
-        stdio.send(message).catch(reject)
-      }
-      stdio.onmessage = (message) => { remote.send(message).catch(reject) }
-      process.stdin.once('end', resolve)
-      stdio.start().catch(reject)
+  const post = mcpRelay(baseUrl, target)
+  const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  let ready = Promise.resolve()
+  for await (const line of lines) {
+    if (!line.trim()) continue
+    const message = JSON.parse(line)
+    // initialize names the session: the messages after it wait for its answer.
+    const sent = ready.then(() => post(message, write)).catch((error) => {
+      if (message.id !== undefined) write({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: error.message } })
+      else process.stderr.write(`giz mcp: ${error.message}\n`)
     })
-  } finally {
-    await remote.close()
-    await stdio.close()
+    if (message.method === 'initialize') ready = sent
   }
+  process.exit(0)
+}
+
+// `giz mcp check`: the server's name and tools, by initialize and tools/list.
+async function checkMcp(baseUrl, target = 'gizai') {
+  const post = mcpRelay(baseUrl, target)
+  const call = async (id, method, params) => {
+    let got
+    await post({ jsonrpc: '2.0', id, method, params }, (message) => { if (message.id === id) got = message })
+    if (!got || got.error) throw new CliError(`Giz MCP ${method} failed: ${got?.error?.message || 'no answer'}.`)
+    return got.result
+  }
+  const started = await call(1, 'initialize', {
+    protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'giz-cli', version: CLI_VERSION }
+  })
+  await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, () => {})
+  const { tools } = await call(2, 'tools/list', {})
+  if (!tools.length) throw new CliError('Giz MCP returned zero tools.', 'Check your Giz connection and scopes.')
+  return { server: started.serverInfo, tools: tools.map((tool) => tool.name) }
 }
 
 async function runCommand(baseUrl, positionals, options) {
@@ -905,14 +975,7 @@ async function runCommand(baseUrl, positionals, options) {
     return
   }
   if (command === 'mcp' && subcommand === 'check') {
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
-    const client = new Client({ name: 'giz-cli', version: CLI_VERSION })
-    try {
-      await client.connect(await mcpTransport(baseUrl, options.target || 'gizai'))
-      const { tools } = await client.listTools()
-      if (!tools.length) throw new CliError('Giz MCP returned zero tools.', 'Check your Giz connection and scopes.')
-      return { kind: 'result', value: { server: client.getServerVersion(), tools: tools.map((tool) => tool.name) } }
-    } finally { await client.close() }
+    return { kind: 'result', value: await checkMcp(baseUrl, options.target || 'gizai') }
   }
   if (command === 'mcp' && subcommand === 'add') {
     const client = required(rest[0], 'CLIENT', 'Run: giz mcp add codex|claude')
