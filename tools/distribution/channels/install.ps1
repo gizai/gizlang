@@ -81,9 +81,15 @@
 		} finally { $Resp.Dispose() }
 		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
-		$Report = & $Installer --root $Root 2>&1
-		if ($LASTEXITCODE -ne 0) {
-			if ($Report) { $Report | ForEach-Object { [Console]::Error.WriteLine($_) } }
+		$PrevEAP = $ErrorActionPreference
+		$ErrorActionPreference = 'Continue'
+		try {
+			& $Installer --root $Root
+			$InstallCode = $LASTEXITCODE
+		} finally {
+			$ErrorActionPreference = $PrevEAP
+		}
+		if ($InstallCode -ne 0) {
 			Fail 'the installer failed; the previous version, if any, stays active'
 		}
 	} finally { Remove-Item -Recurse -Force $Work }
@@ -102,8 +108,15 @@
 	$PrevVersion = $env:@VARIABLES@_VERSION
 	$env:@VARIABLES@_VERSION = $Version
 	try {
-		& $GizExe --version | Out-Null
-		if ($LASTEXITCODE -ne 0) { Fail "installed giz.exe failed verification (exit $LASTEXITCODE)" }
+		$PrevEAP = $ErrorActionPreference
+		$ErrorActionPreference = 'Continue'
+		try {
+			& $GizExe --version | Out-Null
+			$VerCode = $LASTEXITCODE
+		} finally {
+			$ErrorActionPreference = $PrevEAP
+		}
+		if ($VerCode -ne 0) { Fail "installed giz.exe failed verification (exit $VerCode)" }
 		# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
 		$LegacyExe = Join-Path $Bin 'gizlang.exe'
 		if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
@@ -114,8 +127,15 @@
 			if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
 			# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
 			$CompArgs += '--yes'
-			& $GizExe @CompArgs
-			if ($LASTEXITCODE -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
+			$PrevEAP = $ErrorActionPreference
+			$ErrorActionPreference = 'Continue'
+			try {
+				& $GizExe @CompArgs
+				$CompCode = $LASTEXITCODE
+			} finally {
+				$ErrorActionPreference = $PrevEAP
+			}
+			if ($CompCode -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
 		}
 	} finally {
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
