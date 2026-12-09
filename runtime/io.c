@@ -978,6 +978,20 @@ int32_t gizlang_tcp_listen(Gizlang_TCP *tcp,const char *address,uint16_t port,in
         error=uv_tcp_open(&tcp->handle,fd);if(error){close(fd);return error;}
         flags=0;
     } else
+#elif defined(_WIN32)
+    /* libuv refuses UV_TCP_REUSEPORT on Windows (UV_ENOTSUP): SO_REUSEADDR lets this user's listeners share the port.
+     * Windows gives a port's new connections to one of them, as Darwin does. */
+    if(flags){
+        SOCKET s=socket(storage.ss_family,SOCK_STREAM,IPPROTO_TCP);
+        if(s==INVALID_SOCKET)return uv_translate_sys_error(WSAGetLastError());
+        BOOL on=TRUE;int size=storage.ss_family==AF_INET6?sizeof(struct sockaddr_in6):sizeof(struct sockaddr_in);
+        if(!SetHandleInformation((HANDLE)s,HANDLE_FLAG_INHERIT,0)
+            ||setsockopt(s,SOL_SOCKET,SO_REUSEADDR,(const char *)&on,sizeof on)||bind(s,(struct sockaddr *)&storage,size)){
+            error=uv_translate_sys_error(WSAGetLastError());closesocket(s);return error;
+        }
+        error=uv_tcp_open(&tcp->handle,(uv_os_sock_t)s);if(error){closesocket(s);return error;}
+        flags=0;
+    } else
 #endif
     error=uv_tcp_bind(&tcp->handle,(const struct sockaddr *)&storage,flags);if(error)return error;
     error=start_listening(tcp,backlog,bound);
