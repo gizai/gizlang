@@ -12,13 +12,15 @@
 
 </div>
 
-Gizlang compiles `.giz` programs through LLVM to native code. This repository is the open-source (Apache-2.0) core:
-the language, compiler, runtime, standard library, developer tools, GizModel, GizApp, GizBrowser, GizHW and the
-polyglot VM. Nothing here needs another component or a cloud account.
+Gizlang compiles `.giz` programs through LLVM to native code. **This repository is 100% open-source (Apache-2.0)**:
+the language, LLVM compiler ([`compiler/`](compiler/README.md)), native runtime ([`runtime/`](runtime/README.md)),
+standard library ([`sdk/`](sdk/README.md)), cross-vendor GPU kernel compiler & driver loader
+([`hw/kernel.giz`](hw/kernel.giz) · [`hw/gpu.giz`](hw/gpu.giz): CUDA PTX, AMD HIP/ROCm, Apple Metal), developer tools,
+GizModel, GizApp, GizBrowser, and the polyglot VM. Nothing here needs another component or a cloud account.
 
-GizStack publishes further products as separate, signed packages with their own terms, such as the GizInfer inference
-engine. They are listed at [gizstack.com/packages](https://gizstack.com/packages) and documented at
-[gizstack.com/docs](https://gizstack.com/docs).
+Built on top of this open-source compiler and GPU stack, GizStack distributes optional **free, closed-source signed
+native binaries** (zero Python, zero telemetry, zero login) — such as the local LLM inference plugin (`@giz/llm`).
+See [gizstack.com/packages](https://gizstack.com/packages) and [gizstack.com/inference](https://gizstack.com/inference).
 
 The platform has one contract across the stack: typed source is the source of truth. A model can drive storage,
 validation, forms and live views; a typed function can become an agent tool; the same compiler checks the program,
@@ -26,19 +28,31 @@ tests and deployment artifact.
 
 ## Quick start
 
-Use the [Playground](https://gizstack.com/play) without installing anything, or install the CLI and run the verified
-Todo application template:
+Install the single native `giz` CLI (Linux x86-64, macOS Apple Silicon & Intel, Windows x64 — zero Python, zero login):
 
 ```sh
+# Linux / macOS
+curl -fsSL https://gizstack.com/install | sh
+# Windows (PowerShell)
+irm https://gizstack.com/install.ps1 | iex
+# Or via npm (Linux / macOS / Windows)
 npm install -g @gizai/cli
+```
+
+**Build a native Gizlang app (Apache-2.0)** — or try the [Playground](https://gizstack.com/play) with no install:
+
+```sh
 giz init my-app --template todo
 cd my-app && giz live app.ts
 ```
 
-Without Node.js (one static binary for CI, servers, or containers): `curl -fsSL https://gizstack.com/install | sh` (see [Quickstart](docs/quickstart.md)).
+Open `http://127.0.0.1:8080` in two tabs and edit a Todo: both tabs receive the live committed change ([Todo lab](docs/labs/todo-app.md)).
 
-Open `http://127.0.0.1:8080`, open a second tab, and change a Todo. Both tabs receive the committed change. The
-complete walkthrough, source-backed examples and browser verification are in the [Todo lab](docs/labs/todo-app.md).
+**Or run a local LLM directly** (downloads the free signed `@giz/llm` plugin on demand; OpenAI / Anthropic API + built-in localhost Web Console):
+
+```sh
+giz serve qwen3.5-0.8b
+```
 
 The toolchain is one native binary for Linux x86-64, Windows x64 and macOS (Apple silicon and Intel). It loads its
 larger parts, such as the compiler's native inputs, on demand. See [installation and platform requirements](docs/quickstart.md)
