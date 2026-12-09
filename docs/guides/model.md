@@ -160,7 +160,7 @@ A model change is a migration. Do these steps:
    does not replay rows that change behind it.
 
 To copy data from StarRocks, use `gizdb migrate copy`, `verify` and `compare`. To move from PostgreSQL, read
-[Migration](migrate.md).
+[Migration](https://gizstack.com/docs/platform/migrate).
 
 ## Control access
 
