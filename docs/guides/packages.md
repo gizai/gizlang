@@ -9,10 +9,10 @@ the `https://gizstack.com/packages` registry API, and supply-chain verification.
 
 ## One binary, modular components, zero duplication
 
-A Gizlang installation puts one primary executable on your `PATH`: `gizlang` (the `@gizai/cli` npm wrapper also
-exposes `giz`, which delegates toolchain commands to `gizlang`).
+A Gizlang installation puts one executable on your `PATH`: `giz` (`~/.giz/bin/giz`). The `@gizai/cli` npm package
+also installs a `giz`, which hands each toolchain command to `~/.giz/bin/giz`.
 
-- **Ultra-thin zero-glibc host (`bin/gizlang`, `@giz/core`)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
+- **Ultra-thin zero-glibc host (`bin/giz`, `@giz/core`)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
 - **Developer CLI plugin (`libgiz_tool_dev.so`, inside `@giz/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@giz/compiler` is installed.
 - **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/ai-ml`, `@giz/ai-agent`, `@giz/llm`, `@giz/ai`, `@giz/ai-train`, `@giz/compute`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`, `@giz/desk`) is compiled once and linked via exact `DT_NEEDED` dependencies. Extended non-LLM SDK modules (3D/glTF/meshdraw/SQL/SQLite/HTML/CSV/Protobuf/window/audio/camera) live in `@giz/sdk-media` so headless/LLM installs stay minimal.
 - **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`dev`, `llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.

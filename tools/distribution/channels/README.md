@@ -29,7 +29,7 @@ The source repository is `github.com/gizai/gizlang` (Apache-2.0; the files that 
 
 | Channel | Home |
 | --- | --- |
-| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `giz structure --doc` writes its list of toolchain commands from the command table. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/gizlang`. Every other channel installs the toolchain alone: its command is `gizlang`. |
+| npm | `@gizai/cli` (`tools/cli/npm`, Node.js, every OS) is the command line of giz.ai and GizStack. `giz structure --doc` writes its list of toolchain commands from the command table. Its first Gizlang command (`giz init`, `run`, …, `gizdb`) runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/giz`. Every other channel installs the toolchain alone: its command is `giz` too. |
 | Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/gizlang` |
 | OCI image | `ghcr.io/gizai/gizlang`, built from the generated `docker/` context |
 | GitHub Action | `github.com/gizai/setup-giz`: `uses: gizai/setup-giz@v0` |

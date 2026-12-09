@@ -923,7 +923,7 @@ it lists (`"gizlang/core"`, or a file by its path in the package, `"./stack.giz"
   file of a hosted app that runs as the entry. Thus it too can declare C functions only with `"native"`.
 
 A script folder can grant its own files in this way. Put a `package.json` in the folder that
-lists them by `"path"`, with `"imports"` or `"native"` and no `"sha256"`. `gizlang` pins the
+lists them by `"path"`, with `"imports"` or `"native"` and no `"sha256"`. `giz` pins the
 files when it builds the script. Thus a host that writes a file and its grant again together
 never sees them out of step. This is for a host that confines each app that it runs
 (`tests/tools/scripts`).
