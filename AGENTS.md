@@ -59,7 +59,6 @@ your change needs.
 | Debugging a program: stops, values, faults, sessions for agents | [DEBUGGING](docs/guides/debugging.md) |
 | Markup files (`.ghtml`, pages) | [GHTML](docs/reference/ghtml.md) |
 | GizApp | [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
-| GizDB | [DATABASE](docs/internals/database.md) |
 | Measurements, profiles | [PERFORMANCE](docs/guides/performance.md), [BENCHMARKS](docs/operations/benchmarks.md), `bench/*/README.md` |
 
 ## Commands

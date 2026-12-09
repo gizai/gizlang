@@ -903,7 +903,7 @@ layout. The marks come from the same engine, so a result never marks words that 
    `links` in the browser. With one, the server lists what the search found.
 
 In SQL, the same search is `match(column, query, 'typeahead')`, and `highlight` marks what it found
-([Search text and vectors](data.md#search-text-and-vectors)).
+([Search text and vectors](https://gizstack.com/docs/platform/data#search-text-and-vectors)).
 
 ### Give an agent the contract
 

@@ -13,19 +13,16 @@ complete the labs. Each step links to the page that owns its subject.
 | New to Gizlang | [Quickstart](quickstart.md) → [Examples](#examples) → [Language guide](guides/language.md) | A typed native program |
 | A TypeScript developer | [Quickstart](quickstart.md) → [TypeScript differences](reference/typescript.md) → [Language guide](guides/language.md) | Familiar syntax with native builds |
 | Building an application | [Quickstart](quickstart.md) → [Models](guides/model.md) → [Data access](guides/data-access.md) → [GizApp](guides/app.md) → [Todo lab](labs/todo-app.md) | A tested web application |
-| Building an AI system | [Quickstart](quickstart.md) → [Compute](guides/compute.md) → [Agent SDK](guides/agent.md) → [GizDesk lab](labs/gizdesk.md) | A model-backed agent |
-| Operating the platform | [GizDB server](guides/gizdb-server.md) → [Storage range](guides/storage-range.md) → [Benchmarks](operations/benchmarks.md) | An evidence-backed deployment |
+| Using GPUs and devices | [Quickstart](quickstart.md) → [Hardware](guides/hardware.md) → [Performance](guides/performance.md) | A program on the GPU, measured |
 | Contributing to the runtime | [Language reference](reference/language.md) → [Compiler internals](internals/compiler.md) → [Runtime internals](internals/runtime.md) → [Performance](guides/performance.md) | A source-level change with proof |
 
 ## Volumes
 
 - Volume 1, language and tooling: [language reference](reference/language.md), [language guide](guides/language.md), [command-line guide](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md).
 - Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [GizApp](guides/app.md), [real-time Todo lab](labs/todo-app.md).
-- Volume 3, GizDB: [GizDB](guides/data.md), [vector search](guides/vector.md), [server operations](guides/gizdb-server.md), [SQL](reference/sql.md), [database internals](internals/database.md).
-- Volume 4, agents and generative systems: [Agents](guides/agent.md), [GizDesk](guides/desk.md), [GizDesk workspace lab](labs/gizdesk.md).
-- Volume 5, machine learning and hardware: [compute](guides/compute.md), [machine learning](guides/ml.md), [hardware](guides/hardware.md), [compute internals](internals/compute.md), [27B model on an RTX 5090 lab](labs/qwen-27b-rtx5090.md), [chat model lab](labs/chat-model.md), [SQL ML](internals/sql-ml.md).
-- Volume 6, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [storage](internals/storage.md), [localization](internals/localization.md).
-- Volume 7, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](operations/changelog.md).
+- Volume 3, hardware: [hardware](guides/hardware.md), [freestanding CPUs](guides/hardware.md#freestanding-cpus-and-gizos).
+- Volume 4, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [localization](internals/localization.md).
+- Volume 5, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](operations/changelog.md).
 
 ## Examples
 

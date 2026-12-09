@@ -22,6 +22,6 @@ import * as Device from "@giz/hw/device";
 
 ## Documentation
 
-- Guides: [hardware guide](../docs/guides/hardware.md), [compute guide](../docs/guides/compute.md)
-- Internals: [compute](../docs/internals/compute.md) and [system](../docs/internals/system.md) design
+- Guides: [hardware guide](../docs/guides/hardware.md), [compute guide](https://gizstack.com/docs/platform/compute)
+- Internals: compute and [system](../docs/internals/system.md) design
 - Repository rules: [packages](../structure/packages), [contributor guide](../AGENTS.md)

@@ -45,7 +45,7 @@ Check the VM's documented compatibility before moving an existing application.
 GizDB speaks the PostgreSQL wire protocol. `psql`, pgbench and client drivers
 (node-postgres, psycopg, JDBC, `gizlang/sql/postgres`) connect, but not every PostgreSQL
 function, catalog or ORM migration is compatible. In particular, **`pg_dump` is not a
-supported backup tool for GizDB**; use the [GizDB server backup](gizdb-server.md#back-up-and-restore-to-a-point-in-time).
+supported backup tool for GizDB**; use the [GizDB server backup](https://gizstack.com/docs/platform/gizdb-server#back-up-and-restore-to-a-point-in-time).
 
 ```sh
 pg_dump --no-owner "$OLD_DATABASE_URL" > dump.sql
@@ -56,7 +56,7 @@ psql -h 127.0.0.1 -U postgres -f dump.sql
 The `pg_dump` command above exports from the **old PostgreSQL source**, not from GizDB.
 Import only SQL supported by GizDB and validate types, constraints and applications.
 For the supported external engine and verification stages of `gizdb migrate`, consult
-[gizdb migrate](gizdb-server.md#migrate-and-check-data); not all drivers are CLI adapters.
+[gizdb migrate](https://gizstack.com/docs/platform/gizdb-server#migrate-and-check-data); not all drivers are CLI adapters.
 
 ## From Redis
 
