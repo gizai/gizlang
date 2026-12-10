@@ -3,13 +3,12 @@ description: The changes that affect people who use GizStack, newest first.
 ---
 # Changelog
 
-The changes that affect people who use GizStack, newest first. Toolchain releases and their files are on the [install](../quickstart.md#platforms) page and in the [release catalog](https://gizstack.com/api/releases).
+Versioned release notes are published at [/changelog](/changelog) and as JSON at [/api/changelog](/api/changelog). Toolchain releases and their signed artifacts are on the [download page](/download) and in the [release catalog](/api/releases).
 
-Each entry is the `Changelog:` trailer of the commit that made the change, listed when the site is
-deployed. The entries up to 2026-10-20 were written here before the trailers.
-
-:::changes
+:::changes{data="changelog"}
 :::
+
+## Early preview archive (2026-10-12 to 2026-11-11)
 
 ## 2026-11-11
 
