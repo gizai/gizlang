@@ -1,0 +1,519 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Device buffer pool, reclamation, ownership lifecycle, slab allocation, and host staging for @giz/hw/gpu.
+import * as Memory from "gizlang/memory";
+import * as Math from "gizlang/math";
+import * as Profile from "gizlang/profile";
+import * as Task from "gizlang/task";
+import {
+    GpuError, EVENT_NOT_READY, SHORT_SHARE, STAGING, STAGING_KEPT,
+    check, noRoom, word
+} from "./backend.giz";
+import {
+    Gpu, Buffer, Pinned, Block, Recording,
+    calls, ops, ledgered, unledgered, noGivers, noOwners, noRecordings
+} from "./types.giz";
+import {
+    paging, ownerAt, carvable, carved, allocBlock, freeBlock,
+    idlest, pagedOut, pagedInWith, usingBytes, synced
+} from "./paging.giz";
+
+const owners = Task.atomic(0);
+
+/** A fresh GPU ownership ID for `Gpu.owner` and `Gpu.disown`. */
+export function nextOwner(): i64 { return owners.fetchAdd(1) + 1; }
+
+function collected(): void { Memory.collect(); }
+function freeing(self: Gpu, b: Block): void { freeBlock(self, b.address, b.size); }
+
+// ---- Pool & Ownership Lifecycle -------------------------------------------------------------------------------------
+
+/** Drains the dropped-buffer release queue into `pool0` (or `_held` for recording-pinned blocks). */
+export function returned(self: Gpu, pool0: Vec<Block>): Vec<Block> {
+    let pool = pool0;
+    const back = self._nat.drain(self._queue);
+    if (back.length === 0) { return pool; }
+    const pinned = Memory.load(self._pinned);
+    let newlyHeld: Vec<Block> = [];
+    for (const r of back) {
+        usingBytes(self, -i64(r.b));
+        if (Profile.recording()) {
+            const at = Profile.now();
+            Profile.event(Profile.DEVICE_FREED, at, at, 0, 0, i64(r.a), 0, 0, 0, 0, "");
+        }
+        let pin = false; for (const p of pinned) { if (p.address === r.a) { pin = true; } }
+        if (pin) { newlyHeld.push({ size: i64(r.b), address: r.a }); }
+        else { pool.push({ size: i64(r.b), address: r.a }); }
+    }
+    if (newlyHeld.length > 0) {
+        let held = Memory.take(self._held);
+        for (const b of newlyHeld) { held.push(b); }
+        Memory.store(self._held, held);
+    }
+    return pool;
+}
+
+/** Releases recording pins on `addresses`, returning any held dropped blocks to the pool. */
+export function unpinned(self: Gpu, addresses: Vec<u64>): void {
+    if (addresses.length === 0) { return; }
+    let pinned: Vec<Block> = [];
+    for (const p of Memory.take(self._pinned)) { if (!addresses.includes(p.address)) { pinned.push(p); } }
+    Memory.store(self._pinned, pinned);
+    let held: Vec<Block> = []; let released: Vec<Block> = [];
+    for (const b of Memory.take(self._held)) {
+        if (addresses.includes(b.address)) { released.push(b); } else { held.push(b); }
+    }
+    Memory.store(self._held, held);
+    if (released.length > 0) {
+        let pool = Memory.take(self._pool);
+        for (const b of released) { pool.push(b); }
+        Memory.store(self._pool, pool);
+    }
+}
+
+/** Drops a captured recording's handle and unpins its buffers (caller must ensure prior work is synchronized). */
+export function dropRecordingBody(self: Gpu, r: Recording): void {
+    ops(self).dropGraphExec(r._exec)!;
+    unpinned(self, r._blocks);
+    let rest = noRecordings();
+    for (const o of Memory.take(self._recorded)) { if (o._id !== r._id) { rest.push(o); } }
+    Memory.store(self._recorded, rest);
+}
+
+/** Registers a reclaim callback invoked when allocations run low on device memory. */
+export function Gpu.reclaim(self: Gpu, give: (bytes: i64) => i64): void {
+    let givers = Memory.take(self._reclaim); givers.push(give); Memory.store(self._reclaim, givers);
+    let list = Memory.take(self._owners); list.push(Memory.load(self._owner)); Memory.store(self._owners, list);
+}
+
+/** Switches the active memory owner ID; paged-out chunks are restored lazily before the next GPU operation. */
+export function Gpu.owner(self: Gpu, owner: i64): void {
+    Memory.store(self._owner, owner);
+    const givers = Memory.take(self._reclaim); const list = Memory.take(self._owners);
+    let first = noGivers(); let whose = noOwners(); let last = noGivers(); let mine = noOwners();
+    for (const i of range(0, givers.length)) {
+        if (owner !== 0 && list[i] === owner) { last.push(givers[i]); mine.push(list[i]); }
+        else { first.push(givers[i]); whose.push(list[i]); }
+    }
+    if (last.length > 0) { Memory.store(self._reclaim, first.concat(last)); Memory.store(self._owners, whose.concat(mine)); }
+    else { Memory.store(self._reclaim, givers); Memory.store(self._owners, list); }
+    Memory.store(self._missing, paging(self) && !self.resident(owner));
+}
+
+/** Drops all reclaim callbacks and recordings registered under `owner`. */
+export function Gpu.disown(self: Gpu, owner: i64): void {
+    const givers = Memory.take(self._reclaim); const list = Memory.take(self._owners);
+    let kept = noGivers(); let whose = noOwners();
+    for (const i of range(0, givers.length)) {
+        if (list[i] !== owner) { kept.push(givers[i]); whose.push(list[i]); }
+    }
+    Memory.store(self._reclaim, kept); Memory.store(self._owners, whose);
+    const recent = Memory.take(self._recent);
+    Memory.store(self._recent, recent.filter(o => o !== owner));
+    for (const r of Memory.load(self._recorded)) {
+        if (r._owner === owner && r._work === undefined) {
+            synced(self)!;
+            dropRecordingBody(self, r);
+        }
+    }
+}
+
+/** Ensures the active owner's paged-out chunks are resident on the device before launching work or copies. */
+export function present(self: Gpu): void {
+    if (!paging(self) || Memory.load(self._reclaiming) !== 0) { return; }
+    const owner = Memory.load(self._owner);
+    let recent = Memory.take(self._recent);
+    if (recent.length === 0 || recent[recent.length - 1] !== owner) {
+        recent = recent.filter(o => o !== owner); recent.push(owner);
+    }
+    Memory.store(self._recent, recent);
+    if (!Memory.load(self._missing)) { return; }
+    Memory.store(self._missing, false);
+    pagedInWith(self, owner, (sz: i64): i64 throws GpuError => try made(self, sz, false));
+}
+
+// ---- Reclamation and Room Queries -----------------------------------------------------------------------------------
+
+/** Reclaims pool blocks, GC garbage, registered givers, and (if `whole`) idle paged owners until `size` fits. */
+export function made(self: Gpu, size: i64, own: bool, whole: bool = true): i64 throws GpuError {
+    let kept = Memory.load(self._pool);
+    let free = try self.room();
+    if (size <= free) { return free; }
+    let gone: i64 = 0; let freed: i64 = 0;
+    while (gone < kept.length && size > free + freed) {
+        freeing(self, kept[gone]); freed += kept[gone].size; gone += 1;
+    }
+    kept = kept.slice(gone, kept.length);
+    Memory.store(self._pool, kept);
+    free = try self.room();
+    if (size > free) {
+        for (const b of kept) { freeing(self, b); }
+        kept = []; Memory.store(self._pool, kept);
+        free = try self.room();
+    }
+    if (size > free) {
+        collected();
+        for (const b of returned(self, kept)) { freeing(self, b); }
+        free = try self.room();
+    }
+    if (size <= free || Memory.load(self._reclaiming) !== 0) { return free; }
+    const givers = Memory.load(self._reclaim); const list = Memory.load(self._owners);
+    const asks = Memory.load(self._owner);
+    Memory.store(self._reclaiming, 1);
+    let moved: i64 = 0; let left: i64 = 0;
+    try {
+        for (const i of range(0, givers.length)) {
+            if (size <= free || (!own && list[i] === asks && asks !== 0)) { continue; }
+            if (paging(self) && list[i] !== 0 && !self.resident(list[i])) { continue; }
+            moved += givers[i](size); free = try self.room();
+        }
+        while (whole && paging(self) && size > free) {
+            const o = idlest(self);
+            if (o < 0) { break; }
+            pagedOut(self, o); left += 1; free = try self.room();
+        }
+    } finally { Memory.store(self._reclaiming, 0); }
+    Memory.store(self._pool, returned(self, Memory.load(self._pool)));
+    if (!own && moved === 0 && left === 0) { return free; }
+    console.error(
+        `gpu: ${size / 1000000} MB had no room: ${moved} groups reclaimed and ${left} owners paged out, ` +
+            `${Math.maxI64(free, 0) / 1000000} MB free now`
+    );
+    return free;
+}
+
+/** Bytes of dropped buffers currently kept in the reuse pool. */
+export function Gpu.pooled(self: Gpu): i64 {
+    let pool = Memory.take(self._pool);
+    try { pool = returned(self, pool); } finally { Memory.store(self._pool, pool); }
+    let total: i64 = 0;
+    for (const b of pool) { total += b.size; }
+    return total;
+}
+
+/** Whether `size` bytes fit on the device now (counting pool + carvable VMM chunks, collecting if needed). */
+export function Gpu.fits(self: Gpu, size: i64): bool throws GpuError {
+    for (const turn of range(0, 2)) {
+        if (turn === 1) { collected(); }
+        const pool = returned(self, Memory.load(self._pool));
+        Memory.store(self._pool, pool);
+        let pooled: i64 = 0;
+        for (const b of pool) { pooled += b.size; }
+        if (size <= try self.room() + pooled + carvable(self)) { return true; }
+    }
+    return false;
+}
+
+/** Whether `size` bytes fit after running reclamation (and optionally paging out idle owners). */
+export function Gpu.makes(self: Gpu, size: i64, whole: bool = true): bool throws GpuError {
+    if (try self.fits(size)) { return true; }
+    if (Memory.load(self._recording) !== undefined) { return false; }
+    Memory.store(self._pool, returned(self, Memory.load(self._pool)));
+    return size <= try made(self, size, false, whole);
+}
+
+/** Whether the driver itself has `size` bytes free after draining pool and running reclamation. */
+export function Gpu.driverRoom(self: Gpu, size: i64): bool throws GpuError {
+    if (Memory.load(self._recording) !== undefined) { return size <= try self.room(); }
+    return size <= try made(self, size, true);
+}
+
+// ---- Buffer & Slab Allocation ---------------------------------------------------------------------------------------
+
+/** Allocates a device buffer of `size0` bytes, reusing pooled blocks or carving/allocating as needed. */
+export function blockOf(self: Gpu, size0: i64, constant: bool): Buffer throws GpuError {
+    assert(size0 >= 0);
+    let size = size0 === 0 ? 4 : size0;
+    const asked = size;
+    const grain = calls(self).grain;
+    if (grain > 0 && size >= grain) { size = (size + grain - 1) / grain * grain; }
+    let pool = returned(self, Memory.load(self._pool));
+    let address = 0u; let kept: Vec<Block> = [];
+    const recording = Memory.load(self._recording);
+    const used = constant && recording !== undefined ? recording : [];
+    const isPaged = paging(self); const owner = Memory.load(self._owner);
+    let best: i64 = -1;
+    for (const i of range(0, pool.length)) {
+        const b = pool[i];
+        if (b.size < size || b.size > 2 * size || (best >= 0 && b.size >= pool[best].size)) { continue; }
+        if (isPaged && ownerAt(self, b.address) !== owner) { continue; }
+        let mine = false; for (const u of used) { if (u.address === b.address) { mine = true; } }
+        if (!mine) { best = i; }
+    }
+    for (const i of range(0, pool.length)) {
+        if (i === best) { address = pool[i].address; size = pool[i].size; } else { kept.push(pool[i]); }
+    }
+    if (address === 0u && isPaged) { address = carved(self, size); }
+    if (address === 0u) {
+        Memory.store(self._pool, kept);
+        address = try allocateFresh(self, size, asked, grain, isPaged, recording !== undefined);
+        kept = Memory.load(self._pool);
+    }
+    if (recording !== undefined) {
+        let more = recording; more.push({ size: size, address: address });
+        Memory.store(self._recording, more);
+        if (constant) {
+            let pinned = Memory.take(self._pinned); pinned.push({ size: size, address: address }); Memory.store(self._pinned, pinned);
+        }
+    }
+    Memory.store(self._pool, kept);
+    usingBytes(self, size);
+    if (Profile.recording()) {
+        const at = Profile.now();
+        Profile.event(Profile.DEVICE_GIVEN, at, at, 0, Profile.current(), i64(address), size, 0, 0, 0, "");
+    }
+    return {
+        count: size0 / 4, bytes: size0,
+        _owned: self._nat.own(address, calls(self).free, address, u64(size), self._queue)
+    };
+}
+
+function allocateFresh(self: Gpu, size: i64, asked: i64, grain: i64, isPaged: bool, isRecording: bool): u64 throws GpuError {
+    const takes = grain > 0 ? (size + grain - 1) / grain * grain : size;
+    let free = isRecording ? try self.room() : try made(self, takes, true);
+    let address = isPaged ? carved(self, size) : 0u;
+    if (address !== 0u) { return address; }
+    if (takes > free) { throw noRoom(asked, free); }
+    address = allocBlock(self, size);
+    let more = grain > 0 ? grain : 1 << 20;
+    while (address === 0u && !isRecording) {
+        const short = Memory.load(self._short) + (free - takes) + more;
+        if (short > (try self.memory()).total / SHORT_SHARE) { break; }
+        Memory.store(self._short, short);
+        console.error(`gpu: driver gave none of ${free / 1000000} MB free for ${takes / 1000000} MB; room counts ${short / 1000000} MB less`);
+        free = try made(self, takes, true);
+        if (isPaged) { address = carved(self, size); }
+        if (address === 0u) {
+            if (takes > free) { break; }
+            address = allocBlock(self, size);
+        }
+        more *= 2;
+    }
+    if (address === 0u) { throw noRoom(asked, free); }
+    return address;
+}
+
+/** `count` f32s of device memory, contents undefined. */
+export function Gpu.buffer(self: Gpu, count: i64): Buffer throws GpuError {
+    assert(count >= 0);
+    const b = try self.bytes(count * 4);
+    return { count: count, bytes: b.bytes, _owned: b._owned };
+}
+
+/** `size0` bytes of device memory, contents undefined (`count` is `size0 / 4`). */
+export function Gpu.bytes(self: Gpu, size0: i64): Buffer throws GpuError { return try blockOf(self, size0, false); }
+
+/** Allocates `size` bytes directly from the driver allocator (outside VMM paging, e.g. for hardware video codecs). */
+export function Gpu.driverBytes(self: Gpu, size: i64): Buffer throws GpuError {
+    if (!ops(self).hasStreams || !paging(self)) { return try self.bytes(size); }
+    if (self._nat.call(calls(self).alloc, [self._scratch, u64(size)]) !== 0u) {
+        const way = try self.driverRoom(size);
+        if (!way || self._nat.call(calls(self).alloc, [self._scratch, u64(size)]) !== 0u) {
+            throw noRoom(size, try self.room());
+        }
+    }
+    const address = word(self._nat, self._scratch);
+    return { count: size / 4, bytes: size, _owned: self._nat.own(address, calls(self).free, address, 0u, 0u) };
+}
+
+/** Allocates `sizes` bytes packed into 256-byte-aligned views of large contiguous device slabs. */
+export function Gpu.slab(self: Gpu, sizes: Vec<i64>): Vec<Buffer> throws GpuError {
+    const limit = self.maxBuffer();
+    let out: Vec<Buffer> = []; let first: i64 = 0;
+    while (first < sizes.length) {
+        let end = first; let total: i64 = 0;
+        while (end < sizes.length && (end === first || total + (sizes[end] + 255) / 256 * 256 <= limit)) {
+            total += (sizes[end] + 255) / 256 * 256;
+            end += 1;
+        }
+        const block = try self.bytes(total); let at: i64 = 0;
+        for (const j of range(first, end)) { out.push(block.view(at, sizes[j])); at += (sizes[j] + 255) / 256 * 256; }
+        first = end;
+    }
+    return out;
+}
+
+/** `size` bytes of page-locked host memory, contents undefined. */
+export function Gpu.pinned(self: Gpu, size: i64): Pinned {
+    assert(size > 0);
+    const address = hostBlock(self, size);
+    return { bytes: size, _owned: self._nat.own(address, calls(self).hostFree, address, 0u, 0u), _with: [] };
+}
+
+/** Buffers of `sizes` bytes packed in 512 MiB page-locked host slabs (256-byte aligned). */
+export function Gpu.pinnedSlab(self: Gpu, sizes: Vec<i64>): Vec<Buffer> {
+    if (sizes.length === 0) { return []; }
+    const limit: i64 = 536_870_912;
+    let out: Vec<Buffer> = []; let first: i64 = 0;
+    while (first < sizes.length) {
+        let end = first; let total: i64 = 0;
+        while (end < sizes.length && (end === first || total + (sizes[end] + 255) / 256 * 256 <= limit)) {
+            total += (sizes[end] + 255) / 256 * 256;
+            end += 1;
+        }
+        const p = self.pinned(Math.maxI64(total, 1));
+        const base: Buffer = { count: total / 4, bytes: total, _owned: p._owned };
+        let at: i64 = 0;
+        for (const j of range(first, end)) { out.push(base.view(at, sizes[j])); at += (sizes[j] + 255) / 256 * 256; }
+        first = end;
+    }
+    return out;
+}
+
+/** Returns dropped pooled blocks and oversized staging blocks back to the driver. */
+export function Gpu.trim(self: Gpu): void {
+    assert(Memory.load(self._recording) === undefined);
+    const none: Vec<Block> = [];
+    const pool = Memory.take(self._pool);
+    Memory.store(self._pool, none);
+    for (const b of returned(self, pool)) { freeing(self, b); }
+    slimmed(self);
+}
+
+/** Returns pooled memory and pages out all non-zero owners to host memory while idle; returns bytes released. */
+export function Gpu.release(self: Gpu): i64 {
+    const before = self.taken();
+    self.trim();
+    if (paging(self)) {
+        let gone: Vec<i64> = [];
+        for (const c of Memory.load(self._chunks)) {
+            if (c.owner !== 0 && c.handle !== 0u && !gone.includes(c.owner)) { gone.push(c.owner); }
+        }
+        for (const o of gone) { pagedOut(self, o); }
+        Memory.store(self._missing, !self.resident(Memory.load(self._owner)));
+    }
+    return before - self.taken();
+}
+
+// ---- Host Staging & Low-Level Device Copy Primitives ----------------------------------------------------------------
+
+export function hostBlock(self: Gpu, size: i64): u64 { return ops(self).allocHost(size)!; }
+
+function slimmed(self: Gpu): void {
+    const staging0 = Memory.load(self._staging); const u = Memory.load(self._uploads);
+    if (staging0.size <= STAGING_KEPT && u.blocks[0].size <= STAGING_KEPT && u.blocks[1].size <= STAGING_KEPT) { return; }
+    synced(self)!;
+    const none: Block = { size: 0, address: 0u };
+    const free = calls(self).hostFree; const checkFree = ops(self).checkHostFree;
+    const gone = (b: Block): Block => {
+        if (b.size <= STAGING_KEPT) { return b; }
+        const freed = self._nat.call(free, [b.address]); unledgered(self, free, b.address);
+        if (checkFree) { check(freed, "host memory"); }
+        return none;
+    };
+    let staging = Memory.take(self._staging);
+    try { staging = gone(staging); } finally { Memory.store(self._staging, staging); }
+    let left = Memory.take(self._uploads);
+    try { left.blocks = [gone(left.blocks[0]), gone(left.blocks[1])]; } finally { Memory.store(self._uploads, left); }
+}
+
+export function grownBlock(self: Gpu, cell: Ref<Block>, size: i64): u64 {
+    const held = Memory.load(cell);
+    if (held.size >= size) { return held.address; }
+    if (held.address !== 0u) {
+        const freed = self._nat.call(calls(self).hostFree, [held.address]);
+        unledgered(self, calls(self).hostFree, held.address);
+        if (ops(self).checkHostFree) { check(freed, "host memory"); }
+    }
+    const grown = Math.maxI64(size, held.size * 2);
+    const address = hostBlock(self, grown); ledgered(self, calls(self).hostFree, address, 0u);
+    Memory.store(cell, { size: grown, address: address });
+    return address;
+}
+
+function stagedUpload(self: Gpu, size: i64): u64 {
+    let u = Memory.take(self._uploads);
+    try {
+        const at = (u.used + 255) / 256 * 256;
+        if (u.blocks[u.turn].size >= at + size) {
+            u.used = at + size;
+            return u.blocks[u.turn].address + u64(at);
+        }
+        if (u.used > 0) {
+            check(self._nat.call(calls(self).eventRecord, [self._uploaded[u.turn], self._stream]), "event");
+            u.flying[u.turn] = true;
+        }
+        const next = 1 - u.turn;
+        if (u.flying[next]) {
+            const e = self._uploaded[next]; const wait = calls(self).eventSync;
+            if (wait !== 0u) { check(self._nat.call(wait, [e]), "event"); }
+            else {
+                while (true) {
+                    const rc = self._nat.call(calls(self).eventQuery, [e]);
+                    if (rc !== EVENT_NOT_READY) { check(rc, "event"); break; }
+                }
+            }
+            u.flying[next] = false;
+        }
+        const want = Math.maxI64(Math.maxI64(size, STAGING), u.blocks[u.turn].size);
+        if (u.blocks[next].size < want) {
+            if (u.blocks[next].address !== 0u) {
+                check(self._nat.call(calls(self).hostFree, [u.blocks[next].address]), "host memory");
+                unledgered(self, calls(self).hostFree, u.blocks[next].address);
+            }
+            u.blocks[next] = { size: want, address: hostBlock(self, want) };
+            ledgered(self, calls(self).hostFree, u.blocks[next].address, 0u);
+        }
+        u.turn = next; u.used = size;
+        return u.blocks[next].address;
+    } finally { Memory.store(self._uploads, u); }
+}
+
+export function stagingOf(self: Gpu, size: i64, given: bool = false): u64 {
+    present(self);
+    if (!ops(self).hasStreams) { return grownBlock(self, self._staging, size); }
+    const upload = given && Memory.load(self._recording) === undefined;
+    if (upload) { const n = Memory.take(self._stagings); Memory.store(self._stagings, n + 1); }
+    if (upload && self._uploaded.length === 2) { return stagedUpload(self, size); }
+    const at = (Memory.load(self._staged) + 255) / 256 * 256;
+    const held = Memory.load(self._staging);
+    const need = upload ? at + size : size;
+    if (held.address !== 0u && held.size >= need) {
+        if (upload) { Memory.store(self._staged, need); }
+        return held.address + (upload ? u64(at) : 0u);
+    }
+    if (Memory.load(self._staged) > 0) { synced(self)!; }
+    const address = grownBlock(self, self._staging, Math.maxI64(size, STAGING));
+    if (upload) { Memory.store(self._staged, size); }
+    return address;
+}
+
+export function copied(self: Gpu, since: i64, size: i64, what: string): void {
+    if (since !== 0) {
+        Profile.event(Profile.GPU_COPY, since, self.now(), 0, Profile.current(), i64(self._stream), size, 0, since, -1, what);
+    }
+}
+
+export function copyIn(self: Gpu, target: u64, source: u64, size: i64): void {
+    present(self);
+    const since = ops(self).hasStreams && Profile.recording() ? self.now() : 0;
+    ops(self).copyHtoD(target, source, size, self._stream)!;
+    copied(self, since, size, "copy to device");
+}
+
+export function toDevice(self: Gpu, target: u64, source: u64, size: i64): void {
+    present(self);
+    if (Memory.load(self._recording) !== undefined && ops(self).hasStreams) {
+        check(self._nat.call(calls(self).copyAsync, [target, source, u64(size), self._side]), "copy to device");
+        check(self._nat.call(calls(self).streamSync, [self._side]), "copy to device");
+        return;
+    }
+    copyIn(self, target, source, size);
+}
+
+export function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
+    present(self);
+    if (ops(self).hasStreams) { synced(self)!; }
+    const since = ops(self).hasStreams && Profile.recording() ? self.now() : 0;
+    ops(self).copyDtoH(target, source, size)!;
+    copied(self, since, size, "copy to host");
+}
+
+export function copyPieces(self: Gpu, target: u64, base: u64, size: i64, ats: Vec<i64>): void {
+    present(self);
+    if (ops(self).hasStreams) { synced(self)!; }
+    const since = ops(self).hasStreams && Profile.recording() ? self.now() : 0;
+    ops(self).copyDtoHPieces(target, base, size, ats)!;
+    copied(self, since, size * ats.length, "copy to host");
+}

@@ -1,0 +1,549 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Host/device transfers, async copy streams, file-to-GPU streaming, mmap, and cross-process page-lock accounting.
+import {native, Native, Owned} from "gizlang/native";
+import * as Memory from "gizlang/memory";
+import * as Math from "gizlang/math";
+import * as Profile from "gizlang/profile";
+import * as Task from "gizlang/task";
+import {writeU32LE, writeU64LE, parseI64} from "gizlang/text";
+import {O_RDONLY, O_RDWR, O_CREAT, O_TRUNC} from "gizlang/linux";
+import {
+    GpuError, DRIVER_U32_MASK, EVENT_NO_TIMING, EVENT_NOT_READY, STAGING,
+    UPLOAD_PIECE, LEAVES_KEPT, READ_PART, FILE_PART, FILE_THREADS, READ_SHARE,
+    check, word, symbolOf, libcSymbol
+} from "./backend.giz";
+import {
+    Gpu, Buffer, Pinned, FileMap, Locked, SwapSlice, Mapped, FileRead, Leaving, Block,
+    calls, ops, ledgered, unledgered
+} from "./types.giz";
+import {
+    present, blockOf, stagingOf, grownBlock, hostBlock, copied, copyIn, toDevice, copyOut, copyPieces
+} from "./memory.giz";
+import {held} from "./exec.giz";
+
+// ---- Basic Host/Device Uploads & Downloads --------------------------------------------------------------------------
+
+/** Uploads `data` (f32s) into a newly allocated device buffer. */
+export function Gpu.upload(self: Gpu, data: Vec<f32>): Buffer throws GpuError {
+    const out = try blockOf(self, data.length * 4, true);
+    self.write(out, data);
+    return out;
+}
+
+/** Copies `data` (f32s) into `buffer` starting at element `at`. */
+export function Gpu.write(self: Gpu, buffer: Buffer, data: Vec<f32>, at: i64 = 0): void {
+    assert(at >= 0 && at + data.length <= buffer.count);
+    if (data.length === 0) { return; }
+    const staging = stagingOf(self, data.length * 4, true);
+    self._nat.writeF32(staging, data);
+    toDevice(self, buffer.address() + u64(at * 4), staging, data.length * 4);
+}
+
+/** Downloads `count` f32s (or to end when `-1`) starting at element `at`. */
+export function Gpu.download(self: Gpu, buffer: Buffer, count: i64 = -1, at: i64 = 0): Vec<f32> {
+    assert(at >= 0 && at <= buffer.count);
+    let n = buffer.count - at; if (count >= 0 && count < n) { n = count; }
+    if (n === 0) { self.sync(); return []; }
+    const staging = stagingOf(self, n * 4);
+    if (ops(self).hasStreams) { self.sync(); }
+    copyOut(self, staging, buffer.address() + u64(at * 4), n * 4);
+    return self._nat.readF32(staging, n);
+}
+
+/** Uploads raw `data` bytes into a newly allocated device buffer. */
+export function Gpu.uploadBytes(self: Gpu, data: bytes): Buffer {
+    const out = blockOf(self, data.length, true)!;
+    self.writeBytes(out, data);
+    return out;
+}
+
+/** Copies raw `data` bytes into `buffer` starting at byte `at`. */
+export function Gpu.writeBytes(self: Gpu, buffer: Buffer, data: bytes, at: i64 = 0): void {
+    assert(at >= 0 && at + data.length <= buffer.bytes);
+    if (data.length === 0) { return; }
+    const staging = stagingOf(self, data.length, true);
+    self._nat.write(staging, data);
+    toDevice(self, buffer.address() + u64(at), staging, data.length);
+}
+
+/** Downloads `size` bytes (or to end when `-1`) from `buffer` starting at byte `at`. */
+export function Gpu.downloadBytes(self: Gpu, buffer: Buffer, size: i64 = -1, at: i64 = 0): bytes {
+    assert(at >= 0 && at <= buffer.bytes);
+    let n = buffer.bytes - at; if (size >= 0 && size < n) { n = size; }
+    if (n === 0) { self.sync(); return b""; }
+    return self.downloadPieces(buffer, n, [at])[0];
+}
+
+/** Downloads multiple `size`-byte slices at offsets `ats` after a single sync. */
+export function Gpu.downloadPieces(self: Gpu, buffer: Buffer, size: i64, ats: Vec<i64>): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    if (ats.length === 0 || size === 0) { return out; }
+    for (const at of ats) { assert(at >= 0 && at + size <= buffer.bytes); }
+    const staging = stagingOf(self, size * ats.length);
+    if (ops(self).hasStreams) { self.sync(); }
+    copyPieces(self, staging, buffer.address(), size, ats);
+    for (const j of range(0, ats.length)) { out.push(self._nat.read(staging + u64(j * size), size)); }
+    return out;
+}
+
+/** Copies `buffer` into page-locked host buffer `p` starting at byte `at`. */
+export function Gpu.readInto(self: Gpu, buffer: Buffer, p: Pinned, at: i64): void {
+    assert(at >= 0 && at + buffer.bytes <= p.bytes);
+    if (buffer.bytes > 0) {
+        if (ops(self).hasStreams) { self.sync(); }
+        copyOut(self, p.address() + u64(at), buffer.address(), buffer.bytes);
+    } else {
+        self.sync();
+    }
+}
+
+// ---- Side-Stream Async Transfers & Batch Swap -----------------------------------------------------------------------
+
+/** Starts an asynchronous H2D copy from `p[at..+target.bytes]` on the side stream after prior work completes. */
+export function Gpu.copyAhead(self: Gpu, target: Buffer, p: Pinned, at: i64, timed: bool = false): Vec<u64> {
+    present(self);
+    assert(at >= 0 && at + target.bytes <= p.bytes);
+    let marks: Vec<u64> = [];
+    if (!ops(self).hasStreams) { copyIn(self, target.address(), p.address() + u64(at), target.bytes); return marks; }
+    check(self._nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event");
+    check(self._nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event");
+    if (timed) { marks.push(self.mark(true)); }
+    check(self._nat.call(calls(self).copyAsync, [target.address(), p.address() + u64(at), u64(target.bytes), self._side]), "copy to device");
+    if (timed) { marks.push(self.mark(true)); }
+    return marks;
+}
+
+/** Orders subsequent primary-stream launches after all prior `copyAhead` / `readFiles` transfers on the side stream. */
+export function Gpu.awaitCopies(self: Gpu): void {
+    if (!ops(self).hasStreams) { return; }
+    check(self._nat.call(calls(self).eventRecord, [self._landed, self._side]), "event");
+    check(self._nat.call(calls(self).streamWait, [self._stream, self._landed, 0u]), "event");
+}
+
+/** Blocks the host thread until all prior side-stream copies have finished. */
+export function Gpu.copiesDone(self: Gpu): void {
+    if (!ops(self).hasStreams) { return; }
+    check(self._nat.call(calls(self).streamSync, [self._side]), "copy to device");
+}
+
+/** Swaps each `(dev, pin)` byte range in `ops` via page-locked scratch `tmp` in stream order. */
+export function Gpu.swapPinnedBatch(self: Gpu, swaps: Vec<SwapSlice>, tmp: Pinned): void {
+    if (swaps.length === 0) { return; }
+    let start: i64 = 0;
+    while (start < swaps.length) {
+        let end = start; let used: i64 = 0;
+        while (end < swaps.length && (end === start || used + swaps[end].size <= tmp.bytes)) {
+            assert(swaps[end].size <= tmp.bytes);
+            used += swaps[end].size; end += 1;
+        }
+        let off: i64 = 0;
+        for (const i of range(start, end)) {
+            const op = swaps[i];
+            if (op.size <= 0) { continue; }
+            const devPtr = op.dev.address() + u64(op.devAt);
+            const pinPtr = op.pin.address() + u64(op.pinAt);
+            const tmpPtr = tmp.address() + u64(off);
+            check(self._nat.call(calls(self).toHostAsync, [tmpPtr, devPtr, u64(op.size), self._stream]), "swap to host");
+            check(self._nat.call(calls(self).copyAsync, [devPtr, pinPtr, u64(op.size), self._stream]), "swap to device");
+            off += op.size;
+        }
+        self.sync();
+        off = 0;
+        for (const i of range(start, end)) {
+            const op = swaps[i];
+            if (op.size <= 0) { continue; }
+            self._nat.copy(op.pin.address() + u64(op.pinAt), tmp.address() + u64(off), op.size);
+            off += op.size;
+        }
+        start = end;
+    }
+}
+
+// ---- Async Device-to-Host Leave Queue -------------------------------------------------------------------------------
+
+/** Blocks until the asynchronous D2H copy for `self` has landed in host memory (callable from any thread). */
+export function Leaving.wait(self: Leaving): void {
+    if (self._event === 0u) { return; }
+    const nat = native();
+    if (self._current !== 0u) { nat.call(self._current, [self._context]); }
+    if (self._wait !== 0u) { nat.call(self._wait, [self._event]); return; }
+    while (nat.call(self._query, [self._event]) === EVENT_NOT_READY) { }
+}
+
+/** Enqueues asynchronous D2H copies of `size`-byte slices at `ats` into pooled page-locked memory. */
+export function Gpu.leave(self: Gpu, buffer: Buffer, size: i64, ats: Vec<i64>): Leaving {
+    for (const at of ats) { assert(at >= 0 && at + size <= buffer.bytes); }
+    const c = calls(self); const bytes = size * ats.length;
+    let none: Leaving = {
+        address: 0u, bytes: bytes, _event: 0u,
+        _wait: c.eventSync, _query: c.eventQuery, _current: c.current, _context: c.context
+    };
+    if (bytes === 0) { return none; }
+    let idle = Memory.take(self._leaves); let best: i64 = -1;
+    for (const i of range(0, idle.length)) {
+        if (idle[i].size >= bytes && (best < 0 || idle[i].size < idle[best].size)) { best = i; }
+    }
+    let block: Block = { size: 0, address: 0u };
+    if (best >= 0) { block = idle[best]; idle = idle.slice(0, best).concat(idle.slice(best + 1, idle.length)); }
+    Memory.store(self._leaves, idle);
+    if (best < 0) {
+        const want = Math.maxI64(bytes, STAGING);
+        block = { size: want, address: hostBlock(self, want) };
+        ledgered(self, c.hostFree, block.address, 0u);
+    }
+    none.address = block.address; none.bytes = block.size;
+    if (!ops(self).hasStreams || c.toHostAsync === 0u || c.eventQuery === 0u || Memory.load(self._recording) !== undefined) {
+        if (ops(self).hasStreams) { self.sync(); }
+        copyPieces(self, block.address, buffer.address(), size, ats);
+        return none;
+    }
+    present(self);
+    const since = Profile.recording() ? self.now() : 0; const base = buffer.address();
+    let j: i64 = 0;
+    while (j < ats.length) {
+        let n: i64 = 1;
+        while (j + n < ats.length && ats[j + n] === ats[j] + n * size) { n += 1; }
+        check(self._nat.call(c.toHostAsync, [block.address + u64(j * size), base + u64(ats[j]), u64(n * size), self._stream]), "copy to host");
+        j += n;
+    }
+    let events = Memory.take(self._settles); let event = 0u;
+    if (events.length > 0) { event = events.pop()!; }
+    Memory.store(self._settles, events);
+    if (event === 0u) {
+        check(self._nat.call(c.eventCreate, [self._scratch, EVENT_NO_TIMING]), "event");
+        event = word(self._nat, self._scratch); ledgered(self, c.eventDrop, event, 0u);
+    }
+    check(self._nat.call(c.eventRecord, [event, self._stream]), "event");
+    copied(self, since, bytes, "copy to host");
+    none._event = event;
+    return none;
+}
+
+/** Returns a completed `Leaving` staging block back to the idle pool (evicting smallest above `LEAVES_KEPT`). */
+export function Gpu.left(self: Gpu, l: Leaving): void {
+    if (l._event !== 0u) { held(self, l._event); }
+    if (l.address === 0u) { return; }
+    let idle = Memory.take(self._leaves); idle.push({ size: l.bytes, address: l.address });
+    let kept: i64 = 0; for (const b of idle) { kept += b.size; }
+    const free = calls(self).hostFree; const checkFree = ops(self).checkHostFree;
+    while (kept > LEAVES_KEPT && idle.length > 1) {
+        let least: i64 = 0;
+        for (const i of range(1, idle.length)) { if (idle[i].size < idle[least].size) { least = i; } }
+        const b = idle[least]; idle = idle.slice(0, least).concat(idle.slice(least + 1, idle.length));
+        const freed = self._nat.call(free, [b.address]); unledgered(self, free, b.address);
+        if (checkFree) { check(freed, "host memory"); }
+        kept -= b.size;
+    }
+    Memory.store(self._leaves, idle);
+}
+
+// ---- File I/O, Memory-Mapped Files, and Cross-Process Lock Accounting -----------------------------------------------
+
+function libcOf(self: Gpu, name: string): u64 throws string {
+    const f = libcSymbol(self._nat, name);
+    if (f === 0u) { throw `no ${name} in the C library`; }
+    return f;
+}
+
+function winPositionedIo(nat: Native, fd: i64, host: u64, size: i64, offset: i64, write: bool): bool {
+    const osf = libcSymbol(nat, "_get_osfhandle");
+    const k32 = nat.open("kernel32.dll");
+    if (osf === 0u || k32 === undefined) { return false; }
+    const ioFn = k32.symbol(write ? "WriteFile" : "ReadFile") ?? 0u;
+    if (ioFn === 0u) { return false; }
+    const handle = nat.call(osf, [u64(fd)]);
+    if (handle === 0u || handle === 0xffffffffffffffffu) { return false; }
+    const box = nat.blockOf(new Array(40).fill(0u));
+    let done: i64 = 0;
+    while (done < size) {
+        const chunk = Math.minI64(size - done, 1 << 30);
+        const pos = offset + done;
+        let ov: bytes = new Array(16).fill(0u);
+        writeU32LE(ov, u64(pos) & 0xffffffffu);
+        writeU32LE(ov, (u64(pos) >> 32u) & 0xffffffffu);
+        for (const _ of range(0, 16)) { ov.push(0u); }
+        nat.write(box.address(), ov);
+        const ok = nat.call(ioFn, [handle, host + u64(done), u64(chunk), box.address() + 32u, box.address()]);
+        const raw = nat.read(box.address() + 32u, 4);
+        let moved: i64 = 0;
+        for (const b of range(0, 4)) { moved = moved | (i64(raw[b]) << (8 * b)); }
+        if ((ok & DRIVER_U32_MASK) === 0u || moved <= 0) { return false; }
+        done += moved;
+    }
+    return true;
+}
+
+/** Maps the first `bytes` of open file `fd` read-only and shared (`FileMap`); takes ownership of `fd`. */
+export function Gpu.map(self: Gpu, fd: i64, bytes: i64): FileMap throws string {
+    assert(bytes > 0);
+    const owned = self._nat.own(u64(fd), self._nat.closeRelease(), u64(fd), 0u, 0u);
+    const address = self._nat.call(try libcOf(self, "mmap"), [0u, u64(bytes), 1u, 1u, u64(fd), 0u]);
+    if (address === 0xffffffffffffffffu || address === 0u) { throw "mmap failed"; }
+    return { bytes: bytes, _map: self._nat.own(address, self._nat.unmapRelease(), address, u64(bytes), 0u), _fd: owned };
+}
+
+function readShare(fd: i64, host: u64, parts: u64, count: i64): bool {
+    const reader = sys.fileReader();
+    if (reader === undefined) { return false; }
+    const all = reader.readMany(fd, host, parts, count);
+    reader.dispose();
+    return all;
+}
+
+function fileBytes(self: Gpu, fd: i64, host: u64, offset: i64, size: i64, write: bool): void throws string {
+    const reader = self._reader;
+    if (!write && reader !== undefined && size > READ_PART) {
+        const count = (size + READ_PART - 1) / READ_PART; let list: bytes = b"";
+        for (const i of range(0, count)) {
+            writeU64LE(list, u64(offset + i * READ_PART));
+            writeU64LE(list, u64(Math.minI64(READ_PART, size - i * READ_PART)));
+        }
+        const parts = grownBlock(self, self._parts, list.length);
+        self._nat.write(parts, list);
+        const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), size / FILE_PART));
+        const each = (count + shares - 1) / shares;
+        let threads: Vec<Task.Thread<bool>> = [];
+        for (const i of range(1, shares)) {
+            const first = i * each; const n = Math.minI64(each, count - first);
+            if (n > 0) { threads.push(Task.thread((): bool => readShare(fd, host + u64(first * READ_PART), parts + u64(first * 16), n))); }
+        }
+        let all = reader.readMany(fd, host, parts, Math.minI64(each, count));
+        for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
+        if (all) { return; }
+    }
+    const f = libcSymbol(self._nat, write ? "pwrite" : "pread");
+    if (f === 0u) {
+        if (!winPositionedIo(self._nat, fd, host, size, offset, write)) {
+            throw `${write ? "WriteFile" : "ReadFile"} at ${offset} failed`;
+        }
+        return;
+    }
+    let done: i64 = 0;
+    while (done < size) {
+        const chunk = Math.minI64(size - done, 1_073_741_824);
+        const raw = self._nat.call(f, [u64(fd), host + u64(done), u64(chunk), u64(offset + done)]);
+        if (raw === 0u || raw >= 9223372036854775808u) {
+            throw `${write ? "pwrite" : "pread"} at ${offset + done} failed (${raw === 0u ? "eof" : "io error"})`;
+        }
+        done += i64(raw);
+    }
+}
+
+/** Writes `bytes` of pinned host buffer `p` from byte `at` into open file `fd`. */
+export function Gpu.saveFile(self: Gpu, fd: i64, p: Pinned, at: i64, bytes: i64): void throws string {
+    assert(bytes > 0 && at >= 0 && at + bytes <= p.bytes);
+    try fileBytes(self, fd, p.address() + u64(at), 0, bytes, true);
+}
+
+/** Reads `bytes` from open file `fd` into pinned host buffer `p` starting at byte `at`. */
+export function Gpu.loadFile(self: Gpu, fd: i64, p: Pinned, at: i64, bytes: i64): void throws string {
+    assert(bytes > 0 && at >= 0 && at + bytes <= p.bytes);
+    try fileBytes(self, fd, p.address() + u64(at), 0, bytes, false);
+}
+
+/** Compares `bytes` of pinned host buffer `p` from byte `at` against mapped file `s` in parallel. */
+export function Gpu.same(self: Gpu, p: Pinned, at: i64, s: FileMap, bytes: i64): bool throws string {
+    assert(bytes <= s.bytes && at + bytes <= p.bytes);
+    const compare = try libcOf(self, "memcmp"); const mine = p.address() + u64(at); const file = s.address();
+    const count = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), bytes / FILE_PART));
+    const part = (bytes + count - 1) / count;
+    let threads: Vec<Task.Thread<u64>> = [];
+    for (const i of range(1, count)) {
+        const from = i * part; const size = Math.minI64(part, bytes - from);
+        threads.push(Task.thread((): u64 => native().call(compare, [mine + u64(from), file + u64(from), u64(size)])));
+    }
+    let equal = (self._nat.call(compare, [mine, file, u64(Math.minI64(part, bytes))]) & DRIVER_U32_MASK) === 0u;
+    for (const t of threads) {
+        let rc = 1u; try { rc = t.join(); } catch { throw "a thread of the file compare ended"; }
+        equal = equal && (rc & DRIVER_U32_MASK) === 0u;
+    }
+    return equal;
+}
+
+const LOCKS: string = "/dev/shm/gizlang-locked";
+const lockCount = Task.atomicGlobal("gizhw/gpu locks");
+const LOCK_SHARED: u64 = 1u; const LOCK_ALONE: u64 = 2u; const LOCK_NOW: u64 = 4u;
+
+function flockOf(nat: Native): u64 {
+    const lib = nat.libc();
+    return lib === undefined ? 0u : symbolOf(lib, "flock");
+}
+
+function lockCounted(nat: Native, path: string, bytes: i64): Option<Owned> {
+    const flock = flockOf(nat);
+    if (flock === 0u) { return undefined; }
+    try { sys.makeDirectories(LOCKS); } catch { /* already exists or unavailable */ }
+    const name = `${LOCKS}/${sys.processId()}-${lockCount.fetchAdd(1)}`;
+    for (const _ of range(0, 4)) {
+        let fd: i64 = -1;
+        try { fd = sys.openFd(name, O_RDWR | O_CREAT | O_TRUNC, 384); } catch { return undefined; }
+        const held = nat.own(u64(fd), nat.closeRelease(), u64(fd), 0u, 0u);
+        if (nat.call(flock, [u64(fd), LOCK_SHARED]) !== 0u) { return undefined; }
+        let ok = false;
+        try { sys.writeFd(fd, utf8(`${bytes} ${path}\n`), 0); ok = sys.exists(name) && sys.info(name).size > 0; } catch { ok = false; }
+        if (ok) { return held; }
+    }
+    return undefined;
+}
+
+/** Page-locks mapped file `m` read-only in place for zero-copy DMA and tracks the pin under `/dev/shm`. */
+export function Gpu.lock(self: Gpu, m: FileMap, path: string): Option<Pinned> {
+    const c = calls(self);
+    if (!ops(self).hasStreams || c.hostRegister === 0u || c.hostUnregister === 0u) { return undefined; }
+    const counted = lockCounted(self._nat, path, m.bytes);
+    if (counted === undefined) { return undefined; }
+    try { self._nat.call(try libcOf(self, "posix_fadvise"), [u64(m.fd()), 0u, u64(m.bytes), 3u]); } catch { /* optional hint */ }
+    if ((self._nat.call(c.hostRegister, [m.address(), u64(m.bytes), 8u]) & DRIVER_U32_MASK) !== 0u) { return undefined; }
+    const pin = self._nat.own(m.address(), c.hostUnregister, m.address(), 0u, 0u);
+    return { bytes: m.bytes, _owned: pin, _with: [m._map, counted] };
+}
+
+/** Reports bytes and paths currently page-locked via `Gpu.lock` across processes sharing `/dev/shm`. */
+export function locked(): Locked {
+    const nat = native(); const flock = flockOf(nat);
+    const nothing: Locked = { bytes: 0, pins: 0, paths: [] };
+    if (flock === 0u) { return nothing; }
+    let files = new Map<string, i64>(); let pins: i64 = 0; let names: Vec<string> = [];
+    try { for (const entry of sys.readDir(LOCKS)) { names.push(entry.name); } } catch { return nothing; }
+    for (const name of names) {
+        let fd: i64 = -1;
+        try { fd = sys.openFd(`${LOCKS}/${name}`, O_RDONLY, 0); } catch { continue; }
+        try {
+            if (nat.call(flock, [u64(fd), LOCK_ALONE | LOCK_NOW]) === 0u) {
+                try { sys.unlink(`${LOCKS}/${name}`); } catch { /* another reader removed it */ }
+                continue;
+            }
+            const line = string(sys.readFd(fd, 4096, 0)).split("\n")[0]; const space = line.byteIndexOf(" ");
+            if (space <= 0) { continue; }
+            const bytes = parseI64(line.byteSlice(0, space)).valueOr(0);
+            const path = line.byteSlice(space + 1, line.byteLength);
+            files.set(path, Math.maxI64(files.get(path) ?? 0, bytes)); pins += bytes;
+        } catch { /* skip unreadable count file */ } finally { try { sys.closeFd(fd); } catch { /* ignore */ } }
+    }
+    let total: i64 = 0; let paths: Vec<string> = [];
+    for (const [path, bytes] of files) { total += bytes; paths.push(path); }
+    return { bytes: total, pins: pins, paths: paths };
+}
+
+/** Reads `size` bytes from open file `fd` at `offset` into a newly allocated device buffer. */
+export function Gpu.uploadFile(self: Gpu, fd: i64, offset: i64, size: i64): Buffer throws string {
+    const out = self.bytes(size)!;
+    try self.readFiles([{ fd: fd, buffer: out, at: 0, offset: offset, size: size }]);
+    self.awaitCopies();
+    return out;
+}
+
+/** Reads `size` bytes from `fd` at `offset` into kernel-accessible memory (pinned host RAM on discrete GPUs). */
+export function Gpu.mapFile(self: Gpu, fd: i64, offset: i64, size: i64): Mapped throws string {
+    if (!ops(self).hasStreams) { const b = try self.uploadFile(fd, offset, size); return { bytes: size, address: b.address(), _device: b }; }
+    const p = self.pinned(Math.maxI64(size, 1));
+    try fileBytes(self, fd, p.address(), offset, size, false);
+    return { bytes: size, address: p.address(), _host: p };
+}
+
+/** Overwrites bytes of a `Mapped` region starting at byte `at`. */
+export function Gpu.writeMapped(self: Gpu, m: Mapped, data: bytes, at: i64 = 0): void {
+    assert(at >= 0 && at + data.length <= m.bytes);
+    if (m._device !== undefined) { self.writeBytes(m._device!, data, at); return; }
+    self._nat.write(m.address + u64(at), data);
+}
+
+type SmallReads = { fds: Vec<i64>; hosts: Vec<u64>; offsets: Vec<i64>; sizes: Vec<i64>; targets: Vec<u64>; };
+function noSmall(): SmallReads { return { fds: [], hosts: [], offsets: [], sizes: [], targets: [] }; }
+
+function readParts(f: u64, s: SmallReads, from: i64, to: i64): bool {
+    const nat = native();
+    for (const i of range(from, to)) {
+        if (f === 0u) {
+            if (!winPositionedIo(nat, s.fds[i], s.hosts[i], s.sizes[i], s.offsets[i], false)) { return false; }
+            continue;
+        }
+        let done: i64 = 0;
+        while (done < s.sizes[i]) {
+            const chunk = Math.minI64(s.sizes[i] - done, 1_073_741_824);
+            const raw = nat.call(f, [u64(s.fds[i]), s.hosts[i] + u64(done), u64(chunk), u64(s.offsets[i] + done)]);
+            if (raw === 0u || raw >= 9223372036854775808u) { return false; }
+            done += i64(raw);
+        }
+    }
+    return true;
+}
+
+function smallReads(self: Gpu, s: SmallReads): void throws string {
+    const count = s.fds.length;
+    if (count === 0) { return; }
+    const f = libcSymbol(self._nat, "pread");
+    const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), count / READ_SHARE));
+    const each = (count + shares - 1) / shares;
+    let threads: Vec<Task.Thread<bool>> = [];
+    for (const i of range(1, shares)) {
+        const from = i * each; const to = Math.minI64(count, from + each);
+        if (from < to) { threads.push(Task.thread((): bool => readParts(f, s, from, to))); }
+    }
+    let all = readParts(f, s, 0, Math.minI64(count, each));
+    for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
+    if (!all) { throw "a read of a file batch came short"; }
+    for (const j of range(0, count)) {
+        check(self._nat.call(calls(self).copyAsync, [s.targets[j], s.hosts[j], u64(s.sizes[j]), self._side]), "copy to device")!;
+    }
+}
+
+/** Streams a batch of file ranges into device buffers using double-buffered page-locked halves on the side stream. */
+export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws string {
+    present(self);
+    assert(Memory.load(self._recording) === undefined);
+    const nat = self._nat;
+    for (const r of reads) { assert(r.at >= 0 && r.size >= 0 && r.at + r.size <= r.buffer.bytes); }
+    if (!ops(self).hasStreams) {
+        ops(self).syncDevice()!;
+        for (const r of reads) {
+            try fileBytes(self, r.fd, ops(self).hostPointer(r.buffer.address() + u64(r.at)), r.offset, r.size, false);
+        }
+        return true;
+    }
+    let most: i64 = 0; for (const r of reads) { most = Math.maxI64(most, r.size); }
+    if (most === 0) { return true; }
+    const piece = Math.minI64(most, UPLOAD_PIECE);
+    if (reads.length > 1) {
+        try {
+            const advise = try libcOf(self, "posix_fadvise");
+            for (const r of reads) { if (r.size <= READ_PART) { nat.call(advise, [u64(r.fd), u64(r.offset), u64(r.size), 3u]); } }
+        } catch { /* posix_fadvise optional */ }
+    }
+    check(nat.call(calls(self).streamSync, [self._side]), "copy to device")!;
+    const halves = grownBlock(self, self._reads, 2 * piece);
+    check(nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event")!;
+    check(nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event")!;
+    const since = Profile.recording() ? self.now() : 0;
+    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0; let small = noSmall();
+    for (const r of reads) {
+        let done: i64 = 0;
+        while (done < r.size) {
+            if (used === piece) {
+                try smallReads(self, small); small = noSmall();
+                check(nat.call(calls(self).eventRecord, [self._halves[turn % 2], self._side]), "event")!;
+                turn += 1; used = 0;
+                if (turn >= 2) {
+                    const wait = calls(self).eventSync;
+                    if (wait !== 0u) { check(nat.call(wait, [self._halves[turn % 2]]), "copy to device")!; }
+                    else { check(nat.call(calls(self).streamSync, [self._side]), "copy to device")!; }
+                }
+            }
+            const n = Math.minI64(piece - used, r.size - done);
+            const at = halves + u64((turn % 2) * piece + used);
+            if (n <= READ_PART) {
+                small.fds.push(r.fd); small.hosts.push(at); small.offsets.push(r.offset + done); small.sizes.push(n);
+                small.targets.push(r.buffer.address() + u64(r.at + done));
+            } else {
+                try fileBytes(self, r.fd, at, r.offset + done, n, false);
+                check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]), "copy to device")!;
+            }
+            done += n; used += n; moved += n;
+        }
+    }
+    try smallReads(self, small);
+    copied(self, since, moved, "file to device");
+    return true;
+}

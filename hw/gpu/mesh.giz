@@ -1,0 +1,381 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Multi-GPU peer-to-peer DMA, persistent GpuMesh fabric, and generic P2P collectives (AllReduce, AllGather, AllToAll).
+import * as Memory from "gizlang/memory";
+import * as Math from "gizlang/math";
+import * as K from "../kernel.giz";
+import {GpuError, DRIVER_U32_MASK, word} from "./backend.giz";
+import {Gpu, Buffer, Pinned, GpuMesh, calls, ops} from "./types.giz";
+import {copyIn, copyOut} from "./memory.giz";
+import {} from "./exec.giz";
+import {} from "./transfer.giz";
+
+/** Maximum CTAs launched by One-Shot / Two-Shot P2P collective kernels (each CTA owns an independent barrier slot). */
+export const MESH_MAX_CTAS: i64 = 128;
+/** Payload threshold (F32 elements = 2 MiB) below which One-Shot P2P AllReduce beats Two-Shot RS+AG. */
+const MESH_ONESHOT_FLOATS: i64 = 524288;
+
+// ---- Unified Peer-to-Peer Access & Copy (CUDA / HIP via DriverOps.peerArg) ------------------------------------------
+
+/** Whether `self` can access `other`'s memory directly over peer-to-peer (NVLink / xGMI / PCIe P2P). */
+export function Gpu.canPeer(self: Gpu, other: Gpu): bool {
+    const c = calls(self); const oc = calls(other);
+    if (self.kind !== other.kind || c.peerCan === 0u || c.copyPeer === 0u) { return false; }
+    if (self.kind === "cuda" && (c.context === 0u || oc.context === 0u)) { return false; }
+    if (c.ordinal === oc.ordinal) { return false; }
+    self._nat.write(self._scratch, new Array(8).fill(0u));
+    if (self._nat.call(c.peerCan, [self._scratch, u64(c.ordinal), u64(oc.ordinal)]) !== 0u) { return false; }
+    return (word(self._nat, self._scratch) & DRIVER_U32_MASK) !== 0u;
+}
+
+/** Enables direct peer-to-peer access from `self` to `other`; returns true when peer VA loads are active. */
+export function Gpu.enablePeer(self: Gpu, other: Gpu): bool {
+    if (!self.canPeer(other)) { return false; }
+    const c = calls(self);
+    if (c.peerEnable === 0u) { return false; }
+    self.enter();
+    const st = self._nat.call(c.peerEnable, [ops(other).peerArg, 0u]) & DRIVER_U32_MASK;
+    return st === 0u || st === 704u;
+}
+
+/** Copies `bytes` directly from `src` on `srcGpu` into `dst` on `self` over asynchronous P2P DMA. */
+export function Gpu.copyPeer(
+    self: Gpu, dst: Buffer, srcGpu: Gpu, src: Buffer, bytes: i64, dstOffset: i64 = 0, srcOffset: i64 = 0
+): bool {
+    if (bytes <= 0 || !self.canPeer(srcGpu)) { return false; }
+    const c = calls(self); const oc = calls(srcGpu);
+    const dstPeer = ops(self).peerArg; const srcPeer = ops(srcGpu).peerArg;
+    self.enter();
+    if (c.peerEnable !== 0u) {
+        const st = self._nat.call(c.peerEnable, [srcPeer, 0u]) & DRIVER_U32_MASK;
+        if (st !== 0u && st !== 704u) { return false; }
+    }
+    if (oc.eventRecord !== 0u && c.streamWait !== 0u && srcGpu._ahead !== 0u) {
+        srcGpu.enter();
+        if (srcGpu._nat.call(oc.eventRecord, [srcGpu._ahead, srcGpu._stream]) !== 0u) { return false; }
+        self.enter();
+        if (self._nat.call(c.streamWait, [self._stream, srcGpu._ahead, 0u]) !== 0u) { return false; }
+    } else {
+        try { srcGpu.sync(); } catch { return false; }
+        self.enter();
+    }
+    const rc = self._nat.call(c.copyPeer, [
+        dst.address() + u64(dstOffset), dstPeer, src.address() + u64(srcOffset), srcPeer, u64(bytes), self._stream
+    ]);
+    return rc === 0u;
+}
+
+function copyStaged(
+    self: Gpu, dst: Buffer, srcGpu: Gpu, src: Buffer, bytes: i64, pin: Pinned, dstOffset: i64, srcOffset: i64
+): void {
+    let done: i64 = 0;
+    while (done < bytes) {
+        const chunk = Math.minI64(bytes - done, pin.bytes);
+        srcGpu.enter();
+        if (ops(srcGpu).hasStreams) { srcGpu.sync(); }
+        copyOut(srcGpu, pin.address(), src.address() + u64(srcOffset + done), chunk);
+        self.enter();
+        copyIn(self, dst.address() + u64(dstOffset + done), pin.address(), chunk);
+        self.sync();
+        done += chunk;
+    }
+}
+
+/** Copies `bytes` from `src` on `srcGpu` to `dst` on `self`, preferring P2P DMA and falling back to pinned staging. */
+export function Gpu.copyBetween(
+    self: Gpu, dst: Buffer, srcGpu: Gpu, src: Buffer, bytes: i64, pin: Option<Pinned> = undefined,
+    dstOffset: i64 = 0, srcOffset: i64 = 0
+): bool {
+    if (bytes <= 0) { return true; }
+    if (self.copyPeer(dst, srcGpu, src, bytes, dstOffset, srcOffset)) { return true; }
+    if (pin !== undefined && pin!.bytes > 0) {
+        copyStaged(self, dst, srcGpu, src, bytes, pin!, dstOffset, srcOffset);
+        return true;
+    }
+    return false;
+}
+
+// ---- Persistent Multi-GPU Collective Fabric -------------------------------------------------------------------------
+
+/** Builds a persistent `GpuMesh` over `gpus` with symmetric scratch buffers and pre-enabled P2P links. */
+export function meshOf(gpus: Vec<Gpu>, scratchFloats: i64 = 262144): GpuMesh throws GpuError {
+    const n = gpus.length;
+    let fullPeer = n > 1 && n <= 16;
+    if (fullPeer) {
+        for (const i of range(0, n)) {
+            for (const j of range(0, n)) {
+                if (i !== j && !gpus[i].enablePeer(gpus[j])) { fullPeer = false; }
+            }
+        }
+    }
+    const sz = Math.maxI64(1024, scratchFloats);
+    let signals: Vec<Buffer> = [];
+    let scratch: Vec<Buffer> = [];
+    for (const r of range(0, n)) {
+        gpus[r].enter();
+        const sig = try gpus[r].buffer(MESH_MAX_CTAS * 2);
+        gpus[r].zero(sig, 0, MESH_MAX_CTAS * 2);
+        signals.push(sig);
+        scratch.push(try gpus[r].buffer(sz));
+    }
+    let pin: Option<Pinned> = undefined;
+    if (!fullPeer && n > 1) { gpus[0].enter(); pin = gpus[0].pinned(sz * 4); }
+    if (n > 0) { gpus[0].enter(); }
+    return { gpus, fullPeer, signals, scratch, scratchFloats: sz, step: Memory.create(0), pin };
+}
+
+/** Advances and returns the next monotonic barrier generation for custom P2P collective kernels on `self`. */
+export function GpuMesh.nextStep(self: GpuMesh): i64 {
+    const gen = Memory.load(self.step) + 1;
+    Memory.store(self.step, gen);
+    return gen;
+}
+
+/** Emits a per-CTA lock-free cross-GPU P2P arrival barrier into kernel `k` (Graph capture-safe). */
+export function emitMeshBarrier(k: mut K.Kernel, sigs: Vec<i64>, rank: i64, cta: i64, phase: i64, gen: i64): void {
+    k.barrier();
+    k.when(k.eq(k.tid(), k.long(0)));
+    const slot = k.add(k.mul(cta, k.long(2)), k.long(phase));
+    k.storeRelease(sigs[rank], slot, gen);
+    for (const p of range(0, sigs.length)) {
+        if (p === rank) { continue; }
+        k.loop();
+        const v = k.loadAcquire(sigs[p], slot);
+        k.breakIf(k.ge(v, gen));
+        k.endLoop();
+    }
+    k.end();
+    k.barrier();
+}
+
+function p2pOneShotAllReduceKernel(n: i64, rank: i64): K.Kernel {
+    let k = K.kernel(`p2p_oneshot_ar_${n}_${rank}`, 256);
+    const dst = k.buffer("dst", K.E_F32);
+    let srcs: Vec<i64> = []; for (const p of range(0, n)) { srcs.push(k.buffer(`src${p}`, K.E_F32)); }
+    let sigs: Vec<i64> = []; for (const p of range(0, n)) { sigs.push(k.buffer(`sig${p}`, K.E_I32)); }
+    const count = k.scalar("count"); const gen = k.to(K.I32, k.scalar("gen"));
+    const cta = k.gid(); const stride = k.mul(k.long(256), k.long(MESH_MAX_CTAS));
+    emitMeshBarrier(k, sigs, rank, cta, 0, gen);
+    const idx = k.repeat(k.add(k.mul(cta, k.long(256)), k.tid()), count, stride);
+    let sum = k.load(srcs[0], idx);
+    for (const p of range(1, n)) { sum = k.add(sum, k.load(srcs[p], idx)); }
+    k.store(dst, idx, sum);
+    k.next();
+    emitMeshBarrier(k, sigs, rank, cta, 1, gen);
+    return k;
+}
+
+function p2pReduceScatterKernel(n: i64, rank: i64): K.Kernel {
+    let k = K.kernel(`p2p_rs_${n}_${rank}`, 256);
+    const out = k.buffer("out", K.E_F32);
+    let srcs: Vec<i64> = []; for (const p of range(0, n)) { srcs.push(k.buffer(`src${p}`, K.E_F32)); }
+    let sigs: Vec<i64> = []; for (const p of range(0, n)) { sigs.push(k.buffer(`sig${p}`, K.E_I32)); }
+    const sliceStart = k.scalar("sliceStart"); const sliceLen = k.scalar("sliceLen");
+    const gen = k.to(K.I32, k.scalar("gen")); const cta = k.gid();
+    emitMeshBarrier(k, sigs, rank, cta, 0, gen);
+    const stride = k.mul(k.long(256), k.long(MESH_MAX_CTAS));
+    const off = k.repeat(k.add(k.mul(cta, k.long(256)), k.tid()), sliceLen, stride);
+    const gIdx = k.add(sliceStart, off);
+    let sum = k.load(srcs[0], gIdx);
+    for (const p of range(1, n)) { sum = k.add(sum, k.load(srcs[p], gIdx)); }
+    k.store(out, off, sum);
+    k.next();
+    emitMeshBarrier(k, sigs, rank, cta, 1, gen);
+    return k;
+}
+
+function p2pAllGatherKernel(n: i64, rank: i64): K.Kernel {
+    let k = K.kernel(`p2p_ag_${n}_${rank}`, 256);
+    const dst = k.buffer("dst", K.E_F32);
+    let srcs: Vec<i64> = []; for (const p of range(0, n)) { srcs.push(k.buffer(`src${p}`, K.E_F32)); }
+    let sigs: Vec<i64> = []; for (const p of range(0, n)) { sigs.push(k.buffer(`sig${p}`, K.E_I32)); }
+    const count = k.scalar("count"); const chunk = k.scalar("chunk");
+    const gen = k.to(K.I32, k.scalar("gen")); const cta = k.gid();
+    emitMeshBarrier(k, sigs, rank, cta, 0, gen);
+    const stride = k.mul(k.long(256), k.long(MESH_MAX_CTAS));
+    const idx = k.repeat(k.add(k.mul(cta, k.long(256)), k.tid()), count, stride);
+    const owner = k.udiv(idx, chunk); const localOff = k.urem(idx, chunk);
+    const acc = k.variable(k.float(0.0));
+    for (const p of range(0, n)) {
+        k.when(k.eq(owner, k.long(p))); k.set(acc, k.load(srcs[p], localOff)); k.end();
+    }
+    k.store(dst, idx, k.get(acc));
+    k.next();
+    emitMeshBarrier(k, sigs, rank, cta, 1, gen);
+    return k;
+}
+
+function peerCopyKernel(): K.Kernel {
+    let k = K.kernel("peer_copy_f32", 256);
+    const dst = k.buffer("dst", K.E_F32); const src = k.buffer("src", K.E_F32);
+    const n = k.scalar("n"); const i = k.global();
+    k.when(k.lt(i, n)); k.store(dst, i, k.load(src, i)); k.end();
+    return k;
+}
+
+function peerAddKernel(): K.Kernel {
+    let k = K.kernel("peer_add_f32", 256);
+    const dst = k.buffer("dst", K.E_F32); const src = k.buffer("src", K.E_F32);
+    const n = k.scalar("n"); const i = k.global();
+    k.when(k.lt(i, n)); k.store(dst, i, k.add(k.load(dst, i), k.load(src, i))); k.end();
+    return k;
+}
+
+/** Zero-allocation multi-GPU AllReduce sum across `self` (One-Shot P2P, Two-Shot RS+AG, or host-staged fallback). */
+export function GpuMesh.allReduce(self: GpuMesh, bufs: Vec<Buffer>, count: i64): bool throws GpuError {
+    const n = self.gpus.length;
+    assert(bufs.length === n);
+    if (n <= 1 || count <= 0) { return true; }
+    if (self.fullPeer) {
+        if (count <= MESH_ONESHOT_FLOATS && count <= self.scratchFloats) {
+            const gen = self.nextStep();
+            const ctas = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, (count + 255) / 256));
+            for (const r of range(0, n)) {
+                const g = self.gpus[r]; g.enter();
+                const arK = g.compile(`hw p2p_oneshot_ar ${n} ${r}`, (): K.Kernel => p2pOneShotAllReduceKernel(n, r));
+                let args: Vec<u64> = [self.scratch[r].address()];
+                for (const p of range(0, n)) { args.push(bufs[p].address()); }
+                for (const p of range(0, n)) { args.push(self.signals[p].address()); }
+                args.push(u64(count)); args.push(u64(gen));
+                g.launch(arK, ctas, 256, args)!;
+                const copyK = g.compile("hw peer_copy_f32", (): K.Kernel => peerCopyKernel());
+                g.launch(copyK, (count + 255) / 256, 256, [bufs[r].address(), self.scratch[r].address(), u64(count)])!;
+            }
+            self.gpus[0].enter();
+            return true;
+        }
+        const chunk = (count + n - 1) / n;
+        if (chunk <= self.scratchFloats) {
+            const gen = self.nextStep(); const gen2 = self.nextStep();
+            const ctasRs = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, (chunk + 255) / 256));
+            const ctasAg = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, (count + 255) / 256));
+            for (const r of range(0, n)) {
+                const g = self.gpus[r]; g.enter();
+                const start = r * chunk; const len = Math.maxI64(0, Math.minI64(chunk, count - start));
+                const rsK = g.compile(`hw p2p_rs ${n} ${r}`, (): K.Kernel => p2pReduceScatterKernel(n, r));
+                let args: Vec<u64> = [self.scratch[r].address()];
+                for (const p of range(0, n)) { args.push(bufs[p].address()); }
+                for (const p of range(0, n)) { args.push(self.signals[p].address()); }
+                args.push(u64(start)); args.push(u64(len)); args.push(u64(gen));
+                g.launch(rsK, ctasRs, 256, args)!;
+            }
+            for (const r of range(0, n)) {
+                const g = self.gpus[r]; g.enter();
+                const agK = g.compile(`hw p2p_ag ${n} ${r}`, (): K.Kernel => p2pAllGatherKernel(n, r));
+                let args: Vec<u64> = [bufs[r].address()];
+                for (const p of range(0, n)) { args.push(self.scratch[p].address()); }
+                for (const p of range(0, n)) { args.push(self.signals[p].address()); }
+                args.push(u64(count)); args.push(u64(chunk)); args.push(u64(gen2));
+                g.launch(agK, ctasAg, 256, args)!;
+            }
+            self.gpus[0].enter();
+            return true;
+        }
+    }
+    return try allReduceSum(self.gpus, bufs, count);
+}
+
+/** Direct P2P AllGather: gathers `sliceCount` F32 elements from each rank's `srcs[p]` into `dsts[r]`. */
+export function GpuMesh.allGather(self: GpuMesh, srcs: Vec<Buffer>, dsts: Vec<Buffer>, sliceCount: i64): bool throws GpuError {
+    const n = self.gpus.length;
+    if (n <= 1 || sliceCount <= 0) { return true; }
+    const total = n * sliceCount;
+    if (self.fullPeer) {
+        const gen = self.nextStep();
+        const ctas = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, (total + 255) / 256));
+        for (const r of range(0, n)) {
+            const g = self.gpus[r]; g.enter();
+            const agK = g.compile(`hw p2p_ag ${n} ${r}`, (): K.Kernel => p2pAllGatherKernel(n, r));
+            let args: Vec<u64> = [dsts[r].address()];
+            for (const p of range(0, n)) { args.push(srcs[p].address()); }
+            for (const p of range(0, n)) { args.push(self.signals[p].address()); }
+            args.push(u64(total)); args.push(u64(sliceCount)); args.push(u64(gen));
+            g.launch(agK, ctas, 256, args)!;
+        }
+        self.gpus[0].enter();
+        return true;
+    }
+    for (const r of range(0, n)) {
+        for (const p of range(0, n)) {
+            self.gpus[r].copyBetween(dsts[r], self.gpus[p], srcs[p], sliceCount * 4, self.pin, p * sliceCount * 4, 0);
+        }
+    }
+    self.gpus[0].enter();
+    return false;
+}
+
+/** Direct P2P All-to-All exchange across all ranks according to `bytesMatrix`. */
+export function GpuMesh.allToAll(
+    self: GpuMesh, sendBufs: Vec<Buffer>, recvBufs: Vec<Buffer>,
+    sendOffsets: Vec<i64>, recvOffsets: Vec<i64>, bytesMatrix: Vec<i64>
+): bool {
+    const n = self.gpus.length;
+    if (n <= 1) { return true; }
+    let usedPeer = true;
+    for (const dst of range(0, n)) {
+        for (const src of range(0, n)) {
+            const bytes = bytesMatrix[src * n + dst];
+            if (bytes <= 0) { continue; }
+            const sOff = sendOffsets[src * n + dst]; const rOff = recvOffsets[dst * n + src];
+            if (src === dst) {
+                const g = self.gpus[dst]; g.enter();
+                const copyK = g.compile("hw peer_copy_f32", (): K.Kernel => peerCopyKernel());
+                const floats = bytes / 4;
+                if (floats > 0) {
+                    g.launch(copyK, (floats + 255) / 256, 256, [
+                        recvBufs[dst].address() + u64(rOff), sendBufs[src].address() + u64(sOff), u64(floats)
+                    ]);
+                }
+            } else if (!self.gpus[dst].copyPeer(recvBufs[dst], self.gpus[src], sendBufs[src], bytes, rOff, sOff)) {
+                usedPeer = false;
+                if (self.pin !== undefined && self.pin!.bytes > 0) {
+                    copyStaged(self.gpus[dst], recvBufs[dst], self.gpus[src], sendBufs[src], bytes, self.pin!, rOff, sOff);
+                } else {
+                    self.gpus[src].enter();
+                    const tmp = self.gpus[src].downloadBytes(sendBufs[src], bytes, sOff);
+                    self.gpus[dst].enter();
+                    self.gpus[dst].writeBytes(recvBufs[dst], tmp, rOff);
+                }
+            }
+        }
+    }
+    self.gpus[0].enter();
+    return usedPeer;
+}
+
+/** Stateless multi-GPU AllReduce sum over F32 buffers `bufs` (`count` floats per GPU). */
+export function allReduceSum(gpus: Vec<Gpu>, bufs: Vec<Buffer>, count: i64): bool throws GpuError {
+    assert(gpus.length === bufs.length);
+    const n = gpus.length;
+    if (n <= 1 || count <= 0) { return true; }
+    let allPeer = true;
+    for (const r of range(1, n)) {
+        if (!gpus[0].canPeer(gpus[r]) || !gpus[r].canPeer(gpus[0])) { allPeer = false; break; }
+    }
+    if (allPeer) {
+        const root = gpus[0]; root.enter();
+        const tmp = try root.buffer(count);
+        const addK = root.compile("hw peer_add_f32", (): K.Kernel => peerAddKernel());
+        for (const r of range(1, n)) {
+            if (!root.copyPeer(tmp, gpus[r], bufs[r], count * 4)) { allPeer = false; break; }
+            root.enter();
+            root.launch(addK, (count + 255) / 256, 256, [bufs[0].address(), tmp.address(), u64(count)])!;
+        }
+        if (allPeer) {
+            for (const r of range(1, n)) { gpus[r].copyPeer(bufs[r], root, bufs[0], count * 4); }
+            root.enter();
+            return true;
+        }
+    }
+    let acc: Vec<f64> = new Array(count).fill(0.0);
+    for (const r of range(0, n)) {
+        gpus[r].enter();
+        const vals = gpus[r].download(bufs[r], count);
+        for (const i of range(0, count)) { acc[i] += f64(vals[i]); }
+    }
+    const out: Vec<f32> = acc.map<f32>((v): f32 => v);
+    for (const r of range(0, n)) { gpus[r].enter(); gpus[r].write(bufs[r], out); }
+    gpus[0].enter();
+    return false;
+}
