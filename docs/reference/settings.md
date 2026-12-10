@@ -114,6 +114,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_PROFILE_GPU` | kernels: a GPU runs the kernels of its recorded graphs one by one, so each is timed (slower). | program, profile |
 | `GIZLANG_PROFILE_HZ` | Samples per second of each thread's CPU time, at most 10000; by default 997. | program, profile |
 | `GIZLANG_PROFILE_LIMIT` | The bytes at which a profile file stops. The default is 1 GiB. | program, profile |
+| `GIZLANG_PROFILE_RUNNER` | Path to a custom Gizlang profiler entry point (for example one that registers domain plugins) run by giz profile. | profile |
 | `GIZLANG_PROFILE_START` | paused starts the recording paused; write record, pause or end into the file named control in the profile file's folder. | program, profile |
 | `GIZLANG_TASK_STACK` | Bytes of stack for each task; values under 64 KiB are ignored, and by default each task gets 8 MiB. | program |
 | `GIZLANG_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
