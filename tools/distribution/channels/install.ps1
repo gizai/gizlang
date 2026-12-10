@@ -83,7 +83,11 @@
 				}
 			} finally { $Out.Dispose(); $In.Dispose() }
 		} finally { $Resp.Dispose() }
-		$Actual = (Get-FileHash -Algorithm SHA256 $Installer).Hash.ToLower()
+		$Sha = [Security.Cryptography.SHA256]::Create()
+		$Stream = [IO.File]::OpenRead($Installer)
+		try {
+			$Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
+		} finally { $Stream.Dispose(); $Sha.Dispose() }
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
 		# Self-heal any stale or mismatched bin\giz.exe inside an owned Gizlang root before running the verified installer.
 		$ExistingBin = Join-Path $Root 'bin\giz.exe'
