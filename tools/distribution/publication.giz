@@ -3,7 +3,7 @@
 
 // Private source invocation only. Release owns signatures, identities and catalog schemas; SDK Dir owns durable
 // publication. This producer never signs a candidate.
-import { Dir, Stream, IoError, osError, FileInfo, Output, READ, WRITE, CREATE, NOT_FOUND, IO_FAILURE, DENIED
+import { Dir, Stream, IoError, osError, FileInfo, Output, READ, WRITE, CREATE, TRUNCATE, NOT_FOUND, IO_FAILURE, DENIED
 } from "gizlang/system";
 import {Json, parseUnique, stringify} from "gizlang/json";
 import * as Crypto from "gizlang/crypto";
@@ -224,23 +224,30 @@ function publishArchive(
     rootPath: string, root: Dir, objects: Dir, release: Release.Release, envelopeSha256: string
 ): bool throws string {
     root.makeDirectories("archives").mapErr(e => `Cannot prepare the archive directory: ${e.message()}`);
-    // Build .core and all modular part archives concurrently (installers only fetch part archives, never a monolithic tar).
+    // Build .core and all modular part archives with bounded workers so zstd threads saturate cores without thrashing.
     let jobs: Vec<{ files: Vec<Release.File>; name: string; }> = [
         { files: Native.partFiles(release.files, ""), name: Release.partArchive(envelopeSha256, "") }
     ];
     for (const part of Native.parts(release.files)) {
         jobs.push({ files: Native.partFiles(release.files, part), name: Release.partArchive(envelopeSha256, part) });
     }
+    const allJobs = jobs;
+    const next = Task.atomic(0);
+    const workers: i64 = allJobs.length < 4 ? allJobs.length : 4;
     let tasks: Vec<Task.Task<string>> = [];
-    for (const j of jobs) {
-        const job = j;
+    for (const _w of range(0, workers)) {
         tasks.push(Task.spawn((): string => {
-            try {
-                using r = sys.directory(rootPath).mapErr(e => `Release root is unavailable: ${e.message()}`);
-                using o = r.sub("objects/sha256").mapErr(e => `Release objects are unavailable: ${e.message()}`);
-                publishTar(rootPath, r, o, job.files, job.name);
-                return "";
-            } catch (e) { return `${job.name}: ${e}`; }
+            while (true) {
+                const idx = next.fetchAdd(1);
+                if (idx >= allJobs.length) { break; }
+                const job = allJobs[idx];
+                try {
+                    using r = sys.directory(rootPath).mapErr(e => `Release root is unavailable: ${e.message()}`);
+                    using o = r.sub("objects/sha256").mapErr(e => `Release objects are unavailable: ${e.message()}`);
+                    publishTar(rootPath, r, o, job.files, job.name);
+                } catch (e) { return `${job.name}: ${e}`; }
+            }
+            return "";
         }));
     }
     let firstErr = "";
@@ -260,20 +267,22 @@ function publishTar(
     if (existing.kind === "file" && existing.size > 0) { return true; }
     if (existing.kind !== "") { throw "An archive of this release exists and is empty"; }
     const tar = `.build-${name}.tar`; const packed = `${tar}.zst`;
-    const written = archives.replaceWith(tar, (output): i64 throws IoError => {
-        return writeTar(objects, files, output);
-    }).valueOr(-1);
+    // Write scratch tar without per-file fsync; durability is established on the final renamed .tar.zst.
+    let written: i64 = -1;
+    try {
+        using out = archives.open(tar, WRITE | CREATE | TRUNCATE);
+        written = writeTar(objects, files, out);
+    } catch { written = -1; }
     if (written !== Release.tarSize(files)) {
         try { archives.remove(tar); } catch {}
         throw "Cannot write the release tar";
     }
     const folder = `${rootPath}/archives/`;
-    // A 128 MiB window finds the LLVM tools' shared code across files (126 MB -> 96 MB); it is the
-    // decoders' default limit (sdk/core/compress.giz, zstd -d), so no reader needs a flag. Level 12 on 8 threads:
-    // the LLVM part took 2 s for 69 MB, where level 19 on 4 took 30 s for 60 MB (2026-11-16).
+    // A 128 MiB window finds shared code across files and stays within the decoders' default limit.
+    // Level 9 on 4 threads across 4 workers keeps CPU saturated without thread oversubscription.
     let compressed: Option<Output> = undefined;
     try {
-        compressed = sys.run("zstd", ["-12", "--long=27", "-T8", "-q", "-f", "-o", folder + packed, folder + tar]);
+        compressed = sys.run("zstd", Release.zstdArchiveArgs(folder + packed, folder + tar));
     } catch {}
     try { archives.remove(tar); } catch {}
     if (compressed === undefined) { throw "zstd is required to publish a release archive"; }
@@ -344,7 +353,7 @@ function publishLocked(
     const catalog = selectCatalog(previous, entry);
     root.makeDirectories("objects/sha256").mapErr(e => `Cannot prepare the durable object directory: ${e.message()}`);
     using objects = root.sub("objects/sha256").mapErr(e => `Public object capability is unavailable: ${e.message()}`);
-    publishObjects(objects, request, release, envelope);
+    publishObjects(policy.root, objects, request, release, envelope);
     publishArchive(policy.root, root, objects, release, request.envelopeSha256);
     const committed = root.replaceFile("release-catalog.json", utf8(catalog)).valueOr(-1);
     if (committed !== catalog.byteLength) {
@@ -353,11 +362,39 @@ function publishLocked(
     return { release, envelopeSha256: request.envelopeSha256, installerSha256: request.installer.file.sha256, catalog };
 }
 function publishObjects(
-    objects: Dir, request: Request, release: Release.Release, envelope: bytes
+    rootPath: string, objects: Dir, request: Request, release: Release.Release, envelope: bytes
 ): bool throws string {
-    using payload = sys.directory(request.payloadRoot).mapErr(e => `Pinned payload directory is unavailable: ${e.message()}`);
-    for (const file of release.files) {
-        publishArtifact(objects, payload, file.path, file, release.target);
+    // Audit and publish pinned payload files across parallel workers (each opens its own Dir handle).
+    const files = release.files;
+    if (files.length > 0) {
+        const workers: i64 = files.length < 16 ? files.length : 16;
+        const chunk: i64 = (files.length + workers - 1) / workers;
+        const payloadRoot = request.payloadRoot;
+        const targetId = release.target;
+        let tasks: Vec<Task.Task<string>> = [];
+        let i: i64 = 0;
+        while (i < files.length) {
+            const end = i + chunk < files.length ? i + chunk : files.length;
+            const slice = files.slice(i, end);
+            tasks.push(Task.spawn((): string => {
+                try {
+                    using r = sys.directory(rootPath).mapErr(e => `Release root is unavailable: ${e.message()}`);
+                    using objs = r.sub("objects/sha256").mapErr(e => `Public object capability is unavailable: ${e.message()}`);
+                    using payload = sys.directory(payloadRoot).mapErr(e => `Pinned payload directory is unavailable: ${e.message()}`);
+                    for (const file of slice) {
+                        publishArtifact(objs, payload, file.path, file, targetId);
+                    }
+                    return "";
+                } catch (e) { return `${e}`; }
+            }));
+            i = end;
+        }
+        let firstErr = "";
+        for (const t of tasks) {
+            const err = Task.join(t).valueOr("publishObjects worker stopped");
+            if (err !== "" && firstErr === "") { firstErr = err; }
+        }
+        if (firstErr !== "") { throw firstErr; }
     }
     using installer = sys.directory(Path.dirname(request.installer.source))
         .mapErr(e => `Installer parent is unavailable: ${e.message()}`);
