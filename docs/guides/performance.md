@@ -396,21 +396,26 @@ Domain packages can extend `giz profile` without modifying the core profiler eng
 - `analyzers` (`AnalyzerPlugin`): domain-specific causes ranked alongside core causes in `giz profile explain SESSION`.
 - `sections` (`SectionPlugin`): optional extra JSON fields appended to built-in resource views (such as `gpu`).
 
-A custom profiler entry point imports `runProfile` from `@giz/tools/perf/profile` and passes its plugins:
+A custom profiler entry point imports `runProfile` from `@giz/tools/perf/profile`, optionally includes the built-in
+`gpuPlugin` from `@giz/tools/perf/gpu/plugin`, and passes its plugin list:
 
 ```gizlang
 import {runProfile} from "@giz/tools/perf/profile";
+import {gpuPlugin} from "@giz/tools/perf/gpu/plugin";
 import {Plugin} from "@giz/tools/perf/plugin";
 
 export function main(): i64 {
-    const plugins: Vec<Plugin> = [];
+    const plugins: Vec<Plugin> = [gpuPlugin()];
     return runProfile(sys.arguments(), plugins);
 }
 ```
 
-`giz profile` resolves its runner in order: `GIZLANG_PROFILE_RUNNER`, a paired workspace's `tools/perf/main.giz`, the
-core `tools/perf/profile.giz`, or the shipped profiler in an installed toolchain. `giz profile capabilities` lists each
-loaded plugin alongside the host recording capabilities.
+The default public entry point (`tools/perf/profile.giz`) wires `[gpuPlugin()]` so `resource SESSION gpu`,
+`resource SESSION gpu --kernels`, `compare --measure gpu`, GPU causes in `explain`, and GPU wrapper frame skipping work
+out of the box, while `runProfile(args, plugins)` remains generic and can run with `[]` (pure CPU/host profiling) or
+additional domain plugins. `giz profile` resolves its runner in order: `GIZLANG_PROFILE_RUNNER`, a paired workspace's
+`tools/perf/main.giz`, the core `tools/perf/profile.giz`, or the shipped profiler in an installed toolchain. `giz
+profile capabilities` lists each loaded plugin alongside the host recording capabilities.
 
 ## Limits
 
@@ -436,9 +441,13 @@ loaded plugin alongside the host recording capabilities.
 
 The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes have one declaration,
 `sdk/core/profile-format.giz`, shared by the recorder, C hooks, SDK and reader.
-`tools/perf/format.giz` decodes it; `metrics.giz` owns selection and sample measurements; `analysis.giz`
-owns causal diagnosis and resource views; `plugin.giz` defines the plugin interface; `session.giz` owns recording
-lifecycle and envelopes.
+`tools/perf/format.giz` decodes it; `metrics.giz` owns selection and sample measurements; `graph.giz` builds the causal
+graph and critical paths; `stats.giz` owns comparison statistics, timeline bucketing, and event grouping; `resources.giz`
+owns host I/O, network, and memory views; `explain.giz` ranks core causes; `plugin.giz` defines the plugin interface;
+`gpu/` (`view.giz`, `kernels.giz`, `plugin.giz`) isolates GPU timing, code inspection, comparison, and causal analysis
+as a standalone plugin; `session.giz` owns recording lifecycle and envelopes; `cli.giz`, `record.giz`, `commands.giz`,
+and `trace.giz` implement the CLI verbs behind the thin `profile.giz` entry point (`analysis.giz` and `kernels.giz` stay
+thin re-export facades).
 `display.giz` renders answers without reading a recording. Source lines use the host's `addr2line`;
 symbol names use `nm`. `capabilities` reports whether source-line resolution through `addr2line` is available.
 Release packaging follows the reader's imports and preserves their relative paths under
