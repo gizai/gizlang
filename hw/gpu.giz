@@ -691,7 +691,7 @@ function cudaWith(nat: Native, lib: Library, ordinal: i64 = 0): Option<Gpu> {
         dropGraph: symbolOf(lib, "cuGraphDestroy"),
         dropExec: symbolOf(lib, "cuGraphExecDestroy"),
         copyAsync: symbolOf(lib, "cuMemcpyHtoDAsync_v2"), streamSync: symbolOf(lib, "cuStreamSynchronize"),
-        hostAlloc: symbolOf(lib, "cuMemAllocHost_v2"), hostFree: symbolOf(lib, "cuMemFreeHost"),
+        hostAlloc: lib.symbol("cuMemHostAlloc") ?? symbolOf(lib, "cuMemAllocHost_v2"), hostFree: symbolOf(lib, "cuMemFreeHost"),
         hostRegister: symbolOf(lib, "cuMemHostRegister_v2"), hostUnregister: symbolOf(lib, "cuMemHostUnregister"),
         occupancy: symbolOf(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor"),
         funcAttribute: symbolOf(lib, "cuFuncGetAttribute"),
@@ -838,6 +838,10 @@ function paged(nat: Native, scratch: u64, lib: Library, prefix: string, c: Calls
         ...c, reserve: s("AddressReserve"), unreserve: s("AddressFree"), create: s("Create"), release: s("Release"),
         map: s("Map"), unmap: s("Unmap"), access: s("SetAccess"), grain: 0
     };
+    // Windows WDDM caps cuMemCreate physical allocations around ~55% of VRAM; use standard cuMemAlloc_v2 there.
+    let onWindows = false;
+    try { onWindows = sys.osInfo().sysname.toLowerCase().includes("windows"); } catch {}
+    if (onWindows) { return p; }
     const granularity = s("GetAllocationGranularity");
     if ([p.reserve, p.unreserve, p.create, p.release, p.map, p.unmap, p.access, granularity].includes(0u)) { return p; }
     // CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, hipDeviceAttributeVirtualMemoryManagementSupported.
@@ -1110,18 +1114,29 @@ export function Gpu.release(self: Gpu): i64 {
     }
     return before - self.taken();
 }
-/** Host memory the GPU copies by DMA (CUDA, HIP), or plain host memory (Metal: its copies are not DMA). */
+/** Host memory the GPU copies by DMA and reads directly from kernels (CUDA/HIP mapped), or plain host memory (Metal). */
 function hostBlock(self: Gpu, size: i64): u64 {
     if (isMetal(self)) { return self._nat.allocate(size); }
-    // hipHostMalloc takes flags (0: the default); cuMemAllocHost ignores the third word.
-    check(self._nat.call(calls(self).hostAlloc, [self._scratch, u64(size), 0u]), "host memory");
+    // CU_MEMHOSTALLOC_DEVICEMAP (2) / hipHostMallocMapped (2): guarantees zero-copy GPU visibility for mapped host tables.
+    check(self._nat.call(calls(self).hostAlloc, [self._scratch, u64(size), 2u]), "host memory");
     return word(self._nat, self._scratch);
+}
+/** Waits for Metal's committed work; throws a GpuError with NSError's text when a command buffer failed. */
+function metalSync(self: Gpu): void throws GpuError {
+    const status = metal(self).sync();
+    if (status === 0u) { return; }
+    const why = metal(self).failure();
+    const detail = why !== "" ? ` (${why})` : "";
+    throw {
+        kind: "driver", message: `the GPU driver refused kernel: status ${status}${detail}`,
+        requested: 0, room: 0, what: "kernel", code: i64(status)
+    };
 }
 /** Copies `size` bytes from host memory at `source` to device memory at `target`, after the work before. */
 function copyIn(self: Gpu, target: u64, source: u64, size: i64): void {
     present(self);
     if (isMetal(self)) {
-        check(metal(self).sync(), "kernel");
+        metalSync(self);
         self._nat.copy(metal(self).host(target), source, size);
         return;
     }
@@ -1139,7 +1154,7 @@ function copied(self: Gpu, since: i64, size: i64, what: string): void {
 function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
     present(self);
     if (isMetal(self)) {
-        check(metal(self).sync(), "kernel");
+        metalSync(self);
         self._nat.copy(target, metal(self).host(source), size);
         return;
     }
@@ -1154,7 +1169,7 @@ function copyOut(self: Gpu, target: u64, source: u64, size: i64): void {
 function copyPieces(self: Gpu, target: u64, base: u64, size: i64, ats: Vec<i64>): void {
     present(self);
     if (isMetal(self)) {
-        check(metal(self).sync(), "kernel");
+        metalSync(self);
         for (const j of range(0, ats.length)) {
             self._nat.copy(target + u64(j * size), metal(self).host(base + u64(ats[j])), size);
         }
@@ -1735,7 +1750,12 @@ function windowsHostMemory(nat: Native): DeviceMemory {
 export function Gpu.memory(self: Gpu): DeviceMemory throws GpuError {
     if (isMetal(self)) {
         const total = metal(self).workingSet();
-        return { free: Math.maxI64(total - metal(self).allocated(), 0), total: total };
+        // Keep 10% headroom below recommendedMaxWorkingSetSize and cap by available host RAM so Metal's
+        // per-command-buffer useResources residency list never overcommits unified memory.
+        let free = Math.maxI64(total - metal(self).allocated() - total / 10, 0);
+        const room = Memory.roomBytes();
+        if (room < 9223372036854775807) { free = Math.minI64(free, room * 80 / 100); }
+        return { free: free, total: total };
     }
     self._nat.write(self._scratch, new Array(16).fill(0u));
     check(self._nat.call(calls(self).memory, [self._scratch, self._scratch + u64(offsetOf<WordPair>("second"))]), "memory");
@@ -1835,6 +1855,8 @@ export function Gpu.copyBetween(
         copyOut(srcGpu, pin!.address(), src.address() + u64(srcOffset), bytes);
         self.enter();
         copyIn(self, dst.address() + u64(dstOffset), pin!.address(), bytes);
+        // Wait for the H2D DMA from `pin` before returning so subsequent transfers reusing `pin` never race.
+        self.sync();
         return true;
     }
     return false;
@@ -2390,11 +2412,15 @@ function fileBytes(self: Gpu, fd: i64, host: u64, offset: i64, size: i64, write:
         }
         return;
     }
+    // macOS pread/pwrite reject counts > INT_MAX with EINVAL (-1 = 0xffffffffffffffffu); chunk at 1 GiB.
     let done: i64 = 0;
     while (done < size) {
-        const r = i64(self._nat.call(f, [u64(fd), host + u64(done), u64(size - done), u64(offset + done)]));
-        if (r <= 0) { throw `${write ? "pwrite" : "pread"} at ${offset + done} gave ${r}`; }
-        done += r;
+        const chunk = Math.minI64(size - done, 1_073_741_824);
+        const raw = self._nat.call(f, [u64(fd), host + u64(done), u64(chunk), u64(offset + done)]);
+        if (raw === 0u || raw >= 9223372036854775808u) {
+            throw `${write ? "pwrite" : "pread"} at ${offset + done} failed (${raw === 0u ? "eof" : "io error"})`;
+        }
+        done += i64(raw);
     }
 }
 /** A thread's share of a read (fileBytes): the `count` parts listed at `parts` into `host`, on a FileReader of its own. */
@@ -2575,7 +2601,7 @@ export function Gpu.now(self: Gpu): i64 { return self._nat.now(); }
 export function Gpu.stream(self: Gpu): u64 { return isMetal(self) ? 0u : self._stream; }
 /** Waits for every launched kernel (a fault in one fails here). */
 export function Gpu.sync(self: Gpu): void throws GpuError {
-    if (isMetal(self)) { check(metal(self).sync(), "kernel"); return; }
+    if (isMetal(self)) { metalSync(self); return; }
     const since = Profile.recording() ? self.now() : 0;
     try synced(self);
     waited(self, since, "sync");
@@ -3302,12 +3328,15 @@ export function Gpu.profile(self: Gpu): Vec<KernelTime> {
     return times;
 }
 function keyOf(self: Gpu, entry: u64): string { return Memory.load(self._cache).names.get(entry) ?? "?"; }
+/** Largest single device allocation this GPU supports (Metal's maxBufferLength; effectively unbounded elsewhere). */
+export function Gpu.maxBuffer(self: Gpu): i64 {
+    return isMetal(self) ? metal(self).maxBuffer() : 4611686018427387904;
+}
 /** Buffers of `sizes` bytes in one block of device memory, each from a multiple of 256 bytes. The driver gives each block
  * in pages of 2 MiB: many large buffers of their own lose up to a page each (the 1146 weights of q27-4 lost 475 MiB). */
 export function Gpu.slab(self: Gpu, sizes: Vec<i64>): Vec<Buffer> throws GpuError {
     // A Metal buffer has a largest size: the buffers fill one block after another.
-    let limit: i64 = 4611686018427387904;
-    if (isMetal(self)) { limit = metal(self).maxBuffer(); }
+    const limit = self.maxBuffer();
     let out: Vec<Buffer> = []; let first: i64 = 0;
     while (first < sizes.length) {
         let end = first; let total: i64 = 0;
@@ -3426,11 +3455,12 @@ function readParts(f: u64, s: SmallReads, from: i64, to: i64): bool {
         }
         let done: i64 = 0;
         while (done < s.sizes[i]) {
-            const r = i64(nat.call(
-                f, [u64(s.fds[i]), s.hosts[i] + u64(done), u64(s.sizes[i] - done), u64(s.offsets[i] + done)]
-            ));
-            if (r <= 0) { return false; }
-            done += r;
+            const chunk = Math.minI64(s.sizes[i] - done, 1_073_741_824);
+            const raw = nat.call(
+                f, [u64(s.fds[i]), s.hosts[i] + u64(done), u64(chunk), u64(s.offsets[i] + done)]
+            );
+            if (raw === 0u || raw >= 9223372036854775808u) { return false; }
+            done += i64(raw);
         }
     }
     return true;
@@ -3471,7 +3501,7 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
     const nat = self._nat;
     for (const r of reads) { assert(r.at >= 0 && r.size >= 0 && r.at + r.size <= r.buffer.bytes); }
     if (isMetal(self)) {
-        check(metal(self).sync(), "kernel")!;
+        metalSync(self)!;
         for (const r of reads) { try fileBytes(self, r.fd, metal(self).host(r.buffer.address() + u64(r.at)), r.offset, r.size, false); }
         return true;
     }
