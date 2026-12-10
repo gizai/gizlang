@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Virtual-memory chunk allocator, owner paging (evict/restore), and device-memory accounting for @giz/hw/gpu.
+import {Native, Library} from "gizlang/native";
+import * as Memory from "gizlang/memory";
+import * as Math from "gizlang/math";
+import * as Profile from "gizlang/profile";
+import * as Task from "gizlang/task";
+import {writeU64LE} from "gizlang/text";
+import {
+    Calls, DeviceMemory, GpuError, CHUNK, ALIGN, PROP_AT, ACCESS_AT, KEPT_ROOM, RESERVE_SHARE,
+    symbolOf, word, noRoom
+} from "./backend.giz";
+import {Gpu, Chunk, Part, calls, ops, ledgered, unledgered} from "./types.giz";
+
+// ---- Virtual-Memory Capability Discovery ----------------------------------------------------------------------------
+
+function allocationProp(ordinal: i64): bytes {
+    let b = b"";
+    for (const w of [1u, 1u | (u64(ordinal) << 32u), 0u, 0u]) { writeU64LE(b, w); }
+    return b;
+}
+
+function accessDesc(ordinal: i64): bytes {
+    let b = b"";
+    for (const w of [1u | (u64(ordinal) << 32u), 3u]) { writeU64LE(b, w); }
+    return b;
+}
+
+/** Populates virtual-memory allocation calls and granularity on `c` when the device supports VMM paging. */
+export function paged(nat: Native, scratch: u64, lib: Library, prefix: string, c: Calls): Calls {
+    const s = (name: string): u64 => symbolOf(lib, `${prefix}Mem${name}`);
+    let p: Calls = {
+        ...c, reserve: s("AddressReserve"), unreserve: s("AddressFree"), create: s("Create"), release: s("Release"),
+        map: s("Map"), unmap: s("Unmap"), access: s("SetAccess"), grain: 0
+    };
+    let onWindows = false;
+    try { onWindows = sys.osInfo().sysname.toLowerCase().includes("windows"); } catch { /* default non-Windows */ }
+    if (onWindows) { return p; }
+    const granularity = s("GetAllocationGranularity");
+    if ([p.reserve, p.unreserve, p.create, p.release, p.map, p.unmap, p.access, granularity].includes(0u)) { return p; }
+    if (
+        nat.call(symbolOf(lib, `${prefix}DeviceGetAttribute`), [scratch, prefix === "hip" ? 89u : 102u, u64(c.ordinal)]) !== 0u
+            || (word(nat, scratch) & 0xffffffffu) === 0u
+    ) {
+        return p;
+    }
+    nat.write(scratch + PROP_AT, allocationProp(c.ordinal));
+    if (nat.call(granularity, [scratch, scratch + PROP_AT, 0u]) !== 0u) { return p; }
+    p.grain = i64(word(nat, scratch));
+    return p;
+}
+
+export function paging(self: Gpu): bool { return calls(self).grain > 0; }
+
+// ---- Device Memory & Stream Sync Helpers ----------------------------------------------------------------------------
+
+/** Free and total bytes of device memory (including usable unified RAM on integrated GPUs). */
+export function Gpu.memory(self: Gpu): DeviceMemory throws GpuError { return try ops(self).queryMemory(); }
+
+/** Free device bytes available for new allocations after subtracting the safety reserve and observed shortfall. */
+export function Gpu.room(self: Gpu): i64 throws GpuError {
+    const m = try self.memory();
+    return m.free - m.total / RESERVE_SHARE - Memory.load(self._short);
+}
+
+/** Maximum device bytes this process can hold at once (free room plus bytes already taken). */
+export function Gpu.most(self: Gpu): i64 throws GpuError { return try self.room() + self.taken(); }
+
+export function taking(self: Gpu, size: i64): void {
+    const u = Memory.take(self._usage);
+    Memory.store(self._usage, { taken: u.taken + size, used: u.used, peak: u.peak });
+}
+
+export function usingBytes(self: Gpu, size: i64): void {
+    const u = Memory.take(self._usage);
+    const used = u.used + size;
+    Memory.store(self._usage, { taken: u.taken, used: used, peak: Math.maxI64(u.peak, used) });
+    if (Profile.recording()) {
+        const at = self.now();
+        Profile.event(Profile.GPU_MEMORY, at, at, 0, Profile.current(), i64(self._stream), used, 0, u.taken, 0, "");
+    }
+}
+
+export function drained(self: Gpu): void {
+    Memory.store(self._staged, 0);
+    let u = Memory.take(self._uploads); u.used = 0; u.flying = [false, false]; Memory.store(self._uploads, u);
+}
+
+export function synced(self: Gpu): void throws GpuError {
+    try ops(self).syncDevice();
+    drained(self);
+}
+
+// ---- Virtual-Memory Chunk Operations --------------------------------------------------------------------------------
+
+export function chunkOf(cs: Vec<Chunk>, address: u64): i64 {
+    let lo: i64 = 0; let hi = cs.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) / 2;
+        if (address < cs[mid].base) { hi = mid - 1; }
+        else if (address >= cs[mid].base + u64(cs[mid].size)) { lo = mid + 1; }
+        else { return mid; }
+    }
+    return -1;
+}
+
+export function ownerAt(self: Gpu, address: u64): i64 {
+    const cs = Memory.load(self._chunks); const i = chunkOf(cs, address);
+    return i < 0 ? 0 : cs[i].owner;
+}
+
+export function carvable(self: Gpu): i64 {
+    if (!paging(self)) { return 0; }
+    const owner = Memory.load(self._owner); let bytes: i64 = 0;
+    for (const c of Memory.load(self._chunks)) {
+        if (c.owner !== owner || c.handle === 0u) { continue; }
+        for (const p of c.free) { bytes += p.size; }
+    }
+    return bytes;
+}
+
+export function carved(self: Gpu, size0: i64): u64 {
+    const size = (size0 + ALIGN - 1) / ALIGN * ALIGN; const owner = Memory.load(self._owner);
+    let cs = Memory.take(self._chunks);
+    try {
+        for (const i of range(0, cs.length)) {
+            if (cs[i].owner !== owner || cs[i].handle === 0u) { continue; }
+            let c = cs[i];
+            for (const k of range(0, c.free.length)) {
+                const p = c.free[k];
+                if (p.size < size) { continue; }
+                if (p.size === size) { c.free = c.free.slice(0, k).concat(c.free.slice(k + 1, c.free.length)); }
+                else { c.free[k] = { at: p.at + size, size: p.size - size }; }
+                cs[i] = c;
+                return c.base + u64(p.at);
+            }
+        }
+        return 0u;
+    } finally { Memory.store(self._chunks, cs); }
+}
+
+function mapped(self: Gpu, base: u64, bytes: i64): u64 {
+    const c = calls(self); const nat = self._nat; const s = self._scratch;
+    nat.write(s + PROP_AT, allocationProp(c.ordinal)); nat.write(s + ACCESS_AT, accessDesc(c.ordinal));
+    if (nat.call(c.create, [s, u64(bytes), s + PROP_AT, 0u]) !== 0u) { return 0u; }
+    const handle = word(nat, s);
+    if (nat.call(c.map, [base, u64(bytes), 0u, handle, 0u]) !== 0u) { nat.call(c.release, [handle]); return 0u; }
+    if (nat.call(c.access, [base, u64(bytes), s + ACCESS_AT, 1u]) !== 0u) {
+        nat.call(c.unmap, [base, u64(bytes)]); nat.call(c.release, [handle]);
+        return 0u;
+    }
+    return handle;
+}
+
+function onCard(self: Gpu, base: u64, bytes: i64, handle: u64): void {
+    const k = calls(self);
+    ledgered(self, k.release, handle, 0u); ledgered(self, k.unmap, base, u64(bytes));
+}
+
+function unmapped(self: Gpu, c: Chunk): void {
+    const k = calls(self);
+    self._nat.call(k.unmap, [c.base, u64(c.size)]); self._nat.call(k.release, [c.handle]);
+    unledgered(self, k.unmap, c.base); unledgered(self, k.release, c.handle);
+    taking(self, -c.size);
+}
+
+function unchunked(self: Gpu, c: Chunk): void {
+    const span = Profile.begin("gpu free");
+    synced(self)!;
+    if (c.handle !== 0u) { unmapped(self, c); }
+    if (c.host !== 0u) { self._nat.free(c.host); unledgered(self, self._nat.freeRelease(), c.host); }
+    self._nat.call(calls(self).unreserve, [c.base, u64(c.size)]); unledgered(self, calls(self).unreserve, c.base);
+    span.finish(0, 0, 0);
+}
+
+function chunked(self: Gpu, bytes: i64): bool {
+    const c = calls(self); const nat = self._nat; const s = self._scratch;
+    const span = Profile.begin("gpu alloc");
+    if (nat.call(c.reserve, [s, u64(bytes), 0u, 0u, 0u]) !== 0u) { span.finish(bytes, 1, 0); return false; }
+    const base = word(nat, s);
+    const handle = mapped(self, base, bytes);
+    span.finish(bytes, handle === 0u ? 1 : 0, 0);
+    if (handle === 0u) { nat.call(c.unreserve, [base, u64(bytes)]); return false; }
+    ledgered(self, c.unreserve, base, u64(bytes)); onCard(self, base, bytes, handle);
+    const whole: Vec<Part> = [{ at: 0, size: bytes }];
+    const chunk: Chunk = { base: base, size: bytes, owner: Memory.load(self._owner), handle: handle, host: 0u, free: whole };
+    let cs = Memory.take(self._chunks); let at: i64 = 0;
+    while (at < cs.length && cs[at].base < base) { at += 1; }
+    let next = cs.slice(0, at); next.push(chunk);
+    Memory.store(self._chunks, next.concat(cs.slice(at, cs.length)));
+    taking(self, bytes);
+    return true;
+}
+
+export function uncarved(self: Gpu, address: u64, size0: i64): void {
+    const size = (size0 + ALIGN - 1) / ALIGN * ALIGN;
+    let cs = Memory.take(self._chunks);
+    let drop: Option<Chunk> = undefined;
+    try {
+        const i = chunkOf(cs, address);
+        assert(i >= 0);
+        let c = cs[i]; const at = i64(address - c.base);
+        let all: Vec<Part> = []; let placed = false;
+        for (const q of c.free) {
+            if (!placed && q.at > at) { all.push({ at: at, size: size }); placed = true; }
+            all.push(q);
+        }
+        if (!placed) { all.push({ at: at, size: size }); }
+        let joined: Vec<Part> = [];
+        for (const p of all) {
+            const n = joined.length;
+            if (n > 0 && joined[n - 1].at + joined[n - 1].size === p.at) {
+                const last = joined[n - 1]; joined[n - 1] = { at: last.at, size: last.size + p.size };
+            } else { joined.push(p); }
+        }
+        c.free = joined;
+        if (joined.length === 1 && joined[0].size === c.size) {
+            cs = cs.slice(0, i).concat(cs.slice(i + 1, cs.length));
+            drop = c;
+        } else { cs[i] = c; }
+    } finally { Memory.store(self._chunks, cs); }
+    if (drop !== undefined) { unchunked(self, drop!); }
+}
+
+/** Allocates a raw device block (from a VMM chunk when paging, else directly via `DriverOps.allocDevice`). */
+export function allocBlock(self: Gpu, size: i64): u64 {
+    if (paging(self)) {
+        const unit = calls(self).grain; const whole = (size + unit - 1) / unit * unit;
+        let want = size >= unit ? whole : CHUNK;
+        try { if (want > whole && self.room() < want) { want = whole; } } catch { want = whole; }
+        if (!chunked(self, want) && (want === whole || !chunked(self, whole))) { return 0u; }
+        return carved(self, size);
+    }
+    const address = ops(self).allocDevice(size);
+    if (address !== 0u) { taking(self, size); }
+    return address;
+}
+
+/** Frees a block allocated by `allocBlock`. */
+export function freeBlock(self: Gpu, address: u64, size: i64): void {
+    if (paging(self)) { uncarved(self, address, size); return; }
+    ops(self).freeDevice(address);
+    taking(self, -size);
+}
+
+// ---- Owner Eviction and Restoration ---------------------------------------------------------------------------------
+
+export function idlest(self: Gpu): i64 {
+    const now = Memory.load(self._owner); const recent = Memory.load(self._recent);
+    let best: i64 = -1; let age: i64 = recent.length;
+    for (const c of Memory.load(self._chunks)) {
+        if (c.owner === now || c.owner === 0 || c.handle === 0u) { continue; }
+        const at = recent.indexOf(c.owner);
+        if (best < 0 || at < age) { best = c.owner; age = at; }
+    }
+    return best;
+}
+
+function unkept(self: Gpu): void {
+    let cs = Memory.take(self._chunks);
+    try {
+        for (const i of range(0, cs.length)) {
+            let c = cs[i];
+            if (c.handle === 0u || c.host === 0u) { continue; }
+            self._nat.free(c.host); unledgered(self, self._nat.freeRelease(), c.host);
+            c.host = 0u; cs[i] = c;
+        }
+    } finally { Memory.store(self._chunks, cs); }
+}
+
+/** Evicts all resident VMM chunks of owner `o` to host memory while keeping their virtual addresses reserved. */
+export function pagedOut(self: Gpu, o: i64): void {
+    const began = Task.now(); let bytes: i64 = 0; let on: Vec<u64> = [];
+    for (const c of Memory.load(self._chunks)) { if (c.owner === o && c.handle !== 0u) { on.push(c.base); } }
+    synced(self)!;
+    for (const base of on) {
+        let cs = Memory.load(self._chunks); const i = chunkOf(cs, base); let c = cs[i];
+        const fresh = c.host === 0u;
+        if (fresh && Memory.roomBytes() < c.size + KEPT_ROOM) { unkept(self); cs = Memory.load(self._chunks); c = cs[i]; }
+        const host = fresh ? self._nat.allocate(c.size) : c.host;
+        if (self._nat.call(calls(self).toHost, [host, base, u64(c.size)]) !== 0u) {
+            sys.fail(`GPU: owner ${o}'s ${c.size / 1000000} MB did not copy to host memory`);
+        }
+        unmapped(self, c); if (fresh) { ledgered(self, self._nat.freeRelease(), host, 0u); }
+        c.handle = 0u; c.host = host; cs[i] = c; Memory.store(self._chunks, cs); bytes += c.size;
+    }
+    console.error(`gpu: owner ${o} left the card: ${bytes / 1000000} MB to host memory in ${Task.now() - began} ms`);
+}
+
+function notBack(size: i64, room: i64): void throws GpuError { throw noRoom(size, room); }
+
+/** Restores evicted VMM chunks of owner `o` back onto the device, invoking `makeRoom` if needed. */
+export function pagedInWith(self: Gpu, o: i64, makeRoom: (size: i64) => i64 throws GpuError): void {
+    let away: Vec<u64> = [];
+    for (const c of Memory.load(self._chunks)) { if (c.owner === o && c.handle === 0u) { away.push(c.base); } }
+    if (away.length === 0) { return; }
+    const began = Task.now(); let bytes: i64 = 0;
+    for (const base of away) {
+        let cs = Memory.load(self._chunks); const size = cs[chunkOf(cs, base)].size;
+        let handle = 0u; let room: i64 = 0;
+        try { room = makeRoom(size); } catch { room = 0; }
+        if (room >= size) { handle = mapped(self, base, size); }
+        if (handle === 0u) {
+            console.error(`gpu: owner ${o}'s ${size / 1000000} MB cannot come back to the card (${Math.maxI64(room, 0) / 1000000} MB free)`);
+            Memory.store(self._missing, true);
+            notBack(size, room)!;
+        }
+        cs = Memory.load(self._chunks); const i = chunkOf(cs, base); let c = cs[i];
+        if (self._nat.call(calls(self).toDevice, [base, c.host, u64(size)]) !== 0u) {
+            sys.fail(`GPU: owner ${o}'s ${size / 1000000} MB did not copy back to the card`);
+        }
+        onCard(self, base, size, handle);
+        c.handle = handle;
+        if (Memory.roomBytes() < KEPT_ROOM) { self._nat.free(c.host); unledgered(self, self._nat.freeRelease(), c.host); c.host = 0u; }
+        cs[i] = c; Memory.store(self._chunks, cs);
+        taking(self, size); bytes += size;
+    }
+    console.error(`gpu: owner ${o} came back to the card: ${bytes / 1000000} MB in ${Task.now() - began} ms`);
+}
+
+// ---- Public Paging Inspection Methods -------------------------------------------------------------------------------
+
+/** Whether all chunks of `owner` are currently resident on the device. */
+export function Gpu.resident(self: Gpu, owner: i64): bool {
+    for (const c of Memory.load(self._chunks)) { if (c.owner === owner && c.handle === 0u) { return false; } }
+    return true;
+}
+
+/** Whether virtual-memory paging is active on this device. */
+export function Gpu.pages(self: Gpu): bool { return paging(self); }
+
+/** Resident device bytes belonging to owners other than owner 0 and the active owner. */
+export function Gpu.pageable(self: Gpu): i64 {
+    const now = Memory.load(self._owner); let bytes: i64 = 0;
+    for (const c of Memory.load(self._chunks)) { if (c.owner !== 0 && c.owner !== now && c.handle !== 0u) { bytes += c.size; } }
+    return bytes;
+}
+
+/** Bytes held by owners other than the active owner (`onCard`: physical device bytes, else live carved bytes). */
+export function Gpu.beside(self: Gpu, onCard: bool): i64 {
+    const now = Memory.load(self._owner); let held: i64 = 0;
+    for (const c of Memory.load(self._chunks)) {
+        if (c.owner === now || c.owner === 0) { continue; }
+        if (onCard) { if (c.handle !== 0u) { held += c.size; } continue; }
+        held += c.size; for (const p of c.free) { held -= p.size; }
+    }
+    return held;
+}

@@ -1,0 +1,580 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Kernel compilation, caching, launch, profiling timeline, synchronization, TMA maps, and graph capture for @giz/hw/gpu.
+import {native} from "gizlang/native";
+import * as Memory from "gizlang/memory";
+import * as Math from "gizlang/math";
+import * as Profile from "gizlang/profile";
+import * as Task from "gizlang/task";
+import {writeU32LE, writeU64LE} from "gizlang/text";
+import * as K from "../kernel.giz";
+import {Kernel} from "../kernel.giz";
+import {
+    GpuError, DRIVER_U32_MASK, EVENT_NO_TIMING, EVENT_NOT_READY, CUDA_OUT_OF_MEMORY,
+    MAX_KERNEL_ARGUMENTS, MOST_TIMED, ANCHOR_AGE_NS, MAP_ARRAYS, MAP_OUT,
+    check, refused, word
+} from "./backend.giz";
+import {
+    Gpu, Buffer, KernelTime, Timeline, Block, Recording,
+    calls, ops, ledgered, noRecordings
+} from "./types.giz";
+import {paging, synced, drained} from "./paging.giz";
+import {
+    present, made, returned, unpinned, dropRecordingBody, blockOf, stagingOf, toDevice
+} from "./memory.giz";
+
+const recordings = Memory.create<i64>(0);
+
+// ---- Synchronization and Fault Detection ----------------------------------------------------------------------------
+
+/** Waits for every launched kernel and flushes any pending GPU timeline events. */
+export function Gpu.sync(self: Gpu): void throws GpuError {
+    if (!ops(self).hasStreams) { try ops(self).syncDevice(); return; }
+    const since = Profile.recording() ? self.now() : 0;
+    try synced(self);
+    try waited(self, since, "sync");
+}
+
+/** Returns a settle event back to the idle pool for reuse. */
+export function held(self: Gpu, event: u64): void {
+    let idle = Memory.take(self._settles); idle.push(event); Memory.store(self._settles, idle);
+}
+
+/** Suspends only the calling task until prior GPU work completes (waits on a worker thread via an event). */
+export function Gpu.settle(self: Gpu): void throws GpuError {
+    const c = calls(self);
+    if (!ops(self).hasStreams || c.eventSync === 0u || Memory.load(self._recording) !== undefined) {
+        try self.sync();
+        return;
+    }
+    const wait = c.eventSync; const current = c.current; const context = c.context;
+    let idle = Memory.take(self._settles); let taken = 0u;
+    if (idle.length > 0) { taken = idle.pop()!; }
+    Memory.store(self._settles, idle);
+    if (taken === 0u) {
+        try check(self._nat.call(c.eventCreate, [self._scratch, EVENT_NO_TIMING]), "event");
+        taken = word(self._nat, self._scratch); ledgered(self, c.eventDrop, taken, 0u);
+    }
+    const event = taken;
+    const marked = self._nat.call(c.eventRecord, [event, self._stream]);
+    if (marked !== 0u) { held(self, event); throw refused("event", i64(marked)); }
+    const staged = Memory.load(self._stagings);
+    const waiter = Task.thread((): u64 => {
+        const nat = native();
+        if (current !== 0u) { nat.call(current, [context]); }
+        return nat.call(wait, [event]);
+    });
+    const since = Profile.recording() ? self.now() : 0;
+    let rc = 0u;
+    try { rc = waiter.join(); } catch (f) { throw refused("wait", f.code); } finally { held(self, event); }
+    try check(rc, "kernel");
+    if (Memory.load(self._stagings) === staged) { drained(self); }
+    try waited(self, since, "settle");
+}
+
+/** Whether a fatal device fault has poisoned this GPU context. */
+export function Gpu.lost(self: Gpu): bool {
+    if (!ops(self).hasStreams) { return false; }
+    try { self.sync(); return false; } catch (e) {
+        return e.kind === "driver" && (e.code === 700 || (e.code >= 714 && e.code <= 719));
+    }
+}
+
+// ---- Profiling Timeline & Marks -------------------------------------------------------------------------------------
+
+/** Records estimated operation and memory-traffic counts for the next launch or active recording. */
+export function Gpu.work(self: Gpu, opsCount: i64, moved: i64): void {
+    if (Memory.load(self._recording) !== undefined) {
+        const total = Memory.take(self._work);
+        Memory.store(self._work, [total[0] + opsCount, total[1] + moved]);
+        return;
+    }
+    if (timing(self)) { Memory.store(self._work, [opsCount, moved]); }
+}
+
+function timing(self: Gpu): bool {
+    if (calls(self).eventQuery === 0u || Memory.load(self._recording) !== undefined) { return false; }
+    return Memory.load(self._profile) !== undefined || Profile.recording();
+}
+
+function timingEvent(self: Gpu, t: mut Timeline): u64 throws GpuError {
+    const kept = t.free.pop();
+    if (kept !== undefined) { return kept; }
+    try check(self._nat.call(calls(self).eventCreate, [self._scratch, 0u]), "event");
+    const event = word(self._nat, self._scratch); ledgered(self, calls(self).eventDrop, event, 0u);
+    return event;
+}
+
+function between(self: Gpu, from: u64, to: u64): i64 throws GpuError {
+    try check(self._nat.call(calls(self).eventElapsed, [self._scratch, from, to]), "event");
+    return i64(f64(self._nat.readF32(self._scratch, 1)[0]) * 1000000.0);
+}
+
+function timedStart(self: Gpu): u64 throws GpuError {
+    let t = Memory.take(self._timeline);
+    try {
+        try collect(self, t, false);
+        if (t.pending.length >= MOST_TIMED) {
+            t.untimed += 1;
+            if ((t.untimed & 255) === 1) { Profile.counter("gpu untimed work", t.untimed); }
+            return 0u;
+        }
+        const c = calls(self);
+        if (t.pending.length === 0) {
+            if (t.anchor === 0u) { t.anchor = try timingEvent(self, t); }
+            const before = self.now();
+            try check(self._nat.call(c.eventRecord, [t.anchor, self._stream]), "event");
+            t.anchorNs = before; t.anchorError = self.now() - before;
+        }
+        const start = try timingEvent(self, t);
+        try check(self._nat.call(c.eventRecord, [start, self._stream]), "event");
+        return start;
+    } finally { Memory.store(self._timeline, t); }
+}
+
+function timedEnd(
+    self: Gpu, start: u64, kind: i64, name: string, entry: u64, blocks: i64, threads: i64, bytes: i64, submitted: i64
+): void throws GpuError {
+    let work = [0, 0];
+    if ((kind === Profile.GPU_KERNEL || kind === Profile.GPU_GRAPH) && Memory.load(self._recording) === undefined) {
+        work = Memory.take(self._work); Memory.store(self._work, [0, 0]);
+    }
+    if (start === 0u) { return; }
+    let t = Memory.take(self._timeline);
+    try {
+        const end = try timingEvent(self, t);
+        try check(self._nat.call(calls(self).eventRecord, [end, self._stream]), "event");
+        const id = Profile.newId(); const parent = Profile.current();
+        if (id !== 0 && kind !== Profile.GPU_COPY) { Profile.event(Profile.GPU_LAUNCH, submitted, submitted, id, parent, 0, 0, 0, 0, 0, ""); }
+        t.pending.push({ kind, name, entry, blocks, threads, bytes, start, end, submitted, parent, ops: work[0], moved: work[1], id });
+    } finally { Memory.store(self._timeline, t); }
+}
+
+function collect(self: Gpu, t: mut Timeline, all: bool): void throws GpuError {
+    const c = calls(self);
+    let done: i64 = 0;
+    let times = Memory.take(self._profile);
+    const recording = Profile.recording();
+    try {
+        while (done < t.pending.length) {
+            const w = t.pending[done];
+            if (!all) {
+                const rc = self._nat.call(c.eventQuery, [w.end]);
+                if (rc === EVENT_NOT_READY) { break; }
+                try check(rc, "event");
+            }
+            let start = t.anchorNs + try between(self, t.anchor, w.start);
+            if (start < w.submitted) {
+                t.anchorNs += w.submitted - start; t.anchorError += w.submitted - start; start = w.submitted;
+            }
+            const end = start + try between(self, w.start, w.end);
+            if (recording) {
+                Profile.event(
+                    w.kind, start, end, w.id !== 0 ? w.id : Profile.newId(), w.parent, i64(self._stream),
+                    w.kind === Profile.GPU_KERNEL ? w.blocks : w.bytes, w.threads, w.submitted, t.anchorError, w.name
+                );
+                if (w.ops + w.moved > 0) {
+                    Profile.event(Profile.GPU_WORK, start, end, Profile.newId(), w.parent, i64(self._stream), 0, 0, w.ops, w.moved, w.name);
+                }
+            }
+            const kernels = times;
+            if (kernels !== undefined && (w.kind === Profile.GPU_KERNEL || w.kind === Profile.GPU_GRAPH || w.kind === Profile.GPU_COPY)) {
+                let next = kernels; let found = false;
+                for (const j of range(0, next.length)) {
+                    if (next[j].entry === w.entry && next[j].blocks === w.blocks) {
+                        next[j].launches += 1; next[j].ns += end - start; next[j].ops += w.ops; next[j].moved += w.moved; found = true;
+                    }
+                }
+                if (!found) {
+                    next.push({ key: w.name, entry: w.entry, blocks: w.blocks, launches: 1, ns: end - start, ops: w.ops, moved: w.moved });
+                }
+                times = next;
+            }
+            t.free.push(w.start);
+            if (end - t.anchorNs > ANCHOR_AGE_NS) { t.free.push(t.anchor); t.anchor = w.end; t.anchorNs = end; }
+            else { t.free.push(w.end); }
+            done += 1;
+        }
+        if (done > 0) { t.pending = t.pending.slice(done, t.pending.length); }
+    } finally { Memory.store(self._profile, times); }
+}
+
+function waited(self: Gpu, since: i64, what: string): void throws GpuError {
+    if (since !== 0) {
+        Profile.event(Profile.GPU_SYNC, since, self.now(), 0, Profile.current(), i64(self._stream), 0, 0, 0, 0, what);
+    }
+    let t = Memory.take(self._timeline); let untimed: i64 = 0;
+    try {
+        if (t.pending.length > 0) { try collect(self, t, what === "sync"); }
+        untimed = t.untimed;
+    } finally { Memory.store(self._timeline, t); }
+    if (since !== 0 && untimed > 0) { Profile.counter("gpu untimed work", untimed); }
+}
+
+/** Records a timeline event on the primary or side copy stream (`0` when unsupported or recording). */
+export function Gpu.mark(self: Gpu, side: bool = false): u64 {
+    if (calls(self).eventQuery === 0u || Memory.load(self._recording) !== undefined) { return 0u; }
+    let t = Memory.take(self._timeline); let e = 0u;
+    try { e = timingEvent(self, t)!; } finally { Memory.store(self._timeline, t); }
+    check(self._nat.call(calls(self).eventRecord, [e, side ? self._side : self._stream]), "event");
+    return e;
+}
+
+/** Elapsed nanoseconds between marks `from` and `to`, or `-1` while `to` has not completed. */
+export function Gpu.span(self: Gpu, from: u64, to: u64): i64 {
+    if (from === 0u || to === 0u) { return -1; }
+    const rc = self._nat.call(calls(self).eventQuery, [to]);
+    if (rc === EVENT_NOT_READY) { return -1; }
+    check(rc, "event");
+    return between(self, from, to)!;
+}
+
+/** Returns marks obtained from `Gpu.mark` back to the event pool. */
+export function Gpu.unmark(self: Gpu, marks: Vec<u64>): void {
+    let t = Memory.take(self._timeline);
+    for (const m of marks) { if (m !== 0u) { t.free.push(m); } }
+    Memory.store(self._timeline, t);
+}
+
+/** Enables per-kernel GPU timing until `Gpu.profile()` is called. */
+export function Gpu.startProfile(self: Gpu): void {
+    const none: Vec<KernelTime> = [];
+    Memory.store(self._profile, none);
+}
+
+/** Whether per-kernel timing is currently active. */
+export function Gpu.profiling(self: Gpu): bool { return Memory.load(self._profile) !== undefined || Profile.kernels(); }
+
+/** Waits for pending work, stops profiling, and returns kernel timings sorted slowest-first. */
+export function Gpu.profile(self: Gpu): Vec<KernelTime> {
+    self.sync();
+    let times: Vec<KernelTime> = Memory.load(self._profile) ?? [];
+    const off: Option<Vec<KernelTime>> = undefined; Memory.store(self._profile, off);
+    times.sort((x, y) => { return x.ns > y.ns; });
+    return times;
+}
+
+// ---- Compilation, Caching, and Occupancy ----------------------------------------------------------------------------
+
+function remember(self: Gpu, key: string, entry: u64): u64 {
+    let next = Memory.take(self._cache);
+    next.entries.set(key, entry); next.names.set(entry, key);
+    Memory.store(self._cache, next);
+    return entry;
+}
+
+function cached(self: Gpu, key: string): u64 { return Memory.load(self._cache).entries.get(key) ?? 0u; }
+function keyOf(self: Gpu, entry: u64): string { return Memory.load(self._cache).names.get(entry) ?? "?"; }
+
+function keepSource(self: Gpu, key: string, name: string, text: string): string {
+    const s = Memory.load(self._vendor).sources;
+    if (s === undefined) { return text; }
+    const d = ops(self);
+    const base = `${s.folder}/${name}-${key.hash()}`;
+    let compiled = text;
+    if (s.edited) {
+        const edited: bytes | undefined = sys.readFile(`${base}.edited.${d.sourceExt}`).maybe();
+        if (edited !== undefined) { console.error(`gpu: ${name} runs ${base}.edited.${d.sourceExt}`); compiled = string(edited); }
+    }
+    try { sys.replaceFile(`${base}.${d.sourceExt}`, utf8(`${d.sourceNote} ${key}\n${compiled}`), false); } catch { /* debug side file */ }
+    return compiled;
+}
+
+function keepCosts(self: Gpu, key: string, k: Kernel): void {
+    const s = Memory.load(self._vendor).sources;
+    if (s === undefined) { return; }
+    try { sys.replaceFile(`${s.folder}/${k.name}-${key.hash()}.costs`, utf8(`${key}\n${k.costs()}`), false); }
+    catch { /* debug side file */ }
+}
+
+function keepUsage(self: Gpu, key: string, name: string, entry: u64, threads: i64, shared: i64): void {
+    const s = Memory.load(self._vendor).sources;
+    const c = calls(self);
+    if (s === undefined || c.funcAttribute === 0u) { return; }
+    const nat = self._nat;
+    const attribute = (which: u64): i64 => {
+        nat.call(c.funcAttribute, [self._scratch, which, entry]);
+        return i64(word(nat, self._scratch) & DRIVER_U32_MASK);
+    };
+    let text = `registers ${attribute(4u)}\nlocal bytes ${attribute(3u)}\nthreads ${threads}\n` +
+        `workgroup bytes ${attribute(1u) + shared}\n`;
+    if (c.occupancy !== 0u) {
+        nat.write(self._scratch, new Array(8).fill(0u));
+        nat.call(c.occupancy, [self._scratch, entry, u64(threads), u64(shared)]);
+        text = `${text}workgroups per unit ${word(nat, self._scratch) & DRIVER_U32_MASK}\nunits ${c.units}\n`;
+    }
+    try { sys.replaceFile(`${s.folder}/${name}-${key.hash()}.usage`, utf8(text), false); } catch { /* debug side file */ }
+}
+
+/** Compiles raw target source from `source()` once per `key` and caches its entry handle. */
+export function Gpu.kernel<F>(self: Gpu, key: string, name: string, source: F): u64 {
+    const known = cached(self, key);
+    if (known !== 0u) { return known; }
+    const text = keepSource(self, key, name, source());
+    return remember(self, key, ops(self).compileSource(name, text)!);
+}
+
+/** Compiles a portable `Kernel` IR from `make()` once per `key` and caches its entry handle. */
+export function Gpu.compile<F>(self: Gpu, key: string, make: F): u64 {
+    const known = cached(self, key);
+    if (known !== 0u) { return known; }
+    return compileProgram(self, key, (): Kernel => { return make(); });
+}
+
+function compileProgram(self: Gpu, key: string, make: () => Kernel): u64 {
+    const span = Profile.begin("gpu compile");
+    const k: Kernel = make();
+    keepCosts(self, key, k);
+    const d = ops(self);
+    const source = keepSource(self, key, k.name, k.emit(self.kind, self.arch)!);
+    const entry = remember(self, key, d.compileSource(k.name, source)!);
+    const shared = d.configureKernel(entry, k.sharedBytes())!;
+    keepUsage(self, key, k.name, entry, k.threads, shared);
+    if (shared > 0 || k.awaitsGrid()) {
+        let dynamic = Memory.take(self._launching);
+        dynamic.push({ entry: entry, shared: shared, after: k.awaitsGrid() });
+        Memory.store(self._launching, dynamic);
+    }
+    span.end();
+    return entry;
+}
+
+/** Active workgroups of `threads` threads of `kernel` that fit concurrently on the entire GPU (0 when unavailable). */
+export function Gpu.slots(self: Gpu, kernel: u64, threads: i64): i64 {
+    const c = calls(self);
+    if (c.occupancy === 0u) { return 0; }
+    const found = Memory.load(self._slots).get(kernel) ?? [];
+    for (let i: i64 = 0; i + 1 < found.length; i += 2) { if (found[i] === threads) { return found[i + 1]; } }
+    let shared = 0u;
+    for (const d of Memory.load(self._launching)) { if (d.entry === kernel) { shared = u64(d.shared); } }
+    self._nat.write(self._scratch, new Array(8).fill(0u));
+    check(self._nat.call(c.occupancy, [self._scratch, kernel, u64(threads), shared]), "occupancy");
+    const slots = c.units * i64(word(self._nat, self._scratch) & DRIVER_U32_MASK);
+    let known = Memory.take(self._slots);
+    let of = known.get(kernel) ?? [];
+    let has = false;
+    for (let i: i64 = 0; i + 1 < of.length; i += 2) { if (of[i] === threads) { has = true; break; } }
+    if (!has) { of.push(threads); of.push(slots); known.set(kernel, of); }
+    Memory.store(self._slots, known);
+    return slots;
+}
+
+// ---- Kernel Launch, TMA Tensor Maps, and Built-In Utility Kernels ---------------------------------------------------
+
+function launched(self: Gpu, rc: u64): void throws GpuError {
+    if (rc === 0u) { return; }
+    if (Memory.load(self._trial) >= 1) { Memory.store(self._trial, 2); return; }
+    throw refused("launch", i64(rc));
+}
+
+function roomy(self: Gpu, kernel: u64, rc: u64, go: () => u64): u64 throws GpuError {
+    if (rc !== CUDA_OUT_OF_MEMORY || Memory.load(self._trial) !== 0 || Memory.load(self._recording) !== undefined) {
+        return rc;
+    }
+    const c = calls(self); let size: i64 = 1 << 30;
+    if (c.funcAttribute !== 0u) {
+        self._nat.call(c.funcAttribute, [self._scratch, 3u, kernel]);
+        size = Math.maxI64(i64(word(self._nat, self._scratch) & DRIVER_U32_MASK) * c.units * 2048, 64 << 20);
+    }
+    try made(self, size, true);
+    return go();
+}
+
+function enqueue(self: Gpu, kernel: u64, blocks: i64, threads: i64, arguments: Vec<u64>): void throws GpuError {
+    present(self);
+    let shared = 0u; let after = false;
+    for (const d of Memory.load(self._launching)) {
+        if (d.entry === kernel) { shared = u64(d.shared); after = d.after; }
+    }
+    const d = ops(self);
+    const span = Profile.begin("gpu launch");
+    const go = (): u64 => d.launchKernel(kernel, blocks, threads, shared, after, arguments, self._stream);
+    const rc = try roomy(self, kernel, go(), go);
+    span.finish(0, i64(rc), 0);
+    try launched(self, rc);
+}
+
+/** Launches `kernel` on `blocks` workgroups of `threads` threads with 8-byte `arguments`. */
+export function Gpu.launch(self: Gpu, kernel: u64, blocks: i64, threads: i64, arguments: Vec<u64>): void throws GpuError {
+    assert(arguments.length <= MAX_KERNEL_ARGUMENTS && blocks >= 0 && threads > 0);
+    if (blocks === 0) { return; }
+    if (!timing(self)) { try enqueue(self, kernel, blocks, threads, arguments); return; }
+    const submitted = self.now();
+    const start = try timedStart(self);
+    try enqueue(self, kernel, blocks, threads, arguments);
+    try timedEnd(self, start, Profile.GPU_KERNEL, keyOf(self, kernel), kernel, blocks, threads, 0, submitted);
+}
+
+/** Launches `kernel` with buffer parameters followed by scalar parameters. */
+export function Gpu.run(
+    self: Gpu, kernel: u64, blocks: i64, threads: i64, buffers: Vec<Buffer>, scalars: Vec<u64>
+): void {
+    let arguments: Vec<u64> = new Array(buffers.length + scalars.length).fill(0u);
+    for (const i of range(0, buffers.length)) { arguments[i] = buffers[i].address(); }
+    for (const i of range(0, scalars.length)) { arguments[buffers.length + i] = scalars[i]; }
+    self.launch(kernel, blocks, threads, arguments);
+}
+
+/** Encodes a 128-byte NVIDIA TMA tiled tensor map descriptor into a device buffer (NVIDIA sm_90+). */
+export function Gpu.tensorMap(
+    self: Gpu, b: Buffer, dims: Vec<i64>, pitches: Vec<i64>, box: Vec<i64>, swizzle: i64
+): Buffer throws GpuError {
+    assert(self.kind === "cuda" && calls(self).encodeMap !== 0u);
+    const rank = dims.length;
+    assert(rank >= 1 && rank <= 5 && pitches.length === rank - 1 && box.length === rank);
+    assert(box[0] % 16 === 0 && (swizzle === 0 || box[0] <= swizzle));
+    for (const p of pitches) { assert(p % 16 === 0); }
+    for (const n of box) { assert(n >= 1 && n <= 256); }
+    let mode = 0u;
+    if (swizzle === 32) { mode = 1u; } else if (swizzle === 64) { mode = 2u; } else if (swizzle === 128) { mode = 3u; }
+    assert(swizzle === 0 || mode !== 0u);
+    let arrays: bytes = b"";
+    for (const v of dims) { writeU64LE(arrays, u64(v)); }
+    for (const v of pitches) { writeU64LE(arrays, u64(v)); }
+    for (const v of box) { writeU32LE(arrays, u64(v)); }
+    for (const v of box) { writeU32LE(arrays, 1u); }
+    const nat = self._nat; const at = self._scratch + MAP_ARRAYS;
+    nat.write(at, arrays);
+    const out = (self._scratch + MAP_OUT + 63u) / 64u * 64u;
+    const strides = at + u64(8 * rank); const boxes = strides + u64(8 * (rank - 1)); const steps = boxes + u64(4 * rank);
+    const rc = nat.call(calls(self).encodeMap, [out, 0u, u64(rank), b.address(), at, strides, boxes, steps, 0u, mode, 2u, 0u]);
+    if (rc !== 0u) { throw refused("tensor map", i64(rc)); }
+    const data = nat.read(out, 128);
+    const buf = try blockOf(self, data.length, true);
+    const staging = stagingOf(self, data.length, true);
+    nat.write(staging, data);
+    toDevice(self, buf.address(), staging, data.length);
+    return buf;
+}
+
+/** Copies `outer` strided rows of `len` elements of type `dtype` from `src` into `dst`. */
+export function Gpu.copyRows(
+    self: Gpu, dtype: i64, dst: Buffer, src: Buffer,
+    outer: i64, len: i64, srcRow: i64, srcOff: i64, dstRow: i64, dstOff: i64
+): void {
+    if (outer * len === 0) { return; }
+    const kernel = self.compile(`copy ${dtype}`, (): Kernel => copyKernel(dtype));
+    self.run(kernel, (outer * len + 255) / 256, 256, [dst, src], [u64(len), u64(outer * len), u64(srcRow), u64(srcOff), u64(dstRow), u64(dstOff)]);
+}
+
+function copyKernel(dtype: i64): Kernel {
+    let k = K.kernel("copy", 256);
+    const dst = k.buffer("dst", dtype); const src = k.buffer("src", dtype);
+    const len = k.scalar("len"); const total = k.scalar("total");
+    const srcRow = k.scalar("srcRow"); const srcOff = k.scalar("srcOff");
+    const dstRow = k.scalar("dstRow"); const dstOff = k.scalar("dstOff");
+    const i = k.global();
+    k.when(k.lt(i, total));
+    const o = k.udiv(i, len); const j = k.urem(i, len);
+    k.store(dst, k.add(k.add(k.mul(o, dstRow), dstOff), j), k.load(src, k.add(k.add(k.mul(o, srcRow), srcOff), j)));
+    k.end();
+    return k;
+}
+
+/** Zeroes `count` 32-bit words of `b` starting at word index `first`. */
+export function Gpu.zero(self: Gpu, b: Buffer, first: i64, count: i64): void {
+    if (count === 0) { return; }
+    const kernel = self.compile("zero", (): Kernel => zeroKernel());
+    self.run(kernel, (count + 255) / 256, 256, [b], [u64(first), u64(count)]);
+}
+
+function zeroKernel(): Kernel {
+    let k = K.kernel("zero", 256);
+    const y = k.buffer("y", K.E_I32); const first = k.scalar("first"); const count = k.scalar("count");
+    const i = k.global();
+    k.when(k.lt(i, count)); k.store(y, k.add(first, i), k.int(0)); k.end();
+    return k;
+}
+
+// ---- Graph Capture, Replay, and Release -----------------------------------------------------------------------------
+
+/** Captures the kernels launched by `work()` into a replayable `Recording` (CUDA/HIP graph or deferred closure). */
+export function Gpu.record<F>(self: Gpu, work: F, name: string = "replay"): Recording {
+    if (
+        sys.environment("GIZLANG_GPU_RECORD") === "0"
+            || (sys.environment("GIZLANG_TILE_CHECK") ?? "") !== ""
+            || Profile.kernels()
+            || !ops(self).canRecord
+    ) {
+        return {
+            name, _id: 0, _exec: 0u, _blocks: [], _owner: Memory.load(self._owner),
+            _work: (): void => { work(); }, _ops: 0, _moved: 0
+        };
+    }
+    return recorded(self, (): void => { work(); }, name);
+}
+
+function recorded(self: Gpu, work: () => void, name: string): Recording {
+    self.sync();
+    assert(Memory.load(self._profile) === undefined && Memory.load(self._recording) === undefined);
+    const none: Vec<Block> = []; const idle: Option<Vec<Block>> = undefined;
+    Memory.store(self._recording, none);
+    Memory.store(self._work, [0, 0]);
+    let exec = 0u; let done = false;
+    try { exec = ops(self).captureGraph(work, self._stream)!; done = true; } finally {
+        if (!done) {
+            const given = Memory.load(self._recording) ?? [];
+            Memory.store(self._recording, idle); Memory.store(self._work, [0, 0]);
+            unpinned(self, given.map(b => b.address));
+        }
+    }
+    const blocks: Vec<Block> = Memory.load(self._recording) ?? [];
+    const cost = Memory.take(self._work); Memory.store(self._work, [0, 0]);
+    Memory.store(self._recording, idle);
+    let pinned = Memory.take(self._pinned); let addresses: Vec<u64> = []; let held0: Vec<u64> = [];
+    for (const p of pinned) { held0.push(p.address); }
+    for (const b of blocks) { if (!held0.includes(b.address)) { pinned.push(b); held0.push(b.address); } addresses.push(b.address); }
+    Memory.store(self._pinned, pinned);
+    let kept: Vec<Block> = []; let newlyHeld: Vec<Block> = [];
+    const pool = Memory.take(self._pool);
+    try {
+        for (const b of returned(self, pool)) {
+            if (addresses.includes(b.address)) { newlyHeld.push(b); } else { kept.push(b); }
+        }
+    } finally { Memory.store(self._pool, kept); }
+    if (newlyHeld.length > 0) {
+        let h = Memory.take(self._held);
+        for (const b of newlyHeld) { h.push(b); }
+        Memory.store(self._held, h);
+    }
+    const id = Memory.take(recordings) + 1; Memory.store(recordings, id);
+    const r: Recording = {
+        name, _id: id, _exec: exec, _blocks: addresses, _owner: Memory.load(self._owner),
+        _work: undefined, _ops: cost[0], _moved: cost[1]
+    };
+    let all = Memory.take(self._recorded); all.push(r); Memory.store(self._recorded, all);
+    return r;
+}
+
+/** Replays a captured `Recording` on the primary stream. */
+export function Gpu.replay(self: Gpu, r: Recording): void {
+    const now = Memory.load(self._owner);
+    if (r._work === undefined && r._owner !== now && paging(self)) {
+        self.owner(r._owner);
+        try { replayed(self, r); } finally { self.owner(now); }
+        return;
+    }
+    replayed(self, r);
+}
+
+function replayed(self: Gpu, r: Recording): void {
+    present(self);
+    if (r._work !== undefined) { r._work!(); return; }
+    if (!ops(self).hasStreams) { ops(self).replayGraph(r._exec, self._stream)!; return; }
+    self.work(r._ops, r._moved);
+    if (!timing(self)) { ops(self).replayGraph(r._exec, self._stream)!; return; }
+    const submitted = self.now();
+    const start = timedStart(self)!;
+    ops(self).replayGraph(r._exec, self._stream)!;
+    timedEnd(self, start, Profile.GPU_GRAPH, r.name, r._exec, 1, 1, 0, submitted)!;
+}
+
+/** Destroys a captured `Recording` after pending work completes and releases its pinned buffers. */
+export function Gpu.release(self: Gpu, r: Recording): void {
+    if (r._work !== undefined) { return; }
+    const all = Memory.load(self._recorded);
+    if (!all.some(o => o._id === r._id)) { return; }
+    self.sync();
+    dropRecordingBody(self, r);
+}
