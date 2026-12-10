@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Standalone GPU profiler plugin: registers `resource SESSION gpu` (timing view and `--kernels` PTX/SASS/LLVM IR
+// inspection), `compare BASE NEW --measure gpu`, GPU causal analysis (`gpu:idle`, `gpu:saturated`, `gpu:first-run`,
+// `gpu:kernels`), and GPU runtime/driver wrapper frame skipping.
+import * as Json from "gizlang/json";
+import * as Math from "gizlang/math";
+import {Profile, Event, SPAN, GPU_KERNEL, GPU_GRAPH, load, eid} from "../format.giz";
+import {ms, intervalCoverage} from "../metrics.giz";
+import {Graph, Target} from "../graph.giz";
+import {Cause} from "../explain.giz";
+import {Plugin, PluginContext, PluginView} from "../plugin.giz";
+import {Failure, failure, notFound, find, runFolders, EXIT_DATA} from "../session.giz";
+import {gpuView, compareGpu, ratesOf} from "./view.giz";
+import {Kernel as KeptKernel, KernelsView, against, kernelsOf, matching} from "./kernels.giz";
+
+/** Generic GPU causes: idle gaps, submit saturation, first-run tuning/compilation and dominant kernels. */
+export function analyzeGpu(
+    profile: Profile, _g: Graph, _chosen: Vec<Target>, ctx: PluginContext
+): Vec<Cause> {
+    const session = ctx.sessionArg;
+    let out: Vec<Cause> = [];
+    let kernels: Vec<Event> = [];
+    for (const ei of range(0, profile.events.length())) {
+        const e = profile.events.at(ei);
+        if (e.kind === GPU_KERNEL || e.kind === GPU_GRAPH) { kernels.push(e); }
+    }
+    if (kernels.length > 1) {
+        kernels.sort((a, b) => a.start < b.start);
+        let busy: i64 = 0; let reach = kernels[0].start; let gaps: i64 = 0; let queue: Vec<Vec<i64>> = [];
+        for (const k of kernels) {
+            if (k.start > reach) { gaps += k.start - reach; }
+            const from = k.start > reach ? k.start : reach;
+            if (k.end > from) { busy += k.end - from; }
+            if (k.end > reach) { reach = k.end; }
+            if (k.a > 0 && k.start > k.a) { queue.push([k.a, k.start]); }
+        }
+        const window = reach - kernels[0].start;
+        const error = kernels[kernels.length - 1].b;
+        if (gaps * 10 > window) {
+            out.push({
+                id: "", kind: "gpu:idle",
+                claim: `the GPU was idle ${ms(gaps / 1000)} ms of its ${ms(window / 1000)} ms between kernels (${busy * 100 / (window > 0 ? window : 1)}% busy)`,
+                costNs: 0, lowNs: 0, highNs: gaps, confidence: `measured (GPU events; clock mapping within ${ms(error / 1000)} ms)`,
+                evidence: [`kernels ${kernels.length}`],
+                hypothesis: "the CPU launches too slowly to keep the GPU busy: a recorded graph (Gpu.record) or larger kernels close the gaps",
+                experiment: "replay the step as one graph, then compare the kernels' window",
+                next: [`giz profile timeline ${session}`, `giz profile query ${session} --kind kernel --sort start`]
+            });
+        }
+        const queued = intervalCoverage(queue).ns;
+        if (queued > 1000000 && queued > busy / 2) {
+            out.push({
+                id: "", kind: "gpu:saturated",
+                claim: `at least one submitted kernel or replay was waiting to start during ${ms(queued / 1000)} ms of elapsed time`,
+                costNs: 0, lowNs: 0, highNs: queued, confidence: "measured (GPU events)", evidence: [`kernels ${kernels.length}`],
+                hypothesis: "other device work or stream dependencies can delay a submitted kernel",
+                experiment: "inspect the overlapping device work and the critical path before tuning kernels",
+                next: [`giz profile query ${session} --kind kernel --sort duration`]
+            });
+        }
+    }
+    let tunes = new Map<i64, i64>(); let tuned: i64 = 0; let compiles: i64 = 0; let compiled: i64 = 0; let firstTune = "";
+    for (const ei of range(0, profile.events.length())) {
+        if (profile.events.kind[ei] !== SPAN) { continue; }
+        const e = profile.events.at(ei);
+        if (e.text === "gpu tune") { tunes.set(e.span, 1); tuned += e.end - e.start; if (firstTune === "") { firstTune = eid(e); } }
+    }
+    for (const ei of range(0, profile.events.length())) {
+        if (profile.events.kind[ei] !== SPAN) { continue; }
+        const e = profile.events.at(ei);
+        if (e.text === "gpu compile") {
+            compiles += 1;
+            if (!tunes.has(e.parent)) { compiled += e.end - e.start; if (firstTune === "") { firstTune = eid(e); } }
+        }
+    }
+    if (tuned + compiled > 1000000) {
+        out.push({
+            id: "", kind: "gpu:first-run",
+            claim: `${ms((tuned + compiled) / 1000)} ms went to the GPU's first-run work: ${ms(tuned / 1000)} ms in ${tunes.size} tunings, ${ms(compiled / 1000)} ms more in ${compiles} kernel compilations`,
+            costNs: tuned + compiled, lowNs: tuned + compiled, highNs: tuned + compiled, confidence: "measured (spans gpu tune, gpu compile)",
+            evidence: [firstTune],
+            hypothesis: "a process pays this once: a process that learns the kept choices (Gpu.learn of Gpu.tunings' text, loadTunings and saveTunings) skips the tunings, and a warm worker pays neither",
+            experiment: "keep the tunings for the next process, or measure the second run in one process, then compare",
+            next: [`giz profile resource ${session} gpu --kernels`, `giz profile query ${session} --kind span --where name~gpu --sort duration`]
+        });
+    }
+    const rated = ratesOf(profile);
+    let all: i64 = 0; for (const e of kernels) { all += e.end - e.start; }
+    if (all > 1000000) {
+        let by = new Map<string, i64>(); let names: Vec<string> = [];
+        for (const e of kernels) { if (!by.has(e.text)) { names.push(e.text); } by.set(e.text, (by.get(e.text) ?? 0) + e.end - e.start); }
+        names.sort((a, b) => by.get(a)! > by.get(b)!);
+        let told: Vec<string> = []; let best = 0.0;
+        for (const r of rated) { if (r.tops > best) { best = r.tops; } }
+        for (const name of names.slice(0, 3)) {
+            const r = rated.find(x => x.name === name);
+            const short = name.length > 48 ? `${name.slice(0, 48)}...` : name;
+            told.push(`${short} ${by.get(name)! * 100 / all}%${r !== undefined && r.tops > 0.0 ? ` at ${Math.round(r.tops * 10.0) / 10.0} TOP/s` : ""}`);
+        }
+        out.push({
+            id: "", kind: "gpu:kernels",
+            claim: `${names.length} kernels took ${ms(all / 1000)} ms of GPU time; the first: ${told.join("; ")}`,
+            costNs: 0, lowNs: 0, highNs: all, confidence: "measured (GPU events)", evidence: [`kernels ${kernels.length}`],
+            hypothesis: best > 0.0
+                ? `a kernel far under the session's best rate (${Math.round(best * 10.0) / 10.0} TOP/s) runs under what this GPU can do: it is the one to tune; a kernel at it needs less work or fewer bytes per step`
+                : "the kernels with the largest share are the ones to shorten",
+            experiment: "change the first kernel's work or code, then: giz profile resource NEW gpu --kernels --against this session",
+            next: [`giz profile resource ${session} gpu`, `giz profile phases ${session}`]
+        });
+    }
+    return out;
+}
+
+/** Loads kept kernels for another session named OTHER during `--kernels --against`. */
+function keptKernelsOf(other: string, run: i64): KernelsView throws Failure {
+    const dirs = runFolders(find(other), run);
+    let profile: Profile;
+    try { profile = load(dirs, ""); } catch (why: string) { throw failure("data", why, EXIT_DATA); }
+    return kernelsOf(dirs, profile);
+}
+
+/** Renders `giz profile resource SESSION gpu --kernels [--kernel TEXT] [--against S2] [--against-kernel TEXT2]`. */
+function renderKernels(profile: Profile, ctx: PluginContext): PluginView throws Failure {
+    const run = ctx.run - 1;
+    const top = ctx.flags.has("--limit") ? ctx.limit : 12;
+    const view = kernelsOf(runFolders(ctx.session, run), profile);
+    const s = ctx.sessionArg;
+    let text = ctx.flags.get("--kernel") ?? "";
+    const other = ctx.flags.get("--against") ?? "";
+    const otherText = ctx.flags.get("--against-kernel") ?? "";
+    if (view.kernels.length === 0) {
+        throw notFound(`${s}: no kept kernels: record a GPU program with giz profile run (its kernels are kept beside it)`);
+    }
+    if (other !== "" || otherText !== "") {
+        if (text === "") { text = view.kernels[0].name; }
+        const mine = matching(view, text);
+        const from = other === "" ? view : keptKernelsOf(other, run);
+        const theirs = matching(from, otherText === "" ? text : otherText);
+        if (mine.length === 0 || theirs.length === 0) {
+            throw notFound("--kernel or --against-kernel names no kept kernel");
+        }
+        let c = against(theirs[0], mine[0]);
+        c.ops = c.ops.slice(0, Math.minI64(top * 2, c.ops.length));
+        c.whole.ops = c.whole.ops.slice(0, Math.minI64(top * 2, c.whole.ops.length));
+        return { dataJson: Json.encode(c), next: [`giz profile resource ${s} gpu --kernels --kernel ${text}`] };
+    }
+    if (text !== "") {
+        const found = matching(view, text);
+        if (found.length === 0) { throw notFound(`${s}: no kept kernel's name or key holds ${text}`); }
+        return { dataJson: Json.encode(found), next: [`giz profile resource ${s} gpu --kernels`] };
+    }
+    let shown: Vec<KeptKernel> = [];
+    for (const k of view.kernels.slice(0, Math.minI64(top, view.kernels.length))) {
+        let hot = k.loops.slice(0, Math.minI64(1, k.loops.length));
+        if (hot.length > 0) { hot[0].ops = hot[0].ops.slice(0, Math.minI64(top, hot[0].ops.length)); }
+        shown.push({ ...k, loops: hot });
+    }
+    return {
+        dataJson: Json.encode({ kernels: shown, tunings: view.tunings, folders: view.folders }),
+        next: [`giz profile resource ${s} gpu --kernels --kernel ${view.kernels[0].name}`, `giz profile resource ${s} gpu`]
+    };
+}
+
+/** Renders `giz profile resource SESSION gpu` (timing view or `--kernels` code inspection). */
+function renderGpu(profile: Profile, ctx: PluginContext): PluginView throws Failure {
+    if (ctx.flags.has("--kernels")) { return renderKernels(profile, ctx); }
+    const s = ctx.sessionArg;
+    return {
+        dataJson: Json.encode(gpuView(profile)),
+        next: [
+            `giz profile resource ${s} gpu --kernels`,
+            `giz profile query ${s} --kind kernel --sort duration`,
+            `giz profile query ${s} --kind gpu-wait`
+        ]
+    };
+}
+
+/** Renders `giz profile compare BASE NEW --measure gpu`. */
+function compareGpuCommand(
+    before: Profile, after: Profile, beforeArg: string, afterArg: string, ctx: PluginContext
+): PluginView throws Failure {
+    const diff = compareGpu(gpuView(before), gpuView(after));
+    const lim = ctx.limit > 0 ? ctx.limit : 20;
+    const trimmed = {
+        ...diff,
+        kernels: diff.kernels.slice(0, Math.minI64(lim, diff.kernels.length)),
+        graphs: diff.graphs.slice(0, Math.minI64(lim, diff.graphs.length)),
+        spans: diff.spans.slice(0, Math.minI64(lim, diff.spans.length))
+    };
+    return {
+        dataJson: Json.encode(trimmed),
+        next: [
+            `giz profile resource ${afterArg} gpu`,
+            `giz profile resource ${afterArg} gpu --kernels --against ${beforeArg}`
+        ]
+    };
+}
+
+/** Creates the standard GPU profiler plugin (`resource gpu`, `compare --measure gpu`, GPU causes, driver frame skipping). */
+export function gpuPlugin(): Plugin {
+    return {
+        name: "gpu",
+        launchSkipFrames: ["hw__gpu__", "gpu__", "hw__cuda__", "hw__hip__", "cuLaunch", "cudaLaunch", "hipLaunch", "hipModule"],
+        deviceSkipFrames: ["_hw__gpu__", "gpu__", "hw__cuda__", "hw__hip__", "cuMemAlloc", "cudaMalloc", "hipMalloc"],
+        domains: ["gpu", "gpu-kernels", "gpu-roofline"],
+        resources: [{
+            name: "gpu",
+            summary: "GPU streams, overlap, kernels, graphs, launch/step gaps, roofline rates, VRAM, and --kernels code inspection",
+            render: renderGpu
+        }],
+        analyzers: [{
+            name: "gpu",
+            analyze: analyzeGpu
+        }],
+        comparators: [{
+            measure: "gpu",
+            summary: "Compare GPU busy time, graph coverage, launch gaps, kernels, graphs, and submitting spans between two sessions",
+            compare: compareGpuCommand
+        }],
+        sections: []
+    };
+}
