@@ -194,9 +194,74 @@ static const char *signal_symbol(const char *image,size_t image_size,uintptr_t b
     if(best)*offset=address-best_at;
     return best;
 }
+/* Async-signal-safe lookup of the mapped ELF object (/proc/self/maps) when address lies outside /proc/self/exe
+ * (for example inside a GPU driver or system shared library). Avoids dladdr(), which takes dynamic-loader locks. */
+static int signal_hex(const char **cursor,uintptr_t *value){
+    const char *p=*cursor;uintptr_t v=0;int digits=0;
+    while(*p){
+        unsigned d;
+        if(*p>='0'&&*p<='9')d=(unsigned)(*p-'0');
+        else if(*p>='a'&&*p<='f')d=(unsigned)(*p-'a'+10);
+        else if(*p>='A'&&*p<='F')d=(unsigned)(*p-'A'+10);
+        else break;
+        v=(v<<4)|d;p++;digits++;
+    }
+    if(!digits)return 0;
+    *cursor=p;*value=v;return 1;
+}
+static int signal_map_row(const char *row,uintptr_t address,char *out,size_t out_size,uintptr_t *offset){
+    const char *p=row;uintptr_t start=0,end=0,pgoff=0;
+    if(!signal_hex(&p,&start)||*p!='-')return 0;
+    p++;
+    if(!signal_hex(&p,&end)||address<start||address>=end)return 0;
+    while(*p==' ')p++;
+    while(*p&&*p!=' ')p++; /* perms */
+    while(*p==' ')p++;
+    if(!signal_hex(&p,&pgoff))return 0;
+    for(int field=0;field<2;field++){
+        while(*p==' ')p++;
+        while(*p&&*p!=' ')p++; /* dev, inode */
+    }
+    while(*p==' ')p++;
+    if(*p!='/')return 0;
+    size_t len=0;
+    while(p[len]&&p[len]!='\n'&&p[len]!='\r'&&len+1<out_size){out[len]=p[len];len++;}
+    out[len]='\0';
+    *offset=(address-start)+pgoff;
+    return len>0;
+}
+static int signal_map_object(uintptr_t address,char *out,size_t out_size,uintptr_t *offset){
+    int fd=open("/proc/self/maps",O_RDONLY|O_CLOEXEC);
+    if(fd<0)return 0;
+    char buf[4096],row[512];size_t row_len=0;int found=0;
+    for(;;){
+        ssize_t got=read(fd,buf,sizeof buf);
+        if(got<=0)break;
+        for(ssize_t i=0;i<got;i++){
+            if(buf[i]=='\n'){
+                row[row_len]='\0';
+                if(signal_map_row(row,address,out,out_size,offset)){found=1;break;}
+                row_len=0;
+            }else if(row_len+1<sizeof row){
+                row[row_len++]=buf[i];
+            }
+        }
+        if(found)break;
+    }
+    if(!found&&row_len>0){
+        row[row_len]='\0';
+        found=signal_map_row(row,address,out,out_size,offset);
+    }
+    close(fd);
+    return found;
+}
 #endif
 static void signal_line(const char *image,size_t image_size,uintptr_t base,const char *head,uintptr_t address){
     char line[512];uintptr_t offset=0;const char *name=signal_symbol(image,image_size,base,address,&offset);
+#if defined(__linux__)
+    char object[320];
+    if(!name&&signal_map_object(address,object,sizeof object,&offset))name=object;
+#endif
     int n=name?snprintf(line,sizeof line,"%s%.300s+0x%llx (0x%llx)\n",head,name,(unsigned long long)offset,(unsigned long long)address)
         :snprintf(line,sizeof line,"%s0x%llx\n",head,(unsigned long long)address);
     if(n>(int)sizeof line-1)n=(int)sizeof line-1;
