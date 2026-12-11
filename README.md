@@ -34,7 +34,7 @@ tools, and GPU kernels.
 > ecosystem are built at high velocity by a human-directed coding-agent fleet gated by automated compiler, bootstrap,
 > and differential test suites; cold paths lack exhaustive line-by-line human review, and no independent third-party
 > security audit has been conducted yet. Internally, Giz Inc. runs Gizlang in production across **[giz.ai](https://giz.ai)**
-> (18-GPU AI inference fleet, 75M+-row analytical DB, and [AI Game Engine](https://www.giz.ai/ai-game/)),
+> (18-GPU AI inference fleet, 85M+-row analytical DB, and [AI Game Engine](https://www.giz.ai/ai-game/)),
 > **[gizstack.com](https://gizstack.com)**, and **[bench.gizstack.com](https://bench.gizstack.com)**. Unattended
 > third-party mission-critical use is not yet recommended; production blockers filed on
 > **[GitHub Issues](https://github.com/gizai/gizlang/issues)** receive priority triage (**[Gizlang in Production](docs/production.md)**).

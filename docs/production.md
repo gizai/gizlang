@@ -1,6 +1,6 @@
 ---
 title: Gizlang in Production
-description: "Developer Preview (0.y.z) maturity and agent-built risk disclosure, production deployments across giz.ai's 10-host 18-GPU ML fleet, 75M+-row GizDB warehouse, AI game engine, and gizstack.com, plus issue-based and enterprise support."
+description: "Developer Preview (0.y.z) maturity and agent-built risk disclosure, production deployments across giz.ai's 10-host 18-GPU ML fleet, 85M+-row GizDB warehouse, AI game engine, and gizstack.com, plus issue-based and enterprise support."
 ---
 # Gizlang in Production
 
@@ -15,8 +15,8 @@ Running Gizlang in production, staging, or an internal tool? Open a pull request
 
 | Organization / Project | Live workload & scale | Subsystems used | Hardware & OS | Link |
 | --- | --- | --- | --- | --- |
-| **Giz Inc. — giz.ai Inference Fleet** | 10 hosts, 18 GPUs: ~30K+ LLM/agent req/day (800K 4-bit KV positions on 1× RTX 5090) + ~5.2K+/day image, video, voice, avatar, 3D & OCR jobs | `compiler`, `runtime`, `@giz/hw` (PTX, GPU paging), `GizInfer` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080/4080S, 4070 TiS, 3090/3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
-| **Giz Inc. — giz.ai Analytical Warehouse** | 75M+ rows across 20 tables (33M+ billing, 35M+ web events) in 6.4 GB ZFS inside a 9 GB RAM / 4-CPU cgroup; 1–10 min zero-ETL upserts | `@giz/model`, `GizDB` (MVCC + SIMD columnar SQL, PG wire protocol) | Linux x86-64 (4 threads, 3.5–4.5 GB typical RSS) | [giz.ai](https://giz.ai) |
+| **Giz Inc. — giz.ai Inference Fleet** | 10 hosts, 18 GPUs: ~30K+ LLM/agent req/day (800K 4-bit KV positions on 1× RTX 5090) + ~12K/day image, video, voice, avatar, 3D & OCR jobs | `compiler`, `runtime`, `@giz/hw` (PTX, GPU paging), `GizInfer` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080/4080S, 4070 TiS, 3090/3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
+| **Giz Inc. — giz.ai Analytical Warehouse** | 85M+ rows across 20 tables (35M+ billing, 35M+ web events) in 6.4 GB ZFS inside a 9 GB RAM / 4-CPU cgroup; 1–10 min zero-ETL upserts | `@giz/model`, `GizDB` (MVCC + SIMD columnar SQL, PG wire protocol) | Linux x86-64 (4 threads, 3.5–4.5 GB typical RSS) | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI Game Engine** | Browser WebGPU/Wasm client + 5-worker blue/green multiplayer cluster (sub-10 ms p99 server ticks at 256 players/server) + live AI 3D/audio assets | `@giz/app` (`Surface` WebGPU/Wasm), ECS & fixed-step simulation, native room servers, `GizInfer` | Browser Wasm + WebGPU; Linux x86-64 workers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
 | **Giz Inc. — GizStack & GizBench** | Docs CMS, Playground, `@giz/*` registry, and 11-engine HMAC-attested LLM benchmark leaderboard | `@giz/app` (`.ghtml` live WebSocket views), `@giz/model`, HTTP/TLS/QUIC, `GizDB` | Linux x86-64 (~24 MB standalone binary) | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
 | *Your team here* | *Describe your service, internal tool, or GPU pipeline* | *e.g., `@giz/app`, `@giz/hw/kernel`, `@giz/model`, `@giz/vm`* | *Linux / macOS / Windows / GPU / MCU* | *Submit a PR or Discussion link* |
@@ -60,7 +60,7 @@ The 10-host, 18-GPU fleet runs one unified ~66–83 MB zero-Python native binary
 `LimitMEMLOCK=infinity`, 20 s hardware watchdogs, and zero-downtime intake-drain deploys (`POST /v1/intake/close` →
 queue drain → binary swap → health/golden-output gate):
 
-- **Primary LLM node (dedicated RTX 5090, 16 cores, 33.5 GB RAM cap, 80 GiB disk KV store)**: Serves `Qwen4-35B-A3B`
+- **Primary LLM node (dedicated RTX 5090, 16 cores, 41.9 GB RAM cap, 80 GiB disk KV store)**: Serves `Qwen4-35B-A3B`
   MoE (NVFP4 weights, DFlash 2 speculative drafter, 128-entry LRU CUDA Graph recordings, and an 11.52 GB 4-bit n-gram
   table in host RAM compressed from 41 GB BF16) across **16 slots** (**1,200–1,680 req/hr**; 17%–32% vision, 41%–44%
   tool-calling; prompt p90 ~35K, p99 ~150K; **75%–79%** prefix-cache hit rate; 0 `R0xx` faults). A shared 4-bit paged KV
@@ -80,22 +80,22 @@ queue drain → binary swap → health/golden-output gate):
   2.0, ZONOS3 Mini, Whisper diarization, PaddleOCR-VL 1.6, Nemotron 3.5 Parse). Idle GPU owners evict to page-locked
   host RAM (keeping an `8 GiB` host reserve) and restore to identical GPU virtual addresses in ~1.3–11 s (`hw/gpu.giz`).
 
-### 2. `giz.ai` — 75M+-row analytical warehouse in a 9 GB cgroup (`GizDB`)
+### 2. `giz.ai` — 85M+-row analytical warehouse in a 9 GB cgroup (`GizDB`)
 
 Replaced an external **StarRocks** OLAP deployment (`2026-11`) with one co-located native `gizdb` process speaking the
 PostgreSQL 16 wire protocol plus MySQL/StarRocks compatibility functions:
 
 - **Envelope & footprint**: Bounded to **`MemoryMax=9G` / `MemoryHigh=8G`** (**3.5–4.5 GB** typical RSS incl. **1.6 GB**
-  column cache; `--threads 4`, `CPUQuota=400%`, `Nice=10`). Stores **75M+ rows** across **20 tables and 2 treasury
-  views** in **6.4–6.5 GB on ZFS (`2.34×` compression, ~510 MVCC + columnar segments)**: `giz_billing_usage` (**33M+
+  column cache; `--threads 4`, `CPUQuota=400%`, `Nice=10`). Stores **85M+ rows** across **20 tables and 2 treasury
+  views** in **6.4–6.5 GB on ZFS (`2.34×` compression, ~510 MVCC + columnar segments)**: `giz_billing_usage` (**35M+
   rows**, 41 columns of token/media usage, TTFT, retail/provider costs, 9-decimal margins), `web_events` (**35M+
-  rows**), `web_visits` (**7.5M+**), `rybbit_events` (**2.3M+**), `giz_principal` (**800K+ accounts**), **9 Stripe
+  rows**), `web_visits` (**7.7M+**), `rybbit_events` (**5.9M+**), `giz_principal` (**850K+ accounts**), **9 Stripe
   tables**, **3 provider cost/balance tables**, and **5 Wise/Mercury tables**.
 - **Zero-ETL ingestion & queries**: 1–10 min `INSERT ... ON CONFLICT DO UPDATE` batches (`billing-usage` ~0.7 s/1m,
   `principal` ~0.28 s/2m, 500-row `web_events` upserts ~0.27–0.55 s/5m, Stripe/treasury/provider syncs/10m) are visible
   to analytical snapshots immediately—powering Trending feeds, 30-day cohort/churn forensics, factorial A/B checkout
   causal diagnostics (Wilson CI / Benjamini-Hochberg FDR), margin reconciliation, and 7-language retention targeting.
-- **Operational hardening**: Running 75M+ rows inside 8–9 GB drove ordered-tree key compaction (`272 B → 48 B/key`),
+- **Operational hardening**: Running 85M+ rows inside 8–9 GB drove ordered-tree key compaction (`272 B → 48 B/key`),
   size-tiered key-range segment joins (`2,760 → 509` segments in 60 s), `pg_stat_gizdb_memory` heap census, and
   `/-/ready` loop-liveness probes.
 
