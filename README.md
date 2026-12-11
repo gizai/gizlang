@@ -4,7 +4,7 @@
 
 **A native language with TypeScript syntax: typed data, live web apps, GPUs and devices in one toolchain.**
 
-[Why Gizlang](docs/why-gizlang.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
+[Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/quickstart)
@@ -25,6 +25,16 @@ See [gizstack.com/packages](https://gizstack.com/packages) and [gizstack.com/inf
 The platform has one contract across the stack: typed source is the source of truth. A model can drive storage,
 validation, forms and live views; a typed function can become an agent tool; the same compiler checks the program,
 tests and deployment artifact.
+
+> [!IMPORTANT]
+> **Experimental Preview (`0.y.z`) — Dogfooded in production at Giz Inc., pre-1.0 for external mission-critical systems.**
+> Language, ABI, and library contracts still change before `1.0`, and the compiler and runtime have not yet had an
+> independent third-party security review. Internally, Giz Inc. runs Gizlang in production every day across a 16-GPU
+> multimodal inference fleet and a 75M+-row analytical data warehouse behind **[giz.ai](https://giz.ai)**, as well as
+> the live web and benchmark platforms at **[gizstack.com](https://gizstack.com)** and
+> **[bench.gizstack.com](https://bench.gizstack.com)**. Unattended third-party deployment in mission-critical or
+> regulated systems is not yet recommended—**if you plan to use Gizlang in production, reach out for direct core-team
+> engineering support and see [Gizlang in Production](docs/production.md).**
 
 ## Quick start
 
@@ -63,6 +73,7 @@ and [Packages and components](docs/guides/packages.md).
 | You want to | Start here |
 | --- | --- |
 | Understand why Gizlang was built and how it compares to Mojo, Rust, C++, TypeScript, Python and Julia | [Why Gizlang](docs/why-gizlang.md) |
+| Check pre-1.0 maturity, `giz.ai` production deployments, and early-adopter engineering support | [Gizlang in Production](docs/production.md) |
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
@@ -110,9 +121,9 @@ The repository's [documentation contract](docs/DOCUMENTATION.md) defines one own
 
 ## Status and security
 
-Gizlang is pre-1.0 (`0.y.z`); language and runtime contracts can change before 1.0. The [changelog](https://gizstack.com/changelog)
-records user-visible changes. The compiler and runtime have not had an independent security review. Do not run
-untrusted code in the same process as sensitive data.
+See [Gizlang in Production](docs/production.md) for subsystem maturity, pre-1.0 risk boundaries, and first-party
+deployment details, and the [changelog](https://gizstack.com/changelog) for user-visible release notes. Do not run
+untrusted code in the same process as sensitive data; isolate workloads in OS containers or VMs.
 
 GizStack is the separately operated cloud platform and hosts the official `@giz/*` package registry; neither a cloud
 account nor any optional component is required to build and run Gizlang programs locally.

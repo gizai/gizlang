@@ -1,6 +1,6 @@
 ---
 title: Why Gizlang
-description: "Why Gizlang was created, the architectural trade-offs behind it, and how it compares with Mojo, Rust, C++, TypeScript, Python, Julia, Go, Zig, Swift, and Java/GraalVM."
+description: "Why Gizlang was created, the architectural trade-offs and measured evidence behind it, and how it compares with Mojo, Rust, C++, TypeScript, Python, Julia, Go, Zig, Swift, and Java/GraalVM."
 ---
 # Why Gizlang
 
@@ -8,7 +8,7 @@ Modern software systems—especially AI-native products that combine persistent 
 
 Gizlang exists to collapse that stack into one native, statically verified language with TypeScript syntax, deterministic value memory, sub-second stateful native hot reload, freestanding systems reach, and an open-source cross-vendor GPU compiler.
 
-This page explains why existing languages and kernel DSLs leave those seams intact, which architectural bets define Gizlang, and where other languages remain the better choice. For exact language rules, see the [Language reference](reference/language.md). For reproducible measurements, machines, and commands, see [Benchmarks](operations/benchmarks.md).
+This page explains why existing languages and kernel DSLs leave those seams intact, which architectural bets define Gizlang, how those bets hold up under measurement, and where other languages remain the better choice. For exact language rules, see the [Language reference](reference/language.md). For reproducible benchmark commands and hardware details, see [Benchmarks](operations/benchmarks.md); for pre-1.0 maturity and live production deployments, see [Gizlang in Production](production.md).
 
 ## The multi-language boundary tax
 
@@ -105,7 +105,7 @@ Gizlang separates recoverable domain failures from programming bugs at the ABI l
 
 Gizlang's compiler ([`compiler/`](https://github.com/gizai/gizlang/blob/main/compiler/README.md)) is written in Gizlang with zero external package dependencies, storing syntax and type graphs in a flat `i64` arena workspace of 16-word nodes and verifying itself via a two-stage LLVM IR bootstrap fixed point (`bin/gizlang bootstrap`).
 
-Because the front end is small and resident (`compiler/driver/resident.giz`), `giz live` recompiles edited modules in tens to hundreds of milliseconds ([Benchmarks](operations/benchmarks.md)) and hot-swaps compiled native machine code into a running process through immutable generation-pinned dispatch tables and ORC JIT / cached shared units. Module state survives across native code reloads via schema-keyed state migration (`gizlang_live_bind`), and invalid edits are rejected atomically without dropping active HTTP/WebSocket sessions ([Compiler internals](internals/compiler.md)).
+Because the front end is small and resident (`compiler/driver/resident.giz`), `giz live` recompiles edited modules in tens to hundreds of milliseconds and hot-swaps compiled native machine code into a running process through immutable generation-pinned dispatch tables and ORC JIT / cached shared units. Module state survives across native code reloads via schema-keyed state migration (`gizlang_live_bind`), and invalid edits are rejected atomically without dropping active HTTP/WebSocket sessions ([Compiler internals](internals/compiler.md)).
 
 ### 5. Freestanding static libc, stackful World tasks, and capability confinement
 
@@ -140,6 +140,20 @@ In Gizlang, one typed declaration (`Shape`, `Policy`, `Operation`) serves as the
 - **Storage and policy**: Generates multi-dialect parameterized SQL, binary wire codecs, and row/field authorization policies checked before data leaves the store.
 - **Hydration-free live views (`.ghtml`)**: Server-rendered typed markup compiles directly into native functions and streams fine-grained DOM patches over one WebSocket (`/_s`) when underlying model state commits—eliminating client bundle duplication and React hydration waterfalls.
 - **Surfaces and agent tools**: The same binary drives cross-platform WebGPU desktop windows and browser Wasm builds (`Surface`), terminal UIs, an embeddable zero-syscall HTML5/CSS engine (`@giz/browser`), and JSON-Schema-validated MCP/agent tool contracts (`/_contract`).
+
+## Empirical evidence behind the design
+
+Each architectural decision above is backed by reproducible benchmark suites in this repository or platform benchmarks published at [gizstack.com/docs/platform/benchmarks](https://gizstack.com/docs/platform/benchmarks) and [bench.gizstack.com](https://bench.gizstack.com). Full machine specifications, dates, commits, and commands live in [Benchmarks](operations/benchmarks.md)—including rows where other tools lead.
+
+| Claim under test | Architectural mechanism | Measured outcome (self-measured on identical hosts) | Reproducible suite |
+| --- | --- | --- | --- |
+| **C/Rust-class CPU execution without lifetime annotations** | Unboxed values, non-atomic per-World refcounts, `noalias` `mut` parameters, LLVM AOT | **90.7** runtime score across LangArena's 50 safe idiomatic programs vs. **Rust 90.6** and **C 90.2** on the same 16-core Linux host | [Benchmarks](operations/benchmarks.md) (`compiler/langarena`) |
+| **Sub-second stateful native hot reload** | Self-hosted `i64` arena front end + generation-pinned native dispatch tables (`giz live`) | **53 ms** p50 edit-to-response on an 800-line web app; sub-half-second up to 100K lines; **under 2 s** production deploy to an open browser page preserving form focus | [Benchmarks](operations/benchmarks.md) (`compiler/live`) |
+| **Low-latency cooperative task switching** | Stackful per-World M:N tasks without locks between explicit suspension points | **18 ms** for 1,000,000 hot task switches (**4.1× faster** than Go 1.22's **73 ms** on one OS thread; **4.4 KB** vs. Go's **2.5 KB** per task at 100K tasks) | [Benchmarks](operations/benchmarks.md) (`runtime/tasks`) |
+| **Full-stack web + SQL throughput without JS/ORM hydration layers** | Native HTTP/1.1–HTTP/3 + `io_uring` + compiled `.ghtml` + typed PostgreSQL 16 wire access | **3.6×–5.6×** higher JSON throughput, **4.8×–13.0×** higher 1-row DB reads, **8.0×–18.7×** higher 12-row HTML rendering, and **14.7×–32.3×** higher 20-row DB updates than Nest on Node v24, Deno 2.9, and Bun 1.3; **25×** higher 1-CPU SSR thread throughput than Next.js; within **94%–99%** of C `nginx` on plaintext, `304`, and reverse proxy | [Benchmarks](operations/benchmarks.md) (`app/frameworks`, `app/http`, `app/app`) |
+| **Unified HTAP analytical + transactional DB speed (`GizDB`)** | SIMD columnar segments + MVCC delta store in one native Gizlang engine | **1.95× faster** geometric mean than DuckDB 1.5.6 across ClickBench 10M (43 hot queries; faster or tied on 30 of 39 queries ≥1 ms), **1.37× faster** on SSB SF10, **1.15× faster** on TPC-H SF10, **1.98×** PostgreSQL 16 throughput on 16-client `pgbench` TPC-B, **1.30×** Redis/Valkey on 16-pipelined durable `SET`, and **28,178** acknowledged commits verified intact across `kill -9` crash loops | [Platform benchmarks](https://gizstack.com/docs/platform/benchmarks) (`db/*`) |
+| **Zero-Python cross-vendor GPU inference & VRAM density** | `@giz/hw/kernel` SSA PTX / AMDGPU / MSL codegen + NVFP4 / 4-bit Hadamard codebooks + DFlash 2 / MTP speculative decoding | Fits `Qwen4-35B-A3B` NVFP4 weights (20.8 GB) + **~700K 4-bit KV token positions** on one 32 GB RTX 5090 (**470–500 tok/s** single-stream; up to **8.5K+ tok/s** sustained at 32× short-context batch and **900–1,650 tok/s** across 12–16 long multi-turn agent sessions); **1.6K+ tok/s** batched on 16 GB RTX 4070 Ti SUPER; **~248 tok/s** on AMD Strix Halo ROCm; **193–409 tok/s** for `Ornith-1.5-9B-Q4` with 122K 4-bit KV in **8 GB laptop VRAM** | [GizInfer benchmarks](https://gizstack.com/inference) · [bench.gizstack.com](https://bench.gizstack.com) |
+| **Agent harness completion & token efficiency** | Native Gizlang agent loop (`gizai/agent`) vs. external CLI harnesses on identical models and containers | Passes **~69%** (medium) and **~78%** (xhigh) of Terminal-Bench 2.1's 89 tasks vs. Codex CLI's **~57%** and **~60%** on the same model, using **44% fewer input tokens** in **19% less wall time** | [Platform benchmarks](https://gizstack.com/docs/platform/benchmarks) (`agent/terminal`) |
 
 ## Cross-language architectural matrix
 
