@@ -103,15 +103,15 @@ ENGINE_ENTRY int64_t gizlang_tls_peer(int32_t *, Gizlang_Context *, int64_t id, 
 ENGINE_ENTRY int64_t gizlang_tls_verdict(int32_t *, Gizlang_Context *, int64_t id, int64_t verify, int64_t checked);
 ENGINE_ENTRY int64_t gizlang_tls_mark(int32_t *, Gizlang_Context *);
 #ifdef _WIN32
-/* A PE runtime DLL can leave no symbol for the program to define, so each call finds its entry once in the program's
- * exports (a Windows program links with --export-all-symbols, tools/cli/build.giz). A direct call here fails the
- * link of libgizlang_runtime.dll. */
+/* A PE link cannot leave a symbol undefined for a program that never calls it (a weak one, on ELF): each call finds its
+ * entry once in the exports of the runtime's module, gizlang.dll or a static program that links with
+ * --export-all-symbols (tools/cli/build.giz). */
 typedef void (*EngineEntry)(void);
 static EngineEntry engine_entry(EngineEntry _Atomic *slot, const char *name) {
     EngineEntry found = atomic_load_explicit(slot, memory_order_acquire);
     if (!found) {
-        found = (EngineEntry)GetProcAddress(GetModuleHandleW(NULL), name);
-        if (!found) { fprintf(stderr, "gizlang: the program exports no %s (sdk/net/tls.giz)\n", name); abort(); }
+        found = (EngineEntry)GetProcAddress(gizlang_win32_runtime(), name);
+        if (!found) { fprintf(stderr, "gizlang: the runtime exports no %s (sdk/net/tls.giz)\n", name); abort(); }
         atomic_store_explicit(slot, found, memory_order_release);
     }
     return found;

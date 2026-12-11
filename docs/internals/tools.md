@@ -671,7 +671,7 @@ publisher and the installer of one revision share it, so the signed release name
 | core | the programs, shared objects and interfaces | the install |
 | `native` | the LLVM programs and their libraries, a target's archives and objects, its sysroot and clang's resources | the first command that runs clang or links (`nativeRoot`) |
 | `python` | CPython's library and libgizpython | the first Python program |
-| `ai` | `libexec/gizlang/ai` | the first `giz ai` command (`developerTool`) |
+| `ai-media`, `ai-train` | their tool plugins in `lib/gizlang/tools` | the first `giz ai` command (`runToolPlugin`) |
 
 - A release is published as its whole archive `DIGEST.tar.zst` and as one archive per part,
   `DIGEST.core.tar.zst` and `DIGEST.PART.tar.zst` (`Release.partArchive`). DIGEST is the SHA-256 of the signed

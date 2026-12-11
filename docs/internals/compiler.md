@@ -586,8 +586,8 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
      library builds only that library's object (a storage fix: 78 s instead of 264 s).
   3. The interfaces go below `lib/gizlang/libraries/COMPONENT`, with each import changed to its
      library name. Each unit's object becomes its domain library in `lib/gizlang/domain`: a shared
-     library, or on Windows an archive. The release's own programs link all objects from one archive,
-     which the release does not ship.
+     library (on Windows a DLL with its import library `NAME.dll.a`). The release's own programs link
+     all objects from one archive, which the release does not ship.
   4. The installed CLI finds `gizdb:PATH` (and the others) below `lib/gizlang/libraries`, in the
      folder of the component that ships it. It grants each interface its `gizlang:binary` functions
      and links the domain libraries of the components that the program reaches.

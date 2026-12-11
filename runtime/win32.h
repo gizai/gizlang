@@ -198,6 +198,9 @@ int gizlang_win32_descriptor_path(int fd, char *out, size_t size);
 char **gizlang_win32_utf8_arguments(int *argc);
 /* The console prints UTF-8 while the program runs (win32.c). */
 void gizlang_win32_utf8_console(void);
+/* The module that holds the runtime: an installed toolchain's gizlang.dll, or a static program itself. Its exports are
+ * what a loaded unit, plugin or generation binds to (gizlang_win32_dlopen, tls.c, memory.giz). */
+HMODULE gizlang_win32_runtime(void);
 static inline int unsetenv(const char *name) { return _putenv_s(name, "") == 0 ? 0 : -1; }
 static inline int setenv(const char *name, const char *value, int overwrite) {
     if (!overwrite && getenv(name)) return 0;
@@ -272,9 +275,9 @@ int poll(struct pollfd *fds, unsigned long count, int timeout);
 #define SIGKILL 9
 #endif
 static inline void *gizlang_win32_dlsym(void *library, const char *name) {
-    return (void *)GetProcAddress(library ? (HMODULE)library : GetModuleHandleA(NULL), name);
+    return (void *)GetProcAddress(library ? (HMODULE)library : gizlang_win32_runtime(), name);
 }
-static inline int dlclose(void *library) { return library == (void *)GetModuleHandleA(NULL) || FreeLibrary((HMODULE)library) ? 0 : -1; }
+static inline int dlclose(void *library) { return library == (void *)gizlang_win32_runtime() || FreeLibrary((HMODULE)library) ? 0 : -1; }
 char *gizlang_win32_dlerror(void);
 
 /* spawn.h: the subset the runtime uses (functions.c): standard input and output from descriptors, PATH
