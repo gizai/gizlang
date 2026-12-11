@@ -19,9 +19,9 @@ deployments and `0.y.z` risk boundaries.
 
 ## Origin: built to cut real GPU and API costs
 
-Gizlang did not start as an academic language project. It was started by Kyungtae Kim, solo founder of Giz Inc.
-([giz.ai](https://giz.ai)), who has been building production software since 2000—including 16 years running an
-enterprise software company. After decades of shipping on top of layered legacy stacks, running `giz.ai` solo for
+Gizlang did not start as an academic language project. It was started by KT Kim, solo founder of Giz Inc.
+([giz.ai](https://giz.ai)), who has been building production software since 2000—from enterprise APM systems and
+custom web/ERP frameworks to 16 years running an enterprise software company. After decades of shipping on top of layered legacy stacks, running `giz.ai` solo for
 roughly 800,000 registered accounts on tight bootstrapped margins made GPU and inference costs the real bottleneck:
 paying per-token LLM APIs and renting cloud GPUs for image and video generation was not economically viable, so
 workloads had to run on consumer-grade office GPUs and modest VPS instances. Cutting video generation jobs from ~80
