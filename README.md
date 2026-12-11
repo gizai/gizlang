@@ -4,7 +4,7 @@
 
 **A native language with TypeScript syntax: typed data, live web apps, GPUs and devices in one toolchain.**
 
-[Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
+[Why Gizlang](docs/why-gizlang.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/quickstart)
@@ -62,6 +62,7 @@ and [Packages and components](docs/guides/packages.md).
 
 | You want to | Start here |
 | --- | --- |
+| Understand why Gizlang was built and how it compares to Mojo, Rust, C++, TypeScript, Python and Julia | [Why Gizlang](docs/why-gizlang.md) |
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
