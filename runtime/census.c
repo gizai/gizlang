@@ -139,6 +139,10 @@ static void census_write(CensusText *text, Gizlang_Heap *heap, int64_t top, Cens
     census_say(text, "large %llu bytes %llu kept %llu largest %llu asked %llu\n", (unsigned long long)blocks.large_count,
                (unsigned long long)blocks.large_bytes, (unsigned long long)blocks.kept_bytes, (unsigned long long)blocks.largest_kept,
                (unsigned long long)blocks.asked_past);
+    /* What the limit counts, beside what the lines above hold: the rest is outside the allocator's count (the part a
+     * given-back page keeps, stacks, the C library's own). A server stopped at a limit of 7.7 GB with 2.8 GB in them. */
+    int64_t resident = gizlang_memory_resident();
+    if (resident > 0) census_say(text, "resident %llu limit %llu\n", (unsigned long long)resident, (unsigned long long)gizlang_memory_limit());
     /* Wasm's largest live blocks with their first bytes: a block has no type, and its size and its first words say
      * what it is (603,060 vertices of 32 bytes; a file's magic; text). */
     enum { CENSUS_LARGES = 64 }; uint64_t larges[2 * CENSUS_LARGES];
