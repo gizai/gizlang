@@ -17,22 +17,20 @@ across legacy boundaries. See the [Language reference](reference/language.md) fo
 [Benchmarks](operations/benchmarks.md) for reproduction commands, and [Gizlang in Production](production.md) for live
 deployments and `0.y.z` risk boundaries.
 
-## Origin: built to cut real GPU and API costs
+## Origin: built to cut real GPU TCO without drowning in one-off forks
 
-Gizlang did not start as an academic language project. It was started by KT Kim, solo founder of Giz Inc.
-([giz.ai](https://giz.ai)), who has been building production software since 2000—from enterprise APM systems and
-custom web/ERP frameworks to 16 years running an enterprise software company. After decades of shipping on top of layered legacy stacks, running `giz.ai` solo for
-roughly 800,000 registered accounts on tight bootstrapped margins made GPU and inference costs the real bottleneck:
-paying per-token LLM APIs and renting cloud GPUs for image and video generation was not economically viable, so
-workloads had to run on consumer-grade office GPUs and modest VPS instances. Cutting video generation jobs from ~80
-seconds to ~30 seconds, accelerating image and video pipelines, and self-hosting LLMs directly determined how much
-traffic a small self-hosted fleet could serve.
+Gizlang did not start as an academic language project. It was started by Kyungtae Kim, solo founder of Giz Inc.
+([giz.ai](https://giz.ai)), who has been building production software since 2000—from enterprise APM systems and custom
+web/ERP frameworks to 16 years running an enterprise software company. Running `giz.ai` solo for roughly 800,000
+registered accounts on bootstrapped margins made sustained GPU and inference TCO the bottleneck: cutting video
+generation latency from ~80 seconds to ~30 seconds, accelerating image and video pipelines, and self-hosting LLMs on
+consumer-grade office GPUs directly determined what a small self-hosted fleet could serve.
 
-That practical pressure shaped how Gizlang is built and verified. I am a systems practitioner, not a compiler theorist:
-I direct a fleet of coding agents to build and refactor the stack, and I do not hand-memorize every compiler pass.
-Instead, every change is gated by automated tests, reproducible benchmarks, and live production traffic. If you find a
-soundness edge case, a miscompile, or a benchmark flaw, open an issue with a minimal reproducer—we fix real problems
-quickly.
+Maintaining disposable one-off C++/CUDA forks for every new model generation does not scale for a solo founder. Instead,
+I direct a fleet of coding agents to build and refactor one shared language and toolchain, and I do not hand-memorize
+every compiler pass. Every change is gated by compile-time ownership and effect checks, automated test suites,
+reproducible benchmarks, and live production traffic. If you find a soundness edge case, a miscompile, or a benchmark
+flaw, open an issue with a minimal reproducer—we fix real problems quickly.
 
 ## Why rebuild the stack now
 
@@ -57,14 +55,15 @@ checked by one resident compiler (`giz check` / `giz live`), and traced by **one
 (`giz profile`)**. Humans and agents read one vertical flamegraph from HTTP route to GPU tensor-core tile and refactor
 any stratum directly.
 
-### 3. Breaking the "new-language LLM training" barrier via TypeScript syntax
+### 3. Solving the agent bottleneck: familiar syntax plus mechanical verification
 
-Conventional wisdom warns against new languages because LLMs lack billion-line pre-training corpora for them. Gizlang
-sidesteps this by pairing **TypeScript's surface syntax and structural types**—already deeply embedded in frontier
-LLMs—with **lifetime-free value ownership** (`E_BORROW`), **inferred effects** (`E_EFFECT`), **architectural ownership
-gates** (`giz structure`), and **sub-100 ms stateful native reload** (`giz live`). Without C++ undefined behavior or
-Rust lifetime/pinning ceremony, coding agents write and optimize compiler passes, NVFP4 GPU kernels, storage engines,
-and OS drivers with higher first-pass accuracy than across polyglot C++/CUDA + Python + JS trees.
+Two criticisms dominate AI-era language design: brand-new syntaxes starve LLMs of training examples, while unconstrained
+coding agents generate unmaintainable "testslop" and disposable one-off forks faster than humans can review them.
+Gizlang addresses both at once. Pairing **TypeScript's surface syntax and structural types**—already deeply embedded in
+frontier LLMs—with **mechanical verification gates** (`E_BORROW` lifetime-free ownership, `E_EFFECT` inferred effects,
+`giz structure` architectural ownership checks, `Memory.budgeted` hard RAM caps, and sub-100 ms stateful `giz live`
+reload) lets agents build and refactor compiler passes, NVFP4 GPU kernels, storage engines, and OS drivers without C++
+undefined behavior, Rust lifetime ceremony, or silent architectural decay.
 
 ### 4. Co-evolution with hard systems (`GizInfer`, `GizDB`, `GizGame`, and experimental `GizOS`)
 
@@ -289,7 +288,7 @@ Choose C++ and vendor CUDA/HIP toolchains when working inside multi-million-line
 
 Gizlang adopts TypeScript's surface syntax so TypeScript developers can transfer their mental model directly, while replacing the JavaScript runtime model underneath:
 
-- **Unboxed native layout vs. V8/JSC boxed heap**: In Node.js, Bun, and Deno, TypeScript types are erased before execution. Numbers, objects, arrays, and closures allocate on a garbage-collected heap with hidden-class transitions, write barriers, and JIT warmup/deoptimization cliffs. Gizlang compiles static types through LLVM into unboxed registers, contiguous `Vec<T>` buffers, and fixed-offset structs with zero GC for values.
+- **Unboxed native layout vs. V8/JSC boxed heap**: Even with TypeScript 7 (`tsgo`) moving type-checking to Go and Node.js, Bun, and Deno executing TypeScript directly, types are still erased before runtime. Numbers, objects, arrays, and closures allocate on a garbage-collected heap with hidden-class transitions, write barriers, and JIT warmup/deoptimization cliffs. Gizlang compiles static types through LLVM into unboxed registers, contiguous `Vec<T>` buffers, and fixed-offset structs with zero GC for values.
 - **Eliminating the client/server hydration tax**: Modern TypeScript web stacks split rendering across Next.js/Vite bundlers, REST/tRPC/GraphQL transport layers, ORM schemas, and client-side React state hydration. Gizlang's `@giz/model` and `.ghtml` render typed markup natively on the server and stream minimal DOM diffs over a single WebSocket, removing client framework bundles while keeping reactive multi-tab UI updates.
 - **Hardware and systems reach**: JavaScript runtimes hit an FFI wall when code needs SIMD layout control, `io_uring`, OS sandboxes, bare-metal targets, or custom GPU kernels. Gizlang handles all of them natively—and when an existing npm library or `.node` native addon is needed, `@giz/vm` (`libgiznapi`) runs it in-process, while shared static `.ts` files run on both Gizlang and Node/Bun/Deno.
 

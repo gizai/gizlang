@@ -22,9 +22,12 @@ Built on top of this open-source compiler and GPU stack, GizStack distributes op
 native binaries** (zero Python, zero telemetry, zero login) — such as the local LLM inference plugin (`@giz/llm`).
 See [gizstack.com/packages](https://gizstack.com/packages) and [gizstack.com/inference](https://gizstack.com/inference).
 
-The platform has one contract across the stack: typed source is the source of truth. A model can drive storage,
-validation, forms and live views; a typed function can become an agent tool; the same compiler checks the program,
-tests and deployment artifact.
+**Built for human + AI-agent systems engineering that has to last.** Generating fast one-off code is now cheap;
+verifying and maintaining it across model and hardware generations is the bottleneck. Gizlang pairs TypeScript syntax
+(already native to frontier LLMs) with mechanical verification gates—lifetime-free ownership (`E_BORROW`), inferred
+effects (`E_EFFECT`), architectural boundaries (`giz structure`), hard memory budgets (`R011`), and one zero-lock
+CPU+GPU profiler (`giz profile`)—so typed source stays the single source of truth across live web apps, storage, agent
+tools, and GPU kernels.
 
 > [!IMPORTANT]
 > **Developer Preview (`0.y.z`)** — Language, ABI, and library contracts still change before `1.0`. Gizlang and its
