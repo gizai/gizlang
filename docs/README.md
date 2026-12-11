@@ -46,6 +46,6 @@ Each lab is a complete walkthrough that you can run.
 ## Operations
 
 - [Benchmarks](operations/benchmarks.md): each measured result with its date, machine and method.
-- [Changelog](operations/changelog.md): the changes of each release.
+- [Changelog](https://gizstack.com/changelog): the release notes of each version.
 
 To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.

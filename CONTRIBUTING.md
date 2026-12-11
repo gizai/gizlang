@@ -60,4 +60,4 @@ Every commit must carry a `Signed-off-by` line certifying the [Developer Certifi
 
 ## Pull request review
 
-A maintainer reviews pull requests and runs the full CI gate ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Keep each pull request focused on a single cohesive change, with a subject line of at most 72 characters and a `Changelog: ...` trailer for user-visible changes.
+A maintainer reviews pull requests and runs the full CI gate ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Keep each pull request focused on a single cohesive change, with a subject line of at most 72 characters. The person who makes a release writes its release notes.

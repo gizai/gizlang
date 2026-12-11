@@ -106,5 +106,4 @@ bin/giz auth login                 # giz.ai's commands (tools/cli/npm, Node.js);
 - Commit sources, tests, expected outputs and docs only. Builds, caches and raw measurements stay out of git; a
   suite's published result (`bench/results/AREA/SUITE.json`, written by its `record`) is a source.
 - A subject is at most 72 characters; the body says the rest. Sign off every commit (`git commit -s`, the DCO).
-- A change that users see carries a `Changelog: TEXT` line (one line of Markdown) for the release notes.
 - One pull request is one change. Keep unrelated cleanup out of it.
