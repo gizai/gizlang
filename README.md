@@ -27,14 +27,14 @@ validation, forms and live views; a typed function can become an agent tool; the
 tests and deployment artifact.
 
 > [!IMPORTANT]
-> **Experimental Preview (`0.y.z`) — Dogfooded in production at Giz Inc., pre-1.0 for external mission-critical systems.**
-> Language, ABI, and library contracts still change before `1.0`, and the compiler and runtime have not yet had an
-> independent third-party security review. Internally, Giz Inc. runs Gizlang in production every day across a 16-GPU
-> multimodal inference fleet and a 75M+-row analytical data warehouse behind **[giz.ai](https://giz.ai)**, as well as
-> the live web and benchmark platforms at **[gizstack.com](https://gizstack.com)** and
-> **[bench.gizstack.com](https://bench.gizstack.com)**. Unattended third-party deployment in mission-critical or
-> regulated systems is not yet recommended—**if you plan to use Gizlang in production, reach out for direct core-team
-> engineering support and see [Gizlang in Production](docs/production.md).**
+> **Developer Preview (`0.y.z`)** — Language, ABI, and library contracts still change before `1.0`. Gizlang and its
+> ecosystem are built at high velocity by a human-directed coding-agent fleet gated by automated compiler, bootstrap,
+> and differential test suites; cold paths lack exhaustive line-by-line human review, and no independent third-party
+> security audit has been conducted yet. Internally, Giz Inc. runs Gizlang in production across **[giz.ai](https://giz.ai)**
+> (18-GPU AI inference fleet, 75M+-row analytical DB, and [AI Game Engine](https://www.giz.ai/ai-game/)),
+> **[gizstack.com](https://gizstack.com)**, and **[bench.gizstack.com](https://bench.gizstack.com)**. Unattended
+> third-party mission-critical use is not yet recommended; production blockers filed on
+> **[GitHub Issues](https://github.com/gizai/gizlang/issues)** receive priority triage (**[Gizlang in Production](docs/production.md)**).
 
 ## Quick start
 
@@ -73,7 +73,7 @@ and [Packages and components](docs/guides/packages.md).
 | You want to | Start here |
 | --- | --- |
 | Understand why Gizlang was built and how it compares to Mojo, Rust, C++, TypeScript, Python and Julia | [Why Gizlang](docs/why-gizlang.md) |
-| Check pre-1.0 maturity, `giz.ai` production deployments, and early-adopter engineering support | [Gizlang in Production](docs/production.md) |
+| Check Developer Preview maturity, `giz.ai` production deployments, and support | [Gizlang in Production](docs/production.md) |
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |

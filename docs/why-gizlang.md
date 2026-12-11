@@ -1,39 +1,71 @@
 ---
 title: Why Gizlang
-description: "Why Gizlang was created, the architectural trade-offs and measured evidence behind it, and how it compares with Mojo, Rust, C++, TypeScript, Python, Julia, Go, Zig, Swift, and Java/GraalVM."
+description: "Why Gizlang rebuilds 30 years of sedimentary software layers for human and AI-agent systems engineering, the empirical benchmarks behind it, and deep comparisons with Mojo, Rust, C++, TypeScript, Python, Julia, Go, Zig, Swift, and Java/GraalVM."
 ---
 # Why Gizlang
 
-Modern software systems—especially AI-native products that combine persistent data, live user interfaces, sandboxed agent tools, and GPU execution—rarely fail inside one language. They fail across the seams between four or five languages that were never designed to share types, memory, or an edit loop.
+For thirty years, software stacks evolved by sedimentation. Because writing and verifying low-level systems code was
+prohibitively expensive, each generation left lower strata frozen and poured new compatibility layers on top: POSIX and
+`glibc` wrappers, C++ vendor SDKs and opaque CUDA/ROCm libraries, managed VMs (CPython, V8, JVM), SQL ORMs, REST/JSON
+serialization bridges, and client SPA hydration frameworks. Each stratum was locally rational when human coding labor
+was the scarcest resource; together, they impose severe runtime, memory, operational, and context-fragmentation taxes.
 
-Gizlang exists to collapse that stack into one native, statically verified language with TypeScript syntax, deterministic value memory, sub-second stateful native hot reload, freestanding systems reach, and an open-source cross-vendor GPU compiler.
+Gizlang is built on a structural shift: **autonomous coding agents have collapsed the cost of constructing and
+refactoring systems code, making thirty years of inherited abstraction debt optional.** Rebuilding the stack end-to-end
+in one statically verified native language is now practical—and recovers massive performance and iteration speed lost
+across legacy boundaries. See the [Language reference](reference/language.md) for exact rules,
+[Benchmarks](operations/benchmarks.md) for reproduction commands, and [Gizlang in Production](production.md) for live
+deployments and `0.y.z` risk boundaries.
 
-This page explains why existing languages and kernel DSLs leave those seams intact, which architectural bets define Gizlang, how those bets hold up under measurement, and where other languages remain the better choice. For exact language rules, see the [Language reference](reference/language.md). For reproducible benchmark commands and hardware details, see [Benchmarks](operations/benchmarks.md); for pre-1.0 maturity and live production deployments, see [Gizlang in Production](production.md).
+## Why rebuild the stack now
 
-## The multi-language boundary tax
+### 1. Eliminating the five-runtime boundary tax
 
-A typical production AI or data-intensive web system today splits across five runtimes:
+A single request in a modern AI product typically crosses TypeScript/React (UI), Python (orchestration), C++/CUDA/Triton
+(GPU kernels), Go or Rust (services), and SQL/ORM (storage)—duplicating schemas, copying or boxing memory, splitting
+builds (`npm`, `uv`/`conda`, `CMake`, `nvcc`, `Cargo`), and forcing cold-restart edit loops. Incremental tools leave
+those seams intact: Python-hosted kernel DSLs (Mojo, Triton) stop at tensor loops; systems languages (Rust, C++, Zig)
+trade runtime overhead for lifetime ceremony or memory unsafety without live native reload or unified web/GPU stacks;
+managed runtimes (V8/JSC, Python, Go, JVM) hit GC, boxing, and FFI cliffs at hardware boundaries. Collapsing all five
+strata into one LLVM toolchain immediately yields multi-fold end-to-end speedups
+([Empirical evidence](#empirical-evidence-behind-the-design)).
 
-1. **TypeScript and React** for browser UI, client hydration, and edge routing.
-2. **Python** for model orchestration, agent loops, and data pipelines.
-3. **C++, CUDA, HIP, or Triton** for custom GPU kernels, quantized tensor paths, and collective communication.
-4. **Go, Rust, or Java** for latency-sensitive network services, storage engines, and sandboxes.
-5. **SQL and an ORM** for schema definitions, migrations, queries, and row-level authorization.
+### 2. End-to-end observability and refactoring without black-box walls
 
-Every boundary between those layers imposes a compounding engineering and runtime cost:
+In a sedimentary stack, optimization stops at opaque walls: visibility splits across Chrome DevTools, Python profilers,
+`perf`, `nsys`, and `EXPLAIN ANALYZE`, and neither an engineer nor an AI agent can refactor across Python, C++ ATen,
+closed CUDA libraries, and SQL planners in one pass. In Gizlang, every layer—from `.ghtml` views, HTTP/3, and vectorized
+SQL down to warp-level PTX/AMDGPU/Metal kernels, allocator pages, and freestanding `libc`—is written in one language,
+checked by one resident compiler (`giz check` / `giz live`), and traced by **one zero-lock CPU+GPU profiler
+(`giz profile`)**. Humans and agents read one vertical flamegraph from HTTP route to GPU tensor-core tile and refactor
+any stratum directly.
 
-- **Duplicated schemas and lost invariants**: The same domain record is re-declared as a SQL migration, an ORM model, a REST or gRPC payload, a TypeScript client interface, and an agent JSON Schema. Policy bugs hide where two layers disagree.
-- **Serialization and host-launch overhead**: Moving tensors, rows, and HTML state across CPython, V8, kernel drivers, and network proxies burns CPU cache and adds microsecond-to-millisecond latency cliffs—fatal in small-batch autoregressive decoding, lock-free multi-GPU collectives, and high-frequency interactive views.
-- **Split build chains and fragile environments**: Shipping one product requires coordinating `npm`, `uv` or `conda`, `CMake`, `nvcc` or ROCm toolchains, `Cargo`, container base images, and `glibc` versions.
-- **Cold-restart iteration loops**: Managed runtimes reload scripts quickly at the cost of native performance; native compilers (`rustc`, `clang++`, `nvcc`) optimize machine code at the cost of multi-second rebuilds that drop in-memory state. Closed-loop AI coding agents suffer on both sides: slow compilers bottleneck verification loops, while untyped dynamic runtimes defer errors to production.
+### 3. Breaking the "new-language LLM training" barrier via TypeScript syntax
 
-Three incremental responses already exist, and each stops short of removing the seam:
+Conventional wisdom warns against new languages because LLMs lack billion-line pre-training corpora for them. Gizlang
+sidesteps this by pairing **TypeScript's surface syntax and structural types**—already deeply embedded in frontier
+LLMs—with **lifetime-free value ownership** (`E_BORROW`), **inferred effects** (`E_EFFECT`), **architectural ownership
+gates** (`giz structure`), and **sub-100 ms stateful native reload** (`giz live`). Without C++ undefined behavior or
+Rust lifetime/pinning ceremony, coding agents write and optimize compiler passes, NVFP4 GPU kernels, storage engines,
+and OS drivers with higher first-pass accuracy than across polyglot C++/CUDA + Python + JS trees.
 
-- **Kernel DSLs attached to Python (Mojo, Triton)** replace C++/CUDA inside tensor loops, yet leave HTTP/QUIC networking, SQL storage, web rendering, OS sandboxing, and application state outside the language—forcing real systems back into Python, C++, and TypeScript.
-- **Systems languages (Rust, C++, Zig)** deliver bare-metal control, yet impose affine lifetime ceremony or manual memory unsafety, lack stateful native live reload, and split GPU programming and web UI across external toolchains.
-- **Managed application languages (TypeScript on V8/JSC, Python, Go, Java)** maximize developer velocity on application glue, yet pay with boxed heap layouts, garbage-collection or interpreter overhead, and steep FFI cliffs at hardware and kernel boundaries.
+### 4. Co-evolution with hard systems (`GizInfer`, `GizDB`, `GizGame`, and experimental `GizOS`)
 
-Gizlang was built because removing the multi-language tax requires co-designing the type surface, value memory model, incremental native compiler, async capability runtime, cross-vendor GPU IR, and full-stack data/UI contract as one system.
+Gizlang co-evolves directly with four demanding systems whose hardware bottlenecks continuously shape the compiler,
+memory model, and kernel IR:
+
+- **`GizInfer`**: Zero-Python LLM/multimodal engine running `giz.ai`'s 10-host, 18-GPU fleet—driving direct PTX
+  (`sm_80`–`sm_120a`), AMDGPU (`gfx90a`–`gfx950`, `gfx11`–`12`), and Metal codegen, 700K-token 4-bit KV pools,
+  virtual-address-preserving GPU owner paging, and lock-free `GpuMesh` P2P collectives.
+- **`GizDB`**: Unified MVCC + SIMD columnar SQL engine running `giz.ai`'s 75M+-row analytical warehouse inside a 9 GB
+  cgroup—driving hard memory admission (`GIZLANG_MEMORY_LIMIT`, `Memory.census`) and zero-copy wire codecs.
+- **`GizApp` & `GizGame`**: Hydration-free `.ghtml` live web engine and single-source WebGPU/Wasm multiplayer game stack
+  powering `gizstack.com`, `bench.gizstack.com`, and `giz.ai/ai-game/`.
+- **`GizOS` (experimental ring-0 OS testbed, not yet open-sourced)**: An x86-64 kernel (`gizlang --emit-kernel`, linking
+  zero host runtime; [Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)) that runs unmodified
+  dynamically linked Linux ELF binaries (Bash, `glibc`, Wayland Chromium), SMP, `ext4`/FUSE, Hyper-V `GPU-PV`
+  paravirtualization, and **unpatched upstream C `drm-kmod` (`amdgpu`, DRM/KMS, TTM, `dma-buf`) and Wi-Fi drivers over
+  FreeBSD's BSD-2-Clause `LinuxKPI` shim**—proving the language scales cleanly down to ring-0 hardware drivers.
 
 ## Eight architectural decisions that define Gizlang
 
@@ -113,7 +145,7 @@ Gizlang ships its own freestanding C library implemented in Gizlang (`runtime/li
 
 - **Concurrency**: Each `World` runs cooperative stackful M:N tasks that share single-threaded data without locks between explicit suspension points and support deterministic execution recording (`--record` / `--replay`), paired with `Task.parallel` for lock-free multi-core data parallelism.
 - **Capability security**: Ambient OS authority is replaced by attenuable `System` and `Dir` handles, package-level `native` and `imports` authority declarations, and built-in OS process sandboxing (`SpawnOptions.isolated` over Linux namespaces, Landlock, and seccomp-BPF; macOS Sandbox; and Windows Job objects).
-- **Bare-metal and ring-0 reach**: The same compiler cross-compiles freestanding firmware for `ARMv6`/`v7`/`AArch64`, `RV32`/`RV64`, `Xtensa LX7`, and `AVR`, and emits x86-64 ring-0 PVH OS kernels (`--emit-kernel`) and hypervisor entries—validated by [GizOS](https://github.com/gizai/gizos), a Linux-ABI-compatible kernel written in Gizlang that runs unmodified Linux ELF binaries and Chromium ([Hardware and devices](guides/hardware.md)).
+- **Bare-metal and ring-0 reach**: The same compiler cross-compiles freestanding firmware for `ARMv6`/`v7`/`AArch64`, `RV32`/`RV64`, `Xtensa LX7`, and `AVR`, and emits x86-64 ring-0 PVH OS kernels (`--emit-kernel`) and hypervisor entries ([Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)).
 
 ### 6. Open-source cross-vendor GPU compiler (`@giz/hw/kernel`) and graph-safe `GpuMesh`
 
@@ -143,17 +175,20 @@ In Gizlang, one typed declaration (`Shape`, `Policy`, `Operation`) serves as the
 
 ## Empirical evidence behind the design
 
-Each architectural decision above is backed by reproducible benchmark suites in this repository or platform benchmarks published at [gizstack.com/docs/platform/benchmarks](https://gizstack.com/docs/platform/benchmarks) and [bench.gizstack.com](https://bench.gizstack.com). Full machine specifications, dates, commits, and commands live in [Benchmarks](operations/benchmarks.md)—including rows where other tools lead.
+Every architectural bet above is verified by reproducible suites in `bench/` or platform suites at
+[gizstack.com/docs/platform/benchmarks](https://gizstack.com/docs/platform/benchmarks) and
+[bench.gizstack.com](https://bench.gizstack.com) (full hardware, dates, commits, and rows where other tools lead:
+[Benchmarks](operations/benchmarks.md)).
 
-| Claim under test | Architectural mechanism | Measured outcome (self-measured on identical hosts) | Reproducible suite |
+| Claim under test | Mechanism | Measured outcome (identical-host self-measurements) | Suite |
 | --- | --- | --- | --- |
-| **C/Rust-class CPU execution without lifetime annotations** | Unboxed values, non-atomic per-World refcounts, `noalias` `mut` parameters, LLVM AOT | **90.7** runtime score across LangArena's 50 safe idiomatic programs vs. **Rust 90.6** and **C 90.2** on the same 16-core Linux host | [Benchmarks](operations/benchmarks.md) (`compiler/langarena`) |
-| **Sub-second stateful native hot reload** | Self-hosted `i64` arena front end + generation-pinned native dispatch tables (`giz live`) | **53 ms** p50 edit-to-response on an 800-line web app; sub-half-second up to 100K lines; **under 2 s** production deploy to an open browser page preserving form focus | [Benchmarks](operations/benchmarks.md) (`compiler/live`) |
-| **Low-latency cooperative task switching** | Stackful per-World M:N tasks without locks between explicit suspension points | **18 ms** for 1,000,000 hot task switches (**4.1× faster** than Go 1.22's **73 ms** on one OS thread; **4.4 KB** vs. Go's **2.5 KB** per task at 100K tasks) | [Benchmarks](operations/benchmarks.md) (`runtime/tasks`) |
-| **Full-stack web + SQL throughput without JS/ORM hydration layers** | Native HTTP/1.1–HTTP/3 + `io_uring` + compiled `.ghtml` + typed PostgreSQL 16 wire access | **3.6×–5.6×** higher JSON throughput, **4.8×–13.0×** higher 1-row DB reads, **8.0×–18.7×** higher 12-row HTML rendering, and **14.7×–32.3×** higher 20-row DB updates than Nest on Node v24, Deno 2.9, and Bun 1.3; **25×** higher 1-CPU SSR thread throughput than Next.js; within **94%–99%** of C `nginx` on plaintext, `304`, and reverse proxy | [Benchmarks](operations/benchmarks.md) (`app/frameworks`, `app/http`, `app/app`) |
-| **Unified HTAP analytical + transactional DB speed (`GizDB`)** | SIMD columnar segments + MVCC delta store in one native Gizlang engine | **1.95× faster** geometric mean than DuckDB 1.5.6 across ClickBench 10M (43 hot queries; faster or tied on 30 of 39 queries ≥1 ms), **1.37× faster** on SSB SF10, **1.15× faster** on TPC-H SF10, **1.98×** PostgreSQL 16 throughput on 16-client `pgbench` TPC-B, **1.30×** Redis/Valkey on 16-pipelined durable `SET`, and **28,178** acknowledged commits verified intact across `kill -9` crash loops | [Platform benchmarks](https://gizstack.com/docs/platform/benchmarks) (`db/*`) |
-| **Zero-Python cross-vendor GPU inference & VRAM density** | `@giz/hw/kernel` SSA PTX / AMDGPU / MSL codegen + NVFP4 / 4-bit Hadamard codebooks + DFlash 2 / MTP speculative decoding | Fits `Qwen4-35B-A3B` NVFP4 weights (20.8 GB) + **~700K 4-bit KV token positions** on one 32 GB RTX 5090 (**470–500 tok/s** single-stream; up to **8.5K+ tok/s** sustained at 32× short-context batch and **900–1,650 tok/s** across 12–16 long multi-turn agent sessions); **1.6K+ tok/s** batched on 16 GB RTX 4070 Ti SUPER; **~248 tok/s** on AMD Strix Halo ROCm; **193–409 tok/s** for `Ornith-1.5-9B-Q4` with 122K 4-bit KV in **8 GB laptop VRAM** | [GizInfer benchmarks](https://gizstack.com/inference) · [bench.gizstack.com](https://bench.gizstack.com) |
-| **Agent harness completion & token efficiency** | Native Gizlang agent loop (`gizai/agent`) vs. external CLI harnesses on identical models and containers | Passes **~69%** (medium) and **~78%** (xhigh) of Terminal-Bench 2.1's 89 tasks vs. Codex CLI's **~57%** and **~60%** on the same model, using **44% fewer input tokens** in **19% less wall time** | [Platform benchmarks](https://gizstack.com/docs/platform/benchmarks) (`agent/terminal`) |
+| **C/Rust-class CPU speed without lifetimes** | Unboxed values, non-atomic per-World RC, `noalias` `mut`, LLVM AOT | **90.7** on LangArena's 50 programs vs. **Rust 90.6** and **C 90.2** | `compiler/langarena` |
+| **Sub-second stateful native hot reload** | Self-hosted `i64` arena front end + generation-pinned dispatch (`giz live`) | **53 ms** p50 edit-to-response (800 LOC); sub-half-second at 100K LOC; **under 2 s** live deploy keeping form focus | `compiler/live` |
+| **Low-latency cooperative concurrency** | Stackful per-World M:N tasks without locks between suspension points | **18 ms** per 1M hot task switches (**4.1× faster** than Go 1.22's **73 ms**; **4.4 KB** vs. Go's **2.5 KB**/task at 100K) | `runtime/tasks` |
+| **Web + SQL without JS/ORM hydration** | Native HTTP/1.1–3 + `io_uring` + compiled `.ghtml` + typed PG16 wire access | **3.6×–5.6×** JSON, **4.8×–13.0×** 1-row DB, **8.0×–18.7×** 12-row HTML, **14.7×–32.3×** 20-row DB updates vs. Nest on Node v24/Deno 2.9/Bun 1.3; **25×** 1-CPU SSR vs. Next.js; **94%–99%** of C `nginx` on plaintext/`304`/proxy | `app/frameworks`, `app/http`, `app/app` |
+| **Unified HTAP DB speed (`GizDB`)** | SIMD columnar segments + MVCC delta store in one native process | **1.95× faster** geomean than DuckDB 1.5.6 on ClickBench 10M (30/39 queries faster/tied), **1.37×** SSB SF10, **1.15×** TPC-H SF10; **1.98×** PG16 on 16-client `pgbench` TPC-B; **1.30×** Redis/Valkey on 16-pipelined synced `SET`; **28,178** `kill -9` commits intact | `db/*` |
+| **Zero-Python GPU inference & KV density** | `@giz/hw/kernel` PTX/AMDGPU/MSL + NVFP4 / Hadamard Q4 + DFlash 2 / MTP | `Qwen4-35B-A3B` NVFP4 + **~700K 4-bit KV** on 1× RTX 5090 (**470–500 tok/s** 1-stream; **8.5K+ tok/s** 32× short batch; **900–1,650 tok/s** across 12–16 long agent sessions); **1.6K+ tok/s** on RTX 4070 TiS; **~248 tok/s** on AMD Strix Halo ROCm; `Ornith-1.5-9B-Q4` + 122K KV at **193–409 tok/s** on a laptop RTX 4060 | [GizInfer](https://gizstack.com/inference) · [GizBench](https://bench.gizstack.com) |
+| **Agent harness accuracy & token efficiency** | Native `gizai/agent` loop vs. external CLI on identical model & containers | **~69%** (medium) / **~78%** (xhigh) on Terminal-Bench 2.1 (89 tasks) vs. Codex CLI **~57%** / **~60%**, with **44% fewer input tokens** and **19% less time** | `agent/terminal` |
 
 ## Cross-language architectural matrix
 
@@ -181,7 +216,7 @@ Mojo is the closest contemporary point of comparison because both projects began
 
 Mojo was designed from the inside out—starting at SIMD registers, MLIR dialects, and tensor kernels, then wrapping production model execution in Modular's MAX Python/C++ serving engine. Even in Mojo 1.x, the standard library covers low-level numerics, collections, memory, reflection, filesystem I/O, and CPython/C FFI, while omitting sockets, HTTP/TLS/QUIC, JSON/SQL codecs, database drivers, process capability sandboxes, web/UI rendering, and freestanding ring-0/MCU targets. Building a complete AI product in Mojo still requires Python (FastAPI, asyncio, tokenizers/hub glue), C++ or NCCL, SQL/ORM tooling, and TypeScript/React.
 
-Gizlang was designed across the full vertical slice from day one. The same compiler and binary build ring-0 OS kernels ([GizOS](https://github.com/gizai/gizos)), zero-glibc HTTP/3 + TLS 1.3 services, typed SQL schemas and policies, hydration-free `.ghtml` live web apps, sandboxed agent tools, and bare-metal PTX/AMDGPU/Metal GPU kernels. There is no host-language wrapper above Gizlang.
+Gizlang was designed across the full vertical slice from day one. The same compiler and binary build ring-0 OS kernels ([Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)), zero-glibc HTTP/3 + TLS 1.3 services, typed SQL schemas and policies, hydration-free `.ghtml` live web apps, sandboxed agent tools, and bare-metal PTX/AMDGPU/Metal GPU kernels. There is no host-language wrapper above Gizlang.
 
 #### 2. Linguistic foundation: TypeScript static subset vs. the Python superset trap
 
