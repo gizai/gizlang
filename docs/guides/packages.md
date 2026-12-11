@@ -14,7 +14,8 @@ also installs a `giz`, which hands each toolchain command to `~/.giz/bin/giz`.
 
 - **Ultra-thin zero-glibc host (`bin/giz`, `@giz/core`)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
 - **Developer CLI plugin (`libgiz_tool_dev.so`, inside `@giz/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@giz/compiler` is installed.
-- **Shared domain libraries (`lib/gizlang/domain/libgiz_*.so`)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/ai-ml`, `@giz/ai-agent`, `@giz/llm`, `@giz/ai`, `@giz/ai-train`, `@giz/compute`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`, `@giz/desk`) is compiled once and linked via exact `DT_NEEDED` dependencies. Extended non-LLM SDK modules (3D/glTF/meshdraw/SQL/SQLite/HTML/CSV/Protobuf/window/audio/camera) live in `@giz/sdk-media` so headless/LLM installs stay minimal.
+- **Domain libraries (`lib/gizlang/domain/libgiz_*.so`, `.a` on Windows)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/ai-ml`, `@giz/ai-agent`, `@giz/llm`, `@giz/ai`, `@giz/ai-train`, `@giz/compute`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`, `@giz/desk`) is compiled once and ships in its own component. A program that `giz run`, `test`, `live` or `build` compiles loads the shared libraries of the components it imports and of the components they require; on Windows it links their archives, because a PE import names the module it binds to. Extended non-LLM SDK modules (3D/glTF/meshdraw/SQL/SQLite/HTML/CSV/Protobuf/window/audio/camera) live in `@giz/sdk-media` so headless/LLM installs stay minimal.
+- **Library interfaces (`lib/gizlang/libraries/COMPONENT/`)**: each component ships the interfaces of its own units, so a program compiles against a library only when its component is installed. The first use of a library installs its component.
 - **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`dev`, `llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
 - **Unified profile `lib/` + native `RPATH`**: installing components hardlinks all active `.so` files from `~/.giz/store` into `${profileRoot}/lib/` with zero extra disk copies; every `.so` carries native relative `RPATH` (`$ORIGIN/../../../lib` on Linux, `@loader_path/../../../lib` on macOS). All archives are compressed with `zstd -19`.
 
@@ -105,6 +106,10 @@ giz yank @acme/geometry@1.0.0
 
 # 9. Independently verify the entire hash-chained transparency log
 giz verify-log
+
+# 10. Show or change who reads a package (as `npm access`): private packages are hidden from non-members
+giz package access get status @acme/geometry
+giz package access set status=private @acme/geometry
 ```
 
 Resolved packages materialize into `.giz/deps/<scope>/<name>/` as hardlinks from the global content-addressed
@@ -135,6 +140,8 @@ local directory path for offline testing.
 | `GET /packages/search?q=QUERY` | Search readable packages (private packages are strictly isolated by authorization). |
 | `POST /packages/publish` | Publish a verified `.tar.zst` archive (merges multi-OS `artifacts[]` per version). |
 | `POST /packages/yank/{scope}/{name}/{version}` | Mark a version yanked without breaking immutable blobs. |
+| `GET /packages/access/{scope}/{name}` | Who reads a package: `access` is `public` or `restricted`. |
+| `POST /packages/access/{scope}/{name}` | Set `access` (`public` or `restricted`): an owner or administrator of the package's organization. |
 
 ## Supply-chain security (3-tier trust model)
 
@@ -148,7 +155,9 @@ Every package install enforces cryptographic integrity with zero post-install sc
    - **TOFU publisher key pinning**: once a package publishes with an Ed25519 signature, its public key is pinned in the Sparse Index (`publisher_key`); subsequent versions signed by a different key or without a signature are rejected with HTTP `403 publisher_key_mismatch`.
 3. **Tier 3 — Private organization binaries (`visibility: private`)**: organizations may publish closed-source
    `compiled`, `hybrid`, or `tool` packages containing zero-body `.gizi` public interfaces and multi-OS
-   `artifacts[]` for internal team distribution.
+   `artifacts[]` for internal team distribution. A non-member who reads a private package (its index, blobs, profile
+   entries, search results or part archives) gets `404`, as if it did not exist. Official `@giz/*` packages are public
+   until their organization sets them private with `giz package access set`; the change can be undone the same way.
 4. **Append-only transparency log (`sum.log`)**: every publish appends a hash-chained entry
    (`seq prev_hash name version target blob_sha256 manifest_sha256 sig entry_hash`). `giz get`,
    `giz component add`, and `giz verify-log` verify the full chain and blob inclusion.

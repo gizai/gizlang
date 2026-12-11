@@ -914,8 +914,8 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **Three links use the same objects.**
   - `run` and `build` compile the program's own code at `-O2` and link it with the prebuilt SDK archive and the
     `-O2` objects of the library units it reaches. Each unit is compiled once for every program, with a section for
-    each function, and the link keeps only what the program reaches. An installed toolchain links the same units from
-    its library archive.
+    each function, and the link keeps only what the program reaches. An installed toolchain links the domain
+    libraries of the components that the program reaches (shared libraries, or archives on Windows).
   - `--fast` compiles the program at `-O0` and links the `-O1` shared objects of its library units.
   - A release links each toolchain program statically from its optimized objects.
   - `giz live` links live units at `-O0` into a shared object for each generation.

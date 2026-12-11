@@ -429,6 +429,12 @@ hello
 Hello, Eve.
 ```
 
+On an installed toolchain, a program that imports a library (`@giz/model`, `@giz/app`, …) links the domain libraries
+of its components. On Linux and macOS these are shared libraries, so the output is a folder of files that stay
+together: the executable (`hello`), its code (`hello.so`), the file that names that code (`hello.program`) and the
+`libgiz_*` libraries it loads. Copy them together; they need no installed toolchain. On Windows the program links
+the archives of those libraries into one executable.
+
 | Option | Result |
 | --- | --- |
 | (none) | An executable for any x86-64 or ARM64 CPU, in the build directory (`…/build/main`). A Linux program is static: it needs no system C library. |
