@@ -15,7 +15,7 @@ Running Gizlang in production, staging, or an internal tool? Open a pull request
 
 | Organization / Project | Live workload & scale | Subsystems used | Hardware & OS | Link |
 | --- | --- | --- | --- | --- |
-| **Giz Inc. — giz.ai Inference Fleet** | 10 hosts, 18 GPUs: ~30K+ LLM/agent req/day (700K 4-bit KV positions on 1× RTX 5090) + ~5.2K+/day image, video, voice, avatar, 3D & OCR jobs | `compiler`, `runtime`, `@giz/hw` (PTX, GPU paging), `GizInfer` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080/4080S, 4070 TiS, 3090/3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
+| **Giz Inc. — giz.ai Inference Fleet** | 10 hosts, 18 GPUs: ~30K+ LLM/agent req/day (800K 4-bit KV positions on 1× RTX 5090) + ~5.2K+/day image, video, voice, avatar, 3D & OCR jobs | `compiler`, `runtime`, `@giz/hw` (PTX, GPU paging), `GizInfer` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080/4080S, 4070 TiS, 3090/3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
 | **Giz Inc. — giz.ai Analytical Warehouse** | 75M+ rows across 20 tables (33M+ billing, 35M+ web events) in 6.4 GB ZFS inside a 9 GB RAM / 4-CPU cgroup; 1–10 min zero-ETL upserts | `@giz/model`, `GizDB` (MVCC + SIMD columnar SQL, PG wire protocol) | Linux x86-64 (4 threads, 3.5–4.5 GB typical RSS) | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI Game Engine** | Browser WebGPU/Wasm client + 5-worker blue/green multiplayer cluster (sub-10 ms p99 server ticks at 256 players/server) + live AI 3D/audio assets | `@giz/app` (`Surface` WebGPU/Wasm), ECS & fixed-step simulation, native room servers, `GizInfer` | Browser Wasm + WebGPU; Linux x86-64 workers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
 | **Giz Inc. — GizStack & GizBench** | Docs CMS, Playground, `@giz/*` registry, and 11-engine HMAC-attested LLM benchmark leaderboard | `@giz/app` (`.ghtml` live WebSocket views), `@giz/model`, HTTP/TLS/QUIC, `GizDB` | Linux x86-64 (~24 MB standalone binary) | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
@@ -64,7 +64,7 @@ queue drain → binary swap → health/golden-output gate):
   MoE (NVFP4 weights, DFlash 2 speculative drafter, 128-entry LRU CUDA Graph recordings, and an 11.52 GB 4-bit n-gram
   table in host RAM compressed from 41 GB BF16) across **16 slots** (**1,200–1,680 req/hr**; 17%–32% vision, 41%–44%
   tool-calling; prompt p90 ~35K, p99 ~150K; **75%–79%** prefix-cache hit rate; 0 `R0xx` faults). A shared 4-bit paged KV
-  pool holds **~700K token positions** (43,640 × 16-token pages, ~26 concurrent 26K-token sessions) on one card; LRU
+  pool holds **~800K token positions** (50,018 × 16-token pages, ~30 concurrent 26K-token sessions) on one card; LRU
   sessions spill to **80 GiB disk** (~1,561 conversations, ~250K page files / ~4M tokens, 33–83 GB/hr turnover) and
   survive restarts via ~3 s SIGTERM handoff.
 - **High-resolution video & 3D generation (RTX 4090 and RTX 3090 / 3090 Ti workers)**: Decoders for **1080p LTX-2.5

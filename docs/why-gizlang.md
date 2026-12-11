@@ -71,7 +71,7 @@ Gizlang co-evolves directly with four demanding systems whose hardware bottlenec
 memory model, and kernel IR:
 
 - **`GizInfer`**: Zero-Python LLM/multimodal engine running `giz.ai`'s 10-host, 18-GPU fleet—driving direct PTX
-  (`sm_80`–`sm_120a`), AMDGPU (`gfx90a`–`gfx950`, `gfx11`–`12`), and Metal codegen, 700K-token 4-bit KV pools,
+  (`sm_80`–`sm_120a`), AMDGPU (`gfx90a`–`gfx950`, `gfx11`–`12`), and Metal codegen, 800K-token 4-bit KV pools,
   virtual-address-preserving GPU owner paging, and lock-free `GpuMesh` P2P collectives.
 - **`GizDB`**: Unified MVCC + SIMD columnar SQL engine running `giz.ai`'s 75M+-row analytical warehouse inside a 9 GB
   cgroup—driving hard memory admission (`GIZLANG_MEMORY_LIMIT`, `Memory.census`) and zero-copy wire codecs.
@@ -203,7 +203,7 @@ Every architectural bet above is verified by reproducible suites in `bench/` or 
 | **Low-latency cooperative concurrency** | Stackful per-World M:N tasks without locks between suspension points | **18 ms** per 1M hot task switches (**4.1× faster** than Go 1.22's **73 ms**; **4.4 KB** vs. Go's **2.5 KB**/task at 100K) | `runtime/tasks` |
 | **Web + SQL without JS/ORM hydration** | Native HTTP/1.1–3 + `io_uring` + compiled `.ghtml` + typed PG16 wire access | **3.6×–5.6×** JSON, **4.8×–13.0×** 1-row DB, **8.0×–18.7×** 12-row HTML, **14.7×–32.3×** 20-row DB updates vs. Nest on Node v24/Deno 2.9/Bun 1.3; **25×** 1-CPU SSR vs. Next.js; **94%–99%** of C `nginx` on plaintext/`304`/proxy | `app/frameworks`, `app/http`, `app/app` |
 | **Unified HTAP DB speed (`GizDB`)** | SIMD columnar segments + MVCC delta store in one native process | **1.95× faster** geomean than DuckDB 1.5.6 on ClickBench 10M (30/39 queries faster/tied), **1.37×** SSB SF10, **1.15×** TPC-H SF10; **1.98×** PG16 on 16-client `pgbench` TPC-B; **1.30×** Redis/Valkey on 16-pipelined synced `SET`; **28,178** `kill -9` commits intact | `db/*` |
-| **Zero-Python GPU inference & KV density** | `@giz/hw/kernel` PTX/AMDGPU/MSL + NVFP4 / Hadamard Q4 + DFlash 2 / MTP | `Qwen4-35B-A3B` NVFP4 + **~700K 4-bit KV** on 1× RTX 5090 (**470–500 tok/s** 1-stream; **8.5K+ tok/s** 32× short batch; **900–1,650 tok/s** across 12–16 long agent sessions); **1.6K+ tok/s** on RTX 4070 TiS; **~248 tok/s** on AMD Strix Halo ROCm; `Ornith-1.5-9B-Q4` + 122K KV at **193–409 tok/s** on a laptop RTX 4060 | [GizInfer](https://gizstack.com/inference) · [GizBench](https://bench.gizstack.com) |
+| **Zero-Python GPU inference & KV density** | `@giz/hw/kernel` PTX/AMDGPU/MSL + NVFP4 / Hadamard Q4 + DFlash 2 / MTP | `Qwen4-35B-A3B` NVFP4 + **~800K 4-bit KV** on 1× RTX 5090 (**470–500 tok/s** 1-stream; **8.5K+ tok/s** 32× short batch; **900–1,650 tok/s** across 12–16 long agent sessions); **1.6K+ tok/s** on RTX 4070 TiS; **~248 tok/s** on AMD Strix Halo ROCm; `Ornith-1.5-9B-Q4` + 122K KV at **193–409 tok/s** on a laptop RTX 4060 | [GizInfer](https://gizstack.com/inference) · [GizBench](https://bench.gizstack.com) |
 | **Agent harness accuracy & token efficiency** | Native `gizai/agent` loop vs. external CLI on identical model & containers | **~69%** (medium) / **~78%** (xhigh) on Terminal-Bench 2.1 (89 tasks) vs. Codex CLI **~57%** / **~60%**, with **44% fewer input tokens** and **19% less time** | `agent/terminal` |
 
 ## Cross-language architectural matrix
