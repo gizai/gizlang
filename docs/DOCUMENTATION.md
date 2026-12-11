@@ -18,13 +18,14 @@ This directory has one owner for every fact. The public index is [`README.md`](R
 
 The same rule is never copied between roles. A page may explain a concept briefly, then link to its owner.
 
-`README.md` is the public router. `why-gizlang.md` owns design rationale and cross-language architectural trade-offs. `quickstart.md` is the first-success page and `learning.md` is the learning layer with the paths and labs; `examples/README.md` is the one index of the examples. `labs/` contains only complete, runnable walkthroughs; it is not another API or architecture layer.
+`README.md` is the public router. `why-gizlang.md` owns design rationale and cross-language architectural trade-offs. `production.md` owns pre-1.0 maturity boundaries, production deployments, and early-adopter support. `quickstart.md` is the first-success page and `learning.md` is the learning layer with the paths and labs; `examples/README.md` is the one index of the examples. `labs/` contains only complete, runnable walkthroughs; it is not another API or architecture layer.
 
 ## Canonical ownership
 
 | Subject | Canonical page | Supporting pages |
 | --- | --- | --- |
 | Design rationale and language comparisons | [`why-gizlang.md`](why-gizlang.md) | [`internals/platform.md`](internals/platform.md), [`operations/benchmarks.md`](operations/benchmarks.md) |
+| Pre-1.0 maturity, production deployments and adopter support | [`production.md`](production.md) | [`operations/benchmarks.md`](operations/benchmarks.md) |
 | Language meaning and diagnostics | [`reference/language.md`](reference/language.md) | [`guides/language.md`](guides/language.md), [`internals/compiler.md`](internals/compiler.md) |
 | CLI workflow | [`guides/command-line.md`](guides/command-line.md) | [`internals/tools.md`](internals/tools.md) |
 | Editors and the language server | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |

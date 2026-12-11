@@ -7,7 +7,8 @@ Choose the page that matches your goal.
 
 | Section | Use it for | Entry point |
 | --- | --- | --- |
-| Why Gizlang | Understand why Gizlang exists and how it compares to Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Gizlang](why-gizlang.md) |
+| Why Gizlang | Understand why Gizlang exists, see empirical evidence, and compare it with Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Gizlang](why-gizlang.md) |
+| In Production | Check pre-1.0 maturity, `giz.ai` 16-GPU ML and 75M+-row DB deployments, and early-adopter engineering support | [Gizlang in Production](production.md) |
 | Quickstart | Install Gizlang, then run, test and build a first program | [Quickstart](quickstart.md) |
 | Learn | Follow a path by role, run the examples and complete a lab | [Learn Gizlang](learning.md) |
 | Guides | Complete one task, from an empty folder to a result | [Guides](#guides) |
@@ -47,6 +48,7 @@ Each lab is a complete walkthrough that you can run.
 ## Operations
 
 - [Benchmarks](operations/benchmarks.md): each measured result with its date, machine and method.
+- [Gizlang in Production](production.md): subsystem maturity, pre-1.0 risk boundaries, live first-party deployments, and early-adopter support.
 - [Changelog](https://gizstack.com/changelog): the release notes of each version.
 
 To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.
