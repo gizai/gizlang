@@ -3,7 +3,7 @@ description: The changes that affect people who use GizStack, newest first.
 ---
 # Changelog
 
-Versioned release notes are published at [/changelog](/changelog) and as JSON at [/api/changelog](/api/changelog). Toolchain releases and their signed artifacts are on the [download page](/download) and in the [release catalog](/api/releases).
+Versioned release notes are published at [gizstack.com/changelog](https://gizstack.com/changelog) and as JSON at [/api/changelog](https://gizstack.com/api/changelog). Toolchain releases and their signed files are on the [download page](https://gizstack.com/download) and in the [release catalog](https://gizstack.com/api/releases).
 
 :::changes{data="changelog"}
 :::
