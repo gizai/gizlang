@@ -757,12 +757,22 @@ int poll(struct pollfd *fds, unsigned long count, int timeout) {
 }
 static __thread char dl_error[512];
 char *gizlang_win32_dlerror(void) { return dl_error; }
-/* PATH loaded, and its imports from the program bound: each name in gizlang_unit_import_names to its slot, the
+HMODULE gizlang_win32_runtime(void) {
+    static HMODULE runtime;
+    if (!runtime) {
+        HMODULE found = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)(void *)gizlang_win32_runtime, &found);
+        runtime = found ? found : GetModuleHandleW(NULL);
+    }
+    return runtime;
+}
+/* PATH loaded, and its imports from the runtime bound: each name in gizlang_unit_import_names to its slot, the
  * pointer that the DLL's dllimport references load. A missing name fails the load as an undefined symbol does on ELF;
- * a unit of another toolchain names a gizlang_toolchain_KEY this program does not export. */
+ * a unit of another toolchain names a gizlang_toolchain_KEY this runtime does not export. */
 void *gizlang_win32_dlopen(const char *path, int flags) {
     (void)flags;
-    if (!path) return (void *)GetModuleHandleA(NULL);
+    if (!path) return (void *)gizlang_win32_runtime();
     /* UTF-8 with either separator; LOAD_WITH_ALTERED_SEARCH_PATH is only valid for paths with a directory. */
     wchar_t wide[WIDE_PATH];
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, WIDE_PATH)) { snprintf(dl_error, sizeof dl_error, "%s: bad path", path); return NULL; }
@@ -777,7 +787,7 @@ void *gizlang_win32_dlopen(const char *path, int flags) {
     const char *const *names = (const char *const *)(void *)GetProcAddress(library, "gizlang_unit_import_names");
     void **const *slots = (void **const *)(void *)GetProcAddress(library, "gizlang_unit_import_slots");
     if (!count || !names || !slots) return library;
-    HMODULE program = GetModuleHandleA(NULL);
+    HMODULE program = gizlang_win32_runtime();
     for (int64_t at = 0; at < *count; at++) {
         void *found = (void *)GetProcAddress(program, names[at]);
         if (!found) {

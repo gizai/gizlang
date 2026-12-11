@@ -345,12 +345,15 @@ reports them on stderr and exits with status 70. Thus each test run is also a le
 ## Windows
 
 `x86_64-pc-windows-gnu` (Windows 10 1709+ x64, UCRT) builds with llvm-mingw:
-`bin/gizlang tools/native/payload.giz build x86_64-pc-windows-gnu WORK` makes `libgizlang_runtime.a`,
-`libgizlang_runtime.dll` with its import library `libgizlang_runtime.dll.a`, `target.o` and the libraries from pinned
-archives, and the payload of a Windows toolchain release (the Linux one comes from the same tool).
-The DLL holds the runtime, libuv and winpthreads, and imports only Windows' own DLLs (the tool refuses
-anything else). The compiler's IR has no target triple and passes only scalars to the runtime, so the same IR is
-compiled for Windows. A program links `target.o` and the import library, and finds the DLL beside it or on `PATH`.
+`bin/gizlang tools/native/payload.giz build x86_64-pc-windows-gnu WORK` makes `libgizlang_runtime.a`, `target.o`
+and the libraries from pinned archives, and the payload of a Windows toolchain release (the Linux one comes from the
+same tool). The compiler's IR has no target triple and passes only scalars to the runtime, so the same IR is compiled
+for Windows. A program that `giz build --target x86_64-pc-windows-gnu` makes is static. An installed Windows toolchain
+runs as on Linux and macOS: `bin/gizlang.exe` holds only its entry, and `bin/gizlang.dll` holds the runtime, the SDK,
+libuv, OpenSSL and SQLite. Tool plugins, domain libraries and the generations that `giz run` and `giz test` make are
+DLLs that import from `gizlang.dll` and from each other by name. A copy of the host in another folder finds
+`gizlang.dll` on `PATH`, where each process of the host puts its folder first, and `giz build` copies it beside the
+program.
 
 - One code path: `win32.h` gives the other files the POSIX names with their POSIX meaning (`openat` under a
   directory handle, `unlinkat` and `renameat` with POSIX semantics, `flock`, `posix_spawnp` handing the child only its

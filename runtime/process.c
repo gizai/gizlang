@@ -344,8 +344,59 @@ static void signal_reports(void){
 }
 #else
 void gizlang_ucontext_regs(const void *machine,uintptr_t *pc,uintptr_t *fp,uintptr_t *sp){(void)machine;*pc=0;*fp=0;*sp=0;}
+#if defined(_WIN32) && defined(__x86_64__)
+/* An exception that ends a Windows process says so first, as a signal does on Linux and macOS: its code, the address
+ * it read or wrote, and the frames as module+offset. It is a vectored handler, the last one: a task runs on a stack of
+ * its own, from which the dispatch of an exception never reaches the thread's top frame, so an unhandled-exception
+ * filter never ran and a server that faulted ended with no line and no Windows error report. Gizlang code catches no
+ * hardware exception, so one of these codes ends the process; another handler (lazy_fault) has seen it first. */
+static void exception_line(const char *head,DWORD64 pc){
+    char line[512],path[MAX_PATH];HMODULE module=NULL;int n;
+    if(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCSTR)(uintptr_t)pc,&module)&&GetModuleFileNameA(module,path,sizeof path)){
+        const char *name=strrchr(path,'\\');name=name?name+1:path;
+        n=snprintf(line,sizeof line,"%s%s+0x%llx (0x%llx)\n",head,name,(unsigned long long)(pc-(DWORD64)(uintptr_t)module),
+            (unsigned long long)pc);
+    }else n=snprintf(line,sizeof line,"%s0x%llx\n",head,(unsigned long long)pc);
+    if(n>0){fputs(line,stderr);}
+}
+static LONG WINAPI exception_report(EXCEPTION_POINTERS *info){
+    static __thread int reporting;  /* a fault in the report itself ends the process as it is */
+    const EXCEPTION_RECORD *record=info->ExceptionRecord;char line[512];
+    if(reporting)return EXCEPTION_CONTINUE_SEARCH;
+    switch(record->ExceptionCode){
+    case EXCEPTION_ACCESS_VIOLATION:case EXCEPTION_ILLEGAL_INSTRUCTION:case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_IN_PAGE_ERROR:case EXCEPTION_INT_DIVIDE_BY_ZERO:case EXCEPTION_STACK_OVERFLOW:break;
+    default:return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if(record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION&&record->NumberParameters>=2){
+        const ULONG_PTR how=record->ExceptionInformation[0];
+        snprintf(line,sizeof line,"gizlang: the process ends by exception 0x%08lx: it %s 0x%llx, an address that is not the program's memory\n",
+            (unsigned long)record->ExceptionCode,how==1?"wrote":how==8?"ran":"read",(unsigned long long)record->ExceptionInformation[1]);
+    }else snprintf(line,sizeof line,"gizlang: the process ends by exception 0x%08lx\n",(unsigned long)record->ExceptionCode);
+    reporting=1;fputs(line,stderr);
+    CONTEXT context=*info->ContextRecord;
+    for(int frame=0;frame<64&&context.Rip;frame++){
+        exception_line("    at ",context.Rip);
+        DWORD64 image=0;PRUNTIME_FUNCTION entry=RtlLookupFunctionEntry(context.Rip,&image,NULL);
+        if(!entry){context.Rip=*(DWORD64 *)(uintptr_t)context.Rsp;context.Rsp+=8;continue;}  /* a leaf function */
+        void *data=NULL;DWORD64 establisher=0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER,image,context.Rip,entry,&context,&data,&establisher,NULL);
+    }
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+/* Room for the report when the stack itself is full. */
+void gizlang_signal_stack(void){ULONG room=65536;SetThreadStackGuarantee(&room);}
+static void signal_reports(void){
+    static atomic_int added;
+    if(!atomic_exchange(&added,1))AddVectoredExceptionHandler(0,exception_report);
+    gizlang_signal_stack();
+}
+#else
 void gizlang_signal_stack(void){}
 static void signal_reports(void){}
+#endif
 #endif
 int32_t gizlang_process_open(Gizlang_Process *process) {
     /* Broken standard/child pipes are IoErrors, not process termination.
@@ -825,12 +876,45 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
 }
 #endif
 int gizlang_live_program(char *generation,size_t room);
+#ifdef _WIN32
+typedef int32_t (*Gizlang_LiveMain)(int32_t argc, char **argv);
+/* Windows: the host is bin/gizlang.exe over bin/gizlang.dll, which holds the runtime and the SDK and exports
+ * gizlangLiveMain; a static program exports none. A copy of the host in another folder (hostedProgram) finds the DLL by
+ * PATH, so each process of a DLL runtime puts the DLL's folder first in it for the programs it starts. */
+static Gizlang_LiveMain live_main(void) {
+    static int asked=0;static Gizlang_LiveMain found=NULL;
+    if(asked)return found;
+    asked=1;
+    HMODULE runtime=gizlang_win32_runtime();
+    if(runtime==GetModuleHandleW(NULL))return NULL;
+    wchar_t folder[4096];DWORD n=GetModuleFileNameW(runtime,folder,4096);
+    while(n>0&&folder[n-1]!=L'\\'&&folder[n-1]!=L'/')n--;
+    if(n>1&&n<4096){
+        folder[n-1]=L'\0';
+        DWORD had=GetEnvironmentVariableW(L"PATH",NULL,0);
+        wchar_t *path=malloc(((size_t)n+had+2)*sizeof(wchar_t));
+        if(path){
+            wcscpy(path,folder);
+            if(had){wcscat(path,L";");GetEnvironmentVariableW(L"PATH",path+wcslen(path),had);}
+            SetEnvironmentVariableW(L"PATH",path);free(path);
+        }
+    }
+    found=(Gizlang_LiveMain)(void *)GetProcAddress(runtime,"gizlangLiveMain");
+    return found;
+}
+#endif
 int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
-#if !defined(_WIN32)
     /* When single bin/gizlang is hard-linked beside EXE.program (hostedProgram) or invoked as
      * a live host (--prebuilt, --run-tests, _live_exec), dispatch directly into gizlangLiveMain
      * with zero separate live binary duplication. */
+#ifdef _WIN32
+    /* The words as UTF-8 before the live host reads them (a generation's run below keeps them). */
+    static int utf8_words=0;
+    if(!utf8_words){utf8_words=1;argv=gizlang_win32_utf8_arguments(&argc);if(!argv){perror("giz");return 1;}}
+    const Gizlang_LiveMain gizlangLiveMain=live_main();
+#else
     extern int32_t gizlangLiveMain(int32_t argc, char **argv) __attribute__((weak));
+#endif
     static int live_entered = 0;
     if (!live_entered && gizlangLiveMain) {
         char live_gen[4096];
@@ -847,7 +931,6 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
             return gizlangLiveMain(argc - 1, argv + 1);
         }
     }
-#endif
     gizlang_spawn_dies_with_parent=1;
     gizlang_limits_enter_if_asked();  /* before any of its code: nothing starts outside */
     (void)gizlang_cpu_level();  /* a wrong GIZLANG_CPU stops the program here, not at its first vector call */
@@ -878,8 +961,6 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     gizlang_profile_if_asked();
     take_source_name();
 #ifdef _WIN32
-    argv=gizlang_win32_utf8_arguments(&argc);
-    if(!argv){perror("giz");return 1;}
     gizlang_win32_utf8_console();
 #endif
     gizlang_system_arguments(argc>0?argc-1:0,argv+(argc>0));
