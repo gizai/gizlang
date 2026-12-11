@@ -699,13 +699,11 @@ int munmap(void *address, size_t length) {
     ReleaseSRWLockExclusive(&lazy_lock);
     return gizlang_win32_munmap(address, length);
 }
-/* MADV_DONTNEED: the pages go back to the system and read as zero after. In a deferred range they are decommitted
- * (the next touch commits zero pages); elsewhere they are decommitted and committed again. Memory not reserved fails
- * with ENOMEM, as on Linux: the VM finds a free heap slot so (vm/heap.giz slotTaken), and a 0 here took every slot. */
-int madvise(void *address, size_t length, int advice) {
+/* MADV_DONTNEED for the runtime's C (win32.h) and for a Gizlang declaration (madvise below): the pages go back to the
+ * system and read as zero after. In a deferred range they are decommitted (the next touch commits zero pages);
+ * elsewhere they are decommitted and committed again. */
+int gizlang_win32_discard(void *address, size_t length) {
     MEMORY_BASIC_INFORMATION region;
-    if (!VirtualQuery(address, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
-    if (advice != LINUX_MADV_DONTNEED) return 0;
     uintptr_t at = (uintptr_t)address;
     int in_lazy = 0;
     AcquireSRWLockShared(&lazy_lock);
@@ -714,10 +712,26 @@ int madvise(void *address, size_t length, int advice) {
     }
     ReleaseSRWLockShared(&lazy_lock);
     if (in_lazy) return VirtualFree(address, length, MEM_DECOMMIT) ? 0 : (errno = EINVAL, -1);
-    DWORD protect = (region.State == MEM_COMMIT && region.Protect && !(region.Protect & PAGE_GUARD))
-        ? region.Protect : (region.AllocationProtect ? region.AllocationProtect : PAGE_READWRITE);
-    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, protect)) { errno = EINVAL; return -1; }
+    /* Each run of pages keeps its own protection, as Linux keeps it: a task stack's first page is its guard
+     * (PAGE_NOACCESS), and the whole stack committed again by that page's protection was a stack no task could write
+     * (a server ended at its next spawn on a spare stack given back, 2026-12-12). */
+    for (uintptr_t end = at + length; at < end; at = (uintptr_t)region.BaseAddress + region.RegionSize) {
+        if (!VirtualQuery((void *)at, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
+        size_t span = (uintptr_t)region.BaseAddress + region.RegionSize - at;
+        if (span > end - at) span = end - at;
+        if (region.State != MEM_COMMIT) continue;  /* reserved pages read as nothing already */
+        if (!VirtualFree((void *)at, span, MEM_DECOMMIT) || !VirtualAlloc((void *)at, span, MEM_COMMIT, region.Protect)) {
+            errno = EINVAL; return -1;
+        }
+    }
     return 0;
+}
+/* Memory not reserved fails with ENOMEM, as on Linux: the VM finds a free heap slot so (vm/heap.giz slotTaken), and a 0
+ * here took every slot. */
+int madvise(void *address, size_t length, int advice) {
+    MEMORY_BASIC_INFORMATION region;
+    if (!VirtualQuery(address, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
+    return advice == LINUX_MADV_DONTNEED ? gizlang_win32_discard(address, length) : 0;
 }
 int *__errno_location(void) { return _errno(); }
 /* No Linux system call: an SDK module's machine_syscall links here and fails, as Native.syscall does off Linux (the
