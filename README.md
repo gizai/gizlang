@@ -12,71 +12,61 @@
 
 </div>
 
-Gizlang compiles `.giz` programs through LLVM to native code. **This repository is 100% open-source (Apache-2.0)**:
-the language, LLVM compiler ([`compiler/`](compiler/README.md)), native runtime ([`runtime/`](runtime/README.md)),
-standard library ([`sdk/`](sdk/README.md)), cross-vendor GPU kernel compiler & driver loader
-([`hw/kernel.giz`](hw/kernel.giz) · [`hw/gpu.giz`](hw/gpu.giz): CUDA PTX, AMD HIP/ROCm, Apple Metal), developer tools,
-GizModel, GizApp, GizBrowser, and the polyglot VM. Nothing here needs another component or a cloud account.
+Gizlang compiles `.giz` programs through LLVM to native code. You write TypeScript-style types and functions; you get
+a static binary with no garbage collector for ordinary data, a web server that updates open pages live, typed SQL, and
+GPU kernels for NVIDIA, AMD and Apple from the same source.
 
-Built on top of this open-source compiler and GPU stack, GizStack distributes optional **free, closed-source signed
-native binaries** (zero Python, zero telemetry, zero login) — such as the local LLM inference plugin (`@giz/llm`).
-See [gizstack.com/packages](https://gizstack.com/packages) and [gizstack.com/inference](https://gizstack.com/inference).
+- **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
+  profiler, so neither you nor a coding agent has to cross a Python, C++ or JavaScript boundary to change them.
+- **Checks that make agent-written code safe to keep.** The compiler rejects aliasing bugs and effect violations
+  without lifetime annotations, and `giz structure` keeps package boundaries from decaying.
+- **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
+  repository, including the rows where another tool wins ([Benchmarks](docs/operations/benchmarks.md)).
 
-**Built for human + AI-agent systems engineering that has to last.** Generating fast one-off code is now cheap;
-verifying and maintaining it across model and hardware generations is the bottleneck. Gizlang pairs TypeScript syntax
-(already native to frontier LLMs) with mechanical verification gates—lifetime-free ownership (`E_BORROW`), inferred
-effects (`E_EFFECT`), architectural boundaries (`giz structure`), hard memory budgets (`R011`), and one zero-lock
-CPU+GPU profiler (`giz profile`)—so typed source stays the single source of truth across live web apps, storage, agent
-tools, and GPU kernels.
+Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet, its analytics warehouse and its game
+servers ([Gizlang in Production](docs/production.md)).
 
 > [!IMPORTANT]
-> **Developer Preview (`0.y.z`)** — Language, ABI, and library contracts still change before `1.0`. Gizlang and its
-> ecosystem are built at high velocity by a human-directed coding-agent fleet gated by automated compiler, bootstrap,
-> and differential test suites; cold paths lack exhaustive line-by-line human review, and no independent third-party
-> security audit has been conducted yet. Internally, Giz Inc. runs Gizlang in production across **[giz.ai](https://giz.ai)**
-> (18-GPU AI inference fleet, 85M+-row analytical DB, and [AI Game Engine](https://www.giz.ai/ai-game/)),
-> **[gizstack.com](https://gizstack.com)**, and **[bench.gizstack.com](https://bench.gizstack.com)**. Unattended
-> third-party mission-critical use is not yet recommended; production blockers filed on
-> **[GitHub Issues](https://github.com/gizai/gizlang/issues)** receive priority triage (**[Gizlang in Production](docs/production.md)**).
+> **Developer Preview (`0.y.z`).** The language, ABI and libraries still change before `1.0`, and there has been no
+> independent security audit. Read [Gizlang in Production](docs/production.md#maturity-and-risk) before you depend on it.
 
 ## Quick start
 
-Install the single native `giz` CLI (Linux x86-64, macOS Apple Silicon & Intel, Windows x64 — zero Python, zero login):
+Install the `giz` CLI (Linux x86-64, macOS on Apple silicon and Intel, Windows x64; no Python, no account):
 
 ```sh
 # Linux / macOS
 curl -fsSL https://gizstack.com/install | sh
 # Windows (PowerShell)
 irm https://gizstack.com/install.ps1 | iex
-# Or via npm (Linux / macOS / Windows)
+# Or with npm, on any of them
 npm install -g @gizai/cli
 ```
 
-**Build a native Gizlang app (Apache-2.0)** — or try the [Playground](https://gizstack.com/play) with no install:
+Make a live web app, or try the [Playground](https://gizstack.com/play) without installing:
 
 ```sh
 giz init my-app --template todo
 cd my-app && giz live app.ts
 ```
 
-Open `http://127.0.0.1:8080` in two tabs and edit a Todo: both tabs receive the live committed change ([Todo lab](docs/labs/todo-app.md)).
+Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
 
-**Or run a local LLM directly** (downloads the free signed `@giz/llm` plugin on demand; OpenAI / Anthropic API + built-in localhost Web Console):
+Or run a language model on your own machine, behind an OpenAI- and Anthropic-compatible API and a web console:
 
 ```sh
 giz serve qwen3.5-0.8b
 ```
 
-The toolchain is one native binary for Linux x86-64, Windows x64 and macOS (Apple silicon and Intel). It loads its
-larger parts, such as the compiler's native inputs, on demand. See [installation and platform requirements](docs/quickstart.md)
-and [Packages and components](docs/guides/packages.md).
+`giz` loads larger parts, such as the compiler's native inputs or the model server, the first time a command needs
+them. See [installation and platforms](docs/quickstart.md) and [Packages and components](docs/guides/packages.md).
 
 ## Choose a path
 
 | You want to | Start here |
 | --- | --- |
-| Understand why Gizlang was built and how it compares to Mojo, Rust, C++, TypeScript, Python and Julia | [Why Gizlang](docs/why-gizlang.md) |
-| Check Developer Preview maturity, `giz.ai` production deployments, and support | [Gizlang in Production](docs/production.md) |
+| Know why Gizlang exists and how it compares with Rust, Mojo, TypeScript, Python and others | [Why Gizlang](docs/why-gizlang.md) |
+| Check maturity, risks, and what runs on it in production | [Gizlang in Production](docs/production.md) |
 | Install Gizlang and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
 | Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
@@ -90,10 +80,13 @@ and [Packages and components](docs/guides/packages.md).
 | Run a complete example | [Labs](docs/labs/) |
 | Run language models, or use GizStack products | [GizInfer](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |
 
-For an exact language, SQL, setting or public declaration, use the [Reference](docs/reference/README.md). For platform concepts, package boundaries, and compiler, runtime or web implementation details, use [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md), and [Internals](docs/README.md#internals). Measured results
-belong to [Operations](docs/operations/benchmarks.md); they are never product guarantees.
+Exact rules live in the [Reference](docs/reference/README.md); implementation details in
+[Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
+[Internals](docs/README.md#internals).
 
 ## What is included
+
+Everything in this repository is Apache-2.0 and builds and runs with no other component or cloud account.
 
 | Area | Packages | Provides |
 | --- | --- | --- |
@@ -101,8 +94,12 @@ belong to [Operations](docs/operations/benchmarks.md); they are never product gu
 | Development tools | [`tools`](tools/README.md) | `giz init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
 | Data model | [`model`](model/README.md) | Typed schemas, policies, multi-dialect SQL parsing/rendering and typed data access over `gizlang/sql` |
 | GizApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.ghtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, terminal and window front ends, and HTML5/CSS engine |
-| GizHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU hardware discovery, kernels, video codecs and hardware telemetry |
+| GizHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libgizpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libgiznapi`) coroutine bridges |
+
+GizStack also distributes optional prebuilt plugins that are free to use but not open source, such as the model
+server `@giz/llm` behind `giz serve` ([gizstack.com/packages](https://gizstack.com/packages)). Nothing in this
+repository depends on them.
 
 ## Build from source
 
@@ -118,24 +115,16 @@ bin/gizlang test language
 bin/gizlang structure
 ```
 
-The repository's [documentation contract](docs/DOCUMENTATION.md) defines one owner for every fact. Keep user tasks in
-`docs/guides`, exact contracts in `docs/reference`, implementation truth in `docs/internals`, measured evidence in
-`docs/operations`, and complete walkthroughs in `docs/labs`.
-
-## Status and security
-
-See [Gizlang in Production](docs/production.md) for subsystem maturity, pre-1.0 risk boundaries, and first-party
-deployment details, and the [changelog](https://gizstack.com/changelog) for user-visible release notes. Do not run
-untrusted code in the same process as sensitive data; isolate workloads in OS containers or VMs.
-
-GizStack is the separately operated cloud platform and hosts the official `@giz/*` package registry; neither a cloud
-account nor any optional component is required to build and run Gizlang programs locally.
+The [documentation contract](docs/DOCUMENTATION.md) gives every fact one owner: user tasks in `docs/guides`, exact
+contracts in `docs/reference`, implementation in `docs/internals`, measured results in `docs/operations`, and
+walkthroughs in `docs/labs`.
 
 ## Community and license
 
 Ask questions in [Discussions](https://github.com/gizai/gizlang/discussions), report bugs in
 [Issues](https://github.com/gizai/gizlang/issues), and report vulnerabilities using [SECURITY.md](SECURITY.md), never
-in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, and
-[GOVERNANCE.md](GOVERNANCE.md) for who decides and how releases are made.
+in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
+who decides and how releases are made, and the [changelog](https://gizstack.com/changelog) for release notes.
 
-The language and repository are Apache-2.0 ([LICENSE](LICENSE)). Shipped components retain their licenses in [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).
+The language and repository are Apache-2.0 ([LICENSE](LICENSE)). Shipped components keep their licenses in
+[NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).
