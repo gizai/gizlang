@@ -17,6 +17,23 @@ across legacy boundaries. See the [Language reference](reference/language.md) fo
 [Benchmarks](operations/benchmarks.md) for reproduction commands, and [Gizlang in Production](production.md) for live
 deployments and `0.y.z` risk boundaries.
 
+## Origin: built to cut real GPU and API costs
+
+Gizlang did not start as an academic language project. It was started by Kyungtae Kim, solo founder of Giz Inc.
+([giz.ai](https://giz.ai)), who has been building production software since 2000—including 16 years running an
+enterprise software company. After decades of shipping on top of layered legacy stacks, running `giz.ai` solo for
+roughly 800,000 registered accounts on tight bootstrapped margins made GPU and inference costs the real bottleneck:
+paying per-token LLM APIs and renting cloud GPUs for image and video generation was not economically viable, so
+workloads had to run on consumer-grade office GPUs and modest VPS instances. Cutting video generation jobs from ~80
+seconds to ~30 seconds, accelerating image and video pipelines, and self-hosting LLMs directly determined how much
+traffic a small self-hosted fleet could serve.
+
+That practical pressure shaped how Gizlang is built and verified. I am a systems practitioner, not a compiler theorist:
+I direct a fleet of coding agents to build and refactor the stack, and I do not hand-memorize every compiler pass.
+Instead, every change is gated by automated tests, reproducible benchmarks, and live production traffic. If you find a
+soundness edge case, a miscompile, or a benchmark flaw, open an issue with a minimal reproducer—we fix real problems
+quickly.
+
 ## Why rebuild the stack now
 
 ### 1. Eliminating the five-runtime boundary tax
