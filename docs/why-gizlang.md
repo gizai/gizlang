@@ -73,7 +73,7 @@ memory model, and kernel IR:
 - **`GizInfer`**: Zero-Python LLM/multimodal engine running `giz.ai`'s 10-host, 18-GPU fleet—driving direct PTX
   (`sm_80`–`sm_120a`), AMDGPU (`gfx90a`–`gfx950`, `gfx11`–`12`), and Metal codegen, 800K-token 4-bit KV pools,
   virtual-address-preserving GPU owner paging, and lock-free `GpuMesh` P2P collectives.
-- **`GizDB`**: Unified MVCC + SIMD columnar SQL engine running `giz.ai`'s 75M+-row analytical warehouse inside a 9 GB
+- **`GizDB`**: Unified MVCC + SIMD columnar SQL engine running `giz.ai`'s 85M+-row analytical warehouse inside a 9 GB
   cgroup—driving hard memory admission (`GIZLANG_MEMORY_LIMIT`, `Memory.census`) and zero-copy wire codecs.
 - **`GizApp` & `GizGame`**: Hydration-free `.ghtml` live web engine and single-source WebGPU/Wasm multiplayer game stack
   powering `gizstack.com`, `bench.gizstack.com`, and `giz.ai/ai-game/`.
