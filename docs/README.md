@@ -8,7 +8,7 @@ Choose the page that matches your goal.
 | Section | Use it for | Entry point |
 | --- | --- | --- |
 | Why Gizlang | Understand why Gizlang exists, see empirical evidence, and compare it with Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Gizlang](why-gizlang.md) |
-| In Production | Check Developer Preview maturity, `giz.ai` 18-GPU ML, 75M+-row DB and AI game deployments, and support | [Gizlang in Production](production.md) |
+| In Production | Check maturity and risks, what runs on Gizlang at `giz.ai` (17-GPU inference fleet, 85M+-row warehouse, game servers), and support | [Gizlang in Production](production.md) |
 | Quickstart | Install Gizlang, then run, test and build a first program | [Quickstart](quickstart.md) |
 | Learn | Follow a path by role, run the examples and complete a lab | [Learn Gizlang](learning.md) |
 | Guides | Complete one task, from an empty folder to a result | [Guides](#guides) |
