@@ -584,12 +584,13 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
      `--emit-library-module-package` gives one IR of the library, in which only the exports of
      its modules are global. Each IR is a unit of its own in the units store, so a change to one
      library builds only that library's object (a storage fix: 78 s instead of 264 s).
-  3. The interfaces go below `lib/gizlang/libraries`, with each import changed to its
-     library name. The objects go into `libgizlang_libraries.a`.
-  4. The installed CLI finds `gizdb:PATH` (and the others) below `lib/gizlang/libraries`. It grants each
-     interface its `gizlang:binary` functions and links the library archive before the SDK
-     archive. The library objects have a section for each function, and the link removes the
-     sections that the program does not reach (`--gc-sections`).
+  3. The interfaces go below `lib/gizlang/libraries/COMPONENT`, with each import changed to its
+     library name. Each unit's object becomes its domain library in `lib/gizlang/domain`: a shared
+     library, or on Windows an archive. The release's own programs link all objects from one archive,
+     which the release does not ship.
+  4. The installed CLI finds `gizdb:PATH` (and the others) below `lib/gizlang/libraries`, in the
+     folder of the component that ships it. It grants each interface its `gizlang:binary` functions
+     and links the domain libraries of the components that the program reaches.
 - In a publication field, `"*"` approves each declaration of the module that its public API
   needs. It makes no declaration a root of its own. The SDK names each declaration for review.
 - Known gap: the wasm target has no library archive.

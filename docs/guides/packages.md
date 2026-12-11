@@ -38,8 +38,8 @@ giz component gc                         # reclaim unreferenced blobs from ~/.gi
 | --- | --- |
 | `minimal` | `core` (`bin/giz` + package/component manager) |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) |
-| `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` (optional `static-libs` adds static `@giz/*` domain archives for standalone builds) |
-| `full` | Every runtime, compiler, domain, and tool component (zero static-archive duplication; add optional `static-libs` on demand for standalone static builds with domain libraries) |
+| `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` |
+| `full` | Every runtime, compiler, domain, and tool component |
 
 ## Declare a package (`giz.json`)
 
