@@ -84,19 +84,13 @@ static inline int mprotect(void *address, size_t length, int prot) {
     if (!VirtualProtect(address, length, gizlang_win32_protection(prot), &old)) { errno = EACCES; return -1; }
     return 0;
 }
-/* MADV_DONTNEED decommits and commits again: the pages return to the system and read as zero after, as on Linux.
- * MADV_FREE is MEM_RESET: the system may drop the contents instead of writing them out, as on Linux. */
+/* The committed pages of a range go back to the system and read as zero after, as Linux's MADV_DONTNEED (win32.c). */
+int gizlang_win32_discard(void *address, size_t length);
+/* MADV_DONTNEED is gizlang_win32_discard. MADV_FREE is MEM_RESET: the system may drop the contents instead of writing
+ * them out, as on Linux (MEM_RESET ignores the protection, which must still be a valid one). */
 static inline int madvise(void *address, size_t length, int advice) {
-    MEMORY_BASIC_INFORMATION region;
-    DWORD protect = PAGE_READWRITE;
-    if (VirtualQuery(address, &region, sizeof(region))) {
-        if (region.State == MEM_COMMIT && region.Protect && !(region.Protect & PAGE_GUARD)) protect = region.Protect;
-        else if (region.AllocationProtect) protect = region.AllocationProtect;
-    }
-    if (advice == MADV_FREE) return VirtualAlloc(address, length, MEM_RESET, protect) ? 0 : (errno = EINVAL, -1);
-    if (advice != MADV_DONTNEED) return 0;
-    if (!VirtualFree(address, length, MEM_DECOMMIT) || !VirtualAlloc(address, length, MEM_COMMIT, protect)) { errno = EINVAL; return -1; }
-    return 0;
+    if (advice == MADV_FREE) return VirtualAlloc(address, length, MEM_RESET, PAGE_READWRITE) ? 0 : (errno = EINVAL, -1);
+    return advice == MADV_DONTNEED ? gizlang_win32_discard(address, length) : 0;
 }
 
 /* unistd.h sysconf */
