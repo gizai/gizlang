@@ -1162,6 +1162,12 @@ int gizlang_live_program(char *generation,size_t room) {
     fclose(file);
     if(!found)return 0;
     generation[strcspn(generation,"\n")]='\0';library[strcspn(library,"\n")]='\0';
+    /* A generation named without a folder lies beside the program (a program built to a folder, main.giz build). */
+    if(generation[0]&&!strchr(generation,'/')){
+        char *slash=strrchr(path,'/');size_t dir=slash?(size_t)(slash-path)+1:0,own=strlen(generation);
+        if(dir+own+1>room)return 0;
+        memmove(generation+dir,generation,own+1);memcpy(generation,path,dir);
+    }
 #ifdef _WIN32
     _putenv_s("GIZLANG_LIVE_JIT",library[0]?"1":"0");if(library[0])_putenv_s("GIZLANG_JIT_LIBRARY",library);
 #else
