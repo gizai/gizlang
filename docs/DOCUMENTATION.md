@@ -14,7 +14,7 @@ This directory has one owner for every fact. The public index is [`README.md`](R
 | Guide | A developer completing a task | A working procedure from inputs to a result | Exhaustive declarations or internal invariants |
 | Reference | A developer checking an exact fact | Language, SQL, settings and public declarations | Tutorials, design rationale or benchmark claims |
 | Internals | A maintainer changing Gizlang | Architecture, invariants, ownership and limits | User onboarding and duplicated API tables |
-| Operations | A reviewer checking a release | Measured results and release changes | Unmeasured claims and implementation specifications |
+| Operations | A reviewer checking a result | Measured results | Unmeasured claims and implementation specifications |
 
 The same rule is never copied between roles. A page may explain a concept briefly, then link to its owner.
 
@@ -38,7 +38,6 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.giz`) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |
-| Release changes | [`operations/changelog.md`](operations/changelog.md) | Source and tests for the release |
 
 ## Learning policy
 

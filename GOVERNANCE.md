@@ -24,13 +24,13 @@ six months steps down and may come back at any time.
 
 ## Releases
 
-- A release is made from `main`. Its version is `0.1.0-preview.YYYYMMDD.N`; it never changes after it is published.
+- A release is made from `main`. Its version is SemVer (`0.1.2`); it never changes after it is published.
 - Each release lists its files in the [release catalog](https://gizstack.com/api/releases), each with its SHA-256 in
   an envelope signed with Ed25519, and carries the third-party notices in `share/licenses/`. The npm package
   `@gizai/cli` installs and upgrades it ([quickstart](docs/quickstart.md#keep-the-toolchain-current)).
-- The [changelog](docs/operations/changelog.md) lists the changes that affect users. While the version is a preview,
+- The [changelog](https://gizstack.com/changelog) gives the release notes of each version. Before 1.0,
   a release may change a language or library API; the changelog entry then says how to migrate.
-- Security fixes go into the next release; older previews are not patched.
+- Security fixes go into the next release; older versions are not patched.
 
 ## Roadmap
 

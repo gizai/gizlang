@@ -22,7 +22,7 @@ complete the labs. Each step links to the page that owns its subject.
 - Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [GizApp](guides/app.md), [real-time Todo lab](labs/todo-app.md).
 - Volume 3, hardware: [hardware](guides/hardware.md), [freestanding CPUs](guides/hardware.md#freestanding-cpus-and-gizos).
 - Volume 4, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [localization](internals/localization.md).
-- Volume 5, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](operations/changelog.md).
+- Volume 5, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](https://gizstack.com/changelog).
 
 ## Examples
 
