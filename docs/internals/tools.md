@@ -137,9 +137,9 @@ can be regenerated after a crash. User data retains durable publication by defau
 | Developer CLI | `tools/cli/main.giz`, built once for each compiler | `lib/gizlang/tools/libgiz_tool_dev.so` (`tools/dev/main.giz`, inside `@giz/compiler`), loaded in-process via `dlopen` |
 | Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` (inside `@giz/compiler`) |
 | Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/gizlang/tools/libgiz_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
-| Shared domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@giz/*` domains | `lib/gizlang/domain/libgiz_*.so` (installed per `@giz/*` component, zero duplicated runtime bytes) |
+| Domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@giz/*` domains | `lib/gizlang/domain/libgiz_*.so` (`.a` on Windows, which a program links), each in its `@giz/*` component |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@giz/native`) |
-| Runtime, SDK and static archives | built from `runtime/`, `sdk/` and the library folders | `lib/gizlang/TARGET` (sysroot and runtime in `@giz/native`; optional static domain archives in `@giz/static-libs`) |
+| Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/gizlang/TARGET` (sysroot and runtime in `@giz/native`) |
 | Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, VS Code extension in `@giz/ide`) |
 | Integrity | git | Ed25519-signed profiles and release manifests, pinned root public keys in `bin/gizlang`, and append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
