@@ -168,11 +168,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZDB_MODELS` | Folder of the models for SQL ML functions; none turns models off, and unset or empty uses the huggingface folder in the cache. | program |
 | `GIZDB_MODELS_ALLOW` | Comma list of model repositories (owner/name or owner/) that the server may download; unset, any model may be downloaded. | program |
 | `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
-| `GIZLANG_LLM_PROBE` | Any value, even an empty one, makes the LLM engine print step rows, timing and token counts while it runs. | program |
-| `GIZ_CONVERT_RESUME` | 1 makes an LLM conversion keep the model.safetensors that an earlier run wrote, in place of writing the weights again. | program |
-| `GIZ_NO_HALF_ACC` | 1 makes the LLM engine sum NV4 matrix products in F32 on GPUs that sum them in F16 (GeForce Ampere and Ada), for a comparison. | program |
-| `GIZ_NO_FP8_PACK` | 1 makes the LLM engine run NV4 matrix products on F16 matrix cores where it runs them on FP8 ones (Ada), for a comparison. | program |
-| `GIZ_NO_WGMMA` | 1 makes the LLM engine leave the warpgroup matrix products of FP4 weights on Hopper, for a comparison. | program |
 | `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
 | `GIZ_AI_MIND` | The chat model a game's minds think with on this computer, before the realm's own, as Agent.chat names it: gizai:NAME, gizstack:NAME, or NAME@URL of an OpenAI-compatible server such as giz ai serve (URL ends in /v1). Unset: the realm's, else AI_URL's model when AI_URL is set, else the game library's default. | program |
 | `GIZ_AI_VOICE` | The voice model a game's minds speak with on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else none: the minds speak in text. | program |
