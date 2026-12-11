@@ -158,7 +158,12 @@ A developer gets a release in one of two ways:
   install script, Homebrew, OCI images, a GitHub Action) run the same installer.
 
 `giz upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
-the release signature and the SHA-256 of each file. Then it moves the active version.
+the release signature and the SHA-256 of each file. Then it moves the active version. It keeps the
+previous version and removes older ones.
+
+Once a day, when `giz` runs in a terminal, it reads the same catalog in a background process (one GET, with no
+identifier and no data about the machine) and says on standard error when a newer release is out.
+`GIZ_NO_UPDATE_CHECK=1` or `CI` turns this off.
 
 The maintainers make each release from `main`. Each new toolchain program link runs twice before its result enters
 the linked artifact cache. Different bytes, a failed link or a missing output refuse construction. Object files may
