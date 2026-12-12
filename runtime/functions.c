@@ -78,19 +78,23 @@ static int hex_hash(const char *hash, size_t length) {
     return 1;
 }
 /* The units' folder of the CLI's store (tools/cli/files.giz environment): GIZLANG_CACHE, else XDG_CACHE_HOME/gizlang
- * (LOCALAPPDATA/gizlang on Windows), else ~/.cache/gizlang. */
+ * (LOCALAPPDATA/gizlang/cache on Windows), else ~/.cache/gizlang. */
 static int units_folder(char *path) {
     const char *cache = getenv("GIZLANG_CACHE"); const char *home = getenv("HOME");
-#ifdef _WIN32
-    const char *xdg = getenv("LOCALAPPDATA");  /* System.cacheFolder: LOCALAPPDATA/gizlang on Windows */
-#else
-    const char *xdg = gizlang_inputs_getenv("XDG_CACHE_HOME");
-#endif
     int n;
     if (cache && *cache) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/functions", cache);
-    else if (xdg && *xdg) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/gizlang/functions", xdg);
-    else if (home && *home) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/.cache/gizlang/functions", home);
-    else return 0;
+    else {
+#ifdef _WIN32
+        const char *xdg = getenv("LOCALAPPDATA");
+        const char *folder = "gizlang/cache";
+#else
+        const char *xdg = gizlang_inputs_getenv("XDG_CACHE_HOME");
+        const char *folder = "gizlang";
+#endif
+        if (xdg && *xdg) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/%s/functions", xdg, folder);
+        else if (home && *home) n = snprintf(path, FUNCTION_PATH_CAPACITY, "%s/.cache/gizlang/functions", home);
+        else return 0;
+    }
     return n > 0 && n < FUNCTION_PATH_CAPACITY;
 }
 /* A unit that does not load says why on stderr: its callers run the interpreter, which hid a unit that never loaded

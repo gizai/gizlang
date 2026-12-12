@@ -36,7 +36,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LTO` | Link-time optimization mode for size builds (`thin` enables -flto=thin). | build |
 | `GIZLANG_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys appended to the pinned official root keys when verifying @giz/* packages and signed profiles. | packages |
 | `GIZLANG_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
-| `GIZLANG_CACHE` | Store of compiled units, test passes and executables; unset, it is $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang, and an hourly pass prunes files unused for seven days. | build, check, run, test, live |
+| `GIZLANG_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/gizlang/cache on Windows and $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
 | `GIZLANG_COMPILER_SDK` | "current" builds the compiler from sdk/ as it is, and unset, it is built from the SDK that compiler/sdk.pin names. | build, check, run, test, live |
