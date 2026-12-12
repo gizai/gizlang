@@ -2,7 +2,7 @@
 
 **Zero Python · Zero PyTorch · Zero Telemetry · 100% Local Single Binary.**
 
-`giz` (as in *gizmo*) runs native local LLM and media inference across **NVIDIA CUDA**, **AMD ROCm/HIP**, **Apple Silicon Metal**, and **CPU**, with a built-in localhost Web Console and drop-in OpenAI / Anthropic / MCP APIs — plus the open-source [Gizlang](https://github.com/gizai/gizlang) native toolchain (`giz init`, `check`, `run`, `test`, `build`, `live`).
+`giz` runs native local LLM and media inference across **NVIDIA CUDA**, **AMD ROCm/HIP**, **Apple Silicon Metal**, and **CPU**, with a built-in localhost Web Console and drop-in OpenAI / Anthropic / MCP APIs — plus the open-source [Gizlang](https://github.com/gizai/gizlang) native toolchain (`giz init`, `check`, `run`, `test`, `build`, `live`).
 
 **No account, no login, and no cloud connection required for local inference or development.**
 

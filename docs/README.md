@@ -3,7 +3,7 @@ description: "Gizlang documentation organized by the result you want."
 ---
 # Gizlang documentation
 
-Gizlang (*giz* as in *gizmo*) is a native language with TypeScript syntax. Choose the page that matches your goal.
+Choose the page that matches your goal.
 
 | Section | Use it for | Entry point |
 | --- | --- | --- |
