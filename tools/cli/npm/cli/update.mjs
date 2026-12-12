@@ -124,8 +124,11 @@ export async function explicitUpdate({ version, source = installSource(), fetche
   if (comparison === undefined) throw new Error('The installed CLI version is invalid; update it with your package manager.')
   if (comparison <= 0) return { latest, updated: false, message: `@gizai/cli ${version} is installed and current.` }
   // The manager that installed the package updates it: npm, pnpm, yarn or bun. On Windows each is a .cmd file, which
-  // Node starts only through a shell (without one: ENOENT, or EINVAL since Node 20.12); the arguments are fixed words.
-  const result = run(source.executable, source.args, { encoding: 'utf8', stdio: 'inherit', shell: process.platform === 'win32' })
+  // Node starts only through a shell (without one: ENOENT, or EINVAL since Node 20.12), as one command line of fixed
+  // words: arguments beside shell: true are deprecated (DEP0190, Node 24).
+  const result = process.platform === 'win32'
+    ? run(source.command, [], { encoding: 'utf8', stdio: 'inherit', shell: true })
+    : run(source.executable, source.args, { encoding: 'utf8', stdio: 'inherit' })
   if (result.error || result.status !== 0) throw new Error(`${source.executable} update failed (${result.error?.code || result.signal || result.status}). Run: ${source.command}`)
   return { latest, updated: true, message: `✓ Upgraded @gizai/cli ${version} -> ${latest}.` }
 }
