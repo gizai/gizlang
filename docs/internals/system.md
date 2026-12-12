@@ -899,10 +899,10 @@ function base(path: string): string throws string {
   attribute, a `javascript:` URL, a GizApp app's custom elements). Its HTML responses are decoded before tokenization:
   a BOM precedes the HTTP charset, then a meta declaration in the first 1024 bytes, then Windows-1252. Classic scripts
   and style sheets inherit the document encoding when they declare none; module scripts use UTF-8. `gizlang/encoding`
-  owns decoding and label aliases for UTF-8, UTF-16LE/BE, Windows-1252 and EUC-KR (including Windows-949). Invalid
-  sequences become U+FFFD, or throw in the SDK decoder's fatal mode. Its EUC-KR index comes from the WHATWG Encoding
-  Standard and is reproduced by `tools/encoding/generate.giz` from the pinned upstream index. Other legacy encodings
-  are not implemented.
+  owns decoding and label aliases for UTF-8, UTF-16LE/BE, Windows-1252, EUC-KR (including Windows-949) and
+  Shift_JIS. Invalid sequences become U+FFFD, or throw in the SDK decoder's fatal mode. Its EUC-KR and JIS X 0208
+  indexes come from the WHATWG Encoding Standard and are reproduced by `tools/encoding/generate.giz` from the pinned
+  upstream indexes. Other legacy encodings are not implemented.
 - A GizApp app's page runs no script for its kernel:
   the engine is the host of GizApp's one kernel (`app/client/kernel.giz`, through `browser/client.giz`), and the view's loop takes the answers of its requests
   and its live channel. The user's input is the engine's in Gizlang either way
