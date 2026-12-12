@@ -12,7 +12,8 @@
 
 </div>
 
-> not open source. The command for each card is at [gizstack.com/inference](https://gizstack.com/inference).
+> not open source ([GizInfer Free License](https://gizstack.com/license#gizinfer)). The command for each card is at
+> [gizstack.com/inference](https://gizstack.com/inference).
 
 Gizlang (*giz* as in *gizmo*) compiles `.giz` programs through LLVM to native code. You write TypeScript-style types and functions; you get
 a static binary with no garbage collector for ordinary data, a web server that updates open pages live, typed SQL, and
