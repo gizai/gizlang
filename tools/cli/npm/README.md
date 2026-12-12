@@ -2,11 +2,11 @@
 
 **Zero Python · Zero PyTorch · Zero Telemetry · 100% Local Single Binary.**
 
-Run native local LLM and media inference across **NVIDIA CUDA**, **AMD ROCm/HIP**, **Apple Silicon Metal**, and **CPU**, with a built-in localhost Web Console and drop-in OpenAI / Anthropic / MCP APIs — plus the open-source [Gizlang](https://github.com/gizai/gizlang) native toolchain (`giz init`, `check`, `run`, `test`, `build`, `live`).
+`giz` (as in *gizmo*) runs native local LLM and media inference across **NVIDIA CUDA**, **AMD ROCm/HIP**, **Apple Silicon Metal**, and **CPU**, with a built-in localhost Web Console and drop-in OpenAI / Anthropic / MCP APIs — plus the open-source [Gizlang](https://github.com/gizai/gizlang) native toolchain (`giz init`, `check`, `run`, `test`, `build`, `live`).
 
 **No account, no login, and no cloud connection required for local inference or development.**
 
-[GitHub (Apache-2.0)](https://github.com/gizai/gizlang) · [Benchmarks & Inference](https://gizstack.com/inference) · [Docs](https://gizstack.com/docs) · [Models on Hugging Face](https://huggingface.co/gizai) · [giz.ai](https://www.giz.ai)
+[GitHub](https://github.com/gizai/gizlang) · [Benchmarks & Inference](https://gizstack.com/inference) · [Docs](https://gizstack.com/docs) · [Models on Hugging Face](https://huggingface.co/gizai) · [giz.ai](https://www.giz.ai)
 
 ## Install
 
@@ -42,7 +42,7 @@ Update later with `giz upgrade`: it installs the newest toolchain. The npm packa
 giz doctor
 
 # Serve Qwen4-35B-A3B NVFP4 directly from Hugging Face
-# Auto-adapts from 32 GB RTX 5090 (9,303 tok/s) to 16 GB GPUs, AMD Strix Halo UMA & 8 GB laptops
+# Auto-adapts from 32 GB RTX 5090 (9,317.6 tok/s peak) to 16 GB GPUs, AMD Strix Halo UMA & 8 GB laptops
 giz serve gizai/Qwen4-35B-A3B-Gizlang-NV4 --port 8000
 
 # Or try a small local model on any laptop or CPU
