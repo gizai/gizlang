@@ -31,9 +31,9 @@ npm install -g @gizai/cli
 giz --version
 ```
 
-> **How `@gizai/cli` works:** On the first local toolchain or inference command, `giz` downloads the Ed25519 + SHA-256 verified native binary for your OS into `~/.giz` (`GIZ_INSTALL`), showing its size first. Nothing runs in the background, and zero telemetry is collected.
+> **How `@gizai/cli` works:** On the first local toolchain or inference command, `giz` downloads the Ed25519 + SHA-256 verified native binary for your OS into `~/.giz` (`GIZ_INSTALL`), showing its size first. No telemetry is collected: the one background task is a version check a day, an anonymous read of the public release lists (`GIZ_NO_UPDATE_CHECK=1` turns it off).
 
-Update later with `giz upgrade` (native binary) or `giz update` / `npm install -g @gizai/cli`.
+Update later with `giz upgrade`: it updates `@gizai/cli` with the package manager that installed it, then the toolchain.
 
 ## Local LLM inference (100% offline, no account)
 

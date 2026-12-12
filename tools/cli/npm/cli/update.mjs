@@ -122,11 +122,11 @@ export async function explicitUpdate({ version, source = installSource(), fetche
   const latest = await latestStableVersion(fetcher)
   const comparison = compareVersions(latest, version)
   if (comparison === undefined) throw new Error('The installed CLI version is invalid; update it with your package manager.')
-  if (comparison <= 0) return { latest, updated: false, message: `Giz CLI ${version} is already up to date.` }
-  if (source.type !== 'npm') return { latest, updated: false, message: `Update available: ${version} → ${latest}\n${source.command}` }
+  if (comparison <= 0) return { latest, updated: false, message: `@gizai/cli ${version} is installed and current.` }
+  if (source.type !== 'npm') return { latest, updated: false, message: `@gizai/cli ${latest} is out (this is ${version}): ${source.command}` }
   const result = run(source.executable, source.args, { encoding: 'utf8', stdio: 'inherit' })
   if (result.error || result.status !== 0) throw new Error(`${source.executable} update failed (${result.error?.code || result.signal || result.status}). Run: ${source.command}`)
-  return { latest, updated: true, message: `Giz CLI updated to ${latest}.` }
+  return { latest, updated: true, message: `✓ Upgraded @gizai/cli ${version} -> ${latest}.` }
 }
 
 export function startBackgroundCheck({ file = cachePath, fetcherUrl = UPDATE_URL, entry = path.join(path.dirname(fileURLToPath(import.meta.url)), 'giz.mjs'), spawnProcess = spawn } = {}) {
@@ -148,6 +148,6 @@ export async function maybeNotify({ version, source = installSource(), mode = 'n
   if (!cache || cache.checkedAt <= 0 || now() - cache.checkedAt >= UPDATE_INTERVAL) spawnCheck({ file: cacheFile })
   if (env.CI || !stderr.isTTY || stdout.isTTY !== true || env.GIZ_JSON === '1') return
   if (cache && compareVersions(cache.latest, version) > 0) {
-    stderr.write(`Update available: ${version} → ${cache.latest}\n${source.command}\n`)
+    stderr.write(`@gizai/cli ${cache.latest} is out (this is ${version}): giz upgrade\n`)
   }
 }

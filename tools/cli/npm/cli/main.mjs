@@ -576,11 +576,6 @@ async function runCommand(baseUrl, positionals, options) {
     return undefined
   }
   if (command === 'uninstall') return { kind: 'message', value: options.help === true ? help('uninstall') : await uninstall(options) }
-  if (command === 'update' && options.help === true) return { kind: 'help', value: help('update') }
-  if (command === 'update' && !subcommand) {
-    const result = await explicitUpdate({ version: CLI_VERSION, source: installSource() })
-    return { kind: 'message', value: result.message }
-  }
   // `giz --version` and `giz version` give one answer, and neither downloads: `giz version` installed the toolchain.
   if (options.version === true || command === 'version') {
     const revision = await managedRevision()
@@ -1068,7 +1063,6 @@ function print(kind, value, json, output = process.stdout) {
 // toolchain. The one list of them.
 const GIZ_LINES = [
   'giz auth login [--device]',
-  'giz update',
   'giz uninstall [--yes] [--credentials]',
   'giz api-key list|create|revoke',
   'giz chat MODEL "your prompt"',
@@ -1198,7 +1192,6 @@ A plugin (Agent Plugins 1.0) bundles skills, MCP servers and Agents; it is what 
 
 stdio (default) shares giz auth login and refreshes tokens automatically.
 http uses the client's own OAuth login. Install the chosen client first.`
-  if (command === 'update') return `Usage\n  giz update\n\nUpdates @gizai/cli with its owning package manager.`
   if (command === 'auth') return `Usage
   giz auth login [--device]
   giz auth status
@@ -1283,6 +1276,19 @@ async function main() {
       return
     }
   }
+  // One upgrade for all that npm installed: this package with the manager that owns it, then the toolchain's own
+  // `upgrade`. `giz update` was this package's alone, beside the toolchain's `giz upgrade`.
+  if (first === 'upgrade' && options.help !== true) {
+    const source = installSource()
+    if (source.type !== 'source') {
+      try { console.log((await explicitUpdate({ version: CLI_VERSION, source })).message) } catch (error) {
+        console.error(`giz: ${error.message}`)
+        process.exitCode = 1
+      }
+    }
+    if (existsSync(installedProgram('gizlang'))) await runToolchain('gizlang', process.argv.slice(2))
+    return
+  }
   const asked = first === 'help' ? second : first
   if (asked && !gizCommand(asked) && toolchainCommand(asked)) {
     // Print built-in command synopsis for `--help` / `help CMD` without triggering a 48 MB toolchain download.
@@ -1308,7 +1314,7 @@ async function main() {
   void maybeNotify({ version: CLI_VERSION, source, mode: updateMode, env: { ...process.env, GIZ_JSON: options.json === true ? '1' : process.env.GIZ_JSON } }).catch(() => {})
   const requiresAuth = positionals.length && !options.help && !options.version &&
     !(positionals[0] === 'auth' && ['login', 'logout'].includes(positionals[1])) &&
-    !['help', 'update', 'uninstall', '__update-check'].includes(positionals[0])
+    !['help', 'uninstall', '__update-check'].includes(positionals[0])
   const computer = requiresAuth && !process.env.GIZ_TOKEN && !saved?.access_token ? await computerIdentity() : undefined
   const baseUrl = String(options['base-url'] || process.env.GIZ_URL || saved?.baseUrl || computer?.baseUrl || DEFAULT_URL).replace(/\/+$/, '')
   if (typeof options.org === 'string') process.env.GIZ_ORGANIZATION = options.org

@@ -74,7 +74,7 @@ test('only an interactive terminal gets cached update notice; other modes stay s
     return { text, checks }
   }
   const visible = await invoke()
-  assert.equal(visible.text, 'Update available: 1.0.0 → 2.0.0\nnpm install -g @gizai/cli\n')
+  assert.equal(visible.text, '@gizai/cli 2.0.0 is out (this is 1.0.0): giz upgrade\n')
   for (const settings of [{ stderrTty: false }, { stdoutTty: false }, { env: { CI: 'true' } }, { env: { GIZ_NO_UPDATE_CHECK: '1' } }, { env: { GIZ_JSON: '1' } }, { source: { type: 'source' } }]) {
     assert.equal((await invoke(settings)).text, '')
   }
@@ -135,7 +135,7 @@ test('an invalid installed version cannot start a package install', async () => 
 })
 
 
-test('CLI --help exposes update and version command completes locally', async () => {
+test('CLI --help lists upgrade, not update, and the version command completes locally', async () => {
   const cli = fileURLToPath(new URL('../../../tools/cli/npm/cli/giz.mjs', import.meta.url))
   const exec = promisify(execFile)
   const home = await mkdtemp(path.join(os.tmpdir(), 'giz-update-cli-'))
@@ -143,9 +143,9 @@ test('CLI --help exposes update and version command completes locally', async ()
   try {
     const env = { ...process.env, HOME: home, XDG_CACHE_HOME: path.join(home, 'cache'), GIZ_CONFIG: path.join(home, 'credentials.json'), GIZ_URL: 'http://127.0.0.1:1', GIZ_NO_UPDATE_CHECK: '1' }
     const overview = await exec(process.execPath, [cli, '--help'], { env, cwd: home, timeout: 3000 })
-    assert.match(overview.stdout, /giz update/)
-    const helpText = await exec(process.execPath, [cli, 'update', '--help'], { env, cwd: home, timeout: 3000 })
-    assert.match(helpText.stdout, /Updates @gizai\/cli/)
+    assert.doesNotMatch(overview.stdout, /giz update/)
+    const helpText = await exec(process.execPath, [cli, 'upgrade', '--help'], { env, cwd: home, timeout: 3000 })
+    assert.match(helpText.stdout, /giz upgrade/)
     const promptStart = Date.now()
     await exec(process.execPath, [cli, '--version'], { env, cwd: home, timeout: 3000 })
     assert.ok(Date.now() - promptStart < 2500, 'version command is available without network')
