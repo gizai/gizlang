@@ -1012,6 +1012,11 @@ export function gizlang_system_open_path(system, path, mode) {
         return openHandle(FILE, { fd: fs.openSync(path, openFlags(mode), FILE_MODE), offset: 0, permissions: mode & PERMISSION_MASK });
     } catch (error) { return failed(error); }
 }
+// Node gives no socket's descriptor to read it beside its own reads: -1, as runtime/system.c answers for another
+// stream, and a peer that closed is told by the next read or write, not by peerClosed (0: not known closed). An HTTP
+// server asked for each request's descriptor, and the stubs that threw failed every request on node.
+export function gizlang_system_descriptor(stream) { return -1; }
+export function gizlang_system_peer_closed(fd) { return 0; }
 // The peer of a connection as an address (runtime/system.c gizlang_system_peer); a PROXY header fixes it once.
 export function gizlang_system_peer(stream) {
     const entry = handleOf(stream, STANDARD, FILE, TCP);
@@ -1050,7 +1055,7 @@ export const {
     gizlang_system_copy_file, gizlang_system_attribute, gizlang_system_set_attribute, gizlang_system_watch,
     gizlang_system_watch_add, gizlang_system_clone_file, gizlang_system_stage, gizlang_system_sync_filesystem,
     gizlang_system_file_lock, gizlang_system_file_lock_wait, gizlang_system_temporary, gizlang_system_temporary_path,
-    gizlang_system_executable_path, gizlang_system_peer_closed, gizlang_system_descriptor, gizlang_system_try_write,
+    gizlang_system_executable_path, gizlang_system_try_write,
     gizlang_system_write_queued, gizlang_system_unsent, gizlang_system_read_many, gizlang_system_listen_unix,
     gizlang_system_connect_unix, gizlang_system_backlog, gizlang_system_bind, gizlang_system_send,
     gizlang_system_receive, gizlang_system_datagram_option, gizlang_system_sender, gizlang_system_sender_port,
