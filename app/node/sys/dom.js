@@ -353,6 +353,7 @@ const host = {
     D.cookie = name + "=" + encodeURIComponent(v) + "; Path=/; Max-Age=31536000; SameSite=Lax" + (location.protocol == "https:" ? "; Secure" : "");
   },
   now: () => performance.now(),
+  zoneOffset: (ms) => -new Date(ms).getTimezoneOffset(),
   later: (ms, run) => setTimeout(run, ms),
   cancel: (t) => clearTimeout(t),
   fetch: (method, url, headers, body, done) => {
