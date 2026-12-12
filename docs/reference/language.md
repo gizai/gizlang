@@ -1583,7 +1583,8 @@ coefficient row of `parity`.
 - The Giz sign-in that `giz auth login` saves: `credentials(base, rejected)` gives a bearer token,
   `gizstackApi(pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
   `signedIn()` whether there is one. `deviceStart(base)` and `deviceFinish(base, device)` sign in with a code the
-  person enters on any device, as `giz auth login --device` does.
+  person enters on any device, as `giz auth login --device` does (it waits for them); `deviceAsk(base, device)` asks
+  once, for a page's button.
 - giz.ai's tools, its one client: `account()` is the saved sign-in's bearer, `tool(pool, auth, name, input)` what
   the tool `name` (model.list, model.get) answers, and `run(pool, auth, model, input, alive)` a model's result
   (model.run, then job.get until the job ends; cancelled when `alive()` turns false). `gizai(...)` is any other
