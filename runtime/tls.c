@@ -7,8 +7,8 @@
  * (compiler/native_module.giz runtimeEntry) and runs their records through the stream's own transport
  * (runtime/stream.h), so a handshake, read or write suspends only the calling task and cancellation behaves as on
  * any stream. Once the handshake succeeds the engine becomes the stream's layer; the program keeps using the same
- * Stream. It also holds the system's roots: a bundle file on Linux, the ROOT store on Windows, and on macOS the
- * system's own trust decision (SecTrust) on the server's chain.
+ * Stream. It also holds the system's roots, a bundle file on Linux; on macOS and Windows the system's own trust
+ * decision (SecTrust, CryptoAPI) on the server's chain takes their place.
  *
  * Failures are IoError codes: GIZLANG_TLS_VERIFY - (X509 verify result) when the peer's certificate is rejected,
  * GIZLANG_TLS_PROTOCOL - (TLS alert) otherwise. gizlang/quic runs the same engines over UDP and reads the credentials
@@ -74,6 +74,10 @@ static void aliases_free(Alias **list){
 #include <Security/SecCertificate.h>
 #include <Security/SecPolicy.h>
 #include <Security/SecTrust.h>
+#endif
+/* The system judges a server's chain on macOS (SecTrust) and Windows (CryptoAPI). */
+#if defined(__APPLE__) || defined(_WIN32)
+#define NATIVE_TRUST 1
 #endif
 /* The engine entries of sdk/net/tls.giz. They are weak: the shared runtime holds this file, and a program that does
  * not import gizlang/tls defines none of them (it never calls them either). */
@@ -145,8 +149,8 @@ typedef struct Engine {
     int64_t credentials;                  /* a server's, whose aliases answer the name its client asks for */
     int64_t handshaking;                  /* the handshake's deadline is on the stream */
     int64_t unchecked;                    /* a client whose caller judges the server (Node's rejectUnauthorized) */
-#ifdef __APPLE__
-    int64_t native;                       /* a client that SecTrust judges, for the name in `host` */
+#ifdef NATIVE_TRUST
+    int64_t native;                       /* a client that the system judges, for the name in `host` */
     char host[256];
 #endif
     struct Engine *next;                  /* in `released` */
@@ -156,9 +160,8 @@ typedef struct Engine {
 static Engine *released;
 static pthread_mutex_t engines_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t engines_once = PTHREAD_ONCE_INIT;
-/* The system's roots, read once per process: Gizlang parses them once per World. PEM text, or DER certificates one
- * after another (the Windows ROOT store). macOS has them only from SSL_CERT_FILE or SSL_CERT_DIR (roots_named); else
- * SecTrust decides (darwin_judge). */
+/* The system's roots, read once per process: Gizlang parses them once per World. PEM text. macOS has them only from
+ * SSL_CERT_FILE or SSL_CERT_DIR (roots_named), and Windows has none; else the system decides (native_judge). */
 static char *system_roots; static int64_t system_roots_length; static int roots_named;
 #ifndef _WIN32
 /* Appends the file at PATH to the roots: how many bytes it added. */
@@ -194,16 +197,7 @@ static void engines_init(void) {
     gizlang_stream_describes(&engine_layer);
     system_roots = malloc(MOST_ROOTS_BYTES);
     if (!system_roots) return;
-#ifdef _WIN32
-    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
-    const CERT_CONTEXT *at = NULL;
-    while (store && (at = CertEnumCertificatesInStore(store, at))) {
-        if (at->cbCertEncoded > (DWORD)(MOST_ROOTS_BYTES - system_roots_length)) continue;
-        memcpy(system_roots + system_roots_length, at->pbCertEncoded, at->cbCertEncoded);
-        system_roots_length += at->cbCertEncoded;
-    }
-    if (store) CertCloseStore(store, 0);
-#else
+#ifndef _WIN32
     // SSL_CERT_FILE or SSL_CERT_DIR wins, as with OpenSSL, on macOS too; else the first bundle the distribution has,
     // and on macOS the system's own judgment.
     const char *file = getenv("SSL_CERT_FILE"), *folder = getenv("SSL_CERT_DIR");
@@ -318,7 +312,7 @@ static void engine_release(void *state) {
 }
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
 static const char *engine_describe(int64_t code) {
-#ifndef __APPLE__
+#ifndef NATIVE_TRUST
     // No bundle was found (a slim container image): every chain fails, and the text says what to install.
     if (code == GIZLANG_TLS_VERIFY - 20 && system_roots_length == 0)
         return "no trusted certificate authorities on this system: install ca-certificates, or set SSL_CERT_FILE";
@@ -366,10 +360,12 @@ static void engines_drain(int32_t *status, Gizlang_Context *context) {
         mine = next;
     }
 }
-#ifdef __APPLE__
+#ifdef NATIVE_TRUST
 enum { MOST_PEER_CERTIFICATES = 32, MOST_PEER_CERTIFICATE_BYTES = 65536 };
-/* OpenSSL's verify results (X509_V_ERR_*) that Node names for what SecTrust refuses (net.giz VERIFY_CODES). */
+/* OpenSSL's verify results (X509_V_ERR_*) that Node names for what the system refuses (net.giz VERIFY_CODES). */
 enum { EXPIRED = 10, ALONE_SELF_SIGNED = 18, SELF_SIGNED_IN_CHAIN = 19, NO_LOCAL_ISSUER = 20, NO_LEAF_ISSUER = 21 };
+#endif
+#ifdef __APPLE__
 /* A chain to judge and the result to give when SecTrust finds no anchor for it, as OpenSSL tells it from the chain. */
 typedef struct Judged { SecTrustRef trust; int unanchored; } Judged;
 /* Runs only on the common libuv worker: no World, Task or Gizlang call crosses into it. */
@@ -402,7 +398,7 @@ static int unanchored(CFArrayRef chain) {
 /* The system's judgment (SecTrust, no network fetch) of the chain the server of client ENGINE sent, for its name unless
  * the client is unchecked: 0, GIZLANG_TLS_VERIFY - UNTRUSTED, or the error that stopped the wait. Native trust is a
  * policy decision, not a copied root store. */
-static int64_t darwin_judge(int32_t *status, Gizlang_Context *context, Engine *engine) {
+static int64_t native_judge(int32_t *status, Gizlang_Context *context, Engine *engine) {
     CFMutableArrayRef chain = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     uint8_t *der = malloc(MOST_PEER_CERTIFICATE_BYTES);
     if (!chain || !der) { if (chain) CFRelease(chain); free(der); *status = GIZLANG_FAULT_MEMORY; return 0; }
@@ -430,6 +426,73 @@ static int64_t darwin_judge(int32_t *status, Gizlang_Context *context, Engine *e
     return *status ? 0 : result;
 }
 #endif
+#ifdef _WIN32
+/* A chain to judge: the leaf in a store of the certificates the server sent, the name it must hold (none for an
+ * unchecked client) and the result to give when no root anchors it. */
+typedef struct Judged { const CERT_CONTEXT *leaf; HCERTSTORE sent; WCHAR host[256]; int named; int unanchored; } Judged;
+/* Runs only on the common libuv worker: no World, Task or Gizlang call crosses into it. The system builds the chain to
+ * a root it trusts; a root that Windows knows and has not stored yet comes from its own update, so the ROOT store as it
+ * is now does not decide (a new installation holds only a few roots). */
+static int32_t win32_evaluate(void *data) {
+    Judged *judged = data;
+    static char server[] = szOID_PKIX_KP_SERVER_AUTH;
+    LPSTR usages[] = {server};
+    CERT_CHAIN_PARA wanted; memset(&wanted, 0, sizeof wanted); wanted.cbSize = sizeof wanted;
+    wanted.RequestedUsage.dwType = USAGE_MATCH_TYPE_OR;
+    wanted.RequestedUsage.Usage.cUsageIdentifier = 1; wanted.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
+    const CERT_CHAIN_CONTEXT *chain = NULL;
+    if (!CertGetCertificateChain(NULL, judged->leaf, NULL, judged->sent, &wanted, 0, NULL, &chain)) return GIZLANG_TLS_VERIFY - UNTRUSTED;
+    SSL_EXTRA_CERT_CHAIN_POLICY_PARA tls; memset(&tls, 0, sizeof tls); tls.cbSize = sizeof tls;
+    tls.dwAuthType = AUTHTYPE_SERVER;
+    if (judged->named) tls.pwszServerName = judged->host; else tls.fdwChecks = 0x1000; // SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+    CERT_CHAIN_POLICY_PARA policy; memset(&policy, 0, sizeof policy); policy.cbSize = sizeof policy; policy.pvExtraPolicyPara = &tls;
+    CERT_CHAIN_POLICY_STATUS found; memset(&found, 0, sizeof found); found.cbSize = sizeof found;
+    BOOL answered = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &found);
+    CertFreeCertificateChain(chain);
+    if (!answered) return GIZLANG_TLS_VERIFY - UNTRUSTED;
+    switch ((HRESULT)found.dwError) {
+        case 0: return 0;
+        case CERT_E_EXPIRED: return GIZLANG_TLS_VERIFY - EXPIRED;
+        case CERT_E_UNTRUSTEDROOT: case CERT_E_CHAINING: return GIZLANG_TLS_VERIFY - judged->unanchored;
+        case CERT_E_CN_NO_MATCH: return GIZLANG_TLS_VERIFY - 62;
+        case CERT_E_WRONG_USAGE: return GIZLANG_TLS_VERIFY - 26;
+        default: return GIZLANG_TLS_VERIFY - UNTRUSTED;
+    }
+}
+/* The system's judgment (CryptoAPI's chain engine and its SSL policy) of the chain the server of client ENGINE sent,
+ * for its name unless the client is unchecked: 0, GIZLANG_TLS_VERIFY - reason, or the error that stopped the wait. */
+static int64_t native_judge(int32_t *status, Gizlang_Context *context, Engine *engine) {
+    Judged judged; memset(&judged, 0, sizeof judged);
+    judged.sent = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    uint8_t *der = malloc(MOST_PEER_CERTIFICATE_BYTES);
+    if (!judged.sent || !der) { if (judged.sent) CertCloseStore(judged.sent, 0); free(der); *status = GIZLANG_FAULT_MEMORY; return 0; }
+    const CERT_CONTEXT *last = NULL;
+    int ready = 1; int64_t count = 0;
+    for (int64_t index = 0; ready && index < MOST_PEER_CERTIFICATES; index++) {
+        int64_t size = gizlang_tls_peer(status, context, engine->id, index, (int64_t)(uintptr_t)der, MOST_PEER_CERTIFICATE_BYTES);
+        if (*status || size == 0) break;
+        const CERT_CONTEXT *at = NULL;
+        if (size > MOST_PEER_CERTIFICATE_BYTES
+            || !CertAddEncodedCertificateToStore(judged.sent, X509_ASN_ENCODING, der, (DWORD)size, CERT_STORE_ADD_ALWAYS, &at)) { ready = 0; break; }
+        if (last && last != judged.leaf) CertFreeCertificateContext(last);
+        if (!judged.leaf) judged.leaf = at;
+        last = at; count++;
+    }
+    free(der);
+    // What OpenSSL reports when no anchor is trusted: a self-signed certificate alone or at the chain's end, else a
+    // missing issuer of the leaf alone or of the chain's last certificate.
+    int self = last && CertCompareCertificateName(X509_ASN_ENCODING, &last->pCertInfo->Subject, &last->pCertInfo->Issuer);
+    judged.unanchored = self ? (count == 1 ? ALONE_SELF_SIGNED : SELF_SIGNED_IN_CHAIN) : (count == 1 ? NO_LEAF_ISSUER : NO_LOCAL_ISSUER);
+    judged.named = !engine->unchecked;
+    if (judged.named && !MultiByteToWideChar(CP_UTF8, 0, engine->host, -1, judged.host, 256)) ready = 0;
+    int64_t result = GIZLANG_TLS_VERIFY - UNTRUSTED;
+    if (ready && judged.leaf && !*status) result = gizlang_native_work(status, context, win32_evaluate, &judged);
+    if (last && last != judged.leaf) CertFreeCertificateContext(last);
+    if (judged.leaf) CertFreeCertificateContext(judged.leaf);
+    CertCloseStore(judged.sent, 0);
+    return *status ? 0 : result;
+}
+#endif
 /* Runs the handshake of ENGINE over HANDLE and installs the layer: 0 or a negative code. A lazy server's handshake runs
  * in its first read instead. A profile records the handshake as an operation (kind 15) named NAME (the client's host). */
 static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t handle, Engine *engine, int64_t lazy,
@@ -443,10 +506,10 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
         if (*status) break;
         progress = count < 0 ? count : count == 0 ? UV_ECONNRESET : engine_feed(status, context, engine, handle, chunk, count);
     }
-#ifdef __APPLE__
+#ifdef NATIVE_TRUST
     // The judgment comes before the layer: no plaintext of an untrusted server reaches the program.
     if (!*status && progress == ENGINE_OPEN && engine->native) {
-        int64_t judged = darwin_judge(status, context, engine);
+        int64_t judged = native_judge(status, context, engine);
         // A refused chain (GIZLANG_TLS_VERIFY - reason) is the verdict an unchecked client reads (Node's
         // authorizationError); a checked client's engine answers it with an alert (Engine.judged), sent before the
         // handshake ends, as the engine's own check does. Any other failure ends the handshake.
@@ -490,8 +553,8 @@ static int64_t engine_client(int32_t *status, Gizlang_Context *context, int64_t 
     if (!engine) return UV_ENOMEM;
     engine->unchecked = unchecked;
     int64_t judged = unchecked;
-#ifdef __APPLE__
-    // Without an authority or named roots, SecTrust judges the server once the handshake is done; the engine checks all
+#ifdef NATIVE_TRUST
+    // Without an authority or named roots, the system judges the server once the handshake is done; the engine checks all
     // but its chain.
     engine->native = authority_length == 0 && !roots_named; judged = unchecked || engine->native;
     if (host_length > 0) memcpy(engine->host, (const void *)(uintptr_t)host_address, (size_t)host_length);
