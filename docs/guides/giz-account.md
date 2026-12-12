@@ -71,6 +71,10 @@ giz drive move /notes/plan.md /reports/plan.md
 giz drive delete /reports/old.md
 ```
 
+- `giz drive ls PATH` lists 50 entries; `--limit N` (at most 100) and `--offset N` give the next ones.
+- `giz drive read` of a file that is not there exits 1.
+- Write a value that starts with `--` as `--content=VALUE`, for this and every option.
+
 ## Workspace tables
 
 ```sh
