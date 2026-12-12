@@ -1211,12 +1211,15 @@ void gizlang_system_read_ready(int32_t *status, Gizlang_Context *context, int64_
     else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) stream->error = -errno;
 #endif
 }
-/* The descriptor of a socket stream of this thread, -1 for any other handle. */
+/* The descriptor of a socket stream of this thread (a unix socket, a pipe or a TCP connection: an HTTP server asks for
+ * its client's, peerClosed), -1 for any other handle. */
 int64_t gizlang_system_descriptor(int32_t *status, Gizlang_Context *context, int64_t handle) {
     (void)status; int32_t quiet = 0; Stream *stream = find(&quiet, handle, 1u << TCP_STREAM);
     int fd = -1;
-    if (!stream || !stream->tcp || gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return -1;
-    return fd;
+    if (!stream || !stream->tcp) return -1;
+    if (!gizlang_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return fd;
+    if (!gizlang_services_tcp_descriptor(context->world_services, stream->tcp, &fd)) return fd;
+    return -1;
 }
 /* The process at the other end of unix-domain stream HANDLE as it connected (Linux SO_PEERCRED, macOS LOCAL_PEERCRED and
  * LOCAL_PEERPID): its uid << 32 | its pid, or a negative code. A server reads who asks from the kernel, not from what
