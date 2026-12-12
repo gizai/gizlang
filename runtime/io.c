@@ -1052,10 +1052,12 @@ int32_t gizlang_tcp_open(Gizlang_TCP *tcp,int fd,uint64_t world) {
 int32_t gizlang_tcp_descriptor(Gizlang_TCP *tcp,uint64_t world,int *fd) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!tcp->connected)return GIZLANG_IO_ARGUMENT;
-#ifdef _WIN32
-    (void)fd;return UV_ENOSYS;
-#else
     uv_os_fd_t descriptor;error=uv_fileno((uv_handle_t *)&tcp->handle,&descriptor);if(error)return error;
+#ifdef _WIN32
+    /* A TCP handle's SOCKET: gizlang_system_peer_closed reads it with winsock. */
+    if(tcp->unix_socket)return UV_ENOSYS;
+    *fd=(int)(intptr_t)descriptor;return 0;
+#else
     *fd=descriptor;return 0;
 #endif
 }

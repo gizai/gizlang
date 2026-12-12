@@ -1266,6 +1266,20 @@ int64_t gizlang_system_peer_closed(int32_t *status, Gizlang_Context *context, in
     char byte; ssize_t count = recv((int)fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
     if (count == 0) return 1;
     if (count < 0 && (errno == ECONNRESET || errno == EPIPE || errno == ENOTCONN)) return 1;
+#else
+    /* FD is the SOCKET of gizlang_tcp_descriptor. Winsock has no MSG_DONTWAIT: a select of no time says whether a
+     * recv would return now, so the peek never waits. Without it a server on Windows generated for a client that left
+     * until its token limit. */
+    if (fd < 0) return 0;
+    SOCKET socket = (SOCKET)fd; fd_set readable; FD_ZERO(&readable); FD_SET(socket, &readable);
+    struct timeval none = {0, 0};
+    if (select(0, &readable, NULL, NULL, &none) != 1) return 0;
+    char byte; int count = recv(socket, &byte, 1, MSG_PEEK);
+    if (count == 0) return 1;
+    if (count == SOCKET_ERROR) {
+        int error = WSAGetLastError();
+        if (error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTCONN || error == WSAESHUTDOWN) return 1;
+    }
 #endif
     return 0;
 }
