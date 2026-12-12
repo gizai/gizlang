@@ -20,6 +20,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_ACCESS_TOKEN` | Access token of the gizstack.com private preview, for the installer, giz upgrade and package reads; unset, it comes from ~/.config/gizstack/access-token. | upgrade |
 | `GIZ_NO_UPDATE_CHECK` | 1 turns off the update notice: once a day, in a terminal, giz reads the public release catalog (one GET, no identifier, no data about the machine) and says when a newer release is out. CI turns it off too. | upgrade |
 | `GIZ_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is ~/.giz. | upgrade |
+| `GIZ_TOOLCHAIN` | Read by @gizai/cli: the gizlang program that its giz runs in the place of the installed toolchain. giz uninstall refuses while it is set. | uninstall |
 | `GIZ_TARGET` | Override the target triple (for example x86_64-unknown-linux-gnu or aarch64-apple-darwin) used when resolving or publishing binary package artifacts. | get, component, publish |
 | `GIZ_VERSION` | The toolchain version that runs this command. It takes precedence over gizlang.version of package.json. |  |
 | `GIZLANG_AUTO_INSTALL` | Set to 1 to allow the launcher to download and install a toolchain version pinned by a project's package.json without an interactive prompt. |  |
