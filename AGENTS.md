@@ -75,7 +75,7 @@ bin/gizlang fmt FILE.giz           # lay out FILE; --check lists and changes not
 bin/gizlang profile run -- CMD     # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
 bin/gizlang debug FILE.giz ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
 bin/gizlang structure              # package imports, concepts and test data against structure/ (0 violations)
-bin/giz auth login                 # giz.ai's commands (tools/cli/npm, Node.js); bin/giz hands the rest to bin/gizlang
+bin/giz auth login                 # bin/gizlang under the name giz; giz.ai's commands are tools/cli/gizai.giz
 ```
 
 - Work in the one main checkout. Make no copy of the tree: no clone, export or temporary folder of it, on this host or

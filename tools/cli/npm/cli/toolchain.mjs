@@ -3,24 +3,19 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-// The Gizlang toolchain (giz: serve, llm, init, run, build, test, deploy, …) is a native program per OS. This
-// package carries none of it: the first command that needs it installs it by gizstack.com's own install script for
+// The Gizlang toolchain (giz: serve, llm, init, run, build, test, deploy, auth, chat, drive, mcp, …) is a native program
+// per OS. This package carries none of it: the first command installs it by gizstack.com's own install script for
 // this OS after verifying its checksum (and Ed25519 signature when trusted keys are configured). Later runs execute
 // the installed program at once.
-// GIZ_TOOLCHAIN names another gizlang program instead: a checkout's bin/giz sets it to its bin/gizlang. Inside a
-// Gizlang checkout, giz runs that checkout's toolchain too, and installs nothing.
+// GIZ_TOOLCHAIN names another gizlang program instead. Inside a Gizlang checkout, giz runs that checkout's toolchain,
+// bin/gizlang, and installs nothing.
 const SITE = 'https://gizstack.com'
 export const INSTALL_SENTINEL = '.giz-install'
-// The toolchain's public commands by help group, written from its command table (tools/cli/commands.giz) by
-// tools/cli/npm/commands.giz. Only these, or a program file, install it: an agent that asks for help on a command that
-// does not exist must get an error, not a 200 MB download. Once the toolchain is there, every command giz.ai does not
-// know goes to it, and it owns the error.
-export const GROUPS = JSON.parse(readFileSync(new URL('./gizlang-commands.json', import.meta.url), 'utf8')).groups
-const COMMANDS = new Set(GROUPS.flatMap((group) => group.commands.map((command) => command.name)))
 const windows = process.platform === 'win32'
 
 export function toolchainRoot(env = process.env) {
@@ -37,36 +32,10 @@ export function checkoutToolchain(from = process.cwd()) {
   }
 }
 
-/** The file of PROGRAM (gizlang): GIZ_TOOLCHAIN when it is set, else the toolchain of the
- * checkout around the current folder (checkoutToolchain), else the installed one in ~/.giz/bin. */
-function programFile(program, env = process.env) {
-  if (program === 'gizlang' && env.GIZ_TOOLCHAIN) return env.GIZ_TOOLCHAIN
-  const checkout = program === 'gizlang' ? checkoutToolchain() : undefined
-  if (checkout) return checkout
-  return installedProgram(program, env)
-}
-
-/** The file of PROGRAM in the installed toolchain. */
-export function installedProgram(program, env = process.env) {
-  const ext = windows ? '.exe' : ''
-  const binDir = path.join(toolchainRoot(env), 'bin')
-  // The installed toolchain's launcher is bin/giz; the npm program calls the toolchain `gizlang`.
-  return path.join(binDir, (program === 'gizlang' ? 'giz' : program) + ext)
-}
-
-/** Whether `giz COMMAND` is the toolchain's: one of its commands, a program file, or anything once it is there. */
-export function toolchainCommand(command) {
-  return COMMANDS.has(command) || /\.(giz|gizgraph)$|(^|[\\/])(giz|package)\.json$/.test(command) || existsSync(programFile('gizlang'))
-}
-
-/** The toolchain's identity (`gizlang version`), what it said when that failed, or undefined when it is not there.
- * It never installs it. */
-export function toolchainVersion() {
-  const file = programFile('gizlang')
-  if (!existsSync(file)) return undefined
-  const ran = spawnSync(file, ['version'], { encoding: 'utf8' })
-  if (ran.status === 0) return ran.stdout.trim()
-  return `${file} fails: ${(ran.stderr || ran.error?.message || `exit ${ran.status}`).trim()}`
+/** The toolchain's program: GIZ_TOOLCHAIN when it is set, else the toolchain of the checkout around the current folder
+ * (checkoutToolchain), else the installed launcher, ~/.giz/bin/giz. */
+function programFile(env = process.env) {
+  return env.GIZ_TOOLCHAIN || checkoutToolchain() || path.join(toolchainRoot(env), 'bin', windows ? 'giz.exe' : 'giz')
 }
 
 function ed25519KeyFromRaw(hexKey) {
@@ -144,27 +113,28 @@ async function install(root) {
   return ok
 }
 
-/** Runs PROGRAM of the toolchain with ARGS, installing the toolchain first when it is missing.
- * GIZ_COMMAND=giz: the toolchain's help and messages name `giz`, the command the person typed. */
-export async function runToolchain(program, args) {
-  let file = programFile(program)
+/** Runs the toolchain with ARGS, after installing it when it is missing. It names itself `giz` in its help and messages
+ * (GIZ_COMMAND), and GIZ_SKILLS names the skills of this package, which `giz skill install` gives to the AI agents. */
+export async function run(args) {
+  const removal = 'To remove @gizai/cli itself, run: npm uninstall -g @gizai/cli'
+  let file = programFile()
   if (!existsSync(file)) {
-    if (process.env.GIZ_TOOLCHAIN || !await install(toolchainRoot())) {
-      process.stderr.write(`The Gizlang toolchain is not installed, so giz ${args[0] || program} cannot run here. Supported platforms: ${SITE}/download\n`)
-      process.exitCode = 1
+    // Nothing to remove is no reason to install.
+    if (args[0] === 'uninstall') {
+      console.log(`The Gizlang toolchain is not installed (${toolchainRoot()}).\n${removal}`)
       return
     }
-    file = programFile(program)
-    if (!existsSync(file)) {
-      process.stderr.write(`The Gizlang toolchain is not installed, so giz ${args[0] || program} cannot run here. Supported platforms: ${SITE}/download\n`)
+    if (process.env.GIZ_TOOLCHAIN || !await install(toolchainRoot()) || !existsSync(file = programFile())) {
+      process.stderr.write(`The Gizlang toolchain is not installed, so giz ${args[0] || ''} cannot run here. Supported platforms: ${SITE}/download\n`)
       process.exitCode = 1
       return
     }
   }
-  const env = program === 'gizlang' ? { ...process.env, GIZ_COMMAND: 'giz' } : process.env
+  const env = { ...process.env, GIZ_COMMAND: 'giz', GIZ_SKILLS: fileURLToPath(new URL('../skills', import.meta.url)) }
   const ran = spawnSync(file, args, { stdio: 'inherit', env })
   if (ran.error) throw new Error(`cannot run ${file}: ${ran.error.message}`)
   if (ran.signal) process.kill(process.pid, ran.signal)
   process.exitCode = ran.status ?? 1
+  // The toolchain removed its own folder; this package is npm's to remove.
+  if (args[0] === 'uninstall' && ran.status === 0 && !existsSync(file)) console.log(removal)
 }
-

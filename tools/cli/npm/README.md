@@ -33,7 +33,7 @@ giz --version
 
 > **How `@gizai/cli` works:** On the first local toolchain or inference command, `giz` downloads the Ed25519 + SHA-256 verified native binary for your OS into `~/.giz` (`GIZ_INSTALL`), showing its size first. No telemetry is collected: the one background task is a version check a day, an anonymous read of the public release lists (`GIZ_NO_UPDATE_CHECK=1` turns it off).
 
-Update later with `giz upgrade`: it updates `@gizai/cli` with the package manager that installed it, then the toolchain.
+Update later with `giz upgrade`: it installs the newest toolchain. The npm package only installs and starts the toolchain, so it changes rarely (`npm update -g @gizai/cli`).
 
 ## Local LLM inference (100% offline, no account)
 
@@ -98,7 +98,7 @@ Full cloud account & MCP guide: [Use your Giz account from the command line](htt
 | --- | --- |
 | `GIZ_TOKEN` | Use this API key or token instead of the stored login |
 | `GIZ_CONFIG` | Path of the credentials file |
-| `GIZ_NO_UPDATE_CHECK=1` | Turn off the update notice (or set `updates.mode` to `off` in `credentials.json`) |
+| `GIZ_NO_UPDATE_CHECK=1` | Turn off the update notice |
 
 The update check is cached for up to 24 hours and prints only in interactive terminals.
 
@@ -114,6 +114,10 @@ Version 2.0 removes `giz capability` with no alias. Skills, MCP servers and Agen
 | `giz capability update\|remove ID` | `giz plugin update\|remove NAME` |
 
 New in 2.0: `plugin inspect`, `install --path`, `enable`, `disable`, `publish` and `unpublish`. A Giz server that supports plugins reports 2.0.0 as its minimum CLI, so 1.x prints an update warning there.
+
+## Version 3
+
+Version 3 holds no command of its own: the installed toolchain runs every command, giz.ai's (`auth`, `chat`, `drive`, `mcp`, …) included, so `~/.giz/bin/giz` and the npm `giz` are one program. The first command installs the toolchain. `giz upgrade` updates the toolchain only.
 
 ## Command reference
 

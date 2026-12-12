@@ -15,9 +15,9 @@ npm install -g @gizai/cli
 giz version
 ```
 
-The npm package is the `giz` command line of giz.ai and GizStack. It holds no toolchain.
+The npm package installs and starts the toolchain. It holds no command of its own.
 
-- The first Gizlang command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`.
+- The first command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`.
   The installer shows its download and installed sizes. It checks the SHA-256 and release signature (Ed25519) first.
 - The first build downloads the native compiler inputs and libraries once. The first Python program downloads its
   standard library. Each download shows its size before it starts.

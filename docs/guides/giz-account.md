@@ -3,9 +3,9 @@ description: Sign in to your Giz account, then use its models, media jobs, Drive
 ---
 # Use your Giz account from the command line
 
-The `giz` command of the npm package `@gizai/cli` (the command line of giz.ai and GizStack, on every system with
-Node.js 20.12 or later; its source is `tools/cli/npm`) also works with your Giz account: AI models, media jobs, Drive,
-workspace tables, Computers, Apps, plugins and Agents. The installed toolchain's `~/.giz/bin/giz` has the same commands.
+The `giz` command also works with your Giz account: AI models, media jobs, Drive, workspace tables, Computers, Apps,
+plugins and Agents. These commands are the toolchain's own (`tools/cli/gizai.giz`): the installed `~/.giz/bin/giz` and
+the `giz` of the npm package `@gizai/cli`, which starts it, are one program.
 
 - `--json` writes the result, or the error, as JSON. Use it in scripts and agents.
 - `--org ORGANIZATION` (or `GIZ_ORGANIZATION`) picks the organization to work in.
@@ -158,8 +158,7 @@ giz engine run claude "Add input validation to the signup form" --dir .
 
 ## Update
 
-`giz upgrade` updates what is installed: an npm installation with the package manager that installed it, and the
-toolchain ([install guide](../quickstart.md#keep-the-toolchain-current)).
+`giz upgrade` installs the newest toolchain ([install guide](../quickstart.md#keep-the-toolchain-current)).
 
 ## Next steps
 
