@@ -279,6 +279,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `GIZ_INSTALLER` | Set by the install script: the path of the signed installer, which giz upgrade runs. | upgrade |
 | `GIZ_COMMAND` | Set by @gizai/cli when its giz runs the toolchain: the command that help and messages name. Unset: gizlang. |  |
+| `GIZ_SKILLS` | Set by @gizai/cli when its giz runs the toolchain: the folder of the Giz skills that giz skill install copies. | skill, install |
 | `GIZLANG_ENV` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 
 <!-- /structure:settings -->

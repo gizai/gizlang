@@ -15,10 +15,10 @@ The person types one command, `giz`. Three programs answer it:
 | Where | Program | Has |
 | --- | --- | --- |
 | `~/.giz/bin/giz` (the install script) | the native launcher of the installed toolchain; no Node.js | every command, giz.ai's (`auth`, `chat`, `generate`, …) included |
-| `giz` of npm | `@gizai/cli` (`tools/cli/npm`, Node.js) | installs `~/.giz` on the first Gizlang command and hands each command to `~/.giz/bin/giz` |
-| `bin/gizlang` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.giz` | every command; `bin/giz` is the npm program with `GIZ_TOOLCHAIN` set to it |
+| `giz` of npm | `@gizai/cli` (`tools/cli/npm`, Node.js) | no command of its own: installs `~/.giz` on the first command and hands each command to `~/.giz/bin/giz` |
+| `bin/gizlang` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.giz` | every command; `bin/giz` runs it under the name `giz` |
 
-The help and the messages name the command the person typed: the launcher and the npm program pass `GIZ_COMMAND=giz`,
+The help and the messages name the command the person typed: the launcher and the npm package pass `GIZ_COMMAND=giz`,
 and `bin/gizlang` of a checkout names itself. Scripts, services and build hosts run `~/.giz/bin/giz` or `bin/gizlang`
 themselves: they need no Node.js.
 
@@ -152,8 +152,8 @@ shares:
 
 A developer gets a release in one of two ways:
 
-- `npm install -g @gizai/cli` installs the giz.ai command line (`tools/cli/npm`, Node.js). It holds no compiler. Its
-  first Gizlang command runs the install script of gizstack.com, which installs the signed toolchain into `~/.giz`.
+- `npm install -g @gizai/cli` installs a starter (`tools/cli/npm`, Node.js). It holds no compiler and no command. Its
+  first command runs the install script of gizstack.com, which installs the signed toolchain into `~/.giz`.
 - The [install channels](https://github.com/gizai/gizlang/blob/main/tools/distribution/channels/README.md) (the
   install script, Homebrew, OCI images, a GitHub Action) run the same installer.
 

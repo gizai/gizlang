@@ -10,7 +10,7 @@ the `https://gizstack.com/packages` registry API, and supply-chain verification.
 ## One binary, modular components, zero duplication
 
 A Gizlang installation puts one executable on your `PATH`: `giz` (`~/.giz/bin/giz`). The `@gizai/cli` npm package
-also installs a `giz`, which hands each toolchain command to `~/.giz/bin/giz`.
+also installs a `giz`, which hands each command to `~/.giz/bin/giz`.
 
 - **Ultra-thin zero-glibc host (`bin/giz`, `@giz/core`)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
 - **Developer CLI plugin (`libgiz_tool_dev.so`, inside `@giz/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@giz/compiler` is installed.
