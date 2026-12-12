@@ -120,8 +120,11 @@ test('explicit update uses the detected package manager and leaves source builds
   assert.equal(result.updated, true)
   assert.equal(invocation[0], 'npm')
   assert.deepEqual(invocation[1], ['install', '-g', '@gizai/cli'])
-  const managed = await explicitUpdate({ version: '1.0.0', source: { type: 'pnpm', command: 'pnpm add -g @gizai/cli' }, fetcher: async () => response('2.0.0'), run: () => { throw new Error('manager-owned installs are never self-modified') } })
-  assert.match(managed.message, /pnpm add -g @gizai\/cli/)
+  let managedRun
+  const managed = await explicitUpdate({ version: '1.0.0', source: { type: 'pnpm', executable: 'pnpm', args: ['add', '-g', '@gizai/cli'], command: 'pnpm add -g @gizai/cli' }, fetcher: async () => response('2.0.0'), run: (...args) => { managedRun = args; return { status: 0 } } })
+  // pnpm, yarn and bun installs are updated by their own manager, as npm ones are.
+  assert.equal(managed.updated, true)
+  assert.deepEqual(managedRun.slice(0, 2), ['pnpm', ['add', '-g', '@gizai/cli']])
   await assert.rejects(explicitUpdate({ version: '1.0.0', source: { type: 'source' }, fetcher: async () => response('2.0.0'), run: () => ({ status: 0 }) }), /source checkout/)
   const current = await explicitUpdate({ version: '2.0.0', source: { type: 'npm' }, fetcher: async () => response('2.0.0'), run: () => { throw new Error('must not run') } })
   assert.equal(current.updated, false)

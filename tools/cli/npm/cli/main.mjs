@@ -1278,15 +1278,18 @@ async function main() {
   }
   // One upgrade for all that npm installed: this package with the manager that owns it, then the toolchain's own
   // `upgrade`. `giz update` was this package's alone, beside the toolchain's `giz upgrade`.
-  if (first === 'upgrade' && options.help !== true) {
+  // With a flag (--check, --version X) it is the toolchain's alone. It fails when either part fails.
+  if (first === 'upgrade' && positionals.length === 1 && Object.keys(options).length === 0) {
     const source = installSource()
+    let failed = false
     if (source.type !== 'source') {
       try { console.log((await explicitUpdate({ version: CLI_VERSION, source })).message) } catch (error) {
         console.error(`giz: ${error.message}`)
-        process.exitCode = 1
+        failed = true
       }
     }
     if (existsSync(installedProgram('gizlang'))) await runToolchain('gizlang', process.argv.slice(2))
+    if (failed) process.exitCode = 1
     return
   }
   const asked = first === 'help' ? second : first
