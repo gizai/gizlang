@@ -16,6 +16,8 @@ export const {
 } = stub("not on node");
 /** The resident set of the process, as the native runtime reads it. */
 export function gizlang_memory_resident_bytes() { return process.memoryUsage.rss(); }
+/** Reclaim is a no-op on Node, where V8 manages host heap release. */
+export function gizlang_memory_reclaim() { return 0; }
 /** A value is its object here, not words (gizlang/memory flat). */
 export function gizlang_memory_flat() { return 0; }
 /** The object of JSON text TEXT as the flat form that the runtime's _unflatten gives back (runtime.js flatForm). */
