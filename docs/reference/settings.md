@@ -96,7 +96,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_RELAY_URL` | Relay server URL for `giz remote` outbound tunnel sessions. | remote, program |
 | `GIZ_RELAY_NODE` | Node identifier advertised by `giz remote` when connecting to a relay (default: host name). | remote, program |
 | `GIZ_RELAY_TOKEN` | Bearer token authenticating a `giz remote` node to its relay server. | remote, program |
-| `GIZ_REMOTE_PIN` | Optional PIN protecting remote access to a running GizDesk instance. | desk, program |
+| `GIZ_REMOTE_PIN` | Optional PIN protecting remote access to a running GizStack workspace instance. | desk, program |
 | `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |

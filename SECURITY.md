@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Report security vulnerabilities in Gizlang, GizApp, GizDB, GizFS, GizAI, GizDesk, the installer, or `gizstack.com` privately via [GitHub Security Advisories](https://github.com/gizai/gizlang/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
+Report security vulnerabilities in Gizlang, GizApp, GizDB, GizFS, GizAI, GizStack, the installer, or `gizstack.com` privately via [GitHub Security Advisories](https://github.com/gizai/gizlang/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
 
 Please include:
 
@@ -32,5 +32,5 @@ process, and each part has one description:
 - [Confinement](docs/internals/system.md#confinement): a process that runs untrusted content (a browser's renderer, an
   agent's command), kept to some files and, if asked, off the network, on Linux, macOS and Windows.
 - [Resource limits](docs/internals/system.md#resource-limits): a child's memory, CPU and processes in a cgroup v2.
-- Agent isolation: what keeps a GizDesk agent to the folders that a person gave
+- Agent isolation: what keeps a GizStack agent to the folders that a person gave
   it, and what does not.

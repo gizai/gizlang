@@ -78,7 +78,7 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Move an existing application to GizStack | [Migrate](https://gizstack.com/docs/platform/migrate) |
 | Use Giz cloud services and Inference plugins | [GizStack docs](https://gizstack.com/docs) |
 | Run a complete example | [Labs](docs/labs/) |
-| Run language models, or use GizStack products | [GizInfer](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |
+| Run language models, or use GizStack products | [GizStack Inference](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and

@@ -606,7 +606,7 @@ a measurement asks for it.
 - A generation that cannot start shows its reason over the page. A failed compile leaves the previous generation serving and shows its diagnostics (`Live.buildError()`). Each live host owns its diagnostic file. Tests: `tests/app/hot` and `tests/app/generation`.
 - `Web.doctor` lists the gaps of the setup (the shell, the asset graph, the disclosure audit, heavy files) as the `Problem`s that the graph reports.
 - Development and production differ in optimization and observability. They do not differ in routing, schema or security meaning.
-- `bench/compiler/live/run.giz` measures a generated program and `bench/compiler/live/desk.giz` the save-to-DOM time of GizDesk in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
+- `bench/compiler/live/run.giz` measures a generated program and `bench/compiler/live/desk.giz` the save-to-DOM time of the GizStack workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
 - The live worker removes CLI startup from warm edits. A worker build error keeps the worker and keeps the previous page with its diagnostics; only worker death causes a restart.
 - A direct Desk browser measurement (`desk/main.giz`, `/ml`, headless Chromium, warm resident worker) took 6,006 ms, 5,309 ms and 5,305 ms for three GHTML edits. The initial generation took 10,298 ms. Each edit kept the document, draft, focus, selection and CSS state. This is the current complete-object link cost, not a browser polling delay.
 

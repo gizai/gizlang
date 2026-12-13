@@ -4,7 +4,7 @@ description: Published measurements of the Gizlang toolchain, GizApp and the lan
 # Benchmarks
 
 This page holds the published measurements of the Gizlang toolchain, GizApp and the language against the tools they
-replace, and the steps to reproduce each one. The measurements of the GizStack components (GizDB, GizInfer, agents) are
+replace, and the steps to reproduce each one. The measurements of the GizStack components (GizDB, inference, agents) are
 on [gizstack.com](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 

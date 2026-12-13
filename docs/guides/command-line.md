@@ -50,7 +50,7 @@ Commands:
 `giz init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
 `main.test.giz`) and writes a `giz.json` manifest naming the package, entry file, and toolchain version.
 `--template todo` copies the live todo app (`examples/apps/todo`), `visits` an API over SQL
-(`examples/app/service`), and `desk` the GizDesk application. TypeScript (`app.ts`) templates keep `package.json`
+(`examples/app/service`), and `desk` the GizStack workspace application. TypeScript (`app.ts`) templates keep `package.json`
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
 ```sh

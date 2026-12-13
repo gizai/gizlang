@@ -42,7 +42,7 @@ If you find a soundness hole, a miscompile or a flawed benchmark, open an issue 
   budgets and sub-second `giz live` reload.
 
 Gizlang grows together with four demanding systems whose bottlenecks shape the compiler, the memory model and the
-kernel IR: `GizInfer` (giz.ai's inference fleet), `GizDB` (its analytics warehouse), `GizApp` and `GizGame` (the
+kernel IR: `GizStack` (giz.ai's inference fleet), `GizDB` (its analytics warehouse), `GizApp` and `GizGame` (the
 web and game stacks behind gizstack.com and giz.ai/ai-game), and the experimental `GizOS`, an x86-64 kernel testbed
 that is not open source yet ([Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)).
 
