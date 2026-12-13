@@ -132,6 +132,7 @@ add_line() { # FILE LINE: append LINE once
 	if printf '\n%s\n' "$2" >>"$1"; then
 		short_p=$(shorten_home "$1")
 		changed="${changed:+$changed }$short_p"
+		if [ -z "${first_changed:-}" ]; then first_changed="$1"; fi
 	fi
 }
 
@@ -149,6 +150,7 @@ ENV
 	line=". \"$root/env\""
 	zshrc="${ZDOTDIR:-$HOME}/.zshrc"
 	os_now=$(uname -s 2>/dev/null || echo "")
+	first_changed=""
 	for rc_file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" "$zshrc"; do
 		case "$rc_file" in
 			"$HOME/.profile" | "$HOME/.bashrc") [ "$os_now" != "Darwin" ] || [ -f "$rc_file" ] || continue ;;
@@ -163,11 +165,17 @@ ENV
 		fishrc="$HOME/.config/fish/conf.d/$command.fish"
 		add_line "$fishrc" "$fishline"
 	fi
-	# The profile this shell reads, for the line that tells the person what to source now.
+	# Pick the source hint from the actually edited files (matching the active shell when that file was edited).
 	case "${SHELL:-}" in
 		*/zsh) rc=$zshrc ;;
-		*/fish) rc=${fishrc:-$HOME/.bashrc} ;;
-		*) rc="$HOME/.bashrc" ;;
+		*/fish) rc=${fishrc:-$HOME/.profile} ;;
+		*/bash) rc="$HOME/.bashrc" ;;
+		*) rc="$HOME/.profile" ;;
+	esac
+	short_rc=$(shorten_home "$rc")
+	case " $changed " in
+		*" $short_rc "*) ;;
+		*) [ -n "$first_changed" ] && rc="$first_changed" ;;
 	esac
 }
 
