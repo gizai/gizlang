@@ -617,8 +617,7 @@ GIZLANG_BUILD=/absolute/private/build bin/gizlang tools/distribution/build.giz /
     "product": "toolchain",
     "origin": "https://gizstack.com/",
     "signedMetadataSha256": "<exact SHA-256 of signed-envelope bytes>",
-    "trusted": [{ "id": "<reviewed release key id>", "publicKey": "<64 lowercase hex characters>" }],
-    "httpsAuthority": "/absolute/reviewed/public-ca.pem"
+    "trusted": [{ "id": "<reviewed release key id>", "publicKey": "<64 lowercase hex characters>" }]
   }
 }
 ```
@@ -650,13 +649,10 @@ A successful installer output is machine JSON with `operation:"installer"`,
 exact signed envelope through `Installer.admitted`. It compares the canonical `Release.metadata`
 identity with the constructed candidate.
 
-- `Binding.httpsAuthority` contains the reviewed public PEM CA bytes. They are embedded with
-  the public release keys and the immutable envelope digest.
-- `Installer.httpsAuthoritySha256` identifies those exact bytes. `Release.trustedKeysSha256`
-  identifies the canonical public key set.
-- Arguments at run time cannot change either trust source.
-- Metadata and every payload request use the same explicit HTTPS trust, independently of the
-  certificate stores of the host.
+- The binding embeds the public release keys and the immutable envelope digest. `Release.trustedKeysSha256`
+  identifies the canonical public key set. Arguments at run time cannot change them.
+- Metadata and payload requests use the HTTPS trust of the system (`SSL_CERT_FILE`, `SSL_CERT_DIR`, a company
+  proxy). The envelope digest and the release signature decide what installs, not the connection.
 
 ### Installer link
 
@@ -682,7 +678,7 @@ publisher and the installer of one revision share it, so the signed release name
   `DIGEST.core.tar.zst` and `DIGEST.PART.tar.zst` (`Release.partArchive`). DIGEST is the SHA-256 of the signed
   envelope. Installers before parts download the whole archive.
 - The install writes `source.json` in the version folder: the signed envelope, its trusted keys and the HTTPS
-  origin and authority of the install.
+  origin of the install.
 - `Install.ensurePart` authenticates that envelope again. It fetches the part's archive over HTTPS only and
   accepts exactly the part's signed files (no other entry, no link, a bounded size). It publishes them as
   `versions/ID@PART` without replacement. The executable bit comes from the signed list.
@@ -699,7 +695,7 @@ publisher and the installer of one revision share it, so the signed release name
 ### Specifications
 
 - `tests/tools/distribution/build.test.giz` specifies strict inputs, consistency of mapping
-  and pins, explicit installer authority, key and path fields, private root separation, and
+  and pins, explicit installer key and path fields, private root separation, and
   refusal in an installed environment.
 - `tests/runtime/system/publication/run.giz` specifies atomic file conflicts, cleanup after a
   failed stream, unchanged ordinary replacement, and tree publication.
