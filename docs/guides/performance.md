@@ -121,7 +121,7 @@ What a run records:
 - **Spans.** Code names its requests and steps with `gizlang/profile` (below). An HTTP server makes a span of each
   request and joins the caller's span from its `traceparent`; an HTTP client sends its running span. Database engines
   and compute workloads can emit spans around statements, queries, or execution steps.
-- **Phases.** A worker (`gizlang/worker`) marks each stage a job reports as a phase, and `idle` at its end. `phases S`
+- **Phases.** A worker marks each stage a job reports as a phase, and `idle` at its end. `phases S`
   gives each stage's time, and `--phase NAME` restricts every view, the GPU's too.
 - **Processes.** Each process writes its own file with a random instance id; a child names the span that started it,
   so the processes of a run form one graph. Two workers of one program never mix.

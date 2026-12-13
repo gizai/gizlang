@@ -47,8 +47,9 @@ Every GPU process on the fleet is a Gizlang server (`giz ai` for media, `gizlang
 model); none runs Python. A new build goes live by closing intake (`POST /v1/intake/close`), letting running
 requests finish, swapping the binary, and passing a health and golden-output check.
 
-  draft model to 16 concurrent requests of up to 262,144 tokens each. The shared 4-bit KV pool holds about 800K
-  token positions (many pages of 16) on the card, and conversations that leave it wait in an 80 GB store on local disk.
+- **Language model (one RTX 5090, 16 cores, 41.9 GB RAM limit).** Serves 16 concurrent long-context requests
+  (up to 262,144 tokens each) with zero Python runtime dependencies; measured throughput and fidelity numbers are
+  published on [GizBench](https://bench.gizstack.com).
 - **Video and 3D (RTX 4090, 4080 / 4080 SUPER, 3090 / 3090 Ti).** MiniMax H3 Turbo (~3,800 videos a day) and LTX-2.5
   Distilled (~1,700 a day), plus Pixal3D and ARDY 3D characters.
 - **Images (RTX 4080 SUPER and 4070 Ti SUPER).** H3-Image (~4,100 a day), FLUX.3 [klein], Krea 2, Z-Image Turbo and

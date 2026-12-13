@@ -12,9 +12,6 @@
 
 </div>
 
-> not open source ([GizInfer Free License](https://gizstack.com/license#gizinfer)). The command for each card is at
-> [gizstack.com/inference](https://gizstack.com/inference).
-
 Gizlang (*giz* as in *gizmo*) compiles `.giz` programs through LLVM to native code. You write TypeScript-style types and functions; you get
 a static binary with no garbage collector for ordinary data, a web server that updates open pages live, typed SQL, and
 GPU kernels for NVIDIA, AMD and Apple from the same source.
@@ -79,6 +76,7 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Move an existing application to GizStack | [Migrate](https://gizstack.com/docs/platform/migrate) |
+| Use Giz cloud services and Inference plugins | [GizStack docs](https://gizstack.com/docs) |
 | Run a complete example | [Labs](docs/labs/) |
 | Run language models, or use GizStack products | [GizInfer](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |
 
@@ -99,8 +97,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | GizHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libgizpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libgiznapi`) coroutine bridges |
 
-GizStack also distributes optional prebuilt plugins that are free to use but not open source, such as the model
-server `@giz/llm` behind `giz serve` ([gizstack.com/packages](https://gizstack.com/packages)). Nothing in this
+GizStack also distributes optional prebuilt plugins that are free to use but not open source, distributed from [gizstack.com/packages](https://gizstack.com/packages). Nothing in this
 repository depends on them.
 
 ## Build from source

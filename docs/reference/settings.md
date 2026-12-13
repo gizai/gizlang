@@ -97,7 +97,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_RELAY_NODE` | Node identifier advertised by `giz remote` when connecting to a relay (default: host name). | remote, program |
 | `GIZ_RELAY_TOKEN` | Bearer token authenticating a `giz remote` node to its relay server. | remote, program |
 | `GIZ_REMOTE_PIN` | Optional PIN protecting remote access to a running GizDesk instance. | desk, program |
-| `GIZLANG_MODELS` | Folder of model files (gizlang/hub); unset, it is models in the user's data folder ($XDG_DATA_HOME/gizlang or ~/.local/share/gizlang). Model files are data, so the cache's prune and size budget never count them. | run |
 | `GIZLANG_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `GIZLANG_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `GIZLANG_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
@@ -162,32 +161,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_STORAGE_TLS_KEY` | The PEM private key of a node, used with GIZ_STORAGE_TLS_CHAIN. Unset: no TLS. | storage |
 | `GIZ_STORAGE_VOTERS` | The IDs of the nodes that vote, comma separated. Unset: a joining node votes with the other nodes it was given. | storage |
 
-## Models
-
-| Variable | Effect | Read by |
-| --- | --- | --- |
-| `GIZLANG_AI_GB` | Size in GiB that the files the models keep in the cache (staged weights, KV pages, text answers, compiled GPU code) may hold together, past which the least valuable go; by default 64. | ai |
-| `GIZDB_MODELS` | Folder of the models for SQL ML functions; none turns models off, and unset or empty uses the huggingface folder in the cache. | program |
-| `GIZDB_MODELS_ALLOW` | Comma list of model repositories (owner/name or owner/) that the server may download; unset, any model may be downloaded. | program |
-| `GIZDB_MODELS_LIMIT` | Largest size in bytes of one model file that the server may download; unset, it is 4 GiB, and 0 means any size. | program |
-| `GIZ_AI_API_KEY` | API key that giz ai serve asks each request for, unless --api-key is given, and that a worker gives its shared text encoder (--encoder); unset, requests need no key. | ai |
-| `GIZ_AI_MIND` | The chat model a game's minds think with on this computer, before the realm's own, as Agent.chat names it: gizai:NAME, gizstack:NAME, or NAME@URL of an OpenAI-compatible server such as giz ai serve (URL ends in /v1). Unset: the realm's, else AI_URL's model when AI_URL is set, else the game library's default. | program |
-| `GIZ_AI_VOICE` | The voice model a game's minds speak with on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else none: the minds speak in text. | program |
-| `GIZ_AI_FACE` | The model that gives a game's voices the face that says each piece on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's default (none). | program |
-| `GIZ_AI_EARS` | The model that hears what a player of a game says aloud on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's default. | program |
-| `GIZ_AI_PICTURE` | The model that draws a game director's new things on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's default. | program |
-| `GIZ_AI_CUT` | The model that cuts a game director's new thing out of its picture on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's default. | program |
-| `GIZ_AI_OBJECT` | The model that makes a game director's new things in 3D on this computer, before the realm's own, as Agent.make names it: giz.ai's NAME, or NAME@URL straight on a worker. Unset: the realm's, else the game library's default. | program |
-| `GIZ_AI_MODEL` | The chat model that giz ai chat, giz ai serve and Giz Desk run when no model is named. Unset: the catalog's default for this computer's GPU memory, which giz ai models shows. | ai |
-| `AI_EFFORT` | The reasoning effort of giz ai chat and of an agent when none is given: low, medium, high or xhigh. Unset: no thinking in giz ai chat without --think, and the model's own in an agent. | ai |
-| `AI_URL` | The base URL of the model API that an agent and giz ai chat call when a model names no server. Unset: https://openrouter.ai/api/v1, which needs AI_API_KEY. | ai |
-| `AI_API_KEY` | The key this computer gives a model server: the API of AI_URL, a NAME@URL server, or an inference worker. Unset: no key, which a local server may accept. | ai |
-| `AI_MODEL` | The model that the API of AI_URL runs when a call names none. | ai |
-| `AI_API` | The wire of the API of AI_URL: chat, responses, anthropic or gemini. Unset, or another word: chat. | ai |
-| `GIZ_WORKER_AUTHORIZATION` | The key an AI worker requires in the Authorization header of each /v1/ request; gate sends the same key. Unset: no check. | ai |
-| `GIZ_WORKER_RELEASE_AFTER` | The seconds with no job after which an AI worker gives its device memory back; the next job loads the model again. Unset: it keeps the memory until POST /v1/models/unload. | ai |
-| `GIZ_WORKER_SLOT_ONLY` | Set to 1 to restrict an AI worker to one active job slot at a time and reject extra concurrent requests. | ai |
-
 ## Giz and GizStack accounts
 
 | Variable | Effect | Read by |
@@ -208,7 +181,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `GIZ_HOME` | Root directory of the modular Gizlang installation and global CAS store (default: ~/.giz). | component, get, publish |
 | `GIZ_STORE` | Global content-addressed package store directory (default: $GIZ_HOME/store). | component, get |
-| `GIZ_PROFILE` | Default component install profile: minimal, ai, dev, full (default: minimal). | component |
+| `GIZ_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
 | `GIZ_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `GIZ_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
 | `GIZLANG_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `giz publish` to sign packages. | publish |

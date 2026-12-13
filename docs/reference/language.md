@@ -1412,6 +1412,13 @@ sorting stay free, and no password is set. `workbook(sheets)` gives the `.xlsx` 
 strings read as their text, a number as its decimal text, a cell with a date format as `YYYY-MM-DD` (with ` HH:MM:SS` when it has a
 time of day), a boolean as `true` or `false`, and a formula as the value the spreadsheet saved with it.
 
+### `gizlang/npy`
+
+Reads dense little-endian NumPy `.npy` array files (format v1.0, v2.0 and v3.0) in C storage order:
+
+- `npyHeader(data)` returns `{ dtype, shape, start }` for numeric arrays.
+- `npyF32(data)` decodes `f16`, `f32` or `f64` arrays into `Vec<f32>`.
+
 ### `gizlang/csv`
 
 An RFC 4180 `reader(data: bytes)`:
@@ -1552,49 +1559,6 @@ coefficient row of `parity`.
   line). The models of an app (`gizdesk/studio`) send them to the conversation that waits, as "status" pieces.
 - `System.printError` and the lines of the runtime erase a line that redraws before they write, so a diagnostic never
   mixes with it.
-
-### `gizlang/hub`
-
-- `hub(path, download)` is a folder of Hugging Face Hub repositories at `REPO/FILE`. `folder()` is the shared
-  folder (`$GIZLANG_MODELS`, else `~/.local/share/gizlang/models`).
-- `Hub.file(repo, file)` reads a file. When the folder does not have it and `download` is true, it is downloaded once
-  from huggingface.co (with `$HF_TOKEN`). A download of more than 10 MB is a work of `gizlang/progress`,
-  and one that stops keeps its part (`FILE.part`): the next download asks only for the rest.
-
-### `gizlang/openai`
-
-- `modelApi()` is the client of a model API: `$AI_URL` (OpenRouter when it is unset), `$AI_API_KEY`, `$AI_MODEL` and
-  `$AI_API`, its wire. A `Wire` is `chat` (chat completions), `responses` (OpenAI's Responses API), `anthropic`
-  (Anthropic's Messages API) or `gemini` (Gemini's streamGenerateContent). An API's address includes its version.
-- One request form, OpenAI's chat completions with OpenRouter's `reasoning` and `reasoning_details`, goes out on each
-  wire: `encode(wire, upstream, ask, asked)` is the request (its path, its wire's auth header, its body), and
-  `decoder(wire, model)` reads the wire's stream back as events of the chat form. A tool round sends the model's
-  reasoning back as `reasoning_details` (`reasoning.text` with Anthropic's signature, `reasoning.encrypted` for OpenAI's
-  encrypted reasoning and Gemini's thought signatures). A request that marks no part for Anthropic's prompt cache has
-  its last system block marked.
-- `stream(api, model, effort, messages, tools, answer, options)` starts a streamed completion as an `Answer`; `next`
-  reads its events as `Chunk`s (text, reasoning, tool call fragments, usage, the cost in nano-USD). `pieces` and
-  `complete` give the text. `send(pool, base, post, headers)` posts any `Post`; an answer other than 200 is its `Refusal`.
-- `Message` is one message of a chat (role, content, an assistant's reasoning and tool calls, a tool's call id, a
-  user's pictures). `Call` is a tool call and `Sampling` the request's sampling options.
-
-### `gizlang/signin`
-
-- The Giz sign-in that `giz auth login` saves: `credentials(base, rejected)` gives a bearer token,
-  `gizstackApi(pool)` GizStack's AI Gateway with the account's token (`GIZSTACK_TOKEN` or `GIZ_TOKEN` first), and
-  `signedIn()` whether there is one. `deviceStart(base)` and `deviceFinish(base, device)` sign in with a code the
-  person enters on any device, as `giz auth login --device` does (it waits for them); `deviceAsk(base, device)` asks
-  once, for a page's button.
-- giz.ai's tools, its one client: `account()` is the saved sign-in's bearer, `tool(pool, auth, name, input)` what
-  the tool `name` (model.list, model.get) answers, and `run(pool, auth, model, input, alive)` a model's result
-  (model.run, then job.get until the job ends; cancelled when `alive()` turns false). `gizai(...)` is any other
-  request with the bearer, such as an upload.
-
-### `gizlang/providers`
-
-- The kinds of model provider a program attaches, as one list: `kinds()` and `kind(id)` give each `Kind` (its id,
-  the wire and address of its API, and how one signs in: a key, a subscription sign-in, the Giz account or an
-  address). `models(api)` lists the models an API offers as its wire lists them (OpenAI, Anthropic, Gemini).
 
 ### `gizlang/mail`
 

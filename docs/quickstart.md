@@ -53,7 +53,7 @@ $env:GIZ_PROFILE = "dev"; irm https://gizstack.com/install.ps1 | iex
 
 ```sh
 GIZ_YES=1 curl -fsSL https://gizstack.com/install | sh -s -- --profile ai
-GIZ_YES=1 giz serve model --port 8000
+GIZ_YES=1 giz serve MODEL --port 8000
 ```
 
 - **Avoiding `giz` PATH conflicts**: use either the native installer (`~/.giz/bin/giz`) **or** npm (`@gizai/cli`), not both at once. If you installed both, run `npm uninstall -g @gizai/cli` (recommended for zero-Node native speed) or put `export PATH="$HOME/.giz/bin:$PATH"` ahead of npm's global bin directory.
