@@ -709,6 +709,10 @@ implementation with the resident. The profile counter `compiler resident request
 `interfaces` and `ir`. They match `--interface-module-package *` and `--emit-library-module-package *` respectively.
 Both outputs start from the same checked workspace: projection can change nodes, so it cannot feed its mutations
 into emission. The bundle and `library-each` share the dense workspace save and restore owner.
+`--emit-sealed-library-bundle-package` is the same bundle naming no source: each function's symbol, fault frame and
+task site is its stable identity only (`gizlang_x…`), which ends its readable name in any other emit, and a frame shows
+no argument. A release builds the libraries of a held package this way (`tools/cli/unitlibs.giz`); the development
+build of the same commit reads a sealed trace or profile back by those identities.
 The bundle takes the unit lists of a live emit (`GIZLANG_LIVE_UNITS`, below): a library in development is made of keyed
 units as a live generation is (`tools/cli/unitlibs.giz` `keyedLibrary`), so the `ir` field holds only the units the host
 does not list. A function of a unit that is left out is declared `hidden` when it is internal, as the split declares
