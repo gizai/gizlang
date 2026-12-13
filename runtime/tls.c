@@ -333,6 +333,8 @@ static const char *engine_describe(int64_t code) {
         {GIZLANG_TLS_PROTOCOL - 50, "decode error"}, {GIZLANG_TLS_PROTOCOL - 51, "decrypt error"},
         {GIZLANG_TLS_PROTOCOL - 70, "protocol version"}, {GIZLANG_TLS_PROTOCOL - 86, "inappropriate fallback"},
         {GIZLANG_TLS_PROTOCOL - 109, "missing extension"}, {GIZLANG_TLS_PROTOCOL - 110, "unsupported extension"},
+        /* Not an alert: the peer's stream ended inside the handshake or a record (tlsengine.giz CUT). */
+        {GIZLANG_TLS_PROTOCOL - 256, "the connection was closed before its data ended"},
     };
     for (size_t at = 0; at < sizeof texts / sizeof texts[0]; at++) if (texts[at].code == code) return texts[at].text;
     return "TLS handshake failed";
