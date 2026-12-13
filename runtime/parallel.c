@@ -182,7 +182,11 @@ static Work *joinable(void) {
     Work *best = NULL;
     for (int i = 0; i < POSTED; i++) {
         Work *work = posted[i];
-        if (work && work->active < work->wanted && atomic_load_explicit(&work->next, memory_order_relaxed) < work->count
+        /* Never re-join a faulted section: re-joining before the last active thread exits keeps work->active > 0 and
+         * livelocks a parked caller's completion signal. */
+        if (work && work->active < work->wanted
+            && atomic_load_explicit(&work->next, memory_order_relaxed) < work->count
+            && atomic_load_explicit(&work->status, memory_order_relaxed) == 0
             && (!best || work->active < best->active)) best = work;
     }
     return best;
@@ -240,12 +244,13 @@ static void pool_loop(uint64_t seen) {
         int64_t elapsed = t0 ? gizlang_clock_ns() - t0 : 0;
         pthread_mutex_lock(&lock);
         if (suspended) { work->ran_total += ran; work->spent_total += elapsed; }
+        const int done_work = atomic_load_explicit(&work->next, memory_order_relaxed) >= work->count
+            || atomic_load_explicit(&work->status, memory_order_relaxed) != 0;
+        if (done_work) work->wanted = 0;
         if (--work->active == 0) {
-            if (work->signal && (atomic_load_explicit(&work->next, memory_order_relaxed) >= work->count
-                                 || atomic_load_explicit(&work->status, memory_order_relaxed) != 0)) {
+            if (work->signal && done_work) {
                 Gizlang_IOOp *sig = work->signal;
                 work->signal = NULL;
-                work->wanted = 0;
                 posted[work->place] = NULL;
                 atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
                 atomic_store_explicit(&work->done, 1, memory_order_release);
