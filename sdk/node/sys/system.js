@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import util from "node:util";
 import net from "node:net";
+import dns from "node:dns";
 // The channels of the JavaScript runtime: the one queue that channels have (Lang's runtime.js). Not a copy here.
 import * as runtime from "../runtime.js";
 // The handle table and the kinds of every Node leaf (handles.js): one table, so a handle reads the same way in each leaf.
@@ -1074,3 +1075,11 @@ export const {
     makeTemporaryDir, renamePath, hardLink, readLink, realPathOf, changeMode, changeModeFile, changeOwnerPath,
     changeOwnerFile, setTimesPath, setTimesFile,
 } = stub("not yet on node");
+// The numeric addresses of HOST from the resolver of the operating system, with a space between them.
+export async function gizlang_system_resolve(system, host) {
+    handleOf(system, SYSTEM);
+    try {
+        const found = await dns.promises.lookup(host, { all: true });
+        return { path: found.map(entry => entry.address).join(" "), error: 0 };
+    } catch (error) { return { path: "", error: failed(error) }; }
+}

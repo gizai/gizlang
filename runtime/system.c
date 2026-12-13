@@ -2969,6 +2969,22 @@ void gizlang_system_real_path(int32_t *status,Gizlang_Context *context,int64_t s
     }
     free(resolved);
 }
+/* The numeric addresses that the resolver of the operating system gives for a name, with a space between them. */
+void gizlang_system_resolve(int32_t *status,Gizlang_Context *context,int64_t system,int64_t address,int64_t length,SystemPath *out){
+    memset(out,0,sizeof(*out));if(!find(status,system,1u<<SYSTEM))return;
+    char numeric[GIZLANG_RESOLVE_MAX*64];int64_t count=0;
+    const int32_t error=resolve(context,status,address,length,numeric,&count);
+    if(*status)return;
+    if(error){out->error=error;return;}
+    char text[GIZLANG_RESOLVE_MAX*64];size_t size=0;
+    for(int64_t i=0;i<count;i++){
+        const size_t part=strnlen(numeric+i*64,63);
+        if(i)text[size++]=' ';
+        memcpy(text+size,numeric+i*64,part);size+=part;
+    }
+    owned(context,status,text,(int64_t)size,&out->path);
+    if(*status){*status=0;out->error=UV_ENOMEM;}
+}
 void gizlang_system_temporary_path(int32_t *status,Gizlang_Context *context,int64_t handle,SystemPath *out){
     memset(out,0,sizeof(*out));Stream *dir=find(status,handle,1u<<DIRECTORY);
     if(!dir){*status=0;out->error=UV_EBADF;return;}
