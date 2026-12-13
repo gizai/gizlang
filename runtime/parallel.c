@@ -384,7 +384,8 @@ static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ra
 }
 int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
-    Work work = { run, shared, cells, count, size, ctx->memory_remaining, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
+    const int64_t initial_budget = ctx->memory_remaining;
+    Work work = { run, shared, cells, count, size, initial_budget, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
     work.live_generation = gizlang_live_pin(1);
     work.profile_task = gizlang_profile_task; work.profile_span = gizlang_profile_span;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
@@ -458,7 +459,9 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
         atomic_store_explicit(&cost_ns[slot], spent / ran, memory_order_relaxed);
         atomic_store_explicit(&cost_body[slot], (uintptr_t)run, memory_order_relaxed);
     }
-    if (!outer) ctx->memory_remaining = atomic_load_explicit(&work.budget, memory_order_relaxed);
+    /* Apply the net budget delta rather than overwriting: while parked on a listening scheduler, sibling tasks mutate
+     * ctx->memory_remaining on the same thread, and overwriting it loses their allocations/frees (leaked != 0). */
+    if (!outer) ctx->memory_remaining += atomic_load_explicit(&work.budget, memory_order_acquire) - initial_budget;
     /* Every thread has left the section: its pin (gizlang_live_pin) is released. */
     gizlang_live_unpin(work.live_generation);
     const int32_t status = atomic_load(&work.status);
