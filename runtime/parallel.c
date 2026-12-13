@@ -89,6 +89,12 @@ typedef struct {
     /* Under `lock`: pool threads it may take (0 once its caller is done),
      * and pool threads in it now. */
     int64_t wanted, active;
+    /* When the caller suspends on the event loop (signal != NULL), pool threads run every index and the last one
+     * removes posted[place], stores done, and fires signal to wake the caller task. */
+    int place;
+    Gizlang_IOOp *signal;
+    int64_t ran_total, spent_total;
+    _Atomic int done;
     void *live_generation;
     /* The caller's task and span (runtime/profile.h): a pool thread's samples in the section are theirs. */
     uint64_t profile_task, profile_span;
@@ -226,11 +232,30 @@ static void pool_loop(uint64_t seen) {
         work->active++;
         const uint64_t joined = __atomic_load_n(&generation, __ATOMIC_RELAXED);
         seen = joined;
+        const int suspended = work->signal != NULL;
         pthread_mutex_unlock(&lock);
         int64_t ran = 0;
+        int64_t t0 = suspended ? gizlang_clock_ns() : 0;
         work_on(work, gizlang_stack_floor(), 0, &joined, &ran);
+        int64_t elapsed = t0 ? gizlang_clock_ns() - t0 : 0;
         pthread_mutex_lock(&lock);
-        if (--work->active == 0) pthread_cond_broadcast(&finished);
+        if (suspended) { work->ran_total += ran; work->spent_total += elapsed; }
+        if (--work->active == 0) {
+            if (work->signal && (atomic_load_explicit(&work->next, memory_order_relaxed) >= work->count
+                                 || atomic_load_explicit(&work->status, memory_order_relaxed) != 0)) {
+                Gizlang_IOOp *sig = work->signal;
+                work->signal = NULL;
+                work->wanted = 0;
+                posted[work->place] = NULL;
+                atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
+                atomic_store_explicit(&work->done, 1, memory_order_release);
+                pthread_mutex_unlock(&lock);
+                gizlang_io_signal(sig);
+                pthread_mutex_lock(&lock);
+            } else {
+                pthread_cond_broadcast(&finished);
+            }
+        }
     }
 }
 static void *pool_main(void *before) {
@@ -359,7 +384,7 @@ static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ra
 }
 int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
-    Work work = { run, shared, cells, count, size, ctx->memory_remaining, NULL, 0, 0, 0, 0 };
+    Work work = { run, shared, cells, count, size, ctx->memory_remaining, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
     work.live_generation = gizlang_live_pin(1);
     work.profile_task = gizlang_profile_task; work.profile_span = gizlang_profile_span;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
@@ -368,8 +393,10 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     int64_t each = atomic_load_explicit(&cost_body[slot], memory_order_relaxed) == (uintptr_t)run
         ? atomic_load_explicit(&cost_ns[slot], memory_order_relaxed) : -1;
     int64_t ran = 0, spent = 0;
-    int alone = count == 1;
-    if (alone || (each >= 0 && (each == 0 || count <= (SERIAL_NS - 1) / each))) {
+    Gizlang_ParallelWait wait;
+    Gizlang_IOOp *signal = !outer ? gizlang_task_parallel_open(&wait) : NULL;
+    int alone = !signal && count == 1;
+    if (!signal && (alone || (each >= 0 && (each == 0 || count <= (SERIAL_NS - 1) / each)))) {
         /* Small by its last measure: on the caller, until twice that budget;
          * a section that turns out larger shares what is left. */
         spent = caller_work(&work, ctx->stack_floor, alone ? 0 : gizlang_clock_ns() + 2 * SERIAL_NS, &ran);
@@ -384,30 +411,49 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     if (!alone) {
         int64_t cpus = gizlang_cpus(), threads = cpus < count ? cpus : count;
         gizlang_memory_reclaim_waiting = reclaim_waiting;
-        /* The pool grows to what every posted section wants together, up to one thread per CPU but the caller's: sized
-         * by one section alone, four callers of two-index sections shared one pool thread, and ran 2.5-3.6 times as
-         * long as one of them alone on 8 CPUs (LANG-L02). */
-        int64_t demand = threads - 1;
+        /* The pool grows to what every posted section wants together, up to one thread per CPU (all cpus when the
+         * caller suspends, else cpus - 1 since the caller runs indexes too). */
+        int64_t max_pool = signal ? cpus : cpus - 1;
+        int64_t want_here = signal ? threads : threads - 1;
+        int64_t demand = want_here;
         for (int i = 0; i < POSTED; i++) if (posted[i]) demand += posted[i]->wanted;
-        if (demand > cpus - 1) demand = cpus - 1;
+        if (demand > max_pool) demand = max_pool;
         uint64_t cur_gen = __atomic_load_n(&generation, __ATOMIC_RELAXED);
         while (pool < demand) {
             if (!start_pool_thread(pool_main, (void *)(uintptr_t)cur_gen)) break;
             pool++;
         }
-        int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
-        atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
-        work.wanted = threads - 1; posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&wake);
-        pthread_mutex_unlock(&lock);
-        spent += caller_work(&work, ctx->stack_floor, 0, &ran);
-        pthread_mutex_lock(&lock);
-        /* No pool thread joins after this; wait for those that did. */
-        work.wanted = 0; posted[place] = NULL;
-        while (work.active > 0) pthread_cond_wait(&finished, &lock);
-        atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
-        pthread_mutex_unlock(&lock);
+        if (signal && pool == 0) {
+            /* No OS thread could be created: fall back to running on the caller. */
+            pthread_mutex_unlock(&lock);
+            spent += caller_work(&work, ctx->stack_floor, 0, &ran);
+        } else if (signal) {
+            int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
+            atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
+            work.wanted = want_here; work.place = place; work.signal = signal;
+            posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&wake);
+            pthread_mutex_unlock(&lock);
+            gizlang_task_parallel_park(&wait);
+            (void)atomic_load_explicit(&work.done, memory_order_acquire);
+            ran = work.ran_total; spent = work.spent_total;
+            signal = NULL;
+        } else {
+            int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
+            atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
+            work.wanted = want_here; posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&wake);
+            pthread_mutex_unlock(&lock);
+            spent += caller_work(&work, ctx->stack_floor, 0, &ran);
+            pthread_mutex_lock(&lock);
+            /* No pool thread joins after this; wait for those that did. */
+            work.wanted = 0; posted[place] = NULL;
+            while (work.active > 0) pthread_cond_wait(&finished, &lock);
+            atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
+            pthread_mutex_unlock(&lock);
+        }
     }
+    if (signal) { gizlang_io_signal(signal); gizlang_task_parallel_park(&wait); }
     if (ran > 0) {
         atomic_store_explicit(&cost_ns[slot], spent / ran, memory_order_relaxed);
         atomic_store_explicit(&cost_body[slot], (uintptr_t)run, memory_order_relaxed);

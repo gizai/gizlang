@@ -94,6 +94,10 @@ int32_t gizlang_task_park(Gizlang_Context *);
 void gizlang_task_settle(Gizlang_Context *);
 /* Runs WORK(STATE), which can block in the kernel, off a thread that has another task to run (task.c). */
 int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state);
+/* Parks a task in a listening World while Task.parallel computes on pool threads (parallel.c), so other tasks run. */
+typedef struct { Gizlang_Task *task; int done; } Gizlang_ParallelWait;
+Gizlang_IOOp *gizlang_task_parallel_open(Gizlang_ParallelWait *wait);
+void gizlang_task_parallel_park(Gizlang_ParallelWait *wait);
 /* The taker mark of a Ref taken now, the mark a busy answer met, and the text that names its task (R-40203). */
 int64_t gizlang_task_taker(void);
 void gizlang_task_busy(int64_t mark);

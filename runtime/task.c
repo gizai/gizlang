@@ -854,6 +854,27 @@ int32_t gizlang_task_blocking(Gizlang_NativeWork work, void *state) {
     blocked.task->waits = NULL;
     return blocked.status;
 }
+static void parallel_woke(void *user, Gizlang_IOResult result) {
+    (void)result; Gizlang_ParallelWait *wait = user; wait->done = 1; gizlang_task_wake(wait->task);
+}
+/* In a listening World with other tasks that would wait, Task.parallel parks this task instead of computing on the
+ * event-loop thread; non-cancellable because pool threads read the caller's frame (as in gizlang_task_blocking). */
+Gizlang_IOOp *gizlang_task_parallel_open(Gizlang_ParallelWait *wait) {
+    Gizlang_Scheduler *scheduler = here;
+    if (!scheduler || gizlang_replay_mode == GIZLANG_REPLAY_REPLAY
+        || atomic_load_explicit(&listening, memory_order_relaxed) <= 0
+        || delayed(scheduler, 1) <= 0) return NULL;
+    wait->task = scheduler->current; wait->done = 0;
+    Gizlang_IOOp *signal = NULL;
+    if (gizlang_services_signal_open(scheduler->world, 0, parallel_woke, wait, &signal)) return NULL;
+    return signal;
+}
+void gizlang_task_parallel_park(Gizlang_ParallelWait *wait) {
+    Gizlang_Scheduler *scheduler = here;
+    wait->task->waits = "parked in Task.parallel";
+    while (!wait->done) park_task(scheduler, 0);
+    wait->task->waits = NULL;
+}
 /* Who holds a taken Ref. The heap marks a taken object with its taker (1: the root; else the task's slot + 2) and
  * says whose mark a busy answer met; the fault of that answer (R-40203, process.c) then names the task and what it
  * does. Without it the report named only the second task: a database started twice and a store taken twice

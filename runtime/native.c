@@ -345,7 +345,6 @@ int64_t gizlang_native_parallel(int32_t *status, Gizlang_Context *ctx, int64_t k
     if (!count) return 0;
     Launch launch = { (Kernel)(uintptr_t)kernel, (const uint64_t *)(uintptr_t)arguments, count, grain };
     int64_t chunks = 1 + (count - 1) / grain;
-    if (chunks == 1) { launch.kernel(launch.arguments, 0, count); return 0; }
     int32_t failed = gizlang_parallel(ctx, run_chunk, &launch, chunks, NULL, 0);
     if (failed) *status = failed;
     return 0;
