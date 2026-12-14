@@ -649,7 +649,7 @@ giz public-key seed.key
 ## Machine-readable output for agents
 
 Humans, editors and agents use the same `giz` command. Read the exit status together with
-the output. Refer also to [Gizlang for agents](https://gizstack.com/docs/platform/agents).
+the output.
 
 | Task | Command | Output |
 | --- | --- | --- |

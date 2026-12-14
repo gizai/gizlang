@@ -912,8 +912,7 @@ layout. The marks come from the same engine, so a result never marks words that 
    Here `asked` is `notes.where(n => n.title.matches(ask)).slice(0, 6)`. Without a binding, the palette narrows its
    `links` in the browser. With one, the server lists what the search found.
 
-In SQL, the same search is `match(column, query, 'typeahead')`, and `highlight` marks what it found
-([Search text and vectors](https://gizstack.com/docs/platform/data#search-text-and-vectors)).
+In SQL, `match(column, query, 'typeahead')` runs the same search. Use `highlight` to mark the matches.
 
 ### Give an agent the contract
 
@@ -1357,7 +1356,6 @@ listening on http://127.0.0.1:61100
   of the build computer.
 - The data folder (`data` in the tutorial) is relative to the working directory. Run the executable
   from the folder that holds the data, and back up that folder.
-- To deploy to GizStack instead, refer to [Deploy to GizStack](https://gizstack.com/docs/platform/deploy).
 
 #### Serve HTTPS
 
@@ -1544,4 +1542,3 @@ separate bundler.
 - [Model your data](model.md): record declarations, validation, migrations and access policy.
 - [Data access](data-access.md): the DAL, typed queries, external databases, transactions and live feeds.
 - The official examples ([the examples index](https://github.com/gizai/gizlang/blob/main/examples/README.md)): `examples/apps/todo` (live app), `examples/apps/islands` (Web Component islands), and `examples/app/http` (HTTP routes and forms without a model).
-- [Deploy to GizStack](https://gizstack.com/docs/platform/deploy): your app at its own address.

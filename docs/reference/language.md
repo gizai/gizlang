@@ -1562,8 +1562,8 @@ coefficient row of `parity`.
   World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
   when it ends. Its colours and widths are `gizlang/terminal`'s. The line fits the width of the terminal: the numbers stay, the bar gets
   shorter, then the middle of the label gives way.
-- `to(sink)` sends the events of a World elsewhere: an app gives each to its page (`format(e)` is the event as one
-  line). The models of an app (`gizdesk/studio`) send them to the conversation that waits, as "status" pieces.
+- `to(sink)` sends the events of a World to another destination. A chat app can show `format(e)` as a status
+  line in the conversation that started the work.
 - `System.printError` and the lines of the runtime erase a line that redraws before they write, so a diagnostic never
   mixes with it.
 

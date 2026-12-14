@@ -129,4 +129,3 @@ same rules as the page.
 - [GizApp guide](../guides/app.md): routes, forms, search and live data.
 - [Models and policies](../guides/model.md): rules, keys and who can read a record.
 - [Design screens](../guides/design.md): GizApp's parts and tokens.
-- [GizStack workspace lab](https://gizstack.com/docs/platform/gizdesk-tour): a larger application on the same parts.

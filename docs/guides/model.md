@@ -6,7 +6,6 @@ description: Declare record models, validation, relations, schema migrations and
 This guide owns the record definition: one Gizlang type gives the table, its field rules,
 form inputs, JSON values and access policy. Use [Data access](data-access.md) to open
 external databases, run typed queries, handle transactions and subscribe to changes.
-For GizDB engine SQL and its server, use [GizDB](https://gizstack.com/docs/platform/data).
 
 :::status{of="dal"}
 :::
@@ -158,9 +157,6 @@ A model change is a migration. Do these steps:
    Run `apply` again with the same migration to continue after a stop or a conflict.
 5. Until the contract step, write the old and the new fields in your application. A batch
    does not replay rows that change behind it.
-
-To copy data from StarRocks, use `gizdb migrate copy`, `verify` and `compare`. To move from PostgreSQL, read
-[Migration](https://gizstack.com/docs/platform/migrate).
 
 ## Control access
 

@@ -19,8 +19,7 @@ An empty list is not a claim that the host has no devices.
 | --- | --- | --- |
 | CPU features, caches and memory nodes | `gizlang/machine` | [System internals](../internals/system.md) |
 | Discover devices, sensors and board readings | `@giz/hw/device` | [Hardware guide](hardware.md) |
-| Allocate device memory and execute compute kernels | `@giz/hw/gpu`, `@giz/hw/kernel` | [GPU tensors](https://gizstack.com/docs/platform/compute#step-2-the-same-work-on-a-gpu) |
-| Tensor math, gradients and model execution | `@giz/ai` | [Compute and generative AI](https://gizstack.com/docs/platform/compute) |
+| Allocate device memory and execute compute kernels | `@giz/hw/gpu`, `@giz/hw/kernel` | [Device checks](#check-support-and-diagnose-a-failure) |
 | Cameras, audio, video codecs, input, TPM and RDMA | The corresponding `@giz/hw` module | [Hardware guide](hardware.md) |
 | File, socket or process I/O | `gizlang/system` | [Language guide](language.md#files-and-the-network) |
 
@@ -32,7 +31,7 @@ function that uses it. Grant access to the device you need rather than running a
 1. Confirm the device is visible inside the environment that runs the program.
 2. Check its driver and device-node permissions with `giz doctor` and the operating system's tools.
 3. Run the small example for the API you need before loading a large model.
-4. Check the operation and model's backend requirements in [Compute and generative AI](https://gizstack.com/docs/platform/compute).
+4. Check the drivers, memory and device types that your operation or model requires.
 5. When reporting a failure, include the toolchain version, device and driver, diagnostic and smallest program.
 
 The compute internals distinguish backend implementation and measured hardware results.
