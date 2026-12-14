@@ -28,7 +28,7 @@ Gizlang 0.1.0: natively compiled TypeScript, with the whole stack built in.
 Usage: giz COMMAND [ARGUMENT...]
 
 Commands:
-  init [DIR]       Create a project (--template todo, visits or desk for an app)
+  init [DIR]       Create a project (--template todo or visits for an app)
   run FILE         Build and run a program (.giz, .ts, .js or .py)
   …
 ```
@@ -49,8 +49,8 @@ Commands:
 
 `giz init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
 `main.test.giz`) and writes a `giz.json` manifest naming the package, entry file, and toolchain version.
-`--template todo` copies the live todo app (`examples/apps/todo`), `visits` an API over SQL
-(`examples/app/service`), and `desk` the GizStack workspace application. TypeScript (`app.ts`) templates keep `package.json`
+`--template todo` copies the live todo app (`examples/apps/todo`). `--template visits` copies an API over SQL
+(`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
 ```sh
