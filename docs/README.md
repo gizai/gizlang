@@ -31,8 +31,7 @@ Each lab is a complete walkthrough that you can run.
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
-| Access account services | [Giz account CLI](https://platform.gizstack.com/docs) |
-| Run language models, or use other GizStack products | [GizStack Inference](https://platform.gizstack.com/inference), [GizStack docs](https://platform.gizstack.com/docs) |
+| Run language models locally | [GPU commands and benchmarks](https://platform.gizstack.com/inference), [Language model guide](https://platform.gizstack.com/docs/platform/llm) |
 
 ## Internals
 
