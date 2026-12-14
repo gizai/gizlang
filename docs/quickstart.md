@@ -55,14 +55,18 @@ cd hello
 | `main.test.giz` | Its test |
 | `giz.json` | The package manifest, entry file, and toolchain version |
 
-The Todo web template (`giz init my-app --template todo`) uses TypeScript (`app.ts`) and a
-`package.json` manifest for npm compatibility. Run it with `giz live app.ts` in the project directory.
+Keep the files that match your template. You need only one manifest.
+
+| Template | Entry | Manifest | Run in the project folder |
+| --- | --- | --- | --- |
+| Default CLI (`giz init hello`) | `main.giz` | `giz.json` | `giz run main.giz` |
+| Todo web app (`giz init my-app --template todo`) | `app.ts` | `package.json` for TypeScript tooling | `giz live app.ts` |
 
 ## 3. Run it
 
 `main.giz` is:
 
-```typescript gizlang
+```gizlang
 export function greeting(): string {
     return "Hello, Gizlang!";
 }
@@ -121,7 +125,7 @@ The result is a native executable that holds the runtime: copy it to a machine w
 | Upgrade | `giz component upgrade --yes` (or `npm install -g @gizai/cli@latest` for the npm package) |
 | Pin a project's version | `giz init` writes `giz.json` (TypeScript templates use the `gizlang` section of `package.json`). `GIZ_VERSION=VERSION` selects a version for one command. |
 | Use an editor | `giz vscode` installs the Gizlang extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `giz lsp` and `giz debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
-| Uninstall | `npm uninstall -g @gizai/cli`, then remove `~/.giz`. |
+| Uninstall | Native installer (curl or PowerShell) → `giz uninstall`. npm installer → `npm uninstall -g @gizai/cli`. |
 
 A version never changes after it is published. Each file of a release has a SHA-256 in an envelope signed with
 Ed25519, and the third-party notices are in `share/licenses/`. Gizlang is open source under the Apache 2.0

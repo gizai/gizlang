@@ -1571,7 +1571,7 @@ coefficient row of `parity`.
   `smtps://USER:PASS@HOST[:465]?from=ADDR`, `ses://ACCESS:SECRET@REGION?from=ADDR[&configuration=SET]` (Amazon SES
   API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
 - `mailer(url)` checks and parses it (`NOT_CONFIGURED` is what a program says when it has none). Its SES requests are
-  signed by `gizlang/crypto`'s `sigV4Key`/`sigV4Sign`, the one SigV4 that `gizfs/s3` also uses.
+  signed by `sigV4Key` and `sigV4Sign` from `gizlang/crypto`.
 - `send(mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
   id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
   (Resend's idempotency key).

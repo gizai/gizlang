@@ -32,7 +32,6 @@ your change needs.
   best of 3 runs. A full run in between is waste: the next change makes it old.
 - Write new repository tools in Gizlang. Existing bootstrap and installer scripts must work before a compiler is available.
   Keep those scripts portable. Use the language of the host for integration fixtures that require it.
-  or compiler with a reproduction rather than working around it.
 
 ## Writing
 
@@ -79,12 +78,10 @@ bin/giz version                    # bin/gizlang under the installed command nam
   When a view lacks what you needed, add it to the profiler. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
   `--warmup` for a database's kernels ([PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)).
-- After a change of `compiler/`, the first check or test builds the SDK and library units for the new compiler once
-  (minutes): start it detached and poll its log; `GIZLANG_LOCAL=1` builds here instead of on a remote slot.
-- `compiler/` and `sdk/` carry no sha256 pins: git owns their bytes. A new SDK module is an entry in `sdk/package.json`:
+- After a compiler change, the first check or test rebuilds the SDK and library units. This can take several minutes.
+- [Bootstrap](bootstrap/README.md) explains how `compiler/sdk.pin` selects SDK sources. A new SDK module is an entry in `sdk/package.json`:
   the compiler reads the names from the bundle the host appends, so no compiler source changes.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
-- `bin/gizlang fmt` is optional: no push gate checks layout.
 - A new source file starts with the SPDX header (`Apache-2.0`). Other files take theirs from `REUSE.toml`; `reuse lint` stays compliant.
 - Copy bytes with `Stream.copyTo`, never a read-write loop; SigV4 only in `gizlang/crypto`.
 - `bin/gizlang structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
