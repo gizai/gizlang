@@ -21,7 +21,7 @@ GPU kernels for NVIDIA, AMD and Apple from the same source.
 - **Checks that make agent-written code safe to keep.** The compiler rejects aliasing bugs and effect violations
   without lifetime annotations, and `giz structure` keeps package boundaries from decaying.
 - **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
-  repository, including the rows where another tool wins ([Benchmarks](docs/operations/benchmarks.md)).
+  repository, including the rows where another tool wins ([Benchmarks](https://gizstack.com/docs/operations/benchmarks)).
 
 Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet, its analytics warehouse and its game
 servers ([Gizlang in Production](docs/production.md)).

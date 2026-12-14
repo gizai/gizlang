@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Goal: the minimal API service: one handler over SQL. It runs with no build on giz, Node and Bun. The visits live in
 // SQLite, in data/visits.db; DATABASE_URL names another database (PostgreSQL or a GizDB server).
-// First: examples/data/objects.giz. Run: giz examples/app/service/app.ts (or node app.ts, bun app.ts in this folder), then
+// First: examples/data/objects.giz. Run: `giz live app.ts` (or `node app.ts` / `bun app.ts` in this folder), then
 // open http://127.0.0.1:8080. `giz init --template visits` copies it. Next: examples/app/http/main.giz
 import { serve, text, type Request } from "gizlang/http";
 import { open } from "gizlang/sql";

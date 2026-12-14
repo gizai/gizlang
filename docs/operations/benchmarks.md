@@ -3,6 +3,9 @@ description: Published measurements of the Gizlang toolchain, GizApp and the lan
 ---
 # Benchmarks
 
+> [!NOTE]
+> Reading on GitHub? The `:::bench{...}` directives below render as live tables from `bench/results/*.json` at **[gizstack.com/docs/operations/benchmarks](https://gizstack.com/docs/operations/benchmarks)** (and locally via `giz bench show`).
+
 This page holds the published measurements of the Gizlang toolchain, GizApp and the language against the tools they
 replace, and the steps to reproduce each one. The measurements of the GizStack components (GizDB, inference, agents) are
 on [gizstack.com](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
