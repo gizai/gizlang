@@ -571,6 +571,33 @@ export function start(make, staleHeader) {
     },
   );
   shadow(D);
+  let resizeRaf = 0;
+  addEventListener("resize", () => {
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      k.on(id(D.documentElement), "resize", eventOf({}, "resize"));
+    });
+  }, { passive: true });
   const timing = ((performance.getEntriesByType("navigation")[0] || {}).serverTiming || []).map((x) => x.description).join();
   k.begin(timing);
+  if (typeof IntersectionObserver === "function") {
+    const seen = new WeakSet();
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting && entry.target.isConnected && entry.target.hasAttribute("data-autoload")) {
+          k.on(id(entry.target), "reveal", eventOf({}, "reveal"));
+        }
+      }
+    }, { rootMargin: "240px 0px" });
+    const scanAutoload = () => {
+      for (const el of D.querySelectorAll("[data-autoload]")) {
+        if (!seen.has(el)) { seen.add(el); io.observe(el); }
+      }
+    };
+    if (typeof MutationObserver === "function" && D.body) {
+      new MutationObserver(scanAutoload).observe(D.body, { childList: true, subtree: true });
+    }
+    scanAutoload();
+  }
 }

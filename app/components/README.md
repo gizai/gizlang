@@ -70,7 +70,7 @@ markup.
 
 - Large data: the producer bounds the items that it sends (`shown`). When `shown < total`, the region
   says how many it shows of how many (`Labels.showing`) and links `more` (the next page) when it is not empty. Never send all items of
-  an unbounded source.
+  an unbounded source. Pass `frame` to `Region` to morph the next batch in place (`data-frame` + `data-url` + `data-keep-scroll`), and optional `autoload` (`""` for continuous, or a cap such as `"2"` to keep the page footer reachable) to trigger it automatically as it enters the viewport.
 - The server renders the state. A Web Component that loads by itself sets the same attributes and
   texts on its host element.
 
@@ -89,9 +89,10 @@ These components render documentation and marketing pages. Content blocks (`> [!
 | `Flow` | `title`, `nodes: Vec<FlowNode{id, label, inputs, detail}>` in dependency order | A scrollable SVG dependency diagram with one labeled edge per input. The domain owns validation and execution; the page owns selection and editing. |
 | `cards(children)` | `children` is a list | A grid of cards. Each item starts with its link, and the whole card follows that link |
 | `Search` | `action` (the search page), `query`, `text` | A GET form, `role="search"`, field `q`. Its label has `data-hotkey="k"`: the kernel clicks it on Ctrl+K or ⌘K, and the label focuses the field |
-| `SiteHeader` | `home`, `brand: Html`, `links: Vec<Link>`, `current` (path), `text`, `tools?: Html`; `children` (search, sign-in) | A sticky header. `aria-current="page"` on the link at the path or above it. Below 900 px the links and `children` move into a full-screen sheet (a native popover) behind a menu button, while `tools` (a badge) stays beside it; the sheet locks the page scroll only while it is open |
+| `SiteHeader` | `home`, `brand: Html`, `links: Vec<Link>`, `current` (path), `text`, `tools?: Html`; `children` (search, sign-in) | A sticky header. `aria-current="page"` on the link at the path or above it. Wide viewports automatically move overflowing tail links into a native `More` popover menu (`fitNavs`) so no link is ever clipped mid-word; without script, a scroll-driven edge fade indicates overflow. Below 900 px the links and `children` move into a full-screen sheet (a native popover) behind a menu button, while `tools` (a badge) stays beside it; the sheet locks the page scroll only while it is open |
 | `SiteFooter` | `note`, `links: Vec<Link>`, `text` | A footer with its own navigation |
 | `DocsLayout` | `sections: Vec<NavSection{title, links, folded}>`, `current`, `headings: Vec<Heading{level, id, text, line}>`, `previous`, `next` (`Link`; empty `href`: none), `text`; `children` is the article | Three columns: menu, article with `Pager`, and `toc` (levels 2 and 3). Below 1000 px the contents column goes. Below 700 px the menu is a bottom sheet (a native popover) that a button at the top of the page opens; a browser without popovers shows it after the article A `folded` section is a `<details>` that is open only on its own pages |
+| `FeedLayout` | `sections: Vec<NavSection>`, `current`, `indexTitle`, `allHref?`, `allLabel?`, `toolbar?: Html`; `children` is the feed | Two columns for chronological feeds (changelogs, release notes, archives): optional filter toolbar and feed beside a sticky grouped index rail (`folded` sections collapse into `<details>`). Below 960 px the rail opens from a compact button as a native bottom sheet |
 | `PageActions` | `markdown` (the source), `href` (absolute address of the `.md`), `prompt`, `assistants: Vec<Link>` (each `href` ends where the encoded prompt goes; `label` is the whole button text), `text` | Copy as Markdown (the kernel `data-copy`: it needs script), View .md, one link to each assistant |
 
 The components hold no words. `text: Labels` gives the words of the page's language (menu,
