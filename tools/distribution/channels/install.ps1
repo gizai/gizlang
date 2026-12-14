@@ -222,6 +222,7 @@
 		Start-Process $ChatLink
 	} elseif (-not $env:NO_NEXT) {
 		Write-Host ''
+		Write-Host '  The first build downloads the compiler and native tools. See giz component list for sizes.'
 		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
 		Write-Host '     or: giz serve qwen3.5-0.8b'
 		Write-Host "  Docs:  https://platform.gizstack.com/docs/quickstart"

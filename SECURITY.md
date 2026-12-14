@@ -8,7 +8,7 @@ Please include:
 
 1. The toolchain version (`giz version` or commit hash) and target platform (`uname -a`).
 2. A minimal reproduction program, request trace, or configuration.
-3. The observed impact and affected package (`runtime/`, `db/`, `app/`, `desk/`, etc.).
+3. The observed impact and affected package (`runtime/`, `sdk/`, `app/`, `model/`, etc.).
 
 ### Response SLA
 
@@ -18,7 +18,7 @@ Please include:
 
 ## Scope
 
-- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `app`, `browser`, `vm`, `hw`, `tools`), released toolchains and `gizdb` binaries, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `*.giz.sh`.
+- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `app`, `browser`, `vm`, `hw`, `model`, `tools`), released toolchains, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `platform.gizstack.com`.
 - **Out of scope:** volumetric denial-of-service against hosted services, social engineering, and automated scanner output without a demonstrable exploit path.
 
 ## Isolation model

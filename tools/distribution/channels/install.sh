@@ -11,7 +11,7 @@
 # activates the version. Nothing needs root. Docs: https://platform.gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
-#   --profile PROFILE      install profile: minimal (<10 MB), ai, dev, or full (default: @DEFAULT_PROFILE@)
+#   --profile PROFILE      install profile: minimal (CLI only), ai, dev, or full (default: @DEFAULT_PROFILE@)
 #   --full                 shorthand for --profile full (install all components up front)
 #   --with C1,C2,...       install additional components up front (e.g. llm,db,compiler)
 #   --yes                  approve component downloads without interactive prompting
@@ -313,6 +313,7 @@ main() {
 	fi
 	if [ -z "${NO_NEXT:-}" ]; then
 		say ""
+		say "  First build: compiler and native tools (Linux x64: about 100 MiB download, over 320 MiB on disk). See giz component list."
 		say "  Next:  giz init hello && cd hello && giz run main.giz"
 		say "     or: giz serve qwen3.5-0.8b"
 		say "  Docs:  $DOCS"

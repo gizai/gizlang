@@ -7,7 +7,7 @@
 [Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://platform.gizstack.com/docs/quickstart)
+[![Install Gizlang](https://img.shields.io/badge/install-native%20CLI-6458d6)](https://platform.gizstack.com/docs/quickstart)
 [![Freestanding: ARM, RISC-V and AVR](https://img.shields.io/badge/freestanding-ARM%20%C2%B7%20RISC--V%20%C2%B7%20AVR-6458d6)](docs/guides/hardware.md#freestanding-cpus-and-gizos)
 
 </div>
@@ -18,8 +18,8 @@ GPU kernels for NVIDIA, AMD and Apple from the same source.
 
 - **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
   profiler, so neither you nor a coding agent has to cross a Python, C++ or JavaScript boundary to change them.
-- **Checks that make agent-written code safe to keep.** The compiler rejects aliasing bugs and effect violations
-  without lifetime annotations, and `giz structure` keeps package boundaries from decaying.
+- **Compiler checks for generated code.** The compiler rejects aliasing bugs and effect violations
+  without lifetime annotations.
 - **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
   repository, including the rows where another tool wins ([Benchmarks](https://platform.gizstack.com/docs/operations/benchmarks)).
 
@@ -43,7 +43,15 @@ irm https://gizstack.com/install.ps1 | iex
 npm install -g @gizai/cli
 ```
 
-Create a live web app on your computer.
+Start with a native project (`main.giz` and `giz.json`). The first run fetches the compiler and native tools.
+On Linux x64, expect about 100 MiB of downloads and over 320 MiB on disk. Check sizes with `giz component list`.
+
+```sh
+giz init hello && cd hello && giz run main.giz
+```
+
+The Todo template uses TypeScript syntax and npm conventions (`app.ts` and `package.json`).
+Run it with the same CLI from a separate directory. The first run fetches the web libraries.
 
 ```sh
 giz init my-app --template todo

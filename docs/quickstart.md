@@ -1,5 +1,5 @@
 ---
-description: Install Gizlang with npm, then make, run, test and build a first program, in a few minutes.
+description: Install the native Gizlang CLI, then run, test and build your first program.
 ---
 # Quickstart
 
@@ -7,66 +7,29 @@ Install the toolchain and create a project. Then run, test, change and build it 
 
 ## 1. Install
 
-You need [Node.js](https://nodejs.org) 20.12 or later for npm. Gizlang itself does not run on Node.
+On Linux and macOS, run the native installer. On macOS, install Apple's Command Line Tools first with `xcode-select --install`.
 
 ```sh
-npm install -g @gizai/cli
+curl -fsSL https://gizstack.com/install | sh
+export PATH="$HOME/.giz/bin:$PATH"
 giz --version
 ```
 
-The npm package installs and starts the toolchain. It holds no command of its own.
-
-- The first command, such as `giz --version`, downloads the native toolchain for your system into `~/.giz`.
-  The installer shows its download and installed sizes. It checks the SHA-256 and release signature (Ed25519) first.
-- The first build downloads the native compiler inputs and libraries once. The first Python program downloads its
-  standard library. Each download shows its size before it starts.
-- Later commands start at once. Scripts and editors can run the toolchain alone, `~/.giz/bin/giz`, as the VS Code
-  extension does. No administrator account is necessary. On macOS, install Apple's Command Line Tools first
-  (`xcode-select --install`).
-
-Two things go wrong with the Node.js of a Linux distribution (`apt install nodejs npm`):
-
-- **It is too old.** Ubuntu 24.04 has Node.js 18, and `giz` then says that it needs 20.12 or later. Install a current
-  one with [nvm](https://github.com/nvm-sh/nvm): `nvm install --lts`, then `npm install -g @gizai/cli` again.
-- **npm answers `EACCES`**, because it installs global packages as root. With nvm this does not happen. With a system
-  Node.js of 20.12 or later, give npm a folder of your own once: `npm config set prefix ~/.local`, with `~/.local/bin`
-  on your PATH. Do not set a prefix and then use nvm: nvm refuses a prefix (`npm config delete prefix` removes it).
-
-Without Node.js, the install script installs the standalone native toolchain, `~/.giz/bin/giz`:
-
-```sh
-# Linux & macOS (bash / zsh / sh)
-curl -fsSL https://gizstack.com/install | sh
-# Optional profiles: --profile minimal | ai | dev | full
-curl -fsSL https://gizstack.com/install | sh -s -- --profile dev
-```
+On Windows x64, use PowerShell.
 
 ```powershell
-# Windows x64 (PowerShell 5.1 / 7+)
 irm https://gizstack.com/install.ps1 | iex
-# Optional profile:
-$env:GIZ_PROFILE = "dev"; irm https://gizstack.com/install.ps1 | iex
 ```
 
-- **Docker and CI.** Without an interactive terminal, on-demand component downloads require explicit approval.
-  Set `GIZ_YES=1` on the command that installs the components, or pass `--yes` to `giz component add`.
-  In the pipeline below, `sh` runs the installer. Add the installation directory to the current shell's `PATH` before running `giz`.
+If you already use Node.js 20.12 or later, you can instead run `npm install -g @gizai/cli`.
 
-```sh
-curl -fsSL https://gizstack.com/install | GIZ_YES=1 sh -s -- --profile ai
-export PATH="$HOME/.giz/bin:$PATH"
-GIZ_YES=1 giz serve MODEL --port 8000
-```
+**Plan for the first build.** On Linux x64, allow about 100 MiB of downloads and over 320 MiB of disk space
+for the compiler and native tools in addition to the CLI. Web apps fetch more libraries. Sizes vary by release.
+Run `giz component list` for the sizes on your system.
 
-- **Avoiding `giz` PATH conflicts**: use either the native installer (`~/.giz/bin/giz`) **or** npm (`@gizai/cli`), not both at once. If you installed both, run `npm uninstall -g @gizai/cli` (recommended for zero-Node native speed) or put `export PATH="$HOME/.giz/bin:$PATH"` ahead of npm's global bin directory.
-
-To run one command without an install: `npx @gizai/cli run main.giz`.
-
-The base installation (`@giz/core`) is one static executable that loads the other components when a command first
-needs one; each download shows its size before it starts. The first `giz run` takes the compiler (`@giz/compiler`)
-and the native build tools (`@giz/native`: LLVM and the libraries a program links), the largest part; later programs
-reuse them. `giz component list` shows each component's download and disk size for this release. See
-[Packages and components](guides/packages.md).
+Choose one installation method to keep a single `giz` on your PATH.
+For non-interactive builds, set `GIZ_YES=1` on the command that downloads components or use
+`giz component add --yes compiler native` in the setup step. See [Packages and components](guides/packages.md).
 
 ### Platforms
 
@@ -90,14 +53,14 @@ cd hello
 | `main.test.giz` | Its test |
 | `giz.json` | The package manifest, entry file, and toolchain version |
 
-`giz init my-app --template todo` creates a live web app instead, and `--template visits` an API over SQL.
+The Todo web template (`giz init my-app --template todo`) uses TypeScript (`app.ts`) and a
+`package.json` manifest for npm compatibility. Run it with `giz live app.ts` in the project directory.
 
 ## 3. Run it
 
 `main.giz` is:
 
 ```typescript gizlang
-// Run it: giz run main.giz. Test it: giz test. Edit it while it runs: giz live main.giz.
 export function greeting(): string {
     return "Hello, Gizlang!";
 }
