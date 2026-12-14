@@ -84,10 +84,6 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/gizlang-slots. | build, test |
 | `GIZLANG_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
 | `GIZLANG_WORKTREES` | Directory of paired workspace worktrees (ROOT/NAME/gizlang). Unset: none. | build, test |
-| `GIZLANG_REPO` | The shared gizlang checkout that the GizStack fleet tools use; unset, ~/workspace/gizlang. | fleet |
-| `GIZLANG_QUEUE` | The spool folder of the work queue; unset, ~/.cache/gizlang-queue. | queue |
-| `GIZLANG_QUEUE_REPO` | The gizlang checkout the work queue runs in; unset, the checkout that holds the current folder. | queue |
-| `GIZW_CONF` | The host configuration file of the watchdog; unset, /etc/gizlang-work/host.conf. | watchdog |
 
 ## Programs at run time
 
@@ -123,15 +119,12 @@ fails when the code reads a variable that the table does not have.
 | `FRAMERS` | Origins, separated by spaces, that may show the pages of a gizapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
 | `GIZ_ADMIN` | The user who manages the thread of the comments example. | program |
 | `GIZ_WEBRTC_LIBRARY` | The libdatachannel shared library that gizlang/webrtc opens. Unset: libdatachannel.so.0.24. | program |
-| `GIZ_STRICT_DRIVER_GUARD` | 1 refuses to start a GPU-PV guest when the host NVIDIA driver is below the patched baseline. Unset: prints a warning and starts. | program |
 | `GIZLANG_CONFINE_STRICT` | 1: a confined child fails to start when the kernel has no Landlock, in place of running with only its system-call filter. | program |
 
 ## Storage and database
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZDB_PASSWORD` | Superuser password of the GizDB server, used when --password is not given; unset, the server starts only on 127.0.0.1 unless --trust-all yes is given. | program |
-| `GIZDB_STATE_SOCKET` | Socket of the typed state service that gizdb state uses, when --socket is not given; unset, gizdb state fails with an error. | program |
 | `GIZ_S3_ACCESS` | The S3 access key ID, used with GIZ_S3_SECRET by the gateway and by presign. | storage |
 | `GIZ_S3_CAPABILITY_KEY` | Hex key of 32 bytes or more that signs capabilities. Unset: the gateway refuses capability reads. | storage |
 | `GIZ_S3_ENDPOINT` | The gateway address, scheme and host, such as https://s3.example.com. Required by presign. | storage |
