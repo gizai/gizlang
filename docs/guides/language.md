@@ -980,7 +980,31 @@ server got: ping
 - `sys.listen(host, 0)` selects a free port. `listener.port()` gives it.
 - `sys.connect(host, port)` opens a TCP `Stream`.
 - `accept` and `readAll` suspend only the calling task.
-- For HTTP, use `gizlang/http`. For TLS, use `gizlang/tls`.
+- For HTTP servers and routing, use `gizlang/http` (and `@giz/app/server` for declarative `route`, `group`, `before`, `wrap`, `protectOrigin`, `withCors`, `jsonBody<T>`, `jsonReply<T>`, and `dispatch`). For HTTPS/URL requests, use `gizlang/tls` (`Tls.get`, `Tls.post`, `Tls.postJson`, `Tls.fetchUrl`).
+
+### Typed JSON serialization
+
+Gizlang derives JSON serialization, deserialization, and JSON Schema directly from your record and union types at compile time — no macros or manual `Json.object(...)` builders required:
+
+```typescript gizlang
+import * as Json from "gizlang/json";
+
+type User = { id: i64; name: string; role?: string; };
+
+function main(): void {
+    const encoded = JSON.stringify({ id: 7, name: "Ada" } as User);
+    const decoded = Json.decode<User>(encoded)!;
+    console.log(encoded);
+    console.log(`${decoded.id}:${decoded.name}`);
+}
+```
+
+```text
+{"id":7,"name":"Ada"}
+7:Ada
+```
+
+Use `Json.encode<T>(v)` / `JSON.stringify(v)` to serialize any typed value, `Json.decode<T>(text)` (or a typed `JSON.parse(text)`) to deserialize with validation, and `Json.schema<T>()` to generate its JSON Schema.
 
 ## Markup
 
