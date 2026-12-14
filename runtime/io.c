@@ -877,9 +877,8 @@ int32_t gizlang_tcp_shutdown(Gizlang_TCP *tcp,uint64_t world) {
     return UV_ENOSYS;
 #endif
 }
-/* A listener holds at most one connection libuv has announced but not yet
- * accepted (libuv stops watching the socket until it is accepted). With fd >= 0
- * the connection is one this file took from the listener itself (connection_ready). */
+/* Count every connection announced by libuv until uv_accept takes it. Windows queues several
+ * pending accepts per listener. A nonnegative fd came directly from accept4 and is outside this count. */
 static void tcp_closed(uv_handle_t *handle);
 static void accept_complete(Gizlang_TCP *tcp,int32_t status,int fd) {
     Gizlang_IOOp *operation=tcp->accepting;if(!operation)return;
@@ -893,7 +892,7 @@ static void accept_complete(Gizlang_TCP *tcp,int32_t status,int fd) {
             if(status){client->closing=1;client->close_callback=NULL;client->runtime->pending++;uv_close((uv_handle_t *)&client->handle,tcp_closed);}
             else{stream_options(client);client->connected=1;*operation->accepted=client;}
         }
-        if(fd<0)tcp->incoming=0;
+        if(fd<0)tcp->incoming--;
     }
     operation->status=status;complete(operation);
 }
@@ -905,7 +904,7 @@ enum { ACCEPT_BURST = 64 };
 static void connection_ready(uv_stream_t *server,int status) {
     Gizlang_TCP *tcp=server->data;
     if(status<0){if(tcp->accepting)accept_complete(tcp,status,-1);return;}
-    tcp->incoming=1;if(tcp->accepting)accept_complete(tcp,0,-1);
+    tcp->incoming++;if(tcp->accepting)accept_complete(tcp,0,-1);
 #ifdef __linux__
     uv_os_fd_t listening;if(uv_fileno((uv_handle_t *)&tcp->handle,&listening))return;
     for(int taken=0;taken<ACCEPT_BURST&&tcp->accepting&&!tcp->incoming;taken++){
