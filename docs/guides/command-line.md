@@ -213,7 +213,12 @@ bad.giz:2:11: error E_TYPE in main: type mismatch: expected i64, got string
 
 For JSON diagnostics without tests, use `giz check --json FILE`
 ([agents](#source-diagnostics-as-json)). To check many files and run no tests, use
-`giz check --types FILE...`.
+`giz check --types FILE...`. To fail CI on any compiler warning in your project (including unhandled
+`throws` calls reported as `W_UNHANDLED_THROW`), pass `--deny-warnings` (combinable with `--types` or `--json`):
+
+```sh
+giz check --deny-warnings main.giz
+```
 
 `giz check --costs FILE` lists the lines of FILE's program with the most calls that its text does not show: copies of
 a value that is shared (`copy`), drops (`drop`), reads and writes of module state such as a module `let` (`state`), and

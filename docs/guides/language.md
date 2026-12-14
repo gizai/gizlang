@@ -10,6 +10,12 @@ This guide is for developers who know TypeScript, JavaScript or Go. You do not n
 
 Every example on this page was compiled and run with the Gizlang toolchain. The output under each example is the real output.
 
+> [!NOTE]
+> **Strings are UTF-8 in memory, with TypeScript `.length` semantics.** Like JavaScript and TypeScript, `s.length`,
+> `s.slice(...)`, and `s.indexOf(...)` count **UTF-16 code units** (e.g., `"한글".length === 2`, `"😀".length === 2`).
+> For O(1) UTF-8 byte lengths and offsets (file I/O, protocols, parsers), use `s.byteLength`, `s.byteSlice(...)`, and
+> `s.byteIndexOf(...)` (e.g., `"한글".byteLength === 6`, `"😀".byteLength === 4`).
+
 # Tutorial: your first Gizlang program
 
 In this tutorial, you write a small shopping cart program. It calculates a total and refuses a payment that is over a
@@ -304,6 +310,7 @@ Gizlang has 7 characters
 | `string` | UTF-8 text. `.length` and indexes count UTF-16 code units, as in TypeScript; `.byteLength` and the `byte*` members count bytes. |
 | `bytes` | Immutable bytes. Write a literal as `b"..."`. |
 
+- `string` stores valid UTF-8 bytes in memory: `.length` and character methods count **UTF-16 code units** for TypeScript compatibility (`"한글".length === 2`, `"😀".length === 2`), while `.byteLength` and `byte*` methods (`byteSlice`, `byteIndexOf`, `byteAt`) operate in O(1) on **UTF-8 bytes** (`"한글".byteLength === 6`, `"😀".byteLength === 4`).
 - Integer `/` truncates.
 - There are no implicit conversions. Use `i64(x)`, `u64(x)`, `f64(x)` and `string(x)`.
 - Integer overflow, division by zero and a bad index are faults. A fault stops the program. It is not a value.
