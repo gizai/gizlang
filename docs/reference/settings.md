@@ -207,6 +207,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_CONFINE_READ` | Set by System.spawn from SpawnOptions.confined: the paths, separated by colons (semicolons on Windows), that the child may read on Linux; on Windows the folders whose Low labels it takes away. | program |
 | `GIZLANG_CONFINE_WRITE` | Set by System.spawn from SpawnOptions.confined: the paths, separated by colons (semicolons on Windows), that the child may write. | program |
 | `GIZLANG_DESKTOP` | Set to 1 by bin/gizlang on a desktop host, so its commands run at low priority under a CPU quota; unset, no desktop limit applies. |  |
+| `GIZLANG_DYLD_PLUGIN` | The macOS plugin for which the host has already restarted with the component library paths. |  |
 | `GIZLANG_EXECUTION_SLICE` | Systemd slice that each test or suite scope joins, set by bin/gizlang and ci for their children; unset, no slice is used. | ci, test |
 | `GIZLANG_GC_STRESS` | Any value but 0 collects at each Ref allocation to find a missing root; giz test sets it to 1, and unset means off. | test |
 | `GIZLANG_HANDED` | Number of descriptors handed to this process, counted from descriptor 3 up; the spawner sets it, not a person. | program |
