@@ -24,10 +24,10 @@ a separately installed component: `giz component add db`) is `@giz/db`:
 
 | Module | Use it for |
 | --- | --- |
-| `gizlang/http` | The HTTP server (`serve`), `Request`, `Response`, headers, streamed replies; routes (`router`, `Route`, `resolve`, `href`), redirects, cookies, static files, URL encoding, gzip |
+| `gizlang/http` | The HTTP server (`serve`), `Request`, `Response`, headers, streamed replies; routes (`router`, `Route`, `resolve`, `href`), CORS (`Cors`, `corsHeaders`, `withCorsHeaders`, `corsPreflight`), same-origin (`sameOrigin`, `crossSite`), extractors (`jsonReply<T>`, `jsonBody<T>`, `formBody`, `queryOf`), redirects, cookies, static files, URL encoding, gzip |
 | `gizlang/html` | The `Html` type that markup compiles to, `each`, `when`, `Shadow` (declarative shadow DOM) |
 | `@giz/app` | GizApp: what an app is written with: pages (`Pages`), components, forms, actions, live views, content and data views |
-| `@giz/app/server` | The server under an app: the shell, declarative routes (`Server.route`, `Server.get`/`post`/`put`/`patch`/`del`, `Server.group`, `Server.path`, `Server.typed`), middleware (`Server.before`, `Server.wrap`, `Server.protectOrigin`, `Server.withCors`, `Server.withGzip`, `Server.limited`, `Server.renderCache`/`RenderCache.routes`), dispatch (`Server.dispatch`/`serve`), extractors (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), static pages (`Server.prerender`), listening and sessions |
+| `@giz/app/server` | The server under an app: the shell, fluent routes (`Server.routes<C>()`: `.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), server pipeline (`Server.service<C>(config)` with `compress`, `security`, `origin`, `protectOrigin`; `Compiled.handle`), `Server.SecurityHeaders`, `Server.renderCache`, extractors (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), static pages (`Server.prerender`), listening (`Serving.compress`, `Serving.security`) and sessions |
 | `@giz/model/model` | The record model: annotations, `Shape`, input checks, `Rejection`, DDL and JSON ([Model your data](model.md)) |
 | `@giz/model/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
 | `@giz/model/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
@@ -719,10 +719,7 @@ the form, its parser and its validation. Without a model, the pattern is:
 - `Forms.form(shape, fields)` writes the form of a Shape, and `Server.inputs(request, shape)` reads and
   checks it. A file field (`@File`) makes the form multipart ([Take files in a form](#take-files-in-a-form)).
 
-For routes that change data, wrap the route list with `Server.protectOrigin(routes)` so cross-site
-`POST`, `PUT`, `PATCH`, and `DELETE` requests are refused (`403`) before handlers run, and parse
-URL-encoded form fields with `Server.formBody(request)`. Cookies from `Http.setCookie` are `SameSite=Lax`,
-so other sites do not send them with a cross-site `POST`.
+For routes that change data, protect them with `.protectOrigin()` on `Server.routes<C>()` (or `protectOrigin: true` on `Server.service<C>(...)`) so cross-site `POST`, `PUT`, `PATCH`, and `DELETE` requests are refused (`403`) before handlers run, and parse URL-encoded form fields with `Server.formBody(request)`. Cookies from `Http.setCookie` are `SameSite=Lax`, so other sites do not send them with a cross-site `POST`.
 
 ### Take files in a form
 
@@ -1203,12 +1200,7 @@ Sign in first
 :::status{of="gizapp"}
 :::
 
-Declare routes with `Server.get`, `Server.post`, `Server.put`, `Server.patch`, `Server.del`, and
-`Server.group(prefix, routes)`. Compose policies across a route list with `Server.before(routes, check)`,
-`Server.wrap(routes, around)`, `Server.protectOrigin(routes)` (same-origin guard for unsafe methods),
-`Server.withCors(routes, ...)`, `Server.withGzip(routes)`, and `cache.routes(routes, seconds, tags)` on a
-`Server.renderCache`. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode
-JSON answers with `Server.jsonReply`, and run the compiled router with `Server.dispatch(router, context, request)`:
+Compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`) and attach policies once (`before`, `wrap`, `protectOrigin`, `cors`, `limit`, `cached`). Pass the route tree into `Server.service<C>(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` live as server-wide config instead of per-route wrappers. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode JSON answers with `Server.jsonReply`, and handle requests with `compiled.handle(context, request)`:
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
@@ -1225,18 +1217,18 @@ function signedIn(site: Site, request: Http.Request, _params: Http.Params): Opti
     }
 }
 
-export function router(): Http.Router<Server.Handle<Site>> {
+export function buildService(): Server.Compiled<Site> {
     const cache = Server.renderCache<Site>((site) => site.version);
-    const publicPages = cache.routes(Server.withGzip<Site>([
-        Server.get<Site>("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home")),
-        Server.get<Site>("/login", (_site, _req, _p) => Http.text(Http.STATUS_OK, "sign in"))
-    ]), 60, ["pages"]);
-    const api = Server.withCors<Site>(Server.group<Site>("/api", [
-        Server.get<Site>("/search", (_site, req, _p) => {
+    const publicPages = Server.routes<Site>()
+        .get("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home"))
+        .get("/login", (_site, _req, _p) => Http.text(Http.STATUS_OK, "sign in"))
+        .cached(cache, 60, ["pages"]);
+    const api = Server.routes<Site>()
+        .get("/search", (_site, req, _p) => {
             const q = Server.queryOf(req);
             return Server.jsonReply({ query: q.get("q") });
-        }),
-        Server.post<Site>("/notes", (_site, req, _p) => {
+        })
+        .post("/notes", (_site, req, _p) => {
             try {
                 const body = Server.jsonBody<NoteInput>(req);
                 return Server.jsonReply({ title: body.title }, Http.STATUS_CREATED);
@@ -1244,10 +1236,10 @@ export function router(): Http.Router<Server.Handle<Site>> {
                 return err;
             }
         })
-    ]));
-    const account = Server.protectOrigin<Site>(Server.before<Site>([
-        Server.get<Site>("/account", (_site, _req, _p) => Http.text(Http.STATUS_OK, "account")),
-        Server.post<Site>("/settings", (_site, req, _p) => {
+        .cors({ origin: "*", methods: "GET, POST, OPTIONS" });
+    const account = Server.routes<Site>()
+        .get("/account", (_site, _req, _p) => Http.text(Http.STATUS_OK, "account"))
+        .post("/settings", (_site, req, _p) => {
             try {
                 const form = Server.formBody(req);
                 return Http.text(Http.STATUS_OK, form.get("theme"));
@@ -1255,12 +1247,18 @@ export function router(): Http.Router<Server.Handle<Site>> {
                 return err;
             }
         })
-    ], signedIn));
-    const logged = Server.wrap<Site>(publicPages.concat(api).concat(account), (site, req, params, next) => {
-        const res = next(site, req, params);
-        return Http.Response(res.status, res.headers.concat([Http.Header("x-app", "1")]), res.body);
-    });
-    return Http.router(logged)!;
+        .before(signedIn)
+        .protectOrigin();
+    return Server.routes<Site>()
+        .merge(publicPages)
+        .nest("/api", api)
+        .merge(account)
+        .wrap((site, req, params, next) => {
+            const res = next(site, req, params);
+            return Http.Response(res.status, res.headers.concat([Http.Header("x-app", "1")]), res.body);
+        })
+        .service({ compress: true, security: { denyFrame: true } })
+        .build()!;
 }
 ```
 
@@ -1269,8 +1267,8 @@ A feature flag and a maintenance page are written the same way. For a rate limit
 
 ### Limit requests from one client
 
-`Server.limited(routes, limit, windowMs, proxies)` answers `429 Too Many Requests` with `Retry-After` to a client
-that makes more than `limit` requests within `windowMs` milliseconds. Other clients are not affected:
+`.limit(max, windowMs, proxies)` answers `429 Too Many Requests` with `Retry-After` to a client
+that makes more than `max` requests within `windowMs` milliseconds. Other clients are not affected:
 
 ```typescript gizlang
 import * as Http from "gizlang/http";
@@ -1278,11 +1276,11 @@ import * as Server from "@giz/app/server";
 
 type Site = { name: string; };
 
-export function routes(): Vec<Http.Route<Server.Handle<Site>>> {
-    return Server.limited<Site>([
-        Server.get<Site>("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home")),
-        Server.get<Site>("/search", (_site, _req, _p) => Http.text(Http.STATUS_OK, "results"))
-    ], 600, 60000, ["203.0.113.1"]);
+export function routes(): Server.Routes<Site> {
+    return Server.routes<Site>()
+        .get("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home"))
+        .get("/search", (_site, _req, _p) => Http.text(Http.STATUS_OK, "results"))
+        .limit(600, 60000, ["203.0.113.1"]);
 }
 ```
 
@@ -1512,14 +1510,12 @@ is a value: method, pattern and a typed target. The router compiles all declarat
 and refuses ambiguity. Thus:
 
 - With `Http.Router<Endpoint>`, the compiler checks that `match (found.target)` handles each endpoint. With
-  `Server.get`/`post`/`put`/`patch`/`del` and `Server.group`, the target is a `Server.Handle<C>`, and `Server.dispatch`
-  calls it with the context of the app.
+  `Server.routes<C>()` and `Server.service<C>(config)`, routes compose fluently (`.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`) around `Server.Handle<C>`.
 - Links come from the same declaration (`route.href(params)` or `Server.link`), so a changed pattern changes each link.
-- Policies, origin checks, CORS, gzip, rate limits, and render caching wrap route lists declaratively (`Server.before`,
-  `Server.wrap`, `Server.protectOrigin`, `Server.withCors`, `Server.withGzip`, `Server.limited`, `RenderCache.routes`).
+- Policies, origin checks, CORS, rate limits, and render caching attach cleanly (`.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), while compression (`compress`) and security headers (`security`) apply once at the server edge (`Server.service` / `Server.Serving`).
 - Extractors decode inputs and replies directly into typed records (`Server.jsonBody<T>`, `Server.jsonReply`,
   `Server.formBody`, `Server.queryOf`).
-- 404, 405 with `Allow`, and `HEAD` come from `Server.dispatch`, not from each handler.
+- 404, 405 with `Allow`, `OPTIONS` preflight, CORS on 404/405, and `HEAD` come from `Compiled.handle`, not from each handler.
 
 ### Actions are ordinary typed functions
 
