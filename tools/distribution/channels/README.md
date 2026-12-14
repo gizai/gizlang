@@ -16,6 +16,17 @@ curl -fsSL https://gizstack.com/api/releases > catalog.json
 bin/gizlang tools/distribution/channels/packages.giz catalog.json OUT
 ```
 
+### Windows local chat
+
+The Windows build uses the same installer for the command line and the graphical setup. Name the chat
+download `GizStack-Chat-Setup.exe`. When launched without arguments it asks before installing the toolchain
+in the current user's `.giz` folder and adding the AI profile. A refusal leaves the installation unchanged.
+Explicit arguments retain the standard command-line behavior.
+
+The PowerShell channel takes `GIZ_OPEN=chat` for the same Start menu shortcut. **GizStack Chat** opens
+`http://127.0.0.1:8000` in the default browser. It reuses a running chat server or starts one without
+selecting a model. Close the minimized server window to stop the local server.
+
 | Path | What |
 | --- | --- |
 | `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.giz`). |

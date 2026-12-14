@@ -8,6 +8,7 @@
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
 #   GIZ_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
 #   GIZ_OPEN=desk (install Desk, add a Start menu shortcut and open it),
+#   GIZ_OPEN=chat (install local chat, add a Start menu shortcut and open it),
 #   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
@@ -19,21 +20,10 @@
 '@ -split "`n" | Where-Object { $_.Trim() -ne '' }
 	# throw, not exit: under irm | iex, exit would close the terminal.
 	function Fail($Message) { throw "@COMMAND@-install: $Message" }
-	# Keep the shortcut on the stable launcher across upgrades. The link holds only
-	# this local action and the executable path, never the installer's environment.
+@WINDOWS_SHORTCUTS@
 	function New-GizDeskShortcut {
 		param($GizExe, $Programs)
-		if (-not $Programs) { Fail 'Your Start menu folder is unavailable.' }
-		$Path = Join-Path $Programs 'Giz Desk.lnk'
-		$Shell = New-Object -ComObject WScript.Shell
-		$Link = $Shell.CreateShortcut($Path)
-		$Description = 'Open Giz Desk on this computer'
-		if ((Test-Path -LiteralPath $Path) -and $Link.Description -ne $Description) {
-			Fail "An unrelated shortcut already exists at $Path"
-		}
-		# Windows Script Host only reads back 1023 argument characters. Use the
-		# stable bin directory as the working directory, even if its name has spaces.
-		$Launch = {
+		New-GizShortcut $GizExe $Programs 'Giz Desk' {
 			$ErrorActionPreference='Stop'
 			try {
 				$Port=8080
@@ -57,20 +47,10 @@
 				exit 1
 			}
 		}
-		$Link.TargetPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-		$Link.WorkingDirectory = Split-Path -Parent $GizExe
-		$Link.Description = $Description
-		$Link.IconLocation = "$GizExe,0"
-		$Link.WindowStyle = 7
-		$Command = $Launch.ToString().Trim() -replace '(?m)^\s+', ''
-		$Arguments = "-NoProfile -Command `"$Command`""
-		if ($Arguments.Length -gt 1023) { Fail 'The Desk shortcut command is too long.' }
-		$Link.Arguments = $Arguments
-		$Link.Save()
-		return $Path
 	}
 	$OpenDesk = $env:GIZ_OPEN -eq 'desk'
-	if ($OpenDesk) { Remove-Item Env:GIZ_OPEN }
+	$OpenChat = $env:GIZ_OPEN -eq 'chat'
+	if ($OpenDesk -or $OpenChat) { Remove-Item Env:GIZ_OPEN }
 	$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
 	$Target = "$Arch-pc-windows-gnu"
 	$Wanted = if ($env:@VARIABLES@_VERSION) { $env:@VARIABLES@_VERSION.Trim() } else { '' }
@@ -79,6 +59,7 @@
 		Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue
 	}
 	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
+	if ($OpenChat -and $InstallProfile -eq 'minimal') { $InstallProfile = 'ai' }
 	$ValidProfiles = @('minimal', 'ai', 'dev', 'full')
 	if ($ValidProfiles -notcontains $InstallProfile) {
 		Fail "unknown GIZ_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
@@ -202,6 +183,7 @@
 			if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
 			if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
 			if ($OpenDesk -and $CompArgs -notcontains 'desk') { $CompArgs += 'desk' }
+			if ($OpenChat -and $InstallProfile -ne 'ai' -and $CompArgs -notcontains 'llm') { $CompArgs += 'llm' }
 			# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
 			$CompArgs += '--yes'
 			$PrevEAP = $ErrorActionPreference
@@ -218,6 +200,8 @@
 			& $GizExe desk --version
 			if ($LASTEXITCODE -ne 0) { Fail 'Desk could not start. Check your installation.' }
 			$DeskLink = New-GizDeskShortcut $GizExe ([Environment]::GetFolderPath('Programs'))
+		} elseif ($OpenChat) {
+			$ChatLink = New-GizChatShortcut $GizExe ([Environment]::GetFolderPath('Programs'))
 		}
 	} finally {
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
@@ -233,6 +217,9 @@
 	if ($OpenDesk) {
 		Write-Host 'Open Giz Desk again from the Windows Start menu. Keep the minimized Desk window open while you work.'
 		Start-Process $DeskLink
+	} elseif ($OpenChat) {
+		Write-Host 'Open GizStack Chat again from the Windows Start menu. Close the minimized server window to stop it.'
+		Start-Process $ChatLink
 	} elseif (-not $env:NO_NEXT) {
 		Write-Host ''
 		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
