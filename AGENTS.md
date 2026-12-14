@@ -30,12 +30,8 @@ your change needs.
 - **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
-- **Gizlang only.** Tools, tests, benchmarks and scripts are Gizlang, one-off conversion and analysis scripts too. Do not
-  run Python, Perl, a shell script or another script language for a task, a check or an edit. One exception: a
-  reference model may run in its own Python, outside the repository, only to make the outputs a port is compared
-  with; prefer the files it published when they answer the question. `giz structure` refuses a script file (rule `script`)
-  that is not a declared source of its package: the Python a Gizlang engine runs, the existing POSIX bootstrap launcher `bin/gizlang`, an installer, a file another
-  system's format sets. Edit source with the Edit tool. When Gizlang lacks something or is slow, fix the language, SDK
+- Write new repository tools in Gizlang. Existing bootstrap and installer scripts must work before a compiler is available.
+  Keep those scripts portable. Use the language of the host for integration fixtures that require it.
   or compiler with a reproduction rather than working around it.
 
 ## Writing
@@ -63,8 +59,6 @@ your change needs.
 
 ## Commands
 
-Before browser verification, run `agent-browser --help`.
-
 ```sh
 bin/gizlang bootstrap              # build the compiler from its seed (after each change of compiler/)
 bin/gizlang check FILE.giz         # errors with source lines, then the tests the edit affects
@@ -78,11 +72,7 @@ bin/gizlang structure              # package imports, concepts and test data aga
 bin/giz version                    # bin/gizlang under the installed command name giz
 ```
 
-- Work in the one main checkout. Make no copy of the tree: no clone, export or temporary folder of it, on this host or
-  a build host. Keep no work-in-progress commit and no temporary branch; commit finished work yourself, in fairly large
-  batches. Edit, `check` while you edit, then run the tests of the changed paths once. Chain dependent steps with `&&`
-  (edit, `check`, build, test): a failed step stops the run, so nothing builds or tests an unchanged file. CI runs the
-  rest. Size a command to end within 10 s; run one over 5 s in the background and keep working meanwhile.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md). Check the files you change and run their focused tests before opening a pull request.
 - Use the profiler and the debugger first, not timers or prints you add by hand. A slow command is profiled before
   it is tuned: record it with `giz profile run` (on a host without `giz`: `GIZLANG_PROFILE=DIR/profile.%p`, then copy
   DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `giz debug`.

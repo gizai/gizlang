@@ -11,15 +11,14 @@ scale, how mature each part is, and how to get help.
 ## Maturity and risk
 
 **How Gizlang is built.** Kyungtae Kim, the founder of Giz Inc., directs a fleet of coding agents that write and
-refactor the code ([Why Gizlang](why-gizlang.md#origin)). Every change passes automated gates before it lands: the
-two-stage LLVM self-hosting bootstrap, `giz structure` ownership and cycle checks, differential test suites, and then
-live `giz.ai` traffic. Not every line has had a human review, and there has been no independent security audit yet,
-so paths that production does not exercise can still hold defects.
+refactor the code ([Why Gizlang](why-gizlang.md#origin)). The project tests compiler bootstrapping, package boundaries and runtime behavior. Human review is incomplete. There has been no independent security audit.
 
 | Subsystem | Maturity | Risk before `1.0`, and what to do about it |
 | --- | --- | --- |
 | Compiler, LLVM codegen, value/CoW memory (`compiler/`, `runtime/`, `sdk/`) | **In daily production use** | Syntax, library names and ABIs change across `0.y`; pin exact toolchain versions in CI and service units. |
 | GPU kernels and paging (`hw/kernel.giz`, `hw/gpu.giz`) | **In daily production use** on NVIDIA Ampere, Ada and Blackwell cards; tested on AMD RDNA/CDNA and Apple silicon | Driver or PCIe quirks on uncommon cards can appear under sustained load; validate on your hardware. |
+| Browser engine (`browser/`) | **Preview** | Test each target site. Layout, scripting and Web API coverage are incomplete. |
+| Device interfaces (`hw/`) | **Hardware-specific** | NPU discovery supports AMD XDNA. RDMA inspects adapter and port attributes through libibverbs. TPM supports random bytes, properties and PCR reads. |
 | Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `gizstack.com`, `bench.gizstack.com` and `giz.ai/ai-game/` | Component APIs and the `.ghtml` / `Surface` contracts still tighten before `1.0`. |
 | Polyglot VM and C/C++ import (`vm/`) | **Preview** (Node-API, CPython 3.15 wheels, Wasm SIMD, Lua, C/C++) | Corner cases of the Node and CPython C APIs remain; load-test third-party packages before you roll them out. |
 | Security boundary | **No independent audit yet** | Never run untrusted multi-tenant code in a process that holds secrets; isolate services in OS containers or VMs. |

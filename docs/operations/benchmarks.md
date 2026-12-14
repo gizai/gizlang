@@ -11,8 +11,15 @@ replace, and the steps to reproduce each one. The measurements of the GizStack c
 on [GizStack documentation](https://platform.gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 
-Each number comes from one file, `bench/results/AREA/SUITE.json`, which its suite writes. This page, the website and
-the READMEs under `bench/` read that file and never copy a number from it.
+## Results at a glance
+
+These links open the recorded values, machine details and test conditions on GitHub.
+
+| Measurement | Results | How to reproduce |
+| --- | --- | --- |
+| Edit to live update | [Median latency by app size](../../bench/results/compiler/live.json) | [Live benchmark](../../bench/compiler/live/) |
+| Web frameworks | [Throughput and latency](../../bench/results/app/frameworks.json) | [Framework benchmark](../../bench/app/frameworks/) |
+| Task scheduling | [Task measurements](../../bench/results/runtime/tasks.json) | [Task benchmark](../../bench/runtime/tasks/) |
 
 ## Reading a table
 

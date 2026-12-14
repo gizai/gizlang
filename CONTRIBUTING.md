@@ -32,7 +32,9 @@ On Ubuntu 24.04 or Debian 12+, install the host build prerequisites:
 sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
 ```
 
-Clone the full repository history (`git clone https://github.com/gizai/gizlang`, without `--depth 1`): `bin/gizlang` builds the bootstrap compiler against the SDK blobs pinned in `compiler/sdk.pin`.
+For a small checkout use `git clone --depth 1 https://github.com/gizai/gizlang`.
+Shallow clones bootstrap from the checked-out SDK. Full clones can reuse the SDK versions in
+`compiler/sdk.pin`. See [bootstrap verification](bootstrap/README.md).
 
 ```sh
 bin/gizlang bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)

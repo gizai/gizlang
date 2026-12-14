@@ -983,11 +983,8 @@ byte-identical IR, and a partial generation emits the same units as a full gener
   identity enters a key: every build is for the baseline CPU ([the language reference](../reference/language.md)). It does not include the
   seed, because the fixed point makes one compiler from one source.
   A changed compiler source gives a new KEY, so a stored compiler is never used for other sources.
-- The compiler sources include `compiler/sdk.pin`, not the SDK. The compiler is built from the SDK
-  modules that it imports as that file names them: the git blob of each one at the last
-  `bin/gizlang pin compiler`. Thus an edit to `sdk/` never bootstraps. The compiler reads the
-  current SDK beside it (`gizlang.sdk`) for the programs that it compiles. `giz ci` also runs
-  `bin/gizlang bootstrap --current-sdk`, which checks the fixed point against the current SDK.
+- A full checkout uses the SDK objects named by `compiler/sdk.pin`. A shallow checkout or source archive uses the current SDK closure and includes it in the compiler cache key.
+  See [Verify the compiler bootstrap](../../bootstrap/README.md) for the stages and checks.
 - It keeps toolchain programs in `$GIZLANG_CACHE/tools/NAME-KEY`. The key is the compiler key,
   the SDK modules that the program imports and the program sources. The program's IR is kept beside it in the build
   folder by its own key, without the runtime: an edit of the runtime or the C library links the program again but

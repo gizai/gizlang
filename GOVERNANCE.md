@@ -6,15 +6,12 @@ report a vulnerability; [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) how we treat ea
 
 ## Maintainers
 
-The maintainers are the members of [@gizai/maintainers](https://github.com/orgs/gizai/teams/maintainers). They
-review and merge pull requests ([CODEOWNERS](.github/CODEOWNERS)), triage issues and make releases. A contributor
-whose changes have been steady and careful over several months may be invited; a maintainer who has been inactive for
-six months steps down and may come back at any time.
+Giz Inc. maintains Gizlang. One maintainer currently reviews contributions through GitHub pull requests.
+The maintainer triages issues, reviews contributions and publishes releases. The project can add reviewers as contributors take responsibility for specific areas.
 
 ## Decisions
 
-- A change is merged when a maintainer approves it and the checks pass: license, secret scan, bootstrap, structure,
-  documents, the tests and the DCO sign-off ([CI](.github/workflows/ci.yml)).
+- Pull requests require maintainer review and the [CI checks](.github/workflows/ci.yml), including the license check, repository history scan, build, tests and DCO sign-off.
 - A larger change (a language feature, a new SDK module, a change of a public API or of a file format) starts as a
   [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml): the problem, the design, what it
   replaces and what it costs. It is discussed in the issue; the maintainers accept or decline it there and say why.
@@ -34,6 +31,5 @@ six months steps down and may come back at any time.
 
 ## Roadmap
 
-The roadmap is the open issues labeled
-[`roadmap`](https://github.com/gizai/gizlang/issues?q=is%3Aopen+label%3Aroadmap), each with what it delivers and
-what is left. Proposals accepted for later get the label too.
+See the [public roadmap](https://platform.gizstack.com/roadmap) for capabilities and milestones.
+Track individual proposals and implementation work in [GitHub issues](https://github.com/gizai/gizlang/issues).

@@ -122,9 +122,8 @@ bin/gizlang test language
 bin/gizlang structure
 ```
 
-To verify the bootstrap, use a clean checkout with full Git history. The launcher builds the first compiler
-from `bootstrap/compiler.ll.xz` and the SDK pinned by `compiler/sdk.pin`. It recompiles from source and compares
-successive compiler IR files byte for byte. A successful run reports `bootstrap: fixed point`.
+The [bootstrap verification guide](bootstrap/README.md) covers both LLVM IR seeds, shallow clones
+and the byte comparison of successive compiler builds.
 This checks convergence. The initial seed and host toolchain remain trusted inputs.
 
 The [documentation contract](docs/DOCUMENTATION.md) gives every fact one owner: user tasks in `docs/guides`, exact
@@ -138,5 +137,6 @@ Ask questions in [Discussions](https://github.com/gizai/gizlang/discussions), re
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
 who decides and how releases are made, and the [changelog](https://platform.gizstack.com/changelog) for release notes.
 
-The language and repository are Apache-2.0 ([LICENSE](LICENSE)). Shipped components keep their licenses in
-[NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).
+This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@giz/llm` and
+`@giz/ai-media` are separate products under the [GizStack EULA](https://gizstack.com/license#gizstack-license).
+Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
