@@ -23,6 +23,11 @@ builds with no warning. Run the commands from the root of a checkout.
 | Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
 | A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
 
+## Complete sample application
+
+Looking for a full, production-deployed codebase written end-to-end in Gizlang beyond single-file recipes?
+
+- **[gizai/gizbench](https://github.com/gizai/gizbench)** ([live site: bench.gizstack.com](https://bench.gizstack.com)) — an open-source cross-engine local LLM benchmark CLI, standard test suites, and live web leaderboard built with Gizlang: native CLI commands, concurrent HTTP/SSE client orchestration, typed database persistence, and `.ghtml` server-rendered pages in one repository.
 
 ## The command line on these recipes
 

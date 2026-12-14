@@ -4,7 +4,7 @@
 
 **A native language with TypeScript syntax: typed data, live web apps, GPUs and devices in one toolchain.**
 
-[Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
+[Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Playground](https://gizstack.com/play) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://gizstack.com/docs/quickstart)
@@ -51,6 +51,9 @@ cd my-app && giz live app.ts
 ```
 
 Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
+For more code, browse [examples/](examples/README.md) or explore a complete open-source sample application in
+[gizai/gizbench](https://github.com/gizai/gizbench) (the native benchmark CLI and live web leaderboard behind
+[bench.gizstack.com](https://bench.gizstack.com), written end-to-end in Gizlang).
 
 Or run a language model on your own machine, behind an OpenAI- and Anthropic-compatible API and a web console:
 
@@ -77,7 +80,7 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Move an existing application to GizStack | [Migrate](https://gizstack.com/docs/platform/migrate) |
 | Use Giz cloud services and Inference plugins | [GizStack docs](https://gizstack.com/docs) |
-| Run a complete example | [Labs](docs/labs/) |
+| Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [gizai/gizbench](https://github.com/gizai/gizbench) (complete CLI + live web app) |
 | Run language models, or use GizStack products | [GizStack Inference](https://gizstack.com/inference) · [GizStack docs](https://gizstack.com/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
