@@ -146,7 +146,8 @@ const page = {
   detach: (n) => at(n).remove(),
   adopt: (n) => id(D.adoptNode(at(n))),
   parse: (markup) => {
-    const d = Document.parseHTMLUnsafe ? Document.parseHTMLUnsafe(markup) : new DOMParser().parseFromString(markup, "text/html");
+    // Live ranges are delimited by comments. parseHTMLUnsafe can discard them.
+    const d = new DOMParser().parseFromString(markup, "text/html");
     shadow(d);
     for (const t of d.querySelectorAll("template[data-fill]")) fill(t);
     parsedDocs.push(d);

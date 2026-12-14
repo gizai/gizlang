@@ -46,7 +46,16 @@ self.addEventListener("fetch", (e) => {
         e.waitUntil(caches.open(V).then((x) => x.put(k, c)));
       } else e.waitUntil(caches.open(V).then((x) => x.delete(k)));
       return s;
-    }).catch(() => caches.open(V).then(async (cache) => (await cache.match(k))
-      || (r.mode == "navigate" ? (await cache.match(F)) || Response.error() : Response.error()))),
+    }).catch(async () => {
+      const cache = await caches.open(V);
+      const saved = await cache.match(k);
+      if (!saved) return (r.mode == "navigate" && await cache.match(F)) || Response.error();
+      // Mark only a real cache fallback. A device without Internet may still reach the app over HTTP.
+      const headers = new Headers(saved.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      const body = (await saved.text()).replace("<html", "<html data-offline");
+      return new Response(body, { headers });
+    }),
   );
 });
