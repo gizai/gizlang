@@ -201,7 +201,12 @@ int64_t gizlang_native_run_plugin(
     gizlang_system_arguments(prev_argc, prev_argv);
     free(argv);
     free(args_copy);
-    if (*status) return 0;
+    /* Report any uncaught plugin fault and return non-zero so failed commands never exit 0. */
+    if (*status) {
+        gizlang_fault_report(ctx, *status);
+        *status = 0;
+        return 1;
+    }
     return (int64_t)gizlang_main_status(result, kind);
 }
 /* Preloads libgiz_sdk-media into global symbol scope beside the thin bin/gizlang executable so live generations
