@@ -389,6 +389,8 @@ static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ra
 }
 int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
+    /* Settle thread-local marked/shared counters before pool workers slice work.budget; a parked caller cannot settle them for workers. */
+    gizlang_memory_settle((int64_t *)ctx);
     const int64_t initial_budget = ctx->memory_remaining;
     Work work = { run, shared, cells, count, size, initial_budget, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
     work.live_generation = gizlang_live_pin(1);
