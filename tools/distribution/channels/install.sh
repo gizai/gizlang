@@ -296,7 +296,8 @@ main() {
 		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
-	kb=$(du -sk "$root" 2>/dev/null | cut -f 1)
+	# Measure only the installed version + bin (avoid scanning user data/models/apps inside $root).
+	kb=$(du -sk "$root/bin" "$root/versions/toolchain-$target-$version-"* 2>/dev/null | awk '{s+=$1} END {print s+0}')
 	if [ "${kb:-0}" -ge 1024 ]; then
 		size_text="$(( (kb + 512) / 1024 )) MB"
 	else
