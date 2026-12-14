@@ -17,7 +17,7 @@ import * as Http from "gizlang/http";
   - `system.giz`, `task.giz`, `time.giz`, `path.giz`: capability-based OS access (`System`, `Dir`, `Stream`), tasks, channels, `Task.Cell`, and civil/monotonic clocks.
   - `crypto.giz`, `compress.giz`, `json.giz`, `math.giz`, `stats.giz`: SHA-2/SHA-3, AES-GCM, ChaCha20-Poly1305, Ed25519, P-256, Argon2id, Deflate/Gzip/Zstd/LZ4, JSON, and SIMD math.
 - `sdk/format/` (`package: sdk-format`): file and wire formats (`csv.giz`, `html.giz`, `jinja.giz`, `pdf.giz`, `image.giz`, `protobuf.giz`, `journal.giz`, `erasure.giz`, `mp4.giz`, `npy.giz`).
-- `sdk/net/` (`package: sdk-net`): network protocols (`http.giz` for HTTP/1.1, HTTP/2, and HTTP/3, `quic.giz`, `recovery.giz`, `tls.giz`, `acme.giz`, `grpc.giz`, `webrtc.giz`, `mesh.giz`, `gateway.giz`).
+- `sdk/net/` (`package: sdk-net`): network protocols (`http.giz` for HTTP/1.1, HTTP/2, and HTTP/3, `quic.giz`, `recovery.giz`, `tls.giz`, `acme.giz`, `grpc.giz`, `webrtc.giz`, `mesh.giz`, `gateway.giz`, `cdp.giz`).
 - `sdk/media/` and `sdk/window/` (`package: sdk-media`): audio synthesis/capture (`audio.giz`), camera streams (`camera.giz`), media playback (`player.giz`), and desktop windows (`window.giz`).
 - `sdk/sql/` (`package: sdk-sql`): unified SQL driver interface (`sql.giz`) over PostgreSQL wire protocol (`postgres.giz`), SQLite (`sqlite.giz`), and ODBC (`sdk/sys/odbc.giz`).
 

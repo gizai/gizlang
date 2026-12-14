@@ -968,7 +968,7 @@ packages of `structure/packages`, and a module imports only its own layer and th
 | --- | --- |
 | `sdk/core/` | Language values, text, collections, system, tasks, time, JSON, crypto, compression, regex, locale |
 | `sdk/format/` | CSV, HTML, PDF, images, protobuf, journal, erasure codes |
-| `sdk/net/` | HTTP 1-3, TLS, gRPC, mesh, gateway, ACME, metrics, the model hub client, workers |
+| `sdk/net/` | HTTP 1-3, TLS, gRPC, mesh, gateway, ACME, metrics, CDP browser client, the model hub client, workers |
 | `sdk/media/`, `sdk/window/` | Audio, cameras, media playback, and desktop windows |
 | `sdk/sql/` | PostgreSQL, SQLite and ODBC clients |
 
@@ -1398,6 +1398,13 @@ text in the Prometheus exposition format 0.0.4.
   the base unit. `scale` (a power of ten) is the number of base units in one exposed unit.
 - `text(metrics)` is the exposition text. `handler(metrics)` is the `GET /metrics` response.
 - Two declarations of the same series share one value (`Task.atomicGlobal`).
+
+### `gizlang/cdp`
+
+Headless Chromium automation over the Chrome DevTools Protocol (`WebSocket` + JSON-RPC) for end-to-end browser tests, screenshots, and live UI recording.
+
+- `open(url, screen)` launches Chromium's headless shell (`GIZLANG_BROWSER`, or the newest Playwright shell under `~/.cache/ms-playwright`) on a private profile and attaches to one page (`desktop()`, `phone()`).
+- `Browser.goto`, `Browser.eval`, `Browser.require`, `Browser.until`, `Browser.settled`, `Browser.tap`, `Browser.tapAt`, `Browser.dragAt`, `Browser.enter`, `Browser.key`, `Browser.screenshot`, `Browser.call`, and `Browser.dispose` drive the page and collect uncaught `problems`, `dialogs`, and `logged` console errors.
 
 ### `gizlang/xlsx`
 
