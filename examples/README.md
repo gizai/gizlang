@@ -21,8 +21,8 @@ builds with no warning. Run the commands from the root of a checkout.
 | Devices and sensors | [systems/devices.giz](systems/devices.giz) | `giz examples/systems/devices.giz` | `@giz/hw` |
 | Calling C | [systems/ffi.giz](systems/ffi.giz) | `giz examples/systems/ffi.giz` | `declare function` |
 | Memory: values, Refs, limits | [systems/memory.giz](systems/memory.giz) | `giz examples/systems/memory.giz` | `gizlang/memory` |
-| A live web app | [apps/todo](apps/todo) | `giz live examples/apps/todo/app.ts` | GizApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
-| Rich-client islands & local state | [apps/islands](apps/islands) | `giz examples/apps/islands/main.giz` | `Server.enhancement`, `data-props`, `data-on` rollback, `data-own`, declarative routes |
+| A live web app | [apps/todo](apps/todo/app.ts) | `giz live examples/apps/todo/app.ts` | GizApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
+| Rich-client islands & local state | [apps/islands](apps/islands/main.giz) | `giz examples/apps/islands/main.giz` | `Server.enhancement`, `data-props`, `data-on` rollback, `data-own`, declarative routes |
 
 ## Complete sample application
 

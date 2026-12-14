@@ -11,28 +11,28 @@ you walk through a model, its pages, an Action, sign-in and grants, and the test
   with Next.js.
 - Each example ran on the current toolchain. Each response is the real response, from `curl`
   or from a browser. Long output is trimmed (`…`).
-- A section with a status badge describes GizApp (`gizapp`). Every other section runs on
+- A section with a status badge describes GizApp (`@giz/app`). Every other section runs on
   the SDK modules of the released toolchain.
 - To install the toolchain, refer to the [installation guide](../quickstart.md). For the
   `giz` command, refer to the [command line guide](command-line.md).
 
 ## What GizApp is
 
-GizApp is the `gizapp` library shipped with the toolchain, so a project needs no other
-installation. Import the web library as `gizapp` and standard modules as `gizlang/NAME`; the GizDB data library (`@giz/db`,
-a separately installed component: `giz component add db`) is `gizdb`:
+GizApp is the `@giz/app` library shipped with the toolchain, so a project needs no other
+installation. Import the web library as `@giz/app` and standard modules as `gizlang/NAME`; the GizDB data library (`@giz/db`,
+a separately installed component: `giz component add db`) is `@giz/db`:
 
 | Module | Use it for |
 | --- | --- |
 | `gizlang/http` | The HTTP server (`serve`), `Request`, `Response`, headers, streamed replies; routes (`router`, `Route`, `resolve`, `href`), redirects, cookies, static files, URL encoding, gzip |
 | `gizlang/html` | The `Html` type that markup compiles to, `each`, `when`, `Shadow` (declarative shadow DOM) |
-| `gizapp` | GizApp: what an app is written with: pages (`Pages`), components, forms, actions, live views, content and data views |
-| `gizapp/server` | The server under an app: the shell, routes with a context (`Server.route`, `Server.path`, `Server.typed`, `Server.before`, `Server.limited`, `Server.serve`), static pages (`Server.prerender`), listening and sessions |
-| `gizmodel/model` | The record model: annotations, `Shape`, input checks, `Rejection`, DDL and JSON ([Model your data](model.md)) |
-| `gizmodel/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
-| `gizmodel/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
+| `@giz/app` | GizApp: what an app is written with: pages (`Pages`), components, forms, actions, live views, content and data views |
+| `@giz/app/server` | The server under an app: the shell, declarative routes (`Server.route`, `Server.get`/`post`/`put`/`patch`/`del`, `Server.group`, `Server.path`, `Server.typed`), middleware (`Server.before`, `Server.wrap`, `Server.protectOrigin`, `Server.withCors`, `Server.withGzip`, `Server.limited`, `Server.renderCache`/`RenderCache.routes`), dispatch (`Server.dispatch`/`serve`), extractors (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), static pages (`Server.prerender`), listening and sessions |
+| `@giz/model/model` | The record model: annotations, `Shape`, input checks, `Rejection`, DDL and JSON ([Model your data](model.md)) |
+| `@giz/model/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
+| `@giz/model/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
 | `gizlang/sql/sqlite` | An embedded SQLite database |
-| `gizlang/security` | Signed session tokens |
+| `gizlang/security` | Signed session tokens and typed claim tokens (`Security.signClaims<T>`, `Security.verifyClaims<T>`) |
 | `gizlang/tls` | HTTPS with your certificate |
 | `gizlang/test` | vitest's `test` and `expect` for `X.test.giz` files (also as `vitest`) |
 
@@ -49,16 +49,18 @@ syntax as TSX; its descriptive name is GSX. Both compile to the writes of `gizla
 :::status{of="gizapp"}
 :::
 
-You walk through Atlas, the reference app (`examples/apps/atlas`):
+You walk through Atlas, the reference app shown in the listings below (for runnable examples in this
+repository, see [`examples/apps/todo`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo) and
+[`examples/apps/islands`](https://github.com/gizai/gizlang/tree/main/examples/apps/islands)):
 a revenue workspace of deals with a live overview, an editable grid, a page for each deal, a Markdown page, an admin
 screen, sign-in, per-deal grants, one Action of its own and an agent's tools. One schema gives the table, the forms
 and their checks, the admin screens and the tools. The same pages on `gizlang/http` alone, without a model, are
-`examples/app/http`.
+[`examples/app/http`](https://github.com/gizai/gizlang/tree/main/examples/app/http).
 
 ### Before you start
 
 - Install the toolchain. `giz` must be on your `PATH`.
-- Run the commands in `examples/apps/atlas`. The app listens on port 8080 of 127.0.0.1; `PORT=8081` takes another.
+- Put the files below in a project folder (or start from `examples/apps/todo`) and run the commands there. The app listens on port 8080 of 127.0.0.1; `PORT=8081` takes another.
 
 ### Step 1: write the model
 
@@ -254,7 +256,7 @@ export function main(): i64 {
 
 - `.admin("/admin")` adds the list, detail and create screens of every table, and `.actions(() => [share().any])` lists the
   Action beside the five tools of each table.
-- With a password, `signIn` signs people in at `/auth/sign-in` (gizapp Auth, its tables in the schema `auth`).
+- With a password, `signIn` signs people in at `/auth/sign-in` (`@giz/app` `Auth`, its tables in the schema `auth`).
   Without one, every request acts as the one owner: right for an app on your own machine.
 - `listen` serves with the design system, compression, ETags and security headers.
 
@@ -687,8 +689,12 @@ In a Chromium browser, the element had its shadow root from the HTML. After two 
 `5`, and the light DOM `<span>` still said `clicks`.
 
 - The script does not make the DOM again. It only adds behavior to the DOM that the server sent.
-- With GizApp, browser code can also be Gizlang: `client` compiles it to WebAssembly, and a live
-  update replaces it in place.
+- With GizApp, register an island Web Component once on the shell with `Server.enhancement(shell, tag, script, style)`:
+  the kernel loads its module and style only on pages or patches that contain that tag. Pass typed JSON state via
+  `data-props`, map `CustomEvent`s to server actions via `data-on="event:action"` (optimistic UI with automatic server
+  rollback on refusal), and mark client-owned subtrees with `data-own` so live morphs preserve them. See
+  [`examples/apps/islands/main.giz`](https://github.com/gizai/gizlang/blob/main/examples/apps/islands/main.giz).
+- Browser code can also be Gizlang: `client` compiles it to WebAssembly, and a live update replaces it in place.
 
 ### Handle forms and validate input
 
@@ -713,10 +719,10 @@ the form, its parser and its validation. Without a model, the pattern is:
 - `Forms.form(shape, fields)` writes the form of a Shape, and `Server.inputs(request, shape)` reads and
   checks it. A file field (`@File`) makes the form multipart ([Take files in a form](#take-files-in-a-form)).
 
-For a form that changes data, also check that the request comes from your site. A browser sends
-`Sec-Fetch-Site` and `Origin` headers. Read them with `Http.header(request.headers, name)`.
-Cookies from `Http.setCookie` are `SameSite=Lax`, so other sites do not send them with a cross-site
-`POST`.
+For routes that change data, wrap the route list with `Server.protectOrigin(routes)` so cross-site
+`POST`, `PUT`, `PATCH`, and `DELETE` requests are refused (`403`) before handlers run, and parse
+URL-encoded form fields with `Server.formBody(request)`. Cookies from `Http.setCookie` are `SameSite=Lax`,
+so other sites do not send them with a cross-site `POST`.
 
 ### Take files in a form
 
@@ -815,7 +821,7 @@ Put attributes on a form (`data-a`):
 
 The parts, tokens and themes of every screen are in [Design screens](design.md).
 
-GizApp includes accessible components in `gizapp` that render standard HTML controls with proper ARIA attributes:
+GizApp includes accessible components in `@giz/app` that render standard HTML controls with proper ARIA attributes:
 
 ```html
 <script>
@@ -848,6 +854,12 @@ supplies the keyboard, the language and right-to-left layout. `Combobox` adds th
 (`Web.comboboxScript()`, register it with `Server.enhancement`): the arrow keys move, Enter chooses, Escape closes, and an
 IME composition is left alone. `Web.uiStyle()` covers dark mode, `prefers-contrast`, `forced-colors`,
 `prefers-reduced-motion`, right-to-left and print.
+
+For site navigation and data lists:
+
+- `SiteHeader` uses Priority+ overflow on wide viewports (`fitNavs` moves overflowing tail links into a native `More` popover menu) and collapses links into a full-screen sheet below 900 px.
+- `FeedLayout` gives chronological feeds (changelogs, release notes, archives) a sticky grouped index rail (`sections`, optional `toolbar`) that opens as a bottom sheet on narrow screens.
+- `Region` accepts optional `frame` (morphs "Show more" batches in place without a full navigation) and `autoload` (`""` for continuous or a cap such as `"2"` to trigger automatically near the viewport).
 
 ### Add search to a page
 
@@ -912,7 +924,7 @@ In SQL, the same search is `match(column, query, 'typeahead')`, and `highlight` 
 list as the agent tools at `/_tools`), the subscription path and the served files. It is made from the declarations,
 so it cannot disagree with them.
 
-A site of pages (`gizapp/pages`) answers `/_contract` from its router: each page and each endpoint with the methods
+A site of pages (`@giz/app/pages`) answers `/_contract` from its router: each page and each endpoint with the methods
 that the endpoint exports. A page event (`onclick`, a bound field) is not in the contract. It is a form action of a
 rendered page and needs that page's revision. Give an agent an endpoint or an action for each operation it must do.
 
@@ -1146,7 +1158,9 @@ In `howto/server.giz` above:
   sets it with `Http.setCookie`. The cookie has `Path=/`, `HttpOnly` and
   `SameSite=Lax`, and `Secure` when you pass `secure`; `giz doc Http.setCookie` gives the rules.
 - `GET /me` reads the cookie with `Http.cookie`, and checks it with `Security.verified`. A token
-  is valid for 30 days (`Security.SESSION_LIFE`).
+  is valid for 30 days (`Security.SESSION_LIFE`). For typed claim payloads (such as custom passes or API tickets),
+  `Security.signClaims<T>(key, claims)` and `Security.verifyClaims<T>(key, token)` encode and decode any Gizlang
+  record `T` in the same wire format.
 
 ```sh
 curl -i http://127.0.0.1:61103/me
@@ -1180,7 +1194,7 @@ Sign in first
 - The example makes a new random secret at each start. Thus a restart signs out all users. In a
   real app, keep the secret in your database or in a protected file.
 - The example signs in without a password, to show the cookie flow only. Use
-  `Crypto.argon2id` from `gizlang/crypto` if you store passwords (or the `gizapp` auth module, which
+  `Crypto.argon2id` from `gizlang/crypto` if you store passwords (or the `@giz/app` auth module, which
   does it for you), or deploy to GizStack and use its sign-in.
 - Add the `Secure` attribute to the cookie when you serve HTTPS.
 
@@ -1189,32 +1203,64 @@ Sign in first
 :::status{of="gizapp"}
 :::
 
-A rule that holds for many routes is written once. `Server.before(routes, check)` runs `check` ahead of
-the handler of each route in the table. `check` gets the context, the request and the parameters.
-It answers in the handler's place, or gives `Option.none()` to let the route run:
+Declare routes with `Server.get`, `Server.post`, `Server.put`, `Server.patch`, `Server.del`, and
+`Server.group(prefix, routes)`. Compose policies across a route list with `Server.before(routes, check)`,
+`Server.wrap(routes, around)`, `Server.protectOrigin(routes)` (same-origin guard for unsafe methods),
+`Server.withCors(routes, ...)`, `Server.withGzip(routes)`, and `cache.routes(routes, seconds, tags)` on a
+`Server.renderCache`. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode
+JSON answers with `Server.jsonReply`, and run the compiled router with `Server.dispatch(router, context, request)`:
 
 ```typescript gizlang
 import {Option} from "gizlang/core";
 import * as Http from "gizlang/http";
 import * as Server from "@giz/app/server";
 
-type Site = { secret: bytes; };
+type Site = { secret: bytes; version: i64; };
+type NoteInput = { title: string; };
 
-function page(path: string, text: string): Http.Route<Server.Handle<Site>> {
-    return Http.Route("GET", path, Server.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
-        return Http.text(Http.STATUS_OK, text);
-    }));
-}
-function signedIn(site: Site, request: Http.Request, p: Http.Params): Option<Http.Response> {
+function signedIn(site: Site, request: Http.Request, _params: Http.Params): Option<Http.Response> {
     match (Server.principal(site.secret, request, sys.time())) {
-        Option.some(name) => { return Option.none(); }
+        Option.some(_name) => { return Option.none(); }
         Option.none() => { return Option.some(Http.redirect(Http.STATUS_SEE_OTHER, "/login")); }
     }
 }
-export function routes(): Http.Router<Server.Handle<Site>> {
-    let all = [page("/", "home"), page("/login", "sign in")];
-    for (const r of Server.before([page("/account", "account"), page("/settings", "settings")], signedIn)) { all.push(r); }
-    return Http.router(all)!;
+
+export function router(): Http.Router<Server.Handle<Site>> {
+    const cache = Server.renderCache<Site>((site) => site.version);
+    const publicPages = cache.routes(Server.withGzip<Site>([
+        Server.get<Site>("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home")),
+        Server.get<Site>("/login", (_site, _req, _p) => Http.text(Http.STATUS_OK, "sign in"))
+    ]), 60, ["pages"]);
+    const api = Server.withCors<Site>(Server.group<Site>("/api", [
+        Server.get<Site>("/search", (_site, req, _p) => {
+            const q = Server.queryOf(req);
+            return Server.jsonReply({ query: q.get("q") });
+        }),
+        Server.post<Site>("/notes", (_site, req, _p) => {
+            try {
+                const body = Server.jsonBody<NoteInput>(req);
+                return Server.jsonReply({ title: body.title }, Http.STATUS_CREATED);
+            } catch (err: Http.Response) {
+                return err;
+            }
+        })
+    ]));
+    const account = Server.protectOrigin<Site>(Server.before<Site>([
+        Server.get<Site>("/account", (_site, _req, _p) => Http.text(Http.STATUS_OK, "account")),
+        Server.post<Site>("/settings", (_site, req, _p) => {
+            try {
+                const form = Server.formBody(req);
+                return Http.text(Http.STATUS_OK, form.get("theme"));
+            } catch (err: Http.Response) {
+                return err;
+            }
+        })
+    ], signedIn));
+    const logged = Server.wrap<Site>(publicPages.concat(api).concat(account), (site, req, params, next) => {
+        const res = next(site, req, params);
+        return Http.Response(res.status, res.headers.concat([Http.Header("x-app", "1")]), res.body);
+    });
+    return Http.router(logged)!;
 }
 ```
 
@@ -1232,13 +1278,11 @@ import * as Server from "@giz/app/server";
 
 type Site = { name: string; };
 
-function page(path: string, text: string): Http.Route<Server.Handle<Site>> {
-    return Http.Route("GET", path, Server.Handle((site: Site, request: Http.Request, p: Http.Params): Http.Response => {
-        return Http.text(Http.STATUS_OK, text);
-    }));
-}
 export function routes(): Vec<Http.Route<Server.Handle<Site>>> {
-    return Server.limited([page("/", "home"), page("/search", "results")], 600, 60000, ["203.0.113.1"]);
+    return Server.limited<Site>([
+        Server.get<Site>("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home")),
+        Server.get<Site>("/search", (_site, _req, _p) => Http.text(Http.STATUS_OK, "results"))
+    ], 600, 60000, ["203.0.113.1"]);
 }
 ```
 
@@ -1440,7 +1484,7 @@ giz i18n . --check       # in CI: fail when a catalog is incomplete or a transla
   language. The language picker's links add `?hl=ko`, and a cookie keeps the choice for a year. A browser that opens an
   English address while its languages say otherwise is sent to its own language's address (307); a crawler is not. Each
   page carries its `hreflang` alternates.
-- An application behind a sign-in keeps one address for every language with `byCookie(site)` (`gizapp/pages`):
+- An application behind a sign-in keeps one address for every language with `byCookie(site)` (`@giz/app/pages`):
   the person's choice, then the browser's `Accept-Language`, picks the language.
 
 ## Explanation: how GizApp differs from Next.js
@@ -1468,10 +1512,14 @@ is a value: method, pattern and a typed target. The router compiles all declarat
 and refuses ambiguity. Thus:
 
 - With `Http.Router<Endpoint>`, the compiler checks that `match (found.target)` handles each endpoint. With
-  `Server.route`, the target is the handler, and `Server.serve` calls it with the context of the app.
-- Links come from the same declaration (`route.href(params)`), so a changed pattern changes each link.
-- One policy runs ahead of many routes (`Server.before`).
-- 404, 405 with `Allow`, and `HEAD` come from the router, not from each handler.
+  `Server.get`/`post`/`put`/`patch`/`del` and `Server.group`, the target is a `Server.Handle<C>`, and `Server.dispatch`
+  calls it with the context of the app.
+- Links come from the same declaration (`route.href(params)` or `Server.link`), so a changed pattern changes each link.
+- Policies, origin checks, CORS, gzip, rate limits, and render caching wrap route lists declaratively (`Server.before`,
+  `Server.wrap`, `Server.protectOrigin`, `Server.withCors`, `Server.withGzip`, `Server.limited`, `RenderCache.routes`).
+- Extractors decode inputs and replies directly into typed records (`Server.jsonBody<T>`, `Server.jsonReply`,
+  `Server.formBody`, `Server.queryOf`).
+- 404, 405 with `Allow`, and `HEAD` come from `Server.dispatch`, not from each handler.
 
 ### Actions are ordinary typed functions
 
@@ -1499,5 +1547,5 @@ separate bundler.
 - [GizApp](https://gizstack.com/gizapp): models, Actions, live views and the CMS.
 - [Model your data](model.md): record declarations, validation, migrations and access policy.
 - [Data access](data-access.md): the DAL, typed queries, external databases, transactions and live feeds.
-- The official examples ([the examples index](https://github.com/gizai/gizlang/blob/main/examples/README.md)): `examples/apps/atlas` is the complete app of this guide.
+- The official examples ([the examples index](https://github.com/gizai/gizlang/blob/main/examples/README.md)): `examples/apps/todo` (live app), `examples/apps/islands` (Web Component islands), and `examples/app/http` (HTTP routes and forms without a model).
 - [Deploy to GizStack](https://gizstack.com/docs/platform/deploy): your app at its own address.

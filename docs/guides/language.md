@@ -980,7 +980,7 @@ server got: ping
 - `sys.listen(host, 0)` selects a free port. `listener.port()` gives it.
 - `sys.connect(host, port)` opens a TCP `Stream`.
 - `accept` and `readAll` suspend only the calling task.
-- For HTTP servers and routing, use `gizlang/http` (and `@giz/app/server` for declarative `route`, `group`, `before`, `wrap`, `protectOrigin`, `withCors`, `jsonBody<T>`, `jsonReply<T>`, and `dispatch`). For HTTPS/URL requests, use `gizlang/tls` (`Tls.get`, `Tls.post`, `Tls.postJson`, `Tls.fetchUrl`).
+- For HTTP servers and routing, use `gizlang/http` (and `@giz/app/server` for declarative `route`, `get`/`post`/`put`/`patch`/`del`, `group`, `before`, `wrap`, `protectOrigin`, `withCors`, `withGzip`, `RenderCache.routes`, `jsonBody<T>`, `jsonReply<T>`, `formBody`, `queryOf`, and `dispatch`). For signed typed claim tokens, use `gizlang/security` (`Security.signClaims<T>`, `Security.verifyClaims<T>`). For HTTPS/URL requests, use `gizlang/tls` (`Tls.get`, `Tls.post`, `Tls.postJson`, `Tls.fetchUrl`).
 
 ### Typed JSON serialization
 
