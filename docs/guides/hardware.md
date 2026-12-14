@@ -37,7 +37,7 @@ function that uses it. Grant access to the device you need rather than running a
 The compute internals distinguish backend implementation and measured hardware results.
 Do not infer physical-device support from a code-generation test alone.
 
-## Freestanding CPUs and GizOS
+## Freestanding CPUs
 
 The native compiler can also emit freestanding code for ARMv6, ARMv7, AArch64,
 RV32, RV64, Xtensa LX7 and AVR. This is cross-compilation from the supported development

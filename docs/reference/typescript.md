@@ -344,8 +344,8 @@ same module, so a test file written for them runs unchanged ([command line](../g
 
 ## TypeScript files
 
-A `.ts` file is Gizlang source when the nearest `package.json` above it has a `gizlang` field or depends on `gizlang`,
-`gizapp` or `gizdb`, it is not below `node_modules`, and it imports no npm package of the project's `node_modules`. The
+A `.ts` file outside `node_modules` can be Gizlang source. Give its nearest `package.json` a `gizlang` field
+and use imports that resolve without npm packages. The
 compiler compiles it statically, as a `.giz` file; it never goes to the JavaScript engine. A form that cannot compile
 statically is a compile error. The same file runs on Node (`node app.ts`), Bun (`bun app.ts`) and Deno
 (`deno run -A app.ts`) with no build; `giz run --on node app.ts` (or `bun`, `deno`) does the same, and `giz app.ts` runs

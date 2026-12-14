@@ -1373,16 +1373,14 @@ an app's preferences, a service's configuration.
   and stored as T writes it. `partial<T>(pattern, base, rule)` keeps a layer: only the fields given, each checked as
   T's. `untyped(pattern)` takes any JSON.
 - `open(medium, schemas): State`. A medium keeps the keys: `tomlFile(dir, name)` (one TOML file, `revision = N` then
-  one entry a path, written whole at each flush through a temporary file and a rename), or the KV engine's log
-  (`gizdb/kv/local` `medium(open(dir))`). A program imports the medium it keeps, so a small image links this module and
-  `gizlang/toml` alone.
+  one entry per path, written as a whole at each flush through a temporary file and a rename).
 - `get`, `read<T>`, `list(prefix)`. `commit(edits)` runs puts, RFC 7396 patches and deletes, each on the condition
   `expect` (the path has not changed after that revision; 0: it is absent), all or nothing, durable when it answers.
   `changes(prefix, after)` gives each path changed after a revision once, at its last change; a reader too far behind
   gets the prefix whole (`reset`).
 - `serve(state, listener, stop, admit)` answers JSON-RPC 2.0 lines on a unix-domain socket: get, list, commit,
   watch and revision, each path through `admit` with the peer's credentials. Commits that arrive together share one
-  flush. `connect(socket)` is its client; `gizdb state` its command line.
+  flush. `connect(socket)` is its client.
 
 
 ### `gizlang/metrics`

@@ -16,14 +16,12 @@ GizApp is one library (`gizapp`) in four build units, each compiled once and lin
 | `app-host` | `gizapp/host`, `gizapp/tui`, `gizapp/window`, `gizapp/play` | `app`, `app-surface`, `browser`, `game` |
 
 GizBrowser hosts the client kernel natively, so it depends on `app-client` and not on the framework. A web server
-loads only the framework. A terminal or window app adds its host and renderer. Only an app with a surface links
-`gizgame`. The units have no separate package or import name. `gizdb/app` (unit `db-app`) runs an app on a GizDB folder
-of its own process: the database engine (`db`) does not depend on GizApp.
+loads only the framework. A terminal or window app adds its host and renderer.
 
 | Topic | Owner |
 | --- | --- |
 | Languages: messages, catalogs, request language | [Localization](localization.md) |
-| Durable data: identities, transactions, query dependencies | GizDB |
+| Durable data and transactions | `@giz/model/data` and `gizlang/sql` |
 
 The current product, documentation and diagnostics use English.
 
@@ -68,7 +66,7 @@ Thus the architecture has these independent responsibilities:
 | HTML output | `sdk/format/html.giz`, `app/html.giz`, `app/markdown.giz` | Escaped typed output and explicit trusted markup |
 | App shell and browser behavior | `app/app.giz`, `app/kernel.giz` | Assets, navigation, updates and the interaction lifecycle each have one owner |
 | Domain schema and actions | `model/model.giz`, generated domain contracts | Server validation, forms and tool descriptions come from one declaration |
-| Persistent data and live changes | `model/store.giz` and `model/relay.giz` (external SQL stores: a change log and a long poll), `model/data.giz` (the database maintainers: `db.follow` over a GizDB watch), existing storage and GizDB owners. One delivery path is the target (the database maintainers, the web maintainers). | One committed truth. Derived views can be built again. |
+| Persistent data and live changes | `model/data.giz` and `model/relay.giz` | The SQL store records changes with each transaction. |
 | Tasks and resource admission | `sdk/core/task.giz`, `sdk/core/system.giz`, existing runtime | Bounded lifetime, memory, output and concurrency |
 | Hosted projects and deployment | GizStack (`stack/`), a user of the public API ([§8](#giz-apps-on-gizapp)) | Tenant isolation, immutable provenance and reversible publication |
 
@@ -111,8 +109,7 @@ private. The web maintainers own this section. The database maintainers own the 
 - An application imports `gizapp` for the framework and `gizlang/http` for the protocol. It
   does not import a file from `app/`.
 - `gizlang/http` is an SDK module. Storage, the database and the tools can import it.
-- `gizapp` is above `db` (`PACKAGES`). No SDK module, `fs/`,
-  `db/` or `tools/` file imports it. Thus the framework can use the database without a cycle.
+- The framework imports the model layer. Record schemas can be used without a web server.
 
 ### Exports of `gizlang/http`
 
@@ -140,17 +137,17 @@ column. `tests/app/facade.test.giz` imports `gizapp` as an application does.
 | Markdown (namespace `Markdown`) | `Markdown.render`, `Markdown.blocks`, `Markdown.patch`; the one parse of a content page: `Markdown.parse`, `Markdown.Document`, `Markdown.Hooks`, `Markdown.Link`, `Markdown.Fence`, `Markdown.Directive`, `Markdown.Reference`, `Markdown.Attribute` | `app/markdown.giz` |
 | Content (the CMS, [§7](#content); namespace `Content`) | `Content.Site`, `Content.Collection`, `Content.Source`, `Content.Binding`, `Content.Block`, `Content.Entry`, `Content.Item`, `Content.Section`, `Content.Menu`, `Content.Tree`, `Content.View`, `Content.Loaded`, `Content.Found`, `Content.Live`, `Content.Access`, `Content.Problem`, `Content.Target`, `Content.load`, `Content.check`, `Content.routes`, `Content.handle`, `Content.markdownPath` | `app/content.giz` |
 | Site and documentation components | `Labels`, `Link`, `Heading`, `Callout`, `HereLink` (a link that is aria-current when here), `calloutKinds`, `Tabs`, `Panel`, `steps`, `cards`, `Code` (code or a command with a Copy button; a Markdown fence renders the same ui-code markup), `LocalTime` (an instant that the page client shows in the reader's time zone), `Search`, `SiteHeader`, `SiteFooter`, `NavSection`, `DocsLayout`, `FeedLayout`, `Pager`, `toc`, `PageActions`, `Stored`, `EditList`, `Editor`, and the props type of each component (`CalloutProps`, `TabsProps`, `SearchProps`, `SiteHeaderProps`, `SiteFooterProps`, `DocsLayoutProps`, `FeedLayoutProps`, `PagerProps`, `PageActionsProps`, `EditListProps`, `EditorProps`) | `app/components/ui.ghtml` |
-| Records in GizDB or SQL (namespaces `Data`, `model/data.giz`, and `Query`, `model/query.giz`) | `Data.Db`, `Data.open` with `{ engine }` (the typed records of a GizDB engine this process serves (`Embedded.serve`), read on the thread whose System it takes; `engine.connect(name)` reads through the data actor, for a factory that may make no state of its thread), `Data.connect` (any store: the engine when this process serves it, else SQL on SQLite or PostgreSQL with a `db/feed` for live views; a parameter of a blob, vector or temporal type needs GizDB), `db.inSchema` (the same records in a PostgreSQL or GizDB schema: every table it installs, reads and writes is `schema.table`, and a write names its one table), `db.transaction` (one transaction for a piece of work, such as a page action: a refused write undoes it all; a `db.transaction` of a `Data.Db` that is already in one is a savepoint of that transaction, whose refusal undoes its own writes only), `db.install` (the tables, indexes and columns that are not there, on either store: an old row reads a new field as its default), `db.write`, `db.insert`, `db.save`, `db.update`, `db.remove`, `db.rows`, `db.one`, `db.first`, and the write specs `Data.insert`, `Data.statement`, `Data.changing`, `Data.deleting` (`Data.changing` and `Data.deleting` take a `Query.Query`); live: `db.follow`, `db.changed`, `Data.Changed`, `db.unfollow` | `model/data.giz` |
+| Typed records and queries | `Data.open`, `Data.Db`, `Query.from` | `model/data.giz`, `model/query.giz` |
 | Page helpers | `FormSet` (the action handlers a page's forms post to, by name: `FormSet.get`), `ago` (how long ago a time was, as a page says it) | `app/html.giz` |
 | File uploads | `Upload`, `Received`, `receive` (the text fields and files of a multipart request), `shaped` (the text fields of a Shape), `acceptable` (a file against an accept list), `MULTIPART` | `app/uploads.giz` |
 | Setup checks and the contract | `doctor` (the gaps of the setup, as problems), `doctorReport`, `weights`, `Weight`, `HEAVY_BYTES` (a heavy file); `CONTRACT` (`/_contract`), `contract`, `contractRoute` | `app/doctor.giz`, `app/contract.giz` |
 | Assets (namespace `Assets`) | The asset graph: `Assets.build`, `Assets.Graph`, `Assets.Source`, `Assets.Module`, `Assets.Sheet`, `Assets.Problem`, `Assets.minifyScript`, `Assets.minifyStyle`, `Assets.picture`, `Assets.Picture`, `Assets.Variant`, `Assets.font`, `Assets.Font` and the rest of `app/assets.giz` | `app/assets.giz` |
 | QR codes (namespace `Qr`) | `Qr.encode` (byte mode, level M, versions 1 to 10), `Qr.Code` and `Qr.svg`; the security page draws the authenticator's key with it | `app/qr.giz` |
-| Pages (namespace `Pages`) | File-system routing of `.ghtml` pages: `Pages.Site`, `Pages.site`, `Pages.standalone`, `Pages.hosted`, `Pages.handle`, `Pages.poll`; `Pages.endpoint` (a `.giz` file of the folder: a handler of every method), `Pages.appOn` (an app over a store its host opened; `Local.app` of `gizdb/app` and `app` of a .ts program call it) and its steps (`Application.theme`, `.admin`, `.signIn`, `.account`, `.actions`, `.mount`, `.use`, `.view`, `.components`, `.threads`, `.listen`, `.hosting`), and the rest of `app/pages.giz`; the CLI writes a folder's `.routes` and `.tables` (`tools/cli/sources.giz`) | `app/pages.giz` |
+| Pages (namespace `Pages`) | File-system routing of `.ghtml` pages: `Pages.Site`, `Pages.site`, `Pages.standalone`, `Pages.hosted`, `Pages.handle`, `Pages.poll`; `Pages.endpoint` (a `.giz` file of the folder: a handler of every method), `Pages.appOn` (an app over a store its host opened) and its steps (`Application.theme`, `.admin`, `.signIn`, `.account`, `.actions`, `.mount`, `.use`, `.view`, `.components`, `.threads`, `.listen`, `.hosting`), and the rest of `app/pages.giz`; the CLI writes a folder's `.routes` and `.tables` (`tools/cli/sources.giz`) | `app/pages.giz` |
 | Controls | `Field`, `FieldProps`, `controlId`, `describedBy`, `SignIn`, `SignInProps`, `Account`, `AccountProps`, `AccountMenu`, `AccountMenuProps` (the account corner of a header: sign in, or the person's menu), `Members`, `MembersProps`, `MemberRow`, `Tokens`, `TokensProps`, `TokenRow`, `Passkeys`, `PasskeysProps`, `PasskeyRow`, `Devices`, `DevicesProps`, `DeviceRow` (the identity components, [accounts](../guides/auth.md)), `DateField`, `DateFieldProps`, `Check`, `CheckProps`, `Switch`, `SwitchProps`, `Chip`, `ChipProps`, `Avatar`, `AvatarProps`, `Breadcrumb`, `BreadcrumbProps`, `Spinner`, `SpinnerProps`, `Skeleton`, `SkeletonProps`, `EmptyState`, `EmptyStateProps`, `Toast`, `ToastProps`, `ConfirmDialog`, `ConfirmDialogProps`, `Picture`, `PictureProps` (a picture of the asset graph as an img element with its widths, size and lazy loading), `Icon`, `IconProps` (a named stroke icon in the text colour, of the one set `iconPath` and `isIcon` read, `app/icons.giz`), `Act`, `ActProps` (a form that calls one of the app's actions, so a component keeps no state), `Combobox`, `ComboboxProps`, `Choice`, `comboboxScript` (the giz-combobox element), `Level`, `levelScript` (the giz-level element: the microphone's level, live), `Dialog`, `DialogProps`, `Terminal`, `TerminalProps`, `Desktop`, `DesktopProps` (the giz-desktop element: a Computer's screen over noVNC), `Menu`, `MenuProps`, `Palette`, `PaletteProps` (the ⌘K command list of a product), `Marked`, `MarkedProps` (text with the words a search found marked, as the search found them), `LanguagePicker`, `LanguagePickerProps` (the languages of a site, [localization](localization.md)), `Chart`, `ChartProps`, `Point` | `app/components/*.ghtml` |
 | Chat | `ChatMessage`, `ChatMessageProps`, `ChatAnswer`, `ChatAnswerProps`, `ChatReasoning`, `ChatReasoningProps`, `ChatStep`, `ChatStepProps`, `ChatMedia`, `ChatMediaProps` (a picture, a clip or a sound that a model made, in the thread), `ChatEvent`, `ChatEventProps`, `ChatMeta`, `ChatMetaProps`, `ChatStop`, `ChatStopProps` (the Stop button of a running answer, a plain form post), `ChatContext`, `ChatContextProps` (the ring of the context used), `ChatOrb`, `ChatOrbProps` (the orb of an empty chat and of a voice conversation: idle, thinking, listening, speaking), `ChatHello`, `ChatHelloProps`, `ChatWorkspace`, `ChatWorkspaceProps` (the one shell of an agent app: the bar, the conversation on the left, the open surface under its tabs on the right; a phone shows one side at a time) (the empty conversation: the orb, a title and the page's starters), `ChatComposer`, `ChatComposerProps` (the box a person writes to an agent in: a form that posts, or one a script sends; given a dictation action, a microphone), `Maker`, `MakerProps` (a model maker's mark: its picture, or its letters on its hue), `ModelList`, `ModelListProps` (one list of models for every screen: each row its maker's mark, name, line and note; search, chips and sort when long), `ModelPicker`, `ModelPickerProps` (a button and a menu of a ModelList), `ModelSort`, `ModelSortProps` (the sort menu of a ModelList, chatui computes the per-sort CSS order), `Note`, `NoteProps` (a model's note, such as "Not installed · Free", in the page's language) | `app/components/Chat*.ghtml`, `app/components/Maker.ghtml`, `app/components/ModelList.ghtml`, `app/components/ModelPicker.ghtml`, `app/components/ModelSort.ghtml`, `app/components/Note.ghtml` |
 | Chat presentation (namespace ChatUI) | `ChatUI.ModelOption`, `ChatUI.Source`, `ChatUI.Chip`, `ChatUI.chips`, `ChatUI.keyed`, `ChatUI.groups`, the sorting of a model list (`ChatUI.Sortable`, `ChatUI.sortsOf`, `ChatUI.places`, `ChatUI.placeOf`, `ChatUI.sortable`, `ChatUI.inCategory`); who made a model (`Makers.makerOf`, `Makers.makerName`, `Makers.makerSlug`, `Makers.initials`, `Makers.hue`); `voiceScript` (the optional microphone and speech enhancement), `dictateScript` (giz-dictate: a message box's microphone button, whose words an action writes) | `app/chatui.giz`, `app/makers.giz`, `app/components/src/voice.js` |
-| The app's database | A .giz app's GizDB folder is in `gizdb/app`, not in gizapp: `Local.store` (a `Local.AppStore`: its db is a client of the folder or of DATABASE_URL; its engine is the one this process serves for the folder, none when another process serves it or for SQL; `Local.AppStore.dispose` ends both) and `Local.app`. A .ts app (`app/start.giz`) opens gizlang/sql only: SQLite at `data/app.db`, or DATABASE_URL | `app/app.giz`, `db/app.giz` |
+| Application storage | `Pages.appOn` accepts a database from `Sql.open`. | `app/pages.giz` |
 | A .ts app | `app` (`app(options).listen(port)`: the pages beside the entry, their tables and the database), `App`, `Options`; the tables: `schema` (`schema<T>(name, columns)`: a Shape whose fields are the columns, in their order), `Column`, `key`, `text`, `flag`, `number`, `Limits`, `TextRules`, `Owner`; the TypeScript files of the folder: `Props` (what a handler gets: the request, its URL and its route parameters), `Handler` (the handler of one method), `endpoint` and `middleware` | `app/start.giz` |
 | Accounts and sign-in (namespace `Auth`, [guide](../guides/auth.md)) | `Auth.install`, `Auth.signUp`, `Auth.insertPerson`, `Auth.signIn`, `Auth.startSession`, `Auth.current`, `Auth.signOut`, `Auth.signOutEverywhere`, `Auth.devicesOf`, `Auth.revokeDevice`, `Auth.linkFor`, `Auth.signInWithLink`, `Auth.verifyMailbox`, `Auth.resetPassword`, `Auth.newApiToken`, `Auth.tokensOf`, `Auth.revokeApiToken`, `Auth.addPasskey`, `Auth.signInWithPasskey`, `Auth.passkeysOf`, `Auth.removePasskey`, `Auth.signInWithIdentity`, `Auth.linksOf`, `Auth.oidcToken`, `Auth.oidcUserinfo`, `Auth.shapes`, `Auth.SIGN_IN_PAUSED`, the issuer's `Auth.OidcIssuer`, `Auth.OidcAsk`, `Auth.OidcToken`, `Auth.COOKIE`, and the sub-namespaces `Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey`, `Auth.Totp`, `Auth.Oidc`, `Auth.Password`, `Person`, `Session`, `Team`, `Member`, `Invite`, `Proof`, `ApiToken`, `ProviderLink`, `Passkey`, `TwoFactor`, `GroupRole`, `ImportedSession`, `credentialAlg` | `app/auth/main.giz` (the rules in `app/auth/*.giz`) |
 | Design tokens and the shared parts | `Pair` (a choice of a form), `uiStyle`, `uiStyleOf`, `uiStyleOverlay` and `uiStyleFor` (the theme as root variables and the components; the Of forms take a base and a dark theme; the Overlay forms layer overrides over the base and dark defaults; the For forms take a preset name), `uiTheme`, `uiPreset` and `uiPresetNames` (the default DTCG themes of app/theme and the built-in project presets), `uiAppearances` (the looks a person picks: System, Light, Dark and, for a preset site, each preset), `APPEARANCE`, `appearanceOf` and `keepAppearance` (the cookie of the picked look, its value for a request, and an answer that keeps a new pick; every page writes it on its root element), `uiComponents` (the components alone, for the components layer of a Tailwind site), `uiTokens`, `uiTokensOf`, `uiTokensOverlay` and `uiTokensFor` (the theme as root variables alone, for an app page that styles its own chrome) | `app/components/ui.ghtml` |
@@ -226,16 +223,14 @@ from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the expo
 
 ### Exports of the data layer
 
-The record model, the store and the feed are the data layer. They live in `db/`, not in `app/`, because a record's meaning (its table, its checks, its JSON, its tools) does not depend on a page. `gizapp` imports them
-and does not re-export them. An application imports each one it uses, by its namespace.
+Record schemas, queries and feeds live in `model/`. Import each module by its package name.
 
 | Import | Public exports | File |
 | --- | --- | --- |
-| `gizmodel/model` | `Shape`, `Field`, `Handler`, `Outcome`, `Rejection`, `Problem`, `Reference`, `Fields`, `Row`, `noFields`, `jsonFields`, `formFields`, `read`, `tools`, `invalid`, `forbidden`, `missing`, `unauthenticated`, `rejection`, `diagnosed` (a store or GizDB failure reaches an action as `f().mapErr((e) => e.rejection())`); the annotations `Table`, `Key`, `Index`, `Unique`, `References`, `MaxLength`, `Pattern`, `Column`, `Label`, `Min`, `Max`, `Hidden`, `Multiline`, `Trim`, `Submit`, `Action`; the row: `json`, `values`, `display`, `columns`, `wireValue`, `plainField`; storage: `select` (typed queries of a Shape), `schema` (the checked `Schema.Table`), `ddl` (its SQL text), `migrate`, `migrateLocked` | `model/model.giz` |
-| `gizmodel/store` | `Database` (a GizDB folder, or a `gizlang/sql` database), `Engine` (what a serving thread needs to reach the GizDB folder: plain data, so a thread closure may hold it), `open` (a client: a folder must be served), `isFolder`, `placeOf`, `client`, `movedIn`, `move`, `serving`, `gizdbLocation`, `gizdbSocket`, `socketFolder`, `GIZDB_FILES`, `GIZDB_RUN`, `GIZDB_PASSWORD`, `GIZDB_MOVED` | `model/store.giz` |
-| `gizlang/sql` | `Database` (SQLite, or PostgreSQL and GizDB by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `conflictError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.giz` |
-| `gizdb/local` | `serve`: a GizDB folder served by this process, its engine for typed records as a `Data.Engine` (`Local.store` of `gizdb/app` uses it). The one module of the in-process engine: `gizmodel/data` and `gizmodel/store` import no engine, so a program that never imports this one links none. | `db/local.giz` |
-| `gizmodel/relay` | Live updates for external SQL stores (an app on GizDB uses `db.follow`): `Relay`, `Notice`, `Delta`, `relay`, `Relay.ingest` (ordered external CDC notices) | `model/relay.giz` |
+| `gizmodel/model` | `Shape`, `Field`, `Handler`, `Outcome`, `Rejection`, `Problem`, `Reference`, `Fields`, `Row`, `noFields`, `jsonFields`, `formFields`, `read`, `tools`, `invalid`, `forbidden`, `missing`, `unauthenticated`, `rejection`, `diagnosed` (a store failure reaches an action as `f().mapErr((e) => e.rejection())`); the annotations `Table`, `Key`, `Index`, `Unique`, `References`, `MaxLength`, `Pattern`, `Column`, `Label`, `Min`, `Max`, `Hidden`, `Multiline`, `Trim`, `Submit`, `Action`; the row: `json`, `values`, `display`, `columns`, `wireValue`, `plainField`; storage: `select` (typed queries of a Shape), `schema` (the checked `Schema.Table`), `ddl` (its SQL text), `migrate`, `migrateLocked` | `model/model.giz` |
+| `@giz/model/data` | `Db`, `open`, `connect` | `model/data.giz` |
+| `gizlang/sql` | `Database` (SQLite, or PostgreSQL by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `conflictError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.giz` |
+| `gizmodel/relay` | Live updates for external SQL stores: `Relay`, `Notice`, `Delta`, `relay`, `Relay.ingest` (ordered external CDC notices) | `model/relay.giz` |
 
 ### One name for each export
 
@@ -259,10 +254,7 @@ These stay private. Do not export them, and do not document them as API:
 - A server reads its own arguments (`sys.arguments()`) and gives `listen` the port.
 - `listen` serves on `Serving.threads` threads of one process (default `Task.cores()`, `serveThreads` of `gizlang/system`). Each thread calls
   `start(own)` with its own System and gets its own handler; the threads share one port. Every thread starts (its
-  shared listener, its handler) before any serves and before `listening` runs: when one cannot (a GizDB app's thread
-  that the data actor refuses a session), `listen` prints each reason and returns 1, so no server runs with fewer
-  threads than it asked for. A GizDB Pages app holds one data-actor session per thread, two with a mount; the actor
-  admits 32 plus two per core (`db/access.giz`). State that
+  shared listener and its handler) before `listening` runs. If any thread fails to start, `listen` reports the error and returns 1. State that
   every thread sees lives in the database. An app that keeps state in its memory sets `threads` to 1. `PORT`, when it is set, wins over the port in the code, as hosts set it.
   A listener the parent handed (`SpawnOptions.handed`, made with `listenShared`) wins over both: its port takes
   connections before the app serves.
@@ -489,13 +481,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
   fallback stays. A page opened in place applies the same `FILL`. They do not build the page again
   from client state.
 - Frames, polling and live updates share the existing feed, cursor and cancellation owners.
-- An app on GizDB follows a selection: `db.follow` opens one GizDB watch per page view (a watch
-  reads the changes of its table from the WAL journal, db/access.giz; entry and exit of filtered rows are
-  reported with changed keys), `live` writes `data-sub` (the app's topic) and `data-pos` (the follow id),
-  and `subscribed` answers one poll of the page's live channel with the patches the app makes of
-  the changed keys. `refresh` makes a `page` patch, so an app with no keyed patches renders the
-  page again. A follow that is unknown or expired (60 s without a poll; 64 per database) answers
-  a `page` patch, and the page follows anew.
+- `db.follow` tracks a selection. The page's live channel sends patches for changed keys. When a subscription expires, the page subscribes again.
 - Only the kernel's own request (`x-giz`) opens a watch. The first HTML of a page with a live table carries
   `data-connect` instead, and the kernel asks the page again to subscribe, so a crawler or a browser without script
   holds no lease. A watch that cannot open still answers the page, marked `data-live-error`, and the server log names
@@ -519,7 +505,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 | State | Owner |
 | --- | --- |
 | Persistent truth | The database |
-| Announcement of committed change | The feed (external SQL), the GizDB watch (`db.follow`) |
+| Announcement of committed change | The SQL change feed |
 | Explicitly transient interaction state | The browser |
 
 - Do not add a second client entity database, form validation engine or implicit write retry.
@@ -594,15 +580,13 @@ client state.
   cached shell plus live regions covers it. Parallel and intercepting routes wait for a product that needs them.
 
 Coarse invalidation is the cost of the database version: one write makes every kept answer of that database old.
-Per-table versions (the engine's watch rooms) would make it finer. That is a GizDB change, and it stays an option until
-a measurement asks for it.
 
 ### Hot updates
 
 - Hot updates use the existing compiler meaning graph, app generations and DOM update protocol.
 - Compatible updates keep user state. Incompatible changes show an explicit recovery path.
 - A failed compile keeps the previous working generation active.
-- Every page of a live host carries the newest generation (`data-generation`), static pages and `Local.app` applications such as Desk included. On a loopback address the page's channel (`SUBSCRIPTIONS`, one WebSocket) also follows the `giz:dev` topic. The host answers it when a generation publishes or an edit is rejected (`Live.changed`), not on a timer. A newer generation updates the page in place (`W`). A page busy with an action is not fetched under it: the morph of the answer it waits for compares its generation with the newest one heard.
+- Every page of a live host carries the newest generation (`data-generation`), static pages and `Pages.appOn` applications included. On a loopback address the page's channel (`SUBSCRIPTIONS`, one WebSocket) also follows the `giz:dev` topic. The host answers it when a generation publishes or an edit is rejected (`Live.changed`), not on a timer. A newer generation updates the page in place (`W`). A page busy with an action is not fetched under it: the morph of the answer it waits for compares its generation with the newest one heard.
 - A generation that cannot start shows its reason over the page. A failed compile leaves the previous generation serving and shows its diagnostics (`Live.buildError()`). Each live host owns its diagnostic file. Tests: `tests/app/hot` and `tests/app/generation`.
 - `Web.doctor` lists the gaps of the setup (the shell, the asset graph, the disclosure audit, heavy files) as the `Problem`s that the graph reports.
 - Development and production differ in optimization and observability. They do not differ in routing, schema or security meaning.
@@ -665,18 +649,14 @@ a measurement asks for it.
 
 ### Data
 
-- Queries, relations, migrations and scoped writes stay with the existing typed model, store and GizDB contracts.
-- A shape's table has one schema, `Model.schema` (a checked `Schema.Table`). GizDB gets it as native commands
-  (`Tree.defineCommands`, no SQL text parsed); an SQL store gets its text (`Model.ddl`).
+- The model layer defines queries, relations, migrations and scoped writes. `Model.schema` describes the table and `Model.ddl` produces SQL.
 - Relations are declared on the field: `@Model.Unique("NAME")` groups fields into the unique key
   TABLE_NAME, and `@Model.References("TABLE", "COLUMN", "restrict" | "cascade" | "set null")` is the
-  foreign key TABLE_COLUMN_fkey. Both are in the schema, so GizDB, PostgreSQL and SQLite refuse a write
+  foreign key TABLE_COLUMN_fkey. Both are in the schema, so PostgreSQL and SQLite refuse a write
   that breaks them. A table made before the annotation keeps its rows and does not get the constraint.
 - Typed queries: `Query.from<T>()` holds a read's conditions, order and limit as a tree. `Query.prepared` makes a
   prepared tree of it for any data source, and `rows`, `first` and `count` of a `Query` that holds a `Db` (`db.from<R>()`, `q.on(db)`) run it; `db.insertAll`,
   `db.update` and `db.remove` write. `model/sql/render.giz` prints every tree for its dialect; no caller writes SQL text.
-  On GizDB a read of a tree is printed with its values bound, and its plan is cached under that text, so reads that
-  differ only in values share one plan, as prepared statements do. Its text is parsed only to plan it.
 - `migrate` is additive: it makes the table, adds each new column (a required one with an empty default),
   renames a column named in `@was`, and makes the indexes. It never drops or converts a column.
 - Do not build a new ORM for framework parity. For application connections and live subscriptions,
@@ -732,7 +712,7 @@ same name or label), and `dry` answers the head and the first rows. An empty cel
 text. `Runner.load` takes the rows as the file's own CSV fields, not decoded, at most 10000 rows or 4 MiB at a time: a
 record whose columns all map in order goes on whole. A runner without `load` applies each 10000 as inserts. Desk appends
 them to a file in Drive `Imports/` (a new key last, when the table's `id` is not in the file) and loads that file in one reviewed Run (`data.import`): COPY on
-PostgreSQL and GizDB, else INSERTs in one transaction (`Session.load`). `notes` and `note` read and keep one note per cell, by row key and column, where the host keeps them
+PostgreSQL, else INSERTs in one transaction (`Session.load`). `notes` and `note` read and keep one note per cell, by row key and column, where the host keeps them
 (`Opened.notes`; `describe` says `notes`): Desk keeps them beside the connection (`data_notes`). The grid marks a noted cell with a
 corner, reads the note as the cell's ARIA description, and edits it from the cell menu or Shift+F2. `history` reads the changes of one row, newest first,
 where the host keeps them (`Noting.history`; `describe` says `history`); the record layout lists them under the row. A column's `kind`
@@ -866,7 +846,7 @@ Development and production converge on one verified generation transition:
 - Canary admission, rollback, deterministic replay and observation use that transition.
 - Keep these identities different: declaration identity, meaning hash, memory layout, stored schema identity and artifact hash.
 - Code rollback is not data restore, and not compensation of external effects.
-- GizDB (database) owns the durable data contracts. The web layer uses them.
+- The model layer owns durable data contracts.
 
 ### Giz Apps on GizApp
 

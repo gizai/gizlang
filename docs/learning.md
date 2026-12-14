@@ -20,7 +20,7 @@ complete the labs. Each step links to the page that owns its subject.
 
 - Volume 1, language and tooling: [language reference](reference/language.md), [language guide](guides/language.md), [command-line guide](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md).
 - Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [GizApp](guides/app.md), [real-time Todo lab](labs/todo-app.md).
-- Volume 3, hardware: [hardware](guides/hardware.md), [freestanding CPUs](guides/hardware.md#freestanding-cpus-and-gizos).
+- Volume 3, hardware: [hardware](guides/hardware.md), [freestanding CPUs](guides/hardware.md#freestanding-cpus).
 - Volume 4, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [localization](internals/localization.md).
 - Volume 5, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](https://platform.gizstack.com/changelog).
 

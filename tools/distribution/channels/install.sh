@@ -30,7 +30,8 @@
 set -u
 
 SITE="https://gizstack.com"
-DOCS="https://platform.gizstack.com/docs/quickstart"
+PLATFORM="https://platform.gizstack.com"
+DOCS="$PLATFORM/docs/quickstart"
 # The access token this script was served for (the server writes it here), or empty.
 ACCESS=''
 
@@ -51,7 +52,7 @@ detect_target() {
 	case "$arch" in
 		x86_64 | amd64) arch=x86_64 ;;
 		aarch64 | arm64) arch=aarch64 ;;
-		*) fail "unsupported CPU architecture: $arch. Supported platforms: $SITE/download" ;;
+		*) fail "unsupported CPU architecture: $arch. Supported platforms: $PLATFORM/download" ;;
 	esac
 	case "$os" in
 		Linux)
@@ -61,14 +62,14 @@ detect_target() {
 			target="$arch-apple-darwin" ;;
 		MINGW* | MSYS* | CYGWIN* | Windows_NT)
 			fail "on Windows, run in PowerShell: irm $SITE/install.ps1 | iex" ;;
-		*) fail "unsupported operating system: $os. Supported platforms: $SITE/download" ;;
+		*) fail "unsupported operating system: $os. Supported platforms: $PLATFORM/download" ;;
 	esac
 }
 
 # Sets digest and version from the table, or explains what exists.
 select_release() {
 	digest=""
-	[ -n "$(releases)" ] || fail "no Gizlang release supports this install script yet. Download an installer: $SITE/download"
+	[ -n "$(releases)" ] || fail "no Gizlang release supports this install script yet. Download an installer: $PLATFORM/download"
 	found=$(releases | while read -r t v d; do
 		if [ "$t" = "$target" ] && { [ -z "$wanted" ] || [ "$v" = "$wanted" ]; }; then say "$v $d"; break; fi
 	done)
@@ -76,9 +77,9 @@ select_release() {
 	available=$(releases | while read -r t v d; do if [ "$t" = "$target" ]; then printf ' %s' "$v"; fi; done)
 	if [ -n "$available" ]; then fail "$name $wanted is not published for $target. Published:$available"; fi
 	platforms=$(releases | while read -r t v d; do printf '\n  %s' "$t"; done)
-	[ -n "$platforms" ] || fail "no $name release supports this install script yet. Release status: $SITE/download"
+	[ -n "$platforms" ] || fail "no $name release supports this install script yet. Release status: $PLATFORM/download"
 	fail "no $name release for $target yet. Published platforms:$platforms
-Release status: $SITE/download"
+Release status: $PLATFORM/download"
 }
 
 download() { # URL FILE

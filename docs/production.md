@@ -1,6 +1,6 @@
 ---
 title: Gizlang in Production
-description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Gizlang every day (giz.ai's 17-GPU inference fleet, 85M+-row GizDB warehouse, game servers, gizstack.com), and how to get support."
+description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Gizlang every day (giz.ai's 17-GPU inference fleet, 85M+-row warehouse, game servers, gizstack.com), and how to get support."
 ---
 # Gizlang in Production
 
@@ -20,14 +20,13 @@ so paths that production does not exercise can still hold defects.
 | --- | --- | --- |
 | Compiler, LLVM codegen, value/CoW memory (`compiler/`, `runtime/`, `sdk/`) | **In daily production use** | Syntax, library names and ABIs change across `0.y`; pin exact toolchain versions in CI and service units. |
 | GPU kernels and paging (`hw/kernel.giz`, `hw/gpu.giz`) | **In daily production use** on NVIDIA Ampere, Ada and Blackwell cards; tested on AMD RDNA/CDNA and Apple silicon | Driver or PCIe quirks on uncommon cards can appear under sustained load; validate on your hardware. |
-| Database (`GizDB`, `@giz/model`) | **In daily production use** for `giz.ai` analytics and `bench.gizstack.com` | Statement fault grants and automatic standby failover are still hardening; `giz.ai` keeps its billing database on PostgreSQL 16 until a 30-day zero-incident soak completes. |
 | Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `gizstack.com`, `bench.gizstack.com` and `giz.ai/ai-game/` | Component APIs and the `.ghtml` / `Surface` contracts still tighten before `1.0`. |
 | Polyglot VM and C/C++ import (`vm/`) | **Preview** (Node-API, CPython 3.15 wheels, Wasm SIMD, Lua, C/C++) | Corner cases of the Node and CPython C APIs remain; load-test third-party packages before you roll them out. |
 | Security boundary | **No independent audit yet** | Never run untrusted multi-tenant code in a process that holds secrets; isolate services in OS containers or VMs. |
 
-Do not run `0.y.z` unattended in life-safety systems, regulated primary ledgers, or places that cannot upgrade a pinned
-binary. It fits best today in GPU inference services, analytical event stores, `.ghtml` and WebGPU apps, agent
-sandboxes, and native command-line tools.
+Use a pinned version for evaluation. During `0.y.z`, check release notes and run your tests before upgrading.
+The source language, libraries and binary interfaces can change. Rebuild native extensions with the matching toolchain.
+Do not rely on a preview release for life-critical systems or regulated ledgers.
 
 ## What runs on Gizlang today
 
@@ -36,9 +35,9 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 | Organization / Project | Workload and scale | Subsystems | Hardware | Link |
 | --- | --- | --- | --- | --- |
 | **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@giz/hw`, `GizStack` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [platform.gizstack.com/inference](https://platform.gizstack.com/inference) |
-| **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@giz/model`, `GizDB` (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
+| **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@giz/model`, a separate proprietary database (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI game** | Browser WebGPU/Wasm client and native multiplayer servers that call the inference fleet for 3D characters, voice and music | `@giz/app` (`Surface`), ECS and fixed-step simulation, `GizStack` | Browser Wasm + WebGPU; Linux x86-64 servers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
-| **Giz Inc. — GizStack and GizBench** | Developer docs, the `@giz/*` package registry, and an LLM benchmark board that verifies every submitted run | `@giz/app` (`.ghtml` live views), `@giz/model`, HTTP/TLS/QUIC, `GizDB` | Linux x86-64 | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
+| **Giz Inc. — GizStack and GizBench** | Developer docs, the `@giz/*` package registry, and an LLM benchmark board that verifies every submitted run | `@giz/app` (`.ghtml` live views), `@giz/model`, HTTP/TLS/QUIC | Linux x86-64 | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
 | *Your team here* | *Your service, internal tool or GPU pipeline* | *e.g. `@giz/app`, `@giz/hw/kernel`, `@giz/model`, `@giz/vm`* | *Linux / macOS / Windows / GPU / MCU* | *Open a pull request or a [Discussion](https://github.com/gizai/gizlang/discussions)* |
 
 ### giz.ai inference fleet (`GizStack`)
@@ -59,9 +58,9 @@ requests finish, swapping the binary, and passing a health and golden-output che
   A worker that hosts many models moves an idle one to page-locked host RAM and restores it at the same GPU
   addresses in about 1–11 s (`hw/gpu.giz`).
 
-### giz.ai analytics warehouse (`GizDB`)
+### giz.ai analytics warehouse (separate product)
 
-One `gizdb` process replaced an external StarRocks cluster in November 2026. It speaks the PostgreSQL 16 wire protocol
+The proprietary database is outside this repository. It speaks the PostgreSQL 16 wire protocol
 and the MySQL/StarRocks functions the old queries used.
 
 - **Footprint.** Capped by systemd at `MemoryMax=9G` / `MemoryHigh=8G` with 4 CPUs; 6.2 GB resident; 13.8 GB on ZFS

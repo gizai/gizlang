@@ -263,7 +263,9 @@ them: read each, or copy one into the other.
 ## Migrations and operations
 
 `db.install` adds tables, indexes and missing columns, and renames a column that the type marks `@was`.
-See [Change the model](model.md#change-the-model) for a staged change with a backfill.
+To replace a column, add its replacement first. Write both fields while older clients still use the original.
+Backfill existing rows in small transactions. Verify the counts and switch readers before dropping the old column
+with your database's migration tools.
 
 ## Troubleshooting
 

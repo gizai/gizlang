@@ -14,7 +14,7 @@ also installs a `giz`, which hands each command to `~/.giz/bin/giz`.
 
 - **Ultra-thin zero-glibc host (`bin/giz`, `@giz/core`)**: built from `tools/cli/host.giz` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
 - **Developer CLI plugin (`libgiz_tool_dev.so`, inside `@giz/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@giz/compiler` is installed.
-- **Domain libraries (`lib/gizlang/domain/libgiz_*.so`, `.a` on Windows)**: each domain (`@giz/hw`, `@giz/sdk-media`, `@giz/model`, `@giz/fs`, `@giz/ai-core`, `@giz/ai-ml`, `@giz/ai-agent`, `@giz/llm`, `@giz/ai`, `@giz/ai-train`, `@giz/compute`, `@giz/db`, `@giz/app`, `@giz/game`, `@giz/vm`, `@giz/desk`) is compiled once and ships in its own component. A program that `giz run`, `test`, `live` or `build` compiles loads the shared libraries of the components it imports and of the components they require; on Windows it links their archives, because a PE import names the module it binds to. Extended non-LLM SDK modules (3D/glTF/meshdraw/SQL/SQLite/HTML/CSV/Protobuf/window/audio/camera) live in `@giz/sdk-media` so headless/LLM installs stay minimal.
+- **Domain libraries** ship with their components. The CLI links the libraries your imports need, including their dependencies. Use `giz component list` to see the components and sizes for your platform.
 - **Library interfaces (`lib/gizlang/libraries/COMPONENT/`)**: each component ships the interfaces of its own units, so a program compiles against a library only when its component is installed. The first use of a library installs its component.
 - **Modular tool plugins (`lib/gizlang/tools/libgiz_tool_*.so`)**: tools (`dev`, `llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
 - **Unified profile `lib/` + native `RPATH`**: installing components hardlinks all active `.so` files from `~/.giz/store` into `${profileRoot}/lib/` with zero extra disk copies; every `.so` carries native relative `RPATH` (`$ORIGIN/../../../lib` on Linux, `@loader_path/../../../lib` on macOS). All archives are compressed with `zstd -19`.
@@ -42,7 +42,7 @@ giz component gc                         # reclaim unreferenced blobs from ~/.gi
 | --- | --- |
 | `minimal` | `core` (`bin/giz` + package/component manager) |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) |
-| `dev` | `core`, `sdk-media`, `compiler` (with `libgiz_tool_dev.so`), `native`, `ide` |
+| `dev` | `core`, `compiler`, `native`, `ide` |
 | `full` | Every runtime, compiler, domain, and tool component |
 
 ## Declare a package (`giz.json`)
@@ -57,15 +57,9 @@ templates keep `package.json` for Node/npm compatibility).
   "version": "1.0.0",
   "kind": "source",
   "description": "Fast 2D geometry helpers",
-  "entry": "main.giz",
-  "exports": {
-    ".": "./main.giz",
-    "./shapes": "./shapes.giz"
-  },
+  "exports": { ".": "./main.giz" },
   "permissions": [],
-  "dependencies": {
-    "@acme/math": "^1.0.0"
-  }
+  "dependencies": {}
 }
 ```
 
@@ -79,6 +73,31 @@ templates keep `package.json` for Node/npm compatibility).
 | `bin` | Optional CLI executable map for `tool` packages. |
 | `permissions` | Declared capabilities (`fs`, `net`, `gpu`, `ffi`, `process`, `env`). Install scripts never exist or run. |
 | `dependencies` | Scoped SemVer constraints (`^1.2.0`, `>=1.0.0`, `1.2.3`, `*`). |
+
+## Publish your first source package
+
+Create a folder named `geometry` with just two files. Save the manifest above as `giz.json`.
+Replace `acme` in the manifest and commands with an organization you manage.
+Save this function as `main.giz`.
+
+```typescript gizlang
+export function area(width: i64, height: i64): i64 {
+    return width * height;
+}
+```
+
+From the parent folder, run `giz check geometry/main.giz`. Review every file in the package folder.
+Publication includes source files. Keep local configuration and credentials outside that folder.
+Configure the registry account for your organization with `GIZLANG_REGISTRY_TOKEN`.
+The next command publishes publicly. Its last argument checks the name and version before upload.
+
+```sh
+GIZLANG_REGISTRY_ORG=acme GIZLANG_REGISTRY_VISIBILITY=public giz publish ./geometry @acme/geometry@1.0.0
+```
+
+In another project, run `giz get . @acme/geometry@1.0.0`. Import `area` from
+`"@acme/geometry"` and check that `area(3, 4)` returns `12`. Commit `giz.lock` with your project.
+Choose a new version for each subsequent upload.
 
 ## Daily package workflow
 

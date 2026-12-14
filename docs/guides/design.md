@@ -110,7 +110,7 @@ the two cards side by side.
 ```typescript gizlang title="main.giz"
 import * as Web from "@giz/app";
 import * as Pages from "@giz/app/pages";
-import * as Local from "@giz/db/app";
+import * as Sql from "gizlang/sql";
 import * as Tokens from "@giz/app/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
@@ -118,7 +118,7 @@ import {site} from "./pages/.routes";
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(): i64 {
     const theme = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), false)!;
-    return Local.app(site).theme(theme).listen(8080);
+    return Pages.appOn(site, [], "data", Sql.open("sqlite:app.db")!, undefined).theme(theme).listen(8080);
 }
 ```
 

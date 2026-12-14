@@ -25,7 +25,6 @@ relations and input rules. Each field type gives the column type and the input d
 ```typescript gizlang
 import {Option} from "gizlang/core";
 import * as Model from "@giz/model/model";
-import {Dec} from "@giz/db";
 
 /** An order of a customer. */
 @Model.Table("orders") @Model.Submit("Save")
@@ -37,7 +36,7 @@ export type Order = {
     @Model.Label("State")
     state: "open" | "paid" | "void";
     @Model.Min(0)
-    amount: Dec;
+    cents: i64;
     note: Option<string>;
 };
 ```
@@ -144,19 +143,8 @@ and driver selection. The same Model Shape works with the DAL and web actions.
 
 ## Change the model
 
-A model change is a migration. Do these steps:
-
-1. Change the record type.
-2. Let the schema planner (`Schema.changes`, which `db.install([shape])` runs) compare the new Shape
-   with the table. It gives the schema statements: add a column, widen a type, add an index. It refuses a change that loses
-   data, unless you give an explicit contract step.
-3. Put the steps in a `Migrate.Migration` (`gizdb/migrate`): schema steps, data steps
-   (`Backfill`, which moves rows in bounded batches) and contract steps.
-4. Run `Migrate.apply(connection, migration, limits)`. The migration runs online. Each batch is
-   one transaction with its progress. `Migrate.status(connection, id)` shows the progress.
-   Run `apply` again with the same migration to continue after a stop or a conflict.
-5. Until the contract step, write the old and the new fields in your application. A batch
-   does not replay rows that change behind it.
+Start with an additive change to the record type. Use `db.install([shape])` on a test database and check existing rows.
+For changes to existing values or columns, follow [Migrations and operations](data-access.md#migrations-and-operations).
 
 ## Control access
 
@@ -213,7 +201,7 @@ those in the Policy. So one Space holds the rows of many teams: an organization 
 a group is a record whose grant makes members, a team's role reaches all of its rows, and a grant on one row shares
 that row with one person. A row's parents come from its own values, so a row that trusted code wrote is judged the same
 as one written through the Gate, and a row under no record of the reader's is read by no one. The condition is plain
-SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): GizDB and each SQL store run the same rule. A table of `@Model.Grants` rows
+SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): the SQL stores run the same rule. A table of `@Model.Grants` rows
 (gizapp's team members) is read as grants where they are, after `install`: a changed or removed row changes access in
 its own transaction, and an open live page follows it.
 
@@ -238,7 +226,6 @@ for how the DAL delivers committed changes.
 | `gizmodel/policy` | Grants, ancestry, roles and record-level access decisions |
 | `gizmodel/gate` | Enforces row and field policy on scoped model operations |
 | `gizmodel/schema` | Checked schema changes before migrations |
-| `gizdb/migrate` | Bounded and resumable migration steps for a Model |
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,
 typed queries, external sources and change delivery.

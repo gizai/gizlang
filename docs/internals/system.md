@@ -729,7 +729,7 @@ required. Before any of its code runs, the program:
 The implementation is `runtime/isolate.c`.
 
 - The network of the program has only its own loopback up, which routes no address outside. Its
-  threads can talk over 127.0.0.1 (an in-process GizDB does), but only its pipes, the listeners
+  threads can talk over 127.0.0.1, but only its pipes, the listeners
   that it was given and unix sockets in its folder reach anything outside.
 - No process outside is visible or can receive a signal. This is important because every app
   runs as the same user.
@@ -773,7 +773,7 @@ so.
 
 | System | Files | Network off | Other rules |
 | --- | --- | --- | --- |
-| Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock, and GizOS, leave files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
+| Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock leaves files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
 | macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. Reads are not limited. | The profile refuses IP connections in and out. | |
 | Windows | The child starts again (or starts the command) at Low integrity, in a job that ends with its first step, and ends with its status. The read folders lose their Low label; each write folder is labeled Low, inherited below it; after the child the read folders lose it again. So a Low process writes only in the write folders. Reads are not limited. | Not available: the network stays. | When the parent kills the child, the parent takes the labels away (`runtime/io.c`). Two commands at once in one folder: the first to end takes the label away from the other, which then cannot write there (it fails safe). |
 

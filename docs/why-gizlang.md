@@ -41,10 +41,7 @@ If you find a soundness hole, a miscompile or a flawed benchmark, open an issue 
   a human: `E_BORROW` aliasing rejection, `E_EFFECT` inferred effects, `giz structure` package ownership, hard memory
   budgets and sub-second `giz live` reload.
 
-Gizlang grows together with four demanding systems whose bottlenecks shape the compiler, the memory model and the
-kernel IR: `GizStack` (giz.ai's inference fleet), `GizDB` (its analytics warehouse), `GizApp` and `GizGame` (the
-web and game stacks behind gizstack.com and giz.ai/ai-game), and the experimental `GizOS`, an x86-64 kernel testbed
-that is not open source yet ([Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)).
+GizApp and GizBrowser exercise the compiler and memory model in web applications. The hardware library also tests kernel code generation.
 
 ## Eight design decisions
 
@@ -141,7 +138,7 @@ Gizlang ships a freestanding C library written in Gizlang (`runtime/libc/`), so 
   declarations; `SpawnOptions.isolated` sandboxes a child with Linux namespaces, Landlock and seccomp, the macOS
   sandbox, or Windows job objects.
 - **Bare metal.** The same compiler builds firmware for ARMv6/v7/AArch64, RV32/RV64, Xtensa LX7 and AVR, and x86-64
-  kernels (`--emit-kernel`) ([Freestanding CPUs and GizOS](guides/hardware.md#freestanding-cpus-and-gizos)).
+  kernels (`--emit-kernel`) ([Freestanding CPUs](guides/hardware.md#freestanding-cpus)).
 
 ### 6. An open GPU compiler for NVIDIA, AMD and Apple
 
@@ -189,8 +186,6 @@ table.
 | Web without a JavaScript runtime | TechEmpower's Express, Fastify and Nest tests on Node, Bun and Deno against Gizlang's native server: **2.0–5.6×** JSON, **3.4–24.6×** one-row DB, **3.8–19.2×** 12-row HTML | [`app/frameworks`](https://github.com/gizai/gizlang/blob/main/bench/results/app/frameworks.json) |
 | Server-rendered pages | A thread page on one CPU: **25×** the requests a second of Next.js 16 | [`app/app`](https://github.com/gizai/gizlang/blob/main/bench/results/app/app.json) |
 | An HTTP server near nginx | **94–99%** of nginx on plaintext, `304` and reverse proxy, ahead on TLS 1.3; behind on static files (45–81%) and gzip (31%) | [`app/http`](https://github.com/gizai/gizlang/blob/main/bench/results/app/http.json) |
-| One analytical and transactional DB | Against DuckDB: **1.95×** faster on ClickBench 10M, 1.37× SSB SF10, 1.15× TPC-H SF10 (geometric means). Against PostgreSQL 16 on `pgbench` TPC-B: **1.98×** at 16 clients, 0.89× at 1 client. **28,178** acknowledged commits intact after `kill -9` | [`db/clickbench`](https://github.com/gizai/gizlang/blob/main/bench/results/db/clickbench.json) · [`db/ssb`](https://github.com/gizai/gizlang/blob/main/bench/results/db/ssb.json) · [`db/tpch`](https://github.com/gizai/gizlang/blob/main/bench/results/db/tpch.json) · [`db/pgbench`](https://github.com/gizai/gizlang/blob/main/bench/results/db/pgbench.json) · [`db/reliability`](https://github.com/gizai/gizlang/blob/main/bench/results/db/reliability.json) |
-| A key-value store | 16-pipelined synced `SET`: **1.30×** Redis 7.4 and Valkey 8.1; restart with 100K keys 82 ms vs Redis 59 ms | [`db/kv`](https://github.com/gizai/gizlang/blob/main/bench/results/db/kv.json) |
 | LLM serving without Python | One RTX 5090, Qwen3.8-27B NVFP4: **142 tok/s** for one chat, **1,024 tok/s** for eight, a fact found in a 500K-token prompt. One 4070 Ti SUPER, Qwen3-4B: 75 tok/s a chat vs vLLM 72 and MAX 70; at 16 chats vLLM leads (832 vs 732 tok/s in total) | [GizBench](https://bench.gizstack.com) |
 | An agent harness | Terminal-Bench 2.1, 89 tasks, same model and containers: **~69%** (medium) and **~78%** (xhigh) vs Codex CLI's ~57% and ~60%, with 44% fewer input tokens and 19% less time (medium) | [`agent/terminal`](https://github.com/gizai/gizlang/blob/main/bench/results/agent/terminal.json) |
 

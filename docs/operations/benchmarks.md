@@ -7,7 +7,7 @@ description: Published measurements of the Gizlang toolchain, GizApp and the lan
 > Reading on GitHub? The `:::bench{...}` directives below render as live tables from `bench/results/*.json` at **[platform.gizstack.com/docs/operations/benchmarks](https://platform.gizstack.com/docs/operations/benchmarks)** (and locally via `giz bench show`).
 
 This page holds the published measurements of the Gizlang toolchain, GizApp and the language against the tools they
-replace, and the steps to reproduce each one. The measurements of the GizStack components (GizDB, inference, agents) are
+replace, and the steps to reproduce each one. The measurements of the GizStack components (inference, agents) are
 on [GizStack documentation](https://platform.gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 

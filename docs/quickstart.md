@@ -23,9 +23,11 @@ irm https://gizstack.com/install.ps1 | iex
 
 If you already use Node.js 20.12 or later, you can instead run `npm install -g @gizai/cli`.
 
-**Plan for the first build.** On Linux x64, allow about 100 MiB of downloads and over 320 MiB of disk space
-for the compiler and native tools in addition to the CLI. Web apps fetch more libraries. Sizes vary by release.
-Run `giz component list` for the sizes on your system.
+**Plan for the first build.** On Linux x64 with 0.3.6, the compiler and native tools download
+7.6 MiB and 70.2 MiB respectively. They unpack to 25.4 MiB and 321.6 MiB. The first `giz test` or
+`giz live` can trigger these downloads. Web apps need more libraries. Python files can also require
+the VM and Python components. Run `giz component list` to check your platform. Set `GIZ_OFFLINE=1`
+to refuse new downloads.
 
 Choose one installation method to keep a single `giz` on your PATH.
 For non-interactive builds, set `GIZ_YES=1` on the command that downloads components or use

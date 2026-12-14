@@ -241,12 +241,9 @@ Anything else is a build error that names the line; a silent scan of rows in mem
 
 **Single-pass render memoization.** When a page references identical count expressions multiple times during one render pass (such as in the `<title>`, header, and status chip), `Table.count` memoizes the result by its query key (`context.meter.counted`). The SQL query executes only once; subsequent evaluations return immediately from in-memory cache with zero query overhead.
 
-**Execution at scale.** Filtered queries and counts push down completely to the storage layer:
-- On **GizDB**, boolean flags are stored as compact bit-packed columnar vectors (1 bit per row; 1 million booleans require ~122 KB). Filter counts evaluate via SIMD POPCNT vector instructions (`countSelectedRows`) without gathering row records into memory. Zone maps skip unmatching 64K-row morsels entirely.
-- On external SQL stores (SQLite, PostgreSQL), conditions leverage B-Tree indexes for index-only scans.
+**Query execution.** SQLite and PostgreSQL evaluate the filters and counts. Check the query plan to see which indexes the database uses.
 
 **Database-to-server notification protocol.** The database notifies the application of committed mutations without external message brokers:
-- **GizDB (native in-process)**: The storage actor updates WAL commit positions and wakes waiting subscriber cells (`Task.Cell`) via in-memory atomic sequence signals (0 ms latency).
 - **External stores (SQLite, PostgreSQL)**: Writes append change notices (`topic`, `key`, `gone`) to the durable `@Model.Table("feed")` table within the same transaction (`Relay.publish`). In-process subscribers wake immediately via `_pulse`. Multi-worker processes poll the lightweight log boundaries (`SELECT min(position), max(position) FROM feed`) every 25 ms (`POLL_MS`) without full table scans.
 
 A table is live: the page carries `data-sub`, the page's live channel (one WebSocket at `/_s`) follows the table, and a change by anyone reaches
@@ -257,7 +254,7 @@ changed table and renders nothing but those ranges, so a count, a title and an e
 condition of the list and the state of the page), and the answer is those rows with their place and the keys that left. A list with a `limit`, or
 whose rows read another table, is one range. The browser keeps the nodes that match (focus, selection, scroll) and changes the rest. A page that
 cannot be told (the notice was lost, or a read failed) is fetched again.
-GizDB is the default store; `Pages.hosted(db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
+`Pages.hosted(db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
 `Local.app(site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
@@ -327,7 +324,7 @@ classes they use. The version is pinned in the module with the SHA-256 of each p
 ```typescript gizlang
 import * as Web from "@giz/app";
 import * as Pages from "@giz/app/pages";
-import * as Local from "@giz/db/app";
+import * as Sql from "gizlang/sql";
 import * as Tailwind from "@giz/app/tailwind";
 import * as Tokens from "@giz/app/tokens";
 
@@ -338,7 +335,7 @@ function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")],
 export function serve(brand: string): i64 {
     const tokens = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), true)!;   // the default theme and the brand: @theme
     const css = Tailwind.stylesheet(["pages"], tokens, "")!;
-    return Local.app(site).theme(css).listen(8080);
+    return Pages.appOn(site, [], "data", Sql.open("sqlite:app.db")!, undefined).theme(css).listen(8080);
 }
 ```
 
@@ -383,12 +380,12 @@ names no page and no table by hand:
 
 ```
 import * as Pages from "@giz/app/pages";
-import * as Local from "@giz/db/app";
+import * as Sql from "gizlang/sql";
 import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
 function main(): i64 {
-    return Local.app(site, tables()).listen(8080);
+    return Pages.appOn(site, tables(), "data", Sql.open("sqlite:app.db")!, undefined).listen(8080);
 }
 ```
 
@@ -397,8 +394,7 @@ module's `start()`. The CLI compiles the modules it reaches to JavaScript, its s
 (`node/sys/AREA.js` beside each `sys/` folder), and links the declarations that `start` needs into one function, with
 no import and no Node module (`tools/cli/browserscript.giz`). GizApp's page client is the `.script` of `app/client`.
 
-`Local.app(site, shapes = [], folder = "data")` (gizdb/app) keeps the tables in the GizDB folder `FOLDER/db`. Each step below returns the app
-and comes before `listen`:
+`Pages.appOn` accepts an open SQL database. The folder holds application files. Apply these steps before `listen`.
 
 | Step | What it adds |
 | --- | --- |
@@ -495,7 +491,7 @@ script is TypeScript, and these forms differ from Gizlang's:
 | `prop size: string = "m";` | the same; a prop needs a type or a literal default (`prop size = "m";`), and the file exports the props as `$Props` |
 
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
-  `postgres://USER:PASSWORD@HOST:PORT/NAME` for GizDB or PostgreSQL (`gizlang/sql`). A page makes the
+  `postgres://USER:PASSWORD@HOST:PORT/NAME` for PostgreSQL (`gizlang/sql`). A page makes the
   tables it shows when they are missing.
 - `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)` and `tbl.removeWhere(row => cond)` are queries,
   as on giz: the compiler makes the condition a typed tree, and the database filters, orders and limits, so a page reads only

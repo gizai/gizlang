@@ -437,7 +437,6 @@ profile capabilities` lists each loaded plugin alongside the host recording capa
   needs the uncore counters of perf.
 - Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
   (a C library lock) is the 10 ms wchan estimate.
-- For a GizOS guest, `bin/gizlang tools/perf/names.giz --addresses gizos.elf` names the addresses of a `perf report`.
 
 The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes have one declaration,
 `sdk/core/profile-format.giz`, shared by the recorder, C hooks, SDK and reader.

@@ -37,7 +37,7 @@ The table below is generated and verified by `bin/gizlang structure --doc` from 
 | `HTTP server` | `app/app.giz`, `sdk/net/http.giz`, `sdk/net/tls.giz` | The one HTTP server loop: GizApp serves, on the standard library server. A hosted app does not write a second loop | `HttpServer` |
 | `TLS` | `sdk/net/tls.giz` | TLS for clients and servers, and its certificate chain and keys | `Tls`, `TlsStream`, `TlsServer` |
 | `QUIC` | `sdk/net/quic.giz` | The QUIC transport (RFC 9000) under HTTP/3: endpoints, connections, streams and packet protection | `initialSecrets` |
-| `Loss recovery` | `sdk/net/recovery.giz` | RTT estimation, loss detection timers and NewReno congestion control, for QUIC now and the GizOS TCP later | `newPath`, `probeTimeout`, `lossDelay` |
+| `Loss recovery` | `sdk/net/recovery.giz` | RTT estimation, loss detection timers and NewReno congestion control, for QUIC | `newPath`, `probeTimeout`, `lossDelay` |
 | `Build slots` | `tools/cli/slots.giz` | The machine's build admission: the slots file reader, the slot kinds and the local slots that a build holds | `slotWords`, `slotKind`, `localSlots`, `holdSlot` |
 | `Store eviction` | `tools/cli/files.giz` | The one eviction policy of the machine store ($GIZLANG_CACHE): seven days unused, at most once a day | `pruneArtifacts`, `pruneEntries` |
 | `Unit key` | `tools/cli/build.giz` | The key of a compiled program or unit in the store: its sources, the toolchain and the link recipe | `unitKey` |

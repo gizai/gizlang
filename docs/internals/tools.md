@@ -488,7 +488,7 @@ works.
 for each function, and the arguments and locals with their types (`tools/cli/debuginfo.giz`).
 The IR goes to the link with a mark that names its folder and entry (`debugMark`). The link splits it into units as it
 splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
-parallel. A gizdb debug build takes about 75 s cold and 15 s after an edit (it was over 15 minutes as one module).
+parallel.
 
 `giz debug` (`tools/cli/debug.giz`) is the one debug engine of every client. It builds into the store, under a folder
 named by the hash of the source's full path, so two files with one name in two folders are two programs. The engine is

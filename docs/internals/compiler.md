@@ -457,15 +457,13 @@ GIF blocks physical interrupts around the transition; VMRUN admits host IRQ exit
 The kernel owns SVM admission, VMCB storage, nested mappings, intercepts, FPU state and device policy.
 
 `machine_vector` gives the trap entry of a vector 0..255 and `machine_syscallEntry` the `syscall` entry. The backend
-normalizes frames with and without CPU error codes. GizOS resumes user page faults through it and verifies both
-frame shapes with invalid-opcode and unmapped-page injections.
+normalizes frames with and without CPU error codes.
 
 The target supplies no automatic heap, managed roots, task context or stack
 limit service. IR may contain unused hosted declarations. Freestanding images
 must reject undefined symbols after optimization and at the final link;
 unsupported runtime paths must never silently link the host runtime.
-The focused suite is `bin/gizlang test compiler/freestanding`. GizOS checks boot,
-faults, Linux programs in ring 3 and the serial shell in QEMU.
+Run `bin/gizlang test compiler/freestanding` to check the compiler output.
 
 ### Debug information
 
@@ -557,8 +555,8 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 
 | Import | File |
 | --- | --- |
-| `@giz/db`, `@giz/app`, `@giz/vm`, `@giz/desk` | `db/main.giz`, `app/main.giz`, `vm/main.giz`, `desk/main.giz`: the public facade. |
-| `@giz/db/PATH`, `@giz/app/PATH`, `@giz/fs/PATH`, `@giz/ai/PATH`, `@giz/hw/PATH`, `@giz/browser/PATH`, `@giz/game/PATH` | `db/PATH.giz`, …: for example `@giz/ai/tensor/core` is `ai/tensor/core.giz`; `@giz/game/world` is `game/world.giz`. |
+| `@giz/app`, `@giz/vm` | `app/main.giz`, `vm/main.giz` |
+| `@giz/app/pages`, `@giz/model/data` | `app/pages.giz`, `model/data.giz` |
 
 - `gizlang/NAME` is only the standard library (the SDK). Scoped `@giz/*` packages resolve via `giz.work` / `giz.json` manifests (and installed `.giz/deps` or profile components).
 
@@ -568,14 +566,14 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 - The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
   `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file. A library reaches another library only by its name (`gizfs/disk` in `db/`, `gizmodel/data` in `app/`),
+  is one file. A library reaches another library only by its name (`@giz/model/data` in `app/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.
 - A release ships the libraries as interfaces and objects, not as source
   (`builder.giz libraryArtifacts`):
   1. The builder makes one package for each library unit: each package of `structure/packages` whose paths lie in a
-     library folder (`db` is `db/` except `db/ml/`; `db-ml` is `db/ml/` and the `gizdb` program). The units come in the
+     library folder. The units come in the
      order of their `depends`, each after the ones it imports. A package holds the unit's files and the interfaces of
      the units before it, each with its `gizlang:binary` grant, as an installed CLI gives them.
      Each module has the publication fields `["*"]`.
@@ -588,7 +586,7 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
      library name. Each unit's object becomes its domain library in `lib/gizlang/domain`: a shared
      library (on Windows a DLL with its import library `NAME.dll.a`). The release's own programs link
      all objects from one archive, which the release does not ship.
-  4. The installed CLI finds `gizdb:PATH` (and the others) below `lib/gizlang/libraries`, in the
+  4. The installed CLI finds library interfaces below `lib/gizlang/libraries`, in the
      folder of the component that ships it. It grants each interface its `gizlang:binary` functions
      and links the domain libraries of the components that the program reaches.
 - In a publication field, `"*"` approves each declaration of the module that its public API
@@ -926,8 +924,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **A compiler change rebuilds the library units.** The first build or live generation of a GizApp app after
   it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
   after the units its `depends` names in `structure/packages`. A unit no file of the program reaches is not built
-  or loaded: a GizApp app links no ai or hw unless it imports them, and `CREATE EXTENSION pgml` works where the
-  program links PostgresML (the `gizdb` server; `Server.Options.pgml`). The program compiles against the
+  or loaded. The program compiles against the
   interfaces it reaches, not all of each unit's. The CLI says each unit that it builds or waits for, and a live
   host shows that line in its heartbeat.
 - **A library unit compiles only its changed functions.** Its IR is cut into batches of up to 32 functions
@@ -1059,7 +1056,7 @@ The outline also has checked `files`, `symbols`, `bindings`, `calls` and `defini
 - Only declarations in the supplied source or package transport are shown. Embedded private
   SDK declarations are not shown.
 - The bindings and definitions are those of the uses in the program's own files, not in a toolchain library's
-  (`_gizlang_lib_` modules): gizapp and gizdb gave 178 MB of them for a small app. The resident compiler's outline,
+  (`_gizlang_lib_` modules). The resident compiler's outline,
   which an editor asks for after each edit, also has only the library symbols that the program's files use; `giz
   outline` and `giz doc` have them all.
 - Unsupported targets have no binding.

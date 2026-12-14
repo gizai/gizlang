@@ -10,7 +10,8 @@ Thank you for contributing to Gizlang. Bug reports, root-cause fixes, tests, ben
 
 ## First contribution
 
-You can send a small fix directly. Try [the Todo lab](docs/labs/todo-app.md) from a clean directory.
+You can send a small fix directly. Browse [good first issues](https://github.com/gizai/gizlang/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
+or try [the Todo lab](docs/labs/todo-app.md) from a clean directory.
 If a step fails, include the first failing command, your OS, the output of `giz version` and the corrected step.
 For a code fix, add the smallest regression case to the affected suite and include its result.
 Use `git commit -s` for the [DCO sign-off](#license-headers-reuse-and-dco-sign-off).
