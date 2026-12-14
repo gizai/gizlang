@@ -918,6 +918,10 @@ static void connection_ready(uv_stream_t *server,int status) {
  * eagerly, starts at the first accept: a listener only handed to children
  * (SpawnOptions.handed) leaves every connection to them. */
 static int32_t set_backlog(Gizlang_TCP *tcp,int32_t backlog) {
+#ifdef _WIN32
+    /* A named pipe has no Winsock backlog. uv_listen starts its pending accepts on the first accept. */
+    if(tcp->unix_socket){tcp->backlog=backlog;return 0;}
+#endif
     uv_os_fd_t fd;int32_t error=uv_fileno((uv_handle_t *)&tcp->handle,&fd);if(error)return error;
 #ifdef _WIN32
     if(listen((SOCKET)fd,backlog))return uv_translate_sys_error(WSAGetLastError());
@@ -927,7 +931,8 @@ static int32_t set_backlog(Gizlang_TCP *tcp,int32_t backlog) {
     tcp->backlog=backlog;return 0;
 }
 static int32_t start_listening(Gizlang_TCP *tcp,int32_t backlog,int32_t *bound) {
-    int32_t error=tcp->handle.delayed_error;if(error)return error;
+    /* Only uv_tcp_t has delayed_error. On Windows that field overlaps a pipe handle. */
+    int32_t error=tcp->unix_socket?0:tcp->handle.delayed_error;if(error)return error;
     error=set_backlog(tcp,backlog);if(error)return error;
     if(!tcp->unix_socket){  /* a unix socket has its path, no port */
         struct sockaddr_storage name;int length=sizeof(name);
