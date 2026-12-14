@@ -957,7 +957,10 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     }
     if (!keepSelection) this.sel = { ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], r: 0, c: 0 };
     this.debounce("describe", 0, async () => {
-      try { await this.describe(); } catch (e) { this.fail(e); return; }
+      // Stale describe responses must not reload over a newer layout or spec switch.
+      const gen = (this.describeGen = (this.describeGen || 0) + 1);
+      try { await this.describe(); } catch (e) { if (this.describeGen === gen) this.fail(e); return; }
+      if (this.describeGen !== gen) return;
       this.reload();
     });
   }
@@ -3476,14 +3479,19 @@ const IMAGE = /^(https:\/\/|\/(?!\/))[^\s"'<>]*$/;
 Object.assign(GizGrid.prototype, {
   /** The panel of a layout that is not drawn on the canvas; the canvas and its scroller hide behind it. */
   showPanel() {
+    // Advance panelGen on every layout switch so an in-flight async panel fetch cannot overwrite a newer layout.
+    this.panelGen = (this.panelGen || 0) + 1;
     const panelled = !["grid", "pivot"].includes(this.state.layout);
     this.panel.hidden = !panelled;
     this.scroller.hidden = panelled;
     this.canvas.hidden = panelled;
     this.placeFilters();
-    if (!panelled) { this.panelReload = null; this.panel.replaceChildren(); return; }
+    if (!panelled) { this.panelReload = null; this.galleryWatch?.disconnect(); this.panel.replaceChildren(); return; }
     const draw = { record: this.record, form: this.entry, transpose: this.transpose, board: this.board, timeline: this.timeline, calendar: this.calendar, gallery: this.gallery, chart: this.chartPanel }[this.state.layout];
-    this.panelReload = () => draw.call(this).catch((e) => this.fail(e));
+    this.panelReload = () => {
+      const gen = (this.panelGen = (this.panelGen || 0) + 1);
+      return draw.call(this, gen).catch((e) => { if (this.panelGen === gen) this.fail(e); });
+    };
     this.panelReload();
   },
   /** A select of the columns that pass WANT, bound to CONF[KEY]. */
@@ -3546,7 +3554,7 @@ Object.assign(GizGrid.prototype, {
   },
   /** Lanes by a column (its declared values, else its most frequent ones); dropping a card in a lane sets the column. Keyboard: a card's
    * Alt+Left and Alt+Right move it between lanes. */
-  async board() {
+  async board(gen) {
     const conf = this.state.board, text = (c) => !RANGED(c.type) && c.type !== "blob";
     conf.lane = conf.lane && this.meta.columns.some((c) => c.name === conf.lane) ? conf.lane : this.first((c) => c.values?.length > 0) || this.first((c) => text(c) && /done|status|state|stage|group|type|priority/i.test(c.name)) || this.first((c) => text(c) && !c.key) || this.first(text);
     conf.title = conf.title || this.titleName();
@@ -3554,6 +3562,7 @@ Object.assign(GizGrid.prototype, {
     if (!conf.lane) { this.panel.replaceChildren(head, el("p", { class: "empty", text: "A board needs a text column." })); return; }
     const col = this.meta.columns.find((c) => c.name === conf.lane);
     const counted = await this.source.values({ ...this.ask(), field: conf.lane, count: 24 });
+    if (this.panelGen !== gen) return;
     const lanes = col.values?.length ? [...col.values.map((v) => [v, counted.rows.find((r) => r[0] === v)?.[1] || 0]), ...counted.rows.filter((r) => r[0] === null)] : counted.rows;
     const shown = this.visibleNames();
     const box = el("div", { class: "lanes", role: "list" });
@@ -3566,6 +3575,7 @@ Object.assign(GizGrid.prototype, {
       const p = await this.panelRows([conf.title, conf.lane, ...shown], 50, [v === null ? { field: conf.lane, op: "null" } : { field: conf.lane, op: "eq", values: [wire(v)] }]);
       return { v, n, p };
     }));
+    if (this.panelGen !== gen) return;
     all.forEach(({ v, n, p }, li) => {
       const lane = el("section", { class: "lane", role: "group", "aria-label": `${v ?? "(empty)"}, ${n} rows`,
         ondragover: (e) => { e.preventDefault(); lane.classList.add("over"); }, ondragleave: () => lane.classList.remove("over"), ondrop: (e) => { lane.classList.remove("over"); drop(v, e); } },
@@ -3590,7 +3600,7 @@ Object.assign(GizGrid.prototype, {
   /** Bars from a start time to an end time (or one day), in lanes by a column (a resource: the rows of a schedule); dragging a bar moves both
    * ends, its right edge the end. DEPENDS names a column of the keys a row waits for (comma-separated): an arrow joins each one's end to
    * the row's start, marked late when the row starts first. */
-  async timeline() {
+  async timeline(gen) {
     const conf = this.state.timeline, time = (c) => TEMPORAL.has(c.type), text = (c) => !RANGED(c.type);
     conf.start = conf.start || this.first(time);
     conf.end = conf.end || this.first(time, conf.start);
@@ -3598,6 +3608,7 @@ Object.assign(GizGrid.prototype, {
     const head = el("div", { class: "ui-toolbar", "aria-label": "Timeline settings" }, this.pick("Start", conf, "start", time), this.pick("End", conf, "end", time, "None"), this.pick("Lane", conf, "lane", text, "None"), this.pick("Title", conf, "title", () => true), this.pick("Depends on", conf, "depends", text, "None"));
     if (!conf.start) { this.panel.replaceChildren(head, el("p", { class: "empty", text: "A timeline needs a date or time column." })); return; }
     const p = await this.panelRows([conf.start, conf.end, conf.lane, conf.title, conf.depends], 2000, [{ field: conf.start, op: "notnull" }]);
+    if (this.panelGen !== gen) return;
     const st = this.meta.columns.find((c) => c.name === conf.start).type;
     const t = (v) => numberOf(v, st);
     const spans = p.rows.map((row) => { const a = t(p.get(row, conf.start)), b = conf.end ? t(p.get(row, conf.end)) : NaN; return { row, a, b: Number.isFinite(b) && b > a ? b : a + 86400000 }; });
@@ -3674,7 +3685,7 @@ Object.assign(GizGrid.prototype, {
   },
   canDrag() { const ok = this.meta?.writable && this.hasAttribute("data-edit"); if (!ok) this.announce("This view is read-only."); return ok; },
   /** A month of rows by a date column; dropping an event on a day sets its date. The month's rows only are asked. */
-  async calendar() {
+  async calendar(gen) {
     const conf = this.state.calendar, time = (c) => TEMPORAL.has(c.type);
     conf.date = conf.date || this.first(time);
     conf.title = conf.title || this.titleName();
@@ -3692,6 +3703,7 @@ Object.assign(GizGrid.prototype, {
     const end = new Date(start.getTime() + 42 * 86400000), dt = this.meta.columns.find((c) => c.name === conf.date).type;
     const iso = (d) => d.toISOString().slice(0, 10);
     const p = await this.panelRows([conf.date, conf.title], 3000, [{ field: conf.date, op: "between", values: [iso(start), dt === "date" ? iso(new Date(end - 86400000)) : iso(end)] }]);
+    if (this.panelGen !== gen) return;
     const byDay = new Map();
     for (const row of p.rows) { const d = String(p.get(row, conf.date) ?? "").slice(0, 10); if (!byDay.has(d)) byDay.set(d, []); byDay.get(d).push(row); }
     const grid = el("div", { class: "month", role: "grid" }, ...["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => el("div", { class: "wd", role: "columnheader", text: d })));
@@ -3718,7 +3730,7 @@ Object.assign(GizGrid.prototype, {
     this.panel.replaceChildren(head, grid);
   },
   /** Cards with an image (an https or same-site URL only), paged by 60 as the end of the list comes into view. */
-  async gallery() {
+  async gallery(gen) {
     const conf = this.state.gallery, text = (c) => c.type === "text";
     conf.image = conf.image || (this.meta.columns.find((c) => text(c) && /image|photo|picture|thumb|avatar|cover|url/i.test(c.name))?.name);
     conf.title = conf.title || this.titleName();
@@ -3727,10 +3739,11 @@ Object.assign(GizGrid.prototype, {
     const sentinel = el("div", { style: "height:1px" });
     let from = 0, total = Infinity, busy = false;
     const more = async () => {
-      if (busy || from >= total) return;
+      if (busy || from >= total || this.panelGen !== gen) return;
       busy = true;
       const keys = this.meta.columns.filter((c) => c.key).map((c) => c.name);
       const r = await this.source.rows({ spec: { ...this.ask().spec, fields: [...new Set([...keys, conf.image, conf.title, ...shown].filter(Boolean))] }, from, count: 60, total: true });
+      if (this.panelGen !== gen) { busy = false; return; }
       const at = new Map(r.names.map((n, i) => [n, i])), p = { get: (row, n) => (at.has(n) ? row[at.get(n)] ?? null : null), key: () => null };
       total = r.head.total >= 0 ? r.head.total : from + r.rows.length + (r.rows.length === 60 ? 1 : 0);
       for (const row of r.rows) {
@@ -3745,17 +3758,19 @@ Object.assign(GizGrid.prototype, {
       if (from >= total) this.galleryWatch?.disconnect();
     };
     this.galleryWatch?.disconnect();
-    this.galleryWatch = new IntersectionObserver((list) => { if (list.some((e) => e.isIntersecting)) more().catch((e) => this.fail(e)); }, { root: this.panel, rootMargin: "600px" });
+    this.galleryWatch = new IntersectionObserver((list) => { if (list.some((e) => e.isIntersecting)) more().catch((e) => { if (this.panelGen === gen) this.fail(e); }); }, { root: this.panel, rootMargin: "600px" });
     this.panel.replaceChildren(head, box, sentinel);
     await more();
+    if (this.panelGen !== gen) return;
     this.galleryWatch.observe(sentinel);
   },
   openRecord(at) { this.state.record = { at: Math.max(0, at) }; this.setLayout("record"); },
   /** The view turned on its side: each column a line and each row a column (the first 50 rows, more on request), to compare records. */
-  async transpose() {
+  async transpose(gen) {
     const conf = this.state.transpose || (this.state.transpose = {}), count = Math.min(500, conf.count || 50);
     const cols = this.cols?.length ? this.cols : this.columnsOf();
     const p = await this.panelRows(cols.map((c) => c.name), count);
+    if (this.panelGen !== gen) return;
     const table = el("table", { class: "transpose" },
       el("thead", {}, el("tr", {}, el("th", { scope: "col", text: "Column" }), ...p.rows.map((_, k) => el("th", { scope: "col", text: `Row ${fmtN(k + 1)}` })))),
       el("tbody", {}, ...cols.map((c) => el("tr", {}, el("th", { scope: "row", text: c.label || c.name }),
@@ -3767,11 +3782,12 @@ Object.assign(GizGrid.prototype, {
   /** One row of the view as a form: every column with its label, the editable ones as fields saved together through `apply` (each
    * change refused when the row changed meanwhile), with the previous and next rows a key away (Alt+Up, Alt+Down), and the row's changes
    * when the host keeps them. */
-  async record() {
+  async record(gen) {
     const conf = this.state.record, names = this.meta.columns.map((c) => c.name);
     const r = await this.source.rows({ spec: { ...this.ask().spec, fields: names }, from: conf.at || 0, count: 1, total: true });
+    if (this.panelGen !== gen) return;
     const total = r.head.total >= 0 ? r.head.total : this.meta.total;
-    if (!r.rows.length && conf.at > 0 && total > 0) { conf.at = total - 1; return this.record(); }
+    if (!r.rows.length && conf.at > 0 && total > 0) { conf.at = total - 1; return this.record(gen); }
     const go = (d) => { conf.at = Math.max(0, Math.min(total - 1, (conf.at || 0) + d)); this.changed(true); };
     const head = el("div", { class: "ui-toolbar", "aria-label": "Record navigation" },
       el("button", { type: "button", "aria-label": "Previous row", text: "‹", disabled: !conf.at, onclick: () => go(-1) }),
@@ -3814,10 +3830,11 @@ Object.assign(GizGrid.prototype, {
       this.panel.append(el("section", { class: "record-history" }, el("h3", { text: "History" }), list));
       try {
         const { history } = await this.source.history(key);
+        if (this.panelGen !== gen) return;
         const label = (n) => this.meta.columns.find((c) => c.name === n)?.label || n;
         list.replaceChildren(...(history.length ? history.map((h) => el("li", {}, el("b", { text: label(h.field) }), ` ${h.before ?? "—"} → ${h.after ?? "—"}`, el("small", { text: ` ${h.author} · ${new Date(h.at).toLocaleString()}` })))
           : [el("li", { text: "No changes yet." })]));
-      } catch (e) { list.replaceChildren(el("li", { class: "err", text: e.message })); }
+      } catch (e) { if (this.panelGen === gen) list.replaceChildren(el("li", { class: "err", text: e.message })); }
     }
   },
   /** A new row as a form: each editable column empty, its kind's editor, added through `apply` as one insert; a form view (a Desk form)
@@ -3867,7 +3884,7 @@ Object.assign(GizGrid.prototype, {
   },
   /** The chart layout: the grid asks the reduction (reduceOf) of its own source, with its filters, and gives it to `giz-chart` (ECharts),
    * which the page's enhancement manifest loads. A brush or a click on the chart filters the views linked to this one. */
-  async chartPanel() {
+  async chartPanel(gen) {
     const conf = this.state.chart, types = Object.fromEntries(this.meta.columns.map((c) => [c.name, c.type]));
     conf.x = conf.x && types[conf.x] ? conf.x : this.first((c) => !RANGED(c.type)) || this.meta.columns[0]?.name;
     const marks = ["bar", "line", "area", "scatter", "pie", "histogram", "heatmap", "candle", "box", "treemap", "sankey", "map", "funnel", "gauge", "radar", "waterfall"];
@@ -3889,11 +3906,14 @@ Object.assign(GizGrid.prototype, {
       ? await this.source.rows({ spec: { ...this.ask().spec, fields: plan.fields }, from: 0, count: plan.count })
       : plan.op === "aggregate" ? await this.source.aggregate({ spec: { ...this.ask().spec, measures: plan.measures }, by: [] })
       : await this.source.reduce({ ...this.ask(), reduce: plan.reduce });
+    if (this.panelGen !== gen) return;
     try { await this.loadChart(); } catch (e) {
+      if (this.panelGen !== gen) return;
       console.warn("giz-chart:", e);
       host.append(el("p", { class: "empty", text: "Charts are not available in this app." }));
       return;
     }
+    if (this.panelGen !== gen) return;
     const chart = el("giz-chart", { "aria-label": this.getAttribute("aria-label") ? `${this.getAttribute("aria-label")} chart` : "Chart" });
     chart.view = { ...c, types, result };
     chart.addEventListener("pick", (e) => {

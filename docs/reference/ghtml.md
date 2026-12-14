@@ -196,6 +196,37 @@ components stay on the server. A section imports browser modules only:
 `gizapp/section` (its runtime, and `surfaceIn` for a `Surface`: `save`, `load`, `call`, `render`, `fullscreen`, `mute`) and the SDK's
 modules a browser runs. A server module (`gizapp/surface`, `gizapp/assets`) in a client script is an error of the link.
 
+### Rich-client islands and local state
+
+When part of a page needs rich local interaction (drag-and-drop, optimistic reordering, canvas or editor widgets, instant
+client-side filtering), mount a Web Component island or a client-owned subtree inside the server-rendered document rather
+than replacing the page with a client SPA:
+
+- **Lazy Web Component islands (`Server.enhancement`)**: register a custom element tag, ES module, and optional stylesheet
+  on the shell (`Server.enhancement(shell, "task-board", script, style)`). GizApp hashes both assets, serves them from
+  `Server.served`, and loads them lazily only when `<task-board>` appears in the document or an incoming patch.
+- **Server-to-island props (`data-props`)**: encode typed server state as JSON in `data-props` (for example
+  `Json.encode(state)`). The kernel assigns every JSON property onto the element once it is defined and again whenever a
+  patch or morph updates `data-props`.
+- **Optimistic island actions with automatic rollback (`data-on`)**: `data-on="move:move"` listens for the element's
+  `move` `CustomEvent`, encodes its scalar `detail` fields as form parameters, and posts them to `/_a/move`. On success,
+  the server answers with `Forms.patch()` (`patch.answer()`) to update `data-props` and any server-rendered elements on
+  the page. If the action fails or the server refuses it (for example a 422 validation error or 409 conflict), the kernel
+  automatically re-applies the last authoritative `data-props` onto the element to roll back the optimistic client change.
+- **Client-owned subtrees (`data-own`)**: put `data-own=""` on any element whose DOM belongs exclusively to the browser
+  (a scratchpad, rich text editor, or canvas mount). Server morphs and patches skip the entire subtree so local state,
+  focus, and unsaved input stay intact across updates.
+- **Local Wasm client modules (`data-wasm`)**: pages that run a compiled Gizlang client module in the browser load it
+  through `Server.client` (`data-wasm`), which intercepts local actions before they reach the server.
+
+```html
+<task-board data-k="board" data-props='{"version":1,"cards":[]}' data-on="move:move"></task-board>
+<section data-own=""><textarea placeholder="Preserved across server morphs"></textarea></section>
+```
+
+See the runnable drag-and-drop Kanban island example in
+[examples/apps/islands](https://github.com/gizai/gizlang/tree/main/examples/apps/islands/) (`giz examples/apps/islands/main.giz`).
+
 ## 5. Tables and queries
 
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
