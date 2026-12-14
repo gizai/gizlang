@@ -26,7 +26,7 @@ Ed25519 signer and requires explicit approval (`[y/N]`, `--yes`, or `GIZ_YES=1`)
 and `GIZ_OFFLINE=1` never download silently.
 
 ```sh
-giz component list                       # every official @giz/* component: status, download and disk size
+giz component list                       # installed components and downloads visible for this platform
 giz component add llm                    # install @giz/llm and its lean runtime libraries (@giz/hw, @giz/ai-core)
 giz component add --profile dev --yes    # install minimal, ai, dev, or full profile
 giz component info llm                   # inspect installed version, target, blob SHA-256, and signature
