@@ -22,6 +22,16 @@ generates the runtime from source. The launcher compares the compiler IR from st
 If they differ, it builds a third stage and requires stages two and three to match byte for byte.
 The successful build reports `bootstrap: fixed point`.
 
+## Check with another compiler
+
+After the normal bootstrap, run `bin/gizlang bootstrap --verify-with /path/to/trusted/compiler`.
+Use a compatible compiler executable built independently of these seeds. It must support the package
+and runtime emit options. The check builds the compiler and runtime from source twice in a temporary
+directory and compares both final IR files against the normal bootstrap. It never installs the result.
+Record the revision, SDK mode, host, LLVM version and provenance of the second compiler.
+Using another copy of the same compiler tests repeatability only. A match still relies on the
+trusted compiler, host tools and source review. It does not establish the safety of the program.
+
 For a second build on the same host, use the same checkout, LLVM tools and SDK mode.
 
 ```sh
