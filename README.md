@@ -7,7 +7,7 @@
 [Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://docs.gizstack.com/docs/quickstart)
+[![install: npm install -g @gizai/cli](https://img.shields.io/badge/install-npm%20install%20--g%20%40gizai%2Fcli-cb3837)](https://platform.gizstack.com/docs/quickstart)
 [![Freestanding: ARM, RISC-V and AVR](https://img.shields.io/badge/freestanding-ARM%20%C2%B7%20RISC--V%20%C2%B7%20AVR-6458d6)](docs/guides/hardware.md#freestanding-cpus-and-gizos)
 
 </div>
@@ -21,7 +21,7 @@ GPU kernels for NVIDIA, AMD and Apple from the same source.
 - **Checks that make agent-written code safe to keep.** The compiler rejects aliasing bugs and effect violations
   without lifetime annotations, and `giz structure` keeps package boundaries from decaying.
 - **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
-  repository, including the rows where another tool wins ([Benchmarks](https://docs.gizstack.com/docs/operations/benchmarks)).
+  repository, including the rows where another tool wins ([Benchmarks](https://platform.gizstack.com/docs/operations/benchmarks)).
 
 Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet, its analytics warehouse and its game
 servers ([Gizlang in Production](docs/production.md)).
@@ -78,9 +78,9 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Use Giz cloud services and Inference plugins | [GizStack docs](https://docs.gizstack.com/docs) |
+| Use Giz cloud services and Inference plugins | [GizStack docs](https://platform.gizstack.com/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [gizai/gizbench](https://github.com/gizai/gizbench) (complete CLI + live web app) |
-| Run language models, or use GizStack products | [GizStack Inference](https://gizstack.com/inference) · [GizStack docs](https://docs.gizstack.com/docs) |
+| Run language models, or use GizStack products | [GizStack Inference](https://platform.gizstack.com/inference) · [GizStack docs](https://platform.gizstack.com/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
@@ -99,7 +99,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | GizHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libgizpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libgiznapi`) coroutine bridges |
 
-GizStack also distributes optional prebuilt plugins that are free to use but not open source, distributed from [gizstack.com/packages](https://gizstack.com/packages). Nothing in this
+GizStack also distributes optional prebuilt plugins that are free to use but not open source, distributed from [platform.gizstack.com/packages](https://platform.gizstack.com/packages). Nothing in this
 repository depends on them.
 
 ## Build from source
@@ -125,7 +125,7 @@ walkthroughs in `docs/labs`.
 Ask questions in [Discussions](https://github.com/gizai/gizlang/discussions), report bugs in
 [Issues](https://github.com/gizai/gizlang/issues), and report vulnerabilities using [SECURITY.md](SECURITY.md), never
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
-who decides and how releases are made, and the [changelog](https://gizstack.com/changelog) for release notes.
+who decides and how releases are made, and the [changelog](https://platform.gizstack.com/changelog) for release notes.
 
 The language and repository are Apache-2.0 ([LICENSE](LICENSE)). Shipped components keep their licenses in
 [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml).

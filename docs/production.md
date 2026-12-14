@@ -35,7 +35,7 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 
 | Organization / Project | Workload and scale | Subsystems | Hardware | Link |
 | --- | --- | --- | --- | --- |
-| **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@giz/hw`, `GizStack` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
+| **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@giz/hw`, `GizStack` (`@giz/llm`, `@giz/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [platform.gizstack.com/inference](https://platform.gizstack.com/inference) |
 | **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@giz/model`, `GizDB` (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI game** | Browser WebGPU/Wasm client and native multiplayer servers that call the inference fleet for 3D characters, voice and music | `@giz/app` (`Surface`), ECS and fixed-step simulation, `GizStack` | Browser Wasm + WebGPU; Linux x86-64 servers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
 | **Giz Inc. — GizStack and GizBench** | Developer docs, the `@giz/*` package registry, and an LLM benchmark board that verifies every submitted run | `@giz/app` (`.ghtml` live views), `@giz/model`, HTTP/TLS/QUIC, `GizDB` | Linux x86-64 | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
@@ -82,7 +82,7 @@ at 60 Hz with a 9.6 ms p99 tick, and every dropped player gets their seat back
 
 ### gizstack.com and bench.gizstack.com
 
-- **[GizStack](https://gizstack.com)** serves [developer docs](https://docs.gizstack.com/docs), `@giz/*` packages and signed releases as
+- **[GizStack](https://gizstack.com)** serves [developer docs](https://platform.gizstack.com/docs), `@giz/*` packages and signed releases as
   `.ghtml` pages that a WebSocket (`/_s`) patches in place, with no client framework. A deploy reaches an open page in
   under 2 s and keeps the focused form field.
 - **[bench.gizstack.com](https://bench.gizstack.com)** (`GizBench`) is a single native binary on `@giz/model` that

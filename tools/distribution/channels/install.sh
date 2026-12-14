@@ -8,7 +8,7 @@
 # This script downloads the official installer for your platform from its
 # content address, checks its SHA-256 against that address and runs it. The
 # installer verifies the release signature and every file hash before it
-# activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
+# activates the version. Nothing needs root. Docs: https://platform.gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
 #   --profile PROFILE      install profile: minimal (<10 MB), ai, dev, or full (default: @DEFAULT_PROFILE@)
@@ -30,6 +30,7 @@
 set -u
 
 SITE="https://gizstack.com"
+DOCS="https://platform.gizstack.com/docs/quickstart"
 # The access token this script was served for (the server writes it here), or empty.
 ACCESS=''
 
@@ -219,8 +220,8 @@ main() {
 			--no-modify-path) path_changes=0; shift ;;
 			--if-missing) if_missing=1; shift ;;
 			--installer) [ $# -ge 2 ] || fail "--installer needs a value"; local_installer=$2; shift 2 ;;
-			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--profile @PROFILES_PIPE@] [--full] [--with C1,C2] [--yes] [--version VERSION] [--no-modify-path]"; say "Docs: $SITE/docs/quickstart"; exit 0 ;;
-			*) fail "unknown option: $1 (see $SITE/docs/quickstart)" ;;
+			-h | --help) say "Usage: curl -fsSL $SITE/install | sh -s -- [--profile @PROFILES_PIPE@] [--full] [--with C1,C2] [--yes] [--version VERSION] [--no-modify-path]"; say "Docs: $DOCS"; exit 0 ;;
+			*) fail "unknown option: $1 (see $DOCS)" ;;
 		esac
 	done
 	case "$profile" in
@@ -314,7 +315,7 @@ main() {
 		say ""
 		say "  Next:  giz init hello && cd hello && giz run main.giz"
 		say "     or: giz serve qwen3.5-0.8b"
-		say "  Docs:  $SITE/docs/quickstart"
+		say "  Docs:  $DOCS"
 	fi
 }
 

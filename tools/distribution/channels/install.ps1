@@ -224,6 +224,6 @@
 		Write-Host ''
 		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
 		Write-Host '     or: giz serve qwen3.5-0.8b'
-		Write-Host "  Docs:  $Site/docs/quickstart"
+		Write-Host "  Docs:  https://platform.gizstack.com/docs/quickstart"
 	}
 }
