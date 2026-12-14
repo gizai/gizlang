@@ -78,7 +78,6 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Cross-compile bare-metal firmware | [Freestanding CPUs and GizOS](docs/guides/hardware.md#freestanding-cpus-and-gizos) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Move an existing application to GizStack | [Migrate](https://docs.gizstack.com/docs/platform/migrate) |
 | Use Giz cloud services and Inference plugins | [GizStack docs](https://docs.gizstack.com/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [gizai/gizbench](https://github.com/gizai/gizbench) (complete CLI + live web app) |
 | Run language models, or use GizStack products | [GizStack Inference](https://gizstack.com/inference) · [GizStack docs](https://docs.gizstack.com/docs) |
