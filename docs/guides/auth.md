@@ -8,33 +8,20 @@ proofs, teams with roles, API tokens, devices, passkeys and sign-in with an exte
 provider. The library keeps the rules and the rows. Your app writes the routes and the
 pages, and it passes the words and the actions to the components.
 
-- Every record is a row in the app's database (GizDB or SQL). `Auth.install` makes the
+- Every record is a row in the app's database. `Auth.install` makes the
   tables.
 - A session is a row. The cookie holds an opaque id. The database keeps only its digest,
   so a stolen database does not sign anyone in.
 - Passwords are an option. An app that does not keep them never stores a hash.
-- The working example is `tests/app/auth/run.giz`. It runs every rule below against a
-  GizDB folder.
 
-## Run a complete sign-in app
+## Configure an owner
 
-After [installing the toolchain](../quickstart.md), copy the
-Atlas reference app (`examples/apps/atlas`) into an empty project folder. Its
-`app.ts` turns sign-in on when a password and a stable session secret are set:
-
-```sh
-export APP_PASSWORD='choose-a-local-password'
-export APP_SESSION_SECRET='choose-a-stable-secret-of-at-least-32-characters'
-giz app.ts
-```
-
-1. Open `http://127.0.0.1:8080/`. A visitor sees the link **Sign in** and no note.
-2. Sign in as `owner@example.com` with `APP_PASSWORD`. The notes and the admin appear.
-3. Restart the app with the same settings: the account remains in `data/app.db`.
-
-The part of `app.ts` that does it:
+Start with the [Todo lab](../labs/todo-app.md). In `app.ts`, keep the imports for `app` and
+`Todo` and replace the call to `app` with this configuration. Set `APP_PASSWORD` and
+`APP_SESSION_SECRET` in your environment before starting the server.
 
 ```ts
+const password = process.env.APP_PASSWORD ?? "";
 const owner = password === "" ? undefined : {
   email: "owner@example.com",
   name: "Owner",
@@ -43,7 +30,7 @@ const owner = password === "" ? undefined : {
   title: "Notes",
   origin: process.env.APP_ORIGIN ?? "http://127.0.0.1:8080",
 };
-app({ tables: [Note], admin: "/admin", owner }).listen(8080);
+app({ tables: [Todo], admin: "/admin", owner }).listen(8080);
 ```
 
 - `owner` makes the owner's account on the first run and signs it in after that. An account that exists with another

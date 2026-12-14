@@ -49,4 +49,4 @@ Each lab is a complete walkthrough that you can run.
 - [Gizlang in Production](production.md): Developer Preview maturity, risk boundaries, live first-party deployments, and issue/enterprise support.
 - [Changelog](https://platform.gizstack.com/changelog): the release notes of each version.
 
-To change a page, read the [documentation contract](DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.
+To change a page, read the [documentation contract](https://github.com/gizai/gizlang/blob/main/docs/DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.

@@ -61,15 +61,3 @@ RV32 and Xtensa have ELF32 wire identities and reviewed scalar syscall decoding
 in the same module. Their process profiles provide native traps and return to
 the kernel caller. Xtensa supports a Call0 kernel with windowed process code;
 this does not provide FDPIC linking, libc, a filesystem or Bash by itself.
-
-[GizOS](https://github.com/gizai/gizos) applies this boundary to one portable
-terminal and one shared ARM framebuffer renderer. Its
-[hardware matrix, reproduction command and capture gallery](https://github.com/gizai/gizos/tree/main/ports/bringup)
-own the board-specific instructions, supported image formats and verified results.
-That bring-up environment is separate from GizOS's full x86-64 kernel; emulator
-success does not establish physical-board support, process isolation or Chromium
-on those devices.
-
-[View the actual Raspberry Pi Zero framebuffer](https://github.com/gizai/gizos/blob/main/docs/images/ports/pizero-live.png).
-Native ARMv6 Gizlang code renders it through the BCM2835 mailbox. Captures remain
-in GizOS; this guide links to their original files with the repository's access controls.

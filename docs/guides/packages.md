@@ -21,9 +21,12 @@ also installs a `giz`, which hands each command to `~/.giz/bin/giz`.
 
 ### Manage components
 
-Install a minimal base or add capabilities on demand. Every download shows its package, version, size, and
-Ed25519 signer and requires explicit approval (`[y/N]`, `--yes`, or `GIZ_YES=1`). Non-interactive environments
-and `GIZ_OFFLINE=1` never download silently.
+The first `giz run`, `giz test` or `giz live` can install the compiler and native tools automatically.
+On Linux x64, allow about 100 MiB of downloads and over 320 MiB of disk space. Python programs
+also need the Python component. The CLI shows download and installed sizes before installation.
+
+Use `GIZ_OFFLINE=1` to refuse downloads. For other components, approve the prompt or install them
+ahead of time with `giz component add --yes`. Use `GIZ_YES=1` for an unattended install.
 
 ```sh
 giz component list                       # installed components and downloads visible for this platform

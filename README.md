@@ -2,19 +2,17 @@
 
 # Gizlang
 
-**A native language with TypeScript syntax: typed data, live web apps, GPUs and devices in one toolchain.**
+**Build native command-line tools and live web apps with TypeScript syntax.**
 
 [Why Gizlang](docs/why-gizlang.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/gizai/gizlang/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Install Gizlang](https://img.shields.io/badge/install-native%20CLI-6458d6)](https://platform.gizstack.com/docs/quickstart)
-[![Freestanding: ARM, RISC-V and AVR](https://img.shields.io/badge/freestanding-ARM%20%C2%B7%20RISC--V%20%C2%B7%20AVR-6458d6)](docs/guides/hardware.md#freestanding-cpus-and-gizos)
 
 </div>
 
-Gizlang (*giz* as in *gizmo*) compiles `.giz` programs through LLVM to native code. You write TypeScript-style types and functions; you get
-a static binary with no garbage collector for ordinary data, a web server that updates open pages live, typed SQL, and
-GPU kernels for NVIDIA, AMD and Apple from the same source.
+Gizlang (*giz* as in *gizmo*) compiles `.giz` programs through LLVM to native code.
+Start with a small program, then use the same CLI for a web app with typed forms and live updates.
 
 - **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
   profiler, so neither you nor a coding agent has to cross a Python, C++ or JavaScript boundary to change them.
@@ -123,6 +121,11 @@ bin/gizlang bootstrap
 bin/gizlang test language
 bin/gizlang structure
 ```
+
+To verify the bootstrap, use a clean checkout with full Git history. The launcher builds the first compiler
+from `bootstrap/compiler.ll.xz` and the SDK pinned by `compiler/sdk.pin`. It recompiles from source and compares
+successive compiler IR files byte for byte. A successful run reports `bootstrap: fixed point`.
+This checks convergence. The initial seed and host toolchain remain trusted inputs.
 
 The [documentation contract](docs/DOCUMENTATION.md) gives every fact one owner: user tasks in `docs/guides`, exact
 contracts in `docs/reference`, implementation in `docs/internals`, measured results in `docs/operations`, and

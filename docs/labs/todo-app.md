@@ -5,7 +5,7 @@ description: "Build a collaborative Todo application with GizApp: a typed model,
 
 In this lab you build a Todo application that two browser tabs share. A change in one tab shows in the other at once.
 You need the toolchain from the [Quickstart](../quickstart.md). The source is
-[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/), and `tests/app/todo.test.giz` tests it.
+[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/).
 
 ## Make the project
 

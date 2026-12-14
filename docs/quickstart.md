@@ -137,5 +137,5 @@ After the first program, choose the shortest path to a useful result.
 | Build a web application | [GizApp guide](guides/app.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Use GPUs and devices | [Hardware guide](guides/hardware.md) | Kernels, tensors and devices from Gizlang |
 | Run language models | [GizStack Inference](https://platform.gizstack.com/inference) | Serve and chat with models on your GPU |
-| Serve an app | [Serve HTTPS](guides/app.md#serve-https) | Use your own domain and certificate |
+| Serve an app | [Serve HTTPS](guides/app-deploy.md#serve-https) | Use your own domain and certificate |
 

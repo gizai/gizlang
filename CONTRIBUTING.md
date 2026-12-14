@@ -8,6 +8,13 @@ Thank you for contributing to Gizlang. Bug reports, root-cause fixes, tests, ben
 - **A focused fix** (a bug fix, a documentation correction, a missing regression test): send a pull request directly.
 - **A larger change** (a language feature, a new SDK module, a change to a public API or wire/on-disk format): open a [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml) first so the design and ownership are agreed before implementation ([GOVERNANCE.md](GOVERNANCE.md)).
 
+## First contribution
+
+You can send a small fix directly. Try [the Todo lab](docs/labs/todo-app.md) from a clean directory.
+If a step fails, include the first failing command, your OS, the output of `giz version` and the corrected step.
+For a code fix, add the smallest regression case to the affected suite and include its result.
+Use `git commit -s` for the [DCO sign-off](#license-headers-reuse-and-dco-sign-off).
+
 ## Repository architecture and package map
 
 Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack shared concepts and [docs/internals/repository.md](docs/internals/repository.md) for the package dependency graph (`structure/packages`), single-owner concepts (`structure/concepts`), and code ownership (`structure/owners`). Every package directory has its own `README.md`:

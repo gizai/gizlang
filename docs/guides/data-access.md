@@ -1,5 +1,5 @@
 ---
-description: Read and write typed records on GizDB, PostgreSQL, SQLite and ODBC through one handle and one query type.
+description: Read and write typed records on PostgreSQL, SQLite and ODBC through one handle and one query type.
 ---
 # Access application data
 
@@ -13,7 +13,7 @@ Data access has two values and nothing else to learn:
 - A **`Query<R>`** says *what* to read, and answers it: `db.from<R>()` starts one on a `Db`, the operators narrow it, and `rows()`, `first()`, `one()`, `count()` read it. `Query.from<R>()` starts one that holds no `Db`; `q.on(db)` gives it one.
 - A **`Db`** says *where and as whom*. `Data.open` makes one. It starts the reads and holds the writes.
 
-The same `Query` and the same verbs run on GizDB, PostgreSQL, SQLite and ODBC databases. The verbs mean the same
+The same `Query` and the same verbs run on PostgreSQL, SQLite and ODBC databases. The verbs mean the same
 on a trusted `Db`, on a scoped `Db` (`db.as`) and inside a transaction.
 
 ## Open, write and read
@@ -48,41 +48,13 @@ function main(): void {
 
 | Location | Database |
 | --- | --- |
-| a folder | A GizDB folder that `gizdb` or `gizdb/local` serves. With `{ engine: served.engine }` the records ride this process's engine and not SQL text |
 | `app.db`, `:memory:` | SQLite |
-| `postgres://USER:PASSWORD@HOST/DB?sslmode=verify-full` | PostgreSQL, or a GizDB server |
+| `postgres://USER:PASSWORD@HOST/DB?sslmode=verify-full` | PostgreSQL |
 | `mysql://...`, `odbc:Dialect=NAME;...` | MySQL, MariaDB or another ODBC driver (giz only, not Node) |
 
-Options: `name` (the connection's name), `engine` (the engine this process serves), `live` (a SQL store keeps
+Options: `name` (the connection's name), `live` (a SQL store keeps
 the change feed that `watch` reads), `rowLimit` (the most rows `rows` answers; one row more is refused with a 413,
 never cut; without it a read has no limit).
-
-## GizDB in this process: disk or memory
-
-`gizdb/local` serves a GizDB engine in your process. One engine and one storage format run in three ways:
-
-| Call | Where the data is | After the process ends | After a power loss |
-| --- | --- | --- | --- |
-| `Embedded.serve(folder)` | The folder; a commit answers after the disk holds it (the default) | Kept | Kept |
-| `Embedded.serve(folder, { sync: false })` | The folder; a commit does not wait for the disk | Kept | The last commits may be lost, never a part of one |
-| `Embedded.memory()` | Memory; a new, empty database with no name | Gone | Gone |
-
-```typescript gizlang
-import * as Embedded from "@giz/db/local";
-import * as Data from "@giz/model/data";
-
-const served = Embedded.memory()!;                       // or Embedded.serve("data")!
-const db = Data.open("", { engine: served.engine })!;
-// ... the same Query and Db verbs ...
-db.dispose()!;
-served.stop();
-```
-
-- `Embedded.memory()` is for tests, analysis and caches. It works on every system: its files are in the memory file
-  system where the host has one (Linux), else in the temporary folder, and `stop` removes them.
-- A database that must stay until the machine restarts is a folder you name on a memory file system, such as
-  `Embedded.serve("/dev/shm/cache", { sync: false })`. The folder is yours: nothing removes it.
-- Load many records with one `db.insertAll(records)`. The engine stores them as one batch of typed columns.
 
 ## Query: what to read
 
@@ -98,7 +70,6 @@ never query text.
 | `select((r): Out => ({ name: r.name }))` | Records of another type |
 | `summarize((r): Out => ({ owner: r.owner, n: count(), total: sum(r.cents) }))` | One record for each group; `count`, `sum`, `avg`, `min`, `max` are of `gizlang/expr` |
 | `union(other, all)` | The rows of both |
-| `matching(["title"], words)` | Full-text search on `@Model.Search` fields (GizDB) |
 
 A lambda holds field reads, comparisons, `&&`, `||`, `!`, arithmetic, `??`, null tests, `startsWith`, `endsWith`,
 `includes`, and constants of type `i64`, `f64`, `bool`, `string` and `Dec`. A time field is an `i64` in the record;
@@ -171,23 +142,20 @@ Left out, and why:
 
 ## What each engine answers
 
-Every form below gives the same rows on each engine. The tests are `tests/db/data-access/join.test.giz` (SQLite,
-GizDB) and `tests/db/data-access/engines` (PostgreSQL and the ODBC engines, on a build host with the `odbc`
-capability: `tools/odbc.giz` makes the pinned drivers and MariaDB server there).
+The table compares SQL operations across drivers.
 
-| Form | GizDB | SQLite | PostgreSQL | SQLite ODBC | MySQL, MariaDB ODBC |
-| --- | --- | --- | --- | --- | --- |
-| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | yes | yes |
-| `startsWith`, `endsWith`, `includes` | yes | yes | yes | yes | yes |
-| `sorted`, `skip`, `limit` | yes | yes | yes | yes | yes |
-| `select`, `summarize`, `count`, `sum` | yes | yes | yes | yes | yes |
-| `union` | yes | yes | yes | yes | yes |
-| `within`, `outside`, `either` | yes | yes | yes | yes | yes |
-| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | yes | yes (`joinUsing` not run) |
-| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | yes | yes |
-| `fullJoin` | yes | yes | yes | yes | yes: written as a LEFT join and the unmatched rows of the other side |
-| `matched`, `unmatched` | yes | yes | yes | yes | yes |
-| `matching` (full-text) | yes | no: the engine has no BM25 index | no | no | no |
+| Form | SQLite | PostgreSQL | SQLite ODBC | MySQL, MariaDB ODBC |
+| --- | --- | --- | --- | --- |
+| `filter`: comparisons, `&&`, `\|\|`, `!`, arithmetic, null tests | yes | yes | yes | yes |
+| `startsWith`, `endsWith`, `includes` | yes | yes | yes | yes |
+| `sorted`, `skip`, `limit` | yes | yes | yes | yes |
+| `select`, `summarize`, `count`, `sum` | yes | yes | yes | yes |
+| `union` | yes | yes | yes | yes |
+| `within`, `outside`, `either` | yes | yes | yes | yes |
+| `join`, `leftJoin`, `crossJoin`, `joinUsing` | yes | yes | yes | yes (`joinUsing` not run) |
+| `rightJoin` (written as a LEFT join of the sides exchanged) | yes | yes | yes | yes |
+| `fullJoin` | yes | yes | yes | yes: written as a LEFT join and the unmatched rows of the other side |
+| `matched`, `unmatched` | yes | yes | yes | yes |
 
 MySQL and MariaDB have no `FULL JOIN`. The same rows come from `a LEFT JOIN b`, then the rows of `b` that no row of
 `a` matches. The MySQL column is the run on MariaDB 11.4 through its ODBC connector.
@@ -272,24 +240,22 @@ function main(): void {
   `lost` means the watch was retired and followed again: read again.
 - A watch means what a read means. On a scoped `Db` a change is always `whole`, so no key of a hidden row is
   told; read again through the Gate.
-- A served GizDB engine watches natively. A SQL store needs `{ live: true }`: the `Db` then writes a change notice
+- A SQL store needs `{ live: true }`: the `Db` then writes a change notice
   in the same transaction as each write. A client that writes to that database another way is not seen. A server
   that receives an external change stream keeps its own feed (`gizmodel/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,
   `Data.inside(tx)` is the `Db` of that transaction.
-- A GizApp page follows its reads for you; see [GizApp live updates](app.md#live-updates).
+- A GizApp page follows its reads for you; see [GizApp live updates](app-live.md#live-updates).
 
 ## Other databases
 
 | Database | Verified by tests | Notes |
 | --- | --- | --- |
-| GizDB (served folder or engine) | reads, writes, scopes, native watch | `matching` (BM25) is GizDB only |
 | PostgreSQL | reads, writes, schemas, feed watch | TLS: `sslmode=require`, `verify-ca`, `verify-full`; `sslrootcert=FILE`. `&pool=N` sets the pool |
 | SQLite | reads, writes, attached schemas, feed watch | A `DATABASE_URL` that ends in `.db` is a SQLite file, for GizApp's `Local.app` too |
-| MySQL, MariaDB, other ODBC | typed reads | Needs the system driver manager and the driver. Writes use the SQL of GizDB and PostgreSQL (`ON CONFLICT`); test them on your driver |
+| MySQL, MariaDB, other ODBC | typed reads | Needs the system driver manager and the driver. Writes use PostgreSQL syntax (`ON CONFLICT`); test them on your driver |
 
 What an engine lacks is refused with a message, never approximated. Never write a password into source or logs.
-A CSV or Parquet file is read by GizDB (`fileSource` of `gizdb/sql/source`), not by `Data.open`.
 
 A `Query` runs on one `Db`. Two databases share no snapshot and no transaction, so there is no verb across
 them: read each, or copy one into the other.
@@ -303,7 +269,6 @@ See [Change the model](model.md#change-the-model) for a staged change with a bac
 
 | Symptom | Check | Response |
 | --- | --- | --- |
-| `Data.open` cannot reach a folder | Does a process serve that GizDB folder? | Start it with `gizdb/local` or `gizdb serve` |
 | PostgreSQL TLS fails | `sslmode`, host, trusted CA | Set `sslrootcert`; use a certificate of the real host |
 | MySQL/ODBC does not connect | Driver manager, driver, DSN, credentials | Run one `db.sql("SELECT 1")` first |
 | A read is a 413 | `rowLimit` of the `Db` | Page with `limit`, or read with `stream` |
@@ -318,10 +283,7 @@ See [Change the model](model.md#change-the-model) for a staged change with a bac
 | `gizmodel/data` | `Data.open`, `Db` and its verbs, scopes, transactions, watches |
 | `gizmodel/query` | `Query<R>` and its operators |
 | `gizmodel/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
-| `gizdb/local` | Serves a GizDB folder in this process (`Embedded.serve`) |
 | `gizlang/sql` | The SQL driver under a `Db`: SQLite, PostgreSQL and ODBC |
 
 A framework that builds queries at run time (a grid over any Shape) uses the tree under `Query`
 (`gizmodel/sql/tree`) and the write specs of `gizmodel/data`. An application does not need them.
-
-The checks are `tests/db/data-access`, `tests/db/relay/run.giz` and `tests/app/data/records/run.giz`.

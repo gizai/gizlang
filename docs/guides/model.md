@@ -226,7 +226,7 @@ recursive record, an optional record and a list of records are refused with the 
 ## Show the data
 
 GizApp renders the rows of a Shape into HTML. A filter is a GET form, so it works without
-JavaScript. Refer to [GizApp live updates](app.md#live-updates) for DOM patches and
+JavaScript. Refer to [GizApp live updates](app-live.md#live-updates) for DOM patches and
 [Data access live subscriptions](data-access.md#live-changes)
 for how the DAL delivers committed changes.
 

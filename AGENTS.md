@@ -34,7 +34,7 @@ your change needs.
   run Python, Perl, a shell script or another script language for a task, a check or an edit. One exception: a
   reference model may run in its own Python, outside the repository, only to make the outputs a port is compared
   with; prefer the files it published when they answer the question. `giz structure` refuses a script file (rule `script`)
-  that is not a declared source of its package: the Python a Gizlang engine runs, an installer, a file another
+  that is not a declared source of its package: the Python a Gizlang engine runs, the existing POSIX bootstrap launcher `bin/gizlang`, an installer, a file another
   system's format sets. Edit source with the Edit tool. When Gizlang lacks something or is slow, fix the language, SDK
   or compiler with a reproduction rather than working around it.
 
