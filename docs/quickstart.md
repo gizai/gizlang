@@ -11,12 +11,12 @@ You need [Node.js](https://nodejs.org) 20.12 or later for npm. Gizlang itself do
 
 ```sh
 npm install -g @gizai/cli
-giz version
+giz --version
 ```
 
 The npm package installs and starts the toolchain. It holds no command of its own.
 
-- The first command, such as `giz version`, downloads the native toolchain for your system into `~/.giz`.
+- The first command, such as `giz --version`, downloads the native toolchain for your system into `~/.giz`.
   The installer shows its download and installed sizes. It checks the SHA-256 and release signature (Ed25519) first.
 - The first build downloads the native compiler inputs and libraries once. The first Python program downloads its
   standard library. Each download shows its size before it starts.
@@ -48,10 +48,13 @@ irm https://gizstack.com/install.ps1 | iex
 $env:GIZ_PROFILE = "dev"; irm https://gizstack.com/install.ps1 | iex
 ```
 
-- **Docker, CI, and non-interactive (non-TTY) shells**: on-demand component downloads ask for explicit consent in interactive terminals and fail fast without a TTY. Pass `GIZ_YES=1` (or `--yes` on `giz component add`) to approve automatically:
+- **Docker and CI.** Without an interactive terminal, on-demand component downloads require explicit approval.
+  Set `GIZ_YES=1` on the command that installs the components, or pass `--yes` to `giz component add`.
+  In the pipeline below, `sh` runs the installer. Add the installation directory to the current shell's `PATH` before running `giz`.
 
 ```sh
-GIZ_YES=1 curl -fsSL https://gizstack.com/install | sh -s -- --profile ai
+curl -fsSL https://gizstack.com/install | GIZ_YES=1 sh -s -- --profile ai
+export PATH="$HOME/.giz/bin:$PATH"
 GIZ_YES=1 giz serve MODEL --port 8000
 ```
 
