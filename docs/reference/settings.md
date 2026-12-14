@@ -125,16 +125,6 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZ_S3_ACCESS` | The S3 access key ID, used with GIZ_S3_SECRET by the gateway and by presign. | storage |
-| `GIZ_S3_CAPABILITY_KEY` | Hex key of 32 bytes or more that signs capabilities. Unset: the gateway refuses capability reads. | storage |
-| `GIZ_S3_ENDPOINT` | The gateway address, scheme and host, such as https://s3.example.com. Required by presign. | storage |
-| `GIZ_S3_ENDPOINT_HOST` | The exact lowercase Host name, with its port if any, that the S3 gateway accepts for path-style and virtual-host requests. | storage |
-| `GIZ_S3_MEASURE` | 1 logs the bytes, peak memory and resident memory of each S3 operation. Unset: nothing is logged. | storage |
-| `GIZ_S3_NATIVE_CREDENTIAL` | The issued storage credential, of the same tenant, that the S3 gateway uses on the range. Required by storage gateway. | storage |
-| `GIZ_S3_REGION` | The region of the S3 gateway, such as us-east-1, used to sign presigned URLs. Required by presign. | storage |
-| `GIZ_S3_SECRET` | The S3 secret key for GIZ_S3_ACCESS: 16 to 256 bytes for the gateway. Required by the gateway and by presign. | storage |
-| `GIZ_S3_TLS_CHAIN` | The PEM certificate chain of the S3 gateway. Set it with GIZ_S3_TLS_KEY, or set neither. Unset: no TLS. | storage |
-| `GIZ_S3_TLS_KEY` | The PEM private key of the S3 gateway. Set it with GIZ_S3_TLS_CHAIN, or set neither. Unset: no TLS. | storage |
 | `GIZ_STORAGE_BUCKET_ACCESS` | The access key of the S3 bucket behind a node's --disks URL; needed with the secret key. | storage |
 | `GIZ_STORAGE_BUCKET_REGION` | The region of the bucket. Unset: us-east-1. | storage |
 | `GIZ_STORAGE_BUCKET_SECRET` | The secret key of that bucket. Required with GIZ_STORAGE_BUCKET_ACCESS; it never goes on a command line. | storage |
