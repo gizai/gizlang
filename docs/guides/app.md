@@ -1455,7 +1455,7 @@ import {Content} from "@giz/app";
 
 /** The pages under docs/ of ROOT, with the nav in nav.md: SHAPE types their frontmatter. */
 export function docs(root: Dir, shape: Model.Shape, layout: (view: Content.View) => Html, labels: Web.Labels): Content.Loaded {
-    const site = Content.Site("Docs", "https://example.com", "nav.md", "/play",
+    const site = Content.Site("Docs", "https://example.com", "nav.md", "",
         [Content.Collection("docs", "/docs", shape, Content.Source.files("docs"))], [], [], layout, labels);
     return Content.load(root, site);
 }
@@ -1536,7 +1536,7 @@ separate bundler.
 
 - [Design screens](design.md): the parts, tokens and themes that every screen is made of.
 - [Command line guide](command-line.md): `check`, `test`, `build`, `live` and packages.
-- [Start with Gizlang](../quickstart.md): the Playground and the markup example.
+- [Start with Gizlang](../quickstart.md) to install the CLI and build your first program.
 - [Packages](packages.md): split an app into modules with a pinned manifest.
 - [GizApp](https://gizstack.com/gizapp): models, Actions, live views and the CMS.
 - [Model your data](model.md): record declarations, validation, migrations and access policy.

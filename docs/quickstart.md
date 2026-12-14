@@ -3,8 +3,7 @@ description: Install Gizlang with npm, then make, run, test and build a first pr
 ---
 # Quickstart
 
-You install the toolchain, make a project, then run, test, change and build it. To try Gizlang with no
-install, use the [Playground](https://gizstack.com/play).
+Install the toolchain and create a project. Then run, test, change and build it on your computer.
 
 ## 1. Install
 

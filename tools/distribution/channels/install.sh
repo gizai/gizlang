@@ -77,7 +77,7 @@ select_release() {
 	platforms=$(releases | while read -r t v d; do printf '\n  %s' "$t"; done)
 	[ -n "$platforms" ] || fail "no $name release supports this install script yet. Release status: $SITE/download"
 	fail "no $name release for $target yet. Published platforms:$platforms
-Use the browser Playground meanwhile: $SITE/play. Release status: $SITE/download"
+Release status: $SITE/download"
 }
 
 download() { # URL FILE

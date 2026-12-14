@@ -23,8 +23,7 @@ budget. Then you add tests. You write TypeScript: Gizlang compiles it to a nativ
 
 ## Before you start
 
-You need the `giz` command. To get it, refer to the [installation guide](../quickstart.md). To try a program without an
-installation, use the [Playground](https://gizstack.com/play).
+Install the [`giz` command](../quickstart.md) to run the examples on your computer.
 
 ## Step 1: Hello, world
 
@@ -1084,6 +1083,5 @@ Every difference is listed on one page: [Differences from TypeScript](../referen
 
 ## Next steps
 
-- Use the [Playground](https://gizstack.com/play) to run programs without an installation.
 - Read the [package guide](packages.md) for dependencies and pins.
 - Read the [GizApp guide](app.md) to serve a site.
