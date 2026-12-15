@@ -465,6 +465,8 @@ the archives of those libraries into one executable.
 
 ### WebAssembly
 
+Use a Linux installation to build WebAssembly modules. The macOS and Windows packages omit the Wasm backend and runtime archives.
+
 A wasm64 module gets only the console. A program that uses `System` (for example
 `sys.arguments()`) does not link as a module.
 
