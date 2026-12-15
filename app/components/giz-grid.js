@@ -563,8 +563,8 @@ ${CONTROL_STYLE}
 .pop .ui-control{max-width:100%}
 .bar{display:var(--giz-grid-bar,flex);flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border:1px solid var(--g-line);border-bottom:0;border-radius:var(--g-radius) var(--g-radius) 0 0;background:var(--g-head)}
 .bar input[type=search]{min-width:10rem;flex:1 1 12rem;max-width:22rem}
-.views{display:flex;gap:2px;flex:1 0 100%;overflow-x:auto;scrollbar-width:none;margin:0 -8px 2px;padding:0 8px 6px;border-bottom:1px solid var(--g-line)}
-.bar .views button{gap:6px;padding:0 10px;border:0;background:none;box-shadow:none;color:var(--g-muted)}
+.views{display:flex;gap:2px;flex:1 0 100%;overflow-x:auto;scrollbar-width:none;margin:0 -8px 2px;padding:0 12px 6px 8px;border-bottom:1px solid var(--g-line);mask-image:linear-gradient(to right,black calc(100% - 24px),transparent)}
+.bar .views button{flex:none;white-space:nowrap;gap:6px;padding:0 10px;border:0;background:none;box-shadow:none;color:var(--g-muted)}
 .bar .views button[aria-selected=true]{color:var(--g-fg);background:var(--g-bg);font-weight:600;box-shadow:inset 0 -2px 0 var(--g-accent),0 1px 2px rgb(15 23 42/.08)}
 :host([data-entry]) :is(.bar,.status){display:none}
 :host([data-entry]) .stage{height:auto;border:0;background:none}
@@ -579,7 +579,9 @@ ${CONTROL_STYLE}
 .commands{max-height:20rem;min-height:0;overflow:auto;margin-top:6px}
 .commands [role=option]{display:block;padding:7px 10px;border-radius:var(--g-radius-sm);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .commands [role=option][aria-selected=true]{background:color-mix(in srgb,var(--g-accent) 14%,transparent)}
-.bar .chips{display:flex;flex-wrap:wrap;gap:4px;align-items:center;white-space:nowrap;min-height:var(--g-ctl);padding:0 6px;border:1px dashed var(--g-line);border-radius:var(--g-radius-sm);color:var(--g-muted)}
+.bar .chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;white-space:nowrap;min-height:var(--g-ctl);padding:0 8px;border:1px dashed var(--g-line);border-radius:var(--g-radius-sm);color:var(--g-muted)}
+.bar .chips .more{margin-inline-start:4px;padding-inline-start:8px;border-inline-start:1px solid var(--g-line)}
+.bar .pair-ctl{display:inline-flex;gap:4px;flex:none;align-items:center}
 .chip{display:inline-flex;gap:4px;align-items:center;height:22px;padding:0 4px 0 8px;border-radius:11px;background:var(--g-bg);border:1px solid var(--g-line);color:var(--g-fg)}
 .bar .chip button{height:18px;min-height:0;width:18px;padding:0;border:0;border-radius:50%;background:none;box-shadow:none;line-height:1}
 .grow{flex:1}
@@ -700,7 +702,7 @@ canvas{position:absolute;inset:0;display:block;pointer-events:none}
 .pager{display:inline-flex;gap:6px;align-items:center}
 .pager :is(button,select){height:22px;padding:0 6px;border-radius:5px}
 .sr{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-@media (max-width:640px){.bar .views{flex-wrap:wrap;overflow:visible;row-gap:2px}}
+@media (max-width:640px){.bar{gap:4px;padding:4px 6px}.bar .views{flex-wrap:nowrap;overflow-x:auto}.bar .chips,.bar .cmdk{display:none}}
 @media (forced-colors:active){.editor{border-color:Highlight}.bar button[aria-pressed=true],button.pri{background:Highlight;color:HighlightText}:focus-visible{outline-color:Highlight}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
@@ -723,6 +725,21 @@ const store = {
   get(k) { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
+const GRID_KO = {
+  grid: "표", pivot: "피벗", record: "레코드", transpose: "행/열 전환", board: "보드",
+  timeline: "타임라인", calendar: "캘린더", gallery: "갤러리", chart: "차트", form: "폼",
+  Search: "검색", "Search rows": "행 검색", Layout: "보기", "Group by": "그룹화",
+  "Undo (Ctrl+Z)": "실행 취소 (Ctrl+Z)", Undo: "실행 취소", "Redo (Ctrl+Shift+Z)": "다시 실행 (Ctrl+Shift+Z)", Redo: "다시 실행",
+  "+ Row": "+ 행 추가", "Add a row": "행 추가", Filter: "필터", "Filter row": "필터 행",
+  Columns: "열", "Row height": "행 높이", History: "이력", "History of changes": "변경 이력",
+  File: "파일", "Export, save or import": "내보내기, 저장 또는 가져오기", "Every command by name": "모든 명령 검색",
+  Commands: "명령", "Data grid": "데이터 표", "Cell value": "셀 값", "Drop a column to group": "열을 끌어와 그룹화",
+  "+ Measure": "+ 측정값", "Add a measure": "측정값 추가", Add: "추가",
+  Column: "열", Rows: "행", Aggregate: "집계", "Name (optional)": "이름(선택)",
+  "or an expression: sum(amount) / count()": "또는 수식: sum(amount) / count()",
+};
+const isKo = () => typeof document !== "undefined" && (document.documentElement?.lang || "").toLowerCase().startsWith("ko");
+const tGrid = (s) => (isKo() && GRID_KO[s]) || s;
 const fmtN = (n) => (Number.isFinite(n) ? n.toLocaleString(undefined, { maximumFractionDigits: 4 }) : "–");
 
 // Node imports this file for its tests: there HTMLElement does not exist, and the element is never defined.
@@ -756,8 +773,8 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     // A person is named by the Security principal ("person:kim"): the name is after the kind.
     const people = (this.querySelector(":scope > i[data-sub]")?.dataset.with || "").split(", ").filter((p) => p).map((p) => p.replace(/^[a-z]+:/, "")).join(", ");
     this.withText.hidden = people === "";
-    this.withText.textContent = people === "" ? "" : `With ${people}`;
-    this.withText.title = people === "" ? "" : `Also viewing: ${people}`;
+    this.withText.textContent = people === "" ? "" : (isKo() ? `함께 보는 중: ${people}` : `With ${people}`);
+    this.withText.title = people === "" ? "" : (isKo() ? `함께 보는 중: ${people}` : `Also viewing: ${people}`);
   }
   disconnectedCallback() {
     this.closePop();
@@ -782,8 +799,8 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
   build() {
     this.root = this.attachShadow({ mode: "open" });
     this.root.append(el("style", { text: STYLE }));
-    this.search = el("input", { type: "search", placeholder: "Search", "aria-label": "Search rows", oninput: () => this.debounce("search", 250, () => this.setSpec({ search: this.search.value })) });
-    this.layoutPick = el("div", { class: "views", role: "tablist", "aria-label": "Layout", onkeydown: (e) => {
+    this.search = el("input", { type: "search", placeholder: tGrid("Search"), "aria-label": tGrid("Search rows"), oninput: () => this.debounce("search", 250, () => this.setSpec({ search: this.search.value })) });
+    this.layoutPick = el("div", { class: "views", role: "tablist", "aria-label": tGrid("Layout"), onkeydown: (e) => {
       const tabs = [...this.layoutPick.children].filter((b) => !b.hidden);
       const at = tabs.indexOf(this.root.activeElement);
       if (at < 0) return;
@@ -795,23 +812,23 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
       if (next >= 0) { e.preventDefault(); tabs[next].focus(); this.setLayout(tabs[next].dataset.layout); }
     } },
       ...LAYOUTS.map((l) => el("button", { type: "button", role: "tab", tabindex: "-1", "data-layout": l, onclick: () => this.setLayout(l) },
-        el("span", { class: "vi", "aria-hidden": "true", text: LAYOUT_ICONS[l] }), l[0].toUpperCase() + l.slice(1))));
-    this.chips = el("div", { class: "chips", "aria-label": "Group by", ondragover: (e) => e.preventDefault(), ondrop: (e) => { const n = e.dataTransfer.getData("text/x-giz-column"); if (n) this.groupBy(n); } });
+        el("span", { class: "vi", "aria-hidden": "true", text: LAYOUT_ICONS[l] }), isKo() && GRID_KO[l] ? GRID_KO[l] : l[0].toUpperCase() + l.slice(1))));
+    this.chips = el("div", { class: "chips", "aria-label": tGrid("Group by"), ondragover: (e) => e.preventDefault(), ondrop: (e) => { const n = e.dataTransfer.getData("text/x-giz-column"); if (n) this.groupBy(n); } });
     this.countText = el("span", { class: "count", role: "status" });
     this.withText = el("span", { class: "with", role: "status", hidden: true });
-    this.undoBtn = el("button", { type: "button", title: "Undo (Ctrl+Z)", "aria-label": "Undo", onclick: () => this.undo(), text: "↶" });
-    this.redoBtn = el("button", { type: "button", title: "Redo (Ctrl+Shift+Z)", "aria-label": "Redo", onclick: () => this.redo(), text: "↷" });
-    this.addBtn = el("button", { type: "button", title: "Add a row", onclick: () => this.addRow(), text: "+ Row" });
-    this.filterBtn = el("button", { type: "button", "aria-pressed": "false", title: "Filter row", onclick: () => { this.state.filterRow = !this.state.filterRow; this.changed(); }, text: "Filter" });
+    this.undoBtn = el("button", { type: "button", title: tGrid("Undo (Ctrl+Z)"), "aria-label": tGrid("Undo"), onclick: () => this.undo(), text: "↶" });
+    this.redoBtn = el("button", { type: "button", title: tGrid("Redo (Ctrl+Shift+Z)"), "aria-label": tGrid("Redo"), onclick: () => this.redo(), text: "↷" });
+    this.addBtn = el("button", { type: "button", title: tGrid("Add a row"), onclick: () => this.addRow(), text: tGrid("+ Row") });
+    this.filterBtn = el("button", { type: "button", "aria-pressed": "false", title: tGrid("Filter row"), onclick: () => { this.state.filterRow = !this.state.filterRow; this.changed(); }, text: tGrid("Filter") });
     this.root.append(el("div", { class: "bar", part: "toolbar" },
       this.layoutPick, this.search, this.filterBtn, this.chips,
-      el("button", { type: "button", title: "Columns", onclick: (e) => this.columnsMenu(e.currentTarget), text: "Columns" }),
-      el("button", { type: "button", title: "Row height", onclick: (e) => this.densityMenu(e.currentTarget), text: "≡" }),
-      this.undoBtn, this.redoBtn,
-      el("button", { type: "button", title: "History of changes", "aria-haspopup": "dialog", onclick: (e) => this.historyPop(e.currentTarget), text: "History" }),
+      el("button", { type: "button", title: tGrid("Columns"), onclick: (e) => this.columnsMenu(e.currentTarget), text: tGrid("Columns") }),
+      el("button", { type: "button", title: tGrid("Row height"), "aria-label": tGrid("Row height"), onclick: (e) => this.densityMenu(e.currentTarget), text: "↕" }),
+      el("span", { class: "pair-ctl" }, this.undoBtn, this.redoBtn),
+      el("button", { type: "button", title: tGrid("History of changes"), "aria-haspopup": "dialog", onclick: (e) => this.historyPop(e.currentTarget), text: tGrid("History") }),
       this.addBtn,
-      el("button", { type: "button", title: "Export, save or import", "aria-haspopup": "menu", onclick: (e) => { const b = e.currentTarget.getBoundingClientRect(), st = this.stage.getBoundingClientRect(); this.menu(this.fileItems(), b.left - st.left, b.bottom - st.top + 4, "File"); }, text: "File" }),
-      el("button", { type: "button", class: "cmdk", title: "Every command by name", "aria-haspopup": "dialog", "aria-keyshortcuts": "Control+K Meta+K", onclick: () => this.palette(), text: /Mac|iP/.test(navigator.platform) ? "⌘K" : "Ctrl K" }),
+      el("button", { type: "button", title: tGrid("Export, save or import"), "aria-haspopup": "menu", onclick: (e) => { const b = e.currentTarget.getBoundingClientRect(), st = this.stage.getBoundingClientRect(); this.menu(this.fileItems(), b.left - st.left, b.bottom - st.top + 4, tGrid("File")); }, text: tGrid("File") }),
+      el("button", { type: "button", class: "cmdk", title: tGrid("Every command by name"), "aria-haspopup": "dialog", "aria-keyshortcuts": "Control+K Meta+K", onclick: () => this.palette(), text: tGrid("Commands") }),
       el("span", { class: "grow" }), this.withText, this.countText));
     // Two layers: the cells, drawn again only when the data, the scroll or the layout change, and the marks over them (the
     // selection, the active cell, the fill handle, drag guides, the head's menu glyph), which a pointer move or a key draws alone.
@@ -819,8 +836,8 @@ class GizGrid extends (typeof HTMLElement === "undefined" ? class {} : HTMLEleme
     this.marksLayer = el("canvas", { "aria-hidden": "true" });
     this.spacer = el("div", { class: "spacer" });
     this.mirror = el("div", { class: "sr" });
-    this.scroller = el("div", { class: "scroll", tabindex: "0", role: "grid", "aria-multiselectable": "true", "aria-label": this.getAttribute("aria-label") || "Data grid" }, this.spacer, this.mirror);
-    this.editor = el("textarea", { class: "editor", "aria-label": "Cell value", spellcheck: "false", rows: "1" });
+    this.scroller = el("div", { class: "scroll", tabindex: "0", role: "grid", "aria-multiselectable": "true", "aria-label": this.getAttribute("aria-label") || tGrid("Data grid") }, this.spacer, this.mirror);
+    this.editor = el("textarea", { class: "editor", "aria-label": tGrid("Cell value"), spellcheck: "false", rows: "1" });
     this.panel = el("div", { class: "panel", hidden: true });
     this.cover = el("div", { class: "cover", hidden: true, role: "status" });
     this.stage = el("div", { class: "stage", part: "stage" }, this.canvas, this.marksLayer, this.scroller, this.editor, this.panel, this.cover);
@@ -3249,22 +3266,24 @@ Object.assign(GizGrid.prototype, {
       el("button", { type: "button", "aria-label": `Ungroup ${g}`, text: "×", onclick: () => this.ungroup(g) })));
     if (s.layout === "pivot") chips.push(...(s.spec.pivot || []).map((p) => el("span", { class: "chip" }, "↦ " + p, el("button", { type: "button", "aria-label": `Remove pivot ${p}`, text: "×", onclick: () => { s.spec.pivot = s.spec.pivot.filter((q) => q !== p); this.changed(); } }))));
     const measures = (s.spec.measures || []).map((m, k) => el("span", { class: "chip", title: m.expr || "" }, measureLabel(m), el("button", { type: "button", "aria-label": "Remove measure", text: "×", onclick: () => { s.spec.measures = s.spec.measures.filter((_, j) => j !== k); this.changed(); } })));
-    const add = el("button", { type: "button", class: "more", text: "+ Measure", onclick: (e) => this.measurePop(e.currentTarget) });
+    const add = el("button", { type: "button", class: "more", text: tGrid("+ Measure"), onclick: (e) => this.measurePop(e.currentTarget) });
     const where = (s.spec.where || "").trim();
     const whereChip = where ? el("span", { class: "chip", title: where }, el("button", { type: "button", style: "width:auto;padding:0 2px", "aria-label": "Edit the advanced filter", text: "ƒ " + (where.length > 32 ? where.slice(0, 31) + "…" : where), onclick: (e) => { const b = e.currentTarget.getBoundingClientRect(), st = this.stage.getBoundingClientRect(); this.wherePop(b.left - st.left, b.bottom - st.top + 4); } }),
       el("button", { type: "button", "aria-label": "Clear the advanced filter", text: "×", onclick: () => this.setSpec({ where: "" }) })) : null;
-    this.chips.replaceChildren(...(chips.length ? chips : [el("span", { text: "Drop a column to group" })]), ...measures, add, ...(whereChip ? [whereChip] : []));
+    this.chips.replaceChildren(...(chips.length ? chips : [el("span", { text: tGrid("Drop a column to group") })]), ...measures, add, ...(whereChip ? [whereChip] : []));
     const filters = (where ? 1 : 0) + (s.spec.filters || []).length + this.linkedFilters().length;
     const n = this.state.layout === "pivot" ? this.model?.groupCount ?? 0 : this.meta?.total ?? 0;
-    this.countText.textContent = `${fmtN(n)} ${this.state.layout === "pivot" ? "groups" : n === 1 ? "row" : "rows"}${filters ? ` · ${filters} filter${filters > 1 ? "s" : ""}` : ""}`;
+    this.countText.textContent = isKo()
+      ? `${fmtN(n)}개 ${this.state.layout === "pivot" ? "그룹" : "행"}${filters ? ` · 필터 ${filters}개` : ""}`
+      : `${fmtN(n)} ${this.state.layout === "pivot" ? "groups" : n === 1 ? "row" : "rows"}${filters ? ` · ${filters} filter${filters > 1 ? "s" : ""}` : ""}`;
   },
   measurePop(anchor) {
-    const field = el("select", { "aria-label": "Column" }, el("option", { value: "*", text: "Rows" }), ...(this.meta?.columns || []).map((c) => el("option", { value: c.name, text: c.label || c.name })));
-    const agg = el("select", { "aria-label": "Aggregate" }, ...AGGS.map((a) => el("option", { value: a, text: a })));
+    const field = el("select", { "aria-label": tGrid("Column") }, el("option", { value: "*", text: tGrid("Rows") }), ...(this.meta?.columns || []).map((c) => el("option", { value: c.name, text: c.label || c.name })));
+    const agg = el("select", { "aria-label": tGrid("Aggregate") }, ...AGGS.map((a) => el("option", { value: a, text: a })));
     // A measure expression over aggregates, such as sum(amount) / total(sum(amount)); with one, the aggregate and column are not used.
-    const expr = el("input", { type: "text", "aria-label": "Measure expression", placeholder: "or an expression: sum(amount) / count()", spellcheck: "false" });
-    const name = el("input", { type: "text", "aria-label": "Measure name", placeholder: "Name (optional)" });
-    const form = el("form", { class: "pop", "aria-label": "Add a measure" }, el("div", { class: "row" }, agg, field), el("div", { class: "row" }, expr), el("div", { class: "row" }, name), el("div", { class: "row" }, el("button", { type: "submit", text: "Add" })));
+    const expr = el("input", { type: "text", "aria-label": "Measure expression", placeholder: tGrid("or an expression: sum(amount) / count()"), spellcheck: "false" });
+    const name = el("input", { type: "text", "aria-label": "Measure name", placeholder: tGrid("Name (optional)") });
+    const form = el("form", { class: "pop", "aria-label": tGrid("Add a measure") }, el("div", { class: "row" }, agg, field), el("div", { class: "row" }, expr), el("div", { class: "row" }, name), el("div", { class: "row" }, el("button", { type: "submit", text: tGrid("Add") })));
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       this.closePop();
