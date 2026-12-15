@@ -1,20 +1,16 @@
 # Verify the compiler bootstrap
 
 Use the [build prerequisites](../CONTRIBUTING.md#build-and-test). Start in the repository root.
-Check the two compressed LLVM IR files before building. The digests below identify the checked-in
-bytes. Compare them with a revision you trust.
+The launcher checks both compressed LLVM IR files against [SHA256SUMS](SHA256SUMS)
+before it uses them. Compare that file with a revision you trust. The `seed` command
+updates it together with the compressed files.
 
 ```sh
-sha256sum bootstrap/*.ll.xz
+(cd bootstrap && sha256sum -c SHA256SUMS)  # macOS: shasum -a 256 -c SHA256SUMS
 xz -t bootstrap/*.ll.xz
 xz -dc bootstrap/compiler.ll.xz | less
 xz -dc bootstrap/runtime.ll.xz | less
 ```
-
-| File | SHA-256 |
-| --- | --- |
-| compiler.ll.xz | bd14f4bb6631fd6f9b63c3bc056b384bb1eec33eded5adb0731842c59e22ae28 |
-| runtime.ll.xz | 72e7f1d685b8996a6a3c41dcb0fc2986f745174efb7f28161f2446ba2aca9fa0 |
 
 Run `bin/gizlang bootstrap`. The launcher links the seed compiler with the host section of the
 runtime seed. The seed compiles the source in `compiler/`. That compiler rebuilds itself and
