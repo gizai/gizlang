@@ -14,9 +14,9 @@ View the [live tables](https://platform.gizstack.com/docs/operations/benchmarks)
 
 | Measurement | Results | How to reproduce |
 | --- | --- | --- |
-| Edit to live update | [Median latency by app size](../../bench/results/compiler/live.json) | [Live benchmark](../../bench/compiler/live/) |
-| Web frameworks | [Throughput and latency](../../bench/results/app/frameworks.json) | [Framework benchmark](../../bench/app/frameworks/) |
-| Task scheduling | [Task measurements](../../bench/results/runtime/tasks.json) | [Task benchmark](../../bench/runtime/tasks/) |
+| Edit to live update | [Median latency by app size](https://github.com/gizai/gizlang/blob/main/bench/results/compiler/live.json) | [Live benchmark](https://github.com/gizai/gizlang/tree/main/bench/compiler/live/) |
+| Web frameworks | [Throughput and latency](https://github.com/gizai/gizlang/blob/main/bench/results/app/frameworks.json) | [Framework benchmark](https://github.com/gizai/gizlang/tree/main/bench/app/frameworks/) |
+| Task scheduling | [Task measurements](https://github.com/gizai/gizlang/blob/main/bench/results/runtime/tasks.json) | [Task benchmark](https://github.com/gizai/gizlang/tree/main/bench/runtime/tasks/) |
 
 ## Reading a table
 
@@ -128,45 +128,7 @@ bin/gizlang bench run tools/firstrun --size quick
 `--size quick` uses the smallest input, `std` (the default) the published one, and `full` the largest. Set
 `GIZLANG_CPUS` to a CPU list to pin both sides to the same CPUs. A suite that cannot measure a row prints the reason.
 
-## Recording a result
-
-`giz bench record SUITE` updates the published file. It accepts a run whose commit anyone can build:
-
-- A run writes a lines file: a head (the commit that the measured programs were built from, whether the tree was
-  clean, the machine, the day), then one line per value.
-- `record` merges a lines file and nothing else. It refuses a file whose commit is not on `origin/main`.
-- A run on a tree with uncommitted changes records too, and says so: the tree is `changed-HASH`, HASH the first 12
-  hex digits of the SHA-256 of `git diff --binary HEAD` (tracked files outside `bench/results`), and each row names
-  the build `COMMIT+changed-HASH`. Only the commit is public; commit and record again for a row anyone can repeat.
-- A run on another machine (a benchmark host) writes the file there. The checkout then records it:
-  `GIZLANG_BENCH_REPORTED=FILE bin/gizlang bench record SUITE`.
-
-A suite is `bench/AREA/NAME/suite.giz`, a program that ends in `Bench.main` (`gizlang/bench`). It names its items,
-its subjects, its groups (one table each, with its method) and its goals. A document shows a published number only
-through `:::bench{suite=...}`, `:::stats{items="SUITE/ITEM ..."}`, `:::goals{suites=...}` or
-a double-braced `bench.SUITE.ITEM.SUBJECT` (`/` in a suite id becomes `-`). `tests/stack/site/bench.test.giz` fails when a page
-writes a published value by hand. A release ships every suite that imports only `gizlang/` modules and its own
-folder, under `share/gizlang/bench`.
-
 ## Measuring a change
 
 How to find where a program's time and memory go (`giz profile`), how to compare a change (instructions, CPU time,
 release builds) and the rules that past gains came from are in [Measure and improve performance](../guides/performance.md).
-
-## Rules for `bench/`
-
-| Folder | Owner |
-| --- | --- |
-| `bench/db` | database |
-| `bench/fs` | fs |
-| `bench/app` | web |
-| `bench/stack` | GizStack |
-| `bench/compiler`, `bench/runtime`, `bench/sdk` | language |
-
-- A benchmark stays while a published result or a document cites it, together with its comparison programs and the
-  command that reproduces it. Delete the rest, after its results file or README keeps what it measured.
-- Tests and benchmarks share one harness (`tools/harness.giz`) for processes, ports, scratch folders and resource
-  readings. Neither `tests/` nor `bench/` imports the other.
-- `tests/bench/run.giz` builds every benchmark program, so a benchmark that no longer builds fails a test.
-- Answers are compared in Gizlang. A client for another system speaks its protocol (for example
-  PostgreSQL's wire protocol), not a program in another language.
