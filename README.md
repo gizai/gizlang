@@ -25,8 +25,8 @@ Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet,
 servers ([Gizlang in Production](docs/production.md)).
 
 > [!IMPORTANT]
-> **Developer Preview (`0.y.z`).** The language, ABI and libraries still change before `1.0`, and there has been no
-> independent security audit. Read [Gizlang in Production](docs/production.md#maturity-and-risk) before you depend on it.
+> **Developer Preview (`0.y.z`).** The language, ABI and libraries still change before `1.0`.
+> Read [Gizlang in Production](docs/production.md#maturity-and-risk) before you depend on it.
 
 ## Quick start
 

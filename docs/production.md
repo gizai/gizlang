@@ -11,7 +11,7 @@ scale, how mature each part is, and how to get help.
 ## Maturity and risk
 
 **How Gizlang is built.** Kyungtae Kim, the founder of Giz Inc., directs a fleet of coding agents that write and
-refactor the code ([Why Gizlang](why-gizlang.md#origin)). The project tests compiler bootstrapping, package boundaries and runtime behavior. Human review is incomplete. There has been no independent security audit.
+refactor the code ([Why Gizlang](why-gizlang.md#origin)). The project tests compiler bootstrapping, package boundaries and runtime behavior. Human review is incomplete.
 
 | Subsystem | Maturity | Risk before `1.0`, and what to do about it |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ refactor the code ([Why Gizlang](why-gizlang.md#origin)). The project tests comp
 | Device interfaces (`hw/`) | **Hardware-specific** | NPU discovery supports AMD XDNA. RDMA inspects adapter and port attributes through libibverbs. TPM supports random bytes, properties and PCR reads. |
 | Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `gizstack.com`, `bench.gizstack.com` and `giz.ai/ai-game/` | Component APIs and the `.ghtml` / `Surface` contracts still tighten before `1.0`. |
 | Polyglot VM and C/C++ import (`vm/`) | **Preview** (Node-API, CPython 3.15 wheels, Wasm SIMD, Lua, C/C++) | Corner cases of the Node and CPython C APIs remain; load-test third-party packages before you roll them out. |
-| Security boundary | **No independent audit yet** | Never run untrusted multi-tenant code in a process that holds secrets; isolate services in OS containers or VMs. |
+| Security boundary | Process isolation required | Run untrusted workloads in separate OS containers or VMs. Keep secrets out of those processes. |
 
 Use a pinned version for evaluation. During `0.y.z`, check release notes and run your tests before upgrading.
 The source language, libraries and binary interfaces can change. Rebuild native extensions with the matching toolchain.

@@ -739,8 +739,7 @@ The implementation is `runtime/isolate.c`.
 - Where the kernel cannot do this (no unprivileged user namespaces), the child exits with 71
   without running. It never runs without confinement (`tests/tools/isolate`).
 
-> **Warning:** Isolation is a first step to a process for each tenant. It has had no
-> independent review.
+> **Warning:** Run each tenant in a separate process.
 
 ### Confinement
 
