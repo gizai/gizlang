@@ -60,7 +60,7 @@
 	}
 	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
 	if ($OpenChat -and $InstallProfile -eq 'minimal') { $InstallProfile = 'ai' }
-	$ValidProfiles = @('minimal', 'ai', 'dev', 'full')
+	$ValidProfiles = '@PROFILES_PIPE@'.Split('|')
 	if ($ValidProfiles -notcontains $InstallProfile) {
 		Fail "unknown GIZ_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
 	}
@@ -70,7 +70,8 @@
 	$ACCESS=''
 	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -eq '') {
-		$TokenFile = Join-Path $env:USERPROFILE '.config\gizstack\access-token'
+		$ConfigHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
+		$TokenFile = Join-Path $ConfigHome 'gizstack\access-token'
 		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
 	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }

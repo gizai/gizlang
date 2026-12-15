@@ -11,8 +11,8 @@
 # activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
-#   --profile PROFILE      install profile: minimal (CLI only), ai, dev, or full (default: @DEFAULT_PROFILE@)
-#   --full                 shorthand for --profile full (install all components up front)
+#   --profile PROFILE      install profile: @PROFILES_CSV@ (default: @DEFAULT_PROFILE@)
+#   --full                 shorthand for --profile full (install all public components up front)
 #   --with C1,C2,...       install additional components up front (e.g. llm,db,compiler)
 #   --yes                  approve component downloads without interactive prompting
 #   --version VERSION      install this published version (default: the newest)
@@ -226,7 +226,7 @@ main() {
 		esac
 	done
 	case "$profile" in
-		minimal | ai | dev | full) ;;
+		@PROFILES_PIPE@) ;;
 		*) fail "unknown --profile: $profile (expected: @PROFILES_CSV@)" ;;
 	esac
 	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@

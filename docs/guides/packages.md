@@ -31,7 +31,8 @@ ahead of time with `giz component add --yes`. Use `GIZ_YES=1` for an unattended 
 ```sh
 giz component list                       # installed components and downloads visible for this platform
 giz component add llm                    # install @giz/llm and its lean runtime libraries (@giz/hw, @giz/ai-core)
-giz component add --profile dev --yes    # install minimal, ai, dev, or full profile
+giz component add --profile dev --yes    # compiler and development tools
+giz component add --full --yes           # all public components and their dependencies
 giz component info llm                   # inspect installed version, target, blob SHA-256, and signature
 giz component upgrade --yes              # upgrade installed components atomically via CAS
 giz component remove ai-media            # remove a component from the active profile
