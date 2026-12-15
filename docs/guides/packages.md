@@ -163,10 +163,11 @@ local directory path for offline testing.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /packages` | Public JSON catalog (`gizpkg.catalog.v1`) with links to `sum.log` and signed profiles. |
+| `GET /packages` | Send `Accept: application/json` for the public catalog (`gizpkg.catalog.v1`). Browsers can request HTML. |
 | `GET /packages/index/{scope}/{name}.json` | Sparse Index (1 RTT, `ETag` / `304 Not Modified`, `zstd`/`gzip`). |
 | `GET /packages/blobs/sha256/{sha256}.tar.zst` | Immutable content-addressed package archive (`Cache-Control: immutable`). |
-| `GET /packages/profiles/{channel}.json` | Ed25519-signed official component profile (`stable`, `minimal`, `ai`, `dev`, `full`). |
+| `GET /packages/profiles/{target}/{channel}.json` | Official component profile for a published target. Use a target from `/api/releases` and a channel such as `stable`, `minimal`, `ai`, `dev` or `full`. |
+| `GET /packages/profiles/{channel}.json` | Default profile. Check its `target` before use. A filtered profile omits the signature over the complete list. |
 | `GET /packages/sum.log` | Append-only SHA-256 hash-chained transparency log of every published artifact. |
 | `GET /packages/search?q=QUERY` | Search readable packages (private packages are strictly isolated by authorization). |
 | `POST /packages/publish` | Publish a verified `.tar.zst` archive (merges multi-OS `artifacts[]` per version). |
