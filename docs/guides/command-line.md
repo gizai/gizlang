@@ -149,6 +149,10 @@ the process; nothing prints it.
 
 ### Scripts
 
+Use `giz run FILE` for Gizlang, JavaScript, TypeScript and Python. Use `giz run --node server.ts` for Node.js globals
+and built-in modules. For scripts, `--no-jit` selects the interpreter and `--dump` prints bytecode. Use `giz python -c CODE`
+for inline Python.
+
 A `.giz` file can start with `#!/usr/bin/env giz`. Make it executable, and run it directly.
 `giz` must be on `PATH`.
 
