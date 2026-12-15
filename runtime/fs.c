@@ -1119,9 +1119,10 @@ const char *giz_posix_readdir(DIR *dir, uint8_t *kind) {
     if (!entry) return NULL;
     kind[0] = entry->d_type; return entry->d_name;
 }
-/* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's and Windows' differ. Windows
- * (win32.h) has no terminal, close-on-exec (no descriptor is inherited) or synchronous-write flags. */
-#if defined(__APPLE__) || defined(_WIN32)
+/* open(2)'s and fcntl(2)'s file flags as Linux's values, which the SDK passes; macOS's, Windows' and AArch64 glibc's
+ * values differ. Windows (win32.h) has no terminal, close-on-exec (no descriptor is inherited) or synchronous-write
+ * flags. */
+#if defined(__APPLE__) || defined(_WIN32) || (defined(__linux__) && defined(__aarch64__))
 static int posix_native_flags(int32_t flags) {
     int out = flags & 3;
     if (flags & 0x40) out |= O_CREAT;
@@ -1129,8 +1130,17 @@ static int posix_native_flags(int32_t flags) {
     if (flags & 0x200) out |= O_TRUNC;
     if (flags & 0x400) out |= O_APPEND;
     if (flags & 0x800) out |= O_NONBLOCK;
+#ifdef O_DIRECT
+    if (flags & 0x4000) out |= O_DIRECT;
+#endif
     if (flags & 0x10000) out |= O_DIRECTORY;
     if (flags & 0x20000) out |= O_NOFOLLOW;
+#ifdef O_NOATIME
+    if (flags & 0x40000) out |= O_NOATIME;
+#endif
+#ifdef O_PATH
+    if (flags & 0x200000) out |= O_PATH;
+#endif
 #ifndef _WIN32
     if (flags & 0x100) out |= O_NOCTTY;
     if (flags & 0x80000) out |= O_CLOEXEC;
@@ -1140,7 +1150,7 @@ static int posix_native_flags(int32_t flags) {
 }
 #endif
 int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode) {
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || (defined(__linux__) && defined(__aarch64__))
     return open(path, posix_native_flags(flags), mode);
 #else
     return open(path, flags, mode);
