@@ -131,7 +131,7 @@ same hash, the same program and every unit library it loads in the cache answer 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
 can be regenerated after a crash. User data retains durable publication by default.
 
-| Piece | Source checkout | Installed release (`~/.giz/profiles/default`) |
+| Piece | Source checkout | Installed release (active profile under `~/.giz/profiles/`) |
 | --- | --- | --- |
 | Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang` (`@giz/core`, `tools/cli/host.giz`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
 | Developer CLI | `tools/cli/main.giz`, built once for each compiler | `lib/gizlang/tools/libgiz_tool_dev.so` (`tools/dev/main.giz`, inside `@giz/compiler`), loaded in-process via `dlopen` |
