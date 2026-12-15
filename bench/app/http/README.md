@@ -123,7 +123,7 @@ user cycles more and 1,100 kernel cycles less than nginx.
 a request (13.3k before).
 
 The published results are `bench/results/app/http.json`: `giz bench show app/http` prints them, and
-[platform.gizstack.com/docs/operations/benchmarks](https://platform.gizstack.com/docs/operations/benchmarks) shows them. `giz bench run app/http` measures them again.
+[gizstack.com/docs/operations/benchmarks](https://gizstack.com/docs/operations/benchmarks) shows them. `giz bench run app/http` measures them again.
 
 On a loaded machine (load average above 25) the order changes between runs, so compare only rounds of one run.
 
@@ -198,7 +198,7 @@ round. Compare servers only within one run. The ratios in run A and run B agree.
 Run A: nginx and Gizlang only (before Caddy was added), median of three rounds.
 
 The published results are `bench/results/app/http.json`: `giz bench show app/http` prints them, and
-[platform.gizstack.com/docs/operations/benchmarks](https://platform.gizstack.com/docs/operations/benchmarks) shows them. `giz bench run app/http` measures them again.
+[gizstack.com/docs/operations/benchmarks](https://gizstack.com/docs/operations/benchmarks) shows them. `giz bench run app/http` measures them again.
 
 Run B: nginx, Caddy and Gizlang, median of three rounds, and the median CPU of the server.
 

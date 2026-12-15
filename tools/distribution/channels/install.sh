@@ -8,7 +8,7 @@
 # This script downloads the official installer for your platform from its
 # content address, checks its SHA-256 against that address and runs it. The
 # installer verifies the release signature and every file hash before it
-# activates the version. Nothing needs root. Docs: https://platform.gizstack.com/docs/quickstart
+# activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
 #   --profile PROFILE      install profile: minimal (CLI only), ai, dev, or full (default: @DEFAULT_PROFILE@)
@@ -30,7 +30,7 @@
 set -u
 
 SITE="https://gizstack.com"
-PLATFORM="https://platform.gizstack.com"
+PLATFORM="https://gizstack.com"
 DOCS="$PLATFORM/docs/quickstart"
 # The access token this script was served for (the server writes it here), or empty.
 ACCESS=''

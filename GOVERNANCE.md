@@ -25,11 +25,11 @@ The maintainer triages issues, reviews contributions and publishes releases. The
 - Each release lists its files in the [release catalog](https://gizstack.com/api/releases), each with its SHA-256 in
   an envelope signed with Ed25519, and carries the third-party notices in `share/licenses/`. The npm package
   `@gizai/cli` installs and upgrades it ([quickstart](docs/quickstart.md#keep-the-toolchain-current)).
-- The [changelog](https://platform.gizstack.com/changelog) gives the release notes of each version. Before 1.0,
+- The [changelog](https://gizstack.com/changelog) gives the release notes of each version. Before 1.0,
   a release may change a language or library API; the changelog entry then says how to migrate.
 - Security fixes go into the next release; older versions are not patched.
 
 ## Roadmap
 
-See the [public roadmap](https://platform.gizstack.com/roadmap) for capabilities and milestones.
+See the [public roadmap](https://gizstack.com/roadmap) for capabilities and milestones.
 Track individual proposals and implementation work in [GitHub issues](https://github.com/gizai/gizlang/issues).

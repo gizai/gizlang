@@ -7,7 +7,7 @@
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
 #   GIZ_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
-#   GIZ_OPEN=desk (install Desk, add a Start menu shortcut and open it),
+#   GIZ_OPEN=desk (install DeskAct, add a Start menu shortcut and open it),
 #   GIZ_OPEN=chat (install local chat, add a Start menu shortcut and open it),
 #   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
@@ -23,7 +23,7 @@
 @WINDOWS_SHORTCUTS@
 	function New-GizDeskShortcut {
 		param($GizExe, $Programs)
-		New-GizShortcut $GizExe $Programs 'Giz Desk' {
+		New-GizShortcut $GizExe $Programs 'DeskAct (CLI)' {
 			$ErrorActionPreference='Stop'
 			try {
 				$Port=8080
@@ -43,7 +43,7 @@
 				} while ([DateTime]::UtcNow -lt $End)
 				throw 'Desk did not start. Check the minimized window and GIZDESK_PORT.'
 			} catch {
-				(New-Object -ComObject WScript.Shell).Popup($_.Exception.Message,30,'Giz Desk',16)
+				(New-Object -ComObject WScript.Shell).Popup($_.Exception.Message,30,'DeskAct (CLI)',16)
 				exit 1
 			}
 		}
@@ -215,7 +215,7 @@
 	}
 	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
 	if ($OpenDesk) {
-		Write-Host 'Open Giz Desk again from the Windows Start menu. Keep the minimized Desk window open while you work.'
+		Write-Host 'Open DeskAct (CLI) again from the Windows Start menu. Keep the minimized Desk window open while you work.'
 		Start-Process $DeskLink
 	} elseif ($OpenChat) {
 		Write-Host 'Open GizStack Chat again from the Windows Start menu. Close the minimized server window to stop it.'
@@ -225,6 +225,6 @@
 		Write-Host '  The first build downloads the compiler and native tools. See giz component list for sizes.'
 		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
 		Write-Host '     or: giz serve qwen3.5-0.8b'
-		Write-Host "  Docs:  https://platform.gizstack.com/docs/quickstart"
+		Write-Host "  Docs:  https://gizstack.com/docs/quickstart"
 	}
 }

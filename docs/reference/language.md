@@ -982,7 +982,7 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 | GizHW | `gizhw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 
 `gizhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
-[GizStack documentation](https://platform.gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
+[GizStack documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
 `gizlang/` is the SDK, and official `@giz/*` (or toolchain library) names resolve to their installed packages.
 
 ### `gizlang/core`

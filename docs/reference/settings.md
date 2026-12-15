@@ -149,7 +149,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `GIZ_ASSETS_API` | Base URL of the unified asset database API (default: https://gizstack.com/api/assets). | assets, program |
+| `GIZ_ASSETS_API` | Base URL of the unified asset database API (default: `https://gizstack.com/api/assets`). | assets, program |
 | `GIZ_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.gizstack.com/files/). | assets, program |
 | `GIZSTACK_TOKEN` | A GizStack token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
 | `GIZSTACK_URL` | The GizStack address for deploy, api, ssh-proxy and the AI gateway. Unset: https://gizstack.com. | ai, api, deploy, ssh-proxy |

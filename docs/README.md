@@ -31,7 +31,7 @@ Each lab is a complete walkthrough that you can run.
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
-| Run language models locally | [GPU commands and benchmarks](https://platform.gizstack.com/inference), [Language model guide](https://platform.gizstack.com/docs/platform/llm) |
+| Run language models locally | [GPU commands and benchmarks](https://gizstack.com/inference), [Language model guide](https://gizstack.com/docs/platform/llm) |
 
 ## Internals
 
@@ -47,6 +47,6 @@ Each lab is a complete walkthrough that you can run.
 
 - [Benchmarks](operations/benchmarks.md): each measured result with its date, machine and method.
 - [Gizlang in Production](production.md): Developer Preview maturity, risk boundaries, live first-party deployments, and issue/enterprise support.
-- [Changelog](https://platform.gizstack.com/changelog): the release notes of each version.
+- [Changelog](https://gizstack.com/changelog): the release notes of each version.
 
 To change a page, read the [documentation contract](https://github.com/gizai/gizlang/blob/main/docs/DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.
