@@ -782,6 +782,9 @@ static int run_workers(void) {
 void gizlang_isolate_if_asked(const char *code, int input, int output);
 void gizlang_limits_enter_if_asked(void);
 void gizlang_confine_if_asked(void);
+#ifdef _WIN32
+int gizlang_win32_confined_child(void);
+#endif
 void gizlang_refuse_calls_if_asked(void);
 /* A child that gizlang_io_spawn starts on Linux or macOS runs this executable first, as
  * `gizlang:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
@@ -911,6 +914,8 @@ int gizlang_run_main(Gizlang_Entry entry,int32_t kind,int argc,char **argv) {
     /* The words as UTF-8 before the live host reads them (a generation's run below keeps them). */
     static int utf8_words=0;
     if(!utf8_words){utf8_words=1;argv=gizlang_win32_utf8_arguments(&argc);if(!argv){perror("giz");return 1;}}
+    /* Confined children re-exec this binary with gizlang:confined-child; handle before live host or CLI dispatch. */
+    if(argc>=3&&argv&&argv[1]&&strcmp(argv[1],"gizlang:confined-child")==0)return gizlang_win32_confined_child();
     const Gizlang_LiveMain gizlangLiveMain=live_main();
 #else
     extern int32_t gizlangLiveMain(int32_t argc, char **argv) __attribute__((weak));

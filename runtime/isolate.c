@@ -486,6 +486,7 @@ static int labeled(const char *paths, const wchar_t *label) {
             int n = MultiByteToWideChar(CP_UTF8, 0, at, (int)length, wide, 4095);
             if (n > 0) {
                 wide[n] = 0;
+                for (int i = 0; i < n; i++) if (wide[i] == L'/') wide[i] = L'\\';
                 DWORD done = SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, sacl);
                 if (done != ERROR_SUCCESS && done != ERROR_FILE_NOT_FOUND && done != ERROR_PATH_NOT_FOUND) failed = 1;
             }
@@ -562,14 +563,15 @@ static int confined_low(const char *reads, const char *writes, const wchar_t *li
     return 71;
 }
 /* The first step of a child that gizlang_io_spawn starts confined on Windows: this executable, as `SELF
- * gizlang:confined-child PROGRAM ARGS...`. It labels the write folders Low, starts PROGRAM with its arguments at Low
- * integrity, and ends with its status, before any other code of this executable runs. */
-__attribute__((constructor(101))) static void confined_child(void) {
-    if (__argc < 3 || strcmp(__argv[1], "gizlang:confined-child") != 0) return;
+ * gizlang:confined-child PROGRAM ARGS...`. Called from gizlang_run_main (outside DllMain and after UTF-8 argv setup)
+ * so DLL loader lock and uninitialized __argc/__argv never skip confinement. */
+int gizlang_win32_confined_child(void) {
     const char *r = getenv("GIZLANG_CONFINE_READ"); const char *w = getenv("GIZLANG_CONFINE_WRITE");
     char *reads = r ? _strdup(r) : NULL; char *writes = w ? _strdup(w) : NULL;
     _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE="); _putenv("GIZLANG_CONFINE_NETWORK=");
-    exit(confined_low(reads, writes, after_word(after_word(GetCommandLineW()))));
+    int status = confined_low(reads, writes, after_word(after_word(GetCommandLineW())));
+    free(reads); free(writes);
+    return status;
 }
 #endif
 void gizlang_confine_if_asked(void) {
