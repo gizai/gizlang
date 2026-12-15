@@ -570,20 +570,21 @@ export function Gpu.writeMapped(self: Gpu, m: Mapped, data: bytes, at: i64 = 0):
     self._nat.write(m.address + u64(at), data);
 }
 
-type ReadBatch = { fds: Vec<i64>; hosts: Vec<u64>; offsets: Vec<i64>; sizes: Vec<i64>; targets: Vec<u64>; };
-function emptyBatch(): ReadBatch { return { fds: [], hosts: [], offsets: [], sizes: [], targets: [] }; }
+// One aligned disk span and the subrange requested by the caller.
+type ReadSpan = { fd: i64; host: u64; offset: i64; size: i64; skip: i64; take: i64; target: u64; };
 
-function readParts(f: u64, s: ReadBatch, from: i64, to: i64): bool {
+function readParts(f: u64, s: Vec<ReadSpan>, from: i64, to: i64): bool {
     const nat = native();
     for (const i of range(from, to)) {
         if (f === 0u) {
-            if (!winPositionedIo(nat, s.fds[i], s.hosts[i], s.sizes[i], s.offsets[i], false)) { return false; }
+            if (!winPositionedIo(nat, s[i].fd, s[i].host, s[i].skip + s[i].take, s[i].offset, false)) { return false; }
             continue;
         }
         let done: i64 = 0;
-        while (done < s.sizes[i]) {
-            const chunk = Math.minI64(s.sizes[i] - done, 1_073_741_824);
-            const raw = nat.call(f, [u64(s.fds[i]), s.hosts[i] + u64(done), u64(chunk), u64(s.offsets[i] + done)]);
+        // The last aligned page may extend past EOF. Only its padding can be short.
+        while (done < s[i].skip + s[i].take) {
+            const chunk = Math.minI64(s[i].size - done, 1_073_741_824);
+            const raw = nat.call(f, [u64(s[i].fd), s[i].host + u64(done), u64(chunk), u64(s[i].offset + done)]);
             if (raw === 0u || raw >= 9223372036854775808u) { return false; }
             done += i64(raw);
         }
@@ -591,16 +592,16 @@ function readParts(f: u64, s: ReadBatch, from: i64, to: i64): bool {
     return true;
 }
 
-function fillBatch(self: Gpu, s: ReadBatch, packed: bool): void throws string {
-    const count = s.fds.length;
+function fillBatch(self: Gpu, s: Vec<ReadSpan>, packed: bool): void throws string {
+    const count = s.length;
     const reader = self._reader;
     // The ring packs the ranges consecutively. Only use it for a single file in one staging half.
     if (packed && reader !== undefined) {
         let list: bytes = b"";
-        for (const i of range(0, count)) { appendParts(list, s.offsets[i], s.sizes[i]); }
+        for (const i of range(0, count)) { appendParts(list, s[i].offset, s[i].size); }
         const parts = grownBlock(self, self._parts, list.length);
         self._nat.write(parts, list);
-        if (reader.readMany(s.fds[0], s.hosts[0], parts, list.length / 16)) { return; }
+        if (reader.readMany(s[0].fd, s[0].host, parts, list.length / 16)) { return; }
     }
     const f = libcSymbol(self._nat, "pread");
     const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), count / READ_SHARE));
@@ -615,11 +616,11 @@ function fillBatch(self: Gpu, s: ReadBatch, packed: bool): void throws string {
     if (!all) { throw "a read of a file batch came short"; }
 }
 
-function sendBatch(self: Gpu, s: ReadBatch, packed: bool): void throws string {
-    if (s.fds.length === 0) { return; }
+function sendBatch(self: Gpu, s: Vec<ReadSpan>, packed: bool): void throws string {
+    if (s.length === 0) { return; }
     fillBatch(self, s, packed);
-    for (const j of range(0, s.fds.length)) {
-        check(self._nat.call(calls(self).copyAsync, [s.targets[j], s.hosts[j], u64(s.sizes[j]), self._side]), "copy to device")!;
+    for (const part of s) {
+        check(self._nat.call(calls(self).copyAsync, [part.target, part.host + u64(part.skip), u64(part.take), self._side]), "copy to device")!;
     }
 }
 
@@ -631,13 +632,16 @@ export function Gpu.prefetchFile(self: Gpu, fd: i64, offset: i64, size: i64): vo
     }
 }
 
-/** Streams a batch of file ranges into device buffers using double-buffered page-locked halves on the side stream. */
-export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws string {
+/** Streams a batch of file ranges into device buffers using double-buffered page-locked halves.
+ * For direct I/O, align file spans and staging addresses, never the destination views. */
+export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>, alignment: i64 = 1): bool throws string {
     present(self);
     assert(Memory.load(self._recording) === undefined);
     const nat = self._nat;
-    for (const r of reads) { assert(r.at >= 0 && r.size >= 0 && r.at + r.size <= r.buffer.bytes); }
+    assert(alignment > 0 && READ_PART % alignment === 0);
+    for (const r of reads) { assert(r.offset >= 0 && r.at >= 0 && r.size >= 0 && r.at + r.size <= r.buffer.bytes); }
     if (!ops(self).hasStreams) {
+        if (alignment > 1) { throw "aligned reads require a device copy stream"; }
         ops(self).syncDevice()!;
         for (const r of reads) {
             fileBytes(self, r.fd, ops(self).hostPointer(r.buffer.address() + u64(r.at)), r.offset, r.size, false);
@@ -645,27 +649,32 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
         return true;
     }
     let most: i64 = 0; let total: i64 = 0;
-    for (const r of reads) { most = Math.maxI64(most, r.size); total += r.size; }
+    for (const r of reads) {
+        if (r.size === 0) { continue; }
+        const span = (r.offset % alignment + r.size + alignment - 1) / alignment * alignment;
+        most = Math.maxI64(most, span); total += span;
+    }
     if (most === 0) { return true; }
     // Keep several independent ranges in flight instead of waiting for the largest range on its own.
     const batchFile = reads.length > 1 && self._reader !== undefined && !reads.some(r => r.fd !== reads[0].fd);
     const piece = batchFile ? Math.minI64(total, FILE_PART) : Math.minI64(most, UPLOAD_PIECE);
-    if (reads.length > 1) {
+    if (alignment === 1 && reads.length > 1) {
         for (const r of reads) { if (r.size <= READ_PART) { self.prefetchFile(r.fd, r.offset, r.size); } }
     }
     check(nat.call(calls(self).streamSync, [self._side]), "copy to device")!;
     // Submit mapped and device destinations together. Waiting for each mapped range
     // separately serializes the file reads and stalls unrelated device work.
-    const halves = grownBlock(self, self._reads, 2 * piece);
+    const base = grownBlock(self, self._reads, 2 * piece + alignment - 1);
+    const halves = base + u64((alignment - i64(base % u64(alignment))) % alignment);
     check(nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event")!;
     check(nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event")!;
     const since = Profile.recording() ? self.now() : 0;
-    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0; let batch = emptyBatch();
+    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0; let batch: Vec<ReadSpan> = [];
     for (const r of reads) {
         let done: i64 = 0;
         while (done < r.size) {
             if (used === piece) {
-                sendBatch(self, batch, batchFile); batch = emptyBatch();
+                sendBatch(self, batch, batchFile); batch = [];
                 check(nat.call(calls(self).eventRecord, [self._halves[turn % 2], self._side]), "event")!;
                 turn += 1; used = 0;
                 if (turn >= 2) {
@@ -674,16 +683,18 @@ export function Gpu.readFiles(self: Gpu, reads: Vec<FileRead>): bool throws stri
                     else { check(nat.call(calls(self).streamSync, [self._side]), "copy to device")!; }
                 }
             }
-            const n = Math.minI64(piece - used, r.size - done);
+            const skip = (r.offset + done) % alignment;
+            const n = Math.minI64(piece - used - skip, r.size - done);
+            const span = (skip + n + alignment - 1) / alignment * alignment;
             const at = halves + u64((turn % 2) * piece + used);
-            if (batchFile || n <= READ_PART) {
-                batch.fds.push(r.fd); batch.hosts.push(at); batch.offsets.push(r.offset + done); batch.sizes.push(n);
-                batch.targets.push(r.buffer.address() + u64(r.at + done));
+            if (alignment > 1 || batchFile || n <= READ_PART) {
+                batch.push({ fd: r.fd, host: at, offset: r.offset + done - skip, size: span, skip, take: n,
+                    target: r.buffer.address() + u64(r.at + done) });
             } else {
                 fileBytes(self, r.fd, at, r.offset + done, n, false);
                 check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]), "copy to device")!;
             }
-            done += n; used += n; moved += n;
+            done += n; used += span; moved += n;
         }
     }
     sendBatch(self, batch, batchFile);
