@@ -21,7 +21,7 @@ View the [live tables](https://gizstack.com/docs/operations/benchmarks) or open 
 ## Reading a table
 
 - Each row gives the value of each subject, the day, the machine and the gizlang commit it was measured at.
-- A row marked `migrated` was measured before its suite existed. It has no commit, and it will be measured again.
+- A row marked `migrated` comes from a recorded run before automated suite capture and omits a commit hash.
 - On a shared machine, treat a difference under 15% as noise.
 - A row where another subject is faster stays in the table.
 
@@ -34,8 +34,7 @@ View the [live tables](https://gizstack.com/docs/operations/benchmarks) or open 
 
 ### Web: a whole app against Next.js and Rust + React
 
-The same app on GizApp and on each comparison stack, with the same pages, actions, session token and data. The
-comments app against Next.js was measured on a low-level API that is removed; it comes back as a Pages twin.
+The same app on GizApp and on each comparison stack, with the same pages, actions, session token and data.
 
 :::bench{suite="app/todos"}
 :::
@@ -74,7 +73,7 @@ of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/app
 
 ### Localization
 
-Measured 2026-10-19 on the bench host (release build, 20 000 requests each, noisy host): the example site `tests/app/i18n` (two pages, one
+Measured 2026-10-19 on our benchmark machine (release build, 20,000 requests each, shared host): the example site `tests/app/i18n` (two pages, one
 component, a plural, a picker; English, Japanese, Korean, Polish).
 
 | Request | Time | Bytes |

@@ -18,7 +18,7 @@ Please include:
 
 ## Scope
 
-- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `app`, `browser`, `vm`, `hw`, `model`, `tools`), released toolchains, the `@gizai/cli` npm package, `gizstack.com/install`, `gizstack.com`, and `gizstack.com`.
+- **In scope:** this repository (`compiler`, `runtime`, `sdk`, `app`, `browser`, `vm`, `hw`, `model`, `tools`), released toolchains, the `@gizai/cli` npm package, `gizstack.com/install`, and `gizstack.com`.
 - **Out of scope:** volumetric denial-of-service against hosted services, social engineering, and automated scanner output without a demonstrable exploit path.
 
 ## Isolation model
