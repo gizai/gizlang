@@ -172,7 +172,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `GIZLANG_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://gizstack.com/packages. | get, publish |
 | `GIZLANG_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |
-| `GIZLANG_REGISTRY_TOKEN` | Bearer token for an HTTPS registry, used for publish and package reads; a token with plain HTTP stops the command. | get, publish |
+| `GIZLANG_REGISTRY_TOKEN` | Explicit token for the configured HTTPS registry. GizStack uses your account sign-in when unset. Other registries require their own token for authenticated requests. | get, publish |
 | `GIZLANG_REGISTRY_VISIBILITY` | Visibility of a published package on an HTTPS registry, public or private; publish requires it. | publish |
 
 ## Benchmarks
