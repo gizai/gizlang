@@ -44,7 +44,13 @@ giz component gc                         # reclaim unreferenced blobs from ~/.gi
 | `minimal` | `core` (`bin/giz` + package/component manager) |
 | `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) |
 | `dev` | `core`, `compiler`, `native`, `ide` |
-| `full` | Every runtime, compiler, domain, and tool component |
+| `full` | The public profiles, additional public tools and their dependencies |
+
+Each installation keeps its previous component profile during an upgrade. Writers
+share one installation lock. A failed profile build leaves the current profile in place.
+Garbage collection reads receipts from every retained profile and stops on a damaged
+receipt. It cannot determine which other installations use a shared `GIZ_STORE`,
+so it only cleans the installation's own store.
 
 ## Declare a package (`giz.json`)
 
