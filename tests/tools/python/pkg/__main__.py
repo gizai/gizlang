@@ -1,4 +1,4 @@
-# Run by `giz python -m pkg` (run.giz).
+# Run by `giz run --python -m pkg` (run.giz).
 import os
 import sys
 

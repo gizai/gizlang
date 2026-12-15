@@ -1,4 +1,4 @@
-# Run by `giz python -m pkg.mod` (run.giz): __main__ with its file in sys.argv[0] and its spec, run once.
+# Run by `giz run --python -m pkg.mod` (run.giz): __main__ with its file in sys.argv[0] and its spec, run once.
 import os
 import sys
 

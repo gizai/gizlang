@@ -1,4 +1,4 @@
-# Run by `giz python app` and from a zip of this folder (run.giz).
+# Run by `giz run --python app` and from a zip of this folder (run.giz).
 import os
 import sys
 
