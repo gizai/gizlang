@@ -45,18 +45,23 @@
 #define POOL_IDLE_MS 10000
 static int pool_limit(void) {
 #if defined(__linux__)
-    char path[4400]; const char *child = getenv("GIZLANG_CGROUP");
-    if (child) snprintf(path, sizeof(path), "%s/pids.max", child);
-    else {
-        FILE *own = fopen("/proc/self/cgroup", "r"); char line[4096]; int found = 0;
-        if (!own) return POOL_THREADS;
-        while (fgets(line, sizeof(line), own)) { if (!strncmp(line, "0::", 3)) { line[strcspn(line, "\n")] = 0; snprintf(path, sizeof(path), "/sys/fs/cgroup%s/pids.max", line + 3); found = 1; break; } }
-        fclose(own); if (!found) return POOL_THREADS;
+    char folder[4096]; const char *child = getenv("GIZLANG_CGROUP");
+    if (child) snprintf(folder, sizeof(folder), "%s", child);
+    else if (gizlang_cgroup_folder(folder, sizeof(folder)) != 0) return POOL_THREADS;
+    const size_t root = strlen("/sys/fs/cgroup");
+    long lowest = -1;
+    for (;;) {
+        char path[sizeof(folder) + 16];
+        snprintf(path, sizeof(path), "%s/pids.max", folder);
+        FILE *limit = fopen(path, "r"); long tasks = -1;
+        if (limit) { if (fscanf(limit, "%ld", &tasks) != 1) tasks = -1; fclose(limit); }
+        if (tasks > 0 && (lowest < 0 || tasks < lowest)) lowest = tasks;
+        if (strlen(folder) <= root) break;
+        char *slash = strrchr(folder, '/');
+        if (!slash || (size_t)(slash - folder) < root) break;
+        *slash = 0;
     }
-    FILE *limit = fopen(path, "r"); long tasks = -1;
-    if (!limit) return POOL_THREADS;
-    if (fscanf(limit, "%ld", &tasks) != 1) tasks = -1;
-    fclose(limit); return tasks > 0 && tasks < 1024 ? 4 : POOL_THREADS;
+    return lowest > 0 && lowest < 1024 ? 4 : POOL_THREADS;
 #else
     return POOL_THREADS;
 #endif
@@ -77,10 +82,13 @@ struct Gizlang_IO {
     uint64_t pending, max_pending, handles;
     uint64_t standing;       /* pending signals that wake nothing by themselves (gizlang_io_pending leaves them out) */
     uint32_t running;
-    uv_async_t cancel_async;
-    _Atomic(Gizlang_Cancel *) cancel_head;
-    _Atomic uint64_t cancel_tokens;
-    uint32_t cancel_initialized;
+    /* Cross-thread signals (gizlang_io_signal_open / gizlang_io_signal): multiplexed onto one persistent uv_async_t per
+     * loop so crossing channels, cells, Ready.channel and Task.parallel avoid uv_async_init + uv_close on every wait. */
+    uv_async_t signal_async;
+    uv_mutex_t signal_lock;
+    uint32_t signal_initialized;
+    uint64_t signal_inflight;
+    Gizlang_IOOp *signal_done;
     /* reclaim_waiting_loops: the handle another thread wakes, set while the loop waits, and the next loop of the list. */
     uv_async_t reclaim_async;
     uint32_t reclaim_initialized;
@@ -100,13 +108,6 @@ struct Gizlang_IO {
     uint32_t pool_initialized;
     uint64_t pool_inflight;
     Gizlang_IOOp *pool_done;
-};
-struct Gizlang_Cancel {
-    _Atomic uint64_t references;
-    _Atomic uint32_t requested,completed;
-    Gizlang_IO *runtime;
-    Gizlang_IOOp *operation; /* exclusively accessed by the loop owner */
-    Gizlang_Cancel *next;   /* immutable after the single queue publication */
 };
 struct Gizlang_TCP {
     Gizlang_IO *runtime;
@@ -150,7 +151,6 @@ struct Gizlang_IOOp {
     uint64_t start, size;
     int32_t status;
     int64_t transferred;
-    Gizlang_Cancel *cancel;
     Gizlang_NativeWork work; void *work_state;
     Gizlang_TCP **accepted;  /* accept: where the new connection goes */
     char *address;           /* resolve, receive: where the numeric address goes */
@@ -168,7 +168,11 @@ struct Gizlang_IOOp {
             char *host;                   /* resolve: a copy of the name */
             struct addrinfo *found;
         } pool;
-        uv_timer_t timer; uv_connect_t connect; uv_write_t write; uv_udp_send_t send; uv_async_t signal;
+        struct Gizlang_SignalCall {
+            Gizlang_IOOp *next;
+            uint32_t sent;
+        } signal;
+        uv_timer_t timer; uv_connect_t connect; uv_write_t write; uv_udp_send_t send;
     } request;
 };
 /* The pool: one queue for the process, served first in, first out. */
@@ -188,24 +192,33 @@ static int32_t owner(Gizlang_IO *runtime) {
  * another loop, faulted (ClickBench at 100M rows, a 2.6 GB limit). */
 static uv_once_t reclaim_once = UV_ONCE_INIT;
 static uv_mutex_t reclaim_lock;
+static uv_cond_t reclaim_cond;
 static Gizlang_IO *reclaim_loops;
-static _Atomic uint64_t reclaim_done;
+static uint64_t reclaim_done;
 enum { RECLAIM_WAIT_MS = 50 };
-static void reclaim_setup(void) { uv_mutex_init(&reclaim_lock); }
+static void reclaim_setup(void) { uv_mutex_init(&reclaim_lock); uv_cond_init(&reclaim_cond); }
 static void reclaim_ready(uv_async_t *handle) {
-    (void)handle; gizlang_memory_idle(1); atomic_fetch_add_explicit(&reclaim_done, 1, memory_order_release);
+    (void)handle; gizlang_memory_idle(1);
+    uv_mutex_lock(&reclaim_lock); reclaim_done++; uv_cond_broadcast(&reclaim_cond); uv_mutex_unlock(&reclaim_lock);
 }
 /* Wakes each loop that waits to give back what its thread keeps (gizlang_memory_idle(1)), and waits until they did, at most
  * RECLAIM_WAIT_MS. memory.giz's reclaim calls it, one thread at a time. */
 static void reclaim_waiting_loops(void) {
-    uint64_t start = atomic_load_explicit(&reclaim_done, memory_order_acquire), asked = 0;
     uv_mutex_lock(&reclaim_lock);
+    uint64_t target = reclaim_done;
     for (Gizlang_IO *runtime = reclaim_loops; runtime; runtime = runtime->reclaim_next)
         /* Not the caller's own loop: an allocation in one of its callbacks finds it still waiting, and it cannot answer. */
         if (runtime->owner != gizlang_thread() && atomic_load_explicit(&runtime->waiting, memory_order_acquire)
-            && !uv_async_send(&runtime->reclaim_async)) asked++;
+            && !uv_async_send(&runtime->reclaim_async)) target++;
+    if (target > reclaim_done) {
+        const uint64_t deadline = uv_hrtime() + (uint64_t)RECLAIM_WAIT_MS * 1000000ULL;
+        while (reclaim_done < target) {
+            const uint64_t now = uv_hrtime();
+            if (now >= deadline) break;
+            if (uv_cond_timedwait(&reclaim_cond, &reclaim_lock, deadline - now) == UV_ETIMEDOUT) break;
+        }
+    }
     uv_mutex_unlock(&reclaim_lock);
-    for (int i = 0; i < RECLAIM_WAIT_MS && atomic_load_explicit(&reclaim_done, memory_order_acquire) - start < asked; i++) uv_sleep(1);
 }
 /* Before the loop's first wait: its handle, in the list reclaim_waiting_loops wakes. */
 static void reclaim_join(Gizlang_IO *runtime) {
@@ -216,7 +229,7 @@ static void reclaim_join(Gizlang_IO *runtime) {
     uv_once(&reclaim_once, reclaim_setup);
     uv_mutex_lock(&reclaim_lock);
     runtime->reclaim_next = reclaim_loops; reclaim_loops = runtime;
-    gizlang_memory_reclaim_loops = reclaim_waiting_loops;
+    __atomic_store_n(&gizlang_memory_reclaim_loops, reclaim_waiting_loops, __ATOMIC_RELEASE);
     uv_mutex_unlock(&reclaim_lock);
 }
 static void reclaim_leave(Gizlang_IO *runtime) {
@@ -231,23 +244,21 @@ Gizlang_IO *gizlang_io_create(uint64_t max_pending) {
     Gizlang_IO *runtime=calloc(1,sizeof(*runtime));
     if (!runtime) return NULL;
     if (uv_loop_init(&runtime->loop)) {free(runtime);return NULL;}
-    runtime->owner=gizlang_thread();runtime->max_pending=max_pending;
-    atomic_init(&runtime->cancel_head,NULL);atomic_init(&runtime->cancel_tokens,0);return runtime;
+    runtime->owner=gizlang_thread();runtime->max_pending=max_pending;return runtime;
 }
 int32_t gizlang_io_can_destroy(Gizlang_IO *runtime) {
     int32_t error=owner(runtime);if(error)return error;
-    if(runtime->pending||runtime->running||runtime->handles||
-       atomic_load_explicit(&runtime->cancel_tokens,memory_order_acquire))return GIZLANG_IO_BUSY;
+    if(runtime->pending||runtime->running||runtime->handles)return GIZLANG_IO_BUSY;
     return 0;
 }
 int32_t gizlang_io_destroy(Gizlang_IO *runtime) {
     int32_t error=gizlang_io_can_destroy(runtime);if(error)return error;
     if(runtime->reclaim_initialized){reclaim_leave(runtime);uv_run(&runtime->loop,UV_RUN_NOWAIT);}
-    if(runtime->cancel_initialized){
-        uv_close((uv_handle_t *)&runtime->cancel_async,NULL);runtime->cancel_initialized=0;
-        /* Only the private control handle remains. Pump its nonblocking close,
-         * never wait for IO or run a foreign/user completion during teardown. */
-        uv_run(&runtime->loop,UV_RUN_NOWAIT);
+    if(runtime->signal_initialized){
+        /* No signal is pending; the lock waits out any sender still inside gizlang_io_signal's uv_async_send. */
+        uv_mutex_lock(&runtime->signal_lock);uv_mutex_unlock(&runtime->signal_lock);
+        uv_close((uv_handle_t *)&runtime->signal_async,NULL);runtime->signal_initialized=0;uv_run(&runtime->loop,UV_RUN_NOWAIT);
+        uv_mutex_destroy(&runtime->signal_lock);
     }
     if(runtime->pool_initialized){
         /* No call is pending; the lock waits out a pool thread still inside pool_finish's send. */
@@ -267,10 +278,6 @@ int32_t gizlang_io_run(Gizlang_IO *runtime,int32_t wait) {
     int32_t error=owner(runtime);if(error)return error;
     if(runtime->running)return GIZLANG_IO_BUSY;
     runtime->running=1;
-    /* A queued token may outlive the last referenced platform request. Poll
-     * the control handle with a temporary reference, without making DEFAULT
-     * wait indefinitely for a retained token belonging to a completed call. */
-    if(runtime->cancel_initialized){uv_ref((uv_handle_t *)&runtime->cancel_async);uv_run(&runtime->loop,UV_RUN_NOWAIT);uv_unref((uv_handle_t *)&runtime->cancel_async);}
     /* Output printed so far is written before the process waits: a server or a
      * long study logging to a file shows its lines as it goes, while a busy
      * loop of prints stays one buffered write per block. */
@@ -279,7 +286,6 @@ int32_t gizlang_io_run(Gizlang_IO *runtime,int32_t wait) {
      * that task while longer operations stay pending. */
     uv_run(&runtime->loop,wait?UV_RUN_ONCE:UV_RUN_NOWAIT);
     atomic_store_explicit(&runtime->waiting,0,memory_order_release);
-    if(runtime->cancel_initialized){uv_ref((uv_handle_t *)&runtime->cancel_async);uv_run(&runtime->loop,UV_RUN_NOWAIT);uv_unref((uv_handle_t *)&runtime->cancel_async);}
     int result=uv_loop_alive(&runtime->loop);
     runtime->running=0;return result;
 }
@@ -372,12 +378,6 @@ static void complete(Gizlang_IOOp *operation) {
     if(operation->profile_id&&gizlang_profile_on)profile_complete(operation);
     const uint64_t completing=gizlang_profile_completing;gizlang_profile_completing=operation->profile_id;
     uint32_t requested=operation->cancel_requested;
-    if(operation->cancel){
-        Gizlang_Cancel *cancel=operation->cancel;cancel->operation=NULL;
-        atomic_store_explicit(&cancel->completed,1,memory_order_release);
-        requested|=atomic_load_explicit(&cancel->requested,memory_order_acquire);
-        gizlang_cancel_release(cancel);
-    }
     Gizlang_IOResult result={operation->status,requested,operation->transferred,operation->world};
     Gizlang_IOCallback callback=operation->callback;void *user=operation->user;
     if(operation->standing)operation->runtime->standing--;
@@ -513,14 +513,27 @@ static int32_t pool_submit(Gizlang_IO *runtime,Gizlang_IOOp *operation,void (*ru
     }
     operation->request.pool.run=run;operation->request.pool.state=POOL_QUEUED;operation->request.pool.next=NULL;
     uv_mutex_lock(&pool_lock);
-    if(pool_queued>=pool_idle&&pool_threads<pool_most){
-        uv_thread_t thread;
-        if(!uv_thread_create(&thread,pool_worker,NULL)){uv_thread_detach(&thread);pool_threads++;}
-        else if(!pool_threads){uv_mutex_unlock(&pool_lock);return UV_EAGAIN;}
-    }
+    int spawn_worker = 0;
+    if(pool_queued>=pool_idle&&pool_threads<pool_most){pool_threads++;spawn_worker=1;}
     if(pool_tail)pool_tail->request.pool.next=operation;else pool_head=operation;
     pool_tail=operation;pool_queued++;uv_cond_signal(&pool_ready);
     uv_mutex_unlock(&pool_lock);
+    if(spawn_worker){
+        uv_thread_t thread; uv_thread_options_t opt={UV_THREAD_HAS_STACK_SIZE, 8u<<20};
+        if(!uv_thread_create_ex(&thread,&opt,pool_worker,NULL)){uv_thread_detach(&thread);}
+        else{
+            uv_mutex_lock(&pool_lock);
+            pool_threads--;
+            int empty = !pool_threads;
+            if(empty){
+                Gizlang_IOOp **link=&pool_head,*previous=NULL;
+                while(*link&&*link!=operation){previous=*link;link=&(*link)->request.pool.next;}
+                if(*link){*link=operation->request.pool.next;if(pool_tail==operation)pool_tail=previous;pool_queued--;}
+            }
+            uv_mutex_unlock(&pool_lock);
+            if(empty)return UV_EAGAIN;
+        }
+    }
     if(runtime->pool_inflight++==0)uv_ref((uv_handle_t *)&runtime->pool_async);
     return 0;
 }
@@ -561,22 +574,33 @@ int32_t gizlang_io_work(Gizlang_IO *runtime,Gizlang_NativeWork work,void *state,
     if(error){release(operation);return error;}
     runtime->pending++;*output=operation;return 0;
 }
-/* An operation another thread completes (the end of a Task.thread): pending
- * on this loop until gizlang_io_signal, from any thread, makes its callback
- * run here, once. A STANDING signal (a thread's cancel) is left out of
- * gizlang_io_pending: a task waiting on nothing else is still deadlocked. */
-static void signal_closed(uv_handle_t *handle) {complete(handle->data);}
-static void signal_done(uv_async_t *async) {
-    Gizlang_IOOp *operation=async->data;if(operation->finishing)return;
-    operation->finishing=1;uv_close((uv_handle_t *)async,signal_closed);
+/* An operation another thread completes (the end of a Task.thread, a crossing channel, a Cell, or Task.parallel):
+ * pending on this loop until gizlang_io_signal, from any thread, delivers it on the loop's single persistent
+ * signal_async handle. A STANDING signal (a thread's cancel) is left out of gizlang_io_pending. */
+static void signal_drain(uv_async_t *handle) {
+    Gizlang_IO *runtime=handle->data;
+    uv_mutex_lock(&runtime->signal_lock);Gizlang_IOOp *done=runtime->signal_done;runtime->signal_done=NULL;uv_mutex_unlock(&runtime->signal_lock);
+    Gizlang_IOOp *ordered=NULL;
+    while(done){Gizlang_IOOp *next=done->request.signal.next;done->request.signal.next=ordered;ordered=done;done=next;}
+    while(ordered){
+        Gizlang_IOOp *operation=ordered;ordered=operation->request.signal.next;
+        if(--runtime->signal_inflight==0)uv_unref((uv_handle_t *)&runtime->signal_async);
+        complete(operation);
+    }
 }
 int32_t gizlang_io_signal_open(Gizlang_IO *runtime,uint64_t world,int standing,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
+    if(!runtime->signal_initialized){
+        if(uv_mutex_init(&runtime->signal_lock))return GIZLANG_IO_MEMORY;
+        error=uv_async_init(&runtime->loop,&runtime->signal_async,signal_drain);
+        if(error){uv_mutex_destroy(&runtime->signal_lock);return error;}
+        runtime->signal_async.data=runtime;uv_unref((uv_handle_t *)&runtime->signal_async);runtime->signal_initialized=1;
+    }
     Gizlang_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return GIZLANG_IO_MEMORY;
-    operation->kind=14;error=uv_async_init(&runtime->loop,&operation->request.signal,signal_done);
-    if(error){release(operation);return error;}
-    operation->request.signal.data=operation;runtime->pending++;
+    operation->kind=14;operation->request.signal.next=NULL;operation->request.signal.sent=0;
+    runtime->pending++;
     if(standing){operation->standing=1;runtime->standing++;}
+    if(runtime->signal_inflight++==0)uv_ref((uv_handle_t *)&runtime->signal_async);
     *output=operation;return 0;
 }
 /* A signal sent, maybe from another thread: the profile ties the sender's task to the wake its completion brings. */
@@ -585,7 +609,15 @@ void gizlang_io_signal(Gizlang_IOOp *operation) {
         const uint64_t now=gizlang_profile_ns();
         gizlang_profile_event(PROFILE_TASK_WAKE,now,now,0,gizlang_profile_span,0,0,0,(int64_t)operation->profile_id,1,NULL,0);
     }
-    uv_async_send(&operation->request.signal);
+    Gizlang_IO *runtime=operation->runtime;
+    uv_mutex_lock(&runtime->signal_lock);
+    if(!operation->request.signal.sent){
+        operation->request.signal.sent=1;
+        operation->request.signal.next=runtime->signal_done;
+        runtime->signal_done=operation;
+        uv_async_send(&runtime->signal_async);
+    }
+    uv_mutex_unlock(&runtime->signal_lock);
 }
 static int32_t file_submit(Gizlang_IO *runtime,int32_t fd,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,uint64_t world,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output,uint32_t kind) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
@@ -1330,59 +1362,6 @@ int32_t gizlang_io_cancel(Gizlang_IOOp *operation) {
     return pool_cancel(operation);
 }
 
-void gizlang_cancel_retain(Gizlang_Cancel *cancel){
-    if(cancel)atomic_fetch_add_explicit(&cancel->references,1,memory_order_relaxed);
-}
-void gizlang_cancel_release(Gizlang_Cancel *cancel){
-    if(cancel&&atomic_fetch_sub_explicit(&cancel->references,1,memory_order_acq_rel)==1){
-        Gizlang_IO *runtime=cancel->runtime;free(cancel);
-        /* Last runtime access: the owner may destroy immediately after this. */
-        atomic_fetch_sub_explicit(&runtime->cancel_tokens,1,memory_order_release);
-    }
-}
-static void cancel_ready(uv_async_t *handle){
-    Gizlang_IO *runtime=handle->data;
-    Gizlang_Cancel *cancel=atomic_exchange_explicit(&runtime->cancel_head,NULL,memory_order_acquire);
-    while(cancel){
-        Gizlang_Cancel *next=cancel->next;
-        /* A TCP read cancellation can complete inline and reenter user code.
-         * The queue reference retains the token independently of its operation. */
-        if(cancel->operation)gizlang_io_cancel(cancel->operation);
-        gizlang_cancel_release(cancel);cancel=next;
-    }
-}
-int32_t gizlang_io_cancel_token(Gizlang_IOOp *operation,Gizlang_Cancel **output){
-    if(output)*output=NULL;if(!operation||!output)return GIZLANG_IO_ARGUMENT;
-    Gizlang_IO *runtime=operation->runtime;int32_t error=owner(runtime);if(error)return error;
-    if(operation->kind==4)return UV_EINVAL;
-    if(operation->cancel){gizlang_cancel_retain(operation->cancel);*output=operation->cancel;return 0;}
-    if(atomic_load_explicit(&runtime->cancel_tokens,memory_order_acquire)>=runtime->max_pending)return GIZLANG_IO_LIMIT;
-    Gizlang_Cancel *cancel=calloc(1,sizeof(*cancel));if(!cancel)return GIZLANG_IO_MEMORY;
-    if(!runtime->cancel_initialized){
-        error=uv_async_init(&runtime->loop,&runtime->cancel_async,cancel_ready);
-        if(error){free(cancel);return error;}
-        runtime->cancel_async.data=runtime;uv_unref((uv_handle_t *)&runtime->cancel_async);
-        runtime->cancel_initialized=1;
-    }
-    atomic_init(&cancel->references,2);atomic_init(&cancel->requested,0);atomic_init(&cancel->completed,0);
-    cancel->runtime=runtime;cancel->operation=operation;
-    atomic_fetch_add_explicit(&runtime->cancel_tokens,1,memory_order_relaxed);
-    operation->cancel=cancel;*output=cancel;return 0;
-}
-int32_t gizlang_cancel_request(Gizlang_Cancel *cancel){
-    if(!cancel)return GIZLANG_IO_ARGUMENT;
-    if(atomic_load_explicit(&cancel->completed,memory_order_acquire))return GIZLANG_IO_FINISHED;
-    uint32_t expected=0;
-    if(!atomic_compare_exchange_strong_explicit(&cancel->requested,&expected,1,memory_order_acq_rel,memory_order_acquire))return 0;
-    if(atomic_load_explicit(&cancel->completed,memory_order_acquire))return GIZLANG_IO_FINISHED;
-    /* One enqueue per token, not one per uv_async callback (sends coalesce).
-     * Queue references retain both token and runtime through completion races. */
-    gizlang_cancel_retain(cancel);Gizlang_IO *runtime=cancel->runtime;
-    Gizlang_Cancel *head=atomic_load_explicit(&runtime->cancel_head,memory_order_relaxed);
-    do{cancel->next=head;}while(!atomic_compare_exchange_weak_explicit(&runtime->cancel_head,&head,cancel,memory_order_release,memory_order_relaxed));
-    return uv_async_send(&runtime->cancel_async);
-}
-
 /* Pipes and terminals share TCP's stream operations, leases and cancellation. */
 static Gizlang_TCP *pipe_create(Gizlang_IO *runtime, uint64_t world) {
     if(owner(runtime)||runtime->handles>=runtime->max_pending)return NULL;
@@ -1487,18 +1466,9 @@ static int executable(const char *program,const char *cwd,char **env) {
     char path[PATH_MAX];
     return gizlang_program_path(program,cwd,env,path,sizeof path)!=0;
 }
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 /* This executable's path in SELF, which a child runs first (process.c exec_child); 0 when there is none to run. */
 static int self_executable(char self[PATH_MAX]) {
-#if defined(__APPLE__)
-    uint32_t size=PATH_MAX;
-    if(_NSGetExecutablePath(self,&size)!=0)return 0;
-#else
-    strcpy(self,"/proc/self/exe");
-#endif
-    return access(self,X_OK)==0;
+    return gizlang_executable_path(self, PATH_MAX) && access(self, X_OK) == 0;
 }
 #endif
 /* Whether ENV (none: this process's) asks for a confined child (GIZLANG_CONFINE_READ or GIZLANG_CONFINE_WRITE,

@@ -30,7 +30,6 @@
 #if defined(__linux__)
 #include <errno.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 enum { NATIVE_ARGUMENTS = 20 };
@@ -64,16 +63,7 @@ void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSl
  * is opened as it is. Every native load goes through here, so a declaration and gizlang/native find the same file. */
 static void *native_load(const char *name, int flags) {
     if (name && !strchr(name, '/') && !strchr(name, '\\')) {
-        char self[4096]; size_t length = 0;
-#if defined(_WIN32)
-        length = GetModuleFileNameA(NULL, self, sizeof self);
-#elif defined(__APPLE__)
-        uint32_t size = sizeof self;
-        if (_NSGetExecutablePath(self, &size) == 0) length = strlen(self);
-#else
-        ssize_t got = readlink("/proc/self/exe", self, sizeof self - 1);
-        length = got > 0 ? (size_t)got : 0;
-#endif
+        char self[4096]; size_t length = gizlang_executable_path(self, sizeof self);
         while (length > 0 && self[length - 1] != '/' && self[length - 1] != '\\') length--;
         size_t n = strlen(name);
         if (length > 0 && length + n < sizeof self) {
@@ -211,21 +201,12 @@ int64_t gizlang_native_run_plugin(
 }
 /* Preloads libgiz_sdk-media into global symbol scope beside the thin bin/gizlang executable so live generations
  * resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
-void gizlang_live_preload_sdk(void) {
 #if !defined(_WIN32)
-    static int loaded = 0;
-    if (loaded) return;
-    loaded = 1;
+static pthread_once_t preload_sdk_once = PTHREAD_ONCE_INIT;
+static void preload_sdk_init(void) {
     char exe[4096];
-    ssize_t n = -1;
-#if defined(__linux__)
-    n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-#elif defined(__APPLE__)
-    uint32_t sz = (uint32_t)sizeof(exe);
-    if (_NSGetExecutablePath(exe, &sz) == 0) n = (ssize_t)strlen(exe);
-#endif
-    if (n <= 0 || (size_t)n >= sizeof(exe)) return;
-    exe[n] = '\0';
+    size_t n = gizlang_executable_path(exe, sizeof(exe));
+    if (n == 0 || n >= sizeof(exe)) return;
     char *slash = strrchr(exe, '/');
     if (!slash) return;
     *slash = '\0';
@@ -245,6 +226,11 @@ void gizlang_live_preload_sdk(void) {
             if (dlopen(candidate, RTLD_NOW | RTLD_GLOBAL) != NULL) return;
         }
     }
+}
+#endif
+void gizlang_live_preload_sdk(void) {
+#if !defined(_WIN32)
+    pthread_once(&preload_sdk_once, preload_sdk_init);
 #endif
 }
 /* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
@@ -395,6 +381,8 @@ static void owned_drop(Gizlang_Context *ctx, void *data) {
             queue_unref(owned->queue);
             return;
         }
+        /* Re-check closed on OOM so we never release a resource whose owning ledger already tore down the device. */
+        if (atomic_load(&owned->queue->closed)) { queue_unref(owned->queue); return; }
     }
     ((void (*)(W, W))(uintptr_t)owned->release)(owned->a, owned->b);
     if (owned->queue) queue_unref(owned->queue);
@@ -424,7 +412,15 @@ int64_t gizlang_native_queue(int32_t *status, Gizlang_Context *ctx) {
  * tasks may run on threads. */
 typedef struct { W release, a, b, c, d; } LedgerEntry;
 typedef struct { atomic_flag lock; W first; LedgerEntry *entries; int64_t count, capacity; } Ledger;
-static void ledger_lock(Ledger *l) { while (atomic_flag_test_and_set_explicit(&l->lock, memory_order_acquire)) {} }
+static void ledger_lock(Ledger *l) {
+    while (atomic_flag_test_and_set_explicit(&l->lock, memory_order_acquire)) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+}
 static void ledger_unlock(Ledger *l) { atomic_flag_clear_explicit(&l->lock, memory_order_release); }
 int64_t gizlang_native_ledger(int32_t *status, Gizlang_Context *ctx, int64_t first) {
     (void)ctx;
@@ -545,7 +541,15 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
  * it answers RESULT (WM_CLOSE: the program decides). */
 enum { CALLBACKS = 64 };
 typedef struct Record { struct Record *next; int64_t tag, size; unsigned char data[]; } Record;
-typedef struct { _Atomic(Record *) head; } Records;
+typedef struct { _Atomic(Record *) head; _Atomic int64_t refs; } Records;
+static Record *records_take(Records *r);
+static void records_retain(Records *r) { if (r) atomic_fetch_add_explicit(&r->refs, 1, memory_order_relaxed); }
+static void records_release(Records *r) {
+    if (!r || atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) != 1) return;
+    Record *list = records_take(r);
+    while (list) { Record *next = list->next; free(list); list = next; }
+    free(r);
+}
 typedef struct { int used, active; W target, first; int64_t size, result, tag; Records *records; } Callback;
 static Callback callbacks[CALLBACKS];
 static pthread_mutex_t callbacks_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -556,6 +560,7 @@ static W callback_run(int slot, W a0, W a1, W a2, W a3) {
     Callback *c = &callbacks[slot];
     if (c->used != 1) { pthread_mutex_unlock(&callbacks_lock); return 0; }
     Callback snap = *c;
+    records_retain(snap.records);
     c->active++;
     pthread_mutex_unlock(&callbacks_lock);
     int prev_slot = callback_current_slot;
@@ -593,6 +598,7 @@ static W callback_run(int slot, W a0, W a1, W a2, W a3) {
         ret = (W)(unsigned)answer;
     }
     callback_current_slot = prev_slot;
+    records_release(snap.records);
     pthread_mutex_lock(&callbacks_lock);
     if (--c->active == 0 && c->used == 2) pthread_cond_broadcast(&callbacks_cond);
     pthread_mutex_unlock(&callbacks_lock);
@@ -654,6 +660,7 @@ int64_t gizlang_native_records(int32_t *status, Gizlang_Context *ctx) {
     (void)ctx;
     Records *r = calloc(1, sizeof(Records));
     if (!r) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    atomic_store_explicit(&r->refs, 1, memory_order_relaxed);
     return (int64_t)(uintptr_t)r;
 }
 /* The records taken off R, oldest first. */
@@ -688,10 +695,7 @@ void gizlang_native_recorded(int32_t *status, Gizlang_Context *ctx, int64_t reco
 int64_t gizlang_native_unrecord(int32_t *status, Gizlang_Context *ctx, int64_t records) {
     (void)status; (void)ctx;
     if (!records) return 0;
-    Records *r = (Records *)(uintptr_t)records;
-    Record *list = records_take(r);
-    while (list) { Record *next = list->next; free(list); list = next; }
-    free(r);
+    records_release((Records *)(uintptr_t)records);
     return 0;
 }
 /* A C callback (Native.callback) and a records list (Native.records) given back, as releases. */

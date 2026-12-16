@@ -18,7 +18,6 @@ typedef struct Gizlang_IOOp Gizlang_IOOp;
 typedef struct Gizlang_Buffer Gizlang_Buffer;
 typedef struct Gizlang_TCP Gizlang_TCP;
 typedef struct Gizlang_UDP Gizlang_UDP;
-typedef struct Gizlang_Cancel Gizlang_Cancel;
 /* runtime/uring.giz: the file reads, writes and data syncs of an event loop on its own io_uring (io.c). As every entry
  * of the runtime package, each takes a status and a context first; these read neither. A ring is its address, 0 none. */
 enum { GIZLANG_RING_READ = 0, GIZLANG_RING_WRITE = 1, GIZLANG_RING_DATASYNC = 2 };
@@ -169,19 +168,6 @@ enum { GIZLANG_RESOLVE_MAX = 8 };
 int32_t gizlang_io_resolve(Gizlang_IO *, const char *host, uint64_t world, char *address,
                         Gizlang_IOCallback, void *, Gizlang_IOOp **);
 int32_t gizlang_io_cancel(Gizlang_IOOp *);
-/* Acquire on the loop thread before completion; unlike an operation pointer,
- * a retained token may cross threads and outlive completion. Retain/release and
- * request are thread-safe. Request is monotonic and queues work on this same
- * loop, never invokes callbacks on the requesting thread. FINISHED means the
- * observed operation already completed. Accepted cancellation may lose a race
- * with successful IO and does not undo effects. Repeated requests coalesce.
- * Connecting operations require explicit TCP close and reject token acquisition.
- * Tokens keep the runtime alive: destroy is BUSY until all tokens are released
- * and the control queue drained. Each caller must own its token reference. */
-int32_t gizlang_io_cancel_token(Gizlang_IOOp *,Gizlang_Cancel **);
-void gizlang_cancel_retain(Gizlang_Cancel *);
-void gizlang_cancel_release(Gizlang_Cancel *);
-int32_t gizlang_cancel_request(Gizlang_Cancel *);
 #ifdef __cplusplus
 }
 #endif

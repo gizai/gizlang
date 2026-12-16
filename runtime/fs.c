@@ -27,8 +27,6 @@
 #include <stdbool.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
-#include <sys/epoll.h>
-#include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 /* statx by its system call: glibc wraps it only from 2.28, and a release runs on 2.27 (tools/native/payload.giz). */

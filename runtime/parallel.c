@@ -104,7 +104,8 @@ typedef struct {
 } Work;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER, finished = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER, finished = PTHREAD_COND_INITIALIZER, reclaim_done_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t parallel_once = PTHREAD_ONCE_INIT;
 enum { POSTED = 64 };
 static Work *posted[POSTED];    /* the sections pool threads may join (under `lock`) */
 static uint64_t generation;     /* sections posted so far (written under `lock`, watched without it) */
@@ -118,6 +119,33 @@ typedef struct Job { int (*run)(void *); void *argument; struct Job *next; } Job
 static Job *jobs;
 static int64_t jobs_queued;
 enum { RECLAIM_WAIT_NS = 100000000 };
+#ifndef _WIN32
+/* A forked child (live.giz, compiler.giz) inherits no pool threads: reset pool state so the child never deadlocks
+ * waiting on vanished parent threads or a mutex held across fork(). */
+static void parallel_atfork_prepare(void) { pthread_mutex_lock(&lock); }
+static void parallel_atfork_parent(void) { pthread_mutex_unlock(&lock); }
+static void parallel_atfork_child(void) {
+    pthread_mutex_init(&lock, NULL);
+    pthread_cond_init(&wake, NULL);
+    pthread_cond_init(&finished, NULL);
+    pthread_cond_init(&reclaim_done_cond, NULL);
+    memset(posted, 0, sizeof posted);
+    pool = 0; parked = 0; jobs = NULL; jobs_queued = 0;
+    reclaims = 0; reclaimed = 0;
+    __atomic_store_n(&generation, 0, __ATOMIC_RELAXED);
+}
+static void parallel_setup(void) {
+    pthread_atfork(parallel_atfork_prepare, parallel_atfork_parent, parallel_atfork_child);
+}
+#else
+static void parallel_setup(void) {}
+#endif
+/* Under `lock`: wake up to NEED parked threads without causing a thundering herd across the entire idle pool. */
+static void wake_parked(int64_t need) {
+    if (parked <= 0 || need <= 0) return;
+    if (need >= parked) { pthread_cond_broadcast(&wake); return; }
+    for (int64_t i = 0; i < need; i++) pthread_cond_signal(&wake);
+}
 /* Over the memory limit (memory.giz reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
  * most RECLAIM_WAIT_NS, so the next measure sees it. A thread that runs a section frees into its pages as it goes. */
 static void reclaim_waiting(void) {
@@ -129,7 +157,7 @@ static void reclaim_waiting(void) {
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += RECLAIM_WAIT_NS; if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
         while (reclaimed < want) {
-            int r = pthread_cond_timedwait(&finished, &lock, &until);
+            int r = pthread_cond_timedwait(&reclaim_done_cond, &lock, &until);
             if (r != 0 && r != EINTR) break;
         }
     }
@@ -216,17 +244,19 @@ static int run_job(Job *job) {
     return 1;
 }
 static void pool_loop(uint64_t seen) {
+    int did_work = 0;
     for (;;) {
         /* Never let a long-lived Task.thread job take the last pool thread while posted parallel work awaits one:
          * a parked listening caller waiting on work->signal would deadlock forever if that Task.thread waits on it. */
         if (jobs && (pool > 1 || posted_demand() == 0)) {
             Job *job = jobs; jobs = job->next; jobs_queued--;
             if (!run_job(job)) return;
+            did_work = 0;
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED); continue;
         }
         Work *work = joinable();
         if (!work) {
-            if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen) {
+            if (did_work && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen) {
                 pthread_mutex_unlock(&lock);
                 int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? gizlang_clock_ns() + SPIN_NS : 0;
                 for (int turn = 1; until && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen; turn++) {
@@ -236,6 +266,7 @@ static void pool_loop(uint64_t seen) {
                 gizlang_memory_idle(0);
                 pthread_mutex_lock(&lock);
             }
+            did_work = 0;
             while (__atomic_load_n(&generation, __ATOMIC_RELAXED) == seen && !jobs) {
                 uint64_t asked = reclaims;
                 parked++;
@@ -243,11 +274,12 @@ static void pool_loop(uint64_t seen) {
                 parked--;
                 if (reclaims == asked) break;
                 pthread_mutex_unlock(&lock); gizlang_memory_idle(1); pthread_mutex_lock(&lock);
-                reclaimed++; pthread_cond_broadcast(&finished);
+                reclaimed++; pthread_cond_broadcast(&reclaim_done_cond);
             }
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED);
             continue;
         }
+        did_work = 1;
         work->active++;
         const uint64_t joined = __atomic_load_n(&generation, __ATOMIC_RELAXED);
         seen = joined;
@@ -293,9 +325,13 @@ static void *job_main(void *first) {
     int ended = job->run(job->argument); free(job);
     if (ended) return NULL;
     gizlang_memory_idle(1);
+    const int64_t max_idle = gizlang_cpus() * 2;
     pthread_mutex_lock(&lock);
-    pool++;
-    pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED));
+    /* Keep finished Task.thread workers up to a bounded cap so thread bursts reuse threads without bloating the pool forever. */
+    if (pool < max_idle || jobs || posted_demand() > 0) {
+        pool++;
+        pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED));
+    }
     pthread_mutex_unlock(&lock);
     return NULL;
 }
@@ -313,6 +349,7 @@ static int start_pool_thread(void *(*main)(void *), void *argument) {
 /* RUN(ARGUMENT) on a waiting pool thread, else on a new one that joins the pool after; RUN returns nonzero when the
  * thread must exit instead (task.c: work that faulted). 0 when no OS thread could be had. */
 int gizlang_pool_run(int (*run)(void *), void *argument) {
+    pthread_once(&parallel_once, parallel_setup);
     Job *job = malloc(sizeof *job);
     if (!job) return 0;
     job->run = run; job->argument = argument; job->next = NULL;
@@ -322,7 +359,7 @@ int gizlang_pool_run(int (*run)(void *), void *argument) {
     if (parked > jobs_queued && pool - jobs_queued - 1 >= posted_demand()) {
         Job **tail = &jobs; while (*tail) tail = &(*tail)->next;
         *tail = job; jobs_queued++;
-        pthread_cond_broadcast(&wake); pthread_mutex_unlock(&lock); return 1;
+        pthread_cond_signal(&wake); pthread_mutex_unlock(&lock); return 1;
     }
     pthread_mutex_unlock(&lock);
     if (start_pool_thread(job_main, job)) return 1;
@@ -422,24 +459,27 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     int64_t each = atomic_load_explicit(&cost_body[slot], memory_order_relaxed) == (uintptr_t)run
         ? atomic_load_explicit(&cost_ns[slot], memory_order_relaxed) : -1;
     int64_t ran = 0, spent = 0;
+    /* Small by its last measure (< SERIAL_NS total): run briefly inline before opening a signal or waking the pool,
+     * even on a listening scheduler — hopping threads for sub-20us work costs more than running it inline. */
+    const int tiny = each >= 0 && (each == 0 || count <= (SERIAL_NS - 1) / each);
     Gizlang_ParallelWait wait;
-    Gizlang_IOOp *signal = !outer ? gizlang_task_parallel_open(&wait) : NULL;
+    Gizlang_IOOp *signal = (!outer && !tiny) ? gizlang_task_parallel_open(&wait) : NULL;
     int alone = !signal && count == 1;
-    if (!signal && (alone || (each >= 0 && (each == 0 || count <= (SERIAL_NS - 1) / each)))) {
-        /* Small by its last measure: on the caller, until twice that budget;
-         * a section that turns out larger shares what is left. */
+    if (!signal && (alone || tiny)) {
         spent = caller_work(&work, ctx->stack_floor, alone ? 0 : gizlang_clock_ns() + 2 * SERIAL_NS, &ran);
         alone = alone || atomic_load(&work.next) >= count || atomic_load(&work.status);
+        if (!alone && !outer) signal = gizlang_task_parallel_open(&wait);
     }
     int place = -1;
     if (!alone) {
+        pthread_once(&parallel_once, parallel_setup);
         pthread_mutex_lock(&lock);
         for (int i = 0; i < POSTED && place < 0; i++) if (!posted[i]) place = i;
         if (place < 0) { pthread_mutex_unlock(&lock); spent += caller_work(&work, ctx->stack_floor, 0, &ran); alone = 1; }
     }
     if (!alone) {
         int64_t cpus = gizlang_cpus(), threads = cpus < count ? cpus : count;
-        gizlang_memory_reclaim_waiting = reclaim_waiting;
+        __atomic_store_n(&gizlang_memory_reclaim_waiting, reclaim_waiting, __ATOMIC_RELEASE);
         /* The pool grows to what every posted section wants together, up to one thread per CPU (all cpus when the
          * caller suspends, else cpus - 1 since the caller runs indexes too). */
         int64_t max_pool = signal ? cpus : cpus - 1;
@@ -461,7 +501,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
             atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
             work.wanted = want_here; work.place = place; work.signal = signal;
             posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
-            pthread_cond_broadcast(&wake);
+            wake_parked(want_here);
             pthread_mutex_unlock(&lock);
             gizlang_task_parallel_park(&wait);
             (void)atomic_load_explicit(&work.done, memory_order_acquire);
@@ -471,7 +511,7 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
             int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
             atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
             work.wanted = want_here; posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
-            pthread_cond_broadcast(&wake);
+            wake_parked(want_here);
             pthread_mutex_unlock(&lock);
             spent += caller_work(&work, ctx->stack_floor, 0, &ran);
             pthread_mutex_lock(&lock);

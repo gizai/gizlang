@@ -16,6 +16,7 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -172,15 +174,22 @@ static int64_t cached_entry(const char *hash) {
     return entry;
 }
 /* The wall time of the compiles that ended (ns), and the start of the compile that runs now (0: none), for
- * gizlang_function_compile_ns. A test's time limit leaves this time out (runtime/process.c run_test). */
+ * gizlang_function_compile_ns. A seqlock prevents double-counting when compiled_ns updates before compiling_since_ns clears. */
 static int64_t compiled_ns, compiling_since_ns;
+static _Atomic uint64_t compile_time_seq;
 /* Set by a test runner: its background compiles run at normal priority, since its tests wait on them. */
 int gizlang_function_compile_foreground;
 /* The wall time spent compiling units in this process so far, the running compile's included. Async-signal-safe. */
 int64_t gizlang_function_compile_ns(void) {
-    const int64_t since = __atomic_load_n(&compiling_since_ns, __ATOMIC_SEQ_CST);
-    const int64_t done = __atomic_load_n(&compiled_ns, __ATOMIC_SEQ_CST);
-    return since ? done + gizlang_clock_ns() - since : done;
+    for (int tries = 0; tries < 8; tries++) {
+        const uint64_t s1 = atomic_load_explicit(&compile_time_seq, memory_order_acquire);
+        if (s1 & 1) continue;
+        const int64_t done = __atomic_load_n(&compiled_ns, __ATOMIC_RELAXED);
+        const int64_t since = __atomic_load_n(&compiling_since_ns, __ATOMIC_RELAXED);
+        const uint64_t s2 = atomic_load_explicit(&compile_time_seq, memory_order_acquire);
+        if (s1 == s2) return since ? done + gizlang_clock_ns() - since : done;
+    }
+    return __atomic_load_n(&compiled_ns, __ATOMIC_RELAXED);
 }
 static int compile_unit_timed(char *path, const char *hash, const char *source, size_t length, int idle);
 /* `$GIZLANG_CLI function HASH` with SOURCE on its standard input: the unit's path on its first output line, else "".
@@ -194,8 +203,10 @@ static int compile_unit(char *path, const char *hash, const char *source, size_t
     const int first = __atomic_compare_exchange_n(&compiling_since_ns, &none, began, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     const int made = compile_unit_timed(path, hash, source, length, idle && !gizlang_function_compile_foreground);
     if (first) {
-        __atomic_fetch_add(&compiled_ns, gizlang_clock_ns() - began, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&compiling_since_ns, 0, __ATOMIC_SEQ_CST);
+        atomic_fetch_add_explicit(&compile_time_seq, 1, memory_order_release);
+        __atomic_fetch_add(&compiled_ns, gizlang_clock_ns() - began, __ATOMIC_RELAXED);
+        __atomic_store_n(&compiling_since_ns, 0, __ATOMIC_RELAXED);
+        atomic_fetch_add_explicit(&compile_time_seq, 1, memory_order_release);
     }
     return made;
 }
@@ -229,24 +240,53 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
 #endif
     posix_spawn_file_actions_destroy(&actions);
     close(input[0]); close(output[1]);
-    if (spawned) {
-        size_t written = 0;
-        while (written < length) {
-            ssize_t n = write(input[1], source + written, length - written);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            written += (size_t)n;
-        }
-    }
-    close(input[1]);
     size_t got = 0;
-    while (spawned && got + 1 < capacity) {
-        ssize_t n = read(output[0], out + got, capacity - 1 - got);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        got += (size_t)n;
+    if (spawned) {
+        int in_fl = fcntl(input[1], F_GETFL, 0);
+        if (in_fl >= 0) fcntl(input[1], F_SETFL, in_fl | O_NONBLOCK);
+        int out_fl = fcntl(output[0], F_GETFL, 0);
+        if (out_fl >= 0) fcntl(output[0], F_SETFL, out_fl | O_NONBLOCK);
+        size_t written = 0;
+        int in_open = length > 0;
+        if (!in_open) close(input[1]);
+        int out_open = 1;
+        while (in_open || out_open) {
+            struct pollfd pfds[2]; nfds_t nfds = 0;
+            int in_idx = -1, out_idx = -1;
+            if (in_open) { in_idx = (int)nfds; pfds[nfds++] = (struct pollfd){ .fd = input[1], .events = POLLOUT }; }
+            if (out_open) { out_idx = (int)nfds; pfds[nfds++] = (struct pollfd){ .fd = output[0], .events = POLLIN }; }
+            if (poll(pfds, nfds, -1) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
+                ssize_t n = write(input[1], source + written, length - written);
+                if (n > 0) {
+                    written += (size_t)n;
+                    if (written >= length) { close(input[1]); in_open = 0; }
+                } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                } else {
+                    close(input[1]); in_open = 0;
+                }
+            }
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
+                char discard[256];
+                void *buf = got + 1 < capacity ? (void *)(out + got) : (void *)discard;
+                size_t want = got + 1 < capacity ? capacity - 1 - got : sizeof discard;
+                ssize_t n = read(output[0], buf, want);
+                if (n > 0) {
+                    if (got + 1 < capacity) got += (size_t)n;
+                } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                } else {
+                    close(output[0]); out_open = 0;
+                }
+            }
+        }
+        if (in_open) close(input[1]);
+        if (out_open) close(output[0]);
+    } else {
+        close(input[1]); close(output[0]);
     }
-    close(output[0]);
     out[got] = 0;
     char *end = strchr(out, '\n'); if (end) { *end = 0; if (end > out && end[-1] == '\r') end[-1] = 0; }
     int status = 0;
@@ -321,24 +361,32 @@ static void collect_source(const char *hash, const char *source, size_t length, 
     fwrite(source, 1, length, out);
     fclose(out);
 }
+static void functions_fork_ensure(void);
+static int64_t remember(const char *hash, int64_t entry);
 int64_t gizlang_function_load(int32_t *status, Gizlang_Context *ctx, int64_t hash, int64_t hash_length, int64_t source, int64_t source_length) {
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
     if (!gizlang_span_ok(hash, hash_length) || !hex_hash(word, (size_t)hash_length) || !gizlang_span_ok(source, source_length)) return 0;
+    functions_fork_ensure();
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
     }
+    pthread_mutex_unlock(&loaded_lock);
     int64_t entry = static_entry(word);
-    if (entry) { pthread_mutex_unlock(&loaded_lock); return entry; }
+    if (entry) return entry;
     char path[FUNCTION_PATH_CAPACITY];
     entry = cached_entry(word);
+    /* Run subprocess compilation and dlopen outside loaded_lock so gizlang_function_ready hits on other threads never stall. */
     if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path, 0);
     if (entry) {
-        Loaded *made = malloc(sizeof *made);
-        if (made) { memcpy(made->hash, word, FUNCTION_HASH_BYTES); made->entry = entry; made->next = loaded; loaded = made; }
+        pthread_mutex_lock(&loaded_lock);
+        for (Loaded *found = loaded; found; found = found->next) {
+            if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
+        }
+        remember(word, entry);
+        pthread_mutex_unlock(&loaded_lock);
     }
-    pthread_mutex_unlock(&loaded_lock);
     return entry;
 }
 
@@ -388,6 +436,7 @@ int64_t gizlang_function_ready(int32_t *status, Gizlang_Context *ctx, int64_t ha
     (void)status; (void)ctx;
     const char *word = (const char *)(uintptr_t)hash;
     if (!gizlang_span_ok(hash, hash_length) || !hex_hash(word, (size_t)hash_length) || !gizlang_span_ok(source, source_length)) return 0;
+    functions_fork_ensure();
     pthread_mutex_lock(&loaded_lock);
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
@@ -434,6 +483,22 @@ int64_t gizlang_function_counts(int32_t *status, Gizlang_Context *ctx, int64_t w
     if (which == 2) { return __atomic_load_n(&kernel_runs, __ATOMIC_RELAXED); }
     return &gizlang_function_unit_count ? gizlang_function_unit_count : 0;
 }
+static pthread_once_t functions_fork_once = PTHREAD_ONCE_INIT;
+#ifndef _WIN32
+static void functions_atfork_prepare(void) { pthread_mutex_lock(&loaded_lock); }
+static void functions_atfork_parent(void) { pthread_mutex_unlock(&loaded_lock); }
+static void functions_atfork_child(void) {
+    pthread_mutex_init(&loaded_lock, NULL);
+    /* Parent's compile_jobs thread does not exist in the child: reset compiling and queued jobs so child never stalls. */
+    compiling = 0; queued = queued_last = NULL; pending = NULL;
+}
+static void functions_fork_setup(void) {
+    pthread_atfork(functions_atfork_prepare, functions_atfork_parent, functions_atfork_child);
+}
+#else
+static void functions_fork_setup(void) {}
+#endif
+static void functions_fork_ensure(void) { pthread_once(&functions_fork_once, functions_fork_setup); }
 /* gizlang/functions run: calls ENTRY, a kernel unit's `gizlang_function(io: mut Columns): void`, whose convention
  * (status, context, the address of io) is this declaration's own after ENTRY, so the call forwards them unchanged. */
 void gizlang_function_kernel(int32_t *status, Gizlang_Context *ctx, int64_t entry, void *io) {

@@ -16,7 +16,6 @@
 #include <signal.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -775,6 +774,7 @@ static int run_workers(void) {
         int state=0;pid_t done;
         do{done=wait(&state);}while(done<0&&errno==EINTR);
         if(done<0)break;
+        for(int i=0;i<worker_count;i++)if(workers[i]==done){workers[i]=0;break;}
         int exit_code=WIFEXITED(state)?WEXITSTATUS(state):128+WTERMSIG(state);
         if(exit_code&&!code)code=exit_code;
     }
@@ -872,7 +872,7 @@ __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
         pid_t program=getpid();pid_t helper=fork();
         if(helper<0)_exit(2);
         if(helper==0){close_all();pid_t guard=fork();if(guard==0)guard_child(parent,program);_exit(guard<0?2:0);}
-        int state;while(waitpid(helper,&state,0)<0&&errno==EINTR){}
+        int state=0;while(waitpid(helper,&state,0)<0&&errno==EINTR){}
         if(!WIFEXITED(state)||WEXITSTATUS(state)!=0)_exit(2);
     }
     gizlang_confine_if_asked();  /* GIZLANG_CONFINE_*: PROGRAM starts confined, whatever it is */
@@ -990,6 +990,8 @@ static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (gizlang_function_compile_ns), so it measures the test, not the compiler. */
 static int64_t test_began_ns,test_compiled_ns,test_began_cpu_ns;
+/* Pointer to the main test thread's TLS gizlang_test_limit_ms so SIGALRM delivered to any worker thread still sees it. */
+static _Atomic(int64_t *) test_limit_slot;
 /* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when both its
  * time and its own CPU time pass the limit: by time alone, the tests of the other workers (a file's 30 tests on 16
  * cores) made a 6 s test of tests/db/core pass 10 s. A test that waits (a hang, a child process) is over at 6 times
@@ -999,7 +1001,9 @@ static void over(int signal_number) {
     const int64_t compiled=gizlang_function_compile_ns()-test_compiled_ns;
     const int64_t spent=gizlang_clock_ns()-test_began_ns-compiled;
     const int64_t worked=process_cpu_ns()-test_began_cpu_ns-compiled;
-    const int64_t limit=gizlang_test_limit_ms>0?gizlang_test_limit_ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000;
+    int64_t *slot=atomic_load_explicit(&test_limit_slot,memory_order_acquire);
+    const int64_t ms=slot?__atomic_load_n(slot,__ATOMIC_RELAXED):gizlang_test_limit_ms;
+    const int64_t limit=ms>0?ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000;
     if((spent<limit||worked<limit)&&spent<6*limit){alarm(1);return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
@@ -1019,6 +1023,9 @@ static int run_test(FILE *out,int caught,const Gizlang_Test *test) {
     int saved_out=dup(1),saved_err=dup(2);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
     gizlang_test_marked=0;gizlang_test_limit_ms=0;gizlang_test_soft=0;gizlang_test_soft_length=0;gizlang_test_snapshots_length=0;
+#ifndef _WIN32
+    atomic_store_explicit(&test_limit_slot,&gizlang_test_limit_ms,memory_order_release);
+#endif
     note_test('t',test);
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
@@ -1466,11 +1473,40 @@ typedef struct {
 } Subscription;
 static Subscription subscriptions[SUBSCRIPTIONS];
 
+#ifndef _WIN32
+/* Async-signal-safe self-pipe: arrive() writes 1 byte to signal_pipe[1] instead of calling gizlang_io_signal()
+ * (which locks signal_lock / touches profiler state / calls uv_async_send) inside a POSIX signal handler. */
+static int signal_pipe[2] = {-1, -1};
+static pthread_once_t signal_relay_once = PTHREAD_ONCE_INIT;
+static void *signal_relay_loop(void *unused) {
+    (void)unused;
+    unsigned char buf[64];
+    for (;;) {
+        ssize_t n = read(signal_pipe[0], buf, sizeof buf);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        for (int i = 0; i < SUBSCRIPTIONS; i++) {
+            if (!atomic_load(&subscriptions[i].used)) continue;
+            uint32_t ids = atomic_load(&subscriptions[i].ids);
+            if (!ids) continue;
+            Gizlang_IOOp *parked = atomic_exchange(&subscriptions[i].parked, NULL);
+            if (parked) gizlang_io_signal(parked);
+        }
+    }
+    return NULL;
+}
+static void signal_relay_setup(void) {
+    if (pipe(signal_pipe) != 0) { signal_pipe[0] = signal_pipe[1] = -1; return; }
+    for (int i = 0; i < 2; i++) fcntl(signal_pipe[i], F_SETFD, FD_CLOEXEC);
+    fcntl(signal_pipe[1], F_SETFL, O_NONBLOCK);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, signal_relay_loop, NULL) == 0) pthread_detach(thread);
+}
+#endif
 static void arrive(int platform) {
     int saved = errno;
 #ifdef _WIN32
     signal(platform, arrive);  /* the C runtime resets a handler to SIG_DFL before it calls it */
-#endif
     for (int64_t id = 0; id < IDS; id++) {
         if (platform_signal(id) != platform) continue;
         atomic_fetch_add(&arrived[id], 1);
@@ -1480,10 +1516,32 @@ static void arrive(int platform) {
             if (parked) gizlang_io_signal(parked);
         }
     }
+#else
+    int matched = 0;
+    for (int64_t id = 0; id < IDS; id++) {
+        if (platform_signal(id) != platform) continue;
+        atomic_fetch_add(&arrived[id], 1);
+        matched = 1;
+    }
+    if (matched && signal_pipe[1] >= 0) {
+        unsigned char b = (unsigned char)(platform & 0xff);
+        ssize_t r = write(signal_pipe[1], &b, 1);
+        (void)r;
+    }
+#endif
     errno = saved;
 }
 static int install(uint32_t ids) {
-    while (atomic_flag_test_and_set(&installing)) {}
+#ifndef _WIN32
+    pthread_once(&signal_relay_once, signal_relay_setup);
+#endif
+    while (atomic_flag_test_and_set(&installing)) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
     int error = 0;
     for (int64_t id = 0; id < IDS && !error; id++) {
         if (!(ids & (1u << id)) || (atomic_load(&installed) & (1u << id))) continue;
@@ -1580,6 +1638,8 @@ int64_t gizlang_system_signals_next(int32_t *status, Gizlang_Context *context, i
                 return id;
             }
         }
+        /* Reject concurrent readers on the same subscription handle instead of clobbering parked and leaking the first op. */
+        if (atomic_load(&subscription->parked) != NULL) { pthread_mutex_unlock(&subscriptions_lock); return UV_EBUSY; }
         Reader reader = {gizlang_task_current(context), 0};
         Gizlang_IOOp *operation = NULL;
         if (gizlang_services_signal_open(context->world_services, 0, woken, &reader, &operation)) {

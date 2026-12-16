@@ -18,16 +18,15 @@
 #include "profile.h"
 #ifdef _WIN32
 #include "win32.h"
-#include <stdatomic.h>
 #include <wincrypt.h>
 #else
 #include <arpa/inet.h>
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <stdatomic.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -171,6 +170,7 @@ static int64_t roots_file(const char *path) {
     int64_t before = system_roots_length;
     while (system_roots_length < MOST_ROOTS_BYTES) {
         ssize_t count = read(fd, system_roots + system_roots_length, (size_t)(MOST_ROOTS_BYTES - system_roots_length));
+        if (count < 0 && errno == EINTR) continue;
         if (count <= 0) break;
         system_roots_length += count;
     }
@@ -527,10 +527,12 @@ static int64_t engine_start(int32_t *status, Gizlang_Context *context, int64_t h
     if (began && !lazy) gizlang_profile_event(PROFILE_IO, began, gizlang_profile_ns(), gizlang_profile_id(), gizlang_profile_span, -1, 0,
                                        *status ? *status : progress, 15, 0, name, named);
     if (*status || progress != 0) {
-        if (!*status) gizlang_stream_until(status, handle, 0);
+        int32_t cleanup_status = 0;
+        gizlang_stream_until(&cleanup_status, handle, 0);
         if (!*status) gizlang_tls_end(status, context, engine->id, 0);
+        else { engine_release(engine); return 0; }
         free(engine->plain); free(engine);
-        return *status ? 0 : progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
+        return progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
     }
     return 0;
 }
@@ -595,7 +597,7 @@ void gizlang_tls_session(int32_t *status, Gizlang_Context *context, int64_t hand
 /* Credentials keep their PEM bytes, and each handshake parses them in its own World: an engine is a World's value. A
  * handshake holds a reference to the bytes it started with, so a replacement never alters it. The bytes are the chain,
  * the key and the OCSP answer to staple (none: 0 bytes); a new answer comes with a copy. */
-typedef struct Pem { int64_t refs, chain_length, key_length, staple_length; char data[]; } Pem;
+typedef struct Pem { _Atomic int64_t refs; int64_t chain_length, key_length, staple_length; char data[]; } Pem;
 static char *pem_staple(Pem *pem) { return pem->data + pem->chain_length + pem->key_length; }
 static Pem *pem_new(int64_t chain, int64_t chain_length, int64_t key, int64_t key_length, int64_t staple,
                     int64_t staple_length) {
@@ -603,7 +605,7 @@ static Pem *pem_new(int64_t chain, int64_t chain_length, int64_t key, int64_t ke
         || chain_length > MOST_PEM_BYTES || key_length > MOST_PEM_BYTES || staple_length > MOST_PEM_BYTES) return NULL;
     Pem *pem = malloc(sizeof *pem + (size_t)chain_length + (size_t)key_length + (size_t)staple_length);
     if (!pem) return NULL;
-    pem->refs = 1; pem->chain_length = chain_length; pem->key_length = key_length; pem->staple_length = staple_length;
+    atomic_init(&pem->refs, 1); pem->chain_length = chain_length; pem->key_length = key_length; pem->staple_length = staple_length;
     if (chain_length) memcpy(pem->data, (const void *)(uintptr_t)chain, (size_t)chain_length);
     if (key_length) memcpy(pem->data + chain_length, (const void *)(uintptr_t)key, (size_t)key_length);
     if (staple_length) memcpy(pem->data + chain_length + key_length, (const void *)(uintptr_t)staple, (size_t)staple_length);
@@ -616,9 +618,9 @@ typedef struct Credentials {
 } Credentials;
 static Credentials *credentials_head;
 static int64_t credentials_id;
+static void pem_retain(Pem *pem) { atomic_fetch_add_explicit(&pem->refs, 1, memory_order_relaxed); }
 static void pem_release(Pem *pem) {
-    pthread_mutex_lock(&engines_lock); int64_t refs = --pem->refs; pthread_mutex_unlock(&engines_lock);
-    if (!refs) free(pem);
+    if (atomic_fetch_sub_explicit(&pem->refs, 1, memory_order_acq_rel) == 1) free(pem);
 }
 static void credentials_end(Gizlang_Context *context, Gizlang_TaskDefer *end) {
     (void)context; Credentials *value = (Credentials *)end;
@@ -648,7 +650,7 @@ static Pem *pem_of(int32_t *status, int64_t credentials) {
     pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Pem *pem = at ? at->pem : NULL;
-    if (pem) pem->refs++;
+    if (pem) pem_retain(pem);
     pthread_mutex_unlock(&engines_lock);
     if (!pem) *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "the TLS credentials are not there (they were disposed)");
     return pem;
@@ -682,7 +684,7 @@ int64_t gizlang_tls_ocsp_staple(int32_t *status, Gizlang_Context *context, int64
     pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     // Only the bytes the answer was checked against take it: a replacement in between keeps its own.
-    if (stapled && at && at->pem == pem) { at->pem = stapled; stapled = NULL; pem->refs--; result = 0; }
+    if (stapled && at && at->pem == pem) { at->pem = stapled; stapled = NULL; pem_release(pem); result = 0; }
     pthread_mutex_unlock(&engines_lock);
     if (stapled) free(stapled);
     pem_release(pem);
@@ -697,7 +699,7 @@ static Pem *pem_alias(int64_t credentials, const char *name) {
     for (Alias *a = at ? at->aliases : NULL; a && !pem; a = a->next) {
         if (!name_matches(a->pattern, name)) continue;
         Credentials *target = credentials_head; while (target && target->id != a->id) target = target->next;
-        if (target) { pem = target->pem; pem->refs++; }
+        if (target) { pem = target->pem; pem_retain(pem); }
     }
     pthread_mutex_unlock(&engines_lock);
     return pem;
@@ -750,7 +752,7 @@ int64_t gizlang_tls_server(int32_t *status, Gizlang_Context *context, int64_t ha
     pthread_mutex_lock(&engines_lock);
     Credentials *at = credentials_head; while (at && at->id != credentials) at = at->next;
     Pem *pem = at ? at->pem : NULL; int64_t named = at && at->aliases;
-    if (pem) pem->refs++;
+    if (pem) pem_retain(pem);
     pthread_mutex_unlock(&engines_lock);
     if (!pem) { *status = gizlang_fault_because(GIZLANG_FAULT_TASK, "the TLS credentials are not there (they were disposed)"); return 0; }
     uint8_t random[64];

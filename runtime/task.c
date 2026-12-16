@@ -69,6 +69,7 @@ static void ***live_threads; static size_t live_thread_count, live_thread_capaci
 static int live_untracked;
 static pthread_key_t live_thread_key; static pthread_once_t live_thread_once = PTHREAD_ONCE_INIT;
 static GIZLANG_TLS int live_registered;
+static void task_fork_ensure(void);
 static void live_unregister(void *slot) {
     pthread_mutex_lock(&live_threads_lock);
     for (size_t i = 0; i < live_thread_count; i++)
@@ -77,6 +78,7 @@ static void live_unregister(void *slot) {
 }
 static void live_thread_key_create(void) { if (pthread_key_create(&live_thread_key, live_unregister)) live_untracked = 1; }
 static void live_register(void) {
+    task_fork_ensure();
     live_registered = 1;
     pthread_once(&live_thread_once, live_thread_key_create);
     pthread_mutex_lock(&live_threads_lock);
@@ -526,7 +528,17 @@ static int64_t held_limit_ms(void) {
     return v;
 }
 static _Atomic int64_t listening;
-void gizlang_task_listening(int delta) { atomic_fetch_add_explicit(&listening, delta, memory_order_relaxed); }
+static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t watch_cond = PTHREAD_COND_INITIALIZER;
+static int watch_started;
+void gizlang_task_listening(int delta) {
+    int64_t before = atomic_fetch_add_explicit(&listening, delta, memory_order_acq_rel);
+    if (delta > 0 && before == 0) {
+        pthread_mutex_lock(&watch_lock);
+        pthread_cond_signal(&watch_cond);
+        pthread_mutex_unlock(&watch_lock);
+    }
+}
 /* Where a task's code is: its closure's site, or main for the process's root. */
 static const char *site_of(const Gizlang_Task *task) { return task->site ? task->site : "main"; }
 /* The name of the next task this thread spawns: the async function whose call starts it (its frame's name), which the
@@ -583,7 +595,6 @@ static int64_t cpu_used_ns(void) {
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
-static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Where thread TID is blocked, as "in NAME" with the file of a read or write: the system call its
  * /proc/self/task/TID/syscall names and the kernel function it sleeps in, or "" when it runs. The watchdog reads it for a slice that is
  * long already (blocked_note), so the notice of a task that held its thread says what it waited in. */
@@ -702,14 +713,21 @@ static void begin_slice(Gizlang_Scheduler *scheduler, Gizlang_Task *task, int64_
  * World wait for it (delayed). held names only a task that reaches a switch, and a loop that never suspends reaches none.
  * A World is watched from its first spawn: one task alone delays no other. */
 #define WATCH_HELD_MS 1000
-static pthread_once_t watch_once = PTHREAD_ONCE_INIT;
 static Gizlang_Scheduler *watch_list;
 static void *watch_loop(void *unused) {
     (void)unused; gizlang_signal_stack();
+    pthread_mutex_lock(&watch_lock);
     for (;;) {
-        struct timespec step = {0, 250 * 1000000}; nanosleep(&step, NULL);
+        /* Park with zero CPU wakeups whenever no server is listening or no multi-task World is active. */
+        while (!watch_list || atomic_load_explicit(&listening, memory_order_acquire) <= 0) {
+            pthread_cond_wait(&watch_cond, &watch_lock);
+        }
+        struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 250 * 1000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&watch_cond, &watch_lock, &until);
+        if (!watch_list || atomic_load_explicit(&listening, memory_order_acquire) <= 0) continue;
         int64_t now = gizlang_clock_ms();
-        pthread_mutex_lock(&watch_lock);
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
             /* A slice long enough to be reported: what its thread is blocked in, seen once (held says it). */
@@ -727,18 +745,25 @@ static void *watch_loop(void *unused) {
             held_notice("has ", (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
                 running_site ? running_site : "main", now - at, detail);
         }
-        pthread_mutex_unlock(&watch_lock);
     }
+    pthread_mutex_unlock(&watch_lock);
     return NULL;
 }
-static void watch_start(void) { pthread_t thread; if (!pthread_create(&thread, NULL, watch_loop, NULL)) pthread_detach(thread); }
 static void watch(Gizlang_Scheduler *scheduler) {
     if (scheduler->watching) return;
-    scheduler->watching = 1; pthread_once(&watch_once, watch_start);
+    task_fork_ensure();
+    scheduler->watching = 1;
 #ifdef __linux__
     scheduler->tid = (int)syscall(SYS_gettid);
 #endif
-    pthread_mutex_lock(&watch_lock); scheduler->watch_next = watch_list; watch_list = scheduler; pthread_mutex_unlock(&watch_lock);
+    pthread_mutex_lock(&watch_lock);
+    if (!watch_started) {
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, watch_loop, NULL)) { pthread_detach(thread); watch_started = 1; }
+    }
+    scheduler->watch_next = watch_list; watch_list = scheduler;
+    pthread_cond_signal(&watch_cond);
+    pthread_mutex_unlock(&watch_lock);
 }
 static void unwatch(Gizlang_Scheduler *scheduler) {
     if (!scheduler->watching) return;
@@ -1677,7 +1702,8 @@ typedef struct Channel {
     Gizlang_ChannelMark mark; /* crossing: marks a value shared before it is queued */
     Gizlang_HeapHold *holds; /* one per slot, when values hold Refs */
     const Gizlang_ValueLayout *managed;
-    Waiter *waiters;
+    Gizlang_Scheduler *owner_scheduler; /* immutable after create: prevents cross-thread TaskDefer list corruption */
+    Waiter *waiters, *waiters_tail;
     pthread_mutex_t lock;     /* crossing */
     struct Channel *free;     /* the next released slot of its table (new_channel) */
     uint64_t closed_ends;     /* bit g % 64: generation g was released at close (release_closed), not at its task's end */
@@ -1747,19 +1773,41 @@ static inline Channel *channel_of(int64_t id, const char *key, int64_t key_lengt
  * oldest receiver, reserved for it as it wakes, so a receive that comes later
  * cannot take it first and no other receiver wakes for nothing. Senders, and
  * every waiter of a closed channel, wake to check again. */
+static void waiter_append(Channel *channel, Waiter *waiter) {
+    waiter->next = NULL;
+    if (channel->waiters_tail) channel->waiters_tail->next = waiter;
+    else channel->waiters = waiter;
+    channel->waiters_tail = waiter;
+}
+static void waiter_remove(Channel *channel, Waiter *target) {
+    Waiter *prev = NULL;
+    for (Waiter **link = &channel->waiters; *link; prev = *link, link = &(*link)->next) {
+        if (*link == target) {
+            *link = target->next;
+            if (channel->waiters_tail == target) channel->waiters_tail = prev;
+            target->next = NULL;
+            return;
+        }
+    }
+}
 static void wake_channel(Channel *channel) {
     /* A Ready set watching the channel (system.c Ready.channel) hears of each change once, under the lock. */
     if (channel->watch) { gizlang_io_signal(channel->watch); channel->watch = NULL; }
     if (!channel->crossing) {
+        Waiter *prev = NULL;
         Waiter **link = &channel->waiters;
         while (*link) {
             Waiter *waiter = *link;
             if (waiter->receiving && channel->open) {
                 if (channel->count > channel->reserved) {
-                    channel->reserved++; waiter->handed = 1; waiter->listed = 0; *link = waiter->next;
+                    channel->reserved++; waiter->handed = 1; waiter->listed = 0;
+                    *link = waiter->next;
+                    if (channel->waiters_tail == waiter) channel->waiters_tail = prev;
+                    waiter->next = NULL;
                     enqueue_next(waiter->task); continue;
                 }
             } else gizlang_task_wake(waiter->task);
+            prev = waiter;
             link = &waiter->next;
         }
         return;
@@ -1768,14 +1816,17 @@ static void wake_channel(Channel *channel) {
      * waiter woke to race for the value, a receive that came later often won, and a pool's waits had a p99 8x its p50.
      * Each waiter leaves the list as it is signalled, so it knows a signal is coming; the signal is sent under the
      * lock, before it can close it. */
+    Waiter *prev = NULL;
     Waiter **link = &channel->waiters;
     while (*link) {
         Waiter *waiter = *link;
         if (waiter->receiving && channel->open) {
-            if (channel->count <= channel->reserved) { link = &waiter->next; continue; }
+            if (channel->count <= channel->reserved) { prev = waiter; link = &waiter->next; continue; }
             channel->reserved++; waiter->handed = 1;
         }
-        *link = waiter->next; waiter->next = NULL; waiter->listed = 0; gizlang_io_signal(waiter->signal);
+        *link = waiter->next;
+        if (channel->waiters_tail == waiter) channel->waiters_tail = prev;
+        waiter->next = NULL; waiter->listed = 0; gizlang_io_signal(waiter->signal);
     }
 }
 static void signalled(void *user, Gizlang_IOResult result) {
@@ -1790,13 +1841,11 @@ static void release_closed(Gizlang_Context *context, Channel *channel);
  * that ends its wait with a fault gives a value handed to it to the next. */
 static int32_t wait_local(Gizlang_Context *context, Channel *channel, Waiter *self, int receiving) {
     self->receiving = receiving; self->handed = 0; self->next = NULL; self->listed = 1;
-    Waiter **last = &channel->waiters;
-    while (*last) last = &(*last)->next;
-    *last = self;
+    waiter_append(channel, self);
     if (gizlang_profile_on) { gizlang_profile_reason = PROFILE_FOR_CHANNEL; gizlang_profile_resource = ((int64_t)channel->generation << 32) | channel->index; }
     int32_t status = gizlang_task_park(context);
     if (self->listed) {
-        for (Waiter **link = &channel->waiters; *link; link = &(*link)->next) if (*link == self) { *link = self->next; break; }
+        waiter_remove(channel, self);
         self->listed = 0;
     }
     if (status && self->handed) { self->handed = 0; channel->reserved--; wake_channel(channel); }
@@ -1815,9 +1864,7 @@ static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, co
     }
     Gizlang_Scheduler *scheduler = of(context);
     if (gizlang_services_signal_open(scheduler->world, 0, signalled, &self, &self.signal)) return GIZLANG_FAULT_MEMORY;
-    Waiter **last = &channel->waiters;
-    while (*last) last = &(*last)->next;
-    *last = &self;
+    waiter_append(channel, &self);
     pthread_mutex_unlock(&channel->lock);
     int32_t status = 0;
     while (!self.fired && !status && !(stop && *stop)) {
@@ -1829,7 +1876,7 @@ static int32_t wait_channel_until(Gizlang_Context *context, Channel *channel, co
          * ourselves unless a waker already did; it still points at this frame. */
         pthread_mutex_lock(&channel->lock);
         if (self.listed) {
-            for (Waiter **link = &channel->waiters; *link; link = &(*link)->next) if (*link == &self) { *link = self.next; break; }
+            waiter_remove(channel, &self);
             self.listed = 0; gizlang_io_signal(self.signal);
         }
         pthread_mutex_unlock(&channel->lock);
@@ -1862,7 +1909,7 @@ static void retire_channel(Gizlang_Context *context, Channel *channel) {
     free(channel->items); channel->items = NULL; channel->count = channel->reserved = 0; channel->version = 0;
     free(channel->holds); channel->holds = NULL;
     gizlang_value_code_release(channel->managed); channel->managed = NULL;
-    channel->closed_ends &= ~(1ull << (channel->generation & 63)); channel->live = 0; channel->generation++; channel->waiters = NULL;
+    channel->closed_ends &= ~(1ull << (channel->generation & 63)); channel->live = 0; channel->generation++; channel->waiters = channel->waiters_tail = NULL; channel->owner_scheduler = NULL;
 }
 /* Puts a retired CHANNEL's slot on its table's free list. */
 static void free_slot(Channel *channel) {
@@ -1879,7 +1926,7 @@ static void release_closed(Gizlang_Context *context, Channel *channel) {
     if (channel->open || !channel->live || channel->count || channel->reserved || channel->waiters) return;
     if (channel->crossing) {
         Gizlang_Scheduler *scheduler = of(context);
-        if (!scheduler || !channel->defer.task || channel->defer.task->scheduler != scheduler) return;
+        if (!scheduler || channel->owner_scheduler != scheduler || !channel->defer.task) return;
     }
     gizlang_task_undefer(&channel->defer); retire_channel(context, channel);
     channel->closed_ends |= 1ull << ((channel->generation - 1) & 63);
@@ -1937,8 +1984,9 @@ int32_t gizlang_channel_create(Gizlang_Context *context, int64_t capacity, const
     if (crossing) pthread_mutex_lock(&channel->lock);
     channel->live = 1; channel->open = 1; channel->crossing = crossing != 0;
     channel->key = key; channel->key_length = key_length; channel->size = item; channel->capacity = (uint64_t)capacity;
-    channel->head = channel->count = channel->reserved = 0; channel->waiters = NULL;
+    channel->head = channel->count = channel->reserved = 0; channel->waiters = channel->waiters_tail = NULL;
     channel->items = items; channel->drop = drop; channel->mark = crossing ? mark : NULL; channel->holds = holds; channel->managed = managed;
+    channel->owner_scheduler = of(context);
     gizlang_value_code_retain(managed);
     channel->defer.run = release_channel; gizlang_task_defer(context, &channel->defer);
     if (!own_tag) own_tag = gizlang_thread_tag();
@@ -2001,6 +2049,11 @@ int64_t gizlang_channel_last(int32_t *status, Gizlang_Context *context, int64_t 
     Channel *channel = channel_of(id, NULL, 0);
     if (!channel || channel == &released || !channel->defer.run) {
         if (channel && channel != &released) unlock_channel(channel);
+        return 0;
+    }
+    /* A crossing channel's defer belongs to its creator's thread: never mutate another thread's Task.deferred list. */
+    if (channel->crossing && channel->owner_scheduler != of(context)) {
+        unlock_channel(channel);
         return 0;
     }
     int lasting = gizlang_task_defer_root(context, &channel->defer);
@@ -2302,3 +2355,45 @@ void gizlang_task_fault_report(int32_t *status, Gizlang_Context *context, Gizlan
     free(text);
     *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
+static pthread_once_t task_fork_once = PTHREAD_ONCE_INIT;
+#ifndef _WIN32
+/* A forked child (live.giz, compiler.giz) inherits no parent threads: drop stale parent TLS hazard pointers from
+ * live_threads (dereferencing them in gizlang_live_held causes SIGSEGV) and reset the watchdog thread state. */
+static void task_atfork_prepare(void) {
+    pthread_mutex_lock(&live_threads_lock);
+    pthread_mutex_lock(&watch_lock);
+    pthread_mutex_lock(&crossings_lock);
+    pthread_mutex_lock(&cancels_lock);
+    pthread_mutex_lock(&vital_lock);
+    pthread_mutex_lock(&live_lock);
+}
+static void task_atfork_parent(void) {
+    pthread_mutex_unlock(&live_lock);
+    pthread_mutex_unlock(&vital_lock);
+    pthread_mutex_unlock(&cancels_lock);
+    pthread_mutex_unlock(&crossings_lock);
+    pthread_mutex_unlock(&watch_lock);
+    pthread_mutex_unlock(&live_threads_lock);
+}
+static void task_atfork_child(void) {
+    pthread_mutex_init(&live_threads_lock, NULL);
+    pthread_mutex_init(&watch_lock, NULL);
+    pthread_cond_init(&watch_cond, NULL);
+    pthread_mutex_init(&crossings_lock, NULL);
+    pthread_mutex_init(&cancels_lock, NULL);
+    pthread_mutex_init(&vital_lock, NULL);
+    pthread_mutex_init(&live_lock, NULL);
+    live_thread_count = 0;
+    if (live_registered && live_threads && live_thread_capacity > 0) {
+        live_threads[live_thread_count++] = &gizlang_live_generation;
+    }
+    watch_list = NULL;
+    watch_started = 0;
+}
+static void task_fork_setup(void) {
+    pthread_atfork(task_atfork_prepare, task_atfork_parent, task_atfork_child);
+}
+#else
+static void task_fork_setup(void) {}
+#endif
+static void task_fork_ensure(void) { pthread_once(&task_fork_once, task_fork_setup); }

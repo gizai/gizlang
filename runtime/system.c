@@ -71,7 +71,7 @@ extern char **environ;
 enum {
     STREAM_TABLE_INITIAL_CAPACITY = 16, STREAM_READ_MAX_BYTES = 1 << 20, READ_WHOLE_BYTES = 64 << 20,
     RANDOM_READ_MAX_BYTES = 256, DNS_HOST_CAPACITY = 256,
-    SYSTEM_ERROR_BOUND = 4096, PROCESS_EXIT_MAX = 255
+    PROCESS_EXIT_MAX = 255
 };
 
 typedef enum { FREE, SYSTEM, DIRECTORY, FILE_STREAM, TCP_STREAM, LISTENER, DATAGRAM, READY, PIPE_STREAM, CHILD, ENTRIES, CHANNEL } Kind;
@@ -84,7 +84,7 @@ typedef struct ChildWait { Gizlang_Task *task; struct ChildWait *next; } ChildWa
 typedef struct {
     Gizlang_ChildProcess *process;
     int64_t pid, exit_code, exit_signal;
-    int exited;
+    int exited, detached;
     ChildWait *child_waiters;
     int64_t child_pipes[3];
     char *cgroup;  /* SpawnOptions.limits: its cgroup, removed when it ends */
@@ -107,6 +107,7 @@ struct Stream {
     int64_t send_error;  /* the failure of a queued write, which the next one reports */
     uint8_t sent_watch;  /* its set reports it once its queued writes are all sent (gizlang_system_watch_sent) */
     uint8_t drained;  /* reported for that: wait() may give it with no bytes (gizlang_system_drained) */
+    uint8_t is_stdout;  /* aliases fd 1: flush stdio stdout before writing so output stays ordered */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
     int64_t deadline;  /* when the current wait times out, on the monotonic clock */
     int64_t until;  /* a deadline on the monotonic clock no wait passes (a TLS handshake's); 0 for none */
@@ -139,13 +140,14 @@ struct Stream {
     size_t given_back;  /* bytes at the front of ahead put back by unread */
     int64_t active;  /* when bytes last arrived, for the set's idle limit */
     Stream *next_ready;
+    Stream *member_prev, *member_next;  /* intrusive list in Ready.member_head for O(members) tick/close */
     Stream *next_free;  /* in free_streams while FREE */
     Ready *group;  /* a READY handle's set */
     int64_t channel;  /* a CHANNEL member's crossing channel (Ready.channel) */
     Gizlang_IOOp *notice;  /* its armed watch, signalled once when the channel changes */
 };
 struct Ready {
-    Stream *self, *head, *tail;  /* the handle; streams ready to report */
+    Stream *self, *head, *tail, *member_head;  /* the handle; ready queue; all members */
     Gizlang_Task **waiters; uint32_t waiter_count, waiter_capacity;
     Gizlang_WorldServices *world;
     Stream *listener; Gizlang_IOOp *accepting; Gizlang_TCP *incoming;
@@ -874,13 +876,14 @@ int64_t gizlang_system_import_descriptor(int32_t *status,Gizlang_Context *contex
         int error=gizlang_services_standard(context->world_services,(int)fd,&stream->tcp);
         if(error){close_stream(context,stream);return error;}
         stream->access=access;
+        if(fd==1)stream->is_stdout=1;
         return handle_of(stream);
     }
     Gizlang_File file=0;int error=gizlang_services_file_grant(context->world_services,(int)fd,(uint32_t)mode,&file);
     if(error)return error;
     Stream *stream=create(context,status,FILE_STREAM);
     if(!stream){gizlang_services_close(context->world_services,file);return 0;}
-    stream->resource=file;stream->offset=-1;return handle_of(stream);
+    stream->resource=file;stream->offset=-1;if(fd==1)stream->is_stdout=1;return handle_of(stream);
 }
 int64_t gizlang_system_duplicate(int32_t *status,Gizlang_Context *context,int64_t handle,int64_t mode){
     Stream *source=find(status,handle,1u<<FILE_STREAM|1u<<TCP_STREAM|1u<<PIPE_STREAM);
@@ -932,15 +935,25 @@ int64_t gizlang_system_file_lock(int32_t *status, Gizlang_Context *context, int6
 }
 /* File.lockWait: waits for the file's lock on a worker thread (flock without LOCK_NB), so the task parks and its
  * thread runs others; 1 once this process holds it, or a negative code. */
-static int32_t lock_wait(void *state) { return flock(*(int *)state, LOCK_EX) == 0 ? 1 : -errno; }
+static int32_t lock_wait(void *state) {
+    int fd = *(int *)state;
+    int r;
+    do { r = flock(fd, LOCK_EX); } while (r < 0 && errno == EINTR);
+    return r == 0 ? 1 : -errno;
+}
 int64_t gizlang_system_file_lock_wait(int32_t *status, Gizlang_Context *context, int64_t handle) {
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file) return 0;
+    if (file->closing) return UV_EBADF;
     int fd = -1;
     int32_t error = gizlang_services_file_descriptor(context->world_services, file->resource, 0, &fd);
     if (error) return error;
+    /* Keep the descriptor alive across the blocking pool call so concurrent close() waits instead of closing a live fd. */
+    file->positional++;
     int64_t result = gizlang_native_work(status, context, lock_wait, &fd);
     if (!*status && result == GIZLANG_SERVICES_UNBOUND) result = lock_wait(&fd);
+    file->positional--;
+    if (!file->positional && file->closer) gizlang_task_wake(file->closer);
     return *status ? 0 : result;
 }
 int64_t gizlang_system_timeout(int32_t *status, Gizlang_Context *context, int64_t handle, int64_t milliseconds) {
@@ -990,8 +1003,13 @@ void gizlang_system_entries_read(int32_t *status, Gizlang_Context *context, int6
     out->address = 0; out->length = 0;
     Stream *parent = find(status, directory, 1u << ENTRIES);
     if (!parent) return;
+    /* POSIX readdir() on a shared DIR* is not thread-safe: reject concurrent reads on the same ENTRIES cursor. */
+    if (parent->controlling || parent->closing) { parent->error = UV_EBUSY; return; }
+    parent->controlling = 1;
     char *names = NULL; size_t size = 0;
     int32_t error = limit<1||limit>GIZLANG_FS_ENTRIES_MAX?UV_EINVAL:gizlang_services_fs_entries_read(context->world_services,parent->resource,(uint32_t)limit,&names,&size);
+    parent->controlling = 0;
+    if (parent->closer) gizlang_task_wake(parent->closer);
     parent->error = error;
     if (!error) owned(context, status, names, (int64_t)size, out);
     free(names);
@@ -1049,9 +1067,13 @@ static int32_t ahead_resume(Stream *stream) {
 static int32_t ahead_on(Stream *stream, Gizlang_WorldServices *world) {
     if (stream->reading_ahead) return 0;
     if (stream->kind != TCP_STREAM || !stream->tcp) return UV_EINVAL;
-    stream->world = world; stream->reading_ahead = 1;
-    int32_t error = ahead_resume(stream);
-    return error == UV_EOF ? 0 : error;
+    stream->world = world;
+    int32_t error = gizlang_services_tcp_stream(stream->world, stream->tcp, ahead_give, ahead_take, stream);
+    if (error && error != UV_EOF) return error;
+    stream->reading_ahead = 1;
+    stream->ahead_paused = 0;
+    if (error == UV_EOF) stream->ended = 1;
+    return 0;
 }
 /* Bytes ahead, waiting for some: the count, 0 at the end, or a negative code. */
 static int64_t ahead_wait(int32_t *status, Gizlang_Context *context, Stream *stream) {
@@ -1077,7 +1099,10 @@ static void ahead_consume(Stream *stream, size_t count) {
     stream->ahead_start += count;
     stream->given_back = stream->given_back > count ? stream->given_back - count : 0;
     if (stream->ahead_start == stream->ahead_end) { ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = stream->ahead_start = stream->ahead_end = 0; }
-    if (stream->ahead_paused) ahead_resume(stream);
+    if (stream->ahead_paused
+        && (!stream->ahead || (stream->ahead_size - stream->ahead_end >= AHEAD_ROOM)
+            || (stream->ahead_start >= stream->ahead_size / 2) || (stream->ahead_size < AHEAD_MOST)))
+        ahead_resume(stream);
 }
 /* Up to `size` bytes of the file or connection itself into `into`: the
  * count, 0 at the end, or a negative code. */
@@ -1335,7 +1360,7 @@ int64_t gizlang_system_write(int32_t *status, Gizlang_Context *context, int64_t 
     if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer))return UV_EBUSY;
     if(stream->access&&!(stream->access&2))return UV_EBADF;
     /* print buffers in stdio: a write to a duplicated stdout must not overtake the lines printed before it. */
-    fflush(stdout);
+    if (stream->is_stdout) fflush(stdout);
     const void *data = (const void *)(uintptr_t)address;
     return stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
                          : transmit(status, context, stream, data, length);
@@ -1646,6 +1671,14 @@ static int32_t channel_arm(Stream *stream) {
     if (now) gizlang_io_signal(stream->notice);
     return 0;
 }
+static void join_set(Ready *ready, Stream *stream) {
+    stream->set = ready;
+    stream->member_prev = NULL;
+    stream->member_next = ready->member_head;
+    if (ready->member_head) ready->member_head->member_prev = stream;
+    ready->member_head = stream;
+    ready->members++;
+}
 static void leave_set(Stream *stream) {
     Ready *ready = stream->set;
     if (!ready) return;
@@ -1655,6 +1688,10 @@ static void leave_set(Stream *stream) {
         if (*at) { *at = stream->next_ready; if (ready->tail == stream) ready->tail = previous; }
         stream->queued = 0;
     }
+    if (stream->member_prev) stream->member_prev->member_next = stream->member_next;
+    else if (ready->member_head == stream) ready->member_head = stream->member_next;
+    if (stream->member_next) stream->member_next->member_prev = stream->member_prev;
+    stream->member_prev = stream->member_next = NULL;
     stream->set = NULL; stream->armed = 0; ready->members--;
     if (ready->paused) { ready->paused = 0; ready_accept_next(ready); }
 }
@@ -1669,7 +1706,7 @@ static void ready_accepted(void *user, Gizlang_IOResult result) {
     int32_t status = 0; Stream *stream = create(NULL, &status, TCP_STREAM);
     if (!stream) gizlang_services_tcp_close(ready->world, tcp, dropped, NULL);
     else {
-        stream->tcp = tcp; stream->set = ready; stream->armed = 1; stream->active = gizlang_clock_ms(); ready->members++;
+        stream->tcp = tcp; join_set(ready, stream); stream->armed = 1; stream->active = gizlang_clock_ms();
         if (ahead_on(stream, ready->world)) stream->ended = UV_EIO;
         ready_push(stream);
     }
@@ -1687,9 +1724,8 @@ static void ready_tick(void *user, Gizlang_IOResult result) {
     if (ready->closer) { gizlang_task_wake(ready->closer); return; }
     if (result.status) return;
     int64_t limit = gizlang_clock_ms() - ready->idle;
-    for (uint32_t i = 0; i < stream_count; i++) {
-        Stream *stream = streams[i];
-        if (stream->set == ready && stream->kind != CHANNEL && stream->armed && !stream->queued && !stream->ended && stream->active < limit) { stream->ended = UV_ETIMEDOUT; ready_push(stream); }
+    for (Stream *stream = ready->member_head; stream; stream = stream->member_next) {
+        if (stream->kind != CHANNEL && stream->armed && !stream->queued && !stream->ended && stream->active < limit) { stream->ended = UV_ETIMEDOUT; ready_push(stream); }
     }
     if (gizlang_services_timer(ready->world, 1000, ready_tick, ready, &ready->timer)) ready->timer = NULL;
 }
@@ -1699,9 +1735,8 @@ static void ready_close(Gizlang_Context *context, Ready *ready) {
     if (ready->timer) { gizlang_io_cancel(ready->timer); while (ready->timer) gizlang_task_settle(context); }
     ready->closer = NULL; ready->listener = NULL; ready->failed = UV_ECANCELED;
     /* Connections waiting in the set close; one a task holds stays its own. */
-    for (uint32_t i = 0; i < stream_count; i++) {
-        Stream *stream = streams[i];
-        if (stream->set != ready) continue;
+    while (ready->member_head) {
+        Stream *stream = ready->member_head;
         if (stream->defer.task) leave_set(stream); else close_stream(context, stream);
     }
     ready_wake_all(ready); free(ready->waiters); ready->waiters = NULL;
@@ -1733,7 +1768,7 @@ int64_t gizlang_system_ready_channel(int32_t *status, Gizlang_Context *context, 
     if (!self) return 0;
     Stream *stream = create(NULL, status, CHANNEL);
     if (!stream) return 0;
-    stream->channel = channel; stream->set = self->group; self->group->members++;
+    stream->channel = channel; join_set(self->group, stream);
     return handle_of(stream);
 }
 /* Report the connection once when it is ready; the set holds it meanwhile.
@@ -1743,11 +1778,19 @@ int64_t gizlang_system_ready_watch(int32_t *status, Gizlang_Context *context, in
     if (!stream) return 0;
     Ready *ready = self->group;
     if (stream->set && stream->set != ready) return UV_EBUSY;
-    if (stream->kind == CHANNEL) { gizlang_task_undefer(&stream->defer); stream->armed = 1; return channel_arm(stream); }
+    if (stream->kind == CHANNEL) {
+        const int added = !stream->set;
+        if (added) join_set(ready, stream);
+        int32_t error = channel_arm(stream);
+        if (error) { if (added) leave_set(stream); return error; }
+        gizlang_task_undefer(&stream->defer);
+        stream->armed = 1;
+        return 0;
+    }
     int32_t error = ahead_on(stream, context->world_services);
     if (error) return error;
     gizlang_task_undefer(&stream->defer);
-    if (!stream->set) { stream->set = ready; ready->members++; }
+    if (!stream->set) join_set(ready, stream);
     stream->armed = 1; stream->active = gizlang_clock_ms();
     ready_push(stream);
     return 0;
@@ -2264,7 +2307,6 @@ int64_t gizlang_system_sender_port(int32_t *status, Gizlang_Context *context, in
  * neither kind (Gizlang's own, such as GIZLANG_FS_DENIED) passes unchanged. */
 #if defined(__linux__)
 int64_t gizlang_error_portable(int32_t *status, Gizlang_Context *context, int64_t code) { (void)status; (void)context; return code; }
-static int64_t native_error(int64_t code) { return code; }
 #else
 enum {
     LINUX_E2BIG = -7, LINUX_EACCES = -13, LINUX_EADDRINUSE = -98, LINUX_EADDRNOTAVAIL = -99, LINUX_EAFNOSUPPORT = -97,
@@ -2310,14 +2352,6 @@ int64_t gizlang_error_portable(int32_t *status, Gizlang_Context *context, int64_
 #endif
     return code;
 }
-static int64_t native_error(int64_t code) {
-    switch (code) {
-#define XX(name, _) case LINUX_##name: return UV_##name;
-        UV_ERRNO_MAP(XX)
-#undef XX
-    }
-    return code;
-}
 #endif
 /* The text a stream layer gives its code (the last layer installed), or "" when none does. The other texts are the Gizlang
  * table of IoError.message (sdk/core/system.giz), the same on giz and on Node. */
@@ -2343,6 +2377,7 @@ int64_t gizlang_system_standard(int32_t *status,Gizlang_Context *context,int64_t
         stream->offset=-1; /* Standard files share the descriptor cursor. */
     }else error=gizlang_services_standard(context->world_services,(int)fd,&stream->tcp);
     if(error){close_stream(context,stream);return error;}
+    if(fd==1)stream->is_stdout=1;
     return handle_of(stream);
 }
 static void child_exited(void *user,Gizlang_IOResult result) {
@@ -2354,7 +2389,7 @@ static void child_exited(void *user,Gizlang_IOResult result) {
 static void child_close(Gizlang_Context *context,Stream *stream) {
     Child *child=stream->child;if(!child)return;
     if(!child->exited&&child->process){
-        if(child->pid>0)gizlang_io_process_kill(child->process,SIGKILL);
+        if(!child->detached&&child->pid>0)gizlang_io_process_kill(child->process,SIGKILL);
         ChildWait wait={gizlang_task_current(context),child->child_waiters};child->child_waiters=&wait;
         while(!child->exited)gizlang_task_settle(context);
         ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
@@ -2520,6 +2555,7 @@ int64_t gizlang_system_spawn(int32_t *status,Gizlang_Context *context,int64_t sy
     Stream *handle=create(context,status,CHILD);if(!handle){result=0;goto done;}
     Child *child=calloc(1,sizeof(*child));
     if(!child){close_stream(context,handle);goto done;}
+    child->detached=detached;
     handle->child=child;
     if(cgroup_made){child->cgroup=strdup(cgroup_entry+15);if(!child->cgroup){close_stream(context,handle);goto done;}cgroup_made=0;}
     /* Allocate language handles before spawn so a successful child is always owned. */
@@ -2935,7 +2971,7 @@ int64_t gizlang_system_exit(int32_t *status,Gizlang_Context *context,int64_t sys
      * exit skips those ends, and a failing suite's servers outlived it. */
     for(uint32_t i=0;i<stream_count;i++){
         Child *child=streams[i]->kind==CHILD?streams[i]->child:NULL;
-        if(child&&!child->exited&&child->process&&child->pid>0)gizlang_io_process_kill(child->process,SIGKILL);
+        if(child&&!child->detached&&!child->exited&&child->process&&child->pid>0)gizlang_io_process_kill(child->process,SIGKILL);
     }
     exit((int)code);
 }
