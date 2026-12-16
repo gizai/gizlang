@@ -34,10 +34,12 @@
 #include <pthread.h>
 #ifdef _WIN32
 #include "win32.h"
+#include <direct.h>
 #else
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1233,6 +1235,142 @@ int gizlang_live_can_jit(void) {
     return 1;
 #endif
 }
+static uint32_t read_u32_le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t read_u64_le(const unsigned char *p) {
+    return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
+}
+static void bundle_mkdir_p(const char *dir) {
+    char tmp[EXECUTABLE_BYTES + 128];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, dir, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+#ifdef _WIN32
+            _mkdir(tmp);
+#else
+            mkdir(tmp, 0755);
+#endif
+            tmp[i] = saved;
+        }
+    }
+#ifdef _WIN32
+    _mkdir(tmp);
+#else
+    mkdir(tmp, 0755);
+#endif
+}
+static int bundle_valid_name(const char *name, uint32_t len) {
+    if (len == 0 || len > 240) return 0;
+    for (uint32_t i = 0; i < len; i++) {
+        char c = name[i];
+        if (c == '/' || c == '\\' || c == '\0') return 0;
+        if (c == '.' && i + 1 < len && name[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+/* A self-contained --single-binary executable embeds its generation .so and required unit .so files
+ * after the host executable with a 32-byte GIZBNDL1 footer. Extracted once per hash into the user cache. */
+static int gizlang_live_bundle(const char *exe_path, char *generation, size_t room) {
+    FILE *f = fopen(exe_path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long total = ftell(f);
+    if (total < 32) { fclose(f); return 0; }
+    if (fseek(f, total - 32, SEEK_SET) != 0) { fclose(f); return 0; }
+    unsigned char footer[32];
+    if (fread(footer, 1, 32, f) != 32 || memcmp(footer + 24, "GIZBNDL1", 8) != 0) { fclose(f); return 0; }
+    uint64_t offset = read_u64_le(footer);
+    uint64_t count = read_u64_le(footer + 8);
+    uint64_t hash = read_u64_le(footer + 16);
+    if (count == 0 || count > 256 || offset >= (uint64_t)(total - 32)) { fclose(f); return 0; }
+    char base[EXECUTABLE_BYTES];
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    const char *local = getenv("LOCALAPPDATA");
+    if (local && local[0]) snprintf(base, sizeof base, "%s/gizlang/bundle", local);
+    else snprintf(base, sizeof base, "./.giz-bundle");
+#else
+    if (xdg && xdg[0]) snprintf(base, sizeof base, "%s/gizlang/bundle", xdg);
+    else if (home && home[0]) snprintf(base, sizeof base, "%s/.cache/gizlang/bundle", home);
+    else snprintf(base, sizeof base, "/tmp/gizlang-bundle");
+#endif
+    char dir[EXECUTABLE_BYTES + 64];
+    snprintf(dir, sizeof dir, "%s/%016llx", base, (unsigned long long)hash);
+    char ready[EXECUTABLE_BYTES + 80];
+    snprintf(ready, sizeof ready, "%s/.ready", dir);
+    char main_name[256];
+    main_name[0] = '\0';
+    FILE *rf = fopen(ready, "rb");
+    if (rf) {
+        if (fgets(main_name, sizeof main_name, rf)) main_name[strcspn(main_name, "\r\n")] = '\0';
+        fclose(rf);
+    }
+    if (!main_name[0]) {
+        bundle_mkdir_p(base);
+        char stage[EXECUTABLE_BYTES + 96];
+#ifdef _WIN32
+        snprintf(stage, sizeof stage, "%s.tmp.%lu", dir, (unsigned long)GetCurrentProcessId());
+#else
+        snprintf(stage, sizeof stage, "%s.tmp.%ld", dir, (long)getpid());
+#endif
+        bundle_mkdir_p(stage);
+        if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return 0; }
+        unsigned char buf[65536];
+        for (uint64_t i = 0; i < count; i++) {
+            unsigned char hdr[12];
+            if (fread(hdr, 1, 12, f) != 12) { fclose(f); return 0; }
+            uint32_t nlen = read_u32_le(hdr);
+            uint64_t dlen = read_u64_le(hdr + 4);
+            char name[256];
+            if (nlen >= sizeof name || fread(name, 1, nlen, f) != nlen) { fclose(f); return 0; }
+            name[nlen] = '\0';
+            if (!bundle_valid_name(name, nlen)) { fclose(f); return 0; }
+            if (i == 0) memcpy(main_name, name, nlen + 1);
+            char out_path[EXECUTABLE_BYTES + 360];
+            snprintf(out_path, sizeof out_path, "%s/%s", stage, name);
+            FILE *out = fopen(out_path, "wb");
+            if (!out) { fclose(f); return 0; }
+            uint64_t left = dlen;
+            while (left > 0) {
+                size_t chunk = left > sizeof buf ? sizeof buf : (size_t)left;
+                if (fread(buf, 1, chunk, f) != chunk || fwrite(buf, 1, chunk, out) != chunk) {
+                    fclose(out); fclose(f); return 0;
+                }
+                left -= chunk;
+            }
+            fclose(out);
+#ifndef _WIN32
+            chmod(out_path, 0755);
+#endif
+        }
+        char stage_ready[EXECUTABLE_BYTES + 112];
+        snprintf(stage_ready, sizeof stage_ready, "%s/.ready", stage);
+        FILE *sr = fopen(stage_ready, "wb");
+        if (sr) { fprintf(sr, "%s\n", main_name); fclose(sr); }
+        if (rename(stage, dir) != 0) {
+            /* Another process may have extracted the same immutable hash concurrently. */
+            FILE *check = fopen(ready, "rb");
+            if (!check) { fclose(f); return 0; }
+            fclose(check);
+        }
+    }
+    fclose(f);
+    if (!main_name[0]) return 0;
+    int wrote = snprintf(generation, room, "%s/%s", dir, main_name);
+    if (wrote <= 0 || (size_t)wrote >= room) return 0;
+#ifdef _WIN32
+    _putenv_s("GIZLANG_LIVE_JIT", "0");
+#else
+    setenv("GIZLANG_LIVE_JIT", "0", 1);
+#endif
+    return 1;
+}
 /* A program made of a live generation (tools/cli/build.giz hostedProgram): a link of the live host beside EXE.program,
  * which names its generation, then the JIT's LLVM library or an empty line for native. 1 when this process is one: the
  * generation is in GENERATION and the engine in GIZLANG_LIVE_JIT and GIZLANG_JIT_LIBRARY; 0 when it is the host. A
@@ -1241,7 +1379,11 @@ int gizlang_live_program(char *generation,size_t room) {
     char path[EXECUTABLE_BYTES+16];size_t n=gizlang_executable_path(path,EXECUTABLE_BYTES);
     if(!n||room<2)return 0;
     memcpy(path+n,".program",9);
-    FILE *file=fopen(path,"r");if(!file)return 0;
+    FILE *file=fopen(path,"r");
+    if(!file){
+        path[n]='\0';
+        return gizlang_live_bundle(path,generation,room);
+    }
     char library[EXECUTABLE_BYTES];library[0]='\0';
     int found=fgets(generation,(int)room,file)!=NULL;
     if(found&&!fgets(library,sizeof library,file))library[0]='\0';

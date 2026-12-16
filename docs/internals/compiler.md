@@ -984,7 +984,7 @@ byte-identical IR, and a partial generation emits the same units as a full gener
   seed, because the fixed point makes one compiler from one source.
   A changed compiler source gives a new KEY, so a stored compiler is never used for other sources.
 - A full checkout uses the SDK objects named by `compiler/sdk.pin`. A shallow checkout or source archive uses the current SDK closure and includes it in the compiler cache key.
-  See [Verify the compiler bootstrap](../../bootstrap/README.md) for the stages and checks.
+  See [Verify the compiler bootstrap](https://github.com/gizai/gizlang/blob/main/bootstrap/README.md) for the stages and checks.
 - It keeps toolchain programs in `$GIZLANG_CACHE/tools/NAME-KEY`. The key is the compiler key,
   the SDK modules that the program imports and the program sources. The program's IR is kept beside it in the build
   folder by its own key, without the runtime: an edit of the runtime or the C library links the program again but

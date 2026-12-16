@@ -37,6 +37,9 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LTO` | Link-time optimization mode for size builds (`thin` enables -flto=thin). | build |
 | `GIZLANG_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys appended to the pinned official root keys when verifying @giz/* packages and signed profiles. | packages |
 | `GIZLANG_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
+| `GIZ_NO_SEED` | 1 skips automatic execution of project `seed.giz` during `giz live` and `giz verify`. | live, verify |
+| `GIZ_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://gizstack.com/v1/check`). | check |
+| `GIZLANG_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
 | `GIZLANG_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/gizlang/cache on Windows and $XDG_CACHE_HOME/gizlang or ~/.cache/gizlang elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `GIZLANG_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `GIZLANG_TEXT_CACHE_GB` | Independent size in GiB for the compiler text artifact cache; unset, it is 16. Least recently used files are removed to 80 percent of this cap. | build, check, run, test, live |
@@ -90,6 +93,12 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZLANG_KV_SPILL_GB` | Maximum host RAM / disk spill budget in GiB for KV cache entries. | serve |
+| `GIZLANG_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
+| `GIZLANG_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
+| `GIZ_DESKTOP_ADAPTER` | Desktop automation adapter selector for remote computer sessions. | remote, program |
+| `GIZ_BROWSE_CHROME` | Path to an external Chromium/Chrome binary for workspace browser automation. | desk, program |
+| `GIZ_DOCUMENT_OCR` | Optional OCR engine command or path used for extracting text from scanned documents. | desk, program |
 | `GIZ_RELAY_URL` | Relay server URL for `giz remote` outbound tunnel sessions. | remote, program |
 | `GIZ_RELAY_NODE` | Node identifier advertised by `giz remote` when connecting to a relay (default: host name). | remote, program |
 | `GIZ_RELAY_TOKEN` | Bearer token authenticating a `giz remote` node to its relay server. | remote, program |
@@ -150,6 +159,8 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `GIZ_TELEGRAM_BOT_TOKEN` | Optional Telegram bot token for forwarding workspace approval notifications. | desk, program |
+| `GIZ_TELEGRAM_CHAT_ID` | Optional Telegram chat ID receiving workspace approval prompts. | desk, program |
 | `GIZ_ASSETS_API` | Base URL of the unified asset database API (default: `https://gizstack.com/api/assets`). | assets, program |
 | `GIZ_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.gizstack.com/files/). | assets, program |
 | `GIZSTACK_TOKEN` | A GizStack token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
@@ -169,6 +180,10 @@ fails when the code reads a variable that the table does not have.
 | `GIZ_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
 | `GIZ_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `GIZ_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
+| `GIZ_LICENSE_PATH` | Path to a local signed license file overriding the default license discovery path. | program |
+| `GIZ_TRIAL_HOURS` | Trial duration in hours for offline evaluation licenses. | program |
+| `GIZ_LICENSE_PUBKEY` | Override Ed25519 public key (hex) used to verify offline license signatures in tests. | program |
+| `GIZ_LICENSE_TODAY` | Override reference date (YYYY-MM-DD) for deterministic license validity tests. | program |
 | `GIZLANG_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `giz publish` to sign packages. | publish |
 | `GIZLANG_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `GIZLANG_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://gizstack.com/packages. | get, publish |
