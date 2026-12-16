@@ -58,6 +58,8 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_TRUSTED_KEYS` | Comma-separated hex Ed25519 public keys whose signatures a shared cache file must carry. Unset: no shared file is used. | build, check, run, test, live |
 | `GIZLANG_WINDOWS_RUNTIME` | For a Windows build: the x86_64-pc-windows-gnu folder of the payload (tools/native/payload.giz build) with the runtime and libraries. Both Windows variables are needed, or the build fails with exit 2. | build |
 | `GIZLANG_WINDOWS_TOOLS` | For a Windows build: the work folder of tools/native/payload.giz that holds llvm-mingw. Both Windows variables are needed, or the build fails with exit 2. | build |
+| `GIZLANG_WINDOWS_SUBSYSTEM` | Windows executable subsystem (`windows` links with `-Wl,--subsystem,windows` for console-free GUI applications; unset uses `console`). | build |
+| `GIZLANG_WINDOWS_RESOURCE` | Path to a compiled Windows COFF resource object (`.res`) to link into the executable (icons and version metadata). | build |
 
 ## Tests
 
