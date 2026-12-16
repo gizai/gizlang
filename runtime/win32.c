@@ -471,7 +471,8 @@ struct dirent *readdir(DIR *folder) {
     if (n <= 0) folder->entry.d_name[0] = 0;
     /* Linux's DT_LNK, DT_DIR and DT_REG. */
     const DWORD attributes = folder->data.dwFileAttributes;
-    folder->entry.d_type = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && folder->data.dwReserved0 == IO_REPARSE_TAG_SYMLINK ? 10
+    const DWORD tag = folder->data.dwReserved0;
+    folder->entry.d_type = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT) ? 10
                          : (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;
     if (!FindNextFileW(folder->find, &folder->data)) {
         DWORD error = GetLastError();
@@ -693,6 +694,15 @@ int munmap(void *address, size_t length) {
             lazy[i].low = high;
         } else if (low < lazy[i].high && high >= lazy[i].high) {
             lazy[i].high = low;
+        } else if (low > lazy[i].low && high < lazy[i].high) {
+            uintptr_t tail_high = lazy[i].high;
+            lazy[i].high = low;
+            LONG slot = -1;
+            for (LONG j = 0; j < lazy_count; j++) {
+                if (lazy[j].low == lazy[j].high) { slot = j; break; }
+            }
+            if (slot < 0 && lazy_count < LAZY_RANGES) slot = lazy_count++;
+            if (slot >= 0) { lazy[slot].low = high; lazy[slot].high = tail_high; }
         }
     }
     while (lazy_count > 0 && lazy[lazy_count - 1].low == lazy[lazy_count - 1].high) lazy_count--;

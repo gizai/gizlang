@@ -14,6 +14,14 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include "win32.h"
+static SRWLOCK inputs_lock = SRWLOCK_INIT;
+static void inputs_acquire(void) { AcquireSRWLockExclusive(&inputs_lock); }
+static void inputs_release(void) { ReleaseSRWLockExclusive(&inputs_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t inputs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void inputs_acquire(void) { pthread_mutex_lock(&inputs_lock); }
+static void inputs_release(void) { pthread_mutex_unlock(&inputs_lock); }
 #endif
 
 int32_t gizlang_replay_mode;
@@ -172,9 +180,9 @@ int64_t gizlang_replay_clock(Gizlang_Context *context,int64_t now) {
 }
 
 static int inputs_fd=-1;
-static const char *inputs_path;
-/* What cannot be noted must not certify: the file emptied loses its first line `s`. */
-static void inputs_lost(void) {
+static char *inputs_path;
+/* What cannot be noted must not certify: the file emptied loses its first line `s`. Caller holds inputs_lock. */
+static void inputs_lost_locked(void) {
     if(inputs_fd>=0){if(ftruncate(inputs_fd,0)){}close(inputs_fd);inputs_fd=-1;}
     else if(inputs_path&&truncate(inputs_path,0)){}
 }
@@ -182,26 +190,32 @@ static void inputs_lost(void) {
 __attribute__((constructor)) static void inputs_start(void) {
     const char *path=getenv("GIZLANG_INPUTS");
     if(!path||!*path)return;
-    inputs_path=path;
-    inputs_fd=open(path,O_WRONLY|O_APPEND|O_CLOEXEC);
-    if(inputs_fd<0){inputs_lost();return;}
+    inputs_path=strdup(path);
+    if(!inputs_path)return;
+    inputs_fd=open(inputs_path,O_WRONLY|O_APPEND|O_CLOEXEC);
+    if(inputs_fd<0){inputs_acquire();inputs_lost_locked();inputs_release();return;}
     char exe[4096];size_t n=gizlang_executable_path(exe,sizeof exe);
-    if(!n){inputs_lost();return;}
+    if(!n){inputs_acquire();inputs_lost_locked();inputs_release();return;}
     gizlang_inputs_note('g',-1,exe,n);
 }
 /* One write of the whole line, so lines of two threads or processes do not mix (O_APPEND). */
 /* Whether this process noted a clock or a random number since its last test began: one note a test is enough. */
 static int unseen_noted;
 void gizlang_inputs_unseen(const char *what) {
-    if(inputs_fd<0||unseen_noted)return;
-    unseen_noted=1;gizlang_inputs_note('n',-1,what,strlen(what));
+    inputs_acquire();
+    if(inputs_fd<0||unseen_noted){inputs_release();return;}
+    unseen_noted=1;
+    inputs_release();
+    gizlang_inputs_note('n',-1,what,strlen(what));
 }
 void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
-    if(inputs_fd<0||!gizlang_span_ok((uintptr_t)path,(int64_t)length))return;
+    if(!gizlang_span_ok((uintptr_t)path,(int64_t)length))return;
+    inputs_acquire();
+    if(inputs_fd<0){inputs_release();return;}
     if(kind=='t')unseen_noted=0;
     char line[2*4096+128];
     int head=snprintf(line,64,"%c %ld ",kind,(long)getpid());
-    if(head<0)return;
+    if(head<0){inputs_release();return;}
     size_t at=(size_t)head>=64?63:(size_t)head;
     if(length>4096)length=4096;
     if(strchr("rliwu",kind)&&!(length&&path[0]=='/')){
@@ -219,21 +233,25 @@ void gizlang_inputs_note(char kind,int dir,const char *path,size_t length) {
     line[at++]='\n';
     ssize_t wrote;
     do{wrote=write(inputs_fd,line,at);}while(wrote<0&&errno==EINTR);
-    if(wrote!=(ssize_t)at)inputs_lost();
+    if(wrote!=(ssize_t)at)inputs_lost_locked();
+    inputs_release();
 }
 static void inputs_resolved(const char *path) {
     char real[4096];
     if(realpath(path,real))gizlang_inputs_note('p',-1,real,strlen(real));else gizlang_inputs_note('x',-1,path,strlen(path));
 }
 void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env) {
-    if(inputs_fd<0)return;
-    if(!program||!*program){gizlang_inputs_note('x',-1,"spawn",5);return;}
-    /* A child without the variable notes nothing: what it reads is unknown. */
+    inputs_acquire();
+    int active=inputs_fd>=0&&inputs_path!=NULL;
     int carried=!env;
-    if(env){size_t own=strlen(inputs_path);for(char *const *e=env;*e;e++){
+    if(active&&env){size_t own=strlen(inputs_path);for(char *const *e=env;*e;e++){
         /* The same log, or one beside it (LOG.NAME): its starter joins it to this one (tools/cli/test.giz joinLog). */
         if(!strncmp(*e,"GIZLANG_INPUTS=",15))carried=!strncmp(*e+15,inputs_path,own)&&((*e)[15+own]==0||(*e)[15+own]=='.');
     }}
+    inputs_release();
+    if(!active)return;
+    if(!program||!*program){gizlang_inputs_note('x',-1,"spawn",5);return;}
+    /* A child without the variable notes nothing: what it reads is unknown. */
     if(!carried){gizlang_inputs_note('x',-1,program,strlen(program));return;}
     /* execvp's search (gizlang_program_path); a file found after a relative entry, which depends on the folder the
      * child starts in, is unknown. A program written with a slash is noted as written, executable or not. */
@@ -242,16 +260,31 @@ void gizlang_inputs_spawn(const char *program,const char *cwd,char *const *env) 
     if(found>0||strchr(program,'/'))inputs_resolved(path);else gizlang_inputs_note('x',-1,program,strlen(program));
 }
 void gizlang_replay_confined(void) {
-    if(inputs_fd>=0){close(inputs_fd);inputs_fd=-1;}inputs_path=NULL;
+    inputs_acquire();
+    if(inputs_fd>=0){close(inputs_fd);inputs_fd=-1;}
+    free(inputs_path);inputs_path=NULL;
+    inputs_release();
     if(gizlang_replay_mode==GIZLANG_REPLAY_REPLAY)diverged("an isolated process cannot read its log");
     if(log_fd>=0){gizlang_replay_mode=GIZLANG_REPLAY_OFF;close(log_fd);log_fd=-1;}
 }
 const char *gizlang_inputs_getenv(const char *name) {
     const char *value=getenv(name);
-    if(inputs_fd>=0){char seen[512];int n=snprintf(seen,sizeof seen,value?"%s=%.400s":"%s",name,value?value:"");if(n>(int)sizeof seen-1)n=(int)sizeof seen-1;gizlang_inputs_note('e',-1,seen,(size_t)n);}
+    inputs_acquire();
+    int active=inputs_fd>=0;
+    inputs_release();
+    if(active){
+        char seen[512];
+        int n=snprintf(seen,sizeof seen,value?"%s=%.400s":"%s",name,value?value:"");
+        if(n<=0)return value;
+        if(n>(int)sizeof seen-1)n=(int)sizeof seen-1;
+        gizlang_inputs_note('e',-1,seen,(size_t)n);
+    }
     return value;
 }
 void gizlang_inputs_library(const char *path) {
-    if(inputs_fd<0)return;
+    inputs_acquire();
+    int active=inputs_fd>=0;
+    inputs_release();
+    if(!active)return;
     if(path&&path[0]=='/')gizlang_inputs_note('r',-1,path,strlen(path));else gizlang_inputs_note('x',-1,path?path:"library",path?strlen(path):7);
 }

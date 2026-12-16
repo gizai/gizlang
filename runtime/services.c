@@ -167,15 +167,17 @@ int32_t gizlang_services_signal_open(Gizlang_WorldServices *world,int standing,G
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return GIZLANG_SERVICES_ARGUMENT;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
+    world->pending++;
     error=gizlang_io_signal_open(world->services->io,world->epoch,standing,completed,state,output);
-    if(error)gizlang_block_free(state,sizeof(*state));else world->pending++;return error;
+    if(error){world->pending--;gizlang_block_free(state,sizeof(*state));}return error;
 }
 int32_t gizlang_services_timer(Gizlang_WorldServices *world,uint64_t delay,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return GIZLANG_SERVICES_ARGUMENT;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
+    world->pending++;
     error=gizlang_io_timer(world->services->io,delay,world->epoch,completed,state,output);
-    if(error)gizlang_block_free(state,sizeof(*state));else world->pending++;return error;
+    if(error){world->pending--;gizlang_block_free(state,sizeof(*state));}return error;
 }
 int32_t gizlang_services_fs_grant(Gizlang_WorldServices *world,int32_t fd,uint32_t permissions,Gizlang_FSCap *output){
     if(output)*output=0;int32_t error=world_owner(world);if(error)return error;
@@ -278,17 +280,19 @@ int32_t gizlang_services_fs_control(Gizlang_WorldServices *world,Gizlang_Resourc
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return GIZLANG_SERVICES_ARGUMENT;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
+    world->pending++;
     error=gizlang_fs_control(world->services->resources,world->services->io,resource,world->epoch,directory,kind,length,completed,state,output);
-    if(error)gizlang_block_free(state,sizeof(*state));else world->pending++;return error;
+    if(error){world->pending--;gizlang_block_free(state,sizeof(*state));}return error;
 }
 static int32_t file_submit(Gizlang_WorldServices *world,Gizlang_File file,Gizlang_Buffer *buffer,
                           uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output,uint32_t write){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return GIZLANG_SERVICES_ARGUMENT;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
+    world->pending++;
     if(write)error=gizlang_fs_write(world->services->resources,world->services->io,file,world->epoch,buffer,start,size,offset,completed,state,output);
     else error=gizlang_fs_read(world->services->resources,world->services->io,file,world->epoch,buffer,start,size,offset,completed,state,output);
-    if(error)gizlang_block_free(state,sizeof(*state));else world->pending++;return error;
+    if(error){world->pending--;gizlang_block_free(state,sizeof(*state));}return error;
 }
 int32_t gizlang_services_fs_read(Gizlang_WorldServices *world,Gizlang_File file,Gizlang_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,Gizlang_IOCallback callback,void *user,Gizlang_IOOp **output){
     return file_submit(world,file,buffer,start,size,offset,callback,user,output,0);
@@ -440,7 +444,9 @@ int32_t gizlang_services_spawn(Gizlang_WorldServices *world,const char *program,
                               const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
                               const Gizlang_ProcessGrant *handed,int handed_count,int detached,
                               Gizlang_IOCallback callback,void *user,Gizlang_ChildProcess **out,int64_t *pid){
+    if(out)*out=NULL;
     int error=world_owner(world);if(error)return error;
+    if(!callback||!out)return GIZLANG_SERVICES_ARGUMENT;
     Completion *state=completion(world,callback,user);if(!state)return GIZLANG_SERVICES_MEMORY;
     world->pending++;
     error=gizlang_io_spawn(world->services->io,world->epoch,program,args,cwd,env,modes,pipes,handed,handed_count,detached,completed,state,out,pid);

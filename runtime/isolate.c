@@ -195,12 +195,18 @@ static int separate(void) {
         while (waitpid(init, &state, 0) < 0) if (errno != EINTR) _exit(70);
         _exit(status_of(state));
     }
-    /* Linux only (PID namespaces): the kernel parent-death signal ends init and the program with their parent. The
-     * portable lifeline pipe of process.c would add a poll thread to init for the same guarantee. */
+    /* Linux only (PID namespaces): the kernel parent-death signal ends init and the program with their parent.
+     * Note: init is PID 1 in the new PID namespace so its getppid() is always 0; program is in init's namespace
+     * so checking getppid() != init_pid closes the fork-to-prctl race for program. */
     prctl(PR_SET_PDEATHSIG, SIGKILL);
+    pid_t init_pid = getpid();
     pid_t program = fork();
     if (program < 0) _exit(71);
-    if (program == 0) { prctl(PR_SET_PDEATHSIG, SIGKILL); return 0; }
+    if (program == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != init_pid) _exit(0);
+        return 0;
+    }
     relay_to(program);
     for (;;) {
         int state; pid_t done = wait(&state);
@@ -400,7 +406,8 @@ void gizlang_refuse_calls_if_asked(void) {
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     int count = 0;
-    for (const char *at = asked; *at && count < 32; count++) {
+    const char *at = asked;
+    for (; *at && count < 32; count++) {
         size_t size = strcspn(at, ":,"); long number = -1; long error = ENOMEM;
         if (size && at[0] >= '0' && at[0] <= '9') number = strtol(at, NULL, 10);
         for (unsigned i = 0; number < 0 && i < sizeof(refusable) / sizeof(refusable[0]); i++)
@@ -414,6 +421,10 @@ void gizlang_refuse_calls_if_asked(void) {
         if (*at == ',') at++;
         program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)number, 0, 1);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((unsigned)error & SECCOMP_RET_DATA));
+    }
+    if (*at) {
+        fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS=%s names more than 32 system calls\n", asked);
+        _exit(71);
     }
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     struct sock_fprog fprog = { (unsigned short)n, program };
@@ -553,8 +564,9 @@ int gizlang_confine_release(const char *places) { return labeled(places, L"S:");
 static int confined_low(const char *reads, const char *writes, const wchar_t *line) {
     if (labeled(reads, L"S:") == 0 && labeled(writes, L"S:(ML;OICI;NW;;;LW)") == 0) {
         int status = run_low(line);
-        int cleared = labeled(reads, L"S:");
-        if (status >= 0 && cleared == 0) return status;
+        int cleared_reads = labeled(reads, L"S:");
+        int cleared_writes = labeled(writes, L"S:");
+        if (status >= 0 && cleared_reads == 0 && cleared_writes == 0) return status;
         if (status >= 0) { fprintf(stderr, "gizlang: cannot take the Low label away again: Windows error %lu\n", (unsigned long)GetLastError()); return 71; }
         fprintf(stderr, "gizlang: cannot start the confined program: Windows error %lu\n", (unsigned long)GetLastError());
         return 127;
