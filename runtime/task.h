@@ -101,6 +101,8 @@ void gizlang_task_parallel_park(Gizlang_ParallelWait *wait);
 /* The taker mark of a Ref taken now, the mark a busy answer met, and the text that names its task (R-40203). */
 int64_t gizlang_task_taker(void);
 void gizlang_task_busy(int64_t mark);
+/* Sets the current thread's diagnostic phase (static C string pointer, 0 to clear) for held-thread notices. */
+int64_t gizlang_task_phase(int64_t phase);
 const char *gizlang_task_holder(void);
 /* The calling thread's running task into TEXT, `main` or `task N (SITE)`; empty where no scheduler runs. */
 void gizlang_task_running(char *text, size_t size);

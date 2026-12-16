@@ -328,8 +328,9 @@ struct Gizlang_Scheduler {
      * joins it) has no task that waits for the thread. */
     _Atomic int64_t joining;
     Gizlang_Scheduler *watch_next; int64_t watch_warned; int watching;
-    /* The thread, and what the watchdog saw it blocked in during the slice that began at blocked_at (under watch_lock). */
+    /* The thread, and what the watchdog saw it blocked in or running during the slice (under watch_lock). */
     int tid; int64_t blocked_at; char blocked[160];
+    _Atomic(const char *) phase; int64_t phase_at; const char *phase_seen;
     int64_t cpu_waited;  /* cpu_wait_ns of the thread at the last long slice (held) */
     int64_t cpu_at_ms, cpu_ns; /* the thread's CPU time, read at the first slice of the millisecond cpu_at_ms (begin_slice) */
     uint32_t *generations; int64_t *free_slots, free_count, free_capacity;
@@ -691,7 +692,12 @@ static void held(Gizlang_Scheduler *scheduler, Gizlang_Task *self, int64_t now) 
     char seen[176] = "";
     pthread_mutex_lock(&watch_lock);
     if (scheduler->blocked_at == at) snprintf(seen, sizeof seen, ": %s", scheduler->blocked);
+    else if (scheduler->phase_at == at && scheduler->phase_seen) snprintf(seen, sizeof seen, "; in %s", scheduler->phase_seen);
     pthread_mutex_unlock(&watch_lock);
+    if (!seen[0]) {
+        const char *phase = atomic_load_explicit(&scheduler->phase, memory_order_relaxed);
+        if (phase && phase[0]) snprintf(seen, sizeof seen, "; in %s", phase);
+    }
     char detail[360];
     if (skipped > 0) {
         snprintf(detail, sizeof detail, " (%lld ms computing, %lld ms blocked in the kernel%s; +%lld similar suppressed)",
@@ -730,17 +736,30 @@ static void *watch_loop(void *unused) {
         int64_t now = gizlang_clock_ms();
         for (Gizlang_Scheduler *each = watch_list; each; each = each->watch_next) {
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
-            /* A slice long enough to be reported: what its thread is blocked in, seen once (held says it). */
-            if (at <= now && now - at >= HELD_REPORT_MS && each->blocked_at != at) {
-                blocked_in(each->tid, each->blocked, sizeof each->blocked);
-                if (each->blocked[0]) each->blocked_at = at;
+            /* A slice long enough to be reported: what its thread is blocked in or running, seen once (held says it). */
+            if (at <= now && now - at >= HELD_REPORT_MS) {
+                if (each->blocked_at != at) {
+                    blocked_in(each->tid, each->blocked, sizeof each->blocked);
+                    if (each->blocked[0]) each->blocked_at = at;
+                }
+                if (each->phase_at != at) {
+                    const char *p = atomic_load_explicit(&each->phase, memory_order_relaxed);
+                    if (p && p[0]) { each->phase_seen = p; each->phase_at = at; }
+                }
             }
             if (at > now || now - at < WATCH_HELD_MS || at == each->watch_warned) continue;
             if (delayed(each, 1) <= 0 || atomic_load_explicit(&listening, memory_order_relaxed) <= 0) continue;
             each->watch_warned = at;
+            const char *phase = each->blocked_at == at ? NULL
+                : (each->phase_at == at ? each->phase_seen : atomic_load_explicit(&each->phase, memory_order_relaxed));
             char detail[320];
-            snprintf(detail, sizeof detail, " and still runs%s%s", each->blocked_at == at ? ", blocked " : "",
-                     each->blocked_at == at ? each->blocked : "");
+            if (each->blocked_at == at) {
+                snprintf(detail, sizeof detail, " and still runs, blocked %s", each->blocked);
+            } else if (phase && phase[0]) {
+                snprintf(detail, sizeof detail, " and still runs, in %s", phase);
+            } else {
+                snprintf(detail, sizeof detail, " and still runs");
+            }
             const char *running_site = atomic_load_explicit(&each->running_site, memory_order_relaxed);
             held_notice("has ", (long long)atomic_load_explicit(&each->running, memory_order_relaxed),
                 running_site ? running_site : "main", now - at, detail);
@@ -910,6 +929,12 @@ int64_t gizlang_task_taker(void) {
     return scheduler && scheduler->current != &scheduler->root ? scheduler->current->slot + 2 : 1;
 }
 void gizlang_task_busy(int64_t mark) { busy_mark = mark; }
+int64_t gizlang_task_phase(int64_t phase) {
+    Gizlang_Scheduler *scheduler = here;
+    if (!scheduler) return 0;
+    const char *prev = atomic_exchange_explicit(&scheduler->phase, (const char *)(uintptr_t)phase, memory_order_relaxed);
+    return (int64_t)(uintptr_t)prev;
+}
 void gizlang_task_running(char *text, size_t size) {
     Gizlang_Scheduler *scheduler = here;
     if (size) text[0] = 0;
