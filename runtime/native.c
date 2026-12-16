@@ -199,10 +199,20 @@ int64_t gizlang_native_run_plugin(
     }
     return (int64_t)gizlang_main_status(result, kind);
 }
-/* Preloads libgiz_sdk-media into global symbol scope beside the thin bin/gizlang executable so live generations
- * resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
+/* Preloads extended SDK domain libraries (libgiz_sdk-sql, libgiz_sdk-media) into global symbol scope beside the thin
+ * bin/gizlang executable so live generations resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
 #if !defined(_WIN32)
 static pthread_once_t preload_sdk_once = PTHREAD_ONCE_INIT;
+static void preload_sdk_one(const char *root, const char *name, const char *ext) {
+    const char *dirs[2] = { "/lib/gizlang/domain/libgiz_", "/lib/libgiz_" };
+    for (int i = 0; i < 2; i++) {
+        char candidate[4096];
+        int len = snprintf(candidate, sizeof(candidate), "%s%s%s.%s", root, dirs[i], name, ext);
+        if (len > 0 && (size_t)len < sizeof(candidate) && access(candidate, R_OK) == 0) {
+            if (dlopen(candidate, RTLD_NOW | RTLD_GLOBAL) != NULL) return;
+        }
+    }
+}
 static void preload_sdk_init(void) {
     char exe[4096];
     size_t n = gizlang_executable_path(exe, sizeof(exe));
@@ -218,14 +228,8 @@ static void preload_sdk_init(void) {
 #else
     const char *ext = "so";
 #endif
-    const char *rels[2] = { "/lib/gizlang/domain/libgiz_sdk-media.", "/lib/libgiz_sdk-media." };
-    for (int i = 0; i < 2; i++) {
-        char candidate[4096];
-        int len = snprintf(candidate, sizeof(candidate), "%s%s%s", exe, rels[i], ext);
-        if (len > 0 && (size_t)len < sizeof(candidate) && access(candidate, R_OK) == 0) {
-            if (dlopen(candidate, RTLD_NOW | RTLD_GLOBAL) != NULL) return;
-        }
-    }
+    preload_sdk_one(exe, "sdk-sql", ext);
+    preload_sdk_one(exe, "sdk-media", ext);
 }
 #endif
 void gizlang_live_preload_sdk(void) {
