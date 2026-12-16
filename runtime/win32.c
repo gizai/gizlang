@@ -297,27 +297,68 @@ ssize_t readlinkat(int directory, const char *name, char *out, size_t size) {
     if (tag == IO_REPARSE_TAG_SYMLINK && (flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
     return n;
 }
-/* Apply a protected owner-only NTFS DACL ("D:P(A;;FA;;;OW)") when owner-only POSIX mode bits (e.g. 0600) are requested. */
+/* Apply a protected owner-only NTFS DACL using the process owner's SID when 0600/0700 mode bits are requested. */
 static void apply_owner_only_dacl(HANDLE writable) {
-    typedef BOOL (WINAPI *fn_convert_sddl)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
-    typedef BOOL (WINAPI *fn_get_dacl)(PSECURITY_DESCRIPTOR, LPBOOL, PACL *, LPBOOL);
+    typedef BOOL (WINAPI *fn_open_proc_token)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *fn_get_tok_info)(HANDLE, int, LPVOID, DWORD, PDWORD);
+    typedef DWORD (WINAPI *fn_get_len_sid)(PSID);
+    typedef BOOL (WINAPI *fn_init_acl)(PACL, DWORD, DWORD);
+    typedef BOOL (WINAPI *fn_add_ace)(PACL, DWORD, DWORD, PSID);
     typedef DWORD (WINAPI *fn_set_sec_info)(HANDLE, DWORD, DWORD, PSID, PSID, PACL, PACL);
     HMODULE adv = GetModuleHandleW(L"advapi32.dll");
     if (!adv) adv = LoadLibraryW(L"advapi32.dll");
     if (!adv) return;
-    fn_convert_sddl convert_sddl = (fn_convert_sddl)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
-    fn_get_dacl get_dacl = (fn_get_dacl)GetProcAddress(adv, "GetSecurityDescriptorDacl");
+    fn_open_proc_token open_tok = (fn_open_proc_token)GetProcAddress(adv, "OpenProcessToken");
+    fn_get_tok_info get_info = (fn_get_tok_info)GetProcAddress(adv, "GetTokenInformation");
+    fn_get_len_sid len_sid = (fn_get_len_sid)GetProcAddress(adv, "GetLengthSid");
+    fn_init_acl init_acl = (fn_init_acl)GetProcAddress(adv, "InitializeAcl");
+    fn_add_ace add_ace = (fn_add_ace)GetProcAddress(adv, "AddAccessAllowedAce");
     fn_set_sec_info set_sec_info = (fn_set_sec_info)GetProcAddress(adv, "SetSecurityInfo");
-    if (!convert_sddl || !get_dacl || !set_sec_info) return;
-    PSECURITY_DESCRIPTOR sd = NULL;
-    if (!convert_sddl(L"D:P(A;;FA;;;OW)", 1 /* SDDL_REVISION_1 */, &sd, NULL) || !sd) return;
-    BOOL present = FALSE, defaulted = FALSE;
-    PACL dacl = NULL;
-    if (get_dacl(sd, &present, &dacl, &defaulted) && present && dacl) {
-        /* SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4, PROTECTED_DACL_SECURITY_INFORMATION=0x80000000 */
-        (void)set_sec_info(writable, 1, 0x80000004u, NULL, NULL, dacl, NULL);
+    if (!open_tok || !get_info || !len_sid || !init_acl || !add_ace || !set_sec_info) return;
+    HANDLE tok = NULL;
+    if (!open_tok(GetCurrentProcess(), 0x0008u /* TOKEN_QUERY */, &tok) || !tok) return;
+    uint8_t stack_buf[256];
+    void *tok_buf = stack_buf;
+    DWORD need = 0;
+    if (!get_info(tok, 1 /* TokenUser */, tok_buf, sizeof stack_buf, &need)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || need == 0 || need > 65536) {
+            CloseHandle(tok); return;
+        }
+        tok_buf = malloc(need);
+        if (!tok_buf || !get_info(tok, 1 /* TokenUser */, tok_buf, need, &need)) {
+            if (tok_buf != stack_buf) free(tok_buf);
+            CloseHandle(tok); return;
+        }
     }
-    LocalFree(sd);
+    CloseHandle(tok);
+    PSID owner_sid = ((PTOKEN_USER)tok_buf)->User.Sid;
+    DWORD sid_len = len_sid(owner_sid);
+    DWORD acl_size = (DWORD)sizeof(ACL) + (DWORD)sizeof(ACCESS_ALLOWED_ACE) - (DWORD)sizeof(DWORD) + sid_len;
+    acl_size = (acl_size + 3u) & ~3u;
+    PACL acl = (PACL)malloc(acl_size);
+    if (acl && init_acl(acl, acl_size, 2 /* ACL_REVISION */)
+        && add_ace(acl, 2 /* ACL_REVISION */, 0x001F01FFu /* FILE_ALL_ACCESS */, owner_sid)) {
+        /* SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4, PROTECTED_DACL_SECURITY_INFORMATION=0x80000004 */
+        if (set_sec_info(writable, 1, 0x80000004u, NULL, NULL, acl, NULL) != 0) {
+            /* Original handles opened without WRITE_DAC cannot gain WRITE_DAC via ReOpenFile; reopen by path. */
+            wchar_t *path_buf = (wchar_t *)malloc(WIDE_PATH * sizeof(wchar_t));
+            if (path_buf) {
+                DWORD n = GetFinalPathNameByHandleW(writable, path_buf, WIDE_PATH, 0 /* FILE_NAME_NORMALIZED */);
+                if (n > 0 && n < WIDE_PATH) {
+                    HANDLE dac_h = CreateFileW(path_buf, READ_CONTROL | WRITE_DAC,
+                                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                    if (dac_h != INVALID_HANDLE_VALUE) {
+                        (void)set_sec_info(dac_h, 1, 0x80000004u, NULL, NULL, acl, NULL);
+                        CloseHandle(dac_h);
+                    }
+                }
+                free(path_buf);
+            }
+        }
+    }
+    free(acl);
+    if (tok_buf != stack_buf) free(tok_buf);
 }
 
 /* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change, so it returns
@@ -329,7 +370,7 @@ static int set_mode(HANDLE file, int mode) {
     const int owner_only = (mode & 0077) == 0;
     DWORD attributes = (mode & 0200) ? basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY : basic.FileAttributes | FILE_ATTRIBUTE_READONLY;
     if (!owner_only && attributes == basic.FileAttributes) return 0;
-    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (owner_only ? WRITE_DAC : 0);
+    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (owner_only ? (READ_CONTROL | WRITE_DAC) : 0);
     HANDLE writable = ReOpenFile(file, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
     if (writable == INVALID_HANDLE_VALUE && owner_only) {
         writable = ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
