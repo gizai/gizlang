@@ -191,6 +191,19 @@ static Work *joinable(void) {
     }
     return best;
 }
+/* Under `lock`: pool threads still needed by active posted sections, capped at gizlang_cpus(). */
+static int64_t posted_demand(void) {
+    int64_t demand = 0;
+    for (int i = 0; i < POSTED; i++) {
+        Work *work = posted[i];
+        if (work && work->wanted > 0
+            && atomic_load_explicit(&work->next, memory_order_relaxed) < work->count
+            && atomic_load_explicit(&work->status, memory_order_relaxed) == 0)
+            demand += work->wanted;
+    }
+    const int64_t cap = gizlang_cpus();
+    return demand > cap ? cap : demand;
+}
 /* Under `lock`, which it holds again on return: JOB on this thread, outside the pool's count meanwhile; 0 when its
  * work faulted and the thread must exit. */
 static int run_job(Job *job) {
@@ -204,7 +217,9 @@ static int run_job(Job *job) {
 }
 static void pool_loop(uint64_t seen) {
     for (;;) {
-        if (jobs) {
+        /* Never let a long-lived Task.thread job take the last pool thread while posted parallel work awaits one:
+         * a parked listening caller waiting on work->signal would deadlock forever if that Task.thread waits on it. */
+        if (jobs && (pool > 1 || posted_demand() == 0)) {
             Job *job = jobs; jobs = job->next; jobs_queued--;
             if (!run_job(job)) return;
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED); continue;
@@ -274,9 +289,13 @@ static void *pool_main(void *before) {
 static void *job_main(void *first) {
     gizlang_signal_stack();
     gizlang_profile_thread();
+    Job *job = first;
+    int ended = job->run(job->argument); free(job);
+    if (ended) return NULL;
+    gizlang_memory_idle(1);
     pthread_mutex_lock(&lock);
     pool++;
-    if (run_job(first)) pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED));
+    pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED));
     pthread_mutex_unlock(&lock);
     return NULL;
 }
@@ -298,7 +317,9 @@ int gizlang_pool_run(int (*run)(void *), void *argument) {
     if (!job) return 0;
     job->run = run; job->argument = argument; job->next = NULL;
     pthread_mutex_lock(&lock);
-    if (parked > jobs_queued) {
+    /* Only borrow a genuinely surplus parked thread: stealing a thread needed by posted parallel work drops `pool`
+     * below demand before the woken worker runs `joinable()`, deadlocking a parked caller waiting on work->signal. */
+    if (parked > jobs_queued && pool - jobs_queued - 1 >= posted_demand()) {
         Job **tail = &jobs; while (*tail) tail = &(*tail)->next;
         *tail = job; jobs_queued++;
         pthread_cond_broadcast(&wake); pthread_mutex_unlock(&lock); return 1;
@@ -423,15 +444,15 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
          * caller suspends, else cpus - 1 since the caller runs indexes too). */
         int64_t max_pool = signal ? cpus : cpus - 1;
         int64_t want_here = signal ? threads : threads - 1;
-        int64_t demand = want_here;
-        for (int i = 0; i < POSTED; i++) if (posted[i]) demand += posted[i]->wanted;
+        int64_t demand = want_here + posted_demand();
         if (demand > max_pool) demand = max_pool;
         uint64_t cur_gen = __atomic_load_n(&generation, __ATOMIC_RELAXED);
-        while (pool < demand) {
+        /* Threads already promised to queued Task.thread jobs will leave `pool` in run_job: exclude them from availability. */
+        while (pool - jobs_queued < demand) {
             if (!start_pool_thread(pool_main, (void *)(uintptr_t)cur_gen)) break;
             pool++;
         }
-        if (signal && pool == 0) {
+        if (signal && pool - jobs_queued <= 0) {
             /* No OS thread could be created: fall back to running on the caller. */
             pthread_mutex_unlock(&lock);
             spent += caller_work(&work, ctx->stack_floor, 0, &ran);
