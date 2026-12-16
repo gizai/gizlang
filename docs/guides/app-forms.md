@@ -169,11 +169,29 @@ For site navigation and data lists:
 
 ## Add search to a page
 
-A search box, its results and the marks on them use one engine: the typeahead matcher. It finds a prefix of
-the last word, words with a typo, Hangul by its initial jamo consonants (`U+314E U+3147 U+3139` matches `U+D68C U+C758 U+B85D`) and words typed in the other keyboard
-layout. The marks come from the same engine, so a result never marks words that the search did not find.
+A search box, its results and the marks on them use one engine: the typeahead matcher. On **GizDB** (`@giz/db/app`),
+`matches()` runs full BM25F over `@Model.Search` indexes with prefix matching, typos, Hangul initial consonants
+(chosung, e.g. `ㅎㅇㄹ` -> `회의록`, `ㅋㅂㄷ` -> `키보드`), and keyboard-layout conversion.
 
-1. Mark the fields to search with `search: true`. Each gets a full-text index:
+### Backend support matrix for `matches()`
+
+| Backend | `matches()` implementation | Chosung, typos, BM25F ranking |
+| --- | --- | --- |
+| **GizDB** (`@giz/db/app`) | Full BM25F over `@Model.Search` indexes | Supported natively |
+| **SQLite** (default for `app.ts` / `Sql.open`) | Case-insensitive `LIKE '%word%'` fallback | Not in SQL; use `Search.memory(docs, weights)` from `@giz/model/search` |
+| **PostgreSQL** | Emits GizDB `match()`/`score()` dialect | Use GizDB or `Search.memory` |
+
+If your app runs on SQLite and needs Korean chosung or typo-tolerant BM25F ranking, index rows in memory with
+`Search.memory` (`@giz/model/search`):
+
+```giz
+import * as Search from "@giz/model/search";
+
+const index = Search.memory(items.map(p => [p.name, p.description]), [3.0, 1.0]);
+const hits = index.find(query, 20, true); // typeahead: chosung + prefix + typo + BM25F
+```
+
+1. Mark the fields to search with `@Model.Search` (Gizlang) or `search: true` (TypeScript). On GizDB each gets a BM25 index:
 
    ```ts
    export type Note = { id: string; title: string; body: string };
@@ -232,3 +250,33 @@ so it cannot disagree with them.
 A site of pages (`@giz/app/pages`) answers `/_contract` from its router: each page and each endpoint with the methods
 that the endpoint exports. A page event (`onclick`, a bound field) is not in the contract. It is a form action of a
 rendered page and needs that page's revision. Give an agent an endpoint or an action for each operation it must do.
+
+## Multi-table transactions and `422` / `409` form errors
+
+Custom actions registered via `app.actions(() => [...])` automatically run inside a database transaction on both
+`POST /_a/{name}` and `<form action={myAction}>`: if any table write rejects with `422` (`Model.invalid`), `403`,
+or `409` (`@Model.Version` optimistic concurrency conflict), every write in the action rolls back together.
+
+```giz
+function checkoutAction(): Model.Action<Pages.Context, CheckoutIn, CheckoutOut> {
+    return Model.action<Pages.Context, CheckoutIn, CheckoutOut>(
+        "checkout", "Create an order and decrement inventory atomically",
+        (ctx, input): CheckoutOut throws Model.Rejection => {
+            const db = ctx.scoped!;
+            const product = db.from<Product>().filter(p => p.id === input.productId).first()
+                ?? throw Model.missing("Product not found.");
+            if (product.stock < input.qty) {
+                throw Model.invalid("qty", "Insufficient stock."); // -> HTTP 422
+            }
+            db.save({ ...product, stock: product.stock - input.qty }); // @Model.Version -> HTTP 409 on race
+            const orderId = Data.newKey();
+            db.insert<Order>({ id: orderId, productId: product.id, qty: input.qty, status: "pending" });
+            return { orderId };
+        }
+    );
+}
+```
+
+In a `.ghtml` page, bind `<form action={checkout}>` with `<output if={error !== ""} role="alert">{error}</output>` (or
+per-field `<small data-err data-for="qty"></small>` slots) to display `422` validation rejections and `409` conflict
+messages inline.

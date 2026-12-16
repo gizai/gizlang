@@ -15,11 +15,11 @@ external databases, run typed queries, handle transactions and subscribe to chan
 You need:
 
 - The Gizlang toolchain. Refer to the [installation guide](../quickstart.md).
-- Model annotations are in `gizmodel/model`. For the DAL and drivers, see [Data access](data-access.md).
+- Model annotations are in `@giz/model/model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model
 
-A model is a record type. Annotations from `gizmodel/model` give its table, key, indexes,
+A model is a record type. Annotations from `@giz/model/model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
 ```typescript gizlang
@@ -53,7 +53,7 @@ The Shape is the one type source:
 
 | Use | Function |
 | --- | --- |
-| Table DDL for a dialect (`dialectOf("postgres")`, `"sqlite"` or `"mysql"`, of `gizmodel/sql/types/dialect`) | `Model.ddl(shape, dialect)` |
+| Table DDL for a dialect (`dialectOf("postgres")`, `"sqlite"` or `"mysql"`, of `@giz/model/sql/types/dialect`) | `Model.ddl(shape, dialect)` |
 | Decode a form or a JSON body (every field problem in one rejection) | `Model.read(shape, fields)` |
 | Decode a stored row | `Model.values(shape, row)` |
 | Input attributes and display text | `Forms.inputAttributes(field)`, `Model.display(field, value)` |
@@ -148,7 +148,7 @@ For changes to existing values or columns, follow [Migrations and operations](da
 
 ## Control access
 
-The Policy (`gizmodel/policy`) keeps grants on records and the ancestry of records in two
+The Policy (`@giz/model/policy`) keeps grants on records and the ancestry of records in two
 tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
@@ -157,8 +157,25 @@ tables. A record inherits the grants of its ancestors.
 | Put records under a parent, in the transaction that inserts them | `Policy.place(nodes, parent)` |
 | Select the records of a subtree, on a `Query<R>` | `q.within(name, Query.from<Policy.AncestryRow>().filter((it) => it.ancestor === ref.text()).values(), "descendant")` |
 | Move a record with its subtree (a cycle is refused) | `Policy.move(node, parent)` |
-| Give or remove a role | `Policy.grant(principal, target, role, expires, now, by)`, `Policy.revoke(principal, target)` |
-| Decide for an actor | `Policy.decide(source, actor, target, risk, now)` |
+| Give or remove a role (returns `Policy.Write`, run via `db.write`) | `Policy.grant(principal, target, role, expires, now, by)`, `Policy.revoke(principal, target)` |
+| Decide for an actor | `Policy.decide(source, actor, target, needed, now, kept?)` |
+
+`Policy.grant` takes a `Security.ResourceRef` record (`{ space, type, key }`, not a string) and returns a `Policy.Write` executed via `db.write`:
+
+```giz
+const tableRef: Security.ResourceRef = { space: app.space, type: "table", key: "products" };
+const grantWrite = Policy.grant(
+    Security.Principal.public(),
+    tableRef,
+    Security.Role.viewer(),
+    0,
+    sys.time(),
+    Security.Principal.person(ownerId)
+)!;
+db.write([grantWrite], "conflict")!;
+```
+
+For automated external callers (webhooks, cron jobs), use `Security.Principal.system("stripe-webhook")` with `db.as(space, principal, now)` instead of bypassing policies with `db.trusted()`.
 
 A record without ancestry has no access (default deny). An agent gets the lowest of its own
 grant, its person's grant and its ceiling.
@@ -174,6 +191,7 @@ shape, values)` gives the reference of a row, to grant on it.
 
 | Annotation | Meaning |
 | --- | --- |
+| `@Model.PublicRead` on the type | Every visitor (anonymous and signed-in) may read rows while writes stay governed by Gate (equivalent to `@Model.Access("public", "editor")`) |
 | `@Model.Access("viewer", "editor")` on the type | The least role that reads a row, and the least role that writes it (these are the defaults) |
 | `@Model.Read("manager")` on a field | The role that reads the field; a lower role sees NULL, per row |
 | `@Model.Write("manager")` on a field | The role that writes the field |
@@ -181,6 +199,7 @@ shape, values)` gives the reference of a row, to grant on it.
 | `@Model.Under("team")` on a text field | The row is below the Policy record `SPACE/team/VALUE` (a team, a group, a person's space) |
 | `@Model.Grants("team", "org", "user", "role")` on a record | Each row is a grant: the person in `user` holds `role` on `SPACE/team/ORG`, read in place |
 | `@Model.By` on a text field | Who wrote the row (`person:ID`): a scoped write sets it to its person, and a change keeps it |
+| `@Model.Transition("from", "to")` on a field | Repeatable state-machine transition enforced on `save`/`patch` (invalid transitions reject with `422`) |
 | `@Model.Computed("SQL")` on a field | A read-only field that the database computes from the row |
 | `@Model.Display` on a field | The field that names a record in lists and pickers |
 
@@ -192,7 +211,9 @@ mine.createRow(shape, values)!; mine.saveRow(shape, values)!; mine.removeRow(sha
 ```
 
 A read adds the Policy to the query, so a row the actor may not read is never selected, and a field above its role
-is NULL. A write is decided before it runs and is placed in the Policy in the transaction that inserts it.
+is NULL. Scoped `Db` also supports read-only `select`, `summarize`, `join`, `leftJoin`, `union`, and `sum` while
+applying row filters and `@Model.Read` column masks at every underlying base table before any outer filter or
+aggregate runs. A write is decided before it runs and is placed in the Policy in the transaction that inserts it.
 A `Db` from `Data.open` is trusted code; give pages and tools a scoped one, from `db.as(...)`.
 
 One rule judges every level of access: a grant reaches a row when it is on the row itself, on its table (its owner),
@@ -205,11 +226,11 @@ SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): the SQL stores run the same rule. A tab
 (gizapp's team members) is read as grants where they are, after `install`: a changed or removed row changes access in
 its own transaction, and an open live page follows it.
 
-A field may be a record of its own or a list. A nested record is stored as columns prefixed by the field's name
-(`ship: Address` makes `ship_street` and `ship_zip`, and `("to")` on `ship` changes the prefix to `to_`),
-at any depth; its fields keep their annotations. A `Vec<string>` or `Vec<i64>` is one JSON text column: a form shows
-it as a text area of one item a line, a GHTML control bound to it does the same, and a query's `update` sets it. A
-recursive record, an optional record and a list of records are refused with the field's name.
+A field may be a record of its own or a list. A required nested record is stored as columns prefixed by the field's name
+(`ship: Address` makes `ship_street` and `ship_zip`, and `@Model.Column("to")` on `ship` changes the prefix to `to_`),
+at any depth; its fields keep their annotations. An optional record (`ship?: Address` / `Option<Address>`), a list of
+records (`variants: Vec<Variant>`), or a `Vec<string>` / `Vec<i64>` is stored as one JSON text column. Recursive
+records remain refused.
 
 ## Show the data
 
@@ -222,10 +243,10 @@ for how the DAL delivers committed changes.
 
 | Module | Owns |
 | --- | --- |
-| `gizmodel/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
-| `gizmodel/policy` | Grants, ancestry, roles and record-level access decisions |
-| `gizmodel/gate` | Enforces row and field policy on scoped model operations |
-| `gizmodel/schema` | Checked schema changes before migrations |
+| `@giz/model/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
+| `@giz/model/policy` | Grants, ancestry, roles and record-level access decisions |
+| `@giz/model/gate` | Enforces row and field policy on scoped model operations |
+| `@giz/model/schema` | Checked schema changes before migrations |
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,
 typed queries, external sources and change delivery.

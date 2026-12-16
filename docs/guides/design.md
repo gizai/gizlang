@@ -242,7 +242,7 @@ import * as Tokens from "@giz/app/tokens";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {
-    return try Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }, { name: "dark", json: brandDark }]), false);
+    return Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }, { name: "dark", json: brandDark }]), false);
 }
 ```
 

@@ -238,7 +238,7 @@ reach anything that it was not given. A helper takes the narrowest value it need
 ```typescript gizlang
 import {Dir, IoError} from "gizlang/system";
 function count(dir: Dir): i64 throws IoError {
-    const text = try dir.readFile("notes.txt");
+    const text = dir.readFile("notes.txt");
     return text.length;
 }
 ```
@@ -462,7 +462,7 @@ import * as Tls from "gizlang/tls";
 
 /** A TLS stream to example.com. */
 export function secure(): Stream throws IoError {
-    return try Tls.client(try sys.connect("example.com", 443), "example.com");
+    return Tls.client(sys.connect("example.com", 443), "example.com");
 }
 ```
 
@@ -654,12 +654,12 @@ capability cannot export broader access.
 import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang/system";
 
 export function runBoth(): i64 throws IoError {
-    const output = try sys.run("printf", ["hello %s", "world"]);
+    const output = sys.run("printf", ["hello %s", "world"]);
     const defaults = spawnOptions();
     const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
-    const child = try sys.spawn("cat", [], options);
+    const child = sys.spawn("cat", [], options);
     console.log(string(output.stdout));
-    return (try child.wait()).exitCode();
+    return child.wait().exitCode();
 }
 ```
 

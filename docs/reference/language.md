@@ -979,7 +979,7 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 
 | Library | Import prefix | Holds |
 | --- | --- | --- |
-| GizHW | `gizhw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
+| GizHW | `@giz/hw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 
 `gizhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
 [GizStack documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
@@ -1320,7 +1320,7 @@ flags; `whole` and `real` throw on a value that is not a number.
 ### `gizlang/keys`
 
 `SHIFT`, `CONTROL`, `ALT` and `META` are the modifier bits of an input event. A native window (`gizlang/window`) and a
-page's events (`gizapp/client/page`) both give them.
+page's events (`@giz/app/client/page`) both give them.
 
 ### `gizlang/toml`
 
@@ -1488,9 +1488,9 @@ coefficient row of `parity`.
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
   AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `gizhw/gpu`
+### `@giz/hw/gpu`
 
-`gizhw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
+`@giz/hw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
 
 - `open(): Option<Gpu>` tries AMD first, then NVIDIA.
   - AMD: ROCm `libamdhip64`. Kernels are LLVM IR that `libamd_comgr` compiles in the process.
@@ -1513,8 +1513,8 @@ coefficient row of `parity`.
 - `kernel(key, name, source)` compiles `source()` the first time that it sees `key`.
 - `launch(kernel, blocks, threads, arguments)` queues a launch. `sync()` waits. A driver
   failure is fault R004.
-- `compile(key, make)` compiles a `gizhw/kernel` program. `run` passes buffers, then scalars.
-- `gizhw/kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
+- `compile(key, make)` compiles a `@giz/hw/kernel` program. `run` passes buffers, then scalars.
+- `@giz/hw/kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
   tile of A by rows and `mmaLoadB` one of B by columns from workgroup memory (offsets and strides multiples of 8),
   `mma(a, b, c)` adds a b to an F32 accumulator (`mmaZero`), and `mmaGet(c, r)` is the lane's element r (0 to 7) at
   row `mmaRow(r)` and column `mmaCol(r)`. `llvm(arch)` emits AMD WMMA in the layout of the generation (gfx11
@@ -1547,7 +1547,7 @@ coefficient row of `parity`.
 - A whole screen: `Keys` decodes input (legacy and kitty key reports, bracketed paste, SGR mouse, focus), `listen`
   reads it and the resizes on threads of their own, and `Screen.present(cells)` sends the cells of a
   `gizlang/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
-  terminal draws them. A program draws a screen as a GizApp app: `gizapp/tui` lays its GHTML pages out on the
+  terminal draws them. A program draws a screen as a GizApp app: `@giz/app/tui` lays its GHTML pages out on the
   cell grid (`gridFonts`, `@media (grid)`) and replays the scene on cells (`Scene.replayCells`).
 
 ### `gizlang/progress`

@@ -14,6 +14,51 @@ giz live app.ts
 
 Open `http://127.0.0.1:8080` in two tabs. Add an item in one tab and check the other.
 
+## Choose your authoring mode
+
+GizApp supports three modes. Pick **one** for your project and do not mix `.ghtml` dialects inside the same app:
+
+| Mode | Entry file | Model & `.ghtml` syntax | Best for |
+| --- | --- | --- | --- |
+| **Native Gizlang** (recommended) | `main.giz` | `@Model.Table` + `Pages.appOn(...)`; `.ghtml` uses `let q = "" @url;` and `table<T>("id desc")` | Production apps, embedded GizDB, Gate RBAC, custom actions, webhooks |
+| **TypeScript** | `app.ts` | `schema<T>(name, { ... }, opts)` + `app(...)`; `.ghtml` uses `let q: string = url("");` and `table(Todo, "id desc")` | Quick TypeScript prototypes, Node/Bun/Deno interop |
+| **Low-level HTTP** | `main.giz` | `Server.routes<C>()` + `Server.service<C>(config)` | Custom JSON APIs, proxies, streaming servers |
+
+### Thread-safe custom actions (`app.actions`)
+
+`app.actions(...)` runs its factory on each serving thread. Construct `Model.action(...)` values inside the factory function rather than capturing pre-built module-level `const` actions:
+
+```giz
+function appActions(): Vec<Model.AnyAction<Pages.Context>> {
+    const publish = Model.action<Pages.Context, PublishIn, PublishOut>(
+        "publish", "Publish an item", (ctx, input) => { ... }
+    );
+    return [publish.any];
+}
+const app = Pages.appOn(site, shapes, "data", store, undefined).actions(() => appActions());
+```
+
+### Switching from SQLite to embedded GizDB (`@giz/embedded`)
+
+Install the embedded GizDB component non-interactively:
+
+```sh
+giz component add embedded --yes
+```
+
+Then replace `Sql.open(...)` + `Pages.appOn(...)` with `DbApp.app(...)` from `@giz/db/app` (the component package `@giz/embedded` provides the `@giz/db`, `@giz/db/local`, and `@giz/db/app` import namespaces):
+
+```giz
+import * as DbApp from "@giz/db/app";
+import * as Model from "@giz/model/model";
+import {site} from "./pages/.routes";
+
+function main(): i64 {
+    const app = DbApp.app(site, [Model.shape<Item>()], "./data");
+    return app.listen(8080); // honors PORT and LISTEN/HOST environment variables
+}
+```
+
 ## Guides
 
 - [Routing and components](app-routing.md)

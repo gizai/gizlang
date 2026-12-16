@@ -66,7 +66,7 @@ A file has at most one `<script>`, before the markup. Its statements are:
 | `import …`, `type …`, `export type …` | Module code. |
 | `prop name: Type;` | A prop of a component. `prop size: string = "m";` has a default (a literal or an expression of the file) that a caller may leave out, in any package: the prop is an optional field of `Props`, and the component fills the default. |
 | `let name = value;` | State: a string, `i64`, `f64` or `bool`, or with its type written (`let files: Vec<Pages.File> = [];`, a record, an `Option`) any type JSON carries. Route files only. `@url` after the value keeps it in the address (`?name=value`), `@local` in the browser, `@cookie` in a cookie; see §4. |
-| `const t = table<T>("order");` | A table of the page: `T` is a `@Model.Table` type, the string is its `ORDER BY`. Route files only. In TypeScript files, `table(Todo, "order")` uses the schema value. In `.giz` files (such as API endpoints), `table` is not a keyword; use `props.context.table<T>("order")` or `Table.table<T>(props.context, "order")`. |
+| `const t = table<T>("order");` | A table of the page: `T` is a `@Model.Table` type, the string is its `ORDER BY`. Route files only. In TypeScript files, `table(Todo, "order")` uses the schema value. In standalone `.giz` files (such as API endpoints), `table` is not a keyword; import `* as Table from "@giz/app/table"` and call `Table.table<T>(props.context, "order")`. |
 | `const d = expr;` | Derived when `expr` uses a name of the page (it is computed again in each render), else a module constant. |
 | `function f(…) { … }` | A function. One that assigns state or writes a table is an *action*: see §4. |
 
@@ -180,7 +180,7 @@ Markup that reads the state is bound, and the server renders the same value firs
 - `name={expr}` on an element: a boolean attribute of a fixed list (`hidden`, `disabled`, `checked`, `readonly`, `required`,
   `selected`, `open`, `multiple`, `autofocus`, `inert`) is present when true; any other attribute takes the text of the value.
 - `class:name={expr}`: the class is on when true.
-- `ref={name}` on an element: `name` is that element of the section (`Element`, gizapp/section). A component cannot take a ref.
+- `ref={name}` on an element: `name` is that element of the section (`Element`, `@giz/app/section`). A component cannot take a ref.
 
 An event names a function of the section: `onclick={save}` or `onclick={save()}`. `on:surface-error={failed}` names an event
 of a custom element. The compiler writes `data-on="click:save"` on the element, and kernel/elements.js sends the action to the
@@ -193,8 +193,8 @@ The section's `start` is its entry: it binds the markup and renders it. The app 
 browser, `import {text} from "./Page.ghtml.script";`, which runs `start` (tools/cli/browserscript.giz). The script links
 the section alone (its imports, state, functions and `start`) and what it imports: the page's server markup and its
 components stay on the server. A section imports browser modules only:
-`gizapp/section` (its runtime, and `surfaceIn` for a `Surface`: `save`, `load`, `call`, `render`, `fullscreen`, `mute`) and the SDK's
-modules a browser runs. A server module (`gizapp/surface`, `gizapp/assets`) in a client script is an error of the link.
+`@giz/app/section` (its runtime, and `surfaceIn` for a `Surface`: `save`, `load`, `call`, `render`, `fullscreen`, `mute`) and the SDK's
+modules a browser runs. A server module (`@giz/app/surface`, `@giz/app/assets`) in a client script is an error of the link.
 
 ### Rich-client islands and local state
 
@@ -345,7 +345,7 @@ export function serve(brand: string): i64 {
   `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
 - `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
 
-**On a terminal.** The same pages run on a terminal (`gizapp/tui`, a front end of `gizapp/host` `run`): the engine lays them out on a grid
+**On a terminal.** The same pages run on a terminal (`@giz/app/tui`, a front end of `@giz/app/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
 drawn as the terminal can. A program picks its front end, not its pages: `giz desk --terminal` is the GizStack workspace on a terminal.
@@ -399,14 +399,14 @@ no import and no Node module (`tools/cli/browserscript.giz`). GizApp's page clie
 | Step | What it adds |
 | --- | --- |
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
-| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`gizapp/admin`) |
+| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`@giz/app/admin`); use `.adminWith(prefix, customize, allowNonOwner)` for widgets, detail slots, overrides, and delegated admins |
 | `.signIn(Pages.People(…))` | Many people, signed in by gizapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
 | `.owned(owner)` | One owner who signs in with a password (`Pages.Owner`: address, name, password, secret); no link is mailed |
 | `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
 | `.view(name, views)`, `.built(dist, names)`, `.components(names)`, `.protectFiles()` | Data views, built Web Components (`components` finds app/components' build), owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
-| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`gizapp/host`) |
+| `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`@giz/app/host`) |
 
 `Http.whole(app.hosted().answer)` answers a request as `listen` serves it, for a test, with no server.
 

@@ -63,11 +63,11 @@ function serve(site: Site, request: Http.Request, found: Http.Routed<Endpoint>):
         // Streaming: the head and each piece go to the client when they are written.
         Endpoint.clock() => {
             return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
-                try exchange.respond(200, [Http.Header("content-type", "text/html; charset=utf-8")], Http.UNKNOWN_LENGTH);
-                try exchange.write(<p>Loading…</p>.markup);
+                exchange.respond(200, [Http.Header("content-type", "text/html; charset=utf-8")], Http.UNKNOWN_LENGTH);
+                exchange.write(<p>Loading…</p>.markup);
                 for (const n of range(1, 4)) {
                     Task.sleep(500);
-                    try exchange.write(<p>Tick {n}</p>.markup);
+                    exchange.write(<p>Tick {n}</p>.markup);
                 }
                 return exchange.finish();
             });
@@ -222,3 +222,8 @@ function main(): void {
   served by its route.
 - GizStack does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
   answers those paths from the files with `public, no-cache`.
+
+## Scaling live views and feed polling
+
+- **Embedded GizDB watches**: GizDB tracks live queries over its WAL journal (`maxWatches = 1024`, `leaseMs = 60000`) and deduplicates identical live queries per principal/tenant, so thousands of visitors viewing the same catalog or flash-sale query share a single underlying watch slot while keeping independent cursor positions.
+- **SQLite / PostgreSQL `feed` polling**: On SQL stores without an embedded GizDB engine, `Relay` wakes same-worker subscribers immediately on commit and polls `SELECT min/max(position) FROM feed` every 25 ms only while at least one subscriber is connected (`_waiting > 0`). For high fan-out across multiple workers or write-heavy workloads, switch to embedded GizDB (`@giz/db/app`) or keep live-watched tables focused on high-signal rows rather than high-frequency audit logs.

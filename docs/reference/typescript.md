@@ -374,9 +374,22 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 overflow, a bad index) is wrong, and Node may give another value there.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
-name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `gizapp`,
-`gizmodel/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
+name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `@giz/app`,
+`@giz/model/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
 `"imports"`: giz takes its `"gizlang"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
 differs by host and the rest is one source (`"#leaf": { "gizlang": "./leaf.giz", "default": "./leaf.js" }`).
 `export { f } from "./lib.ts"` and `export type { T } from "./lib.ts"` re-export, and `match`, `mut` and `effects` are
 names in a `.ts` file.
+
+## Gizlang `@Model.*` vs TypeScript `schema<T>()` parity
+
+| Capability | Native Gizlang (`.giz`) | TypeScript (`@giz/app` `schema<T>()`) |
+| --- | --- | --- |
+| Primary key / identity | `@Model.Key`, `@Model.Identity` | `key()`, `identity()` |
+| Concurrency version | `@Model.Version` | `version()` |
+| Scalar types | `string`, `i64`, `f64`, `bool`, `Option<T>` | `text()`, `integer()`, `number()`, `flag()`, `{ optional: true }` |
+| Enum / state machine | `"a" \| "b"`, `@Model.Transition("a", "b")` | `choice(["a", "b"], { transitions: [{ from: "a", to: "b" }] })` |
+| Validation & search | `@Model.Min`, `@Model.Max`, `@Model.MaxLength`, `@Model.Pattern`, `@Model.Search`, `@Model.Trim` | `text({ min, max, maxLength, pattern, search, trim })` |
+| Relations & indexes | `@Model.References`, `@Model.Unique`, `@Model.Index` | `{ references, unique, index }` |
+| Access & Gate policy | `@Model.PublicRead`, `@Model.Access`, `@Model.Read`, `@Model.Write`, `@Model.Under`, `@Model.Within`, `@Model.By` | `schema(name, cols, { publicRead, access })` + column `{ read, write, under, within, by }` |
+| Nested records | `ship: Address`, `opt?: Address`, `Vec<Variant>` | Native `.giz` only |

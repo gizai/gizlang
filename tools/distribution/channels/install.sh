@@ -167,6 +167,17 @@ ENV
 		fishrc="$HOME/.config/fish/conf.d/$command.fish"
 		add_line "$fishrc" "$fishline"
 	fi
+	# Link into ~/.local/bin when it is on PATH (or already exists) and has no conflicting non-giz binary,
+	# so the command works immediately in non-login shells and CI containers without sourcing a profile.
+	local_bin="$HOME/.local/bin"
+	if [ -d "$local_bin" ] || case ":$PATH:" in *":$local_bin:"*) true ;; *) false ;; esac; then
+		if mkdir -p "$local_bin" 2>/dev/null; then
+			target_link="$local_bin/$command"
+			if [ ! -e "$target_link" ] || [ -L "$target_link" ]; then
+				ln -sf "$bin/$command" "$target_link" 2>/dev/null || true
+			fi
+		fi
+	fi
 	# Pick the source hint from the actually edited files (matching the active shell when that file was edited).
 	case "${SHELL:-}" in
 		*/zsh) rc=$zshrc ;;

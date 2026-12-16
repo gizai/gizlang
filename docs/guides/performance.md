@@ -101,7 +101,7 @@ What a run records:
 - **Network.** Each TLS handshake with its host and result, `TCP_INFO` at each connect, accept and close (round trip, retransmissions, delivery rate, receive-window
   and send-buffer limits), and when the peer acknowledged the bytes a write sent: a write ends when the kernel has the
   bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
-- **GPU.** Each kernel, graph replay and copy of `gizhw/gpu`, timed on the GPU between two events that are read back
+- **GPU.** Each kernel, graph replay and copy of `@giz/hw/gpu`, timed on the GPU between two events that are read back
   without a sync between launches; their CPU submit, their mapping onto the CPU's clock with its
   error, the device memory, each device buffer with the stack that asked for it and when it was dropped, each time the
   CPU waited for the GPU, and the work a launch declares (`Gpu.work`: its operations and bytes moved), which gives each

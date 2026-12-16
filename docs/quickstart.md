@@ -21,17 +21,27 @@ On Windows x64, use PowerShell.
 irm https://gizstack.com/install.ps1 | iex
 ```
 
-If you already use Node.js 20.12 or later, you can instead run `npm install -g @gizai/cli`.
+If you already use Node.js 18.18 or later, you can instead run `npm install -g @gizai/cli`.
 
-**Plan for the first build.** On Linux x64 with 0.3.6, the compiler and native tools download
-7.6 MiB and 70.2 MiB respectively. They unpack to 25.4 MiB and 321.6 MiB. The first `giz test` or
-`giz live` can trigger these downloads. Web apps need more libraries. Python files can also require
-the VM and Python components. Run `giz component list` to check your platform. Set `GIZ_OFFLINE=1`
-to refuse new downloads.
+**Direct binary install (no `curl | sh`).** In air-gapped, enterprise, or sandboxed environments where piping a remote
+shell script is disallowed, fetch the signed release catalog (`https://gizstack.com/api/releases`, Ed25519 signature at
+`/api/releases.sig`) and download your OS/arch archive directly by SHA-256 from
+`https://gizstack.com/objects/sha256/<digest>`.
 
-Choose one installation method to keep a single `giz` on your PATH.
-For non-interactive builds, set `GIZ_YES=1` on the command that downloads components or use
-`giz component add --yes compiler native` in the setup step. See [Packages and components](guides/packages.md).
+**Non-interactive CI / agent setup.** Set `GIZ_YES=1` (or pass `--yes` / `-y`) so modular components install without
+prompting, and `GIZ_OFFLINE=1` to refuse network access after setup:
+
+```sh
+GIZ_YES=1 giz component add --yes compiler native
+# Optional embedded GizDB:
+GIZ_YES=1 giz component add --yes embedded
+```
+
+**Plan for the first build.** On Linux x64, the compiler and native tools unpack to ~347 MiB. The first `giz test` or
+`giz live` downloads them on demand unless pre-installed above. Pure-SDK programs build to a single static binary;
+hosted apps linking `@giz/*` domain libraries place only the reachable runtime `.so` libraries alongside the executable
+(defaulting to `dist/` when `-o` is omitted). Run `giz component list` to inspect installed components. See
+[Packages and components](guides/packages.md).
 
 ### Platforms
 

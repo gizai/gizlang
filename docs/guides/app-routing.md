@@ -36,7 +36,14 @@ Every page automatically accesses ambient bindings in its script and markup:
 A `.giz` page whose subject is gone or is not the person's calls `Pages.answer(props, response)`: the request gets that
 answer (a 404, a 403 or a redirect) in place of the page and its layouts.
 
-In `.ghtml`, `table(Todo, "id desc")` and `url("all")` are declarative compiler statements that register reactive tables and URL query synchronization. In standalone `.giz` files, access the table through `props.context.table<Todo>("id desc")`.
+In `.ghtml` pages, use the syntax matching your project's entry language (never mix the two in one project):
+
+| Dialect | Entry file | URL state in `.ghtml` | Table binding in `.ghtml` | Table access in `.giz` endpoints |
+| --- | --- | --- | --- | --- |
+| **Native Gizlang** (recommended) | `main.giz` | `let filter = "all" @url;` | `const todos = table<Todo>("id desc");` | `Table.table<Todo>(props.context, "id desc")` |
+| **TypeScript** | `app.ts` | `let filter: string = url("all");` | `const todos = table(Todo, "id desc");` | `Table.table<Todo>(props.context, "id desc")` |
+
+In standalone `.giz` API endpoints (`pages/api/*.giz`), `table` is not a keyword and `props.context` has no `.table` method; import `* as Table from "@giz/app/table"` and call `Table.table<Todo>(props.context, "id desc")`.
 
 ## Declare routes and read parameters
 

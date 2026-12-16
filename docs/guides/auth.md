@@ -35,8 +35,28 @@ app({ tables: [Todo], admin: "/admin", owner }).listen(8080);
 
 - `owner` makes the owner's account on the first run and signs it in after that. An account that exists with another
   password is refused, never overwritten: changing `APP_PASSWORD` does not change the stored password.
-- With an owner, the app serves `Auth.routes` at `/auth/…`, and each page asks as the person of the session. The Gate
-  judges each read and write.
+- With an owner (or `app.signIn(Pages.People)`), the app serves `Auth.routes` at `/auth/…`, and each page asks as the
+  person of the session (or `"public"` when unauthenticated). **Default-deny Gate warning:** enabling sign-in activates
+  default-deny policies on every table, so public pages will silently render empty lists until you either mark public
+  catalog tables with `@Model.PublicRead` (or `publicRead: true` in TypeScript `schema()`) or grant `Security.Role.viewer()`
+  via `Policy.grant(principal, { space: app.space, type: "table", key: "table_name" }, ...)` executed with `db.write`.
+- Protect route folders in `_middleware.giz` with `Pages.requireSignIn(props)` and `Pages.hasRole(props, target, role)`:
+
+```giz
+import * as Http from "gizlang/http";
+import * as Pages from "@giz/app/pages";
+import * as Security from "gizlang/security";
+
+export function before(props: Pages.Props): Option<Http.Response> {
+    const redirect = Pages.requireSignIn(props);
+    if (redirect !== undefined) { return redirect; }
+    const orders: Security.ResourceRef = { space: "app", type: "table", key: "orders" };
+    if (!Pages.hasRole(props, orders, Security.Role.manager())) {
+        return Http.text(403, "Manager role required.");
+    }
+    return undefined;
+}
+```
 - The owner signs in with the password; no sign-in link is mailed. Configure HTTPS and your public origin
   (`APP_ORIGIN`) before public deployment.
 

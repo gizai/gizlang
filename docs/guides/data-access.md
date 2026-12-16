@@ -201,15 +201,16 @@ Three rules keep writes safe:
 ## Scope data access to the caller
 
 A `Db` from `Data.open` is trusted. At a page, an API or an agent's tool, use `db.as(space, principal)`:
-it gives a `Db` whose every verb the Gate judges (`gizmodel/gate`, `gizmodel/policy`; the annotations are in
+it gives a `Db` whose every verb the Gate judges (`@giz/model/gate`, `@giz/model/policy`; the annotations are in
 [Model your data](model.md#judge-rows-and-fields-with-the-model)).
 
 - A row that the caller may not read is absent from `rows`, `first`, `one` and `count`.
 - A field that the caller may not read is none. Declare such a field (`@Model.Read`) optional in its type;
   a field that is not optional shows the empty value of its type in a typed record.
 - `insert`, `save` and `remove` need the write role. `save` writes only the fields the caller may write.
-- A scoped `Db` refuses `sql`, a bulk `update`, and a read of a projection, a summary or a union: those have no
-  stored row to judge. Summarize on a trusted `Db`, or read the rows and fold them.
+- A scoped `Db` supports read-only `select`, `summarize`, `join`, `leftJoin`, `union`, and `sum` while applying
+  row policies and `@Model.Read` column masks to every underlying base table before outer filtering or aggregation.
+  Raw `sql` and bulk `update` remain refused on a scoped `Db`.
 - `scoped.trusted()` is the same `Db` without the caller, for the host's own work (a worker's claim, an audit line).
 
 GizApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`,
@@ -242,7 +243,7 @@ function main(): void {
   told; read again through the Gate.
 - A SQL store needs `{ live: true }`: the `Db` then writes a change notice
   in the same transaction as each write. A client that writes to that database another way is not seen. A server
-  that receives an external change stream keeps its own feed (`gizmodel/relay`, `Relay.ingest` after the source
+  that receives an external change stream keeps its own feed (`@giz/model/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,
   `Data.inside(tx)` is the `Db` of that transaction.
 - A GizApp page follows its reads for you; see [GizApp live updates](app-live.md#live-updates).
@@ -275,17 +276,17 @@ with your database's migration tools.
 | MySQL/ODBC does not connect | Driver manager, driver, DSN, credentials | Run one `db.sql("SELECT 1")` first |
 | A read is a 413 | `rowLimit` of the `Db` | Page with `limit`, or read with `stream` |
 | `save` is a 409 | Another writer saved the record | Read it again and save again |
-| A scoped read is a 403 | The query is a projection, a summary or a union | Read the stored records |
+| A scoped read is a 403 | The query references an unregistered table or the caller lacks read grants | Register the `@Model.Table` shape and grant read access (or mark `@Model.PublicRead`) |
 | A change does not reach the watch | Was the write made through this `Db`? | Use `{ live: true }`, or ingest the external change stream |
 
 ## Reference
 
 | Module | Responsibility |
 | --- | --- |
-| `gizmodel/data` | `Data.open`, `Db` and its verbs, scopes, transactions, watches |
-| `gizmodel/query` | `Query<R>` and its operators |
-| `gizmodel/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
+| `@giz/model/data` | `Data.open`, `Db` and its verbs, scopes, transactions, watches |
+| `@giz/model/query` | `Query<R>` and its operators |
+| `@giz/model/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
 | `gizlang/sql` | The SQL driver under a `Db`: SQLite, PostgreSQL and ODBC |
 
 A framework that builds queries at run time (a grid over any Shape) uses the tree under `Query`
-(`gizmodel/sql/tree`) and the write specs of `gizmodel/data`. An application does not need them.
+(`@giz/model/sql/tree`) and the write specs of `@giz/model/data`. An application does not need them.

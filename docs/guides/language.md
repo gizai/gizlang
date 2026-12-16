@@ -823,8 +823,8 @@ function main(): void {
     const slow = Task.spawn(() => { Task.sleep(20); return fib(20); });
     const fast = Task.spawn(() => { return fib(10); });
     try {
-        console.log("fast: " + string(try Task.join(fast)));
-        console.log("slow: " + string(try Task.join(slow)));
+        console.log("fast: " + string(Task.join(fast)));
+        console.log("slow: " + string(Task.join(slow)));
     } catch (f) {
         console.log("task failed: " + string(f.code));
     }
@@ -875,7 +875,7 @@ function divide(a: i64, b: i64): i64 {
 function main(): void {
     const bad = Task.spawn(() => { return divide(1, 0); });
     try {
-        console.log("value: " + string(try Task.join(bad)));
+        console.log("value: " + string(Task.join(bad)));
     } catch (f) {
         console.log("task fault: " + string(f.code));
     }
@@ -899,10 +899,10 @@ A helper takes the narrowest value it needs, such as a `Dir` for files, and only
 import {System, Dir, IoError} from "gizlang/system";
 
 function saveAndCount(dir: Dir, name: string): i64 throws IoError {
-    try dir.writeFile(name, utf8("line one\nline two\n"));
-    const data = try dir.readFile(name);
+    dir.writeFile(name, utf8("line one\nline two\n"));
+    const data = dir.readFile(name);
     const text = string(data);
-    try dir.remove(name);
+    dir.remove(name);
     return text.split("\n").length - 1;
 }
 
@@ -910,9 +910,9 @@ function main(): void {
     const args = sys.arguments();
     console.log("arguments: " + string(args.length));
     try {
-        const dir = try sys.files();
+        const dir = sys.files();
         console.log("lines: " + string(saveAndCount(dir, "notes.txt")));
-        const data = try dir.readFile("missing.txt");
+        const data = dir.readFile("missing.txt");
         console.log("read " + string(data.length));
     } catch (e) {
         console.log("io error: " + e.message());
@@ -943,22 +943,19 @@ import * as Task from "gizlang/task";
 
 function ping(port: i64): void {
     try {
-        const stream = try sys.connect("127.0.0.1", port);
+        using stream = sys.connect("127.0.0.1", port);
         stream.write(utf8("ping"));
-        stream.dispose();
     } catch (e) {
         console.log("connect failed: " + e.message());
     }
 }
 
 function serveOne(): string throws IoError {
-    const listener = try sys.listen("127.0.0.1", 0);
+    using listener = sys.listen("127.0.0.1", 0);
     const port = listener.port();
     const client = Task.spawn(() => { ping(port); return 0; });
-    const conn = try listener.accept();
-    const data = try conn.readAll();
-    conn.dispose();
-    listener.dispose();
+    using conn = listener.accept();
+    const data = conn.readAll();
     Task.join(client);
     return string(data);
 }
