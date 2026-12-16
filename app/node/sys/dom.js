@@ -361,7 +361,13 @@ const host = {
     const { h, cache } = headersOf(headers);
     if (method == "GET" && cache != "no-store") {
       const hit = takePrefetch(url);
-      if (hit) { hit.then(done); return; }
+      if (hit) {
+        hit.then((res) => {
+          if (res) done(res);
+          else send(url, { method, headers: h, cache, body: undefined }, done);
+        });
+        return;
+      }
     }
     send(url, { method, headers: h, cache, body: method == "GET" || method == "HEAD" ? undefined : body }, done);
   },
@@ -469,7 +475,7 @@ function prefetchable(a) {
   try {
     const u = new URL(raw, D.baseURI);
     if (u.origin != location.origin) return "";
-    if (u.pathname == "/logout" || u.pathname.startsWith("/auth/")) return "";
+    if (u.pathname == "/logout" || u.pathname == "/login" || u.pathname == "/signup" || u.pathname.startsWith("/auth/")) return "";
     if (u.pathname == location.pathname && u.search == location.search) return "";
     return u.href;
   } catch { return ""; }
@@ -480,9 +486,23 @@ function warmPrefetch(url) {
   const prev = prefetchCache.get(url);
   if (prev && now - prev.at < PREFETCH_TTL_MS) return;
   if (prefetchCache.size >= PREFETCH_MAX) prefetchCache.delete(prefetchCache.keys().next().value);
-  const p = new Promise((resolve) => {
-    send(url, { method: "GET", headers: { accept: "text/html, application/xhtml+xml" } }, resolve);
-  });
+  const p = fetch(url, {
+    method: "GET",
+    headers: { accept: "text/html, application/xhtml+xml", "x-giz-prefetch": "1" },
+    redirect: "manual",
+  }).then(
+    (r) => {
+      if (r.type == "opaqueredirect" || r.status < 200 || r.status >= 300) {
+        prefetchCache.delete(url);
+        return null;
+      }
+      return r.text().then((t) => answer(r.status, (n) => r.headers.get(n), r.url, t), () => null);
+    },
+    () => {
+      prefetchCache.delete(url);
+      return null;
+    },
+  );
   prefetchCache.set(url, { at: now, p });
 }
 
