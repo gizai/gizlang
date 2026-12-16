@@ -589,8 +589,15 @@ int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t 
     start.StartupInfo.hStdInput = standard[0]; start.StartupInfo.hStdOutput = standard[1]; start.StartupInfo.hStdError = standard[2];
     if (count && !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unique, count * sizeof(HANDLE), NULL, NULL)) { result = EINVAL; goto done; }
     start.lpAttributeList = list;
+#ifndef CREATE_NO_WINDOW
+#define CREATE_NO_WINDOW 0x08000000u
+#endif
+    DWORD create_flags = EXTENDED_STARTUPINFO_PRESENT;
+    if (GetConsoleWindow() == NULL || (actions && (actions->standard[0] >= 0 || actions->standard[1] >= 0 || actions->standard[2] >= 0))) {
+        create_flags |= CREATE_NO_WINDOW;
+    }
     PROCESS_INFORMATION made;
-    if (!CreateProcessW(program, wide_line, NULL, NULL, count > 0, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &start.StartupInfo, &made)) {
+    if (!CreateProcessW(program, wide_line, NULL, NULL, count > 0, create_flags, NULL, NULL, &start.StartupInfo, &made)) {
         result = errno_of(GetLastError()); goto done;
     }
     CloseHandle(made.hThread);
