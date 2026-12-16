@@ -297,19 +297,51 @@ ssize_t readlinkat(int directory, const char *name, char *out, size_t size) {
     if (tag == IO_REPARSE_TAG_SYMLINK && (flags & 1)) for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
     return n;
 }
+/* Apply a protected owner-only NTFS DACL ("D:P(A;;FA;;;OW)") when owner-only POSIX mode bits (e.g. 0600) are requested. */
+static void apply_owner_only_dacl(HANDLE writable) {
+    typedef BOOL (WINAPI *fn_convert_sddl)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+    typedef BOOL (WINAPI *fn_get_dacl)(PSECURITY_DESCRIPTOR, LPBOOL, PACL *, LPBOOL);
+    typedef DWORD (WINAPI *fn_set_sec_info)(HANDLE, DWORD, DWORD, PSID, PSID, PACL, PACL);
+    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    if (!adv) adv = LoadLibraryW(L"advapi32.dll");
+    if (!adv) return;
+    fn_convert_sddl convert_sddl = (fn_convert_sddl)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
+    fn_get_dacl get_dacl = (fn_get_dacl)GetProcAddress(adv, "GetSecurityDescriptorDacl");
+    fn_set_sec_info set_sec_info = (fn_set_sec_info)GetProcAddress(adv, "SetSecurityInfo");
+    if (!convert_sddl || !get_dacl || !set_sec_info) return;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!convert_sddl(L"D:P(A;;FA;;;OW)", 1 /* SDDL_REVISION_1 */, &sd, NULL) || !sd) return;
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = NULL;
+    if (get_dacl(sd, &present, &dacl, &defaulted) && present && dacl) {
+        /* SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4, PROTECTED_DACL_SECURITY_INFORMATION=0x80000000 */
+        (void)set_sec_info(writable, 1, 0x80000004u, NULL, NULL, dacl, NULL);
+    }
+    LocalFree(sd);
+}
+
 /* The only mode bit Windows keeps is write (the read-only attribute); a directory's mode does not change, so it returns
- * before a write-attribute handle is opened. FILE must allow reading attributes. */
+ * before a write-attribute handle is opened. FILE must allow reading attributes; owner-only mode also sets NTFS DACL. */
 static int set_mode(HANDLE file, int mode) {
     FILE_BASIC_INFO basic;
     if (!GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic)) return failed(GetLastError());
     if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    const int owner_only = (mode & 0077) == 0;
     DWORD attributes = (mode & 0200) ? basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY : basic.FileAttributes | FILE_ATTRIBUTE_READONLY;
-    if (attributes == basic.FileAttributes) return 0;
-    HANDLE writable = ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (!owner_only && attributes == basic.FileAttributes) return 0;
+    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (owner_only ? WRITE_DAC : 0);
+    HANDLE writable = ReOpenFile(file, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (writable == INVALID_HANDLE_VALUE && owner_only) {
+        writable = ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    }
     if (writable == INVALID_HANDLE_VALUE) return failed(GetLastError());
-    basic.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
-    basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = basic.LastWriteTime.QuadPart = basic.ChangeTime.QuadPart = 0;
-    int result = SetFileInformationByHandle(writable, FileBasicInfo, &basic, sizeof basic) ? 0 : failed(GetLastError());
+    int result = 0;
+    if (attributes != basic.FileAttributes) {
+        basic.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
+        basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = basic.LastWriteTime.QuadPart = basic.ChangeTime.QuadPart = 0;
+        result = SetFileInformationByHandle(writable, FileBasicInfo, &basic, sizeof basic) ? 0 : failed(GetLastError());
+    }
+    if (result == 0 && owner_only) apply_owner_only_dacl(writable);
     CloseHandle(writable);
     return result;
 }
