@@ -242,6 +242,27 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
     close(input[0]); close(output[1]);
     size_t got = 0;
     if (spawned) {
+#ifdef _WIN32
+        /* CRT pipes on Windows are blocking and cannot be passed to WSAPoll (win32.c poll); the child reads stdin to EOF before writing its output line. */
+        size_t written = 0;
+        while (written < length) {
+            ssize_t n = write(input[1], source + written, length - written);
+            if (n > 0) { written += (size_t)n; }
+            else if (n < 0 && errno == EINTR) {}
+            else break;
+        }
+        close(input[1]);
+        for (;;) {
+            char discard[256];
+            void *buf = got + 1 < capacity ? (void *)(out + got) : (void *)discard;
+            size_t want = got + 1 < capacity ? capacity - 1 - got : sizeof discard;
+            ssize_t n = read(output[0], buf, want);
+            if (n > 0) { if (got + 1 < capacity) got += (size_t)n; }
+            else if (n < 0 && errno == EINTR) {}
+            else break;
+        }
+        close(output[0]);
+#else
         int in_fl = fcntl(input[1], F_GETFL, 0);
         if (in_fl >= 0) fcntl(input[1], F_SETFL, in_fl | O_NONBLOCK);
         int out_fl = fcntl(output[0], F_GETFL, 0);
@@ -284,6 +305,7 @@ static int run_cli(const char *cli, const char *word, const char *source, size_t
         }
         if (in_open) close(input[1]);
         if (out_open) close(output[0]);
+#endif
     } else {
         close(input[1]); close(output[0]);
     }
