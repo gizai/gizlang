@@ -401,7 +401,7 @@ char *tmpnam(char *name);
 #define fopen64 fopen
 #define tmpfile64 tmpfile
 
-/* fcntl.h: the asm-generic open flags; gizlang/linux openFlags (sdk/core/linux.giz) translates them for AArch64 and Xtensa. */
+/* fcntl.h: native Linux open flags for each CPU (matching glibc and the kernel UAPI). */
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -416,16 +416,24 @@ char *tmpnam(char *name);
 #define O_DSYNC 0x1000
 #define O_ASYNC 0x2000
 #define FASYNC O_ASYNC
+#ifdef __aarch64__
+#define O_DIRECTORY 0x4000
+#define O_NOFOLLOW 0x8000
+#define O_DIRECT 0x10000
+#define O_LARGEFILE 0x20000
+#define O_TMPFILE 0x404000
+#else
 #define O_DIRECT 0x4000
 #define O_LARGEFILE 0
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW 0x20000
+#define O_TMPFILE 0x410000
+#endif
 #define O_NOATIME 0x40000
 #define O_CLOEXEC 0x80000
 #define O_SYNC 0x101000
 #define O_RSYNC O_SYNC
 #define O_PATH 0x200000
-#define O_TMPFILE 0x410000
 #define F_DUPFD 0
 #define F_GETFD 1
 #define F_SETFD 2
@@ -528,11 +536,21 @@ int fallocate(int fd, int mode, off_t offset, off_t length);
 #define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 #define UTIME_NOW ((1l << 30) - 1l)
 #define UTIME_OMIT ((1l << 30) - 2l)
+#ifdef __x86_64__
 struct stat {
     dev_t st_dev; ino_t st_ino; nlink_t st_nlink; mode_t st_mode; uid_t st_uid; gid_t st_gid; unsigned __pad0;
     dev_t st_rdev; off_t st_size; blksize_t st_blksize; blkcnt_t st_blocks;
     struct timespec st_atim, st_mtim, st_ctim;
+    long __glibc_reserved[3];
 };
+#else
+struct stat {
+    dev_t st_dev; ino_t st_ino; mode_t st_mode; uint32_t st_nlink; uid_t st_uid; gid_t st_gid;
+    dev_t st_rdev; unsigned long __pad1; off_t st_size; int st_blksize; int __pad2; blkcnt_t st_blocks;
+    struct timespec st_atim, st_mtim, st_ctim;
+    unsigned __glibc_reserved[2];
+};
+#endif
 #define st_atime st_atim.tv_sec
 #define st_mtime st_mtim.tv_sec
 #define st_ctime st_ctim.tv_sec
@@ -1970,6 +1988,8 @@ void backtrace_symbols_fd(void *const *frames, int size, int fd);
 #define AT_EXECFN 31
 #define AT_SYSINFO_EHDR 33
 unsigned long getauxval(unsigned long type);
+unsigned long __getauxval(unsigned long type);
+extern uintptr_t __stack_chk_guard;
 typedef long jmp_buf[32];
 typedef long sigjmp_buf[32];
 int setjmp(jmp_buf environment) __attribute__((returns_twice));
