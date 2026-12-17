@@ -7,8 +7,6 @@
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
 #   GIZ_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
-#   GIZ_OPEN=desk (install DeskAct, add a Start menu shortcut and open it),
-#   GIZ_OPEN=chat (install local chat, add a Start menu shortcut and open it),
 #   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
@@ -20,37 +18,6 @@
 '@ -split "`n" | Where-Object { $_.Trim() -ne '' }
 	# throw, not exit: under irm | iex, exit would close the terminal.
 	function Fail($Message) { throw "@COMMAND@-install: $Message" }
-@WINDOWS_SHORTCUTS@
-	function New-GizDeskShortcut {
-		param($GizExe, $Programs)
-		New-GizShortcut $GizExe $Programs 'DeskAct (CLI)' {
-			$ErrorActionPreference='Stop'
-			try {
-				$Port=8080
-				if ($env:GIZDESK_PORT) { $Port=[int]$env:GIZDESK_PORT }
-				if ($Port -lt 1 -or $Port -gt 65535) { throw 'Invalid GIZDESK_PORT.' }
-				$Url='http://127.0.0.1:'+$Port
-				$env:LISTEN='127.0.0.1'
-				$env:PORT=$env:TLS_DOMAINS=$null
-				$Desk=$null
-				$End=[datetime]::UtcNow.AddSeconds(60)
-				do {
-					$Health=try { Invoke-RestMethod ($Url+'/healthz') -TimeoutSec 2 -MaximumRedirection 0 } catch {}
-					if ($Health.app -eq 'gizdesk' -and $Health.ok) { Start-Process $Url; return }
-					if ($Health -or ($Desk -and $Desk.HasExited)) { break }
-					if (!$Desk) { $Desk=Start-Process '.\giz.exe' 'desk' -WindowStyle Minimized -PassThru }
-					Start-Sleep -Milliseconds 350
-				} while ([DateTime]::UtcNow -lt $End)
-				throw 'Desk did not start. Check the minimized window and GIZDESK_PORT.'
-			} catch {
-				(New-Object -ComObject WScript.Shell).Popup($_.Exception.Message,30,'DeskAct (CLI)',16)
-				exit 1
-			}
-		}
-	}
-	$OpenDesk = $env:GIZ_OPEN -eq 'desk'
-	$OpenChat = $env:GIZ_OPEN -eq 'chat'
-	if ($OpenDesk -or $OpenChat) { Remove-Item Env:GIZ_OPEN }
 	$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
 	$Target = "$Arch-pc-windows-gnu"
 	$Wanted = if ($env:@VARIABLES@_VERSION) { $env:@VARIABLES@_VERSION.Trim() } else { '' }
@@ -59,7 +26,6 @@
 		Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue
 	}
 	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
-	if ($OpenChat -and $InstallProfile -eq 'minimal') { $InstallProfile = 'ai' }
 	$ValidProfiles = '@PROFILES_PIPE@'.Split('|')
 	if ($ValidProfiles -notcontains $InstallProfile) {
 		Fail "unknown GIZ_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
@@ -179,12 +145,10 @@
 		$LegacyExe = Join-Path $Bin 'gizlang.exe'
 		if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
 		Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
-		if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH -or $OpenDesk) {
+		if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
 			$CompArgs = @('component', 'add')
 			if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
 			if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
-			if ($OpenDesk -and $CompArgs -notcontains 'desk') { $CompArgs += 'desk' }
-			if ($OpenChat -and $InstallProfile -ne 'ai' -and $CompArgs -notcontains 'llm') { $CompArgs += 'llm' }
 			# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
 			$CompArgs += '--yes'
 			$PrevEAP = $ErrorActionPreference
@@ -197,13 +161,6 @@
 			}
 			if ($CompCode -ne 0) { Fail "component installation failed for profile=$InstallProfile" }
 		}
-		if ($OpenDesk) {
-			& $GizExe desk --version
-			if ($LASTEXITCODE -ne 0) { Fail 'Desk could not start. Check your installation.' }
-			$DeskLink = New-GizDeskShortcut $GizExe ([Environment]::GetFolderPath('Programs'))
-		} elseif ($OpenChat) {
-			$ChatLink = New-GizChatShortcut $GizExe ([Environment]::GetFolderPath('Programs'))
-		}
 	} finally {
 		if ($null -eq $PrevVersion) { Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue }
 		else { $env:@VARIABLES@_VERSION = $PrevVersion }
@@ -215,13 +172,7 @@
 		Write-Host "OK Gizlang $Version installed ($GizExe)"
 	}
 	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
-	if ($OpenDesk) {
-		Write-Host 'Open DeskAct (CLI) again from the Windows Start menu. Keep the minimized Desk window open while you work.'
-		Start-Process $DeskLink
-	} elseif ($OpenChat) {
-		Write-Host 'Open GizStack Chat again from the Windows Start menu. Close the minimized server window to stop it.'
-		Start-Process $ChatLink
-	} elseif (-not $env:NO_NEXT) {
+	if (-not $env:NO_NEXT) {
 		Write-Host ''
 		Write-Host '  The first build downloads the compiler and native tools. See giz component list for sizes.'
 		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
