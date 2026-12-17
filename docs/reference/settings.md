@@ -37,6 +37,7 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_LTO` | Link-time optimization mode for size builds (`thin` enables -flto=thin). | build |
 | `GIZLANG_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys appended to the pinned official root keys when verifying @giz/* packages and signed profiles. | packages |
 | `GIZLANG_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
+| `GIZLANG_MACOS_X64_RUNTIME` | Path to the prebuilt macOS x86_64 runtime archive used when linking a standalone Intel macOS executable on a Mac. | build |
 | `GIZ_NO_SEED` | 1 skips automatic execution of project `seed.giz` during `giz live` and `giz verify`. | live, verify |
 | `GIZ_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://gizstack.com/v1/check`). | check |
 | `GIZLANG_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
