@@ -1145,21 +1145,25 @@ typedef struct Gizlang_Thread *pthread_t;
 typedef struct { int __detached; size_t __stack_size; void *__stack; size_t __guard; void *__affinity; size_t __affinity_size; short __policy; short __inherit; int __priority; } pthread_attr_t;
 typedef struct { int __type; } pthread_mutexattr_t;
 /* glibc's layout and size: a loaded object built on glibc keeps its own mutexes, and its static initializers. */
+#ifdef __aarch64__
+typedef struct { volatile int __state; int __count; volatile int __owner; int __users; int __type; int __reserved[7]; } pthread_mutex_t;
+#else
 typedef struct { volatile int __state; int __count; volatile int __owner; int __users; int __type; int __reserved[5]; } pthread_mutex_t;
+#endif
 typedef struct { int __clock; } pthread_condattr_t;
 typedef struct { volatile int __sequence; int __clock; } pthread_cond_t;
 typedef struct { int __unused; } pthread_rwlockattr_t;
-typedef struct { volatile int __state; volatile int __waiters; } pthread_rwlock_t;
+typedef struct { volatile int __state; volatile int __waiters; int __shared; } pthread_rwlock_t;
 typedef unsigned pthread_key_t;
 typedef volatile int pthread_once_t;
 typedef struct { int __unused; } pthread_barrierattr_t;
 typedef struct { volatile int __count; volatile int __round; int __limit; volatile int __lock; } pthread_barrier_t;
 typedef volatile int pthread_spinlock_t;
-typedef struct { volatile int __value; volatile int __waiters; } sem_t;
+typedef struct { volatile int __value; volatile int __waiters; int __shared; } sem_t;
 #define PTHREAD_MUTEX_INITIALIZER { 0, 0, 0, 0, 0, { 0 } }
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP { 0, 0, 0, 0, 1, { 0 } }
 #define PTHREAD_COND_INITIALIZER { 0, 0 }
-#define PTHREAD_RWLOCK_INITIALIZER { 0, 0 }
+#define PTHREAD_RWLOCK_INITIALIZER { 0, 0, 0 }
 #define PTHREAD_ONCE_INIT 0
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1
