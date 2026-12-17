@@ -47,12 +47,26 @@ static int widen(const char *text, wchar_t *out, int capacity) {
     for (wchar_t *at = out; *at; at++) if (*at == L'/') *at = L'\\';
     return n - 1;
 }
+/* A Windows GUI subsystem binary (/SUBSYSTEM:WINDOWS) starts with no console and no redirected standard handles
+ * unless the parent attached pipes or files; UCRT leaves _fileno(stdout/stderr) at -2 so console.log fails with EBADF.
+ * Bind any disconnected standard stream to NUL while leaving attached consoles, pipes and files untouched. */
+static void attach_detached_stream(FILE *stream, const char *mode) {
+    int fd = _fileno(stream);
+    if (fd >= 0) {
+        intptr_t os = _get_osfhandle(fd);
+        if (os != -1 && os != 0 && (GetFileType((HANDLE)os) != FILE_TYPE_UNKNOWN || GetLastError() != NO_ERROR)) return;
+    }
+    (void)freopen("NUL", mode, stream);
+}
 /* The console's output code page while this program runs: UTF-8, as the text it prints is. In the ANSI page (949 on
  * a Korean Windows) the console read the bytes of a UTF-8 character as other ones: a check mark showed as two "?".
  * The page the shell had comes back at exit, so the programs after this one see the console they had. */
 static UINT console_page;
 static void console_page_back(void) { SetConsoleOutputCP(console_page); }
 void gizlang_win32_utf8_console(void) {
+    attach_detached_stream(stdin, "r");
+    attach_detached_stream(stdout, "w");
+    attach_detached_stream(stderr, "w");
     DWORD mode;
     if (!GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) && !GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode)) return;
     console_page = GetConsoleOutputCP();
