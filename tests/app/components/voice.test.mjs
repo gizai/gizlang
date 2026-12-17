@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { listening, level, frame, arrived, next, shown, isVideo, pcm16, samples16, opening, scheduled, START_MS, PAUSE_MS } from "../../../app/components/src/voice.js";
+import { listening, level, loudnessDb, matchQuickVoiceCommand, frame, arrived, next, shown, isVideo, pcm16, samples16, opening, scheduled, START_MS, PAUSE_MS } from "../../../app/components/src/voice.js";
 
 const speak = (st, from, ms, rms = 0.2) => { let did = []; for (let t = from; t <= from + ms; t += 20) { const d = frame(st, rms, t); if (d) did.push(d); } return did; };
 
@@ -72,4 +72,16 @@ test("a call's audio is 16-bit PCM both ways, and its frames play one after anot
   const first = scheduled(0, 10, 0.1);
   assert.equal(first.start, 10.05);
   assert.equal(scheduled(first.next, 10.02, 0.1).start, first.next);
+});
+
+test("loudnessDb maps RMS amplitudes to dBFS normalized energy and detects fast voice commands", () => {
+  assert.equal(loudnessDb(0), 0);
+  assert.equal(loudnessDb(-1), 0);
+  assert.ok(loudnessDb(0.05) > 0.6 && loudnessDb(0.05) < 0.85);
+  assert.equal(loudnessDb(1), 1);
+  assert.equal(matchQuickVoiceCommand("Scroll down."), "scroll_down");
+  assert.equal(matchQuickVoiceCommand("스크롤 내려"), "scroll_down");
+  assert.equal(matchQuickVoiceCommand("일시정지"), "pause_ai");
+  assert.equal(matchQuickVoiceCommand("再開。"), "resume_ai");
+  assert.equal(matchQuickVoiceCommand("what is on my screen"), "");
 });
