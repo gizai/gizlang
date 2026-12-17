@@ -1489,6 +1489,14 @@ static int shell_command(const char *program,char **args){
     if(_stricmp(name,"cmd.exe")&&_stricmp(name,"cmd"))return 0;
     return args&&args[0]&&args[1]&&!strcmp(args[1],"/d")&&args[2]&&!strcmp(args[2],"/s")&&args[3]&&!strcmp(args[3],"/c")&&args[4]&&args[4][0]=='"';
 }
+/* True when standard descriptor FD (0..2) is backed by a live OS handle on Windows. A GUI-subsystem app has
+ * GetConsoleWindow() == NULL and unbacked standard handles: passing UV_INHERIT_FD blocks libuv's CREATE_NO_WINDOW. */
+static int win_has_std_handle(int fd){
+    static const DWORD ids[3]={STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE};
+    if(fd<0||fd>2)return 0;
+    HANDLE h=GetStdHandle(ids[fd]);
+    return h&&h!=INVALID_HANDLE_VALUE&&GetFileType(h)!=FILE_TYPE_UNKNOWN;
+}
 #endif
 int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,char **args,
                          const char *cwd,char **env,const int modes[3],Gizlang_TCP *pipes[3],
@@ -1517,8 +1525,18 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     }
     for(int i=0;i<3;i++)pipes[i]=NULL;
     int fail_code=0;
+#ifdef _WIN32
+    const int win_headless=(GetConsoleWindow()==NULL);
+#endif
     for(int i=0;i<3;i++){
-        if(modes[i]==0){stdio[i].flags=UV_INHERIT_FD;stdio[i].data.fd=i;}
+        if(modes[i]==0){
+#ifdef _WIN32
+            if(win_headless&&!win_has_std_handle(i)){stdio[i].flags=UV_IGNORE;}
+            else{stdio[i].flags=UV_INHERIT_FD;stdio[i].data.fd=i;}
+#else
+            stdio[i].flags=UV_INHERIT_FD;stdio[i].data.fd=i;
+#endif
+        }
         else if(modes[i]==1){
             pipes[i]=pipe_create(runtime,world);if(!pipes[i]){fail_code=UV_ENOMEM;goto fail_pipes;}
             stdio[i].flags=UV_CREATE_PIPE|(i==0?UV_READABLE_PIPE:UV_WRITABLE_PIPE);
@@ -1545,6 +1563,9 @@ int32_t gizlang_io_spawn(Gizlang_IO *runtime,uint64_t world,const char *program,
     }
 #ifdef _WIN32
     if(shell_command(program,args))options.flags|=UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
+    /* Suppress flashing conhost.exe windows for console children from GUI apps or captured/ignored spawns,
+     * while preserving SW_SHOWDEFAULT for GUI children (browsers, Explorer). */
+    if(win_headless||(modes[0]!=0&&modes[1]!=0&&modes[2]!=0))options.flags|=UV_PROCESS_WINDOWS_HIDE_CONSOLE;
 #endif
     options.stdio_count=3+handed_count;options.stdio=stdio;options.exit_cb=process_exited;
     if(detached)options.flags|=UV_PROCESS_DETACHED;

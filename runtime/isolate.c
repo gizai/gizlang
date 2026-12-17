@@ -534,7 +534,8 @@ static int run_low(const wchar_t *command) {
         if (job) CloseHandle(job);
         free(line); CloseHandle(low); return -1;
     }
-    BOOL started = line && CreateProcessAsUserW(low, NULL, line, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &start, &made);
+    DWORD create_flags = CREATE_SUSPENDED | (GetConsoleWindow() == NULL ? CREATE_NO_WINDOW : 0u);
+    BOOL started = line && CreateProcessAsUserW(low, NULL, line, NULL, NULL, TRUE, create_flags, NULL, NULL, &start, &made);
     free(line); CloseHandle(low);
     if (!started) { CloseHandle(job); return -1; }
     if (!AssignProcessToJobObject(job, made.hProcess)) {

@@ -2635,10 +2635,20 @@ int64_t gizlang_system_exec(int32_t *status,Gizlang_Context *context,int64_t sys
      * status. libuv quotes the arguments as the C runtime parses them; _spawnvp would split one with a space. */
     {
         uv_loop_t loop;uv_process_t process;int64_t code=1;
-        uv_stdio_container_t stdio[3];
-        for(int fd=0;fd<3;fd++){stdio[fd].flags=UV_INHERIT_FD;stdio[fd].data.fd=fd;}
+        uv_stdio_container_t stdio[3]={{0}};
+        const int win_headless=(GetConsoleWindow()==NULL);
+        static const DWORD std_ids[3]={STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE};
+        for(int fd=0;fd<3;fd++){
+            HANDLE h=win_headless?GetStdHandle(std_ids[fd]):INVALID_HANDLE_VALUE;
+            if(win_headless&&(!h||h==INVALID_HANDLE_VALUE||GetFileType(h)==FILE_TYPE_UNKNOWN)){
+                stdio[fd].flags=UV_IGNORE;
+            }else{
+                stdio[fd].flags=UV_INHERIT_FD;stdio[fd].data.fd=fd;
+            }
+        }
         uv_process_options_t options={0};
         options.file=program;options.args=args;options.env=env;options.stdio_count=3;options.stdio=stdio;
+        if(win_headless)options.flags|=UV_PROCESS_WINDOWS_HIDE_CONSOLE;
         options.exit_cb=exec_exited;
         if((result=uv_loop_init(&loop))<0)goto done;
         process.data=&code;
