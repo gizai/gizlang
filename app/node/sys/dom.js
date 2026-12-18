@@ -209,7 +209,11 @@ const page = {
   submit: (f) => at(f).submit(),
   showPopover: (n) => { try { at(n).showPopover(); } catch {} },
   hidePopover: (n) => { try { at(n).hidePopover(); } catch {} },
-  popovers: () => list(open.filter((e) => e.isConnected && e.matches(":popover-open"))),
+  // The document says what is open. The order is the toggle events', which come late: one just opened is last.
+  popovers: () => {
+    const now = [...D.querySelectorAll(":popover-open")];
+    return list([...open.filter((e) => now.includes(e)), ...now.filter((e) => !open.includes(e))]);
+  },
   showModal: (n) => { if (!at(n).open) at(n).showModal(); },
   close: (n) => at(n).close(),
   box: (n) => {
