@@ -990,6 +990,10 @@ captures included. A closure that an older generation made and still holds (a se
 a callback) runs its lambda's newest code at its next call (`runtime/live.giz` gizlang_live_closure).
 Called outside a live call, a closure does not hold its table: a closure that runs a server's loop
 for the life of its thread serves each request with the newest generation. A lambda whose captures or types changed is a new one: the closures made before keep the old code.
+A loop is the exception, since it can run for the life of the process: in a `while` whose condition or body can wait
+(it does I/O, sleeps or calls a function value), each call by name takes the newest code of that function. So the loop
+of a spawned task follows each swap, but the loop's own statements stay as they were when it began. A loop in a
+function that `main` calls directly, without `Task.spawn`, is part of that one call and keeps its code: spawn it.
 
 The task of an `async` call is part of its call: under `giz live` it keeps that call's code until it ends, even
 when a newer generation runs. A spawned task or thread (`Task.spawn`, `Task.thread`) is work of its own: wherever

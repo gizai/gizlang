@@ -254,7 +254,9 @@ Verification:
 - One publication shows the complete function table.
 - Units register all current definitions, including cached ones. A new table does not inherit deleted definitions.
   An old caller uses its own definition when the pinned table has no matching ABI, while keeping that table's call scope.
-- Named dispatch and indirect callable invocation pin one table for their execution boundary.
+- Named dispatch and indirect callable invocation pin one table for their execution boundary. A call by name in a `while`
+  loop that can wait (its condition or body does I/O) is such a boundary too: the loop of a background task outlives
+  swaps, so each call in it takes the newest definition. Any other call by name stays in its own module, as a direct call.
 - The scheduler saves the table across suspension, and gives it to spawned tasks and threads.
 - Pure parallel workers inherit it without a World and without a change to their allocation budget.
 - Dispatch restores the previous token before a fault propagates.
