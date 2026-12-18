@@ -616,8 +616,50 @@ export function start(make, staleHeader) {
         if (!seen.has(el)) { seen.add(el); io.observe(el); }
       }
     };
+    let lastToastKey = "";
+    let lastToastAt = 0;
+    const showToast = (text, tone) => {
+      const msg = (text || "").trim();
+      if (!msg) return;
+      const key = (tone || "info") + ":" + msg;
+      const now = Date.now();
+      if (key === lastToastKey && now - lastToastAt < 4000) return;
+      lastToastKey = key;
+      lastToastAt = now;
+      const root = D.documentElement;
+      if (!root) return;
+      let host = D.getElementById("giz-toast-host");
+      if (!host) {
+        host = D.createElement("div");
+        host.id = "giz-toast-host";
+        host.setAttribute("data-own", "");
+        host.setAttribute("aria-live", "polite");
+        root.appendChild(host);
+      }
+      const item = D.createElement("div");
+      item.className = "giz-toast";
+      item.dataset.tone = tone || "info";
+      item.setAttribute("role", tone === "bad" ? "alert" : "status");
+      const span = D.createElement("span");
+      span.textContent = msg;
+      const close = D.createElement("button");
+      close.type = "button";
+      close.className = "giz-toast-x";
+      close.setAttribute("aria-label", "Dismiss");
+      close.textContent = "×";
+      const remove = () => { if (item.isConnected) item.remove(); };
+      close.addEventListener("click", remove);
+      item.append(span, close);
+      host.appendChild(item);
+      while (host.children.length > 3) host.firstElementChild.remove();
+      setTimeout(remove, tone === "bad" ? 10000 : 6000);
+    };
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== location.origin || !ev.data || ev.data.type !== "giz:toast") return;
+      showToast(String(ev.data.text || ""), String(ev.data.tone || "info"));
+    });
     const revealAlert = (el) => {
-      if (!el || !el.isConnected || !el.textContent || !el.textContent.trim()) return;
+      if (!el || !el.isConnected || el.closest("#giz-toast-host") || !el.textContent || !el.textContent.trim()) return;
       const r = el.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) return;
       let top = 0;
@@ -632,8 +674,16 @@ export function start(make, staleHeader) {
         }
       }
       if (r.bottom <= top + 4 || r.top >= bottom - 4) {
-        const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-        try { el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" }); } catch { el.scrollIntoView(); }
+        const tone = el.dataset && el.dataset.s === "ok" ? "ok" : (el.dataset && el.dataset.s === "bad") || el.classList.contains("ui-error") || el.getAttribute("role") === "alert" ? "bad" : "info";
+        showToast(el.textContent, tone);
+      }
+    };
+    const collectAlerts = (node, set) => {
+      if (!node || node.nodeType !== 1 || (node.closest && node.closest("#giz-toast-host"))) return;
+      const isAlert = (n) => n.getAttribute && (n.getAttribute("role") === "alert" || n.classList.contains("ui-error") || (n.classList.contains("ui-callout") && (n.dataset.s === "bad" || n.dataset.s === "ok")));
+      if (isAlert(node)) set.add(node);
+      if (node.querySelectorAll) {
+        for (const a of node.querySelectorAll('[role="alert"], .ui-error, .ui-callout[data-s="bad"], .ui-callout[data-s="ok"]')) set.add(a);
       }
     };
     if (typeof MutationObserver === "function" && D.body) {
@@ -653,16 +703,9 @@ export function start(make, staleHeader) {
         for (const rec of records) {
           if (rec.type === "childList" && rec.addedNodes.length > 0) {
             needScan = true;
-            for (const node of rec.addedNodes) {
-              if (node.nodeType !== 1) continue;
-              if (node.getAttribute && node.getAttribute("role") === "alert") pendingAlerts.add(node);
-              else if (node.querySelectorAll) {
-                for (const a of node.querySelectorAll('[role="alert"]')) pendingAlerts.add(a);
-              }
-            }
+            for (const node of rec.addedNodes) collectAlerts(node, pendingAlerts);
           } else if (rec.type === "characterData" && rec.target.parentElement) {
-            const p = rec.target.parentElement;
-            if (p.getAttribute && p.getAttribute("role") === "alert") pendingAlerts.add(p);
+            collectAlerts(rec.target.parentElement, pendingAlerts);
           }
         }
         if (needScan || pendingAlerts.size > 0) schedule();
