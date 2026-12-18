@@ -173,7 +173,7 @@ HANDLER(WebMsg, webmsg, L"{57213f19-00e6-49fa-8e07-898ea01ecbd2}");
 // Integrated Windows 11 caption controls and top-strip window drag (eliminates the blank 32px native title bar).
 static const WCHAR CHROME_JS[] =
     L"(()=>{"
-    L"if(window.__gizWinChrome)return;window.__gizWinChrome=1;"
+    L"if(window!==window.top||window.__gizWinChrome)return;window.__gizWinChrome=1;"
     L"const mount=()=>{"
     L"const root=document.documentElement;if(!root)return;"
     L"root.dataset.winChrome='1';"
