@@ -36,8 +36,12 @@ static void theme(void) {
     COLORREF color = system ? 0xffffffff : dark ? RGB(22,25,31) : RGB(248,250,252);
     DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
     DwmSetWindowAttribute(window, 35, &color, sizeof(color));
+    DWORD mask = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+    WTA_OPTIONS options = {system ? 0 : mask, mask};
+    SetWindowThemeAttribute(window, WTA_NONCLIENT, &options, sizeof(options));
     MARGINS margins = {0, 0, 1, 0};
     DwmExtendFrameIntoClientArea(window, &margins);
+    SetWindowPos(window, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void resize(void) {
