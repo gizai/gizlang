@@ -616,8 +616,44 @@ export function start(make, staleHeader) {
         if (!seen.has(el)) { seen.add(el); io.observe(el); }
       }
     };
+    const revealAlert = (el) => {
+      if (!el || !el.isConnected || !el.textContent || !el.textContent.trim()) return;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return;
+      let top = 0;
+      let bottom = window.innerHeight || D.documentElement.clientHeight;
+      for (let p = el.parentElement; p && p !== D.body; p = p.parentElement) {
+        const oy = getComputedStyle(p).overflowY;
+        if (oy === "auto" || oy === "scroll") {
+          const pr = p.getBoundingClientRect();
+          if (pr.top > top) top = pr.top;
+          if (pr.bottom < bottom) bottom = pr.bottom;
+          break;
+        }
+      }
+      if (r.bottom <= top + 4 || r.top >= bottom - 4) {
+        const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+        try { el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" }); } catch { el.scrollIntoView(); }
+      }
+    };
     if (typeof MutationObserver === "function" && D.body) {
-      new MutationObserver(scanAutoload).observe(D.body, { childList: true, subtree: true });
+      new MutationObserver((records) => {
+        scanAutoload();
+        for (const rec of records) {
+          if (rec.type === "childList") {
+            for (const node of rec.addedNodes) {
+              if (node.nodeType !== 1) continue;
+              if (node.getAttribute && node.getAttribute("role") === "alert") revealAlert(node);
+              else if (node.querySelectorAll) {
+                for (const a of node.querySelectorAll('[role="alert"]')) revealAlert(a);
+              }
+            }
+          } else if (rec.type === "characterData" && rec.target.parentElement) {
+            const a = rec.target.parentElement.closest('[role="alert"]');
+            if (a) revealAlert(a);
+          }
+        }
+      }).observe(D.body, { childList: true, subtree: true, characterData: true });
     }
     scanAutoload();
   }
