@@ -90,7 +90,9 @@ static LRESULT CALLBACK events(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_SETFOCUS:
         if (controller) ICoreWebView2Controller_MoveFocus(controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         break;
-    case WM_SETTINGCHANGE: if (window) theme(); break;
+    case WM_SETTINGCHANGE:
+        if (window && l && !wcscmp((LPCWSTR)l, L"ImmersiveColorSet")) theme();
+        break;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)l;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right-r->left, r->bottom-r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -136,7 +138,8 @@ typedef ICoreWebView2NavigationStartingEventHandlerVtbl NavigationVtbl;
 static HRESULT STDMETHODCALLTYPE navigation_invoke(Navigation *self, ICoreWebView2 *web, ICoreWebView2NavigationStartingEventArgs *args) {
     LPWSTR uri = NULL;
     BOOL gesture = FALSE;
-    size_t origin = 7 + wcscspn(page+7, L"/");
+    const WCHAR *scheme = wcsstr(page, L"://");
+    size_t origin = scheme ? (size_t)(scheme - page) + 3 + wcscspn(scheme + 3, L"/") : 0;
     ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &uri);
     if (uri && !wcsncmp(uri, page, origin) && (uri[origin] == L'/' || !uri[origin])) {
         CoTaskMemFree(uri);
@@ -159,7 +162,7 @@ static HRESULT STDMETHODCALLTYPE webmsg_invoke(WebMsg *self, ICoreWebView2 *web,
         else if (!wcscmp(text, L"win:close")) PostMessageW(window, WM_CLOSE, 0, 0);
         else if (!wcscmp(text, L"win:drag")) {
             ReleaseCapture();
-            SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            PostMessageW(window, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
         }
         CoTaskMemFree(text);
     }
