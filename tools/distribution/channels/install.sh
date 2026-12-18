@@ -129,8 +129,8 @@ shorten_home() {
 	esac
 }
 
-add_line() { # FILE LINE: append LINE once
-	if [ -f "$1" ] && grep -qxF "$2" "$1"; then return; fi
+add_line() { # FILE LINE ENV: append LINE, unless FILE reads the file ENV already
+	if [ -f "$1" ] && grep -qF "\"$3\"" "$1"; then return; fi
 	if printf '\n%s\n' "$2" >>"$1"; then
 		short_p=$(shorten_home "$1")
 		changed="${changed:+$changed }$short_p"
@@ -149,7 +149,8 @@ ENV
 # Added by the $name installer.
 if not contains -- "$bin" \$PATH; set -gx PATH "$bin" \$PATH; end
 ENV
-	line=". \"$root/env\""
+	# A removed toolchain leaves this line behind: an unguarded one fails in each new shell, and a desktop login stops at it.
+	line="[ ! -f \"$root/env\" ] || . \"$root/env\""
 	zshrc="${ZDOTDIR:-$HOME}/.zshrc"
 	os_now=$(uname -s 2>/dev/null || echo "")
 	first_changed=""
@@ -159,13 +160,13 @@ ENV
 			"$HOME/.bash_profile") [ -f "$rc_file" ] || continue ;;
 			"$zshrc") [ -f "$rc_file" ] || command -v zsh >/dev/null 2>&1 || continue ;;
 		esac
-		add_line "$rc_file" "$line"
+		add_line "$rc_file" "$line" "$root/env"
 	done
 	if command -v fish >/dev/null 2>&1 || [ -d "$HOME/.config/fish" ]; then
 		mkdir -p "$HOME/.config/fish/conf.d"
-		fishline="source \"$root/env.fish\""
+		fishline="test -f \"$root/env.fish\"; and source \"$root/env.fish\""
 		fishrc="$HOME/.config/fish/conf.d/$command.fish"
-		add_line "$fishrc" "$fishline"
+		add_line "$fishrc" "$fishline" "$root/env.fish"
 	fi
 	# Link into ~/.local/bin when it is on PATH (or already exists) and has no conflicting non-giz binary,
 	# so the command works immediately in non-login shells and CI containers without sourcing a profile.
