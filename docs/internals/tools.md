@@ -236,8 +236,8 @@ has its commands.
 
 ## Catalogs of messages
 
-`giz i18n DIR [--add TAG]... [--check]` brings the catalogs `locales/TAG.json` of the `.ghtml` files under DIR up to date: each
-new message is added with an empty translation, a key no file shows is removed, and each catalog prints how much of it is translated.
+`giz i18n DIR [--add TAG]... [--prune] [--check]` brings the catalogs `locales/TAG.json` of the `.ghtml` files under DIR up to date: each
+new message is added with an empty translation, and each catalog prints how much of it is translated. `--prune` removes the keys no file uses.
 `--check` writes nothing and fails on a catalog that is behind or a translation that does not fit
 ([localization](localization.md)).
 

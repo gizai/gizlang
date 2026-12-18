@@ -89,9 +89,9 @@ message to its translation, `""` for one not yet translated.
 }
 ```
 
-- `giz i18n DIR` adds each new message to every catalog with `""`, removes the keys that no file shows, and prints how much of each
-  catalog is translated. `--add ko` starts a catalog. `--check` (for CI) changes nothing and fails when a catalog is not up to date or a
-  translation does not fit.
+- `giz i18n DIR` adds each new message to every catalog with `""`, and prints how much of each catalog is translated and how many keys
+  no file uses. `--prune` removes those keys. `--add ko` starts a catalog. `--check` (for CI) changes nothing and fails when a catalog
+  lacks a message or a translation does not fit.
 - A translation is MessageFormat 2: `{$name}` for a placeholder, `{#a}…{/a}` and `{#br/}` for elements, `\{`, `\}` and `\\` for the signs.
   Each element of the source appears once, opened and closed in order; a placeholder is one the source has. Otherwise the build fails:
   `index.ghtml:6: locales/ko.json, "Read the {#a}terms{/a} now.": the element a of the source is missing.`

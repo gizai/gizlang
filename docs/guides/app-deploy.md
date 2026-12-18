@@ -175,7 +175,7 @@ and inline elements (`Hello <b>{name}</b>!`). A catalog `locales/TAG.json` besid
 
 ```sh
 giz i18n . --add ko      # create locales/ko.json with every message, untranslated
-giz i18n .               # add new messages, remove the ones no page shows any more
+giz i18n .               # add new messages; --prune removes the ones no file uses
 giz i18n . --check       # in CI: fail when a catalog is incomplete or a translation does not fit
 ```
 
