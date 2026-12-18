@@ -39,10 +39,11 @@ Do not infer physical-device support from a code-generation test alone.
 
 ## Freestanding CPUs
 
-The native compiler can also emit freestanding code for ARMv6, ARMv7, AArch64,
-RV32, RV64, Xtensa LX7 and AVR. This is cross-compilation from the supported development
-host; it does not mean the hosted SDK or every Gizlang application runs on each
-chip. Use `gizlang/machine` `firmwareTarget` for CPU toolchain facts and
+The native compiler can emit freestanding code for ARMv6, ARMv7, AArch64,
+RV32, RV64, Xtensa LX7 and AVR. This is compiler-level freestanding code generation from the supported development
+host; it does not mean the hosted SDK or `giz build --target` ships turnkey board firmware images for each
+chip (`giz build --target` cross-links static Linux executables for `x86_64/aarch64/riscv64-unknown-linux-none`,
+`x86_64-pc-windows-gnu`, and `aarch64-apple-darwin`). Use `gizlang/machine` `firmwareTarget` for CPU toolchain facts and
 `gizlang/target` for machine operations. The compiler owns reset instructions and
 ABI; the image owns board addresses, memory placement and which CPUs to start.
 The [compiler contract](../internals/compiler.md#freestanding-and-kernel-images)

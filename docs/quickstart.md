@@ -70,7 +70,8 @@ Keep the files that match your template. You need only one manifest.
 | Template | Entry | Manifest | Run in the project folder |
 | --- | --- | --- | --- |
 | Default CLI (`giz init hello`) | `main.giz` | `giz.json` | `giz run main.giz` |
-| Todo web app (`giz init my-app --template todo`) | `app.ts` | `package.json` for TypeScript tooling | `giz live app.ts` |
+| Todo web app — Native Gizlang (`giz init my-app --template todo`) | `main.giz` | `giz.json` | `giz live main.giz` |
+| Todo web app — TypeScript (`giz init my-app --template todo-ts`) | `app.ts` | `package.json` for TypeScript tooling | `giz live app.ts` |
 
 ## 3. Run it
 
