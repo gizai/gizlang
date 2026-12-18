@@ -36,14 +36,14 @@ static void theme(void) {
     COLORREF color = system ? 0xffffffff : dark ? RGB(22,25,31) : RGB(248,250,252);
     DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
     DwmSetWindowAttribute(window, 35, &color, sizeof(color));
-    DWORD mask = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
-    WTA_OPTIONS options = {system ? 0 : mask, mask};
-    SetWindowThemeAttribute(window, WTA_NONCLIENT, &options, sizeof(options));
+    MARGINS margins = {0, 0, 1, 0};
+    DwmExtendFrameIntoClientArea(window, &margins);
 }
 
 static void resize(void) {
     RECT bounds;
     if (controller && GetClientRect(window, &bounds)) {
+        if (!IsZoomed(window) && bounds.bottom > 1) bounds.top = 1;
         ICoreWebView2Controller_put_Bounds(controller, bounds);
         ICoreWebView2Controller_put_IsVisible(controller, !IsIconic(window));
     }
@@ -51,6 +51,34 @@ static void resize(void) {
 
 static LRESULT CALLBACK events(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
+    case WM_NCCALCSIZE:
+        if (w) {
+            NCCALCSIZE_PARAMS *p = (NCCALCSIZE_PARAMS *)l;
+            UINT dpi = GetDpiForWindow(hwnd);
+            int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            p->rgrc[0].left += fx;
+            p->rgrc[0].right -= fx;
+            p->rgrc[0].bottom -= fy;
+            if (IsZoomed(hwnd)) p->rgrc[0].top += fy;
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProcW(hwnd, msg, w, l);
+        if (hit != HTCLIENT) return hit;
+        if (!IsZoomed(hwnd)) {
+            POINT pt = {(short)LOWORD(l), (short)HIWORD(l)};
+            ScreenToClient(hwnd, &pt);
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (pt.y < 6) {
+                if (pt.x < 8) return HTTOPLEFT;
+                if (pt.x > rc.right - 8) return HTTOPRIGHT;
+                return HTTOP;
+            }
+        }
+        return HTCLIENT;
+    }
     case WM_SIZE: resize(); break;
     case WM_MOVE:
         if (controller) ICoreWebView2Controller_NotifyParentWindowPositionChanged(controller);
@@ -117,6 +145,51 @@ static HRESULT STDMETHODCALLTYPE navigation_invoke(Navigation *self, ICoreWebVie
 }
 HANDLER(Navigation, navigation, L"{9adbe429-f36d-432b-9ddc-f8881fbd76e3}");
 
+typedef ICoreWebView2WebMessageReceivedEventHandler WebMsg;
+typedef ICoreWebView2WebMessageReceivedEventHandlerVtbl WebMsgVtbl;
+static HRESULT STDMETHODCALLTYPE webmsg_invoke(WebMsg *self, ICoreWebView2 *web, ICoreWebView2WebMessageReceivedEventArgs *args) {
+    LPWSTR text = NULL;
+    if (SUCCEEDED(ICoreWebView2WebMessageReceivedEventArgs_TryGetWebMessageAsString(args, &text)) && text) {
+        if (!wcscmp(text, L"win:min")) ShowWindow(window, SW_MINIMIZE);
+        else if (!wcscmp(text, L"win:max")) ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+        else if (!wcscmp(text, L"win:close")) PostMessageW(window, WM_CLOSE, 0, 0);
+        else if (!wcscmp(text, L"win:drag")) {
+            ReleaseCapture();
+            SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+        CoTaskMemFree(text);
+    }
+    return S_OK;
+}
+HANDLER(WebMsg, webmsg, L"{57213f19-00e6-49fa-8e07-898ea01ecbd2}");
+
+// Integrated Windows 11 caption controls and top-strip window drag (eliminates the blank 32px native title bar).
+static const WCHAR CHROME_JS[] =
+    L"(()=>{"
+    L"if(window.__gizWinChrome)return;window.__gizWinChrome=1;"
+    L"const mount=()=>{"
+    L"if(document.getElementById('giz-win-bar'))return;"
+    L"const st=document.createElement('style');"
+    L"st.textContent='#giz-win-bar{position:fixed;top:0;right:0;z-index:2147483647;display:flex;height:36px;pointer-events:auto}"
+    L"#giz-win-bar button{width:46px;height:36px;border:0;margin:0;padding:0;background:transparent;color:var(--color-fg,currentColor);display:grid;place-items:center;cursor:default;font:12px/1 system-ui,sans-serif;transition:background 90ms}"
+    L"#giz-win-bar button:hover{background:color-mix(in oklab,var(--color-fg,#000) 10%,transparent)}"
+    L"#giz-win-bar button.x:hover{background:#c42b1c;color:#fff}"
+    L"html[data-win-chrome] .ui-workspace-tabs,html[data-win-chrome] .ui-workspace.alone .ui-chat-head{padding-inline-end:146px!important}';"
+    L"document.documentElement.dataset.winChrome='1';"
+    L"(document.head||document.documentElement).appendChild(st);"
+    L"const b=document.createElement('div');b.id='giz-win-bar';b.setAttribute('data-own','');"
+    L"const mk=(lbl,svg,cmd,cls)=>{const e=document.createElement('button');e.type='button';if(cls)e.className=cls;e.setAttribute('aria-label',lbl);e.innerHTML=svg;e.addEventListener('click',()=>window.chrome.webview.postMessage(cmd));return e;};"
+    L"b.append(mk('Minimize','<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><path d=\"M0 5h10\" stroke=\"currentColor\" stroke-width=\"1.1\"/></svg>','win:min',''),"
+    L"mk('Maximize','<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><rect x=\"0.5\" y=\"0.5\" width=\"9\" height=\"9\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.1\"/></svg>','win:max',''),"
+    L"mk('Close','<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><path d=\"M1 1l8 8M9 1L1 9\" stroke=\"currentColor\" stroke-width=\"1.2\"/></svg>','win:close','x'));"
+    L"(document.body||document.documentElement).appendChild(b);"
+    L"};"
+    L"const interactive=(t)=>!!(t&&t.closest&&t.closest('a,button,input,select,textarea,label,summary,[role=button],[contenteditable],#giz-win-bar'));"
+    L"window.addEventListener('mousedown',(e)=>{if(e.button===0&&e.clientY<44&&!interactive(e.target)){e.preventDefault();window.chrome.webview.postMessage('win:drag');}},true);"
+    L"window.addEventListener('dblclick',(e)=>{if(e.clientY<44&&!interactive(e.target)){window.chrome.webview.postMessage('win:max');}},true);"
+    L"if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mount);else mount();"
+    L"})();";
+
 typedef ICoreWebView2CreateCoreWebView2ControllerCompletedHandler Ready;
 typedef ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl ReadyVtbl;
 static HRESULT STDMETHODCALLTYPE ready_invoke(Ready *self, HRESULT hr, ICoreWebView2Controller *view) {
@@ -126,7 +199,11 @@ static HRESULT STDMETHODCALLTYPE ready_invoke(Ready *self, HRESULT hr, ICoreWebV
         controller = view;
         resize();
         EventRegistrationToken token;
-        opened = SUCCEEDED(ICoreWebView2_add_NavigationStarting(web, &navigation, &token))
+        void *unused = NULL;
+        (void)unused;
+        ICoreWebView2_AddScriptToExecuteOnDocumentCreated(web, CHROME_JS, NULL);
+        opened = SUCCEEDED(ICoreWebView2_add_WebMessageReceived(web, &webmsg, &token))
+            && SUCCEEDED(ICoreWebView2_add_NavigationStarting(web, &navigation, &token))
             && SUCCEEDED(ICoreWebView2_add_NewWindowRequested(web, &popup, &token))
             && SUCCEEDED(ICoreWebView2_Navigate(web, page));
         ICoreWebView2_Release(web);
