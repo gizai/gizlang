@@ -654,9 +654,53 @@ export function start(make, staleHeader) {
       while (host.children.length > 3) host.firstElementChild.remove();
       setTimeout(remove, tone === "bad" ? 10000 : 6000);
     };
+    const showProgress = (active, text, pct) => {
+      const existing = D.getElementById("giz-progress-toast");
+      if (!active) { if (existing) existing.remove(); return; }
+      const root = D.documentElement;
+      if (!root) return;
+      let host = D.getElementById("giz-toast-host");
+      if (!host) {
+        host = D.createElement("div");
+        host.id = "giz-toast-host";
+        host.setAttribute("data-own", "");
+        host.setAttribute("aria-live", "polite");
+        root.appendChild(host);
+      }
+      let item = existing;
+      if (!item) {
+        item = D.createElement("div");
+        item.id = "giz-progress-toast";
+        item.className = "giz-toast giz-toast-prog";
+        item.dataset.tone = "info";
+        item.setAttribute("role", "status");
+        const spin = D.createElement("span");
+        spin.className = "ui-spinner";
+        const body = D.createElement("div");
+        body.className = "giz-toast-body";
+        const label = D.createElement("span");
+        label.className = "giz-toast-msg";
+        const track = D.createElement("div");
+        track.className = "giz-toast-bar";
+        const fill = D.createElement("div");
+        track.appendChild(fill);
+        body.append(label, track);
+        item.append(spin, body);
+        host.prepend(item);
+      }
+      const msgEl = item.querySelector(".giz-toast-msg");
+      if (msgEl) msgEl.textContent = text || "Working…";
+      const track = item.querySelector(".giz-toast-bar");
+      if (track) {
+        const hasPct = typeof pct === "number" && pct >= 0;
+        track.hidden = !hasPct;
+        if (hasPct && track.firstElementChild) track.firstElementChild.style.width = Math.min(100, Math.max(0, pct)) + "%";
+      }
+    };
     window.addEventListener("message", (ev) => {
-      if (ev.origin !== location.origin || !ev.data || ev.data.type !== "giz:toast") return;
-      showToast(String(ev.data.text || ""), String(ev.data.tone || "info"));
+      if (ev.origin !== location.origin || !ev.data) return;
+      if (ev.data.type === "giz:toast") showToast(String(ev.data.text || ""), String(ev.data.tone || "info"));
+      else if (ev.data.type === "giz:progress") showProgress(!!ev.data.active, String(ev.data.text || ""), ev.data.pct);
     });
     const revealAlert = (el) => {
       if (!el || !el.isConnected || el.closest("#giz-toast-host") || !el.textContent || !el.textContent.trim()) return;
