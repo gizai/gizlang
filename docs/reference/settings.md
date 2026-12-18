@@ -61,6 +61,8 @@ fails when the code reads a variable that the table does not have.
 | `GIZLANG_WINDOWS_TOOLS` | For a Windows build: the work folder of tools/native/payload.giz that holds llvm-mingw. Both Windows variables are needed, or the build fails with exit 2. | build |
 | `GIZLANG_WINDOWS_SUBSYSTEM` | Windows executable subsystem (`windows` links with `-Wl,--subsystem,windows` for console-free GUI applications; unset uses `console`). | build |
 | `GIZLANG_WINDOWS_RESOURCE` | Path to a compiled Windows COFF resource object (`.res`) to link into the executable (icons and version metadata). | build |
+| `GIZLANG_WINDOWS_WEBVIEW2` | Path to the extracted WebView2 SDK for native app windows. | build |
+| `GIZLANG_LINUX_DESKTOP` | Link native Linux desktop builds from source with the system C library for GTK. | build |
 
 ## Tests
 
