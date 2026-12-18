@@ -637,22 +637,35 @@ export function start(make, staleHeader) {
       }
     };
     if (typeof MutationObserver === "function" && D.body) {
+      let raf = 0;
+      let needScan = false;
+      const pendingAlerts = new Set();
+      const flush = () => {
+        raf = 0;
+        if (needScan) { needScan = false; scanAutoload(); }
+        if (pendingAlerts.size > 0) {
+          for (const el of pendingAlerts) revealAlert(el);
+          pendingAlerts.clear();
+        }
+      };
+      const schedule = () => { if (!raf) raf = requestAnimationFrame(flush); };
       new MutationObserver((records) => {
-        scanAutoload();
         for (const rec of records) {
-          if (rec.type === "childList") {
+          if (rec.type === "childList" && rec.addedNodes.length > 0) {
+            needScan = true;
             for (const node of rec.addedNodes) {
               if (node.nodeType !== 1) continue;
-              if (node.getAttribute && node.getAttribute("role") === "alert") revealAlert(node);
+              if (node.getAttribute && node.getAttribute("role") === "alert") pendingAlerts.add(node);
               else if (node.querySelectorAll) {
-                for (const a of node.querySelectorAll('[role="alert"]')) revealAlert(a);
+                for (const a of node.querySelectorAll('[role="alert"]')) pendingAlerts.add(a);
               }
             }
           } else if (rec.type === "characterData" && rec.target.parentElement) {
-            const a = rec.target.parentElement.closest('[role="alert"]');
-            if (a) revealAlert(a);
+            const p = rec.target.parentElement;
+            if (p.getAttribute && p.getAttribute("role") === "alert") pendingAlerts.add(p);
           }
         }
+        if (needScan || pendingAlerts.size > 0) schedule();
       }).observe(D.body, { childList: true, subtree: true, characterData: true });
     }
     scanAutoload();
