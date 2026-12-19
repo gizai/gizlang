@@ -55,14 +55,15 @@ fn main() {
         }
         Box::new(BooleanQuery::new(parts))
     };
+    let top = TopDocs::with_limit(10).order_by_score();
     for (name, list) in [("exact", &queries), ("typeahead", &queries), ("phrase", &phrases)] {
-        for q in list { searcher.search(&*make(q, name), &TopDocs::with_limit(10)).unwrap(); }
+        for q in list { searcher.search(&*make(q, name), &top).unwrap(); }
         let mut took: Vec<f64> = Vec::new();
         let mut hits = 0;
         let a = Instant::now();
         for q in list {
             let s = Instant::now();
-            hits += searcher.search(&*make(q, name), &TopDocs::with_limit(10)).unwrap().len();
+            hits += searcher.search(&*make(q, name), &top).unwrap().len();
             took.push(s.elapsed().as_secs_f64() * 1e3);
         }
         let all = a.elapsed().as_secs_f64();
