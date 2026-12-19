@@ -138,5 +138,5 @@ in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a chang
 who decides and how releases are made, and the [changelog](https://gizstack.com/changelog) for release notes.
 
 This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@vok/llm` and
-`@vok/ai-media` are separate products under the [VokCloud EULA](https://gizstack.com/license#vok-cloud-license).
+`@vok/ai-media` are separate products under the [VokCloud EULA](https://gizstack.com/license#vokcloud-license).
 Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.

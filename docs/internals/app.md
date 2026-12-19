@@ -772,7 +772,7 @@ is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a v
   and the description. `llms-full.txt` is the Markdown of every listed entry.
 - gizstack.com is a site of this contract (`stack/site.vok`). Its developer documentation stays in
   Git, so each example is tested with the commit that changes it. Its blog is a `storage` collection
-  in an embedded store under `STACK_HOME/storage`. The vok-cloud team edits it: a membership is its grant (`Actions.teamGrant`), so the owner (`STACK_ADMIN`) and admins publish.
+  in an embedded store under `STACK_HOME/storage`. The vokcloud team edits it: a membership is its grant (`Actions.teamGrant`), so the owner (`STACK_ADMIN`) and admins publish.
 
 ### Events
 
