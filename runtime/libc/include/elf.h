@@ -4,8 +4,8 @@
 /* The 64-bit ELF records and the names of their fields, as the ELF specification and glibc's <elf.h> give them: the
  * file header, program and section headers, dynamic entries, symbols and relocations. Only this header defines them,
  * so a program that does not include it keeps these short names free. */
-#ifndef GIZLANG_ELF_H
-#define GIZLANG_ELF_H
+#ifndef VOK_ELF_H
+#define VOK_ELF_H
 #include <stdint.h>
 
 typedef uint16_t Elf64_Half;

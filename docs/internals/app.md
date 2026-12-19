@@ -1,34 +1,34 @@
 ---
-description: "How GizApp is built: the request path, pages, models, actions, live views and their owners."
+description: "How VokApp is built: the request path, pages, models, actions, live views and their owners."
 ---
-# GizApp architecture
+# VokApp architecture
 
-GizApp (`gizapp`, `app/`) owns pages, actions and live views for the web, terminals and desktop windows. This page
+VokApp (`vokapp`, `app/`) owns pages, actions and live views for the web, terminals and desktop windows. This page
 describes their request path, models and owners.
 
-GizApp is one library (`gizapp`) in four build units, each compiled once and linked only by a program that reaches it:
+VokApp is one library (`vokapp`) in four build units, each compiled once and linked only by a program that reaches it:
 
 | Unit | Holds | Depends on |
 | --- | --- | --- |
-| `app-client` | The page client: the one kernel (`gizapp/client/kernel`), its page contract and the protocol | the SDK |
+| `app-client` | The page client: the one kernel (`vokapp/client/kernel`), its page contract and the protocol | the SDK |
 | `app` | The framework: pages, actions, live views, tables, the server | `app-client`, `model` |
-| `app-surface` | Surface programs in a page and networked players (`gizapp/surface`, `gizapp/netplay`) | `app`, `game` |
-| `app-host` | `gizapp/host`, `gizapp/tui`, `gizapp/window`, `gizapp/play` | `app`, `app-surface`, `browser`, `game` |
+| `app-surface` | Surface programs in a page and networked players (`vokapp/surface`, `vokapp/netplay`) | `app`, `game` |
+| `app-host` | `vokapp/host`, `vokapp/tui`, `vokapp/window`, `vokapp/play` | `app`, `app-surface`, `browser`, `game` |
 
-GizBrowser hosts the client kernel natively, so it depends on `app-client` and not on the framework. A web server
+VokBrowser hosts the client kernel natively, so it depends on `app-client` and not on the framework. A web server
 loads only the framework. A terminal or window app adds its host and renderer.
 
 | Topic | Owner |
 | --- | --- |
 | Languages: messages, catalogs, request language | [Localization](localization.md) |
-| Durable data and transactions | `@giz/model/data` and `gizlang/sql` |
+| Durable data and transactions | `@vok/model/data` and `vok/sql` |
 
 The current product, documentation and diagnostics use English.
 
 ## Contents
 
 1. [Starting from what a web application needs](#1-starting-from-what-a-web-application-needs)
-2. [The GizApp public API](#2-the-gizapp-public-api)
+2. [The VokApp public API](#2-the-vokapp-public-api)
 3. [One declarative routing contract](#3-one-declarative-routing-contract)
 4. [GSX authoring and hydration-free HTML](#4-gsx-authoring-and-hydration-free-html)
 5. [Streaming, updates and state convergence](#5-streaming-updates-and-state-convergence)
@@ -61,14 +61,14 @@ Thus the architecture has these independent responsibilities:
 | Responsibility | Existing owner | Required invariant |
 | --- | --- | --- |
 | Typed program and contracts | `compiler/`, existing markup and metadata generation | One parser and checker, and one declaration meaning |
-| Transport and framing | `sdk/net/http.giz`, `sdk/net/tls.giz` | Correct bounded I/O, streaming, cancellation and protocol behavior |
-| URL routing and HTTP policies | `sdk/net/http.giz` | One route contract, one matcher, one encoding and decoding implementation |
-| HTML output | `sdk/format/html.giz`, `app/html.giz`, `app/markdown.giz` | Escaped typed output and explicit trusted markup |
-| App shell and browser behavior | `app/app.giz`, `app/kernel.giz` | Assets, navigation, updates and the interaction lifecycle each have one owner |
-| Domain schema and actions | `model/model.giz`, generated domain contracts | Server validation, forms and tool descriptions come from one declaration |
-| Persistent data and live changes | `model/data.giz` and `model/relay.giz` | The SQL store records changes with each transaction. |
-| Tasks and resource admission | `sdk/core/task.giz`, `sdk/core/system.giz`, existing runtime | Bounded lifetime, memory, output and concurrency |
-| Hosted projects and deployment | GizStack (`stack/`), a user of the public API ([§8](#giz-apps-on-gizapp)) | Tenant isolation, immutable provenance and reversible publication |
+| Transport and framing | `sdk/net/http.vok`, `sdk/net/tls.vok` | Correct bounded I/O, streaming, cancellation and protocol behavior |
+| URL routing and HTTP policies | `sdk/net/http.vok` | One route contract, one matcher, one encoding and decoding implementation |
+| HTML output | `sdk/format/html.vok`, `app/html.vok`, `app/markdown.vok` | Escaped typed output and explicit trusted markup |
+| App shell and browser behavior | `app/app.vok`, `app/kernel.vok` | Assets, navigation, updates and the interaction lifecycle each have one owner |
+| Domain schema and actions | `model/model.vok`, generated domain contracts | Server validation, forms and tool descriptions come from one declaration |
+| Persistent data and live changes | `model/data.vok` and `model/relay.vok` | The SQL store records changes with each transaction. |
+| Tasks and resource admission | `sdk/core/task.vok`, `sdk/core/system.vok`, existing runtime | Bounded lifetime, memory, output and concurrency |
+| Hosted projects and deployment | Vok Cloud (`stack/`), a user of the public API ([§8](#vok-apps-on-vokapp)) | Tenant isolation, immutable provenance and reversible publication |
 
 Composition does not require a monolith:
 
@@ -76,152 +76,152 @@ Composition does not require a monolith:
 - An HTTP API needs no browser kernel.
 - A database service needs no application UI.
 
-Gizlang modules can be used independently through the existing package model. When a feature is
+Vok modules can be used independently through the existing package model. When a feature is
 missing, improve its owner. Never make a parallel router, ORM, schema engine, browser state store or
 deployment scheduler.
 
-## 2. The GizApp public API
+## 2. The VokApp public API
 
-This section is the only list of what GizApp exports. A web export that is not in this section is
+This section is the only list of what VokApp exports. A web export that is not in this section is
 private. The web maintainers own this section. The database maintainers own the rows marked "database".
 
 ### Distribution
 
-- GizApp ships in the release train as a compiled module of the installed toolchain. Its source is
+- VokApp ships in the release train as a compiled module of the installed toolchain. Its source is
   open under the Apache License 2.0 in this repository.
-- Every program, local or hosted, imports GizApp from the toolchain that runs it. The project's
+- Every program, local or hosted, imports VokApp from the toolchain that runs it. The project's
   toolchain pin selects the version.
 - Never put framework source into a project, an app folder or a package. A copy of the sources in a
   `vendor/` folder is also a source copy.
-- The `gizlang:` prefix names a module that the toolchain gives. It does not move GizApp below
+- The `vok:` prefix names a module that the toolchain gives. It does not move VokApp below
   `db` in the package dependencies of `PACKAGES`.
 
 ### Modules
 
 | Import | Contents | Owner |
 | --- | --- | --- |
-| `@giz/app` | The web framework: every export of [Exports of `@giz/app`](#exports-of-gizapp) | web |
-| `@giz/app/server` | The server under an app: [Exports of `@giz/app/server`](#exports-of-gizappserver) | web |
-| `@giz/app/desktop`, `@giz/app/desktop/tray`, `@giz/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), and the launchers and start at login of a `Profile` | web |
-| `gizapp/state` | How the code ghtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
-| `gizlang/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `gizlang/http`](#exports-of-gizlanghttp) | language (transport), web (policy) |
-| `gizlang/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
+| `@vok/app` | The web framework: every export of [Exports of `@vok/app`](#exports-of-vokapp) | web |
+| `@vok/app/server` | The server under an app: [Exports of `@vok/app/server`](#exports-of-vokappserver) | web |
+| `@vok/app/desktop`, `@vok/app/desktop/tray`, `@vok/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), and the launchers and start at login of a `Profile` | web |
+| `vokapp/state` | How the code vhtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
+| `vok/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `vok/http`](#exports-of-voklanghttp) | language (transport), web (policy) |
+| `vok/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
 
-- An application imports `gizapp` for the framework and `gizlang/http` for the protocol. It
+- An application imports `vokapp` for the framework and `vok/http` for the protocol. It
   does not import a file from `app/`.
-- `gizlang/http` is an SDK module. Storage, the database and the tools can import it.
+- `vok/http` is an SDK module. Storage, the database and the tools can import it.
 - The framework imports the model layer. Record schemas can be used without a web server.
 
-### Exports of `gizlang/http`
+### Exports of `vok/http`
 
 These exports are protocol policy, not framework. They have no page, session or store.
 
 | Concern | Public exports | File |
 | --- | --- | --- |
-| Routing | `Route`, `Route.href`, `Router`, `Routed`, `Params`, `router`, `mount`, `MAX_ROUTES`, `MAX_ROUTE_DEPTH`, `MAX_ROUTE_NODES`, `MAX_ROUTE_PATH`, `MAX_ROUTE_SEGMENTS` | `sdk/net/http.giz` |
-| URLs and forms | `pathOf`, `search`, `hostOf`, `mediaType`, `under`, `query`, `encode`, `decode`, `encodeForm`, `decodeForm`, `MAX_FORM_FIELDS`, `MAX_FORM_BYTES`, `multipart`, `Multipart`, `Part`, `PartEvent`, `PartLimits`, `partLimits`, `encodeMultipart`, `FormPart`, `Encoded`, `Exchange.multipart`, `Exchange.parts` | `sdk/net/http.giz` |
-| Replies and caching | `text`, `json`, `html`, `redirect`, `toHttps`, `withHeader`, `httpDate`, `parseHttpDate`, `mimeType`, `file`, `fileReply`, `Files`, `files`, `Kept`, `MOST_KEPT_FILE`, `MOST_KEPT_BYTES`, `KEPT_VALID_MS`, `Span`, `ByteRange`, `parseByteRange`, `notModified`, `entityTagMatches`, `precondition`, `rangeValidatorMatches`, `logLine` | `sdk/net/http.giz` |
-| Compression | `compressed`, `acceptsEncoding`, `gzip`, `MIN_COMPRESS` | `sdk/net/http.giz` |
-| Proxy | `proxy`, `proxied`, `returned`, `balancer`, `Balancer.send` | `sdk/net/http.giz` |
-| Cookies and credentials | `cookie`, `setCookie`, `bearer` | `sdk/net/http.giz` |
-| Trace context (W3C `traceparent`) | `Trace`, `traceOf`, `traceparent` | `sdk/net/http.giz` |
-| Content-named assets | `Asset`, `asset` | `sdk/net/http.giz` |
+| Routing | `Route`, `Route.href`, `Router`, `Routed`, `Params`, `router`, `mount`, `MAX_ROUTES`, `MAX_ROUTE_DEPTH`, `MAX_ROUTE_NODES`, `MAX_ROUTE_PATH`, `MAX_ROUTE_SEGMENTS` | `sdk/net/http.vok` |
+| URLs and forms | `pathOf`, `search`, `hostOf`, `mediaType`, `under`, `query`, `encode`, `decode`, `encodeForm`, `decodeForm`, `MAX_FORM_FIELDS`, `MAX_FORM_BYTES`, `multipart`, `Multipart`, `Part`, `PartEvent`, `PartLimits`, `partLimits`, `encodeMultipart`, `FormPart`, `Encoded`, `Exchange.multipart`, `Exchange.parts` | `sdk/net/http.vok` |
+| Replies and caching | `text`, `json`, `html`, `redirect`, `toHttps`, `withHeader`, `httpDate`, `parseHttpDate`, `mimeType`, `file`, `fileReply`, `Files`, `files`, `Kept`, `MOST_KEPT_FILE`, `MOST_KEPT_BYTES`, `KEPT_VALID_MS`, `Span`, `ByteRange`, `parseByteRange`, `notModified`, `entityTagMatches`, `precondition`, `rangeValidatorMatches`, `logLine` | `sdk/net/http.vok` |
+| Compression | `compressed`, `acceptsEncoding`, `gzip`, `MIN_COMPRESS` | `sdk/net/http.vok` |
+| Proxy | `proxy`, `proxied`, `returned`, `balancer`, `Balancer.send` | `sdk/net/http.vok` |
+| Cookies and credentials | `cookie`, `setCookie`, `bearer` | `sdk/net/http.vok` |
+| Trace context (W3C `traceparent`) | `Trace`, `traceOf`, `traceparent` | `sdk/net/http.vok` |
+| Content-named assets | `Asset`, `asset` | `sdk/net/http.vok` |
 
-### Exports of `@giz/app`
+### Exports of `@vok/app`
 
-`app/main.giz` is the module. It re-exports each name below from the private file in the "File"
-column. `tests/app/facade.test.giz` imports `gizapp` as an application does.
-
-| Concern | Public exports | File |
-| --- | --- | --- |
-| Forms and patches (namespace `Forms`) | `Forms.Form`, `Forms.compile` (an action's form, posted to `Forms.ACTIONS` + NAME), `Forms.form` (a Shape's form, posted to its own page), `Forms.control` and its type `Forms.Control` (a GSX attribute value that gives a control laid out by hand its constraints from the Shape: `<input name="slug" constraints={Forms.control(shape, "slug")}/>`), `Forms.path`, `Forms.GO` (the field that says where a form goes after its action), `Forms.Patch` and `Forms.patch` | `app/html.giz` |
-| Markdown (namespace `Markdown`) | `Markdown.render`, `Markdown.blocks`, `Markdown.patch`; the one parse of a content page: `Markdown.parse`, `Markdown.Document`, `Markdown.Hooks`, `Markdown.Link`, `Markdown.Fence`, `Markdown.Directive`, `Markdown.Reference`, `Markdown.Attribute` | `app/markdown.giz` |
-| Content (the CMS, [§7](#content); namespace `Content`) | `Content.Site`, `Content.Collection`, `Content.Source`, `Content.Binding`, `Content.Block`, `Content.Entry`, `Content.Item`, `Content.Section`, `Content.Menu`, `Content.Tree`, `Content.View`, `Content.Loaded`, `Content.Found`, `Content.Live`, `Content.Access`, `Content.Problem`, `Content.Target`, `Content.load`, `Content.check`, `Content.routes`, `Content.handle`, `Content.markdownPath` | `app/content.giz` |
-| Site and documentation components | `Labels`, `Link`, `Heading`, `Callout`, `HereLink` (a link that is aria-current when here), `calloutKinds`, `Tabs`, `Panel`, `steps`, `cards`, `Code` (code or a command with a Copy button; a Markdown fence renders the same ui-code markup), `LocalTime` (an instant that the page client shows in the reader's time zone), `Search`, `SiteHeader`, `SiteFooter`, `NavSection`, `DocsLayout`, `FeedLayout`, `Pager`, `toc`, `PageActions`, `Stored`, `EditList`, `Editor`, and the props type of each component (`CalloutProps`, `TabsProps`, `SearchProps`, `SiteHeaderProps`, `SiteFooterProps`, `DocsLayoutProps`, `FeedLayoutProps`, `PagerProps`, `PageActionsProps`, `EditListProps`, `EditorProps`) | `app/components/ui.ghtml` |
-| Typed records and queries | `Data.open`, `Data.Db`, `Query.from` | `model/data.giz`, `model/query.giz` |
-| Page helpers | `FormSet` (the action handlers a page's forms post to, by name: `FormSet.get`), `ago` (how long ago a time was, as a page says it), `shortcutKey` (OS-aware command-palette shortcut label) | `app/html.giz` |
-| File uploads | `Upload`, `Received`, `receive` (the text fields and files of a multipart request), `shaped` (the text fields of a Shape), `acceptable` (a file against an accept list), `MULTIPART` | `app/uploads.giz` |
-| Setup checks and the contract | `doctor` (the gaps of the setup, as problems), `doctorReport`, `weights`, `Weight`, `HEAVY_BYTES` (a heavy file); `CONTRACT` (`/_contract`), `contract`, `contractRoute` | `app/doctor.giz`, `app/contract.giz` |
-| Assets (namespace `Assets`) | The asset graph: `Assets.build`, `Assets.Graph`, `Assets.Source`, `Assets.Module`, `Assets.Sheet`, `Assets.Problem`, `Assets.minifyScript`, `Assets.minifyStyle`, `Assets.picture`, `Assets.Picture`, `Assets.Variant`, `Assets.font`, `Assets.Font` and the rest of `app/assets.giz` | `app/assets.giz` |
-| QR codes (namespace `Qr`) | `Qr.encode` (byte mode, level M, versions 1 to 10), `Qr.Code` and `Qr.svg`; the security page draws the authenticator's key with it | `app/qr.giz` |
-| Pages (namespace `Pages`) | File-system routing of `.ghtml` pages: `Pages.Site`, `Pages.site`, `Pages.standalone`, `Pages.hosted`, `Pages.handle`, `Pages.poll`; `Pages.endpoint` (a `.giz` file of the folder: a handler of every method), `Pages.appOn` (an app over a store its host opened) and its steps (`Application.theme`, `.admin`, `.signIn`, `.account`, `.actions`, `.mount`, `.use`, `.view`, `.components`, `.threads`, `.listen`, `.hosting`), and the rest of `app/pages.giz`; the CLI writes a folder's `.routes` and `.tables` (`tools/cli/sources.giz`) | `app/pages.giz` |
-| Signed webhooks | `webhook` (a handler that runs only for a verified delivery), `verifyWebhook` (the signature over the raw body, the replay window and the idempotency check), `WebhookOptions`, `WebhookEvent` | `app/app.giz` |
-| Controls | `Field`, `FieldProps`, `controlId`, `describedBy`, `SignIn`, `SignInProps`, `Account`, `AccountProps`, `AccountMenu`, `AccountMenuProps` (the account corner of a header: sign in, or the person's menu), `Members`, `MembersProps`, `MemberRow`, `Tokens`, `TokensProps`, `TokenRow`, `Passkeys`, `PasskeysProps`, `PasskeyRow`, `Devices`, `DevicesProps`, `DeviceRow` (the identity components, [accounts](../guides/auth.md)), `DateField`, `DateFieldProps`, `Check`, `CheckProps`, `Switch`, `SwitchProps`, `Chip`, `ChipProps`, `Avatar`, `AvatarProps`, `Breadcrumb`, `BreadcrumbProps`, `Spinner`, `SpinnerProps`, `Skeleton`, `SkeletonProps`, `EmptyState`, `EmptyStateProps`, `Toast`, `ToastProps`, `ConfirmDialog`, `ConfirmDialogProps`, `Picture`, `PictureProps` (a picture of the asset graph as an img element with its widths, size and lazy loading), `Icon`, `IconProps` (a named stroke icon in the text colour, of the one set `iconPath` and `isIcon` read, `app/icons.giz`), `Act`, `ActProps` (a form that calls one of the app's actions, so a component keeps no state), `Combobox`, `ComboboxProps`, `Choice`, `comboboxScript` (the giz-combobox element), `Level`, `levelScript` (the giz-level element: the microphone's level, live), `Dialog`, `DialogProps`, `Terminal`, `TerminalProps`, `Desktop`, `DesktopProps` (the giz-desktop element: a Computer's screen over noVNC), `Menu`, `MenuProps`, `Palette`, `PaletteProps` (the ⌘K command list of a product), `Marked`, `MarkedProps` (text with the words a search found marked, as the search found them), `LanguagePicker`, `LanguagePickerProps` (the languages of a site, [localization](localization.md)), `Chart`, `ChartProps`, `Point` | `app/components/*.ghtml` |
-| Chat | `ChatMessage`, `ChatMessageProps`, `ChatAnswer`, `ChatAnswerProps`, `ChatReasoning`, `ChatReasoningProps`, `ChatStep`, `ChatStepProps`, `ChatMedia`, `ChatMediaProps` (a picture, a clip or a sound that a model made, in the thread), `ChatEvent`, `ChatEventProps`, `ChatMeta`, `ChatMetaProps`, `ChatStop`, `ChatStopProps` (the Stop button of a running answer, a plain form post), `ChatContext`, `ChatContextProps` (the ring of the context used), `ChatOrb`, `ChatOrbProps` (the orb of an empty chat and of a voice conversation: idle, thinking, listening, speaking), `ChatHello`, `ChatHelloProps`, `ChatWorkspace`, `ChatWorkspaceProps` (the one shell of an agent app: the bar, the conversation on the left, the open surface under its tabs on the right; a phone shows one side at a time) (the empty conversation: the orb, a title and the page's starters), `ChatComposer`, `ChatComposerProps` (the box a person writes to an agent in: a form that posts, or one a script sends; given a dictation action, a microphone), `Maker`, `MakerProps` (a model maker's mark: its picture, or its letters on its hue), `ModelList`, `ModelListProps` (one list of models for every screen: each row its maker's mark, name, line and note; search, chips and sort when long), `ModelPicker`, `ModelPickerProps` (a button and a menu of a ModelList), `ModelSort`, `ModelSortProps` (the sort menu of a ModelList, chatui computes the per-sort CSS order), `Note`, `NoteProps` (a model's note, such as "Not installed · Free", in the page's language) | `app/components/Chat*.ghtml`, `app/components/Maker.ghtml`, `app/components/ModelList.ghtml`, `app/components/ModelPicker.ghtml`, `app/components/ModelSort.ghtml`, `app/components/Note.ghtml` |
-| Chat presentation (namespace ChatUI) | `ChatUI.ModelOption`, `ChatUI.Source`, `ChatUI.Chip`, `ChatUI.chips`, `ChatUI.keyed`, `ChatUI.groups`, the sorting of a model list (`ChatUI.Sortable`, `ChatUI.sortsOf`, `ChatUI.places`, `ChatUI.placeOf`, `ChatUI.sortable`, `ChatUI.inCategory`); who made a model (`Makers.makerOf`, `Makers.makerName`, `Makers.makerSlug`, `Makers.initials`, `Makers.hue`); `voiceScript` (the optional microphone and speech enhancement), `dictateScript` (giz-dictate: a message box's microphone button, whose words an action writes) | `app/chatui.giz`, `app/makers.giz`, `app/components/src/voice.js` |
-| Application storage | `Pages.appOn` accepts a database from `Sql.open`. | `app/pages.giz` |
-| A .ts app | `app` (`app(options).listen(port)`: the pages beside the entry, their tables and the database), `App`, `Options`; the tables: `schema` (`schema<T>(name, columns, options)`: a Shape whose fields are the columns, in their order), `SchemaOptions`, `Column`, `key`, `identity` (a number key that counts up), `version` (checked at each save), `text`, `choice` (one of a list, with optional transitions), `flag`, `number`, `integer`, `Limits`, `TextRules`, `Owner`; the TypeScript files of the folder: `Props` (what a handler gets: the request, its URL and its route parameters), `Handler` (the handler of one method), `endpoint` and `middleware` | `app/start.giz` |
-| Accounts and sign-in (namespace `Auth`, [guide](../guides/auth.md)) | `Auth.install`, `Auth.signUp`, `Auth.insertPerson`, `Auth.signIn`, `Auth.startSession`, `Auth.current`, `Auth.signOut`, `Auth.signOutEverywhere`, `Auth.devicesOf`, `Auth.revokeDevice`, `Auth.linkFor`, `Auth.signInWithLink`, `Auth.verifyMailbox`, `Auth.resetPassword`, `Auth.newApiToken`, `Auth.tokensOf`, `Auth.revokeApiToken`, `Auth.addPasskey`, `Auth.signInWithPasskey`, `Auth.passkeysOf`, `Auth.removePasskey`, `Auth.signInWithIdentity`, `Auth.linksOf`, `Auth.oidcToken`, `Auth.oidcUserinfo`, `Auth.shapes`, `Auth.SIGN_IN_PAUSED`, the issuer's `Auth.OidcIssuer`, `Auth.OidcAsk`, `Auth.OidcToken`, `Auth.COOKIE`, and the sub-namespaces `Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey`, `Auth.Totp`, `Auth.Oidc`, `Auth.Password`, `Person`, `Session`, `Team`, `Member`, `Invite`, `Proof`, `ApiToken`, `ProviderLink`, `Passkey`, `TwoFactor`, `GroupRole`, `ImportedSession`, `credentialAlg` | `app/auth/main.giz` (the rules in `app/auth/*.giz`) |
-| Design tokens and the shared parts | `Pair` (a choice of a form), `uiStyle`, `uiStyleOf`, `uiStyleOverlay` and `uiStyleFor` (the theme as root variables and the components; the Of forms take a base and a dark theme; the Overlay forms layer overrides over the base and dark defaults; the For forms take a preset name), `uiTheme`, `uiPreset` and `uiPresetNames` (the default DTCG themes of app/theme and the built-in project presets), `uiAppearances` (the looks a person picks: System, Light, Dark and, for a preset site, each preset), `APPEARANCE`, `appearanceOf` and `keepAppearance` (the cookie of the picked look, its value for a request, and an answer that keeps a new pick; every page writes it on its root element), `uiComponents` (the components alone, for the components layer of a Tailwind site), `uiTokens`, `uiTokensOf`, `uiTokensOverlay` and `uiTokensFor` (the theme as root variables alone, for an app page that styles its own chrome) | `app/components/ui.ghtml` |
-| Data regions | `Load`, `Region`, `RegionProps` (the loading, empty, failed and ready states of every component; its words are `Labels`) | `app/components/ui.ghtml` |
-| Charts and pivots (namespace `Visual`) | `Visual.Chart`, `Visual.figure` (the giz-chart element: SVG and its table; ECharts with the enhancement), `Visual.svg`, `Visual.layout`, `Visual.readPivot`, `Visual.pivotTable` and the rest of `app/visual.giz` | `app/visual.giz` |
-| Flow diagrams | `Flow`, `FlowProps`, `FlowNode` (a labeled step with its input and detail) | `app/components/Flow.ghtml` |
-| Views of relations (namespace `Views`, [§7](#views)) | `Views.Spec`, `Views.Ask`, `Views.Runner`, `Views.Column`, `Views.Edit`, `Views.Opened`, `Views.gate` (a host table through the Gate), `Views.source` (a relation of any SQL source), `Views.derived` (an unlimited read-only relation compiled from the same Spec), `Views.batches` (typed windows with an explicit row budget; oversized results fail), `Views.held`, `Views.handle`, `Views.answer`, `Views.serve`, `Views.selectSql`, `Views.editSql`, `Views.frame`, `Views.restricted`, `Views.cache`, `Views.cached`; `gridScript` (the giz-grid element) | `app/view.giz`, `app/table.giz` |
-| The default app of stored Shapes (namespace `Admin`) | `Admin.admin` (with its open function, the actor of a request), `Admin.override`, `Admin.routes` (pages and actions) and the default screens `Admin.list`, `Admin.detail`, `Admin.create` | `app/admin.giz` |
-| Row and field permissions of a Shape | `db.as`, `db.from`, `q.rows`, `q.count`, `db.createRow`, `db.saveRow`, `db.removeRow`, `db.install` over the gate | `model/gate.giz`, `model/data.giz` |
-
-### Exports of `@giz/app/server`
-
-`app/server.giz` is the module: the server under an app. An app is written with `gizapp`; a host that serves
-pages by hand, its own shell, its own listening or sessions imports `gizapp/server`.
+`app/main.vok` is the module. It re-exports each name below from the private file in the "File"
+column. `tests/app/facade.test.vok` imports `vokapp` as an application does.
 
 | Concern | Public exports | File |
 | --- | --- | --- |
-| Page shell | `Shell`, `Sources`, `Offline`, `Identity`, `Media`, `Enhancement`, `Element` (a Web Component that app/components builds: its tag, module and style), `shell`, `sources`, `offline`, `identity`, `head` (markup added to the head of every page, such as a page-view counter), `media` (the pictures and fonts of the asset graph: their files, the fonts preloaded and their faces linked on every page), `enhancement`, `built` (the elements app/components builds), `client`, `state`, `version`, `pageVersion`, `current`, `WORKER`, `SUBSCRIBE_MS` | `app/app.giz` |
-| Pages and streaming | `page` (a buffered document), `pageIn` (one with markup for its head), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.giz` |
-| Serving and events | `bind`, `listen`, `listenOn`, `listenOnSecure`, `Serving`, `serving`, `Event`, `Attr`, `Record`, `served` (the answer for an asset or the service worker of a `finished` shell), `finished` | `app/app.giz` |
-| `Routes` | `Handle` (a route's handler of the app context `C`), `route`, `routes`/`Routes` (fluent `.get`, `.post`, `.put`, `.patch`, `.del`, `.add`, `.merge`, `.nest` under a prefix, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`, `.compile`), `Cors`, `CorsRule`, `ServiceConfig` (compress, security, origin, protectOrigin), `Service`/`service` (`.notFound`, `.methodNotAllowed`, `.build`), `Compiled` (`.handle`: dispatches and applies edge CORS on 404/405, security headers, and gzip), `Path`, `path`, `typed`, `link`, `prerender` (the answers of a function for a list of GET paths, written to a folder for `Http.files`), `RenderCache`, `renderCache`, `RenderCache.route`, `RenderCache.invalidate` (the render cache with pre-compression, §6), `serve`; `TOOLS`, `SUBSCRIPTIONS` | `app/router.giz`, `app/app.giz`, `app/kernel.giz` |
-| Sessions and origin | `Signed`, `signed`, `principal`, `sessionCookie`, `sameOrigin` (from `gizlang/http`), `crossSite` (the refusal the serving loop answers), `SecurityHeaders`, `securityHeaders`, `applySecurity`, `secured` (the security headers every answer gets: nosniff, frame policy, an origin-only referrer, optional HSTS), `referer` (a same-site Referer path), `secret` (the session secret kept in the store) | `app/router.giz`, `app/app.giz` |
-| Client limits and the form cookie | `clientOf` (the client of a request: the socket peer, or the last X-Forwarded-For value when the peer is a listed proxy), `Limiter`, `limiter` (at most N requests per client in a window), `Budget` (one limit on a key: at most N events in a window, none within a gap of the last), `Counted` (what a store keeps of a client), `KEPT` (the cookie that brings a rejected plain form back to its page) | `app.giz` |
-| Inputs and answers | `fields` (a request's text fields), `validatedInputs` and `ValidatedInputs` (typed values and checked files from one multipart parse), `inputs` (the typed row of a Shape), `uploads` (the checked files of its @File fields), `jsonReply` (compiler-native typed JSON response), `jsonBody` (typed JSON body extractor), `formBody` (URL-encoded form body extractor), `queryOf` (URL query parameters), `rejected`, `wantsPage` (a browser asks for a page, so an app can show a refusal in its own layout), `answer`, `act`, `respond`, `changes`; live: `live` (the element attributes), `refresh` (the page again), `channel` (the page's live channel: one WebSocket at `/_s`) | `app/app.giz` |
-| The app's secret | `secret` | `app/app.giz` |
-| Signed webhooks | `webhook`, `verifyWebhook`, `WebhookOptions`, `WebhookEvent` (as in `@giz/app`), `webhookIdempotency` (the deliveries that came before, kept in the database: `WebhookDelivery`, `WebhookSeen`) | `app/app.giz` |
-| Events between the parts of a server | `EventBus` (the last events in memory, each with its number, for streams that resume), `BusEvent` | `app/events.giz` |
+| Forms and patches (namespace `Forms`) | `Forms.Form`, `Forms.compile` (an action's form, posted to `Forms.ACTIONS` + NAME), `Forms.form` (a Shape's form, posted to its own page), `Forms.control` and its type `Forms.Control` (a GSX attribute value that gives a control laid out by hand its constraints from the Shape: `<input name="slug" constraints={Forms.control(shape, "slug")}/>`), `Forms.path`, `Forms.GO` (the field that says where a form goes after its action), `Forms.Patch` and `Forms.patch` | `app/html.vok` |
+| Markdown (namespace `Markdown`) | `Markdown.render`, `Markdown.blocks`, `Markdown.patch`; the one parse of a content page: `Markdown.parse`, `Markdown.Document`, `Markdown.Hooks`, `Markdown.Link`, `Markdown.Fence`, `Markdown.Directive`, `Markdown.Reference`, `Markdown.Attribute` | `app/markdown.vok` |
+| Content (the CMS, [§7](#content); namespace `Content`) | `Content.Site`, `Content.Collection`, `Content.Source`, `Content.Binding`, `Content.Block`, `Content.Entry`, `Content.Item`, `Content.Section`, `Content.Menu`, `Content.Tree`, `Content.View`, `Content.Loaded`, `Content.Found`, `Content.Live`, `Content.Access`, `Content.Problem`, `Content.Target`, `Content.load`, `Content.check`, `Content.routes`, `Content.handle`, `Content.markdownPath` | `app/content.vok` |
+| Site and documentation components | `Labels`, `Link`, `Heading`, `Callout`, `HereLink` (a link that is aria-current when here), `calloutKinds`, `Tabs`, `Panel`, `steps`, `cards`, `Code` (code or a command with a Copy button; a Markdown fence renders the same ui-code markup), `LocalTime` (an instant that the page client shows in the reader's time zone), `Search`, `SiteHeader`, `SiteFooter`, `NavSection`, `DocsLayout`, `FeedLayout`, `Pager`, `toc`, `PageActions`, `Stored`, `EditList`, `Editor`, and the props type of each component (`CalloutProps`, `TabsProps`, `SearchProps`, `SiteHeaderProps`, `SiteFooterProps`, `DocsLayoutProps`, `FeedLayoutProps`, `PagerProps`, `PageActionsProps`, `EditListProps`, `EditorProps`) | `app/components/ui.vhtml` |
+| Typed records and queries | `Data.open`, `Data.Db`, `Query.from` | `model/data.vok`, `model/query.vok` |
+| Page helpers | `FormSet` (the action handlers a page's forms post to, by name: `FormSet.get`), `ago` (how long ago a time was, as a page says it), `shortcutKey` (OS-aware command-palette shortcut label) | `app/html.vok` |
+| File uploads | `Upload`, `Received`, `receive` (the text fields and files of a multipart request), `shaped` (the text fields of a Shape), `acceptable` (a file against an accept list), `MULTIPART` | `app/uploads.vok` |
+| Setup checks and the contract | `doctor` (the gaps of the setup, as problems), `doctorReport`, `weights`, `Weight`, `HEAVY_BYTES` (a heavy file); `CONTRACT` (`/_contract`), `contract`, `contractRoute` | `app/doctor.vok`, `app/contract.vok` |
+| Assets (namespace `Assets`) | The asset graph: `Assets.build`, `Assets.Graph`, `Assets.Source`, `Assets.Module`, `Assets.Sheet`, `Assets.Problem`, `Assets.minifyScript`, `Assets.minifyStyle`, `Assets.picture`, `Assets.Picture`, `Assets.Variant`, `Assets.font`, `Assets.Font` and the rest of `app/assets.vok` | `app/assets.vok` |
+| QR codes (namespace `Qr`) | `Qr.encode` (byte mode, level M, versions 1 to 10), `Qr.Code` and `Qr.svg`; the security page draws the authenticator's key with it | `app/qr.vok` |
+| Pages (namespace `Pages`) | File-system routing of `.vhtml` pages: `Pages.Site`, `Pages.site`, `Pages.standalone`, `Pages.hosted`, `Pages.handle`, `Pages.poll`; `Pages.endpoint` (a `.vok` file of the folder: a handler of every method), `Pages.appOn` (an app over a store its host opened) and its steps (`Application.theme`, `.admin`, `.signIn`, `.account`, `.actions`, `.mount`, `.use`, `.view`, `.components`, `.threads`, `.listen`, `.hosting`), and the rest of `app/pages.vok`; the CLI writes a folder's `.routes` and `.tables` (`tools/cli/sources.vok`) | `app/pages.vok` |
+| Signed webhooks | `webhook` (a handler that runs only for a verified delivery), `verifyWebhook` (the signature over the raw body, the replay window and the idempotency check), `WebhookOptions`, `WebhookEvent` | `app/app.vok` |
+| Controls | `Field`, `FieldProps`, `controlId`, `describedBy`, `SignIn`, `SignInProps`, `Account`, `AccountProps`, `AccountMenu`, `AccountMenuProps` (the account corner of a header: sign in, or the person's menu), `Members`, `MembersProps`, `MemberRow`, `Tokens`, `TokensProps`, `TokenRow`, `Passkeys`, `PasskeysProps`, `PasskeyRow`, `Devices`, `DevicesProps`, `DeviceRow` (the identity components, [accounts](../guides/auth.md)), `DateField`, `DateFieldProps`, `Check`, `CheckProps`, `Switch`, `SwitchProps`, `Chip`, `ChipProps`, `Avatar`, `AvatarProps`, `Breadcrumb`, `BreadcrumbProps`, `Spinner`, `SpinnerProps`, `Skeleton`, `SkeletonProps`, `EmptyState`, `EmptyStateProps`, `Toast`, `ToastProps`, `ConfirmDialog`, `ConfirmDialogProps`, `Picture`, `PictureProps` (a picture of the asset graph as an img element with its widths, size and lazy loading), `Icon`, `IconProps` (a named stroke icon in the text colour, of the one set `iconPath` and `isIcon` read, `app/icons.vok`), `Act`, `ActProps` (a form that calls one of the app's actions, so a component keeps no state), `Combobox`, `ComboboxProps`, `Choice`, `comboboxScript` (the vok-combobox element), `Level`, `levelScript` (the vok-level element: the microphone's level, live), `Dialog`, `DialogProps`, `Terminal`, `TerminalProps`, `Desktop`, `DesktopProps` (the vok-desktop element: a Computer's screen over noVNC), `Menu`, `MenuProps`, `Palette`, `PaletteProps` (the ⌘K command list of a product), `Marked`, `MarkedProps` (text with the words a search found marked, as the search found them), `LanguagePicker`, `LanguagePickerProps` (the languages of a site, [localization](localization.md)), `Chart`, `ChartProps`, `Point` | `app/components/*.vhtml` |
+| Chat | `ChatMessage`, `ChatMessageProps`, `ChatAnswer`, `ChatAnswerProps`, `ChatReasoning`, `ChatReasoningProps`, `ChatStep`, `ChatStepProps`, `ChatMedia`, `ChatMediaProps` (a picture, a clip or a sound that a model made, in the thread), `ChatEvent`, `ChatEventProps`, `ChatMeta`, `ChatMetaProps`, `ChatStop`, `ChatStopProps` (the Stop button of a running answer, a plain form post), `ChatContext`, `ChatContextProps` (the ring of the context used), `ChatOrb`, `ChatOrbProps` (the orb of an empty chat and of a voice conversation: idle, thinking, listening, speaking), `ChatHello`, `ChatHelloProps`, `ChatWorkspace`, `ChatWorkspaceProps` (the one shell of an agent app: the bar, the conversation on the left, the open surface under its tabs on the right; a phone shows one side at a time) (the empty conversation: the orb, a title and the page's starters), `ChatComposer`, `ChatComposerProps` (the box a person writes to an agent in: a form that posts, or one a script sends; given a dictation action, a microphone), `Maker`, `MakerProps` (a model maker's mark: its picture, or its letters on its hue), `ModelList`, `ModelListProps` (one list of models for every screen: each row its maker's mark, name, line and note; search, chips and sort when long), `ModelPicker`, `ModelPickerProps` (a button and a menu of a ModelList), `ModelSort`, `ModelSortProps` (the sort menu of a ModelList, chatui computes the per-sort CSS order), `Note`, `NoteProps` (a model's note, such as "Not installed · Free", in the page's language) | `app/components/Chat*.vhtml`, `app/components/Maker.vhtml`, `app/components/ModelList.vhtml`, `app/components/ModelPicker.vhtml`, `app/components/ModelSort.vhtml`, `app/components/Note.vhtml` |
+| Chat presentation (namespace ChatUI) | `ChatUI.ModelOption`, `ChatUI.Source`, `ChatUI.Chip`, `ChatUI.chips`, `ChatUI.keyed`, `ChatUI.groups`, the sorting of a model list (`ChatUI.Sortable`, `ChatUI.sortsOf`, `ChatUI.places`, `ChatUI.placeOf`, `ChatUI.sortable`, `ChatUI.inCategory`); who made a model (`Makers.makerOf`, `Makers.makerName`, `Makers.makerSlug`, `Makers.initials`, `Makers.hue`); `voiceScript` (the optional microphone and speech enhancement), `dictateScript` (vok-dictate: a message box's microphone button, whose words an action writes) | `app/chatui.vok`, `app/makers.vok`, `app/components/src/voice.js` |
+| Application storage | `Pages.appOn` accepts a database from `Sql.open`. | `app/pages.vok` |
+| A .ts app | `app` (`app(options).listen(port)`: the pages beside the entry, their tables and the database), `App`, `Options`; the tables: `schema` (`schema<T>(name, columns, options)`: a Shape whose fields are the columns, in their order), `SchemaOptions`, `Column`, `key`, `identity` (a number key that counts up), `version` (checked at each save), `text`, `choice` (one of a list, with optional transitions), `flag`, `number`, `integer`, `Limits`, `TextRules`, `Owner`; the TypeScript files of the folder: `Props` (what a handler gets: the request, its URL and its route parameters), `Handler` (the handler of one method), `endpoint` and `middleware` | `app/start.vok` |
+| Accounts and sign-in (namespace `Auth`, [guide](../guides/auth.md)) | `Auth.install`, `Auth.signUp`, `Auth.insertPerson`, `Auth.signIn`, `Auth.startSession`, `Auth.current`, `Auth.signOut`, `Auth.signOutEverywhere`, `Auth.devicesOf`, `Auth.revokeDevice`, `Auth.linkFor`, `Auth.signInWithLink`, `Auth.verifyMailbox`, `Auth.resetPassword`, `Auth.newApiToken`, `Auth.tokensOf`, `Auth.revokeApiToken`, `Auth.addPasskey`, `Auth.signInWithPasskey`, `Auth.passkeysOf`, `Auth.removePasskey`, `Auth.signInWithIdentity`, `Auth.linksOf`, `Auth.oidcToken`, `Auth.oidcUserinfo`, `Auth.shapes`, `Auth.SIGN_IN_PAUSED`, the issuer's `Auth.OidcIssuer`, `Auth.OidcAsk`, `Auth.OidcToken`, `Auth.COOKIE`, and the sub-namespaces `Auth.Teams`, `Auth.Gate`, `Auth.OAuth`, `Auth.Passkey`, `Auth.Totp`, `Auth.Oidc`, `Auth.Password`, `Person`, `Session`, `Team`, `Member`, `Invite`, `Proof`, `ApiToken`, `ProviderLink`, `Passkey`, `TwoFactor`, `GroupRole`, `ImportedSession`, `credentialAlg` | `app/auth/main.vok` (the rules in `app/auth/*.vok`) |
+| Design tokens and the shared parts | `Pair` (a choice of a form), `uiStyle`, `uiStyleOf`, `uiStyleOverlay` and `uiStyleFor` (the theme as root variables and the components; the Of forms take a base and a dark theme; the Overlay forms layer overrides over the base and dark defaults; the For forms take a preset name), `uiTheme`, `uiPreset` and `uiPresetNames` (the default DTCG themes of app/theme and the built-in project presets), `uiAppearances` (the looks a person picks: System, Light, Dark and, for a preset site, each preset), `APPEARANCE`, `appearanceOf` and `keepAppearance` (the cookie of the picked look, its value for a request, and an answer that keeps a new pick; every page writes it on its root element), `uiComponents` (the components alone, for the components layer of a Tailwind site), `uiTokens`, `uiTokensOf`, `uiTokensOverlay` and `uiTokensFor` (the theme as root variables alone, for an app page that styles its own chrome) | `app/components/ui.vhtml` |
+| Data regions | `Load`, `Region`, `RegionProps` (the loading, empty, failed and ready states of every component; its words are `Labels`) | `app/components/ui.vhtml` |
+| Charts and pivots (namespace `Visual`) | `Visual.Chart`, `Visual.figure` (the vok-chart element: SVG and its table; ECharts with the enhancement), `Visual.svg`, `Visual.layout`, `Visual.readPivot`, `Visual.pivotTable` and the rest of `app/visual.vok` | `app/visual.vok` |
+| Flow diagrams | `Flow`, `FlowProps`, `FlowNode` (a labeled step with its input and detail) | `app/components/Flow.vhtml` |
+| Views of relations (namespace `Views`, [§7](#views)) | `Views.Spec`, `Views.Ask`, `Views.Runner`, `Views.Column`, `Views.Edit`, `Views.Opened`, `Views.gate` (a host table through the Gate), `Views.source` (a relation of any SQL source), `Views.derived` (an unlimited read-only relation compiled from the same Spec), `Views.batches` (typed windows with an explicit row budget; oversized results fail), `Views.held`, `Views.handle`, `Views.answer`, `Views.serve`, `Views.selectSql`, `Views.editSql`, `Views.frame`, `Views.restricted`, `Views.cache`, `Views.cached`; `gridScript` (the vok-grid element) | `app/view.vok`, `app/table.vok` |
+| The default app of stored Shapes (namespace `Admin`) | `Admin.admin` (with its open function, the actor of a request), `Admin.override`, `Admin.routes` (pages and actions) and the default screens `Admin.list`, `Admin.detail`, `Admin.create` | `app/admin.vok` |
+| Row and field permissions of a Shape | `db.as`, `db.from`, `q.rows`, `q.count`, `db.createRow`, `db.saveRow`, `db.removeRow`, `db.install` over the gate | `model/gate.vok`, `model/data.vok` |
+
+### Exports of `@vok/app/server`
+
+`app/server.vok` is the module: the server under an app. An app is written with `vokapp`; a host that serves
+pages by hand, its own shell, its own listening or sessions imports `vokapp/server`.
+
+| Concern | Public exports | File |
+| --- | --- | --- |
+| Page shell | `Shell`, `Sources`, `Offline`, `Identity`, `Media`, `Enhancement`, `Element` (a Web Component that app/components builds: its tag, module and style), `shell`, `sources`, `offline`, `identity`, `head` (markup added to the head of every page, such as a page-view counter), `media` (the pictures and fonts of the asset graph: their files, the fonts preloaded and their faces linked on every page), `enhancement`, `built` (the elements app/components builds), `client`, `state`, `version`, `pageVersion`, `current`, `WORKER`, `SUBSCRIBE_MS` | `app/app.vok` |
+| Pages and streaming | `page` (a buffered document), `pageIn` (one with markup for its head), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.vok` |
+| Serving and events | `bind`, `listen`, `listenOn`, `listenOnSecure`, `Serving`, `serving`, `Event`, `Attr`, `Record`, `served` (the answer for an asset or the service worker of a `finished` shell), `finished` | `app/app.vok` |
+| `Routes` | `Handle` (a route's handler of the app context `C`), `route`, `routes`/`Routes` (fluent `.get`, `.post`, `.put`, `.patch`, `.del`, `.add`, `.merge`, `.nest` under a prefix, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`, `.compile`), `Cors`, `CorsRule`, `ServiceConfig` (compress, security, origin, protectOrigin), `Service`/`service` (`.notFound`, `.methodNotAllowed`, `.build`), `Compiled` (`.handle`: dispatches and applies edge CORS on 404/405, security headers, and gzip), `Path`, `path`, `typed`, `link`, `prerender` (the answers of a function for a list of GET paths, written to a folder for `Http.files`), `RenderCache`, `renderCache`, `RenderCache.route`, `RenderCache.invalidate` (the render cache with pre-compression, §6), `serve`; `TOOLS`, `SUBSCRIPTIONS` | `app/router.vok`, `app/app.vok`, `app/kernel.vok` |
+| Sessions and origin | `Signed`, `signed`, `principal`, `sessionCookie`, `sameOrigin` (from `vok/http`), `crossSite` (the refusal the serving loop answers), `SecurityHeaders`, `securityHeaders`, `applySecurity`, `secured` (the security headers every answer gets: nosniff, frame policy, an origin-only referrer, optional HSTS), `referer` (a same-site Referer path), `secret` (the session secret kept in the store) | `app/router.vok`, `app/app.vok` |
+| Client limits and the form cookie | `clientOf` (the client of a request: the socket peer, or the last X-Forwarded-For value when the peer is a listed proxy), `Limiter`, `limiter` (at most N requests per client in a window), `Budget` (one limit on a key: at most N events in a window, none within a gap of the last), `Counted` (what a store keeps of a client), `KEPT` (the cookie that brings a rejected plain form back to its page) | `app.vok` |
+| Inputs and answers | `fields` (a request's text fields), `validatedInputs` and `ValidatedInputs` (typed values and checked files from one multipart parse), `inputs` (the typed row of a Shape), `uploads` (the checked files of its @File fields), `jsonReply` (compiler-native typed JSON response), `jsonBody` (typed JSON body extractor), `formBody` (URL-encoded form body extractor), `queryOf` (URL query parameters), `rejected`, `wantsPage` (a browser asks for a page, so an app can show a refusal in its own layout), `answer`, `act`, `respond`, `changes`; live: `live` (the element attributes), `refresh` (the page again), `channel` (the page's live channel: one WebSocket at `/_s`) | `app/app.vok` |
+| The app's secret | `secret` | `app/app.vok` |
+| Signed webhooks | `webhook`, `verifyWebhook`, `WebhookOptions`, `WebhookEvent` (as in `@vok/app`), `webhookIdempotency` (the deliveries that came before, kept in the database: `WebhookDelivery`, `WebhookSeen`) | `app/app.vok` |
+| Events between the parts of a server | `EventBus` (the last events in memory, each with its number, for streams that resume), `BusEvent` | `app/events.vok` |
 
 `Http.progressive(render, release)` owns a streamed response. HTTP/1, multiplexed replies and `Http.play` release
 the plan after use, including when an earlier pipelined write fails before `render` starts. An adapter that refuses
-a plan calls `plan.dispose()`; a wrapper passes its release callback on. GizApp uses this contract to finish the
+a plan calls `plan.dispose()`; a wrapper passes its release callback on. VokApp uses this contract to finish the
 handler worker and its children without ending unrelated services of the HTTP server.
 
 ### Games
 
-`gizapp/play` hosts a game, a surface program with the exports `initialize`, `frame`, `snapshot`, `restore` and
-optionally `cues`, `file` and `net`. A gizgame `Play` gives them: they are `@Export` functions of `gizgame/play` that call
+`vokapp/play` hosts a game, a surface program with the exports `initialize`, `frame`, `snapshot`, `restore` and
+optionally `cues`, `file` and `net`. A vokgame `Play` gives them: they are `@Export` functions of `vokgame/play` that call
 the last Play made, so a game module declares none. The same program runs in a window (`host`), on a page (`--web`, with the module
-from `giz build --wasm`) and as one picture (`--shot`). Both hosts call the exports with the same JSON and bytes.
+from `vok build --wasm`) and as one picture (`--shot`). Both hosts call the exports with the same JSON and bytes.
 
 - **Saves.** The page's Save and Load, and the window's F5 and F9, keep snapshots in the `saves/` folder of the game:
   `saves/NAME.sim` and its picture `NAME.png`. The page reaches them with GET and PUT on `/saves/NAME.sim` of its
   server. A page opened at `?load=NAME` starts from that save. The Desk's launcher lists the saves of each game.
 - **Requests.** A game asks a service as its person with `Game.request(ADDRESS, BODY)`: a POST of JSON whose answer
-  comes in pieces (`Game.answer(ID)`). The host sends it (the cue `request`, `gizlang/render` `Cue`): the page's
+  comes in pieces (`Game.answer(ID)`). The host sends it (the cue `request`, `vok/render` `Cue`): the page's
   surface fetches with the page's cookies, and a window opens the address itself with the person's Giz token
-  (`GIZ_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
-  surface posts `giz-surface:request` to it and takes `giz-studio:reply` pieces back. A made world's studio is one
-  user of it (`game/service.giz`): the studio panel of the running world (`gizgame` `builder`, a
-  `gizlang/ui` view with a tab for the agent's talk, the libraries and the scene's things) asks the world's
+  (`VOK_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
+  surface posts `vok-surface:request` to it and takes `vok-studio:reply` pieces back. A made world's studio is one
+  user of it (`game/service.vok`): the studio panel of the running world (`vokgame` `builder`, a
+  `vok/ui` view with a tab for the agent's talk, the libraries and the scene's things) asks the world's
   service (its world file's `service`), shows the agent's words and steps as they come, and the edits of the answer
-  (`gizgame/made` `WorldOp`) are applied there. The other way, a designer of worlds asks the host what its engine
-  plays: the host program makes `gizgame/made` `EngineFacts` from its own play records (`game/host/studio.giz`
+  (`vokgame/made` `WorldOp`) are applied there. The other way, a designer of worlds asks the host what its engine
+  plays: the host program makes `vokgame/made` `EngineFacts` from its own play records (`game/host/studio.vok`
   `facts`), and its page's server answers them at `/engine.json`, with the engine's revision as the ETag.
-- **Multiplayer.** A game with a `room` (`Game.room`, the game's `gizgame` `Net.Seats`; `Net.seatsOf` makes them of
+- **Multiplayer.** A game with a `room` (`Game.room`, the game's `vokgame` `Net.Seats`; `Net.seatsOf` makes them of
   a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
-  `/net` (subprotocol `giz-net`), and its first message is its Giz sign-in token (`gizlang/signin` `accountOf`), or ""
+  `/net` (subprotocol `vok-net`), and its first message is its Giz sign-in token (`vok/signin` `accountOf`), or ""
   for a guest. The room runs on a thread of its own at its own tick, made there from a plain function, and the
-  sockets of every serving thread reach it through its inbox (`gizapp/netplay` `hub`). The page's surface
+  sockets of every serving thread reach it through its inbox (`vokapp/netplay` `hub`). The page's surface
   (the `net` attribute) and a window started with `--join HOST:PORT` carry the messages: before each frame, the host
   calls `net(MESSAGE)` for each message of the server and `net(b"")` until it gives no more to send. What a message
-  means is the game's (`gizgame/net`).
+  means is the game's (`vokgame/net`).
 - **Rooms that pages host.** A game served with `party` (`Site.party`) has no room on its server. Its page plays
   alone on its own match and opens the socket only with a room's code: `/net?room=CODE` (the page's `?room=CODE`, or
-  the frame's `giz-studio:room` message). One thread relays the rooms by their codes (`gizapp/netplay` `relay`). The
+  the frame's `vok-studio:room` message). One thread relays the rooms by their codes (`vokapp/netplay` `relay`). The
   first socket of a code is the room's host: the relay sends it `Net.HOSTING`, and the page's match goes on as it is,
   now a room (`Net.Session`). Each later socket of the code is a player: the relay sends it `Net.JOINED` (a page of
   a room says nothing before the relay told it its side), and carries its messages to the host
   and the host's answers back as `Net.Relayed` frames. A world edit of the host (`Online.applyEdit`), its weather
   among them, reaches every player; a guest's page changes nothing itself. The room ends when its host's socket
   closes. A host's page is the room's server, so its frames go on while its tab is hidden: a worker's clock calls
-  them then (`surface.js` `wake`), since a hidden tab gets no animation frame. `giz games party URL` opens two pages
+  them then (`surface.js` `wake`), since a hidden tab gets no animation frame. `vok games party URL` opens two pages
   in one room and fails unless both stay connected and in play; with `--hidden` it hides the host's tab and fails
   unless the room goes on sending the guest its states.
 
@@ -231,32 +231,32 @@ Record schemas, queries and feeds live in `model/`. Import each module by its pa
 
 | Import | Public exports | File |
 | --- | --- | --- |
-| `gizmodel/model` | `Shape`, `Field`, `Handler`, `Outcome`, `Rejection`, `Problem`, `Reference`, `Fields`, `Row`, `noFields`, `jsonFields`, `formFields`, `read`, `tools`, `invalid`, `forbidden`, `missing`, `unauthenticated`, `rejection`, `diagnosed` (a store failure reaches an action as `f().mapErr((e) => e.rejection())`); the annotations `Table`, `Key`, `Index`, `Unique`, `References`, `MaxLength`, `Pattern`, `Column`, `Label`, `Min`, `Max`, `Hidden`, `Multiline`, `Trim`, `Submit`, `Action`; the row: `json`, `values`, `display`, `columns`, `wireValue`, `plainField`; storage: `select` (typed queries of a Shape), `schema` (the checked `Schema.Table`), `ddl` (its SQL text), `migrate`, `migrateLocked` | `model/model.giz` |
-| `@giz/model/data` | `Db`, `open`, `connect` | `model/data.giz` |
-| `gizlang/sql` | `Database` (SQLite, or PostgreSQL by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `conflictError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.giz` |
-| `gizmodel/relay` | Live updates for external SQL stores: `Relay`, `Notice`, `Delta`, `relay`, `Relay.ingest` (ordered external CDC notices) | `model/relay.giz` |
+| `vokmodel/model` | `Shape`, `Field`, `Handler`, `Outcome`, `Rejection`, `Problem`, `Reference`, `Fields`, `Row`, `noFields`, `jsonFields`, `formFields`, `read`, `tools`, `invalid`, `forbidden`, `missing`, `unauthenticated`, `rejection`, `diagnosed` (a store failure reaches an action as `f().mapErr((e) => e.rejection())`); the annotations `Table`, `Key`, `Index`, `Unique`, `References`, `MaxLength`, `Pattern`, `Column`, `Label`, `Min`, `Max`, `Hidden`, `Multiline`, `Trim`, `Submit`, `Action`; the row: `json`, `values`, `display`, `columns`, `wireValue`, `plainField`; storage: `select` (typed queries of a Shape), `schema` (the checked `Schema.Table`), `ddl` (its SQL text), `migrate`, `migrateLocked` | `model/model.vok` |
+| `@vok/model/data` | `Db`, `open`, `connect` | `model/data.vok` |
+| `vok/sql` | `Database` (SQLite, or PostgreSQL by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `conflictError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.vok` |
+| `vokmodel/relay` | Live updates for external SQL stores: `Relay`, `Notice`, `Delta`, `relay`, `Relay.ingest` (ordered external CDC notices) | `model/relay.vok` |
 
 ### One name for each export
 
-The main application API is the facade. Public subject submodules, including gizapp/pages, gizapp/table and gizapp/view,
+The main application API is the facade. Public subject submodules, including vokapp/pages, vokapp/table and vokapp/view,
 are declared by structure/packages. Products import their package names, never implementation file paths.
 Forms, Markdown, Content, Data and Visual are also namespaces of the facade. These names differ from the private ones:
 
 | Implementation name | Public name | Reason |
 | --- | --- | --- |
-| `App.Asset` | (not exported) | The `Asset` of `gizlang/http`. One declaration. |
+| `App.Asset` | (not exported) | The `Asset` of `vok/http`. One declaration. |
 | `Ui.style` | `uiStyle` | Says what the style is |
 
 ### Private
 
 These stay private. Do not export them, and do not document them as API:
 
-- `kernel` (the page client, `app/client/kernel.giz`, linked for a browser and minified: `app/kernel.giz`). The shell serves it as an asset.
-- A second HTML writer. GSX markup compiles to the writer of `gizlang/html`; code that writes bytes
+- `kernel` (the page client, `app/client/kernel.vok`, linked for a browser and minified: `app/kernel.vok`). The shell serves it as an asset.
+- A second HTML writer. GSX markup compiles to the writer of `vok/html`; code that writes bytes
   uses its `escape` and `attribute`.
-- A session token is `Security.token` of `gizlang/security`. The framework adds no second name.
+- A session token is `Security.token` of `vok/security`. The framework adds no second name.
 - A server reads its own arguments (`sys.arguments()`) and gives `listen` the port.
-- `listen` serves on `Serving.threads` threads of one process (default `Task.cores()`, `serveThreads` of `gizlang/system`). Each thread calls
+- `listen` serves on `Serving.threads` threads of one process (default `Task.cores()`, `serveThreads` of `vok/system`). Each thread calls
   `start(own)` with its own System and gets its own handler; the threads share one port. Every thread starts (its
   shared listener and its handler) before `listening` runs. If any thread fails to start, `listen` reports the error and returns 1. State that
   every thread sees lives in the database. An app that keeps state in its memory sets `threads` to 1. `PORT`, when it is set, wins over the port in the code, as hosts set it.
@@ -277,11 +277,11 @@ These stay private. Do not export them, and do not document them as API:
 - `listen` serves HTTPS with automatic certificates when TLS_DOMAINS names the site's DNS names
   (comma-separated). Port TLS_HTTP_PORT (80) answers the ACME HTTP-01 challenge and redirects other
   requests to https. ACME_DIRECTORY (Let's Encrypt) issues the certificate, which TLS_DIR (`.tls`)
-  keeps and `gizlang/acme` renews at two thirds of its lifetime. ACME_CONTACT is an optional
+  keeps and `vok/acme` renews at two thirds of its lifetime. ACME_CONTACT is an optional
   mailto: URL. Browsers get HTTP/2 by ALPN, and HTTP/3 over UDP on the same port number (announced by `alt-svc`).
   `listenOnSecure` does the same for a site that keeps its own listener
-  (gizstack.com: `stack/main.giz`).
-- `app/components/ui.ghtml` holds only controls that a product uses. Add a control with its first
+  (gizstack.com: `stack/main.vok`).
+- `app/components/ui.vhtml` holds only controls that a product uses. Add a control with its first
   product use, and add it to the table above.
 
 ## 3. One declarative routing contract
@@ -348,22 +348,22 @@ Application code declares routes. It does not test request paths in order.
   resolves and calls it. A union target (an app.s own `Endpoint` union) is the other binding form.
 - Links, forms and redirects use the declaration: `Route.href(params)` builds a path from its pattern, and a
   route without captures uses its `pattern`. There is no second pattern string.
-- A page host (`Pages`, GHTML) serves `TOOLS` too, with a tool for each operation on each table of the host (`app/tools.giz`, docs/reference/ghtml.md §5).
+- A page host (`Pages`, VHTML) serves `TOOLS` too, with a tool for each operation on each table of the host (`app/tools.vok`, docs/reference/vhtml.md §5).
 - `Http.mount(prefix, routes, target)` composes a part's declarations into an app's, before admission.
   Middleware is a function that takes the request and the next handler (`Http.gzip`); request context is
   the app's `C`.
 - A stable domain or action identity is different from its current URL.
 
 Measured: a resolve costs 382-412 ns and allocates 256 B from 10 to 4,096 routes, and 4,097 routes are refused
-([bench/app/http](https://github.com/gizai/gizlang/blob/main/bench/app/http/README.md#route-matching-2026-10-14)).
+([bench/app/http](https://github.com/vok-sh/vok/blob/main/bench/app/http/README.md#route-matching-2026-10-14)).
 
 ## 4. GSX authoring and hydration-free HTML
 
 ### Markup
 
-- Pages, components and screens are `.ghtml` templates. TSX-like markup in a `.giz` expression ("GSX") is the same
-  language for a value of a few tags. Both compile to the writes of `gizlang/html`; neither is a second semantic system.
-- Typed props, escaped children and ordinary Gizlang functions lower through the existing compiler into HTML writes.
+- Pages, components and screens are `.vhtml` templates. TSX-like markup in a `.vok` expression ("GSX") is the same
+  language for a value of a few tags. Both compile to the writes of `vok/html`; neither is a second semantic system.
+- Typed props, escaped children and ordinary Vok functions lower through the existing compiler into HTML writes.
 - Static markup stays static output. It is not a serialized client component tree.
 - The server implementation and private data never become browser props.
 
@@ -374,20 +374,20 @@ Measured: a resolve costs 382-412 ns and allocates 256 B from 10 to 4,096 routes
 - Declarative open shadow DOM can render component internals on the server.
 - Meaningful content and forms stay in light DOM, and can project through slots.
 - Pages with JavaScript disabled keep their meaning and the available native actions.
-- `Field`, `DateField`, `Combobox`, `Dialog`, `Terminal`, `Menu` and `Chart` (`app/components/*.ghtml`) are the controls: native elements first (`input`, `datalist`, `dialog`, `popover`, `svg` with a table), a Web Component only where no native element does the work: the combobox, the grid (`giz-grid`, a view of any size on canvas), the chart (`giz-chart`, ECharts over the same table) and the terminal (`Terminal`: `giz-terminal`, xterm.js built by `app/components` like the grid, chart and desktop, over WebSockets, which no native element gives). The keyboard, language, IME and right-to-left behavior are the browser's. `uiStyle()` also covers `prefers-contrast`, `forced-colors`, `prefers-reduced-motion` and print.
+- `Field`, `DateField`, `Combobox`, `Dialog`, `Terminal`, `Menu` and `Chart` (`app/components/*.vhtml`) are the controls: native elements first (`input`, `datalist`, `dialog`, `popover`, `svg` with a table), a Web Component only where no native element does the work: the combobox, the grid (`vok-grid`, a view of any size on canvas), the chart (`vok-chart`, ECharts over the same table) and the terminal (`Terminal`: `vok-terminal`, xterm.js built by `app/components` like the grid, chart and desktop, over WebSockets, which no native element gives). The keyboard, language, IME and right-to-left behavior are the browser's. `uiStyle()` also covers `prefers-contrast`, `forced-colors`, `prefers-reduced-motion` and print.
 
 ### Kernel
 
 The kernel improves delivered DOM. It does not build the DOM again.
 
-- One protocol, two clients. `app/protocol.giz` holds the words a page and its client share: the paths (`ACTIONS`,
+- One protocol, two clients. `app/protocol.vok` holds the words a page and its client share: the paths (`ACTIONS`,
   `SUBSCRIPTIONS`, `EVENTS`), the headers (`x-giz`, `x-giz-stale`), the dev topic and the kernel's marker
-  (`data-kernel`, on its script and on the `FILL` script). Another browser runs the kernel linked into one script (`app/client/.script`). GizBrowser runs
-  none of it: it is the native host (`browser/client.giz`) of the kernel in Gizlang, `app/client/kernel.giz`, which acts
-  on a page only through `app/client/page.giz` (its `Page`, the document, and its `Host`, the window and the network),
+  (`data-kernel`, on its script and on the `FILL` script). Another browser runs the kernel linked into one script (`app/client/.script`). VokBrowser runs
+  none of it: it is the native host (`browser/client.vok`) of the kernel in Vok, `app/client/kernel.vok`, which acts
+  on a page only through `app/client/page.vok` (its `Page`, the document, and its `Host`, the window and the network),
   so an app's window needs no script realm.
 - What only a script can do, a custom element's module and its props, is one file both clients run:
-  `app/kernel/elements.js`. In GizBrowser a page that names custom elements (`data-elements`) gets a realm for them
+  `app/kernel/elements.js`. In VokBrowser a page that names custom elements (`data-elements`) gets a realm for them
   alone.
 
 - It activates declarative shadow roots on inserted or navigated content, patches existing shadow content, and connects behavior one time.
@@ -395,7 +395,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 - A navigation closes open popovers; a menu is a popover (`popovertarget` with `aria-haspopup`). A `<details>` keeps its
   open state.
 - The kernel compares the style sheets and scripts of two pages by their written `href` and `src`. A parsed page has no base URL, so its resolved URLs are not comparable. A difference in scripts loads the page in full. New style sheets are put in beside the old ones, and the old ones go when the new ones have loaded, so the page morphs in and keeps its state.
-- A form without a handler id, `target`, `data-hard`, a `multipart` enctype or `method="dialog"` (the browser closes its dialog) is sent in place in every GizApp app:
+- A form without a handler id, `target`, `data-hard`, a `multipart` enctype or `method="dialog"` (the browser closes its dialog) is sent in place in every VokApp app:
   the page that its answer ends on, after redirects, is morphed in.
 - A multipart form with `data-progress` uploads in place. Starting it takes ownership of the next page, so an older
   action's late redirect cannot replace its form or discard its answer. A later navigation still takes precedence.
@@ -405,7 +405,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 - A search field (`type=search`) asks as the person types, also while a Korean syllable is being composed: a bound one
   (`data-b`) through the page's state request, one of a GET form with `data-frame` for that frame. One ask is in flight
   and the newest text goes next, so there is never a request per key.
-- A new app version (`bin/gizlang live` loads one into the running host) answers an old page's action
+- A new app version (`bin/vok live` loads one into the running host) answers an old page's action
   or subscription with 409. The kernel then fetches the page again, morphs it in and takes its
   version, so typing, focus and scroll stay, also when its style sheets changed. A page whose
   scripts or client module changed loads in full.
@@ -450,7 +450,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 
 ### Browser logic
 
-- Browser logic stays in Gizlang, through the existing supported browser backend and a minimal platform host bridge. The
+- Browser logic stays in Vok, through the existing supported browser backend and a minimal platform host bridge. The
   exceptions are the page kernel (`app/kernel/*.js`) and the Web Components of `app/components` (the grid, the chart, the
   terminal, the desktop, the combobox and the voice), which need canvas, pointer, socket and media APIs that the Wasm host does
   not bridge yet.
@@ -481,7 +481,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 - Out-of-order regions use explicit identities and the existing keyed patch protocol. A progressive
   page writes `slot(KEY, fallback)` in its ordered HTML, then `fill(exchange, regions)` renders each
   `Later` in its own task and writes each when it is ready: a template with the region's keyed
-  element and the `FILL` script (`app/kernel.giz`) that replaces the slot. Without script the
+  element and the `FILL` script (`app/kernel.vok`) that replaces the slot. Without script the
   fallback stays. A page opened in place applies the same `FILL`. They do not build the page again
   from client state.
 - Frames, polling and live updates share the existing feed, cursor and cancellation owners.
@@ -528,9 +528,9 @@ The kernel improves delivered DOM. It does not build the DOM again.
 
 ### Source files
 
-- A script, style sheet or any other text file is a file, not a Gizlang string. A `.giz` file holds it with `import {text} from "./view.css";`, and `text` is the file's bytes as a `string`. A file that is not UTF-8 (a font, an image) exports `bytes` instead: `import {bytes as face} from "./inter.woff2";`. The CLI makes that module (`textModule`), in a program and in a library unit. A change to the file changes the cache key of every importer.
+- A script, style sheet or any other text file is a file, not a Vok string. A `.vok` file holds it with `import {text} from "./view.css";`, and `text` is the file's bytes as a `string`. A file that is not UTF-8 (a font, an image) exports `bytes` instead: `import {bytes as face} from "./inter.woff2";`. The CLI makes that module (`textModule`), in a program and in a library unit. A change to the file changes the cache key of every importer.
 - `app/kernel/*.js` is the page kernel, the `FILL` script and the offline worker, as plain JavaScript. `kernel()` puts the few facts that the server owns (`__CONFLICT__`, `__ACTIONS__`, `__SUBSCRIPTIONS__`, `__EVENTS__`, `__VERSION__`, `__FILL__`, `__ELEMENTS__`) into it and give it to `minifyScript`.
-- `app/assets.giz` is the graph of an app's scripts and style sheets. `build` takes sources named by a logical name (`app/cart.js`) and roots, and gives the files that the roots reach (a source that no root reaches is not served), each named by its content, and an import map from logical names to those files, so that a script imports another by its logical name and no file is rewritten. `Graph.preload` lists the static imports of a root; `import("name")` stays lazy. A style sheet gets its `@import`s inlined (`layer(NAME)` becomes `@layer NAME`), is minified, may have a source map. A report names a missing import, an `@import` cycle, a `var(--x)` that no source declares and that has no fallback, and an unreached source.
+- `app/assets.vok` is the graph of an app's scripts and style sheets. `build` takes sources named by a logical name (`app/cart.js`) and roots, and gives the files that the roots reach (a source that no root reaches is not served), each named by its content, and an import map from logical names to those files, so that a script imports another by its logical name and no file is rewritten. `Graph.preload` lists the static imports of a root; `import("name")` stays lazy. A style sheet gets its `@import`s inlined (`layer(NAME)` becomes `@layer NAME`), is minified, may have a source map. A report names a missing import, an `@import` cycle, a `var(--x)` that no source declares and that has no fallback, and an unreached source.
 - Pictures and fonts are files of the app too. `Assets.picture` makes a picture's variants once, when the program starts, so no request resizes one: a lossy WebP for each width no wider than the picture (a PNG when it is transparent, as the WebP coder drops alpha), named by its content. The `Picture` component writes the `<img>` with `srcset`, `sizes`, its width and height (no layout shift) and lazy loading, or `eager` with high priority for the first one seen. `Assets.font` takes a WOFF2 face; `App.media` serves both, links the faces (`font-display: swap`) and preloads the fonts on every page. The offline worker keeps the fonts when the app installs and a picture once a page shows it.
 - `minifyScript` removes comments and white space only. It needs statements that end with `;`, as `deno fmt` writes them. It reads code inside a template literal as text, so `import()` there is not an import.
 
@@ -550,7 +550,7 @@ The kernel improves delivered DOM. It does not build the DOM again.
 
 ### Render cache
 
-The server keeps rendered answers under one policy, which the router owns (`app/router.giz`). It is the GizApp answer to
+The server keeps rendered answers under one policy, which the router owns (`app/router.vok`). It is the VokApp answer to
 Next.js Cache Components and Nuxt `routeRules`. It has one store, one key rule and one validity rule, and it adds no
 client state.
 
@@ -590,13 +590,13 @@ Coarse invalidation is the cost of the database version: one write makes every k
 - Hot updates use the existing compiler meaning graph, app generations and DOM update protocol.
 - Compatible updates keep user state. Incompatible changes show an explicit recovery path.
 - A failed compile keeps the previous working generation active.
-- Every page of a live host carries the newest generation (`data-generation`), static pages and `Pages.appOn` applications included. On a loopback address the page's channel (`SUBSCRIPTIONS`, one WebSocket) also follows the `giz:dev` topic. The host answers it when a generation publishes or an edit is rejected (`Live.changed`), not on a timer. A newer generation updates the page in place (`W`). A page busy with an action is not fetched under it: the morph of the answer it waits for compares its generation with the newest one heard.
+- Every page of a live host carries the newest generation (`data-generation`), static pages and `Pages.appOn` applications included. On a loopback address the page's channel (`SUBSCRIPTIONS`, one WebSocket) also follows the `vok:dev` topic. The host answers it when a generation publishes or an edit is rejected (`Live.changed`), not on a timer. A newer generation updates the page in place (`W`). A page busy with an action is not fetched under it: the morph of the answer it waits for compares its generation with the newest one heard.
 - A generation that cannot start shows its reason over the page. A failed compile leaves the previous generation serving and shows its diagnostics (`Live.buildError()`). Each live host owns its diagnostic file. Tests: `tests/app/hot` and `tests/app/generation`.
 - `Web.doctor` lists the gaps of the setup (the shell, the asset graph, the disclosure audit, heavy files) as the `Problem`s that the graph reports.
 - Development and production differ in optimization and observability. They do not differ in routing, schema or security meaning.
-- `bench/compiler/live/run.giz` measures a generated program and `bench/compiler/live/desk.giz` the save-to-DOM time of the GizStack workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
+- `bench/compiler/live/run.vok` measures a generated program and `bench/compiler/live/desk.vok` the save-to-DOM time of the Vok Cloud workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
 - The live worker removes CLI startup from warm edits. A worker build error keeps the worker and keeps the previous page with its diagnostics; only worker death causes a restart.
-- A direct Desk browser measurement (`desk/main.giz`, `/ml`, headless Chromium, warm resident worker) took 6,006 ms, 5,309 ms and 5,305 ms for three GHTML edits. The initial generation took 10,298 ms. Each edit kept the document, draft, focus, selection and CSS state. This is the current complete-object link cost, not a browser polling delay.
+- A direct Desk browser measurement (`desk/main.vok`, `/ml`, headless Chromium, warm resident worker) took 6,006 ms, 5,309 ms and 5,305 ms for three VHTML edits. The initial generation took 10,298 ms. Each edit kept the document, draft, focus, selection and CSS state. This is the current complete-object link cost, not a browser polling delay.
 
 ## 7. Actions, data, middleware and operations
 
@@ -633,8 +633,8 @@ Coarse invalidation is the cost of the database version: one write makes every k
 
 ### Errors
 
-- A refused request has one answer: a `Rejection` (`model/model.giz`), written only by `rejected`
-  (`app/app.giz`). JSON: `{"ok":false,"status","field","message","errors":[{"field","message"}]}`.
+- A refused request has one answer: a `Rejection` (`model/model.vok`), written only by `rejected`
+  (`app/app.vok`). JSON: `{"ok":false,"status","field","message","errors":[{"field","message"}]}`.
 - A plain form (sent without the kernel) is never answered with a page of its own. Its rejection goes
   back (303) to the form's page: the page itself for a page form, the page that sent it (its
   `Referer` on this host) for an action. A `__Host-` cookie of 60 s carries the values that were sent
@@ -660,7 +660,7 @@ Coarse invalidation is the cost of the database version: one write makes every k
   that breaks them. A table made before the annotation keeps its rows and does not get the constraint.
 - Typed queries: `Query.from<T>()` holds a read's conditions, order and limit as a tree. `Query.prepared` makes a
   prepared tree of it for any data source, and `rows`, `first` and `count` of a `Query` that holds a `Db` (`db.from<R>()`, `q.on(db)`) run it; `db.insertAll`,
-  `db.update` and `db.remove` write. `model/sql/render.giz` prints every tree for its dialect; no caller writes SQL text.
+  `db.update` and `db.remove` write. `model/sql/render.vok` prints every tree for its dialect; no caller writes SQL text.
 - `migrate` is additive: it makes the table, adds each new column (a required one with an empty default),
   renames a column named in `@was`, and makes the indexes. It never drops or converts a column.
 - Do not build a new ORM for framework parity. For application connections and live subscriptions,
@@ -689,7 +689,7 @@ viewing)` adds the views of a program at `/_view/NAME/REST`, for the owner. An e
 pivot, computed, where}`. A measure is an aggregate of a column (count, distinct, sum, avg, min, max, median, p25 to p99, stddev,
 variance) or a measure expression over aggregates, such as `sum(amount) / total(sum(amount), region)`: `total(x, g…)` is x over every
 group, or over the groups that share g. A pivot shows a measure as it is, as a share, a running total, a rank, a difference or change from
-the previous column, or a moving average, and sorts its rows by a measure, keeping the top N of each group. A chart (`giz-chart`) also draws a funnel, a gauge, a radar, a waterfall and a KPI (one
+the previous column, or a moving average, and sorts its rows by a measure, keeping the top N of each group. A chart (`vok-chart`) also draws a funnel, a gauge, a radar, a waterfall and a KPI (one
 measure as a number beside its target), and over a bar or line chart reference lines (`data-ref`: avg, median, pNN, a target) and a
 least-squares trend line (`data-trend`). The database does the work (the element only derives what it shows from the answers:
 a pivot's show-as values and top N, the plan of a reduction, a brushed chart's steps from its cube): it answers a window of rows, a group level, or a bounded reduction (bins, a 2D bin, time buckets,
@@ -711,7 +711,7 @@ into the owner's files instead (`Opened.save`; `describe` says `keeps`): Desk pu
 old file as a version. One `apply` takes at most 100000 changes (`CHANGES`), in one transaction. An import is its own
 request (`Views.importing`): a POST whose body is the file, a CSV (`text/csv`; `,` `;` or tab, a BOM is dropped; a coded body, such as a `.csv.gz`
 sent with `content-encoding: gzip`, is undone by `Http.decoding`) read as it arrives, or an Excel workbook (at most 64 MiB). Its ask is
-URL-encoded JSON in the `giz-import` header: `columns` maps each file column to a view column (by default, the column of the
+URL-encoded JSON in the `vok-import` header: `columns` maps each file column to a view column (by default, the column of the
 same name or label), and `dry` answers the head and the first rows. An empty cell without quotes is NULL; `""` is an empty
 text. `Runner.load` takes the rows as the file's own CSV fields, not decoded, at most 10000 rows or 4 MiB at a time: a
 record whose columns all map in order goes on whole. A runner without `load` applies each 10000 as inserts. Desk appends
@@ -726,26 +726,26 @@ and edits it. The `form` layout is a new row: each editable column empty, sent a
 (none: no row), without the hidden columns, read-only. `Views.cached(runner, cache, scope, seconds, now)` answers a repeated read of the
 same SQL from `Views.cache` (one per host, least recently read dropped first past 64 MB) for SECONDS; a change through it clears its
 scope (`Cache.clear`). The SQL holds the rules, so one key serves everyone. The dialects are PostgreSQL, MySQL, SQLite, SQL Server,
-Oracle, DuckDB, ClickHouse, Snowflake and BigQuery (`gizmodel/sql/types/dialect`).
+Oracle, DuckDB, ClickHouse, Snowflake and BigQuery (`vokmodel/sql/types/dialect`).
 `Views.selectSql` and `Views.editSql` give the same SQL to a program that runs it its own way (a reviewed batch). Tests:
-`tests/app/view.test.giz`, `tests/app/components/giz-grid.test.mjs`, and `tests/app/grid` (3,000 rows imported through the view, in a browser, desktop and
+`tests/app/view.test.vok`, `tests/app/components/vok-grid.test.mjs`, and `tests/app/grid` (3,000 rows imported through the view, in a browser, desktop and
 phone: both layers, the ARIA grid, keys, the jump to the end, the timeline). Measurements: `bench/app/view`.
 
-The element `giz-grid` (`app/components/giz-grid.js`, served by `gridScript`) is the client of a view. It holds no view
+The element `vok-grid` (`app/components/vok-grid.js`, served by `gridScript`) is the client of a view. It holds no view
 semantics: every filter, sort, group, pivot, expression and reduction runs in the database, so there is one engine. It draws on two
 canvases: the cells, drawn again only when the data, the scroll or the layout change, and the marks over them (the selection, the
 active cell, the fill handle, drag guides), which a pointer move or a key draws alone. An ARIA grid mirrors the drawn window. The
 grid is one plain JavaScript module embedded in the server, with no build step, and an exception to the browser logic rule below:
-the Wasm host gives a page no canvas, pointer or fetch bridge yet. It moves to Gizlang when that bridge exists.
+the Wasm host gives a page no canvas, pointer or fetch bridge yet. It moves to Vok when that bridge exists.
 
-Views of one `data-link` filter one another: a grid's filters and picks, a chart's brush, and the controls of a `giz-filter` (a search,
+Views of one `data-link` filter one another: a grid's filters and picks, a chart's brush, and the controls of a `vok-filter` (a search,
 a range as `data-op="ge"` and `"le"`, a multiple select, checkboxes; each control's `name` is the field). Each tells the others its
-filters with one `giz-link` event (`linked` in `giz-grid.js`, the one owner); a view takes only the filters of its own fields. A view that
+filters with one `vok-link` event (`linked` in `vok-grid.js`, the one owner); a view takes only the filters of its own fields. A view that
 joins asks the others to tell theirs again, so the order of their start does not matter, and one that leaves takes its filters back.
 
 ### Content
 
-`app/content.giz` is the one CMS of GizApp: documentation, marketing pages and blogs use it. There
+`app/content.vok` is the one CMS of VokApp: documentation, marketing pages and blogs use it. There
 is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a value (`Site`):
 
 | Part | Contract |
@@ -756,7 +756,7 @@ is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a v
 | `nav.md` | The menus: `# ` a menu, `## ` a section, a link an item. A link to a `.md` file is that entry, and empty link text means the entry's title. An empty link label with a folder path lists the entries under the folder that no file link and no deeper folder link lists, in file order, without hidden entries. Any other link needs its text. Each entry is in a menu or has `nav: hidden` |
 | `Binding` | Data that code owns. Content shows a scalar as \{{name.path}}, and gives a value to a block as `data="name.path"`. `read` gives JSON for the request; `version` changes when the data changes |
 | `Block` | A GSX function that content calls as `:::name{key="value"}` … `:::`. `props` (a `Model.Shape`) checks the attributes. The built-in blocks are the callouts (`> [!NOTE]` and `:::note` … `:::caution`), `tabs` (`@tab LABEL`), `code-group`, `steps` and `cards` |
-| `layout` | A GSX function from `View` (the nav tree, the entry, its article, headings, pager, Markdown URL, canonical URL and source text) to the page. The components of `app/components/ui.ghtml` give the parts. `text` (`Labels`) gives every word of the components from the site's message catalog |
+| `layout` | A GSX function from `View` (the nav tree, the entry, its article, headings, pager, Markdown URL, canonical URL and source text) to the page. The components of `app/components/ui.vhtml` give the parts. `text` (`Labels`) gives every word of the components from the site's message catalog |
 
 | Function | Contract |
 | --- | --- |
@@ -770,9 +770,9 @@ is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a v
 
 - `llms.txt` lists each menu section with the entries of the section: the title, the Markdown URL
   and the description. `llms-full.txt` is the Markdown of every listed entry.
-- gizstack.com is a site of this contract (`stack/site.giz`). Its developer documentation stays in
+- gizstack.com is a site of this contract (`stack/site.vok`). Its developer documentation stays in
   Git, so each example is tested with the commit that changes it. Its blog is a `storage` collection
-  in an embedded store under `STACK_HOME/storage`. The gizstack team edits it: a membership is its grant (`Actions.teamGrant`), so the owner (`STACK_ADMIN`) and admins publish.
+  in an embedded store under `STACK_HOME/storage`. The vok-cloud team edits it: a membership is its grant (`Actions.teamGrant`), so the owner (`STACK_ADMIN`) and admins publish.
 
 ### Events
 
@@ -797,7 +797,7 @@ Product analytics and the server's spans are the same wide events
 - **Policy is the record's job.** `Serving.record` receives each event with its request on the thread that answered.
   It names the principal, masks fields, drops what the person did not consent to, and writes the one event store.
   `serving()` has no record, so the loop does no event work.
-- Pages send events in one beacon to `/_giz/e` (same origin only, 32 events and 16 KiB at most), when the page is
+- Pages send events in one beacon to `/_vok/e` (same origin only, 32 events and 16 KiB at most), when the page is
   hidden or at 20 events.
 - Not supported: DOM replay events, Web Vitals and `exposure` events of flags.
 
@@ -807,7 +807,7 @@ Product analytics and the server's spans are the same wide events
 - A job has explicit authority, deadline, output and recovery semantics.
 - Native resources and subprocesses are capabilities. They are not global environment access.
 - Public compiler workers and browser assets contain no tenant secrets.
-- Keep the existing project IDs, data, memberships and deployments through the GizStack upgrade.
+- Keep the existing project IDs, data, memberships and deployments through the Vok Cloud upgrade.
 
 ## 8. Platform placement and deployment
 
@@ -825,8 +825,8 @@ execution, through the same renderer, route and capability contracts.
 
 The target for the standalone web server includes, through the existing HTTP, TLS and task owners:
 
-- HTTP/3 (HTTP/1.1, HTTP/2, WebSocket and automatic TLS certificates are in `gizlang/http`,
-  `gizlang/tls` and `listen`);
+- HTTP/3 (HTTP/1.1, HTTP/2, WebSocket and automatic TLS certificates are in `vok/http`,
+  `vok/tls` and `listen`);
 - typed reverse proxy and load balancing (`Http.proxy`, `Http.balancer`);
 - rate limits.
 
@@ -852,39 +852,39 @@ Development and production converge on one verified generation transition:
 - Code rollback is not data restore, and not compensation of external effects.
 - The model layer owns durable data contracts.
 
-### Giz Apps on GizApp
+### Vok Apps on VokApp
 
-A Giz App is an application that GizStack hosts. It is an ordinary GizApp program.
+A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp program.
 
 **Dependency**
 
-- The app imports `gizapp`, `gizlang/html` and `gizlang/http` ([§2](#2-the-gizapp-public-api))
+- The app imports `vokapp`, `vok/html` and `vok/http` ([§2](#2-the-vokapp-public-api))
   from the toolchain that runs it. A local app does the same.
 - The app folder holds only the app: its sources, its tests, its manifest, its data and its live
-  generations. It holds no framework source and no copy of a GizApp file.
+  generations. It holds no framework source and no copy of a VokApp file.
 - Do not copy framework files, rewrite import text, or relocate a framework module.
 
 **Version**
 
-- The project manifest pins the toolchain identity. That identity selects the GizApp version.
+- The project manifest pins the toolchain identity. That identity selects the VokApp version.
 - The host runs each app with the toolchain that its project pins. A new platform toolchain does not
   change the pin of a running app.
 - A deployment records the app artifact and the toolchain identity together. A rollback restores
   both. A change of the pin is a new generation ([Generation transition](#generation-transition)),
   with its tests.
-- The GizStack host gives each app the `gizapp` of its own toolchain. It puts no framework source into the app
+- The Vok Cloud host gives each app the `vokapp` of its own toolchain. It puts no framework source into the app
   folder.
 
 **Sandbox**
 
-- The manifest that the platform writes grants the imports of the app. A `gizlang:` module is part
+- The manifest that the platform writes grants the imports of the app. A `vok:` module is part
   of the toolchain. Thus the app needs no read access to a framework path.
 - The app reaches the database, the platform API and secrets only through the capabilities that
-  the host gives it. Its isolation stays as GizStack defines it.
+  the host gives it. Its isolation stays as Vok Cloud defines it.
 
 **Owners that a hosted app uses**
 
-| Concern | GizApp owner | Not allowed in the hosted runtime |
+| Concern | VokApp owner | Not allowed in the hosted runtime |
 | --- | --- | --- |
 | Server loop, compression, assets, request limit and events | `listen`, `listenOn`, `Serving`, `Event` | A second `serve` loop, gzip wrapper, handler timeout, request log or analytics script |
 | Anonymous visitors | `Event.visitor` | A visitor cookie |
@@ -892,14 +892,14 @@ A Giz App is an application that GizStack hosts. It is an ordinary GizApp progra
 | Signed cookies and sessions | `Security.token`, `sessionCookie`, `signed`, `principal`, `setCookie` | A second HMAC cookie or session table format |
 | Routing | `router`, `Route` | Path tests in order (`path ===`, `under`) |
 | Responses and pages | `page`, `html`, `Http.json`, `Http.text`, `redirect`, `Response` | A second `Response`, `page` or `redirect`; a JSON answer whose headers are written by hand |
-| Escaping | `gizlang/html`, GSX | A second escape function |
+| Escaping | `vok/html`, GSX | A second escape function |
 | Live updates | `follow`, `changed`, `live`, `changes`, `channel`, `SUBSCRIBE_MS` | A second subscription constant, change log or poll protocol |
 | Schema of records | Action contract, `ddl`, `migrate` | Hand-written `CREATE TABLE` for framework records |
 | Design tokens | `uiStyle` | A second palette |
 
-- GizStack's own capabilities for an app (documents, jobs, feedback, the platform API) are a
-  GizStack library on `gizapp`. They do not repeat a row of this table.
-- A missing capability is a gap of its GizApp owner. Report it to the web maintainers with a reproduction. Do not
+- Vok Cloud's own capabilities for an app (documents, jobs, feedback, the platform API) are a
+  Vok Cloud library on `vokapp`. They do not repeat a row of this table.
+- A missing capability is a gap of its VokApp owner. Report it to the web maintainers with a reproduction. Do not
   add it to the hosted runtime.
 
 **Acceptance**
@@ -912,7 +912,7 @@ A Giz App is an application that GizStack hosts. It is an ordinary GizApp progra
 
 ### One project and CLI
 
-- One Gizlang project and CLI give editing, checks, runs, tests, inspection and publication, locally and in GizStack Cloud.
+- One Vok project and CLI give editing, checks, runs, tests, inspection and publication, locally and in Vok Cloud Cloud.
 - Do not add a lock file only for the web, a project schema only for the cloud, or an action model only for agents.
 - Diagnostics show stable codes, source spans and actionable English messages.
 - Machine output separates validation failure, authority denial, resource admission, timeout and runtime failure. It never invents success.
@@ -923,6 +923,6 @@ A Giz App is an application that GizStack hosts. It is an ordinary GizApp progra
 - Tool descriptions are public declarations projected by the compiler.
 - Requests never show a provider secret or private core source only to make an agent productive.
 - `Web.contractRoute` serves `/_contract`: the version, routes, actions, subscription path and served files, made from the declarations.
-- A site of pages answers `/_contract` from `site.router.declarations()`. GHTML page events are not in it: they run
+- A site of pages answers `/_contract` from `site.router.declarations()`. VHTML page events are not in it: they run
   only from a rendered page of the current revision. An operation for agents is an endpoint or an action.
 - Starters for new projects use real routes, forms, markup and storage contracts. They do not use disconnected mock pages.

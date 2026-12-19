@@ -2,31 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The runtime without a C library (bare.c) and what its host, wasm.c, gives it. */
-#ifndef GIZLANG_BARE_H
-#define GIZLANG_BARE_H
+#ifndef VOK_BARE_H
+#define VOK_BARE_H
 #include "runtime.h"
 
 /* Host: writes LENGTH bytes at ADDRESS to the standard output (1) or error (2): LENGTH, or a negative error. */
-int64_t gizlang_entry_write(int64_t stream, int64_t address, int64_t length);
+int64_t vok_entry_write(int64_t stream, int64_t address, int64_t length);
 /* Host: fresh memory of at least the word at SIZE bytes, and the word becomes its size; 0 when there is no more.
  * Memory that starts where the last region ended extends it. */
-int64_t gizlang_entry_memory(int64_t size);
+int64_t vok_entry_memory(int64_t size);
 /* Host: the process's arguments after the program's name, each NUL-terminated. */
-int64_t gizlang_entry_arguments(void);
-int64_t gizlang_entry_argument(int64_t index);
+int64_t vok_entry_arguments(void);
+int64_t vok_entry_argument(int64_t index);
 /* Host: the wall clock in milliseconds since 1970-01-01 UTC. */
-int64_t gizlang_entry_clock(void);
+int64_t vok_entry_clock(void);
 /* Host: a monotonic clock in nanoseconds (performance.now). */
-int64_t gizlang_entry_nanos(void);
+int64_t vok_entry_nanos(void);
 /* Host: fills LENGTH bytes at ADDRESS with random bytes: 0, or a negative error. */
-int64_t gizlang_entry_random(int64_t address, int64_t length);
+int64_t vok_entry_random(int64_t address, int64_t length);
 /* Host: the address of environment entry INDEX (NAME=VALUE, NUL-terminated), or 0 past the last. */
-int64_t gizlang_entry_environment(int64_t index);
+int64_t vok_entry_environment(int64_t index);
 /* Host: ends the process with CODE. */
-void gizlang_entry_quit(int64_t code);
+void vok_entry_quit(int64_t code);
 
 /* The one World and the context code runs in (bare.c): a host call opens it once and keeps it. */
-extern Gizlang_Context gizlang_bare_context;
-extern Gizlang_Context *gizlang_bare_running;
-int32_t gizlang_bare_open(void);
+extern Vok_Context vok_bare_context;
+extern Vok_Context *vok_bare_running;
+int32_t vok_bare_open(void);
 #endif

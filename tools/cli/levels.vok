@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// CPU levels by function: the functions of an LLVM module that use vector types wider than 64 bits (hand-written SIMD:
+// Simd<u8x16>, the regex, JSON and db kernels) also get copies for x86-64-v3 and v4, chosen at their first call; all other code is
+// compiled once, for the baseline. A copy of each whole program cost 2-5x the -O2 build time and 4x the binary for
+// 7-9 % on two micro benches (LANGUAGE.md). The compiler does not change: this reads its IR.
+//
+// For a vector function F (its body names a type `<N x T>`):
+// - F.vok_v3 and F.vok_v4 are its body with "target-cpu" set. Their calls of other vector functions go to the
+//   copy of the same level, so a kernel and its helpers inline as before.
+// - If no vector type is in F's signature, F becomes a stub that calls through F.vok_cell, and the baseline body is
+//   F.vok_base. The cell starts at F.vok_pick, which asks vok_cpu_level (runtime/levels.c) once, stores
+//   the copy and calls it. A vector in the signature is passed in other registers at each level, so such an F keeps
+//   its baseline body under its name: only the copies of its vector callers call its copies.
+// - A function that passes or gets a vector in a call of a function with no copies (another module's, as the SDK's
+//   math.vgelu from the ai unit, or one behind a pointer) gets no copies: such a callee has its baseline body only.
+//
+//   levelCopies(MODULE) -> the module with the copies, or MODULE when it has no vector function.
+import {llvmSymbolByte as symbolByte, LOOKUP_BEGIN, LOOKUP_END} from "../../compiler/layout.vok";
+import {starts} from "./split.vok";
+import {asciiDigit} from "vok/text";
+
+/** The levels that get copies, by name (x86-64-NAME), separated by spaces. */
+const LEVEL_NAMES = "v3 v4";
+/** In the keys of what levelCopies output is compiled into (the -O2 link, the prebuilt SDK): change it with the output. */
+export const LEVELS_FORMAT = "vector levels 8";
+
+/** `first`: the index of the first vector position not before `start`. */
+type Function = { name: string; start: i64; end: i64; header: i64; mark: bytes; dispatched: bool; first: i64; };
+
+/** The positions of each vector type `<N x T>` wider than 64 bits in MODULE, in order. One forward pass. A vector of 64
+ * bits or less (u8x8, u32x2) fits one general register at every level, so its copies gained nothing, and the dispatch
+ * kept it from inlining: text writeLE, eight bytes in one store, was a call through a cell for each of a KV SET's 31
+ * integers (2026-10-31). */
+function vectorPositions(module: bytes): Vec<i64> {
+    let found: Vec<i64> = [];
+    let at = module.indexOf(b" x ", 0);
+    while (at >= 0) {
+        let d = at;
+        while (d > 0 && asciiDigit(module[d - 1])) { d -= 1; }
+        if (d < at && d > 0 && module[d - 1] === 60u && vectorBits(module, d, at) > 64) { found.push(at); }
+        at = module.indexOf(b" x ", at + 3);
+    }
+    return found;
+}
+/** Whether MODULE (a unit's text) holds a vector type that levelCopies reads. The copies are decided over every such
+ * function at once, so a library made of keyed units emits these units each time (unitlibs.vok readUnit). */
+export function leveledText(module: bytes): bool { return vectorPositions(module).length > 0; }
+/** The bits of the vector type whose lane count is MODULE[FROM..AT) and whose lane type follows " x " at AT: i1 to i64,
+ * float, double or ptr; any other lane type counts as wide. */
+function vectorBits(module: bytes, from: i64, at: i64): i64 {
+    let lanes: i64 = 0; for (const i of range(from, at)) { lanes = lanes * 10 + i64(module[i] - 48u); }
+    let t = at + 3; let bits: i64 = 0;
+    if (t < module.length && module[t] === 105u) {
+        t += 1; while (t < module.length && asciiDigit(module[t])) { bits = bits * 10 + i64(module[t] - 48u); t += 1; }
+    } else if (starts(module, t, module.length, b"float>")) { bits = 32; }
+    else if (starts(module, t, module.length, b"double>") || starts(module, t, module.length, b"ptr>")) { bits = 64; }
+    if (bits === 0 || lanes > 4096) { return 65; }
+    return lanes * bits;
+}
+/** Whether a return type, with no linkage or attribute word before it, starts at AT: `i64`, `{i64, i64}`, `<32 x i8>`,
+ * `void`, `ptr`, `double` or `float`. Anything else (hidden, dso_local, noundef) is a header this file does not copy. */
+function typeStart(header: bytes, at: i64): bool {
+    if (at >= header.length) { return false; }
+    const c = header[at];
+    if (c === 105u || c === 123u || c === 60u) { return true; }
+    return starts(header, at, header.length, b"void ")
+        || starts(header, at, header.length, b"ptr ")
+        || starts(header, at, header.length, b"double ")
+        || starts(header, at, header.length, b"float ");
+}
+/** Whether a vector position is in [START, END). NEXT is the first position not before START. */
+function anyIn(positions: Vec<i64>, next: i64, end: i64): bool {
+    return next < positions.length && positions[next] < end;
+}
+/** The end of the parameter list that opens at OPEN (its '('), past the ')'; -1 when it does not close on the line. */
+function parametersEnd(line: bytes, open: i64): i64 {
+    let depth: i64 = 0;
+    for (const i of range(open, line.length)) {
+        const c = line[i];
+        if (c === 40u || c === 123u || c === 60u || c === 91u) { depth += 1; }
+        if (c === 41u || c === 125u || c === 62u || c === 93u) { depth -= 1; if (depth === 0) { return i + 1; } }
+    }
+    return -1;
+}
+/** BODY with each call `@G(` of a vector function G renamed by RENAME (G's name for this copy). */
+function renamedCalls(body: bytes, rename: Map<string, string>): bytes {
+    let out: bytes = b"";
+    let from: i64 = 0;
+    let at = body.indexOf(b"@", 0);
+    while (at >= 0) {
+        let stop = at + 1;
+        while (stop < body.length && symbolByte(body[stop])) { stop += 1; }
+        if (stop < body.length && body[stop] === 40u) {
+            const to = rename.get(string(body.slice(at + 1, stop)));
+            if (to !== undefined) { out += body.slice(from, at + 1) + utf8(to); from = stop; }
+        }
+        at = body.indexOf(b"@", stop);
+    }
+    return out + body.slice(from, body.length);
+}
+
+/** Whether the body of F has a call with a wide vector on its line to a function outside LEVELED (not an LLVM
+ * intrinsic). A copy of F would pass that vector in its level's registers, and the callee reads the baseline's: the ai
+ * unit's host kernels gave NaN from the SDK's math.vgelu on an x86-64-v3 CPU. */
+function callsBaseline(module: bytes, positions: Vec<i64>, f: Function, leveled: Set<string>): bool {
+    let i = f.first; let seen: i64 = -1;
+    while (i < positions.length && positions[i] < f.end) {
+        const p = positions[i]; i += 1;
+        if (p < f.header) { continue; }
+        let start = p;
+        while (start > f.header && module[start - 1] !== 10u) { start -= 1; }
+        if (start === seen) { continue; }
+        seen = start;
+        let stop = module.indexOf(b"\n", p);
+        if (stop < 0 || stop > f.end) { stop = f.end; }
+        const line = module.slice(start, stop);
+        if (line.indexOf(b"call ", 0) < 0 && line.indexOf(b"invoke ", 0) < 0) { continue; }
+        let callee = "";
+        let at = line.indexOf(b"@", 0);
+        while (at >= 0 && callee === "") {
+            let end = at + 1;
+            while (end < line.length && symbolByte(line[end])) { end += 1; }
+            if (end < line.length && line[end] === 40u) { callee = string(line.slice(at + 1, end)); }
+            at = line.indexOf(b"@", end);
+        }
+        // No name before a `(`: a call through a pointer.
+        if (callee === "" || (!callee.startsWith("llvm.") && !leveled.has(callee))) { return true; }
+    }
+    return false;
+}
+
+/** AVX2 byte shuffles read the low and high byte planes of a 64-word table. Each 16-entry portion is repeated in
+ * both lanes, then index bits 4 and 5 select the portion. No table is materialized on the stack. */
+function wordLookup(args: Vec<string>, result: string, wide: bool): bytes {
+    const p = `${result}.words`; let out = b"";
+    for (const h of range(0, 2)) {
+        out += utf8(`  ${p}.half${h} = shufflevector <64 x i16> ${args[0]}, <64 x i16> poison, <32 x i32> <${lookupMask("i32", 32, 32 * h, 1)}>\n`);
+    }
+    if (wide) {
+        return out + utf8(`  ${result} = call <32 x i16> @llvm.x86.avx512.vpermi2var.hi.512(<32 x i16> ${p}.half0, <32 x i16> ${args[1]}, <32 x i16> ${p}.half1)\n`);
+    }
+    out += utf8(`  ${p}.low = bitcast <32 x i16> ${p}.half0 to <64 x i8>\n  ${p}.high = bitcast <32 x i16> ${p}.half1 to <64 x i8>\n`);
+    out += utf8(`  ${p}.index = trunc <32 x i16> ${args[1]} to <32 x i8>\n`);
+    out += utf8(`  ${p}.masked = and <32 x i8> ${p}.index, <${lookupMask("i8", 32, 15, 0)}>\n`);
+    for (const bit of [16, 32]) {
+        out += utf8(`  ${p}.bit${bit} = and <32 x i16> ${args[1]}, <${lookupMask("i16", 32, bit, 0)}>\n`);
+        out += utf8(`  ${p}.test${bit} = icmp ne <32 x i16> ${p}.bit${bit}, zeroinitializer\n`);
+    }
+    for (const plane of range(0, 2)) {
+        for (const q of range(0, 4)) {
+            const mask = lookupMask("i32", 32, 32 * (q % 2) + plane, 2, 16);
+            out += utf8(`  ${p}.table${plane}.${q} = shufflevector <64 x i8> ${p}.${q < 2 ? "low" : "high"}, <64 x i8> poison, <32 x i32> <${mask}>\n`);
+            out += utf8(`  ${p}.value${plane}.${q} = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> ${p}.table${plane}.${q}, <32 x i8> ${p}.masked)\n`);
+        }
+        for (const q of range(0, 2)) {
+            out += utf8(`  ${p}.pair${plane}.${q} = select <32 x i1> ${p}.test16, <32 x i8> ${p}.value${plane}.${2 * q + 1}, <32 x i8> ${p}.value${plane}.${2 * q}\n`);
+        }
+        out += utf8(`  ${p}.bytes${plane} = select <32 x i1> ${p}.test32, <32 x i8> ${p}.pair${plane}.1, <32 x i8> ${p}.pair${plane}.0\n`);
+        out += utf8(`  ${p}.wide${plane} = zext <32 x i8> ${p}.bytes${plane} to <32 x i16>\n`);
+    }
+    out += utf8(`  ${p}.shifted = shl <32 x i16> ${p}.wide1, <${lookupMask("i16", 32, 8, 0)}>\n  ${result} = or <32 x i16> ${p}.wide0, ${p}.shifted\n`);
+    return out;
+}
+/** Constant shuffle indices and splat masks share one typed-lane writer. */
+function lookupMask(type: string, count: i64, first: i64, step: i64, period: i64 = 0): string {
+    let out = "";
+    for (const i of range(0, count)) { out += `${i === 0 ? "" : ", "}${type} ${first + (period > 0 ? i % period : i) * step}`; }
+    return out;
+}
+/** AVX2 holds eight floats per register; index bit 3 selects the table's half. */
+function floatLookup(args: Vec<string>, result: string): bytes {
+    const p = `${result}.lookup`; let out = b"";
+    for (const h of range(0, 2)) {
+        const mask = lookupMask("i32", 8, 8 * h, 1);
+        out += utf8(`  ${p}.table${h} = shufflevector <16 x float> ${args[0]}, <16 x float> poison, <8 x i32> <${mask}>\n`);
+    }
+    for (const h of range(0, 2)) {
+        const mask = lookupMask("i32", 8, 8 * h, 1);
+        out += utf8(`  ${p}.index${h} = shufflevector <16 x i32> ${args[1]}, <16 x i32> poison, <8 x i32> <${mask}>\n`);
+        out += utf8(`  ${p}.lo${h} = call <8 x float> @llvm.x86.avx2.permps(<8 x float> ${p}.table0, <8 x i32> ${p}.index${h})\n`);
+        out += utf8(`  ${p}.hi${h} = call <8 x float> @llvm.x86.avx2.permps(<8 x float> ${p}.table1, <8 x i32> ${p}.index${h})\n`);
+        out += utf8(`  ${p}.bit${h} = and <8 x i32> ${p}.index${h}, <${lookupMask("i32", 8, 8, 0)}>\n`);
+        out += utf8(`  ${p}.high${h} = icmp ne <8 x i32> ${p}.bit${h}, zeroinitializer\n`);
+        out += utf8(`  ${p}.part${h} = select <8 x i1> ${p}.high${h}, <8 x float> ${p}.hi${h}, <8 x float> ${p}.lo${h}\n`);
+    }
+    const mask = lookupMask("i32", 16, 0, 1);
+    out += utf8(`  ${result} = shufflevector <8 x float> ${p}.part0, <8 x float> ${p}.part1, <16 x i32> <${mask}>\n`);
+    return out;
+}
+/** Interleave mask `<0, n, 1, n+1, ..., n-1, 2n-1>` for zipping two N-lane halves. */
+function zipMask(n: i64): string {
+    let out = "";
+    for (const i of range(0, n)) { out += `${i === 0 ? "" : ", "}i32 ${i}, i32 ${n + i}`; }
+    return out;
+}
+/** SSSE3 (x86-64-v2) 64-word table lookup in XMM registers: 2 byte planes x 4 quarters via pshufb, zero stack spills. */
+function wordLookupV2(args: Vec<string>, result: string): bytes {
+    const p = `${result}.w2`; let out = b"";
+    out += utf8(`  ${p}.bytes = bitcast <64 x i16> ${args[0]} to <128 x i8>\n`);
+    for (const plane of range(0, 2)) {
+        for (const q of range(0, 4)) {
+            out += utf8(`  ${p}.t${plane}.${q} = shufflevector <128 x i8> ${p}.bytes, <128 x i8> poison, <16 x i32> <${lookupMask("i32", 16, 32 * q + plane, 2)}>\n`);
+        }
+    }
+    const zip16 = zipMask(16);
+    for (const h of range(0, 2)) {
+        out += utf8(`  ${p}.idx${h} = shufflevector <32 x i16> ${args[1]}, <32 x i16> poison, <16 x i32> <${lookupMask("i32", 16, 16 * h, 1)}>\n`);
+        out += utf8(`  ${p}.i8.${h} = trunc <16 x i16> ${p}.idx${h} to <16 x i8>\n`);
+        out += utf8(`  ${p}.m${h} = and <16 x i8> ${p}.i8.${h}, <${lookupMask("i8", 16, 15, 0)}>\n`);
+        for (const bit of [16, 32]) {
+            out += utf8(`  ${p}.b${bit}.${h} = and <16 x i16> ${p}.idx${h}, <${lookupMask("i16", 16, bit, 0)}>\n`);
+            out += utf8(`  ${p}.t${bit}.${h} = icmp ne <16 x i16> ${p}.b${bit}.${h}, zeroinitializer\n`);
+        }
+        for (const plane of range(0, 2)) {
+            for (const q of range(0, 4)) {
+                out += utf8(`  ${p}.v${h}.${plane}.${q} = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> ${p}.t${plane}.${q}, <16 x i8> ${p}.m${h})\n`);
+            }
+            for (const q of range(0, 2)) {
+                out += utf8(`  ${p}.p${h}.${plane}.${q} = select <16 x i1> ${p}.t16.${h}, <16 x i8> ${p}.v${h}.${plane}.${2 * q + 1}, <16 x i8> ${p}.v${h}.${plane}.${2 * q}\n`);
+            }
+            out += utf8(`  ${p}.r${h}.${plane} = select <16 x i1> ${p}.t32.${h}, <16 x i8> ${p}.p${h}.${plane}.1, <16 x i8> ${p}.p${h}.${plane}.0\n`);
+        }
+        out += utf8(`  ${p}.z${h} = shufflevector <16 x i8> ${p}.r${h}.0, <16 x i8> ${p}.r${h}.1, <32 x i32> <${zip16}>\n`);
+        out += utf8(`  ${p}.o${h} = bitcast <32 x i8> ${p}.z${h} to <16 x i16>\n`);
+    }
+    out += utf8(`  ${result} = shufflevector <16 x i16> ${p}.o0, <16 x i16> ${p}.o1, <32 x i32> <${lookupMask("i32", 32, 0, 1)}>\n`);
+    return out;
+}
+/** SSSE3 (x86-64-v2) 16-float table lookup in XMM registers: 4 byte-plane pshufb instructions, zero stack spills. */
+function floatLookupV2(args: Vec<string>, result: string): bytes {
+    const p = `${result}.f2`; let out = b"";
+    out += utf8(`  ${p}.bytes = bitcast <16 x float> ${args[0]} to <64 x i8>\n`);
+    out += utf8(`  ${p}.i8 = trunc <16 x i32> ${args[1]} to <16 x i8>\n`);
+    out += utf8(`  ${p}.m = and <16 x i8> ${p}.i8, <${lookupMask("i8", 16, 15, 0)}>\n`);
+    for (const plane of range(0, 4)) {
+        out += utf8(`  ${p}.t${plane} = shufflevector <64 x i8> ${p}.bytes, <64 x i8> poison, <16 x i32> <${lookupMask("i32", 16, plane, 4)}>\n`);
+        out += utf8(`  ${p}.v${plane} = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> ${p}.t${plane}, <16 x i8> ${p}.m)\n`);
+    }
+    const zip16 = zipMask(16);
+    out += utf8(`  ${p}.b01 = shufflevector <16 x i8> ${p}.v0, <16 x i8> ${p}.v1, <32 x i32> <${zip16}>\n`);
+    out += utf8(`  ${p}.b23 = shufflevector <16 x i8> ${p}.v2, <16 x i8> ${p}.v3, <32 x i32> <${zip16}>\n`);
+    out += utf8(`  ${p}.w01 = bitcast <32 x i8> ${p}.b01 to <16 x i16>\n`);
+    out += utf8(`  ${p}.w23 = bitcast <32 x i8> ${p}.b23 to <16 x i16>\n`);
+    out += utf8(`  ${p}.w = shufflevector <16 x i16> ${p}.w01, <16 x i16> ${p}.w23, <32 x i32> <${zip16}>\n`);
+    out += utf8(`  ${result} = bitcast <32 x i16> ${p}.w to <16 x float>\n`);
+    return out;
+}
+/** One pass reads the compiler's lookup contract and replaces only the selected CPU's native regions (tier 2, 3 or 4). */
+function nativeLookups(body: bytes, tier: i64): bytes {
+    let out = b""; let from: i64 = 0; let at = body.indexOf(LOOKUP_BEGIN, 0);
+    while (at >= 0) {
+        const line = body.indexOf(b"\n", at); const stop = body.indexOf(LOOKUP_END, line);
+        assert(line >= 0 && stop >= 0);
+        const last = body.indexOf(b"\n", stop); assert(last >= 0);
+        const fields = string(body.slice(at + LOOKUP_BEGIN.length, line)).split(" ");
+        assert(fields.length === 3 && (fields[0] === "f32x16" || fields[0] === "u16x64"));
+        const args = fields.slice(1, fields.length); const result = string(body.slice(stop + LOOKUP_END.length, last));
+        out += body.slice(from, at);
+        if (tier === 2) {
+            out += fields[0] === "u16x64" ? wordLookupV2(args, result) : floatLookupV2(args, result);
+        } else {
+            out += fields[0] === "u16x64" ? wordLookup(args, result, tier >= 4)
+                : tier >= 4 ? body.slice(at, last + 1) : floatLookup(args, result);
+        }
+        from = last + 1; at = body.indexOf(LOOKUP_BEGIN, from);
+    }
+    return out + body.slice(from, body.length);
+}
+
+export function levelCopies(module: bytes): bytes {
+    const LEVELS = LEVEL_NAMES.split(" ");
+    const positions = vectorPositions(module);
+    if (positions.length === 0) { return module; }
+    // Pass 1: the vector functions, by their spans (as split.vok reads them: `define` to the line `}`).
+    let functions: Vec<Function> = [];
+    let next: i64 = 0;
+    let line: i64 = 0;
+    let previous: i64 = -1;
+    while (line < module.length) {
+        let end = module.indexOf(b"\n", line);
+        if (end < 0) { end = module.length; }
+        if (!starts(module, line, module.length, b"define ")) { previous = line; line = end + 1; continue; }
+        let stop = module.length;
+        if (starts(module, end + 1, module.length, b"}\n")) {
+            stop = end + 2;
+        } else {
+            const close = module.indexOf(b"\n}\n", end + 1);
+            if (close >= 0) { stop = close + 2; }
+        }
+        while (next < positions.length && positions[next] < line) { next += 1; }
+        if (anyIn(positions, next, stop)) {
+            const header = module.slice(line, end);
+            // Only the two linkages the compiler emits, and no level or variable arguments already.
+            let t: i64 = 7; if (starts(header, 7, header.length, b"internal ")) { t = 16; }
+            const at = header.indexOf(b"@", 0);
+            const open = header.indexOf(b"(", at);
+            const close = parametersEnd(header, open);
+            if (
+                at > t
+                    && typeStart(header, t)
+                    && open > at
+                    && close > 0
+                    && header.indexOf(b"\"target-cpu\"", 0) < 0
+                    && header.indexOf(b"...", 0) < 0
+                    && header[header.length - 1] === 123u
+                    && header[header.length - 2] === 32u
+            ) {
+                let mark: bytes = b"";
+                if (previous >= 0 && starts(module, previous, module.length, b"; vok-unit: ")) {
+                    mark = module.slice(previous, line);
+                }
+                functions.push(
+                    {
+                        name: string(header.slice(at + 1, open)),
+                        start: line,
+                        end: stop,
+                        header: end,
+                        mark: mark,
+                        dispatched: !anyIn(positions, next, end),
+                        first: next
+                    }
+                );
+            }
+        }
+        previous = -1;
+        line = stop + 1;
+    }
+    // A function left without copies takes them from its vector callers too, until none is left.
+    let leveled = new Set<string>();
+    for (const f of functions) { leveled.add(f.name); }
+    let dropped = true;
+    while (dropped) {
+        dropped = false;
+        let kept: Vec<Function> = [];
+        for (const f of functions) {
+            if (callsBaseline(module, positions, f, leveled)) { leveled.delete(f.name); dropped = true; } else { kept.push(f); }
+        }
+        functions = kept;
+    }
+    if (functions.length === 0) { return module; }
+    let base = new Map<string, string>();
+    let levels: Vec<Map<string, string>> = [];
+    for (const level of LEVELS) { levels.push(new Map<string, string>()); }
+    for (const f of functions) {
+        if (f.dispatched) { base.set(f.name, `${f.name}.vok_base`); }
+        for (const i of range(0, LEVELS.length)) { levels[i].set(f.name, `${f.name}.vok_${LEVELS[i]}`); }
+    }
+    // Pass 2: each vector function replaced by its baseline body (renamed when dispatched), its copies and, when
+    // dispatched, its stub, pick and cell. The copies follow the function's unit mark, so they stay in its unit.
+    let out: bytes = b"";
+    let from: i64 = 0;
+    for (const f of functions) {
+        out += module.slice(from, f.start);
+        const header = module.slice(f.start, f.header);
+        const body = module.slice(f.header, f.end);
+        let internal = header;
+        if (!starts(header, 7, header.length, b"internal ")) {
+            internal = b"define internal " + header.slice(7, header.length);
+        }
+        const at = internal.indexOf(b"@", 0);
+        const open = internal.indexOf(b"(", at);
+        const close = parametersEnd(internal, open);
+        const front = internal.slice(0, at + 1);
+        const back = internal.slice(open, internal.length);
+        const parameters = internal.slice(open + 1, close - 1);
+        const result = internal.slice(16, at - 1);
+        const baseLevel = b"\"target-cpu\"=\"x86-64-v2\" {";
+        const baseCalls = nativeLookups(renamedCalls(body, base), 2);
+        if (f.dispatched) { out += front + utf8(`${f.name}.vok_base`) + back.slice(0, back.length - 1) + baseLevel + baseCalls; }
+        else { out += header.slice(0, header.length - 1) + baseLevel + baseCalls; }
+        for (const i of range(0, LEVELS.length)) {
+            const level = utf8(`"target-cpu"="x86-64-${LEVELS[i]}" {`);
+            out += b"\n" + f.mark + front + utf8(
+                `${f.name}.vok_${LEVELS[i]}`
+            ) + back.slice(0, back.length - 1) + level;
+            const calls = renamedCalls(body, levels[i]);
+            out += nativeLookups(calls, LEVELS[i] === "v4" ? 4 : 3);
+        }
+        if (f.dispatched) {
+            const cell = utf8(`@${f.name}.vok_cell`);
+            let call = b"  %vok.result = musttail call " + result + b" %vok.code(" + parameters + b")\n  ret " + result + b" %vok.result\n}";
+            if (string(result) === "void") {
+                call = b"  musttail call void %vok.code(" + parameters + b")\n  ret void\n}";
+            }
+            out += b"\n" + f.mark + header + b"\n  %vok.code = load atomic ptr, ptr " + cell + b" unordered, align 8\n" + call;
+            out += b"\n" + f.mark + front + utf8(`${f.name}.vok_pick`) + back
+                +b"\n  %vok.cpu = call i32 @vok_cpu_level()\n  %gizlang.v4 = icmp eq i32 %vok.cpu, 4\n  %gizlang.v3 = icmp eq i32 %vok.cpu, 3\n"
+                +utf8(
+                    `  %vok.low = select i1 %gizlang.v3, ptr @${f.name}.vok_v3, ptr @${f.name}.vok_base\n`
+                )
+                +utf8(`  %vok.code = select i1 %gizlang.v4, ptr @${f.name}.vok_v4, ptr %vok.low\n`)
+                +b"  store atomic ptr %vok.code, ptr " + cell + b" unordered, align 8\n" + call;
+            out += b"\n" + f.mark + cell + utf8(` = internal global ptr @${f.name}.vok_pick, align 8`);
+        }
+        from = f.end;
+    }
+    out += module.slice(from, module.length);
+    for (const intrinsic of [
+        "<16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>)",
+        "<32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>)",
+        "<8 x float> @llvm.x86.avx2.permps(<8 x float>, <8 x i32>)",
+        "<32 x i16> @llvm.x86.avx512.vpermi2var.hi.512(<32 x i16>, <32 x i16>, <32 x i16>)"
+    ]) {
+        const signature = intrinsic.byteSlice(0, intrinsic.byteIndexOf("(") + 1);
+        if (out.indexOf(utf8(`call ${signature}`), 0) >= 0 && out.indexOf(utf8(`\ndeclare ${signature}`), 0) < 0) {
+            out += utf8(`\ndeclare ${intrinsic}\n`);
+        }
+    }
+    // At a line start only: the CLI's own IR holds this text in a string constant, which left its units undeclared.
+    if (out.indexOf(b"@vok_cpu_level(", 0) >= 0 && module.indexOf(b"\ndeclare i32 @vok_cpu_level()", 0) < 0) {
+        out += b"\ndeclare i32 @vok_cpu_level()\n";
+    }
+    return out;
+}

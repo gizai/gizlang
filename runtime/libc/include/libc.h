@@ -4,12 +4,12 @@
 /* The C library of the runtime where the system has none it may link: static Linux programs and Wasm. Every standard
  * header of this folder includes this one file. The values are those of the asm-generic Linux ABI (x86-64, AArch64 and
  * RISC-V agree on all but a few open flags); the library (runtime/libc) translates them where a CPU numbers a flag or
- * an error otherwise, by the definitions of gizlang/linux. Records the kernel reads or writes keep its 64-bit layout;
+ * an error otherwise, by the definitions of vok/linux. Records the kernel reads or writes keep its 64-bit layout;
  * stat, dirent, sigaction and the time records are this library's own, and it converts them. */
-#ifndef GIZLANG_LIBC_H
-#define GIZLANG_LIBC_H
+#ifndef VOK_LIBC_H
+#define VOK_LIBC_H
 /* Set for the runtime: a file that needs another C library (OpenSSL in tls.c) or a glibc extension tests it. */
-#define GIZLANG_LIBC 1
+#define VOK_LIBC 1
 #include <stddef.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -178,9 +178,9 @@ void *memmove(void *to, const void *from, size_t n);
 void *memset(void *to, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 /* -ffreestanding makes each of these a call, even a copy of 8 bytes: crc32c_sse42's loads were 40% of a cold ClickBench
- * scan's CPU. The builtins are inlined at a small constant size and call the function otherwise. Wasm (GIZLANG_BARE)
+ * scan's CPU. The builtins are inlined at a small constant size and call the function otherwise. Wasm (VOK_BARE)
  * defines the functions in bare.c, whose definitions the macros would rewrite. */
-#ifndef GIZLANG_BARE
+#ifndef VOK_BARE
 #define memcpy(to, from, n) __builtin_memcpy((to), (from), (n))
 #define memmove(to, from, n) __builtin_memmove((to), (from), (n))
 #define memset(to, c, n) __builtin_memset((to), (c), (n))
@@ -234,7 +234,7 @@ int isupper(int c);
 int isxdigit(int c);
 int tolower(int c);
 int toupper(int c);
-/* glibc's class bits in the tables of __ctype_b_loc (string.giz), which code built against glibc reads. */
+/* glibc's class bits in the tables of __ctype_b_loc (string.vok), which code built against glibc reads. */
 enum { _ISupper = 0x100, _ISlower = 0x200, _ISalpha = 0x400, _ISdigit = 0x800, _ISxdigit = 0x1000, _ISspace = 0x2000,
     _ISprint = 0x4000, _ISgraph = 0x8000, _ISblank = 0x1, _IScntrl = 0x2, _ISpunct = 0x4, _ISalnum = 0x8 };
 const unsigned short **__ctype_b_loc(void);
@@ -310,7 +310,7 @@ int getloadavg(double loads[], int count);
 #define alloca __builtin_alloca
 
 /* stdio.h */
-typedef struct Gizlang_File FILE;
+typedef struct Vok_File FILE;
 typedef struct { int64_t position; } fpos_t;
 #define EOF (-1)
 #define BUFSIZ 8192
@@ -630,7 +630,7 @@ int statx(int dir, const char *path, int flags, unsigned mask, struct statx *out
 #define DT_WHT 14
 struct dirent { ino_t d_ino; off_t d_off; unsigned short d_reclen; unsigned char d_type; char d_name[256]; };
 #define dirent64 dirent
-typedef struct Gizlang_Dir DIR;
+typedef struct Vok_Dir DIR;
 DIR *opendir(const char *path);
 DIR *fdopendir(int fd);
 struct dirent *readdir(DIR *dir);
@@ -1141,7 +1141,7 @@ int setns(int fd, int type);
 int clone(int (*function)(void *), void *stack, int flags, void *argument, ...);
 
 /* pthread.h, semaphore.h: this library's records, futex-based. */
-typedef struct Gizlang_Thread *pthread_t;
+typedef struct Vok_Thread *pthread_t;
 typedef struct { int __detached; size_t __stack_size; void *__stack; size_t __guard; void *__affinity; size_t __affinity_size; short __policy; short __inherit; int __priority; } pthread_attr_t;
 typedef struct { int __type; } pthread_mutexattr_t;
 /* glibc's layout and size: a loaded object built on glibc keeps its own mutexes, and its static initializers. */
@@ -1927,7 +1927,7 @@ int getgrouplist(const char *user, gid_t group, gid_t *groups, int *count);
 
 /* spawn.h */
 typedef struct { int __flags; pid_t __group; sigset_t __default, __mask; int __policy; struct sched_param __param; } posix_spawnattr_t;
-typedef struct { int __count, __room; struct Gizlang_SpawnAction *__actions; } posix_spawn_file_actions_t;
+typedef struct { int __count, __room; struct Vok_SpawnAction *__actions; } posix_spawn_file_actions_t;
 #define POSIX_SPAWN_RESETIDS 0x01
 #define POSIX_SPAWN_SETPGROUP 0x02
 #define POSIX_SPAWN_SETSIGDEF 0x04
@@ -1957,7 +1957,7 @@ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int fd
 int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
 int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *actions, int fd);
 
-/* dlfcn.h: the loader of a static program (runtime/libc/loader.giz) maps shared objects built for the system C library. */
+/* dlfcn.h: the loader of a static program (runtime/libc/loader.vok) maps shared objects built for the system C library. */
 #define RTLD_LAZY 1
 #define RTLD_NOW 2
 #define RTLD_NOLOAD 4
@@ -2181,7 +2181,7 @@ int wctomb(char *to, wchar_t c);
 size_t mbstowcs(wchar_t *to, const char *s, size_t n);
 size_t wcstombs(char *to, const wchar_t *s, size_t n);
 
-/* locale.h: one locale, C.UTF-8. A locale_t and struct lconv have glibc's layout (locale.giz). */
+/* locale.h: one locale, C.UTF-8. A locale_t and struct lconv have glibc's layout (locale.vok). */
 struct lconv {
     char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point,
         *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign;

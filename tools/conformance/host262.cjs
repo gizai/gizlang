@@ -1,4 +1,4 @@
-// The test262 host for the `node` engine (test262.giz `--engine node`): `node host262.cjs FILE`. It defines
+// The test262 host for the `node` engine (test262.vok `--engine node`): `node host262.cjs FILE`. It defines
 // `print` and `$262` (INTERPRETING.md of test262), then runs FILE as test262 requires: a script in the global
 // scope (not as a CommonJS module, whose `this` and `var`s are local), or a file ending in `.mjs` as a module.
 // Not defined: `$262.agent` and `$262.IsHTMLDDA`; the runner skips the tests that use them.

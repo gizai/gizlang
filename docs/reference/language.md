@@ -1,10 +1,10 @@
 ---
-description: "The Gizlang language specification: the meaning of every form of a .giz file."
+description: "The Vok language specification: the meaning of every form of a .vok file."
 ---
-# Gizlang language reference
+# Vok language reference
 
-Gizlang source files (`.giz`) use the spelling of TypeScript. The meaning is the meaning of
-Gizlang. A familiar spelling does not give JavaScript semantics. Unsupported TypeScript does
+Vok source files (`.vok`) use the spelling of TypeScript. The meaning is the meaning of
+Vok. A familiar spelling does not give JavaScript semantics. Unsupported TypeScript does
 not compile. It never gets a different meaning.
 
 The tests in `tests/` are the executable form of this reference. If you know TypeScript,
@@ -27,7 +27,7 @@ read [TYPESCRIPT](typescript.md) first. It shows on one page what you write diff
 
 ## Declarations
 
-```typescript gizlang
+```typescript vok
 const ANSWER = 40;                      // module constant
 export const SCALE: f64 = 1;            // annotated constant
 
@@ -60,7 +60,7 @@ export function main(): i64 { return ANSWER + 2; }
 
 ### Records
 
-- A record is an immutable value with a fixed layout. `.giz` refuses TypeScript's `readonly` (it would say nothing); a `.ts` file keeps it.
+- A record is an immutable value with a fixed layout. `.vok` refuses TypeScript's `readonly` (it would say nothing); a `.ts` file keeps it.
 - A record cannot contain itself by value.
 - Make a record with a literal, `{ x: 1, y: 2 }`, where the expected type is known. There is no positional
   constructor: a record is never built from its fields in declaration order.
@@ -107,7 +107,7 @@ a value that the code already holds. A private field written beside it (`{ ...x,
 
 ### Classes
 
-The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
+The parser lowers a class onto the forms above (compiler/parser.vok parseClass):
 
 - The fields, and the constructor's parameters that start with `public`, `private`, `protected` or `readonly`, make
   the record of the class's name. A field without an annotation takes its literal initializer's type.
@@ -149,22 +149,22 @@ The parser lowers a class onto the forms above (compiler/parser.giz parseClass):
 - `x === "c"` and `x !== "c"`, where x reads such a place and the union has no "c", are `E_TYPE`.
 - The derived readers (`Json.decodeValue`, `Wire.decode`) of a record refuse a text that is none of the literals of the
   field's union. A union inside a type argument (`Vec<"a" | "b">`) is a `string` without these checks.
-- `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are gizlang/core's `Tuple2` to `Tuple6`, records of
+- `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are vok/core's `Tuple2` to `Tuple6`, records of
   `first`, `second`, ... `sixth`. `[a, b]` where a tuple is expected makes one; `t[i]` with a literal `i` reads item i;
   `const [a, , c] = e;` (or `let`) binds the items of a tuple or the cells of a Vec, a hole skipping one.
 
 ### Module state
 
 A module-level `let x: T = e;` is state of its module (parser parseModuleLet). Without an annotation, `e` is a
-literal and gives the type. A read of `x` in a function of the module is gizlang/core's `moduleGet`, and `x = v` (so
+literal and gives the type. A read of `x` in a function of the module is vok/core's `moduleGet`, and `x = v` (so
 `x += 1` and `x++`) is `moduleSet`: the state is bound to the name `module:x`, and `e` runs at its first use. An
 assignment, a changing method call (`names.push(n)`) or an element assignment changes it. Another
 module reaches it only through a function of its module (`E_MODULE`). The state lives as long as the World; under
-`giz live` it keeps its value across generations.
+`vok live` it keeps its value across generations.
 
 ### Async functions
 
-A call of `async function f(): Promise<T>` or `async (x) => ...` gives gizlang/task's `Promise<T, never>` at once,
+A call of `async function f(): Promise<T>` or `async (x) => ...` gives vok/task's `Promise<T, never>` at once,
 and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
 thrown ([TypeScript](typescript.md)). The result may be written as `T`: `async function f(): T throws E` is
 `async function f(): Promise<T, E>`, and `await f()` throws E. This is how a body that can fail runs as a task: its
@@ -172,7 +172,7 @@ failure comes to whoever awaits it. An async call is a wait for its caller: the 
 so other tasks run there, as at an `await` (a value loaded before it and stored after it is stale, W_STALE_STORE). A
 Promise is read once: a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
 the rejection thrown, or none when the time ran out, and then the task is cancelled and has ended.
-The task of an async call belongs to the call that started it: under `giz live` it keeps that call's code
+The task of an async call belongs to the call that started it: under `vok live` it keeps that call's code
 until it ends. Long-lived work, such as a serve loop, is a `Task.spawn` task whose body does not throw.
 
 ### Functions
@@ -259,40 +259,40 @@ The compiler applies these alias rules:
 ### Modules and packages
 
 - Imports can be named, default or namespace imports, with aliases. Re-exports can be named,
-  star or `export * as`. A module exports a name it imports by listing it: `import {f} from "./m.giz";
+  star or `export * as`. A module exports a name it imports by listing it: `import {f} from "./m.vok";
   export {f};` (it uses f and exports it).
 
 - A namespace is a static binding. It is not a value.
 - A `namespace N { ... }` may hold a namespace. One inside another is local to it, as a class's namespace is.
 - A type's own methods are the receiver functions of its module and of the modules of its folder that its module
-  imports (`import {} from "./more.giz";` imports a module only for them). They work wherever a value of the type is.
+  imports (`import {} from "./more.vok";` imports a module only for them). They work wherever a value of the type is.
   Any other receiver function is an extension: a call `x.m()` to one needs an import of its module in the calling file,
   else `E_METHOD`. Two methods of one name and signature on one type that a file sees are `E_METHOD`. The prelude's are
   seen everywhere.
 - Modules may import each other in a cycle. A cycle of constant initializers that read each other is `E_CONSTANT`.
-- `import ... from "gizlang/memory"` selects an SDK module.
-- A package is a folder with a `giz.json` manifest (`@scope/name`, SemVer `version`, `kind`, `exports`,
-  `permissions`, `dependencies`). `giz get` resolves SemVer ranges with a backtracking PubGrub solver,
-  writes exact SHA-256 and Ed25519 pins to `giz.lock`, and materializes dependencies into `.giz/deps/<scope>/<name>`
+- `import ... from "vok/memory"` selects an SDK module.
+- A package is a folder with a `vok.json` manifest (`@scope/name`, SemVer `version`, `kind`, `exports`,
+  `permissions`, `dependencies`). `vok get` resolves SemVer ranges with a backtracking PubGrub solver,
+  writes exact SHA-256 and Ed25519 pins to `vok.lock`, and materializes dependencies into `.giz/deps/<scope>/<name>`
   by hardlinking from `~/.giz/store`.
 - `"@acme/geometry/shapes"` imports the exported module `shapes` of `@acme/geometry` from `.giz/deps/acme/geometry`.
   Inside a dependency, relative imports resolve from its root; the compiler does not load a dependency's `entry`.
 
 #### Registry and verification
 
-- The default registry is `https://gizstack.com/packages` (overridable via `GIZLANG_REGISTRY`). Every published
+- The default registry is `https://gizstack.com/packages` (overridable via `VOK_REGISTRY`). Every published
   version is immutable and recorded in the append-only hash-chained transparency log (`GET /packages/sum.log`).
-- Official `@giz/*` packages require an Ed25519 signature from a pinned official root key. Public third-party
+- Official `@vok/*` packages require an Ed25519 signature from a pinned official root key. Public third-party
   packages are limited to `source` or sandboxed `wasm` and pin their first signing key (TOFU).
-- `giz get --frozen DIR` installs exact blobs from `giz.lock` with SHA-256 and Ed25519 verification without
-  querying sparse indices. `giz search`, `giz yank`, `giz publish` (`--wasm`, `--compiled`),
-  `giz verify-log`, and `giz component` share this same registry; see [Packages and components](../guides/packages.md).
+- `vok get --frozen DIR` installs exact blobs from `vok.lock` with SHA-256 and Ed25519 verification without
+  querying sparse indices. `vok search`, `vok yank`, `vok publish` (`--wasm`, `--compiled`),
+  `vok verify-log`, and `vok component` share this same registry; see [Packages and components](../guides/packages.md).
 - `npm:NAME@SPEC` items install via `npm install --save-exact --ignore-scripts` into `DIR/node_modules`, where
   `Vm.javascript().load("NAME")` finds them ([SYSTEM](../internals/system.md#javascript-and-python)).
 
 ## Comments, docs, annotations and aliases
 
-```typescript gizlang
+```typescript vok
 /** Stores the record in a table. */
 export type Table = { name: string; };
 export type Key = {};                   // a marker: only annotations use it
@@ -347,10 +347,10 @@ plain comment.
 | `@returns TEXT` | The result. |
 | `@throws TEXT` | The failure that the function throws, and its meaning. |
 | `@example` | An example. A ```` ``` ```` fence keeps `@` lines inside the example. Can repeat. |
-| `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `giz check` and the LSP. It never makes a build fail. |
+| `@deprecated REASON` | A use of the declaration gives the warning `W_DEPRECATED` from `vok check` and the LSP. It never makes a build fail. |
 | `@see NAME` | A related declaration. Can repeat. |
-| `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `model/typed.giz`) follow the rename. The field rename of `giz edit` writes it. |
-| `@was MODULE.NAME` | On a function (or `NAME` from the entry module): its location before a move. Under `giz live`, the calls of a running program reach it. The move of `giz edit` writes it. |
+| `@was NAME` | On a record field: an earlier name. Live state and stored tables (`follow` in `model/typed.vok`) follow the rename. The field rename of `vok edit` writes it. |
+| `@was MODULE.NAME` | On a function (or `NAME` from the entry module): its location before a move. Under `vok live`, the calls of a running program reach it. The move of `vok edit` writes it. |
 
 These are the error `E_DOC`, so docs cannot drift from the code:
 
@@ -359,13 +359,13 @@ These are the error `E_DOC`, so docs cannot drift from the code:
 - An `@param` that names no parameter of the documented function.
 
 A program reads the fields of a record type, with their earlier names, as `fieldsOf<T>()`
-(`gizlang/memory`).
+(`vok/memory`).
 A program reads the whole declaration of a non-generic record or union type, with its docs, annotations,
-fields or cases and their types, as `Memory.describe<T>()` (`gizlang/memory`): the JSON that `giz outline --json`
+fields or cases and their types, as `Memory.describe<T>()` (`vok/memory`): the JSON that `vok outline --json`
 gives for that type, fixed at compile time, except that a type names no module path and an annotation argument that is not a string is a string of its source token (an integer keeps every digit).
 The description ends with `"types"`: the same description of every record and union that the type reaches through its fields, cases, vectors and references (each once, a generic type through its arguments), so a program reads a nested type without a second call.
 A program turns a value of a record or union type into words and back as `Memory.flatten(value)` and
-`Memory.unflatten<T>(words)`: each node is its layout kind and its contents (runtime/value.giz), so a program
+`Memory.unflatten<T>(words)`: each node is its layout kind and its contents (runtime/value.vok), so a program
 reads any record without generated code. `Memory.unflattenAt<T>(words, at, length)` reads the value from a part of
 the words in place, with no copy. A type of scalars and references in records takes one copy of a cached word template
 and a store of each leaf; the way back checks each constant word.
@@ -376,7 +376,7 @@ and a store of each leaf; the way back checks each constant word.
   same targets as a doc comment. It comes after the doc comment.
 - The compiler checks each annotation as a call of the constructor of that record, with
   scalar literals (`E_TYPE`, `E_CONSTANT`).
-- An annotation does not change what a program does. Tools read it. The exceptions are of `gizlang/target`: `@Asm` on
+- An annotation does not change what a program does. Tools read it. The exceptions are of `vok/target`: `@Asm` on
   a `machine_` declaration is that operation's inline assembly, and `@Section(name)` and `@Align(bytes)` place a
   function or a module `let` in that linker section and at that alignment. `@ThreadLocal` gives each thread its own
   copy of a static module `let` of a runtime package or a freestanding Linux process; elsewhere it is `E_TYPE`.
@@ -390,11 +390,11 @@ and a store of each leaf; the way back checks each constant word.
 
 ### Tool output
 
-- `giz outline` gives the `doc` of each declaration
+- `vok outline` gives the `doc` of each declaration
   (`{summary, params:[{name,text}], returns, throws, deprecated, examples, see}`, with keys
   only for the tags that are present) and its `annotations` (`[{type, arguments}]`). It also
   gives those of fields and union cases.
-- `giz project` prints docs and annotations back. Thus the projection stays a fixed point.
+- `vok project` prints docs and annotations back. Thus the projection stays a fixed point.
 
 ### Aliases
 
@@ -416,7 +416,7 @@ Queries also fold in module constants without a World cache, so they can define 
 `annotated<T>("NAME")` is 1 when a field of the record T has the annotation `@NAME`, else 0. It is a constant like a layout
 query, so a generic links the code that an annotation needs only for a type that has it. The name is a constant string.
 
-```typescript gizlang
+```typescript vok
 type Header = { magic: u16; count: u16; sequence: u32; };
 function main(): void {
     assertLayout<Header>(8, 4);
@@ -424,18 +424,18 @@ function main(): void {
 }
 ```
 
-`@Packed` (gizlang/target) on a fixed record removes the padding of its layout: each field follows the one before
+`@Packed` (vok/target) on a fixed record removes the padding of its layout: each field follows the one before
 it and the alignment is 1, as a C packed struct. `sizeOf`, `alignOf`, `offsetOf`, `assertLayout` and a view's fields
 use this layout, so a field may be unaligned. A packed record inside a natural one keeps its own packing and aligns
 to 1. A value of the record in a variable keeps its natural form; only the memory behind a view is packed.
 
-```typescript gizlang
-import {Packed} from "gizlang/target";
+```typescript vok
+import {Packed} from "vok/target";
 @Packed type Request = { kind: u8; size: u16; value: u32; };
 function main(): void { assertLayout<Request>(7, 1); assert(offsetOf<Request, u32>("value") === 3); }
 ```
 
-`gizlang/target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
+`vok/target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
 virtual address representation; the former untyped `VirtualAddress` and separate `Address<T>` are removed.
 `unsafeRegion<T>(rawAddress, byteCount)` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
 natural alignment. `project<T, U>` checks a byte projection; `element` and `slice` check element ranges before
@@ -454,7 +454,7 @@ view of the first bytes of a `T`, for a message of the length its sender gave: a
 `Target.bytes(view)` tells which fields it holds.
 
 `at[i]` is element `i` of a view's region, checked against the region's size: the value of a scalar element, read
-or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (gizlang/target)
+or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (vok/target)
 is `N` values of `T` in a row, as a C array in a struct; through a view it is the region of those values, so
 `at.name[i]` is checked against `N`. `Target.view<T>(address)` is the view of the one `T` at an address.
 
@@ -462,7 +462,7 @@ An update of a field of a call's view, `entry(at).holders -= 1u`, calls once: th
 written. A constant whose value is a layout query (`const SIZE = offsetOf<Entry>("size");`) is a constant
 everywhere a literal is: a list of such constants is one global, with no allocation.
 
-A number of wire data in big-endian order is a field of type `Big16`, `Big32` or `Big64` (gizlang/target): the field
+A number of wire data in big-endian order is a field of type `Big16`, `Big32` or `Big64` (vok/target): the field
 is its bytes, `Target.big16(header.length)` reads its value and `Target.setBig16(header.length, n)` writes it. A
 union of C is a second view of the same bytes: `Target.project<A, B>(view, 0)`.
 
@@ -473,8 +473,8 @@ and `Target.isNone(view)` tells whether a pointer points nowhere. `Target.trunca
 VALUE that fit a `u32`: a store of a wider number into a narrower field says so with it, since the field checks
 the range.
 
-```typescript gizlang
-import * as Target from "gizlang/target";
+```typescript vok
+import * as Target from "vok/target";
 type Point = { x: u16; y: i32; };
 type Header = { magic: u16; count: u16; sequence: u32; origin: Point; };
 function next(at: Target.VirtualAddress<Header>): u64 {
@@ -490,7 +490,7 @@ goes through `mmio<Ring>(address)`, one volatile access each. A `@Shared` record
 record, as a lock word or a counter, reads through the plain record's view as an `MmioRegion` of it
 (`entry.holders.value`), and `Target.regionBits(region)` is its address for an atomic operation.
 
-`Atomic` (gizlang/target) is such a record of one 64-bit word: a lock, a counter, a list head or a flag that several
+`Atomic` (vok/target) is such a record of one 64-bit word: a lock, a counter, a list head or a flag that several
 CPUs change at once. A field `count: Atomic` reads as `entry.count.value`, and `Target.atomicLoad`, `atomicStore`,
 `atomicAdd`, `atomicSwap` and `atomicCompareExchange` change it. A kernel reaches the running CPU's own record
 through its GS base: `Target.cpuLocal<Cpu>()` is a `CpuLocal<Cpu>`, whose fields, 64-bit words or records and rows of
@@ -507,7 +507,7 @@ A record field is the region of that block of registers, and a `Fixed<T, N>` fie
 or writes element I, checked against N. Memory a device reads or writes by DMA (rings, descriptors,
 contexts) goes through such a region too: a view's plain accesses may be combined, dropped or moved.
 
-The raw atomic loads and stores of `gizlang/target` cover 8, 16, 32 and 64 bits. A load's order is 0 (relaxed),
+The raw atomic loads and stores of `vok/target` cover 8, 16, 32 and 64 bits. A load's order is 0 (relaxed),
 2 (acquire, the default) or 5 (sequentially consistent); a store's is 0, 3 (release, the default) or 5.
 An invalid order traps before accessing memory. Addresses must have the natural alignment of their storage width.
 
@@ -548,7 +548,7 @@ four-byte words. The caller establishes mapped addresses and instruction availab
   same function. Owned locals bound after the start of the loop are released on the way out.
 - The exhaustive statement `switch (value.kind) { ... }` narrows a union by its `kind`:
 
-```typescript gizlang
+```typescript vok
 type Shape = | { kind: "circle"; radius: f64; } | { kind: "square"; side: f64; };
 
 export function area(shape: Shape): f64 {
@@ -608,16 +608,16 @@ Each `case` covers one kind, one time. A `switch` that covers every kind needs n
   `< <= > >=` are `lt le gt ge`, unary `-` is `neg`. `===` stays content equality. A number next to a record that is
   a name lifts through its `k`: `x * 2.0` is `x.mul(x.k(2.0))`, `1.0 - x` is `x.k(1.0).sub(x)`. Next to any other
   expression it is E_TYPE, since lifting would evaluate that expression twice: name it first. Tiles, tensors and
-  your own vector or decimal types read as math this way (tests/language/functions/record-operators.giz).
+  your own vector or decimal types read as math this way (tests/language/functions/record-operators.vok).
 - `a ** b` (and `a **= b`) is `a.pow(b)` on every type, right-associative and tighter than `*`: `2 ** 3 ** 2` is 512.
   `f64.pow` is libm pow. `i64.pow` multiplies exactly: `b` must be at least 0, and an overflow fails as `*` does.
 
 ## Markup
 
-Markup (TSX) is an expression of type `Html` from `gizlang/html`. Write it as in React:
+Markup (TSX) is an expression of type `Html` from `vok/html`. Write it as in React:
 
-```typescript gizlang
-import {Html} from "gizlang/html";
+```typescript vok
+import {Html} from "vok/html";
 
 type Todo = { id: string; title: string; done: bool; };
 
@@ -653,13 +653,13 @@ export function item(t: Todo): Html {
 
 ### Directives
 
-Markup takes the directives of [GHTML](ghtml.md#3-markup): `if={c}`, `else-if={c}`, `else`,
+Markup takes the directives of [VHTML](vhtml.md#3-markup): `if={c}`, `else-if={c}`, `else`,
 `each={x of xs}` or `each={x, i of xs}` (with `key={k}`, which is not written), and on `<template>`
 `const={x = e}`, `html={h}`, `match={v}` and `case={Pattern(x)}`. A `<template>` with no directive
 is the HTML element.
 
-```typescript gizlang
-import {Html} from "gizlang/html";
+```typescript vok
+import {Html} from "vok/html";
 
 type Item = { name: string; done: bool; };
 
@@ -690,7 +690,7 @@ helpers:
   into `out`, with no `Html` value between. A writer function
   (`function row(out: mut bytes, t: Todo): void`) costs the same as to write its bytes by hand.
   A component that returns `Html` costs one more buffer.
-- `giz project` prints markup as written.
+- `vok project` prints markup as written.
 
 ## Errors
 
@@ -698,7 +698,7 @@ A function that can fail says so in its signature: `function half(n: i64): i64 t
 value (`i64`) of a call: a failure returns from the caller as the same failure, so a caller that throws the same type
 needs no code for it.
 
-```typescript gizlang
+```typescript vok
 function half(n: i64): i64 throws string {
     if (n % 2 !== 0) { throw "odd"; }
     return n / 2;
@@ -713,7 +713,7 @@ function describe(n: i64): string {
 - `try { ... } catch (e) { ... }` runs the handler when a call that throws, or a `throw`, fails in the block. `e` is
   the failure; its type is that of the first failure of the block, or the one written (`catch (e: string)`), and
   every other failure of the block has it (`E_TYPE`). A block whose calls throw several types takes them all with
-  `catch (e: Error)`: each failure is an `Error` by its `toError()` (gizlang/core `Failure`; a method of another
+  `catch (e: Error)`: each failure is an `Error` by its `toError()` (vok/core `Failure`; a method of another
   module is exported), else with its text as the message. `catch { }`, which names no failure, takes any type.
   `break` and `continue` in the block leave the loop around it.
 - `try { ... } finally { ... }` (also after `catch`) runs the `finally` block when the statement ends: after the block
@@ -732,12 +732,12 @@ function describe(n: i64): string {
 - `return v;` in a function that throws returns `v`. `: void throws E` returns no value.
 - A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
   report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
-  (`gizlang: R004 thrown odd 7`), or a record whose type has the method `message(): string` (an `IoError`), by what it
+  (`vok: R004 thrown odd 7`), or a record whose type has the method `message(): string` (an `IoError`), by what it
   says (`thrown cannot open x: no such file or directory`), or a record with a `code: i64` field and no such method,
   by its type and code, or another type by its name (`thrown a Refused`). `x!` of an absent Option says
   `thrown the Option is none (x!)`.
 - A failure that says itself is its words where a string is thrown. Its type has the exported method
-  `message(): string` (gizlang/core `Said`; an `IoError` says `cannot ACTION PATH: REASON`), or the string field
+  `message(): string` (vok/core `Said`; an `IoError` says `cannot ACTION PATH: REASON`), or the string field
   `message` (an error record: `JsonError`, `PgError`, `Error`). In a function that throws string, a call that
   fails with such a type throws `e.message()` (`e.message`): as a statement, as a value, in a `return` and under a written `try`.
   `catch (e: string)` takes it so too, and a `finally` or `using` block of that function passes it on as words. No
@@ -768,7 +768,7 @@ function describe(n: i64): string {
   and store it in a `finally`, so a second task faults with R-40203 and its holder; use `Memory.update` when nothing
   waits.
 - A generic function that throws throws in each instance: `half(n).mapErr(g)` is the value, as `half(n)` is.
-- A `Fault` (`gizlang/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
+- A `Fault` (`vok/task`: `Task.join` and `Thread.join` of a task or thread that faulted) is a fault again where
   the function does not throw `Fault`. In a function that throws `Fault`, `try Task.join(t)` gives the value and passes
   the failure on. To test whether the task ended without a fault, write `try { Task.join(t); } catch (f) { ... }`.
 - A thread's fault is kept for its `join`; without one, its report comes when the task that started the thread ends.
@@ -780,7 +780,7 @@ function describe(n: i64): string {
 - The runtime prints no report for a fault that a join returns: the `Fault` carries it. `code` is the number, `name`
   is `R001 index out of bounds`, and `message` is the report that main would have printed (the frames in the task or
   thread, and a replay line). `summary()` is the one line for an error message: the code, the name, the reason and
-  the innermost frame (`R004 assertion: n > 0 at f (main.giz:3)`). A `Fault` that nothing catches is reported with its
+  the innermost frame (`R004 assertion: n > 0 at f (main.vok:3)`). A `Fault` that nothing catches is reported with its
   message, as a thrown `Error` is. A thread's fault that nothing joined is printed when its spawner ends.
 - `void f();` runs the call and drops its value, as in TypeScript. A failure of a call that throws is not dropped:
   it goes on to the caller, as in TypeScript. To ignore it, write `try { f(); } catch {}`:
@@ -789,19 +789,19 @@ function describe(n: i64): string {
   reads nothing around a return or more than one statement, or one that names its failure and reads nothing, warns
   (W_EMPTY_CATCH): it drops failures that nobody named. Give each fallback at its call (`x = f().valueOr(x)`,
   `f().maybe()`), handle the failure in the catch, or write in the catch why every failure of the block may be
-  dropped: `catch { /* no cache: the page is built again */ }` does not warn. `giz fmt` writes the fallback of one
+  dropped: `catch { /* no cache: the page is built again */ }` does not warn. `vok fmt` writes the fallback of one
   assignment.
 - A try block in which nothing can fail is an error (E_DEAD_CATCH): its catch never runs, and it takes no fault.
   Remove the try and the catch. A generic function and its instances are not checked: a call through the type can
   fail in one instance and not in another.
 
-A union with a case that holds the value, `Result<T, E>` or `Option<T>` from `gizlang/core`, is a value as any other.
+A union with a case that holds the value, `Result<T, E>` or `Option<T>` from `vok/core`, is a value as any other.
 `try e` unwraps its first case that holds a value (`ok`, `some`). Any other case of `e` returns from the function. It
 becomes the case with the same name in the declared result type. That case must have the same payload types. A
 record declared with no value (`let r: T;`) has each optional field `undefined`, as `Option` starts with `none`.
 
-```typescript gizlang
-import {Option} from "gizlang/core";
+```typescript vok
+import {Option} from "vok/core";
 
 function first(v: Vec<i64>): Option<i64> {
     if (v.length === 0) { return undefined; }
@@ -830,7 +830,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 | `bytes` | Immutable bytes. Write literals as `b"..."` in ASCII. Write any other byte as an escape: `b"\xff"` and `b"\u00FF"` are byte 255, and each escape is one byte. Thus a raw `b"ÿ"` and `b"\u0100"` are `E_LITERAL`. |
 | `Vec<T>` (`T[]`) | An immutable vector value. `push` returns the longer vector. `map` allocates one time. `v.map<T>(callback)` selects the element storage explicitly: callback values widen as usual, then each write checks the integer range or rounds to `f32`. Without a type argument, the value type of the callback sets the elements. |
 | `View<T>`, `MutableView<T>` | Numeric borrows, for parameters only. They never escape. Mutable views cannot be aliases. A local `Vec<T>` lends its cells to one for a call; a `MutableView` takes a `let` local only. |
-| `Ref<T>` | Managed identity on the precise heap (`gizlang/memory`). The heap collects when allocation has doubled since the last collection. `collect()` collects immediately. |
+| `Ref<T>` | Managed identity on the precise heap (`vok/memory`). The heap collects when allocation has doubled since the last collection. `collect()` collects immediately. |
 
 ### Value semantics and memory
 
@@ -842,7 +842,7 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 ### Optional values
 
-Optional values are `Option<T>` of `gizlang/core`, with no import. `x?: T` (a field or parameter), `T | undefined`
+Optional values are `Option<T>` of `vok/core`, with no import. `x?: T` (a field or parameter), `T | undefined`
 and `T | null` are `Option<T>`.
 - Where an Option is expected, `undefined` (or `null`) is none, and a `T` is some of it. So these work:
   `return undefined;`, `{ name: "a" }` without an optional field, `Options("h", 5)` without the trailing optional
@@ -911,11 +911,11 @@ A SIMD type holds lanes of one width in one value. Its name has the form
 The compiler does not know the CPU. The same code runs as AVX-512 on a CPU that has it, and
 as AVX2, NEON, SSE or scalar code on other CPUs.
 
-Every build is for any x86-64 or ARM64 Linux, static with the Gizlang C library in it. No build is for the CPU
+Every build is for any x86-64 or ARM64 Linux, static with the Vok C library in it. No build is for the CPU
 of the machine that builds it, so a program built on one machine runs on all others. On x86-64,
 each function that uses SIMD types wider than 64 bits also has copies for x86-64-v3 (AVX2, FMA) and v4 (AVX-512),
 and its first call takes the copy for the highest level that the CPU has. All other code is
-compiled once, for the baseline. `GIZLANG_CPU=x86-64|v3|v4` selects one level. A `-O0` program
+compiled once, for the baseline. `VOK_CPU=x86-64|v3|v4` selects one level. A `-O0` program
 (`--fast`, tests) has only baseline code of its own, and the SDK kernels that it links have their
 copies. On ARM64, the baseline (ARMv8-A) has NEON.
 
@@ -933,7 +933,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `shuffle(a, [k, ...])`, `shuffle(a, b, [k, ...])` | The lanes at constant indexes of `a`, then of `b`. The result has as many lanes as indexes. |
 | `lookup(table, i)` | For a table of any lanes of any type, its lane at each lane of `i` modulo its lane count, with as many lanes as `i`. One instruction: a `u8x16` table with any index `pshufb` or NEON `tbl`; a table that fills one register and is as wide as the index `vpermb` (`u8x64`, AVX-512 VBMI, else lane by lane, so prefer 32 lanes there), `vpermw` (`u16x32`), `vpermps` (`f32x16`, a 4-bit codebook) or `vpermd`. Tables wider than 512 bits split into smaller lookups selected by index bits; a `u16x64` table holds a 64-entry codebook without a dynamic stack table. |
 | `reduceAdd`, `reduceMin`, `reduceMax` | One lane value. A float sum can add in any order. |
-| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `gizlang/machine` is true. |
+| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `vok/machine` is true. |
 | `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). With a `u64` it is byte `i` at that raw address, as `_mem_load` reads it. It never faults, also past the end. True. |
@@ -944,7 +944,7 @@ tables keep their own lane type.
 Small SIMD-returning helpers without loops or recursive calls inline into their callers, so intermediate vectors
 stay in registers across their operations. Large functions and loops keep the normal inlining policy.
 
-```typescript gizlang
+```typescript vok
 function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
     let count = 0;
     let i = 0;
@@ -960,11 +960,11 @@ function digits(text: bytes): i64 {   // ASCII digits, 32 bytes a step
 
 ## Standard library
 
-Import an SDK module by name: `import {join} from "gizlang/text";`. The SDK modules are written
-in Gizlang, unless this section says otherwise. Tasks, files, the network, native libraries
+Import an SDK module by name: `import {join} from "vok/text";`. The SDK modules are written
+in Vok, unless this section says otherwise. Tasks, files, the network, native libraries
 and live state are in [SYSTEM](../internals/system.md).
 
-The module `gizlang/NAME` is the file `sdk/LAYER/NAME.giz`, as `sdk/package.json` gives its path. The layers are
+The module `vok/NAME` is the file `sdk/LAYER/NAME.vok`, as `sdk/package.json` gives its path. The layers are
 packages of `structure/packages`, and a module imports only its own layer and those below it:
 
 | Layer | Holds |
@@ -982,13 +982,13 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 
 | Library | Import prefix | Holds |
 | --- | --- | --- |
-| GizHW | `@giz/hw/NAME` (`@giz/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
+| VokHW | `@vok/hw/NAME` (`@vok/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 
-`gizhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
-[GizStack documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
-`gizlang/` is the SDK, and official `@giz/*` (or toolchain library) names resolve to their installed packages.
+`vokhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
+[Vok Cloud documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
+`vok/` is the SDK, and official `@vok/*` (or toolchain library) names resolve to their installed packages.
 
-### `gizlang/core`
+### `vok/core`
 
 - `Option`, `valueOr`, `??` and `!`. `f().valueOr(y)` gives the value of the call `f()`, or `y` when it fails. `f()!`
   gives the value, or faults with R004 and the error text, as an uncaught throw does (a string, or an Error's message).
@@ -1018,7 +1018,7 @@ itself needs none in a function that throws string).
 `try parser(input).mapErr(e => explanation(e))` propagates a mapped error without a temporary default and a two-case
 `switch`.
 
-### `gizlang/text`
+### `vok/text`
 
 String methods:
 
@@ -1053,7 +1053,7 @@ offsets and values larger than the declared bit width (1 to 64). They accept exi
 encodings that are not minimal but are in range. Offsets and `next` are byte positions. The
 readers do not allocate a slice and do not silently narrow a value.
 
-### `gizlang/path`
+### `vok/path`
 
 Pure POSIX string operations: `join(parts: Vec<string>)`, `normalize`, `dirname`, `basename`,
 `extension` and `isAbsolute`.
@@ -1069,7 +1069,7 @@ Pure POSIX string operations: `join(parts: Vec<string>)`, `normalize`, `dirname`
 - Backslashes are ordinary characters.
 - These functions do not access files. They do not relax the path restrictions of a `Dir`.
 
-### `gizlang/unicode`
+### `vok/unicode`
 
 Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 
@@ -1088,9 +1088,9 @@ Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 - `isEmoji(grapheme: string): bool`: true for exactly one RGI emoji. It accepts basic emoji
   and the listed keycap, flag, tag, modifier and ZWJ sequences.
 
-The case methods of `gizlang/text` stay ASCII, for protocol text.
+The case methods of `vok/text` stay ASCII, for protocol text.
 
-### `gizlang/regex`
+### `vok/regex`
 
 JavaScript regular expressions, in time linear in the text, as in RE2. There are no
 backreferences and no lookaround.
@@ -1105,7 +1105,7 @@ backreferences and no lookaround.
   directly. Other patterns use a bounded lazy DFA and capture replay, without an allocation
   for each character.
 
-### `gizlang/crypto`
+### `vok/crypto`
 
 SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 
@@ -1117,7 +1117,7 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 | `blake2b(data, length)` | BLAKE2b (RFC 7693), 1 to 64 bytes, unkeyed. |
 | `argon2id(password, salt, passes, memoryKib, lanes, length, secret, data)` | Argon2id (RFC 9106) for stored passwords. `pbkdf2Sha256` and `bcrypt` read older hashes. |
 | `equal` | Constant-time byte comparison. |
-| `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open`, `aes128GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. Both are Gizlang and run in constant time; AES-GCM is bitsliced. |
+| `chacha20Poly1305Seal`/`Open`, `aes256GcmSeal`/`Open`, `aes128GcmSeal`/`Open` | Authenticated encryption (ciphertext plus tag). `Open` gives an `Option`. Both are Vok and run in constant time; AES-GCM is bitsliced. |
 | `x25519`, `x25519Base` | Key agreement. Callers must reject an all-zero shared secret. |
 | `ed25519PublicKey`, `ed25519Sign`, `ed25519Verify` | Signatures. |
 | `p256Key()`, `p256PublicKey(key32)` | Generate a P-256 private scalar from OS random bytes. Export its public point as 64-byte `x || y`. |
@@ -1149,7 +1149,7 @@ does.
   derives the public point; `generateFromParams(key)` generates from a parameters-only key (DH).
 - `digests()`, `ciphers()`, `curves()` list what this libcrypto has. `lastError()` is its last error text.
 
-### `gizlang/acme`
+### `vok/acme`
 
 ACME v2 uses HTTPS, ES256 JWS, and HTTP-01 (RFC 8555). It uses the existing HTTP
 client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
@@ -1173,9 +1173,9 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - Each request has a 10-second limit. An operation has a 120-second limit. A response has
   a 65,536-byte limit. Polling stops after 30 responses. A bad nonce has at most three attempts.
 
-### `gizlang/math` and `gizlang/random`
+### `vok/math` and `vok/random`
 
-- `gizlang/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`, `atan2`, `hypot`, …): one Gizlang
+- `vok/math` has the libm functions on `f64` (`floor`, `pow`, `exp`, `log`, `sin`, `atan2`, `hypot`, …): one Vok
   implementation (fdlibm), so a result has the same bits on every system. It also has
   `PI`, `E`, `round`, `min`, `max` and `sigmoid` (no overflow for a large `|z|`).
 - `scalbn(x, exponent: i32)` scales by a power of two. It includes binary64
@@ -1199,17 +1199,17 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `solveOde(f, t0, y0, t1, tolerance)` solves y' = f(t, y) by the Dormand-Prince 5(4) pair with adaptive steps, forward
   or backward in time. It gives each time it stepped to and the state there.
 - `hadamard` is the Walsh-Hadamard transform of an f32 slice in place, in n log n.
-- `gizlang/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
+- `vok/stats` has the sample statistics (`median`, and `medianI64` for integers such as times) and the streaming ones that the SQL aggregates merge: Welford and Chan
   variance, moment matrices, nearest-rank histograms and least squares by Givens QR (`stepOlsFactor`, `fitOls`,
   `olsInference`).
-- `gizlang/random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
+- `vok/random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
   `r.float()`.
 
-### `gizlang/time`
+### `vok/time`
 
 - `utc`, `utcMs`, `iso` and `weekday` change milliseconds since 1970 into UTC dates and back,
   as the JavaScript `Date` does.
-- `zone(dir, "Asia/Seoul")` reads a TZif v1 to v3 file relative to a `gizlang/system` `Dir`
+- `zone(dir, "Asia/Seoul")` reads a TZif v1 to v3 file relative to a `vok/system` `Dir`
   at the root of the zoneinfo directory. It gives a `Zone`, or throws `TimeError`. An I/O error
   keeps its `code`.
 - `zone.offset(ms)` is the offset in seconds east of UTC. `zone.local(ms)` is a `DateTime`.
@@ -1224,7 +1224,7 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `parseIso(text)` gives `i64`, or throws `TimeError`, for extended ISO calendar date-times with
   `Z` or `±HH:MM[:SS]`, signed six-digit years, and a maximum of three fraction digits.
 
-### `gizlang/system` summary
+### `vok/system` summary
 
 The name `sys` is the `System` of the World that runs the code: its files, clock, processes and network. Every
 function reads it by that name, with no import and no parameter: `sys.readFile(path)`, `sys.time()`. A thread
@@ -1262,11 +1262,11 @@ A `Dir` adds `rename`, atomic `replaceFile` (staging in the same directory, fsyn
 `walk` that does not follow links.
 
 `main` prints nothing of its own. Its number result, if any, is the exit status of the process (as `exit(n)`). The compiler ignores a first line that
-starts with `#!`. A script imports its own files by relative path (`"./util.giz"`,
-`"../lib/x.giz"`). `gizlang FILE` builds them as one package. For more, refer to
+starts with `#!`. A script imports its own files by relative path (`"./util.vok"`,
+`"../lib/x.vok"`). `vok FILE` builds them as one package. For more, refer to
 [SYSTEM](../internals/system.md#processes-and-standard-streams).
 
-### `gizlang/json`
+### `vok/json`
 
 - `Json` holds null, boolean, number, string, array and object (with ordered keys).
 - `parse(text)` gives `Json`, or throws a `JsonError` with its offset. `stringify(value)` gives text.
@@ -1304,7 +1304,7 @@ starts with `#!`. A script imports its own files by relative path (`"./util.giz"
   `fail(message)` stops them with an error of a decoder.
 - When you close the root or consume a root scalar, the reader checks the trailing text. If
   you stop early, the remaining text is not checked.
-- `giz codec` writes the encoder and decoder of a record type on this reader
+- `vok codec` writes the encoder and decoder of a record type on this reader
   ([TOOLS](../internals/tools.md)).
 
 `writeString(out, text)`, `writeNumber(out, n)` and `writeInteger(out, n)` append one value
@@ -1313,19 +1313,19 @@ to bytes. Thus you can serialize a typed record field by field.
 as a string of its digits. Use it where a browser reads the JSON: a JavaScript number is a double.
 `parseLines(text)` reads JSON lines: one value per line, blank lines skipped. A `JsonError` names the line.
 
-### `gizlang/flags`
+### `vok/flags`
 
 `parse(words, valued, switches, others)` reads a command line by one rule for every tool. A flag in `valued` is
 `--name value` or `--name=value`, one in `switches` is `--name`, and a flag may repeat. An unknown flag throws, unless
 `others`: then it stays among the words for a later parse. `Flags.has`, `text`, `all`, `whole` and `real` read the
 flags; `whole` and `real` throw on a value that is not a number.
 
-### `gizlang/keys`
+### `vok/keys`
 
-`SHIFT`, `CONTROL`, `ALT` and `META` are the modifier bits of an input event. A native window (`gizlang/window`) and a
-page's events (`@giz/app/client/page`) both give them.
+`SHIFT`, `CONTROL`, `ALT` and `META` are the modifier bits of an input event. A native window (`vok/window`) and a
+page's events (`@vok/app/client/page`) both give them.
 
-### `gizlang/toml`
+### `vok/toml`
 
 TOML 1.0 on the JSON value model:
 
@@ -1336,19 +1336,19 @@ TOML 1.0 on the JSON value model:
   each array of objects as an array of tables, so `parse` gives the value back. TOML has no null: a null field is left
   out, and a null in an array is an error.
 
-### `gizlang/constraints`
+### `vok/constraints`
 
 What a field's annotations ask of its value. `@Min(n)` and `@Max(n)` bound a number, or a text's characters;
 `@MaxLength(n)` bounds a text; `@Pattern(re)` is a regular expression the whole text matches. A field typed as a union
 of string literals (`state: "open" | "paid";`) holds one of them: its description lists them (`values`), so forms
-show a select, stored rows are checked and a JSON schema says `enum`. A text may be empty; `@Required` (or `@Min(1)`) says it may not. GizModel's record forms check them (`gizmodel` re-exports the annotations).
+show a select, stored rows are checked and a JSON schema says `enum`. A text may be empty; `@Required` (or `@Min(1)`) says it may not. VokModel's record forms check them (`vokmodel` re-exports the annotations).
 
 - `checkerOf<T>()` compiles T's description once into what its JSON may hold. `checker.check(value)` gives "" or the
   first fault, after its field's path: a field T lacks (`colour: no such field`) or a broken constraint
   (`levels[0].value: 0 is the minimum.`). Whether the value reads as T at all is `readJson`'s.
 - `boundsOf(field)` reads one described field's constraints; `Bounds.text` and `Bounds.number` check one value.
 
-### `gizlang/expr`
+### `vok/expr`
 
 A lambda as a value that a query engine plans. Where a parameter's type is `Expr<Row, T>`, a lambda literal passed to it
 is its expression tree, not a closure: `frame.where((r) => r.price * 2.0 > limit)`. The `Expr` holds `root` (a
@@ -1366,13 +1366,13 @@ is its expression tree, not a closure: `frame.where((r) => r.price * 2.0 > limit
   its value is `slots[node.field]`. A tree of one shape is one plan for every call.
 - Anything else in the lambda (a statement, another call) is `E_EXPR`. `node.text()` writes a tree as one line.
 
-### `gizlang/state`
+### `vok/state`
 
 Typed values at paths, for one program to own and others to read, change and watch: an operating system's settings,
 an app's preferences, a service's configuration.
 
 - A path is segments joined by `/`. A value is JSON. `schema<T>(pattern, rule)` ties a pattern (`*` one segment, a
-  last `**` the rest) to a type: a write is read as T, checked by its constraints (`gizlang/constraints`) and RULE,
+  last `**` the rest) to a type: a write is read as T, checked by its constraints (`vok/constraints`) and RULE,
   and stored as T writes it. `partial<T>(pattern, base, rule)` keeps a layer: only the fields given, each checked as
   T's. `untyped(pattern)` takes any JSON.
 - `open(medium, schemas): State`. A medium keeps the keys: `tomlFile(dir, name)` (one TOML file, `revision = N` then
@@ -1386,7 +1386,7 @@ an app's preferences, a service's configuration.
   flush. `connect(socket)` is its client.
 
 
-### `gizlang/metrics`
+### `vok/metrics`
 
 Counters, gauges and histograms that every task of a process changes without a lock, and their
 text in the Prometheus exposition format 0.0.4.
@@ -1400,14 +1400,14 @@ text in the Prometheus exposition format 0.0.4.
 - `text(metrics)` is the exposition text. `handler(metrics)` is the `GET /metrics` response.
 - Two declarations of the same series share one value (`Task.atomicGlobal`).
 
-### `gizlang/cdp`
+### `vok/cdp`
 
 Headless Chromium automation over the Chrome DevTools Protocol (`WebSocket` + JSON-RPC) for end-to-end browser tests, screenshots, and live UI recording.
 
-- `open(url, screen)` launches Chromium's headless shell (`GIZLANG_BROWSER`, or the newest Playwright shell under `~/.cache/ms-playwright`) on a private profile and attaches to one page (`desktop()`, `phone()`).
+- `open(url, screen)` launches Chromium's headless shell (`VOK_BROWSER`, or the newest Playwright shell under `~/.cache/ms-playwright`) on a private profile and attaches to one page (`desktop()`, `phone()`).
 - `Browser.goto`, `Browser.eval`, `Browser.require`, `Browser.until`, `Browser.settled`, `Browser.tap`, `Browser.tapAt`, `Browser.dragAt`, `Browser.enter`, `Browser.key`, `Browser.screenshot`, `Browser.call`, and `Browser.dispose` drive the page and collect uncaught `problems`, `dialogs`, and `logged` console errors.
 
-### `gizlang/xlsx`
+### `vok/xlsx`
 
 Excel workbooks, written. `sheet(name, head)` starts a sheet whose head row is bold, frozen and filtered (a name loses `[]:*?/\` and
 keeps 31 characters). `sheet.row(cells)` adds a row of `Cell`s: `blank`, `number` (its decimal text), `text`, `boolean`, `date`
@@ -1420,14 +1420,14 @@ sorting stay free, and no password is set. `workbook(sheets)` gives the `.xlsx` 
 strings read as their text, a number as its decimal text, a cell with a date format as `YYYY-MM-DD` (with ` HH:MM:SS` when it has a
 time of day), a boolean as `true` or `false`, and a formula as the value the spreadsheet saved with it.
 
-### `gizlang/npy`
+### `vok/npy`
 
 Reads dense little-endian NumPy `.npy` array files (format v1.0, v2.0 and v3.0) in C storage order:
 
 - `npyHeader(data)` returns `{ dtype, shape, start }` for numeric arrays.
 - `npyF32(data)` decodes `f16`, `f32` or `f64` arrays into `Vec<f32>`.
 
-### `gizlang/csv`
+### `vok/csv`
 
 An RFC 4180 `reader(data: bytes)`:
 
@@ -1450,7 +1450,7 @@ Before you read or write, `format(delimiter: u64, quote: u64): bool` selects dif
 that are not CR or LF. The defaults are comma and double quote. An invalid or late
 configuration stops the reader or writer. `error()` reports it.
 
-### `gizlang/jinja`
+### `vok/jinja`
 
 Jinja templates, as Jinja2 renders them. `parse(source, blocks)` reads a template (`blocks`: trim_blocks and
 lstrip_blocks, as Hugging Face renders chat templates); `render(template, names, values)` writes it with those
@@ -1475,7 +1475,7 @@ variables. `fromJson` turns a JSON value into a `Value` (an object into a dict t
 - Values print as Python prints them (`True`, `None`, `['a', 1]`). Template inheritance (`extends`, `include`,
   `import`) and autoescape are not supported.
 
-### `gizlang/erasure`
+### `vok/erasure`
 
 Erasure codes over GF(2^8) (polynomial 0x11D). A `Code` has `data` data pieces and a parity piece for each
 coefficient row of `parity`.
@@ -1489,25 +1489,25 @@ coefficient row of `parity`.
   available, else `data` independent pieces. None when too many are lost.
 - `rebuild(want, pieces)` rebuilds piece `want` from the pieces given (none where absent).
 - The products run 32 bytes a step with nibble table lookups: about 5.5 GiB/s of data for `lrc(12, 2, 2)` on one
-  AVX2 or AVX-512 core (`bench/fs/erasure.giz`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
+  AVX2 or AVX-512 core (`bench/fs/erasure.vok`). Baseline x86-64 has no byte shuffle and is about 20 times slower.
 
-### `@giz/hw/gpu`
+### `@vok/hw/gpu`
 
-`@giz/hw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
+`@vok/hw/gpu` opens the GPU through its driver library at run time. Nothing is linked at build time.
 
 - `open(): Option<Gpu>` tries AMD first, then NVIDIA.
   - AMD: ROCm `libamdhip64`. Kernels are LLVM IR that `libamd_comgr` compiles in the process.
   - NVIDIA: `libcuda`. Kernels are PTX that the driver compiles.
-- `GIZLANG_DEVICE=hip`, `cuda` or `cpu` selects the device. With `gpu`, `hip` or `cuda`, `open` faults when
+- `VOK_DEVICE=hip`, `cuda` or `cpu` selects the device. With `gpu`, `hip` or `cuda`, `open` faults when
   no GPU opens.
-- `GIZLANG_GPU_SOURCES=FOLDER` writes each kernel's source as it is compiled to `FOLDER/NAME-HASH.ptx`
+- `VOK_GPU_SOURCES=FOLDER` writes each kernel's source as it is compiled to `FOLDER/NAME-HASH.ptx`
   (`.ll` on AMD, `.metal` on Apple), its key on the first line, to read with `ptxas -v` or `nvdisasm`. A copy
-  edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place when `GIZLANG_GPU_ALLOW_EDITED=1` is set as well
+  edited beside it, `FOLDER/NAME-HASH.edited.ptx`, runs in its place when `VOK_GPU_ALLOW_EDITED=1` is set as well
   (standard error names it): an ablation or a
   change to a kernel is tried without a build. On NVIDIA and AMD, `FOLDER/NAME-HASH.usage` holds the registers a
   thread takes, its local bytes (spills), its threads and workgroup memory, and on NVIDIA the workgroups that fit on
   a unit at once, as the driver loaded it: no toolkit needed. `FOLDER/tune-HASH.txt` holds each choice a tune
-  measured. A run that records a profile keeps all of these beside the recording when the variable is unset: `giz
+  measured. A run that records a profile keeps all of these beside the recording when the variable is unset: `vok
   profile resource SESSION gpu --kernels` reads them.
 - A `Gpu` has `kind`, `arch` (`gfx1151`, `sm_120`) and `name`.
 - `buffer(count)`, `upload(data)` and `download(buffer)` move `f32` values. When the last
@@ -1516,8 +1516,8 @@ coefficient row of `parity`.
 - `kernel(key, name, source)` compiles `source()` the first time that it sees `key`.
 - `launch(kernel, blocks, threads, arguments)` queues a launch. `sync()` waits. A driver
   failure is fault R004.
-- `compile(key, make)` compiles a `@giz/hw/kernel` program. `run` passes buffers, then scalars.
-- `@giz/hw/kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
+- `compile(key, make)` compiles a `@vok/hw/kernel` program. `run` passes buffers, then scalars.
+- `@vok/hw/kernel` has the matrix multiply-accumulate of a wave of 32 threads: `mmaLoadA` reads a 16x16 F16 or BF16
   tile of A by rows and `mmaLoadB` one of B by columns from workgroup memory (offsets and strides multiples of 8),
   `mma(a, b, c)` adds a b to an F32 accumulator (`mmaZero`), and `mmaGet(c, r)` is the lane's element r (0 to 7) at
   row `mmaRow(r)` and column `mmaCol(r)`. `llvm(arch)` emits AMD WMMA in the layout of the generation (gfx11
@@ -1536,52 +1536,52 @@ coefficient row of `parity`.
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
 
-### `gizlang/terminal`
+### `vok/terminal`
 
 - The one owner of a terminal's bytes. `capsOf(fd)` reads what the terminal can do from the environment: its colours
   (none, 16, 256 or true colour; `NO_COLOR` and `TERM=dumb` turn them off), UTF-8, and how it shows pictures (kitty's
-  graphics, Sixel or half blocks; `GIZLANG_IMAGES` names one).
+  graphics, Sixel or half blocks; `VOK_IMAGES` names one).
 - Lines that stay: `paint(text, code, on)` styles text with SGR, `colored(fd)` says whether to, `clipped(text, cells,
   utf)` cuts text to a width around an ellipsis, `columns(fd)` is the terminal's width, `ERASE_LINE` clears a line drawn
-  in place. `picture(bitmap, fd)` is a picture as lines under the output (`giz ai image` shows what it made so).
+  in place. `picture(bitmap, fd)` is a picture as lines under the output (`vok ai image` shows what it made so).
 - `LineEditor` reads the line a person types after a label: on a terminal it edits in place (graphemes, words,
-  history, bracketed paste, Alt+Enter for a new line); from a pipe it reads plain lines. The REPL, `giz debug` and the
-  verbs of `giz ai` read their input with it.
+  history, bracketed paste, Alt+Enter for a new line); from a pipe it reads plain lines. The REPL, `vok debug` and the
+  verbs of `vok ai` read their input with it.
 - A whole screen: `Keys` decodes input (legacy and kitty key reports, bracketed paste, SGR mouse, focus), `listen`
   reads it and the resizes on threads of their own, and `Screen.present(cells)` sends the cells of a
-  `gizlang/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
-  terminal draws them. A program draws a screen as a GizApp app: `@giz/app/tui` lays its GHTML pages out on the
+  `vok/graphics` `Cells` that changed since the last frame, in one synchronized update, with pictures as the
+  terminal draws them. A program draws a screen as a VokApp app: `@vok/app/tui` lays its VHTML pages out on the
   cell grid (`gridFonts`, `@media (grid)`) and replays the scene on cells (`Scene.replayCells`).
 
-### `gizlang/progress`
+### `vok/progress`
 
 - The one way a program says what long work is doing: a download, a conversion, a build, a wait. `begin(label, total,
   unit)` gives a `Work`; `advance(done)` says how far it is, and `done(text)` or `failed(text)` ends it with the line that
   stays. `say(line)` is a line of no work.
 - The events go to the sink of the World. With none set, it is `terminal`: on a terminal one line that redraws in place
   (a spinner, a bar, the amount, the rate, the time left), drawn by a thread of its own so that it moves while the
-  World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `GIZLANG_PROGRESS=plain`) one line when a work begins and one
-  when it ends. Its colours and widths are `gizlang/terminal`'s. The line fits the width of the terminal: the numbers stay, the bar gets
+  World computes, with the oldest work first and the newest step after it; in a log (a file, a pipe, `TERM=dumb` or `VOK_PROGRESS=plain`) one line when a work begins and one
+  when it ends. Its colours and widths are `vok/terminal`'s. The line fits the width of the terminal: the numbers stay, the bar gets
   shorter, then the middle of the label gives way.
 - `to(sink)` sends the events of a World to another destination. A chat app can show `format(e)` as a status
   line in the conversation that started the work.
 - `System.printError` and the lines of the runtime erase a line that redraws before they write, so a diagnostic never
   mixes with it.
 
-### `gizlang/mail`
+### `vok/mail`
 
 - One mailer is one URL: `smtp://USER:PASS@HOST[:587]?from=ADDR` (STARTTLS, required except to a local host),
   `smtps://USER:PASS@HOST[:465]?from=ADDR`, `ses://ACCESS:SECRET@REGION?from=ADDR[&configuration=SET]` (Amazon SES
   API v2, SigV4) or `resend://KEY@resend?from=ADDR`. Credentials are percent-encoded; `from` may be `Name <addr>`.
 - `mailer(url)` checks and parses it (`NOT_CONFIGURED` is what a program says when it has none). Its SES requests are
-  signed by `sigV4Key` and `sigV4Sign` from `gizlang/crypto`.
+  signed by `sigV4Key` and `sigV4Sign` from `vok/crypto`.
 - `send(mailer, message)` delivers a `Message { to, subject, text, html, key }` and gives the provider's message
   id. `message(to, subject, text)` is plain text; `key` makes a retry the same message where the provider supports it
   (Resend's idempotency key).
 - `sendWith(mailer, now, message, transport)` sends with an HTTP mailer through a stand-in transport, for tests.
 - An address that could carry another header (CR, LF, `,`, `<`) is refused before anything is sent.
 
-### `gizlang/dbus`
+### `vok/dbus`
 
 - The D-Bus wire protocol, little-endian: `Value`s made by `byte`, `boolean`, `int16`…`uint64`, `double`, `text`,
   `objectPath`, `typeSignature`, `array(element, items)`, `byteArray(data)`, `struct`, `variant` and `dict`; a byte
@@ -1593,7 +1593,7 @@ coefficient row of `parity`.
   `bus.next()` is the next call or signal to serve; `bus.own(name)` owns a well-known name; `bus.listen(rule)` adds a
   match rule; `bus.send(message)` sends without waiting.
 
-### `gizlang/compress`
+### `vok/compress`
 
 - DEFLATE, `gzip(data)`, IEEE `crc32(data)` and Castagnoli `crc32c(data)`. The checksums use the CPU's CRC or
   carry-less multiply instructions when it has them, chosen at run time.
@@ -1602,7 +1602,7 @@ coefficient row of `parity`.
 - `newDeflater(framing, level)` is the streaming encoder: `write(input)`, `flush(kind)` with `NO_FLUSH`,
   `SYNC_FLUSH` (ends on the empty stored block `00 00 ff ff`), `FULL_FLUSH` or `FINISH`, then `read()` takes the
   output made so far. `setLevel` applies from the next block. It pairs with `inflater(framing)`.
-- `newBrotliEncoder()` and `newBrotliDecoder()` stream Brotli (RFC 7932), written in Gizlang. The encoder's
+- `newBrotliEncoder()` and `newBrotliDecoder()` stream Brotli (RFC 7932), written in Vok. The encoder's
   `write(input, op)` takes `BROTLI_PROCESS`, `BROTLI_FLUSH` or `BROTLI_FINISH`, and `read()` gives the output. It finds
   repeats in a hash chain over the window (deeper at a higher quality) and writes one prefix code for each alphabet in a
   meta-block. The decoder reads the whole format, the static dictionary and context modeling included. Its
@@ -1655,11 +1655,11 @@ Decoders. Two streaming decoders read DEFLATE (RFC 1951, 1950 and 1952) and zstd
   byte after gzip -1, -6 and -9, and zstd --fast=5, -1, -3, -9, -19, -3 --no-check and
   --ultra -22 --long=27 (160 streams).
 
-Decode speed of the 212 MB Silesia corpus (`bench/sdk/compress/run.giz 7 FILE...`, 2026-10-13, a
+Decode speed of the 212 MB Silesia corpus (`bench/sdk/compress/run.vok 7 FILE...`, 2026-10-13, a
 shared 16-CPU host). The reference is zstd 1.5.7, and zlib 1.3.2 in `zstd --format=gzip`.
 Values are MB/s of output, the median of 7 alternating rounds, with the range.
 
-| Input | gizlang/compress | Reference | Ratio |
+| Input | vok/compress | Reference | Ratio |
 | --- | --- | --- | --- |
 | zstd -3 | 585 (570–609) | 1442 (1367–1536) | 41% |
 | zstd -19 | 496 (421–533) | 1121 (726–1254) | 44% |
@@ -1675,7 +1675,7 @@ Zip archives:
   limit)` gives one entry's bytes and checks its CRC. Encrypted entries and methods other than stored and deflated
   are `UNSUPPORTED`.
 
-### `gizlang/image`
+### `vok/image`
 
 - `Image` is `width`, `height`, `channels` (3 is RGB, 4 is RGBA) and `pixels`, rows top to bottom.
 - `format(data)` is `"jpeg"`, `"png"` or `""`.
@@ -1689,7 +1689,7 @@ Zip archives:
   8-bit PNG with Paeth-filtered rows.
 - A 12-megapixel JPEG becomes a 480-pixel thumbnail in about 130 ms (-O0). A progressive one takes about 33 ms.
 
-### `gizlang/pdf`
+### `vok/pdf`
 
 - `text(data, most)` is the text of a PDF file, at most `most` bytes: its pages in order, an empty line between two
   pages. A line ends where the text moves to another line; a space comes where the text jumps right (by the font's
@@ -1705,9 +1705,9 @@ Zip archives:
   standard fonts hold no other glyphs.
 - A 210 KB design paper reads in about 20 ms (-O0). Its words are 99% of those of pdftotext (poppler).
 
-### `gizlang/http`
+### `vok/http`
 
-HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that `gizlang/tls` secures.
+HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that `vok/tls` secures.
 
 - `serve(listener, handler)` gives the handler a complete `Request`. The handler returns
   a `Response` or a value with `plan(): ReplyPlan`. A plan selects a buffered response or
@@ -1727,7 +1727,7 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   host and port). `pool(system, options)` dials plain HTTP. `Tls.pool(system, options)` and
   `Tls.poolTrusting(system, options, authority)` also dial HTTPS. A reused HTTPS connection
   keeps its TLS session, thus it does no new handshake. With `options.h2` (off in `poolDefaults()`), a
-  `gizlang/tls` pool offers HTTP/2 in the TLS handshake (ALPN): an https origin that chooses it gets all its
+  `vok/tls` pool offers HTTP/2 in the TLS handshake (ALPN): an https origin that chooses it gets all its
   requests as calls on one connection, and the responses read as on HTTP/1.1. The task that makes such a pool
   owns its HTTP/2 connections.
 - `pool.open(origin, request)` and `pool.fetch(origin, request)` send a request on an idle
@@ -1767,21 +1767,21 @@ HTTP/1.1 and HTTP/2 over any `Stream`. HTTPS is the same code over a stream that
   stream in a task of its own. Replies keep the peer's flow-control windows and frame size. HPACK
   reads Huffman strings and the dynamic table (4,096 bytes); replies use no Huffman coding and no
   dynamic table. A connection has at most `H2_STREAMS` (100) open streams. There is no server push.
-  `tests/sdk/http/h2/run.giz` checks the RFC 7541 C.4 requests, a body, flow control and PING.
-- `gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`, the QUIC of Gizlang, with the same handler and reply plans as HTTP/2;
+  `tests/sdk/http/h2/run.vok` checks the RFC 7541 C.4 requests, a body, flow control and PING.
+- `vok/http3` serves HTTP/3 (RFC 9114) over `vok/quic`, the QUIC of Vok, with the same handler and reply plans as HTTP/2;
   see [HTTP/3](../internals/system.md#http3).
 - `webSocket(request, protocol, session)` answers a WebSocket opening (RFC 6455) on HTTP/1.1 with
   101 and runs `session(socket)`; any other request gets 426. `openWebSocket(stream, host,
   path, headers)` opens one as a client. `socket.receive()` gives the next `Message` (text or
   data, fragments joined, at most `MOST_MESSAGE` bytes) and answers ping; `send`, `sendBytes`,
   `ping` and `close(code, reason)` write. A frame that breaks the protocol closes with 1002, bad
-  UTF-8 text with 1007, a message too large with 1009. GizApp refuses a cross-site opening.
+  UTF-8 text with 1007, a message too large with 1009. VokApp refuses a cross-site opening.
 - `bytes.isUtf8(start, end)` tells whether a range is valid UTF-8, so `string()` of it changes nothing.
 - `httpDate` writes an HTTP date. `parseHttpDate(value, nowMs)` reads it, including obsolete forms.
 
 #### HTTP protocol policy
 
-`gizlang/http` does what a web server does, as functions that a handler calls. Thus a site is
+`vok/http` does what a web server does, as functions that a handler calls. Thus a site is
 one typed handler, not a configuration file.
 
 | Function | Meaning |
@@ -1838,7 +1838,7 @@ outermost. `gzip(request, next)` is one example. Thus routes and layers stay ord
 
 The design of the web stack is in [the web internals](../internals/app.md).
 
-### `gizlang/sql/postgres`
+### `vok/sql/postgres`
 
 PostgreSQL protocol v3 over a `System` `Stream`.
 
@@ -1861,13 +1861,13 @@ PostgreSQL protocol v3 over a `System` `Stream`.
   a failed loan to `E`. It waits while all connections are lent. When the work leaves a
   connection closed, busy or in a transaction, the next loan opens it again.
   `pool.dispose()` waits for the connections and closes them.
-- Decode numbers with `parseI64` and `parseF64` of `gizlang/text`, and PostgreSQL `t`/`f`
+- Decode numbers with `parseI64` and `parseF64` of `vok/text`, and PostgreSQL `t`/`f`
   with `boolean(value)`.
 - There is no ORM.
 
-### `gizlang/sql/sqlite`
+### `vok/sql/sqlite`
 
-The same shape as `gizlang/sql/postgres`, over the system SQLite library. The program does not link it: the first call
+The same shape as `vok/sql/postgres`, over the system SQLite library. The program does not link it: the first call
 loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015 when the system has none.
 
 - `open(path)` creates the database when it is missing. Use `":memory:"` for a database in
@@ -1875,14 +1875,14 @@ loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015
 - `query(sql, params)` runs one statement with `?1`-style text parameters. It returns `Rows`
   of text options with `columns` and `affected`.
 - `exec(script)`, `transaction(work, failure)` and `close()`. `failure` converts the
-  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `gizlang/sql/postgres`.
+  `SqliteError` of BEGIN or COMMIT to the error type of the work, as in `vok/sql/postgres`.
 - A database keeps its first 64 statements prepared and uses them again by SQL text.
 - Errors are `SqliteError`, with the extended `code` and the `message` of SQLite.
 - Blob columns are refused. Calls block the thread of the task.
 
-### `gizlang/collections`
+### `vok/collections`
 
-Every program has `gizlang/core`, `gizlang/collections` and `gizlang/text` without an import: their
+Every program has `vok/core`, `vok/collections` and `vok/text` without an import: their
 receiver functions are methods of their receiver (`v.filter(f)`), as TypeScript's built-ins are. A
 callback parameter is bounded by its function type (`F extends (value: T) => bool`), so an arrow
 function needs no annotation and the call is direct.
@@ -1919,8 +1919,8 @@ with `hash` (interface `Key`).
 
 `PageDirectory<T>` stores indexed immutable versions behind a persistent 32-way radix directory:
 
-```typescript gizlang
-import {newPageDirectory} from "gizlang/collections";
+```typescript vok
+import {newPageDirectory} from "vok/collections";
 
 function main(): void {
     let pages = newPageDirectory<Vec<i64>>();
@@ -1957,7 +1957,7 @@ node and entry identities, for a directory inside `Ref` state.
 
 ## Tests
 
-A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `gizlang/test`, at the top of a
+A test is vitest's `test("name", () => { ... })`, imported from `vitest`, `bun:test` or `vok/test`, at the top of a
 file or in a `describe` group ([command line](../guides/command-line.md#test-a-program)). A test passes when it returns
 without a fault and with every buffer freed. A test that needs files, the network or a clock reads `sys`, as any
 function does.
@@ -1966,16 +1966,16 @@ function does.
 vitest does, with a diff of the two values and the line of the test:
 
 ```text
-✗ app.test.giz  1 failed
+✗ app.test.vok  1 failed
   ✗ adds  R004
-    gizlang: R004 thrown expected 4 to be 5 // Object.is equality
+    vok: R004 thrown expected 4 to be 5 // Object.is equality
 
     - Expected
     + Received
 
     - 5
     + 4
-        at adds (app.test.giz:12)
+        at adds (app.test.vok:12)
 ```
 
 `expect.soft(actual)` says a failure and lets the test go on; the test fails at its end. `expect.fail(message)` fails
@@ -2011,16 +2011,16 @@ input, `forAll` shrinks the first such input to a minimal counterexample (`small
 - Tests run in parallel, one process for each CPU, each in its own World.
 - The prints of a test show only when it fails. The runner names tests that take more than
   one second.
-- `giz test FILE` runs the tests of a file. It records each pass under the meaning hash of
+- `vok test FILE` runs the tests of a file. It records each pass under the meaning hash of
   the test. The meaning hash is the code without names, comments or layout. Each name that the
   code uses is replaced by the meaning hash of what it names. Thus the next run repeats only
   the tests that an edit can affect. A rename or a comment reruns no tests.
 
 ### Live programs
 
-`giz live FILE` runs `main`. When a `.giz` file or `package.json` in that folder changes,
+`vok live FILE` runs `main`. When a `.vok` file or `package.json` in that folder changes,
 or a module that the program imports from a different location changes, it publishes the new
-code if the code checks and its tests pass. The tests include the `X.test.giz` file beside
+code if the code checks and its tests pass. The tests include the `X.test.vok` file beside
 each source.
 
 After a publication, each call that `main` makes to a named function runs the newest code
@@ -2031,7 +2031,7 @@ it started with.
 
 ## Effects and assertions
 
-```typescript gizlang
+```typescript vok
 function increment(x: i64): i64 {
     assert(x < 100);
     return x + 1;
@@ -2088,7 +2088,7 @@ different meaning silently.
 
 ### Compile errors
 
-`giz check FILE` prints each error as:
+`vok check FILE` prints each error as:
 
 ```text
 FILE:LINE:COLUMN: error CODE in DECLARATION: meaning
@@ -2098,7 +2098,7 @@ The output also gives the reason when it is known (expected and actual types, ar
 counts, a case that a switch does not cover), the source line with a caret, and a hint for a
 probable name or a TypeScript habit.
 
-A module of a package is checked in its package. A module of the SDK (`sdk/format/html.giz`) is checked in the SDK,
+A module of a package is checked in its package. A module of the SDK (`sdk/format/html.vok`) is checked in the SDK,
 as the SDK build checks it.
 
 With `--json`, the command prints the JSON of the compiler. Each error has a code, the byte
@@ -2109,18 +2109,18 @@ enclosing declaration.
   When many fail, `errors` lists each (a maximum of 20) after the first in `error`.
 - A function that names a failed declaration is not checked, because its errors follow from it.
 - When the check passes, it runs the tests of the program and of the test files of its
-  sources (`X.test.giz` beside `X.giz`), as for a live generation. It runs each test only
+  sources (`X.test.vok` beside `X.vok`), as for a live generation. It runs each test only
   when its meaning changed after its last pass. Thus an edit that breaks a fact that the tests
   hold fails the same check (`fail NAME` and the trace of the failed assertion). An unchanged
   test costs nothing.
 - `--json` checks only. It does not run tests.
 
-The codes are the stable error vocabulary of the language. `compiler/layout.giz` defines them. An editor links each code
+The codes are the stable error vocabulary of the language. `compiler/layout.vok` defines them. An editor links each code
 to this table.
 
 | Code | Meaning | How to fix it |
 | --- | --- | --- |
-| `E_PARSE` | This token cannot appear here. | Look at the caret and the line before it: a missing `)`, `}` or `;`, or a TypeScript form that Gizlang does not have ([TYPESCRIPT](typescript.md)). |
+| `E_PARSE` | This token cannot appear here. | Look at the caret and the line before it: a missing `)`, `}` or `;`, or a TypeScript form that Vok does not have ([TYPESCRIPT](typescript.md)). |
 | `E_LEX` | Invalid UTF-8 or token. | Save the file as UTF-8 and remove the character at the caret. |
 | `E_TYPE` | Type mismatch. | The message gives the expected and the actual type. Convert the value (`string(n)`, `i64(x)`) or change the declared type. |
 | `E_CAST` | An invalid conversion. | Convert numbers with `i64(x)`, `u64(x)` or `f64(x)`; there is no `as` cast between unrelated types. |
@@ -2133,7 +2133,7 @@ to this table.
 | `E_SHADOW` | A local reuses a name already in scope. | Rename the inner local. |
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
 | `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
-| `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Gizlang has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.giz` ([TYPESCRIPT](typescript.md)). |
+| `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Vok has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.vok` ([TYPESCRIPT](typescript.md)). |
 | `E_ESCAPE` | A closure captures a view or a `mut` parameter, which it cannot keep. | Copy the value into a `const` before the closure, or pass it as an argument. |
 | `E_IMMUTABLE` | An assignment to a `const` or an immutable value, or one passed as `mut`. | Declare it with `let`. A `let` that a closure captures is a cell: a call that is a statement, a `const`'s value or a returned value, or the call a statement runs first (`expect(e.get(k)).toBe(1)`), takes it as `mut`; elsewhere in an expression, pass a copy as `mut` and assign it back. |
 | `E_EFFECT` | The function has effects that its declared effects row does not allow, or a `Task.parallel` body does I/O. | Add the effect to the row, or move the I/O out of the parallel body (compute there, write after). |
@@ -2141,23 +2141,23 @@ to this table.
 | `E_MATCH` | A `switch` does not have exactly one `case` for each kind of its union. | Add the missing case, or remove the repeated one. |
 | `E_PROTOCOL` | The type does not implement the interface. | Add the receiver functions the interface lists, with its signatures. |
 | `E_METHOD` | No such receiver function, or it is declared wrongly, or the file does not see it (see Modules). | Check the name and the receiver type: `export function Type.name(self: Type, ...)`; import the module the error names. |
-| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`gizapp`, `gizlang/http`). |
-| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or lockfile integrity problem. | Fix `giz.json` or run `giz get DIR` to refresh `giz.lock`. |
+| `E_MODULE` | Unknown module or imported name. | Check the path and the exported name; the hint names a near one. A library is imported by its name (`vokapp`, `vok/http`). |
+| `E_PACKAGE`, `E_PACKAGE_INTEGRITY` | A manifest or lockfile integrity problem. | Fix `vok.json` or run `vok get DIR` to refresh `vok.lock`. |
 | `E_LITERAL` | A literal is out of range. | Use a value that fits the type, or a wider type. |
 | `E_CONSTANT` | A module constant or annotation argument is not one literal, or computed constants read each other in a cycle. | Write the value as a number, bool, string or bytes literal, or compute it in a function; break the cycle. |
 | `E_LIMIT` | A compiler limit was exceeded. | Split the function or the file. The message names the limit. |
 | `E_ENTRY` | An invalid entry point. | Declare `function main(): i64` (or `void`) in the file you run. |
 | `E_GRAPH`, `E_MEMORY_UNSUPPORTED` | Invalid canonical graph input, or a memory operation the target does not support. | These come from tools that write the graph. Report them with the input. |
 | `E_CONFLICT` | An edit request whose base is not the source it was applied to. | Read the file again and send the edit on its current text. |
-| `E_SYS_PRIVATE` | A program or library imports a sys module (`gizlang/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`gizlang/system`, `gizlang/math`, ...). |
-| `E_EXPR` | A lambda passed as a `gizlang/expr` Expr holds a statement, a call that is not known, or another form that is no expression tree. | Write one expression of the row's fields, constants, operators, casts and the known calls; compute other values outside the lambda. |
+| `E_SYS_PRIVATE` | A program or library imports a sys module (`vok/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`vok/system`, `vok/math`, ...). |
+| `E_EXPR` | A lambda passed as a `vok/expr` Expr holds a statement, a call that is not known, or another form that is no expression tree. | Write one expression of the row's fields, constants, operators, casts and the known calls; compute other values outside the lambda. |
 | `E_DEAD_CATCH` | A try block in which nothing can fail: its catch never runs, and a catch takes no fault. A generic function and its instances are not checked. | Remove the try and the catch. A call that should fail there needs `throws` on its function. |
 | `E_PORTABLE` | A module that `javascript` writes holds a `declare function` outside a sys module, or a memory, code-call or layout builtin. | Move the native into the package's `sys/` module, whose Node leaf takes its place, or write the code without the builtin. |
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
 | `W_DEPRECATED`, `W_UNREACHABLE`, `W_UNUSED_RESULT` | Warnings. They never cause a failure. The first is a use of a `@deprecated` declaration. The second is statements after a `return` or a failing `assert`. These statements are skipped (not checked and not run), as TypeScript allows. The third is a statement that drops the updated copy a method makes of a variable or field (the method returns the receiver's type and has no `mut` parameter and no effect but failing): `v.removeAt(i);` leaves `v` as it was. | Use the replacement the deprecation names; remove the unreachable statements; assign the result (`v = v.removeAt(i)`). |
 | `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED`, `W_STALE_STORE` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
-| `W_EMPTY_CATCH` | A warning. It never causes a failure. A catch that reads nothing around a return or more than one statement, or with a name it does not read. | Give each fallback at its call (`f().valueOr(x)`, `f().maybe()`), handle the failure, or say why in a comment in the catch. `giz fmt` writes the fallback of one assignment. |
+| `W_EMPTY_CATCH` | A warning. It never causes a failure. A catch that reads nothing around a return or more than one statement, or with a name it does not read. | Give each fallback at its call (`f().valueOr(x)`, `f().maybe()`), handle the failure, or say why in a comment in the catch. `vok fmt` writes the fallback of one assignment. |
 | `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
 | `W_UNHANDLED_THROW` | A warning. A call to a `throws` function inside a non-throwing function is left unhandled outside a `try` block, so a failure becomes a run-time fault (R004). | Handle the failure with `try`/`catch`, convert it at the call (`.valueOr(x)`, `.maybe()`, `.mapErr(...)`), or declare `throws` on the enclosing function. |
 | `W_CAPTURED_STATE` | A warning. A lambda whose captures hold state (a `Ref`, or a function that reads or writes) is given to a function type whose row has no `read`. Such a type promises a value that holds no state, and a thread may take it: add `read` to the type's row, or capture plain data and make the state where the function runs. |
@@ -2178,15 +2178,15 @@ where it failed. The innermost frame also shows a maximum of six argument values
 - Records, by their fields.
 
 ```text
-gizlang: R001 index out of bounds
-    at inner (main.giz:3) (xs = [1, 2, 3], i = 5)
-    at outer (main.giz:8)
-    at main (main.giz:11)
+vok: R001 index out of bounds
+    at inner (main.vok:3) (xs = [1, 2, 3], i = 5)
+    at outer (main.vok:8)
+    at main (main.vok:11)
 ```
 
 A closure shows as `f closure`. A receiver function shows as `Type.name`. The stack has a maximum of 16 frames, then
-a count. A one-file program's frames name the file as `giz` was given it. An SDK frame names its module only, as in
-`at Expectation.toBe (gizlang/test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
+a count. A one-file program's frames name the file as `vok` was given it. An SDK frame names its module only, as in
+`at Expectation.toBe (vok/test)`: a build reads the SDK by its interface, so it has no source line. The line is a global of
 the program's data, apart from each function's code, so a live edit does not compile again the functions below
 the lines it moves.
 
@@ -2195,14 +2195,14 @@ that repeats it. Exact arguments are numbers, bools, strings of a maximum of 32 
 bytes, Vecs of a maximum of four numbers, and records of those.
 
 ```text
-gizlang: replay: test("replay inner", () => { inner([1, 2, 3], 5); });
+vok: replay: test("replay inner", () => { inner([1, 2, 3], 5); });
 ```
 
 After the stack of the first memory-limit fault (R011) in a process, a census says where the memory went: the limit
 and the process's resident bytes, then the lines of `Memory.census(8)` for the faulting World. It allocates nothing.
 
 ```text
-gizlang: census: limit 268435456 resident 270532608
+vok: census: limit 268435456 resident 270532608
 objects 1204 bytes 81664
 object 1000 72000 Blob.id.data
 blocks 4096 bytes 1048576 pages 2097152 empty 0 released 0
@@ -2219,7 +2219,7 @@ large 1000 bytes 266240000 kept 0
 | R006 | Console. |
 | R009 | Stack exhausted: recursion into the last 256 KiB of the stack of a thread or task. |
 | R010 | No variant matched: a `switch` reached no case, or a live call found no code for its declaration (a generation removed it). |
-| R011 | Memory limit (`GIZLANG_MEMORY_LIMIT` bytes, default 80% of the machine's memory). |
+| R011 | Memory limit (`VOK_MEMORY_LIMIT` bytes, default 80% of the machine's memory). |
 | R012 | Task cancelled. |
 | R013 | Deadlock: a task waits for something that nothing can cause. |
 | R014 | A task, thread, channel or handle used after it ended or closed, or a reference (an object, a `Ref`) in a value that goes to another thread. |
@@ -2231,8 +2231,8 @@ what a function captures of what the closure given to Task.thread captures: NAME
 elements count from 0). A code under zero is one of the runtime's own errors, named by whose it is: `R-40203 a Ref's
 object is taken and not stored back yet` is a `Memory.take` of a `Ref` that another task holds, and the line ends with
 that task and what it waits for (`taken by task 4 (NAME (FILE:LINE)), parked in a call that names a path`). A signal
-that ends the program (SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGABRT) prints `gizlang: the process ends by SIGNAL`, the
+that ends the program (SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGABRT) prints `vok: the process ends by SIGNAL`, the
 address for a bad read or write, the code it stopped in and its callers (`at NAME+OFFSET`), and the running task; a
 failed check inside the C library layer prints its function and file line first. To see the stack and
-the values where a fault starts, run the program with `GIZLANG_FAULT_STOP=1` under a debugger
+the values where a fault starts, run the program with `VOK_FAULT_STOP=1` under a debugger
 ([settings](settings.md)).

@@ -1,4 +1,4 @@
-// tensor.giz in C: i-k-j matmul (the inner loop vectorizes) and ten
+// tensor.vok in C: i-k-j matmul (the inner loop vectorizes) and ten
 // relu(a*b+c) passes, each into a fresh buffer, summed in double.
 #include <stdio.h>
 #include <stdlib.h>

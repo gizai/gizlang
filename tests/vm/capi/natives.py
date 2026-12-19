@@ -24,7 +24,7 @@ dd = _collections.defaultdict(list); dd["a"].append(1)
 print(dd, errno.ENOENT, errno.errorcode[17])
 print(posix.stat(".").st_mode & 0o170000 == 0o040000, len(posix.urandom(4)), "PATH" in [k.decode() for k in posix.environ])
 try:
-    posix.stat("/nonexistent-gizlang")
+    posix.stat("/nonexistent-vok")
 except FileNotFoundError as e:
     print(type(e).__name__, e.errno)
 import json

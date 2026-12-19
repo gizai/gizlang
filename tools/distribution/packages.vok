@@ -1,0 +1,1839 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Unified Vok package manager, dependency solver, archive format, CAS store, and registry client.
+// Single protocol shared by `vok` CLI (`get`, `publish`, `yank`, `search`, `component`) and `gizstack.com/packages`:
+// `@scope/name` identity, SemVer 2.0 ranges, PubGrub backtracking solver, `vok.json` + `vok.lock`,
+// single `.tar.zst`/`.tar.gz` archives, zero-trust capability permissions (no install scripts),
+// `source`/`compiled`/`tool`/`hybrid` payloads, Sparse Index (1 RTT), and global CAS store (`~/.giz/store`).
+import {digest} from "vok/security";
+import * as Crypto from "vok/crypto";
+import * as Path from "vok/path";
+import * as Text from "vok/text";
+import * as Compress from "vok/compress";
+import * as Archive from "vok/archive";
+import * as HTTP from "vok/http";
+import * as TLS from "vok/tls";
+import * as Task from "vok/task";
+import {Json, ofInteger, parseUnique, stringify, stringifyIndented} from "vok/json";
+import {Dir, Stream, IoError, osError, IO_FAILURE, WRITE, CREATE, TRUNCATE, READ} from "vok/system";
+import {MAX_PACKAGE_PATH_BYTES} from "../../compiler/layout.vok";
+import {accessHeaders} from "./access.vok";
+import {manifestPaths} from "./workspace.vok";
+import {zstdArchiveArgs} from "./release.vok";
+
+export const DEFAULT_REGISTRY = "https://gizstack.com/packages";
+export const REGISTRY_PATH = "/packages";
+export const INDEX_PATH = "/packages/index";
+export const BLOB_PATH = "/packages/blobs/sha256";
+export const PROFILE_PATH = "/packages/profiles";
+export const PUBLISH_PATH = "/packages/publish";
+export const YANK_PATH = "/packages/yank";
+/** A package's read access: GET answers it, POST {"access": "public" | "restricted"} sets it (npm access). */
+export const ACCESS_PATH = "/packages/access";
+export const SEARCH_PATH = "/packages/search";
+export const SUM_LOG_PATH = "/packages/sum.log";
+export const SUM_LOG_HEAD_PATH = "/packages/sum.log.head.json";
+export const PACKAGE_MEDIA_TYPE = "application/vnd.vok.pkg+zstd";
+
+/** Pinned official Vok Ed25519 root public keys (lowercase 64-char hex). Every `@vok/*` package install
+ * MUST verify against one of these keys (or an explicit `VOK_TRUSTED_KEYS` override in test setups). */
+export const OFFICIAL_PUBLIC_KEYS: Vec<string> = [
+    "77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13"
+];
+export const SUM_LOG_GENESIS = "0000000000000000000000000000000000000000000000000000000000000000";
+
+export const MAX_ARCHIVE_BYTES: i64 = 268435456; // 256 MiB
+export const MAX_UNPACKED_BYTES: i64 = 1073741824; // 1 GiB
+export const MAX_MEMBERS: i64 = 8192;
+export const MAX_MANIFEST_BYTES: i64 = 1048576;
+const MAX_PACKAGE_FILE_BYTES: i64 = 16777216;
+
+export const KNOWN_PERMISSIONS: Vec<string> = ["fs", "net", "gpu", "ffi", "process", "env"];
+export const KNOWN_KINDS: Vec<string> = ["source", "wasm", "compiled", "tool", "hybrid"];
+
+// ---- Scoped identity (@scope/name) ----------------------------------------
+
+export type ScopedName = { scope: string; name: string; full: string; };
+
+function validSlug(slug: string): bool {
+    const raw = utf8(slug);
+    if (raw.length === 0 || raw.length > 63) { return false; }
+    const first = raw[0];
+    if (first < 97u || first > 122u) { return false; }
+    let prevDash = false;
+    for (const i of range(0, raw.length)) {
+        const ch = raw[i];
+        const ok = (ch >= 97u && ch <= 122u) || (ch >= 48u && ch <= 57u) || ch === 45u;
+        if (!ok) { return false; }
+        if (ch === 45u && (prevDash || i === raw.length - 1)) { return false; }
+        prevDash = ch === 45u;
+    }
+    return true;
+}
+
+/** Validates and parses a canonical scoped package name `@scope/name`. */
+export function parseScopedName(text: string): ScopedName throws string {
+    if (!text.startsWith("@")) { throw `package name must be scoped (@scope/name): ${text}`; }
+    const slash = text.byteIndexOf("/");
+    if (slash <= 1 || slash + 1 >= text.byteLength || text.byteIndexOf("/", slash + 1) >= 0) {
+        throw `invalid scoped package name: ${text}`;
+    }
+    const scope = text.byteSlice(1, slash);
+    const name = text.byteSlice(slash + 1, text.byteLength);
+    if (!validSlug(scope) || !validSlug(name)) {
+        throw `invalid scoped package name (lowercase ASCII, digits, single hyphens only): ${text}`;
+    }
+    if (scope === "vok" || name === "_entry") { throw `reserved package name: ${text}`; }
+    return { scope, name, full: `@${scope}/${name}` };
+}
+
+export function admitPath(path: string): string throws string {
+    const raw = utf8(path);
+    if (raw.length === 0 || raw.length > MAX_PACKAGE_PATH_BYTES || !raw.isUtf8(0, raw.length) || !Path.portable(path)) {
+        throw `invalid package path: ${path}`;
+    }
+    return path;
+}
+
+// ---- SemVer 2.0 & Range constraints ---------------------------------------
+
+export type SemVer = { major: i64; minor: i64; patch: i64; };
+
+export function parseSemVer(text: string): Option<SemVer> {
+    const parts = text.split(".");
+    if (parts.length !== 3) { return undefined; }
+    let nums: Vec<i64> = [];
+    for (const part of parts) {
+        const v = Text.parseI64(part).option();
+        if (v === undefined || v! < 0 || part !== `${v!}`) { return undefined; }
+        nums.push(v!);
+    }
+    return { major: nums[0], minor: nums[1], patch: nums[2] };
+}
+
+export function compareSemVer(a: SemVer, b: SemVer): i64 {
+    if (a.major !== b.major) { return a.major > b.major ? 1 : -1; }
+    if (a.minor !== b.minor) { return a.minor > b.minor ? 1 : -1; }
+    if (a.patch !== b.patch) { return a.patch > b.patch ? 1 : -1; }
+    return 0;
+}
+
+export function formatSemVer(v: SemVer): string { return `${v.major}.${v.minor}.${v.patch}`; }
+
+/** Legacy date-encoded synthetic patch versions (`0.1.2026MMDDNN`) published before pure SemVer releases (`0.1.1+`). */
+export function isLegacySyntheticPatch(v: SemVer): bool {
+    return v.major === 0 && v.minor === 1 && v.patch >= 2020000000;
+}
+
+export type ReleaseVersion = { major: i64; minor: i64; patch: i64; preDay: i64; preNum: i64; isPre: bool; };
+
+/** Parses a pure SemVer (`0.1.1`) or legacy preview (`0.1.0-preview.20261210.8` / `0.1.2026121008`) release version. */
+export function parseReleaseVersion(text: string): Option<ReleaseVersion> {
+    const trimmed = text.trim();
+    if (trimmed === "") { return undefined; }
+    const direct = parseSemVer(trimmed);
+    if (direct !== undefined) {
+        const sv = direct!;
+        if (isLegacySyntheticPatch(sv)) {
+            return { major: 0, minor: 1, patch: 0, preDay: sv.patch / 100, preNum: sv.patch % 100, isPre: true };
+        }
+        return { major: sv.major, minor: sv.minor, patch: sv.patch, preDay: 0, preNum: 0, isPre: false };
+    }
+    const dash = trimmed.indexOf("-");
+    if (dash <= 0) { return undefined; }
+    const core = parseSemVer(trimmed.slice(0, dash));
+    if (core === undefined) { return undefined; }
+    const tail = trimmed.slice(dash + 1).split(".");
+    let preDay: i64 = 0;
+    let preNum: i64 = 0;
+    if (tail.length >= 2) {
+        preDay = Text.parseI64(tail[tail.length - 2]).option() ?? 0;
+        preNum = Text.parseI64(tail[tail.length - 1]).option() ?? 0;
+    }
+    const c = core!;
+    return { major: c.major, minor: c.minor, patch: c.patch, preDay, preNum, isPre: true };
+}
+
+/** Orders release versions per SemVer 2.0 (final releases outrank prereleases; `0.1.1` > `0.1.0-preview.20261210.8`). */
+export function compareReleaseVersion(a: string, b: string): i64 {
+    const pa = parseReleaseVersion(a);
+    const pb = parseReleaseVersion(b);
+    if (pa === undefined || pb === undefined) {
+        if (pa !== undefined) { return 1; }
+        if (pb !== undefined) { return -1; }
+        return a === b ? 0 : (a > b ? 1 : -1);
+    }
+    const x = pa!; const y = pb!;
+    if (x.major !== y.major) { return x.major > y.major ? 1 : -1; }
+    if (x.minor !== y.minor) { return x.minor > y.minor ? 1 : -1; }
+    if (x.patch !== y.patch) { return x.patch > y.patch ? 1 : -1; }
+    if (x.isPre !== y.isPre) { return x.isPre ? -1 : 1; }
+    if (x.preDay !== y.preDay) { return x.preDay > y.preDay ? 1 : -1; }
+    if (x.preNum !== y.preNum) { return x.preNum > y.preNum ? 1 : -1; }
+    return 0;
+}
+
+/** Computes the next clean SemVer release version from KNOWN (`patch`: 0.1.1 -> 0.1.2, `minor`: 0.2.0, `major`: 1.0.0). */
+export function nextReleaseVersion(known: Vec<string>, bump: string = "patch"): string throws string {
+    if (bump !== "patch" && bump !== "minor" && bump !== "major") {
+        throw `invalid version bump "${bump}" (expected patch, minor, or major)`;
+    }
+    let bestStr = "";
+    let bestVer: Option<ReleaseVersion> = undefined;
+    for (const raw of known) {
+        const parsed = parseReleaseVersion(raw);
+        if (parsed === undefined) { continue; }
+        if (bestVer === undefined || compareReleaseVersion(raw, bestStr) > 0) {
+            bestStr = raw;
+            bestVer = parsed;
+        }
+    }
+    if (bestVer === undefined) {
+        if (bump === "major") { return "1.0.0"; }
+        if (bump === "minor") { return "0.2.0"; }
+        return "0.1.1";
+    }
+    const v = bestVer!;
+    if (bump === "major") { return `${v.major + 1}.0.0`; }
+    if (bump === "minor") { return `${v.major}.${v.minor + 1}.0`; }
+    return `${v.major}.${v.minor}.${v.patch + 1}`;
+}
+
+export type Comparator = { op: string; ver: SemVer; };
+export type VersionRange = { raw: string; checks: Vec<Comparator>; };
+
+export function parseRange(raw: string): VersionRange throws string {
+    const trimmed = raw.trim();
+    if (trimmed === "" || trimmed === "*") { return { raw: "*", checks: [] }; }
+    let checks: Vec<Comparator> = [];
+    for (const part of trimmed.split(" ")) {
+        const token = part.trim();
+        if (token === "" || token === "*") { continue; }
+        if (token.startsWith("^")) {
+            const v = parseSemVer(token.byteSlice(1, token.byteLength));
+            if (v === undefined) { throw `invalid caret range: ${raw}`; }
+            const lo = v!;
+            const hi: SemVer = lo.major > 0
+                ? { major: lo.major + 1, minor: 0, patch: 0 }
+                : lo.minor > 0
+                    ? { major: 0, minor: lo.minor + 1, patch: 0 }
+                    : { major: 0, minor: 0, patch: lo.patch + 1 };
+            checks.push({ op: ">=", ver: lo });
+            checks.push({ op: "<", ver: hi });
+        } else if (token.startsWith("~")) {
+            const v = parseSemVer(token.byteSlice(1, token.byteLength));
+            if (v === undefined) { throw `invalid tilde range: ${raw}`; }
+            const lo = v!;
+            checks.push({ op: ">=", ver: lo });
+            checks.push({ op: "<", ver: { major: lo.major, minor: lo.minor + 1, patch: 0 } });
+        } else if (token.startsWith(">=") || token.startsWith("<=")) {
+            const op = token.byteSlice(0, 2);
+            const v = parseSemVer(token.byteSlice(2, token.byteLength));
+            if (v === undefined) { throw `invalid version comparator: ${raw}`; }
+            checks.push({ op, ver: v! });
+        } else if (token.startsWith(">") || token.startsWith("<") || token.startsWith("=")) {
+            const op = token.byteSlice(0, 1);
+            const v = parseSemVer(token.byteSlice(1, token.byteLength));
+            if (v === undefined) { throw `invalid version comparator: ${raw}`; }
+            checks.push({ op, ver: v! });
+        } else {
+            const v = parseSemVer(token);
+            if (v === undefined) { throw `invalid version constraint: ${raw}`; }
+            checks.push({ op: "=", ver: v! });
+        }
+    }
+    return { raw: trimmed, checks };
+}
+
+export function satisfies(v: SemVer, rangeSpec: VersionRange): bool {
+    for (const c of rangeSpec.checks) {
+        const cmp = compareSemVer(v, c.ver);
+        if (c.op === "=" && cmp !== 0) { return false; }
+        if (c.op === ">=" && cmp < 0) { return false; }
+        if (c.op === "<=" && cmp > 0) { return false; }
+        if (c.op === ">" && cmp <= 0) { return false; }
+        if (c.op === "<" && cmp >= 0) { return false; }
+    }
+    return true;
+}
+
+// ---- Manifest (`vok.json`) & Capability Policy ----------------------------
+
+export type ArtifactEntry = {
+    target: string;
+    abi: string;
+    blob: string;
+    manifestSha256: string;
+    compressedBytes: i64;
+    uncompressedBytes: i64;
+    signature: string;
+};
+
+export type VokManifest = {
+    name: string;
+    version: string;
+    kind: string;
+    license: string;
+    description: string;
+    singleton: bool;
+    abi: string;
+    exports: Map<string, string>;
+    bins: Map<string, string>;
+    permissions: Vec<string>;
+    dependencies: Map<string, string>;
+    artifacts: Vec<ArtifactEntry>;
+};
+
+export function parseVokManifest(data: bytes): VokManifest throws string {
+    if (data.length === 0 || !data.isUtf8(0, data.length)) { throw "vok.json is empty or invalid UTF-8"; }
+    const doc = parseUnique(string(data)).mapErr(e => `vok.json: ${e.message}`);
+    if (!doc.isObject()) { throw "vok.json must be a JSON object"; }
+    const scripts = doc.get("scripts");
+    if (scripts !== undefined && scripts!.isObject()) {
+        for (const banned of ["preinstall", "install", "postinstall", "prepare"]) {
+            if (scripts!.get(banned) !== undefined) {
+                throw `vok.json forbids arbitrary lifecycle script "${banned}" (zero-trust supply chain policy)`;
+            }
+        }
+    }
+    const name = parseScopedName(doc.field("name").text()).full;
+    const verText = doc.field("version").text();
+    if (parseSemVer(verText) === undefined) { throw `vok.json: invalid version "${verText}"`; }
+    const kind = doc.field("kind").text() !== "" ? doc.field("kind").text() : "source";
+    if (!KNOWN_KINDS.includes(kind)) { throw `vok.json: unknown package kind "${kind}"`; }
+    const license = doc.field("license").text();
+    const description = doc.field("description").text();
+    const singleton = doc.field("singleton").booleanOr(false);
+    let abi = "";
+    let artifacts: Vec<ArtifactEntry> = [];
+    const artObj = doc.get("artifacts");
+    if (artObj !== undefined && artObj!.isObject()) {
+        abi = artObj!.field("abi").text();
+        const entries = artObj!.get("entries");
+        if (entries !== undefined && entries!.isArray()) {
+            for (const e of entries!.list()) {
+                const artTarget = e.field("target").text();
+                if (artTarget !== "" && !isValidSumLogToken(artTarget)) {
+                    throw `vok.json: invalid artifact target "${artTarget}"`;
+                }
+                const artAbi = e.field("abi").text() !== "" ? e.field("abi").text() : abi;
+                if (artAbi !== "" && !isValidSumLogToken(artAbi)) {
+                    throw `vok.json: invalid artifact abi "${artAbi}"`;
+                }
+                artifacts.push({
+                    target: artTarget,
+                    abi: artAbi,
+                    blob: e.field("blob").text(),
+                    manifestSha256: e.get("manifest_sha256") !== undefined ? e.field("manifest_sha256").text() : "",
+                    compressedBytes: e.field("compressed_bytes").integerOr(0),
+                    uncompressedBytes: e.field("uncompressed_bytes").integerOr(0),
+                    signature: e.get("signature") !== undefined ? e.field("signature").text() : ""
+                });
+            }
+        }
+    }
+    const exports = manifestPaths(doc.field("exports"));
+    const bins = manifestPaths(doc.field("bin"));
+    let permissions: Vec<string> = [];
+    const perms = doc.get("permissions");
+    if (perms !== undefined) {
+        if (!perms!.isArray()) { throw "vok.json: permissions must be an array of capability names"; }
+        for (const p of perms!.list()) {
+            const cap = p.text();
+            if (!KNOWN_PERMISSIONS.includes(cap)) { throw `vok.json: unknown capability permission "${cap}"`; }
+            if (!permissions.includes(cap)) { permissions.push(cap); }
+        }
+    }
+    let dependencies = new Map<string, string>();
+    const deps = doc.get("dependencies");
+    if (deps !== undefined && deps!.isObject()) {
+        for (const depName of deps!.keys()) {
+            const canonical = parseScopedName(depName).full;
+            const rangeText = deps!.field(depName).text();
+            parseRange(rangeText);
+            dependencies.set(canonical, rangeText);
+        }
+    }
+    if ((kind === "compiled" || kind === "hybrid") && abi === "") {
+        throw `vok.json: ${kind} package must declare artifacts.abi`;
+    }
+    if (kind === "tool" && bins.size() === 0) {
+        throw "vok.json: tool package must declare at least one command in bin";
+    }
+    return { name, version: verText, kind, license, description, singleton, abi, exports, bins, permissions, dependencies, artifacts };
+}
+
+export function auditCapabilities(manifest: VokManifest, sources: Vec<{ path: string; data: bytes; }>): void throws string {
+    const capImports: Vec<{ mod: string; cap: string; }> = [
+        { mod: "\"vok/http\"", cap: "net" },
+        { mod: "\"vok/tls\"", cap: "net" },
+        { mod: "\"vok/system\"", cap: "fs" },
+        { mod: "\"vok/native\"", cap: "ffi" },
+        { mod: "\"@vok/hw/gpu\"", cap: "gpu" },
+        { mod: "\"@vok/gpu\"", cap: "gpu" },
+        { mod: "\"@vok/hw/gpu\"", cap: "gpu" }
+    ];
+    for (const file of sources) {
+        if (!file.path.endsWith(".vok")) { continue; }
+        const text = string(file.data);
+        for (const rule of capImports) {
+            if (text.includes(rule.mod) && !manifest.permissions.includes(rule.cap)) {
+                throw `${manifest.name}: ${file.path} imports ${rule.mod} without declaring "${rule.cap}" in vok.json permissions`;
+            }
+        }
+    }
+}
+
+/** Canonical target triple for the running host OS and CPU (overridable via `VOK_TARGET`). */
+export function currentHostTarget(): string {
+    const forced = (sys.environment("VOK_TARGET") ?? "").trim();
+    if (forced !== "") { return forced; }
+    try {
+        const info = sys.osInfo();
+        const mach = info.machine.toLowerCase();
+        const arm = mach === "arm64" || mach === "aarch64";
+        if (info.sysname === "Darwin") { return arm ? "aarch64-apple-darwin" : "x86_64-apple-darwin"; }
+        if (info.sysname.startsWith("Windows") || info.sysname.startsWith("MINGW") || info.sysname.startsWith("MSYS")) {
+            return "x86_64-pc-windows-gnu";
+        }
+        return arm ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
+    } catch { return "x86_64-unknown-linux-gnu"; }
+}
+
+/** Selects the matching prebuilt artifact for a host target triple and compiler ABI tag. */
+export function resolveCompiledArtifact(artifacts: Vec<ArtifactEntry>, target: string, abi: string): Option<ArtifactEntry> {
+    for (const a of artifacts) {
+        if (a.target === target && (abi === "" || a.abi === "" || a.abi === abi)) { return a; }
+    }
+    return undefined;
+}
+
+export type SelectedBlob = {
+    blob: string;
+    manifestSha256: string;
+    compressedBytes: i64;
+    uncompressedBytes: i64;
+    signature: string;
+};
+
+/** A native component must match the installed ABI and host. A checkout has no pinned ABI. */
+export function selectLatestForTarget(versions: Vec<IndexVersion>, target: string, abi: string): Option<IndexVersion> {
+    let selected: Option<IndexVersion> = undefined;
+    for (const v of versions) {
+        if (v.yanked || (abi !== "" && v.abi !== abi)) { continue; }
+        if (v.artifacts.length > 0 && resolveCompiledArtifact(v.artifacts, target, v.abi) === undefined) { continue; }
+        if (selected === undefined || compareReleaseVersion(v.version, selected!.version) > 0) { selected = v; }
+    }
+    return selected;
+}
+
+/** Selects the OS/CPU-matched blob from an IndexVersion (falling back to universal blob for source/wasm packages). */
+export function selectVersionBlob(v: IndexVersion, target: string): SelectedBlob throws string {
+    if (v.artifacts.length === 0) {
+        return {
+            blob: v.blob,
+            manifestSha256: v.manifestSha256,
+            compressedBytes: v.compressedBytes,
+            uncompressedBytes: v.uncompressedBytes,
+            signature: v.signature
+        };
+    }
+    const chosen = resolveCompiledArtifact(v.artifacts, target, v.abi) ?? resolveCompiledArtifact(v.artifacts, target, "");
+    if (chosen === undefined) {
+        let avail: Vec<string> = [];
+        for (const a of v.artifacts) { avail.push(a.target); }
+        throw `no prebuilt artifact for target "${target}" (available: ${avail.join(", ")})`;
+    }
+    const a = chosen!;
+    return {
+        blob: a.blob !== "" ? a.blob : v.blob,
+        manifestSha256: a.manifestSha256 !== "" ? a.manifestSha256 : v.manifestSha256,
+        compressedBytes: a.compressedBytes > 0 ? a.compressedBytes : v.compressedBytes,
+        uncompressedBytes: a.uncompressedBytes > 0 ? a.uncompressedBytes : v.uncompressedBytes,
+        signature: a.signature !== "" ? a.signature : v.signature
+    };
+}
+
+// ---- Sparse Index & PubGrub Backtracking Solver ---------------------------
+
+export type IndexVersion = {
+    version: string;
+    yanked: bool;
+    kind: string;
+    singleton: bool;
+    abi: string;
+    manifestSha256: string;
+    blob: string;
+    compressedBytes: i64;
+    uncompressedBytes: i64;
+    signature: string;
+    permissions: Vec<string>;
+    dependencies: Map<string, string>;
+    artifacts: Vec<ArtifactEntry>;
+};
+
+export type SparseIndex = {
+    name: string;
+    description: string;
+    versions: Vec<IndexVersion>;
+    publisherKey?: string;
+};
+
+export function encodeSparseIndex(index: SparseIndex): string {
+    let verNodes: Vec<Json> = [];
+    for (const v of index.versions) {
+        let depKeys: Vec<string> = []; let depVals: Vec<Json> = [];
+        for (const k of v.dependencies.keys().toSorted((a, b) => a < b)) {
+            depKeys.push(k); depVals.push(Json.string(v.dependencies.get(k)!));
+        }
+        let permNodes: Vec<Json> = [];
+        for (const p of v.permissions) { permNodes.push(Json.string(p)); }
+        let artNodes: Vec<Json> = [];
+        for (const a of v.artifacts) {
+            artNodes.push(Json.object(
+                ["target", "abi", "blob", "manifest_sha256", "compressed_bytes", "uncompressed_bytes", "signature"],
+                [
+                    Json.string(a.target), Json.string(a.abi), Json.string(a.blob), Json.string(a.manifestSha256),
+                    ofInteger(a.compressedBytes), ofInteger(a.uncompressedBytes), Json.string(a.signature)
+                ]
+            ));
+        }
+        verNodes.push(Json.object(
+            ["version", "yanked", "kind", "singleton", "abi", "manifest_sha256", "blob", "compressed_bytes", "uncompressed_bytes", "signature", "permissions", "dependencies", "artifacts"],
+            [
+                Json.string(v.version), Json.boolean(v.yanked), Json.string(v.kind), Json.boolean(v.singleton),
+                Json.string(v.abi), Json.string(v.manifestSha256), Json.string(v.blob),
+                ofInteger(v.compressedBytes), ofInteger(v.uncompressedBytes), Json.string(v.signature),
+                { kind: "array", items: permNodes },
+                { kind: "object", keys: depKeys, values: depVals },
+                { kind: "array", items: artNodes }
+            ]
+        ));
+    }
+    let keys = ["schema", "name", "description", "versions"];
+    let vals: Vec<Json> = [Json.string("gizpkg.index.v1"), Json.string(index.name), Json.string(index.description), { kind: "array", items: verNodes }];
+    if ((index.publisherKey ?? "") !== "") {
+        keys.push("publisher_key");
+        vals.push(Json.string(index.publisherKey!));
+    }
+    return stringifyIndented(Json.object(keys, vals), 2);
+}
+
+export function decodeSparseIndex(text: string): SparseIndex throws string {
+    const doc = parseUnique(text).mapErr(e => `sparse index: ${e.message}`);
+    const name = parseScopedName(doc.field("name").text()).full;
+    const description = doc.field("description").text();
+    const publisherKey = doc.get("publisher_key") !== undefined ? doc.field("publisher_key").text() : "";
+    let versions: Vec<IndexVersion> = [];
+    for (const item of doc.field("versions").list()) {
+        let deps = new Map<string, string>();
+        const depObj = item.get("dependencies");
+        if (depObj !== undefined && depObj!.isObject()) {
+            for (const k of depObj!.keys()) { deps.set(parseScopedName(k).full, depObj!.field(k).text()); }
+        }
+        let perms: Vec<string> = [];
+        const pArr = item.get("permissions");
+        if (pArr !== undefined && pArr!.isArray()) {
+            for (const p of pArr!.list()) { perms.push(p.text()); }
+        }
+        let arts: Vec<ArtifactEntry> = [];
+        const aArr = item.get("artifacts");
+        if (aArr !== undefined && aArr!.isArray()) {
+            for (const a of aArr!.list()) {
+                arts.push({
+                    target: a.field("target").text(),
+                    abi: a.field("abi").text(),
+                    blob: a.field("blob").text(),
+                    manifestSha256: a.get("manifest_sha256") !== undefined ? a.field("manifest_sha256").text() : "",
+                    compressedBytes: a.field("compressed_bytes").integerOr(0),
+                    uncompressedBytes: a.field("uncompressed_bytes").integerOr(0),
+                    signature: a.get("signature") !== undefined ? a.field("signature").text() : ""
+                });
+            }
+        }
+        versions.push({
+            version: item.field("version").text(),
+            yanked: item.field("yanked").booleanOr(false),
+            kind: item.field("kind").text(),
+            singleton: item.field("singleton").booleanOr(false),
+            abi: item.field("abi").text(),
+            manifestSha256: item.field("manifest_sha256").text(),
+            blob: item.field("blob").text(),
+            compressedBytes: item.field("compressed_bytes").integerOr(0),
+            uncompressedBytes: item.field("uncompressed_bytes").integerOr(0),
+            signature: item.field("signature").text(),
+            permissions: perms,
+            dependencies: deps,
+            artifacts: arts
+        });
+    }
+    return publisherKey !== "" ? { name, description, versions, publisherKey } : { name, description, versions };
+}
+
+export type SolvedPackage = { name: string; version: string; index: IndexVersion; };
+type Constraint = { pkg: string; range: VersionRange; by: string; };
+type SolveState = { cache: Map<string, SparseIndex>; lastConflict: string; };
+
+function copySelected(src: Map<string, IndexVersion>): Map<string, IndexVersion> {
+    let out = new Map<string, IndexVersion>();
+    for (const k of src.keys()) { out.set(k, src.get(k)!); }
+    return out;
+}
+
+function solveStep(
+    state: mut SolveState,
+    selected: Map<string, IndexVersion>,
+    constraints: Vec<Constraint>,
+    depth: i64,
+    loadIndex: (pkg: string) => SparseIndex throws string
+): Option<Map<string, IndexVersion>> throws string {
+    if (depth > 64) { state.lastConflict = "dependency graph exceeds maximum depth (64)"; return undefined; }
+    let undecided = "";
+    for (const c of constraints) {
+        const chosen = selected.get(c.pkg);
+        if (chosen !== undefined) {
+            const sv = parseSemVer(chosen!.version)!;
+            if (!satisfies(sv, c.range)) {
+                state.lastConflict = `incompatible versions for ${c.pkg}: ${c.by} requires ${c.range.raw}, but ${chosen!.version} was selected`;
+                return undefined;
+            }
+        } else if (undecided === "") {
+            undecided = c.pkg;
+        }
+    }
+    if (undecided === "") { return selected; }
+    let needed: Vec<Constraint> = [];
+    for (const c of constraints) { if (c.pkg === undecided) { needed.push(c); } }
+    let idx: SparseIndex;
+    const hit = state.cache.get(undecided);
+    if (hit !== undefined) { idx = hit!; }
+    else { idx = loadIndex(undecided); state.cache.set(undecided, idx); }
+    let candidates: Vec<IndexVersion> = [];
+    for (const v of idx.versions) {
+        if (v.yanked) { continue; }
+        const sv = parseSemVer(v.version);
+        if (sv === undefined) { continue; }
+        let ok = true;
+        for (const c of needed) { if (!satisfies(sv!, c.range)) { ok = false; break; } }
+        if (ok) { candidates.push(v); }
+    }
+    candidates = candidates.toSorted((a, b) => compareReleaseVersion(a.version, b.version) > 0);
+    if (candidates.length === 0) {
+        let parts: Vec<string> = [];
+        for (const c of needed) { parts.push(`${c.by} requires ${c.range.raw}`); }
+        state.lastConflict = `no published version of ${undecided} satisfies: ${parts.join("; ")}`;
+        return undefined;
+    }
+    for (const cand of candidates) {
+        let nextSel = copySelected(selected);
+        nextSel.set(undecided, cand);
+        let nextCons: Vec<Constraint> = [];
+        for (const c of constraints) { nextCons.push(c); }
+        for (const dep of cand.dependencies.keys().toSorted((a, b) => a < b)) {
+            nextCons.push({ pkg: dep, range: parseRange(cand.dependencies.get(dep)!), by: `${undecided}@${cand.version}` });
+        }
+        const solved = solveStep(state, nextSel, nextCons, depth + 1, loadIndex);
+        if (solved !== undefined) { return solved; }
+    }
+    return undefined;
+}
+
+export function solveDependencies(
+    rootName: string,
+    rootDeps: Map<string, string>,
+    loadIndex: (pkg: string) => SparseIndex throws string
+): Vec<SolvedPackage> throws string {
+    let initial: Vec<Constraint> = [];
+    for (const k of rootDeps.keys().toSorted((a, b) => a < b)) {
+        initial.push({ pkg: parseScopedName(k).full, range: parseRange(rootDeps.get(k)!), by: rootName });
+    }
+    let state: SolveState = { cache: new Map<string, SparseIndex>(), lastConflict: "" };
+    const result = solveStep(state, new Map<string, IndexVersion>(), initial, 0, loadIndex);
+    if (result === undefined) { throw `dependency resolution failed: ${state.lastConflict}`; }
+    let out: Vec<SolvedPackage> = [];
+    for (const k of result!.keys().toSorted((a, b) => a < b)) {
+        const v = result!.get(k)!;
+        out.push({ name: k, version: v.version, index: v });
+    }
+    return out;
+}
+
+// ---- Lockfile (`vok.lock`) ------------------------------------------------
+
+export const LOCKFILE = "vok.lock";
+
+export function encodeLockfile(packages: Vec<SolvedPackage>, registryOrigin: string): string {
+    let nodes: Vec<Json> = [];
+    for (const p of packages.toSorted((a, b) => a.name < b.name)) {
+        let deps: Vec<Json> = [];
+        for (const d of p.index.dependencies.keys().toSorted((a, b) => a < b)) {
+            deps.push(Json.string(`${d} ${p.index.dependencies.get(d)!}`));
+        }
+        let arts: Vec<Json> = [];
+        for (const a of p.index.artifacts) {
+            arts.push(Json.object(
+                ["target", "abi", "blob", "compressed_bytes", "uncompressed_bytes", "manifest_sha256", "signature"],
+                [
+                    Json.string(a.target), Json.string(a.abi), Json.string(a.blob),
+                    ofInteger(a.compressedBytes), ofInteger(a.uncompressedBytes),
+                    Json.string(a.manifestSha256), Json.string(a.signature)
+                ]
+            ));
+        }
+        nodes.push(Json.object(
+            ["name", "version", "source", "kind", "manifest_sha256", "blob", "compressed_bytes", "uncompressed_bytes", "signature", "dependencies", "artifacts"],
+            [
+                Json.string(p.name), Json.string(p.version), Json.string(`registry+${registryOrigin}`),
+                Json.string(p.index.kind), Json.string(p.index.manifestSha256), Json.string(p.index.blob),
+                ofInteger(p.index.compressedBytes), ofInteger(p.index.uncompressedBytes),
+                Json.string(p.index.signature), { kind: "array", items: deps }, { kind: "array", items: arts }
+            ]
+        ));
+    }
+    return `${stringifyIndented(Json.object(["version", "packages"], [ofInteger(1), { kind: "array", items: nodes }]), 2)}\n`;
+}
+
+/** Parses `vok.lock` into exact pinned packages for strict offline/frozen installs (`vok get --frozen`). */
+export function decodeLockfile(text: string): Vec<SolvedPackage> throws string {
+    const doc = parseUnique(text).mapErr(e => `invalid vok.lock: ${e.message}`);
+    const version = doc.field("version").integerOr(0);
+    if (version !== 1) { throw `unsupported vok.lock version: ${version}`; }
+    let out: Vec<SolvedPackage> = [];
+    for (const item of doc.field("packages").list()) {
+        const name = parseScopedName(item.field("name").text()).full;
+        const ver = item.field("version").text();
+        if (parseSemVer(ver) === undefined) { throw `invalid locked version for ${name}: ${ver}`; }
+        const kind = item.field("kind").text();
+        const manifestSha256 = item.field("manifest_sha256").text();
+        const blob = item.field("blob").text();
+        const compressedBytes = item.field("compressed_bytes").integerOr(0);
+        const uncompressedBytes = item.field("uncompressed_bytes").integerOr(0);
+        const signature = item.field("signature").text();
+        let deps = new Map<string, string>();
+        for (const depItem of item.field("dependencies").list()) {
+            const raw = depItem.text().trim();
+            const sp = raw.byteIndexOf(" ");
+            if (sp > 0) {
+                deps.set(raw.byteSlice(0, sp), raw.byteSlice(sp + 1, raw.byteLength).trim());
+            }
+        }
+        let artifacts: Vec<ArtifactEntry> = [];
+        for (const a of item.field("artifacts").list()) {
+            const t = a.field("target").text();
+            const b = a.field("blob").text();
+            if (t !== "" && b !== "") {
+                artifacts.push({
+                    target: t,
+                    abi: a.field("abi").text(),
+                    blob: b,
+                    compressedBytes: a.field("compressed_bytes").integerOr(0),
+                    uncompressedBytes: a.field("uncompressed_bytes").integerOr(0),
+                    manifestSha256: a.field("manifest_sha256").text(),
+                    signature: a.field("signature").text()
+                });
+            }
+        }
+        const idx: IndexVersion = {
+            version: ver, yanked: false, kind, singleton: false, abi: "",
+            manifestSha256, blob, compressedBytes, uncompressedBytes, signature,
+            permissions: [], dependencies: deps, artifacts
+        };
+        out.push({ name, version: ver, index: idx });
+    }
+    return out;
+}
+
+// ---- Single-archive `.vokpkg` (tar + zstd/gzip) & Global CAS Store --------
+
+export type ArchiveFile = { path: string; data: bytes; executable: bool; };
+
+function zeroPad(count: i64): bytes {
+    if (count <= 0) { return b""; }
+    return new Array(count).fill(0u);
+}
+
+function writeTarStream(files: Vec<ArchiveFile>, output: Stream): i64 throws IoError {
+    const ordered = files.toSorted((a, b) => a.path < b.path);
+    const eof = zeroPad(1024);
+    let total: i64 = 0;
+    for (const f of ordered) {
+        if (!Path.portable(f.path)) { throw osError(IO_FAILURE); }
+        const mode: i64 = f.executable ? 493 : 420;
+        const header = Archive.tarHeader(f.path, mode, f.data.length, "");
+        const pad = zeroPad(Archive.tarPadding(f.data.length));
+        output.write(header);
+        if (f.data.length > 0) { output.write(f.data); }
+        if (pad.length > 0) { output.write(pad); }
+        total += header.length + f.data.length + pad.length;
+    }
+    output.write(eof);
+    return total + 1024;
+}
+
+export function buildTar(files: Vec<ArchiveFile>): bytes throws string {
+    for (const f of files) {
+        if (!Path.portable(f.path)) { throw `non-portable archive member path: ${f.path}`; }
+    }
+    const tmp = sys.temporaryDir();
+    try {
+        tmp.replaceWith("pkg.tar", (output): i64 throws IoError => writeTarStream(files, output))
+            .mapErr(e => e.message());
+        return tmp.readFile("pkg.tar").mapErr(e => e.message());
+    } finally { tmp.dispose(); }
+}
+
+/** Streams TAR to disk (O(N), no quadratic byte concatenation or scratch fsync) and compresses with zstd -9 --long=27 -T4 (matching publication.vok), falling back to gzip. */
+export function packArchive(files: Vec<ArchiveFile>): { blob: bytes; sha256: string; uncompressedBytes: i64; } throws string {
+    for (const f of files) {
+        if (!Path.portable(f.path)) { throw `non-portable archive member path: ${f.path}`; }
+    }
+    const tmp = sys.temporaryDir();
+    try {
+        const dir = tmp.temporaryPath();
+        const rawPath = `${dir}/pkg.tar`;
+        const zstPath = `${dir}/pkg.tar.zst`;
+        let uncompressedBytes: i64 = 0;
+        {
+            using out = tmp.open("pkg.tar", WRITE | CREATE | TRUNCATE).mapErr(e => e.message());
+            uncompressedBytes = writeTarStream(files, out).mapErr(e => e.message());
+        }
+        let ran = false;
+        try {
+            const res = sys.run("zstd", zstdArchiveArgs(zstPath, rawPath));
+            const st = res.status;
+            if (st.kind === "code" && st.code === 0 && sys.exists(zstPath)) { ran = true; }
+        } catch { /* zstd binary absent on host; fall back to gzip below */ }
+        const compressed = ran
+            ? sys.readFile(zstPath).mapErr(e => e.message())
+            : Compress.gzip(sys.readFile(rawPath).mapErr(e => e.message()));
+        return { blob: compressed, sha256: digest(compressed), uncompressedBytes };
+    } finally { tmp.dispose(); }
+}
+
+// ---- Ed25519 Package Signing & Verification -------------------------------
+
+/** Canonical bytes signed by Ed25519 for an immutable package version. */
+export function packageSignaturePayload(
+    name: string, version: string, blobSha256: string, manifestSha256: string
+): bytes {
+    return utf8(`vokpkg-sig-v1\n${name}\n${version}\n${blobSha256}\n${manifestSha256}\n`);
+}
+
+/** Signs a package version with a 32-byte Ed25519 seed, returning `ed25519:<pubHex64>:<sigHex128>`. */
+export function signPackage(
+    seed32: bytes, name: string, version: string, blobSha256: string, manifestSha256: string
+): string throws string {
+    if (seed32.length !== 32) { throw "Ed25519 signing seed must be 32 bytes"; }
+    const pub = Crypto.ed25519PublicKey(seed32);
+    const sig = Crypto.ed25519Sign(seed32, packageSignaturePayload(name, version, blobSha256, manifestSha256));
+    return `ed25519:${Text.hexEncode(pub)}:${Text.hexEncode(sig)}`;
+}
+
+/** Verifies an `ed25519:<pubHex64>:<sigHex128>` package signature against payload and optional trusted public keys. */
+export function verifyPackageSignature(
+    signature: string,
+    name: string,
+    version: string,
+    blobSha256: string,
+    manifestSha256: string,
+    trustedPubKeys: Vec<string> = []
+): bool throws string {
+    if (!signature.startsWith("ed25519:")) { throw "unsupported package signature scheme (expected ed25519:...)"; }
+    const parts = signature.split(":");
+    if (parts.length !== 3) { throw "malformed Ed25519 package signature"; }
+    const pubHex = parts[1].toLowerCase();
+    const sigHex = parts[2].toLowerCase();
+    const pub = Text.hexDecode(pubHex);
+    const sig = Text.hexDecode(sigHex);
+    if (pub === undefined || pub!.length !== 32 || sig === undefined || sig!.length !== 64) {
+        throw "invalid Ed25519 key or signature length";
+    }
+    if (trustedPubKeys.length > 0) {
+        let trusted = false;
+        for (const key of trustedPubKeys) {
+            if (key.toLowerCase() === pubHex) { trusted = true; break; }
+        }
+        if (!trusted) { throw `package signer ${pubHex} is not in trusted keys`; }
+    }
+    const payload = packageSignaturePayload(name, version, blobSha256, manifestSha256);
+    if (!Crypto.ed25519Verify(pub!, payload, sig!)) {
+        throw `Ed25519 signature verification failed for ${name}@${version}`;
+    }
+    return true;
+}
+
+/** Returns pinned official Ed25519 root keys plus any comma-separated keys in `VOK_TRUSTED_KEYS`. */
+export function trustedOfficialKeys(): Vec<string> {
+    let keys: Vec<string> = [];
+    for (const k of OFFICIAL_PUBLIC_KEYS) { keys.push(k.toLowerCase()); }
+    const extra = (sys.environment("VOK_TRUSTED_KEYS") ?? "").trim();
+    if (extra !== "") {
+        for (const item of extra.split(",")) {
+            const clean = item.trim().toLowerCase();
+            if (clean.byteLength === 64 && !keys.includes(clean)) { keys.push(clean); }
+        }
+    }
+    return keys;
+}
+
+/** Enforces pinned official Ed25519 key verification for `@vok/*` packages and verifies Ed25519 signatures
+ * whenever present on third-party packages. Refuses unsigned or untrusted `@vok/*` artifacts. */
+export function verifyOfficialPackageSignature(
+    signature: string,
+    name: string,
+    version: string,
+    blobSha256: string,
+    manifestSha256: string
+): bool throws string {
+    const isOfficial = name.startsWith("@vok/");
+    if (isOfficial) {
+        if (signature === "") {
+            throw `refused unsigned official package ${name}@${version}: official @vok/* packages require a pinned Ed25519 signature`;
+        }
+        return verifyPackageSignature(signature, name, version, blobSha256, manifestSha256, trustedOfficialKeys());
+    }
+    if (signature !== "") {
+        return verifyPackageSignature(signature, name, version, blobSha256, manifestSha256);
+    }
+    return true;
+}
+
+// ---- Append-only hash-chained transparency log (`GET /packages/sum.log`) ---
+
+export type SumLogEntry = {
+    seq: i64;
+    prevHash: string;
+    name: string;
+    version: string;
+    target: string;
+    blob: string;
+    manifestSha256: string;
+    signature: string;
+    entryHash: string;
+};
+
+/** Signed head of `sum.log` (`GET /packages/sum.log.head.json`): authenticates the latest sequence number, tip hash,
+ * genesis hash, log epoch, and optional restart statement against pinned release keys. */
+export type SumLogHead = {
+    seq: i64;
+    entryHash: string;
+    genesis: string;
+    epoch: i64;
+    restartOf: string;
+    signature: string;
+};
+
+/** Signs a transparency log head (`sum.log.head.json`) with the 32-byte Ed25519 release seed. */
+export function signSumLogHead(
+    seed: bytes, seq: i64, entryHash: string, genesis: string, epoch: i64 = 1, restartOf: string = ""
+): string {
+    const pubHex = Text.hexEncode(Crypto.ed25519PublicKey(seed));
+    const payload = stringify(Json.object(
+        ["seq", "entry_hash", "genesis", "epoch", "restart_of"],
+        [ofInteger(seq), Json.string(entryHash), Json.string(genesis), ofInteger(epoch), Json.string(restartOf)]
+    ));
+    const sigHex = Text.hexEncode(Crypto.ed25519Sign(seed, utf8(payload)));
+    return stringify(Json.object(
+        ["seq", "entry_hash", "genesis", "epoch", "restart_of", "signature"],
+        [
+            ofInteger(seq), Json.string(entryHash), Json.string(genesis), ofInteger(epoch),
+            Json.string(restartOf), Json.string(`ed25519:${pubHex}:${sigHex}`)
+        ]
+    ));
+}
+
+/** Verifies a signed `sum.log.head.json` against `trustedKeys` (defaults to pinned release keys) and checks that it
+ * matches the verified `entries` of `sum.log`. */
+export function verifySumLogHead(
+    headText: string, entries: Vec<SumLogEntry>, trustedKeys: Vec<string> = []
+): SumLogHead throws string {
+    if (entries.length === 0) { throw "sum.log head cannot authenticate an empty log"; }
+    const doc = parseUnique(headText).mapErr(e => `invalid sum.log head JSON: ${e.message}`);
+    const seq = doc.field("seq").integerOr(0);
+    const entryHash = doc.field("entry_hash").text();
+    const genesis = doc.field("genesis").text();
+    const epoch = doc.field("epoch").integerOr(1);
+    const restartOf = doc.field("restart_of").text();
+    const sig = doc.field("signature").text();
+    if (!sig.startsWith("ed25519:")) { throw "sum.log head is missing a valid ed25519 signature"; }
+    const parts = sig.split(":");
+    if (parts.length !== 3) { throw "malformed sum.log head signature"; }
+    const pubHex = parts[1].toLowerCase();
+    const sigHex = parts[2].toLowerCase();
+    const pub = Text.hexDecode(pubHex);
+    const sigBytes = Text.hexDecode(sigHex);
+    if (pub === undefined || pub!.length !== 32 || sigBytes === undefined || sigBytes!.length !== 64) {
+        throw "invalid Ed25519 key or signature length in sum.log head";
+    }
+    const keys = trustedKeys.length > 0 ? trustedKeys : trustedOfficialKeys();
+    let ok = false;
+    for (const k of keys) { if (k.toLowerCase() === pubHex) { ok = true; break; } }
+    if (!ok) { throw `sum.log head signer ${pubHex} is not in pinned release keys`; }
+    const payload = stringify(Json.object(
+        ["seq", "entry_hash", "genesis", "epoch", "restart_of"],
+        [ofInteger(seq), Json.string(entryHash), Json.string(genesis), ofInteger(epoch), Json.string(restartOf)]
+    ));
+    if (!Crypto.ed25519Verify(pub!, utf8(payload), sigBytes!)) {
+        throw "Ed25519 sum.log head signature verification failed";
+    }
+    if (epoch < 1) { throw `invalid sum.log head epoch: ${epoch}`; }
+    if (seq !== entries.length) {
+        throw `sum.log head seq mismatch: head says ${seq}, log has ${entries.length} entries`;
+    }
+    if (entries[0].entryHash !== genesis) {
+        throw "sum.log head genesis does not match entry 1 of sum.log";
+    }
+    if (entries[entries.length - 1].entryHash !== entryHash) {
+        throw `sum.log head entry_hash does not match tip at seq ${seq}`;
+    }
+    return { seq, entryHash, genesis, epoch, restartOf, signature: sig };
+}
+
+/** Returns true when `value` is a non-empty single token free of whitespace and ASCII control characters,
+ * safe to serialize as a space-delimited transparency log field. */
+export function isValidSumLogToken(value: string): bool {
+    if (value === "") { return false; }
+    const raw = utf8(value);
+    for (const i of range(0, raw.length)) {
+        const b = raw[i];
+        if (b <= 32u || b === 127u) { return false; }
+    }
+    return true;
+}
+
+/** Computes the canonical hash-chained transparency log line for a published package artifact. */
+export function formatSumLogLine(
+    seq: i64,
+    prevHash: string,
+    name: string,
+    version: string,
+    target: string,
+    blob: string,
+    manifestSha256: string,
+    signature: string
+): { line: string; entryHash: string; } {
+    const tgt = target === "" ? "any" : target;
+    const sig = signature === "" ? "-" : signature;
+    const body = `${seq} ${prevHash} ${name} ${version} ${tgt} ${blob} ${manifestSha256} ${sig}`;
+    const entryHash = digest(utf8(body));
+    return { line: `${body} ${entryHash}\n`, entryHash };
+}
+
+/** Verifies an entire append-only transparency log (`sum.log`), proving strict sequential numbering
+ * and unbroken SHA-256 hash chaining from genesis. */
+export function verifySumLog(text: string): Vec<SumLogEntry> throws string {
+    let entries: Vec<SumLogEntry> = [];
+    let expectedPrev = SUM_LOG_GENESIS;
+    let expectedSeq: i64 = 1;
+    for (const rawLine of text.split("\n")) {
+        const line = rawLine.trim();
+        if (line === "") { continue; }
+        const parts = line.split(" ");
+        if (parts.length !== 9) { throw `malformed sum.log line at seq ${expectedSeq}`; }
+        const seq = Text.parseI64(parts[0]).valueOr(-1);
+        if (seq !== expectedSeq) { throw `sum.log sequence mismatch: expected ${expectedSeq}, got ${parts[0]}`; }
+        const prevHash = parts[1];
+        if (prevHash !== expectedPrev) { throw `sum.log hash chain broken at seq ${seq}`; }
+        const name = parts[2];
+        const version = parts[3];
+        const target = parts[4];
+        const blob = parts[5];
+        const manifestSha256 = parts[6];
+        const signature = parts[7] === "-" ? "" : parts[7];
+        const entryHash = parts[8];
+        const expected = formatSumLogLine(seq, prevHash, name, version, target, blob, manifestSha256, signature);
+        if (expected.entryHash !== entryHash) { throw `sum.log entry digest mismatch at seq ${seq}`; }
+        entries.push({ seq, prevHash, name, version, target, blob, manifestSha256, signature, entryHash });
+        expectedPrev = entryHash;
+        expectedSeq += 1;
+    }
+    return entries;
+}
+
+/** Verifies that `(name, version, blobSha256)` is recorded in a verified transparency log (`sum.log`). */
+export function verifySumLogInclusion(
+    entries: Vec<SumLogEntry>, name: string, version: string, blobSha256: string
+): bool throws string {
+    for (const e of entries) {
+        if (e.name === name && e.version === version && e.blob === blobSha256) { return true; }
+    }
+    throw `${name}@${version} (${blobSha256.byteSlice(0, 12)}) is absent from verified registry transparency log (sum.log)`;
+}
+
+/** Verifies a signed official release profile (`profiles/{channel}.json`) against pinned `trustedOfficialKeys()`. */
+export function verifyProfileSignature(profileText: string): Json throws string {
+    const doc = parseUnique(profileText).mapErr(e => `invalid profile JSON: ${e.message}`);
+    const sig = doc.field("signature").text();
+    if (!sig.startsWith("ed25519:")) { throw "profile is missing a valid ed25519 signature"; }
+    const parts = sig.split(":");
+    if (parts.length !== 3) { throw "malformed profile signature"; }
+    const pubHex = parts[1].toLowerCase();
+    const sigHex = parts[2].toLowerCase();
+    const pub = Text.hexDecode(pubHex);
+    const sigBytes = Text.hexDecode(sigHex);
+    if (pub === undefined || pub!.length !== 32 || sigBytes === undefined || sigBytes!.length !== 64) {
+        throw "invalid Ed25519 key or signature length in profile";
+    }
+    const trusted = trustedOfficialKeys();
+    let ok = false;
+    for (const k of trusted) { if (k.toLowerCase() === pubHex) { ok = true; break; } }
+    if (!ok) { throw `profile signer ${pubHex} is not in pinned official keys`; }
+    const payload = stringify(Json.object(
+        ["channel", "release", "version", "target", "components"],
+        [doc.field("channel"), doc.field("release"), doc.field("version"), doc.field("target"), doc.field("components")]
+    ));
+    if (!Crypto.ed25519Verify(pub!, utf8(payload), sigBytes!)) {
+        throw "Ed25519 profile signature verification failed";
+    }
+    return doc;
+}
+
+/** Fetches and cryptographically verifies the entire hash chain of `GET /packages/sum.log` (or local dir `sum.log`). */
+function registryHttpError(prefix: string, status: i64, rawBody: bytes): string {
+    if (status === 401) {
+        return `${prefix}: registry returned HTTP 401. For VokCloud, run giz auth login. For CI or another registry, check VOK_REGISTRY_TOKEN.`;
+    }
+    if (status === 403) { return `${prefix}: registry returned HTTP 403. Check package ownership and your organization role.`; }
+    const raw = string(rawBody).trim();
+    if (raw !== "") {
+        try {
+            const doc = parseUnique(raw);
+            const msg = doc.field("error").field("message").text();
+            if (msg !== "") { return `${prefix}: registry returned HTTP ${status} (${msg})`; }
+        } catch {
+            const snippet = raw.byteLength > 160 ? `${raw.byteSlice(0, 160)}...` : raw;
+            return `${prefix}: registry returned HTTP ${status} (${snippet})`;
+        }
+    }
+    return `${prefix}: registry returned HTTP ${status}`;
+}
+
+/** Verifies append-only consistency of `entries` against the local checkpoint persisted under `cacheDir`
+ * for `registry`, and advances the checkpoint when `entries` extends it. Detects a rollback or a rewrite of the log the
+ * checkpoint is of. A log restart (a different genesis) requires a valid signed `head` whose epoch advances and whose
+ * `restart_of` names the previous checkpoint's genesis or tip hash. */
+export function verifySumLogCheckpoint(
+    registry: string, entries: Vec<SumLogEntry>, cacheDir: string, head: Option<SumLogHead> = undefined
+): void throws string {
+    if (cacheDir === "") { return; }
+    const key = digest(utf8(registry)).byteSlice(0, 16);
+    const cpPath = `${cacheDir}/sumlog-checkpoint-${key}.json`;
+    let prevSeq: i64 = 0;
+    let prevHash = "";
+    let prevGenesis = "";
+    let prevEpoch: i64 = 1;
+    const genesis = entries.length > 0 ? entries[0].entryHash : "";
+    const curEpoch: i64 = head !== undefined ? head!.epoch : 1;
+    if (sys.exists(cpPath)) {
+        const raw = sys.readText(cpPath).valueOr("");
+        if (raw !== "") {
+            const doc = parseUnique(raw).mapErr(e => `corrupt sum.log checkpoint: ${e.message}`);
+            prevSeq = doc.field("seq").integerOr(0);
+            prevHash = doc.field("entry_hash").text();
+            prevGenesis = doc.field("genesis").text();
+            prevEpoch = doc.field("epoch").integerOr(1);
+        }
+    }
+    let restarted = false;
+    // Legacy pre-0.2.1 checkpoints recorded only (seq, entry_hash) without a genesis hash.
+    // Once a registry serves a verified Ed25519-signed head, adopt its genesis instead of refusing the legacy sequence.
+    if (prevSeq > 0 && prevGenesis === "" && head !== undefined) {
+        restarted = true;
+    } else if (prevSeq > 0 && prevGenesis !== "" && prevGenesis !== genesis) {
+        if (
+            head === undefined
+            || head!.epoch <= prevEpoch
+            || (head!.restartOf !== prevGenesis && head!.restartOf !== prevHash)
+        ) {
+            throw "registry transparency log (sum.log) restart refused without a signed restart statement";
+        }
+        restarted = true;
+    }
+    if (!restarted && prevSeq > 0) {
+        if (head !== undefined && head!.epoch < prevEpoch) {
+            throw `registry transparency log (sum.log) rollback detected: head epoch ${head!.epoch} is older than checkpoint epoch ${prevEpoch}`;
+        }
+        if (entries.length < prevSeq || (head !== undefined && head!.seq < prevSeq)) {
+            throw `registry transparency log (sum.log) rollback detected: expected at least seq ${prevSeq}, got ${entries.length}`;
+        }
+        if (entries[prevSeq - 1].entryHash !== prevHash) {
+            throw `registry transparency log (sum.log) history rewrite detected at seq ${prevSeq}`;
+        }
+    }
+    if (entries.length > 0 && (restarted || entries.length > prevSeq || curEpoch > prevEpoch)) {
+        const tip = entries[entries.length - 1];
+        try {
+            sys.makeDirectories(cacheDir);
+            const payload = stringify(Json.object(
+                ["seq", "entry_hash", "genesis", "epoch"],
+                [ofInteger(tip.seq), Json.string(tip.entryHash), Json.string(genesis), ofInteger(curEpoch)]
+            ));
+            sys.replaceFile(cpPath, utf8(payload));
+        } catch { /* best-effort checkpoint write */ }
+    }
+}
+
+export function fetchSumLog(
+    registry: string, token: string, cacheDir: string = "", trustedKeys: Vec<string> = []
+): Vec<SumLogEntry> throws string {
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        const path = `${registry}/sum.log`;
+        if (!sys.exists(path)) { return []; }
+        const entries = verifySumLog(sys.readText(path).mapErr(e => e.message()));
+        let head: Option<SumLogHead> = undefined;
+        const headPath = `${registry}/sum.log.head.json`;
+        if (sys.exists(headPath) && entries.length > 0) {
+            head = verifySumLogHead(sys.readText(headPath).mapErr(e => e.message()), entries, trustedKeys);
+        }
+        verifySumLogCheckpoint(registry, entries, cacheDir, head);
+        return entries;
+    }
+    const origin = registryOriginOf(registry);
+    const isOfficial = origin === registryOriginOf(DEFAULT_REGISTRY);
+    const url = HTTP.url(`${origin}${SUM_LOG_PATH}`);
+    if (url === undefined) { throw "invalid registry sum.log URL"; }
+    let headers = authHeaders(url!, token);
+    let resp = TLS.openUrl(url!, { method: "GET", path: url!.target, headers, body: b"" })
+        .mapErr(e => `cannot fetch sum.log: ${e.message}`);
+    const status = resp.status;
+    const rawBody = readIncoming(resp, 16777216);
+    if (status === 404) {
+        if (isOfficial) { throw "official registry transparency log (sum.log) is missing (HTTP 404)"; }
+        return [];
+    }
+    if (status !== HTTP.STATUS_OK) { throw registryHttpError("sum.log", status, rawBody); }
+    const entries = verifySumLog(string(rawBody));
+    if (isOfficial && entries.length === 0) {
+        throw "official registry transparency log (sum.log) is empty";
+    }
+    let head: Option<SumLogHead> = undefined;
+    if (entries.length > 0) {
+        const headUrl = HTTP.url(`${origin}${SUM_LOG_HEAD_PATH}`);
+        if (headUrl === undefined) { throw "invalid registry sum.log.head.json URL"; }
+        const headHeaders = authHeaders(headUrl!, token);
+        let headResp = TLS.openUrl(headUrl!, { method: "GET", path: headUrl!.target, headers: headHeaders, body: b"" })
+            .mapErr(e => `cannot fetch sum.log.head.json: ${e.message}`);
+        const headStatus = headResp.status;
+        const headBody = readIncoming(headResp, 65536);
+        if (headStatus === HTTP.STATUS_OK) {
+            head = verifySumLogHead(string(headBody), entries, trustedKeys);
+        } else if (isOfficial || trustedKeys.length > 0) {
+            throw `official registry transparency log signed head (sum.log.head.json) is missing (HTTP ${headStatus})`;
+        }
+    }
+    verifySumLogCheckpoint(origin, entries, cacheDir, head);
+    return entries;
+}
+
+export type SearchHit = { name: string; latest: string; description: string; };
+
+/** Searches packages via `GET /packages/search?q=...` (or scans local directory registry). */
+export function searchRegistry(registry: string, query: string, token: string): Vec<SearchHit> throws string {
+    const q = query.trim().toLowerCase();
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        let out: Vec<SearchHit> = [];
+        const idxRoot = `${registry}/index`;
+        if (!sys.exists(idxRoot)) { return out; }
+        using root = sys.directory(idxRoot).mapErr(e => e.message());
+        for (const scope of root.list("").valueOr([])) {
+            using sdir = sys.directory(`${idxRoot}/${scope}`).mapErr(e => e.message());
+            for (const file of sdir.list("").valueOr([])) {
+                if (!file.endsWith(".json")) { continue; }
+                try {
+                    const idx = decodeSparseIndex(sys.readText(`${idxRoot}/${scope}/${file}`).valueOr(""));
+                    if (q !== "" && !idx.name.toLowerCase().includes(q) && !idx.description.toLowerCase().includes(q)) { continue; }
+                    let latest = "";
+                    for (const v of idx.versions) { if (!v.yanked) { latest = v.version; } }
+                    out.push({ name: idx.name, latest, description: idx.description });
+                } catch { /* skip unreadable index entry */ }
+            }
+        }
+        return out.toSorted((a, b) => a.name < b.name);
+    }
+    const origin = registryOriginOf(registry);
+    const targetPath = q !== "" ? `${SEARCH_PATH}?q=${HTTP.encode(q)}` : SEARCH_PATH;
+    const url = HTTP.url(`${origin}${targetPath}`);
+    if (url === undefined) { throw "invalid registry search URL"; }
+    const headers = authHeaders(url!, token);
+    let resp = TLS.openUrl(url!, { method: "GET", path: url!.target, headers, body: b"" })
+        .mapErr(e => `cannot search registry: ${e.message}`);
+    const status = resp.status;
+    const rawBody = readIncoming(resp, 4194304);
+    if (status !== HTTP.STATUS_OK) { throw registryHttpError("search", status, rawBody); }
+    const doc = parseUnique(string(rawBody)).mapErr(e => `invalid search JSON: ${e.message}`);
+    let out: Vec<SearchHit> = [];
+    for (const item of doc.field("results").list()) {
+        out.push({ name: item.field("name").text(), latest: item.field("latest").text(), description: item.field("description").text() });
+    }
+    return out;
+}
+
+/** Yanks an immutable package version via `POST /packages/yank/{scope}/{name}/{version}` (or local dir registry). */
+export function yankVersion(registry: string, pkgName: string, version: string, org: string, token: string): bool throws string {
+    const scoped = parseScopedName(pkgName);
+    if (parseSemVer(version) === undefined) { throw `invalid SemVer version: ${version}`; }
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        const file = `${registry}/index/${scoped.scope}/${scoped.name}.json`;
+        if (!sys.exists(file)) { throw `${scoped.full}: package not found in local registry`; }
+        const idx = decodeSparseIndex(sys.readText(file).mapErr(e => e.message()));
+        let found = false;
+        let updated: Vec<IndexVersion> = [];
+        for (const v of idx.versions) {
+            if (v.version === version) { found = true; updated.push({ ...v, yanked: true }); }
+            else { updated.push(v); }
+        }
+        if (!found) { throw `${scoped.full}@${version} not found`; }
+        sys.replaceFile(file, utf8(`${encodeSparseIndex({ ...idx, versions: updated })}\n`)).mapErr(e => e.message());
+        return true;
+    }
+    const origin = registryOriginOf(registry);
+    const url = HTTP.url(`${origin}${YANK_PATH}/${HTTP.encode(scoped.scope)}/${HTTP.encode(scoped.name)}/${HTTP.encode(version)}`);
+    if (url === undefined) { throw "invalid registry yank URL"; }
+    let headers = authHeaders(url!, token);
+    if (org !== "") { headers.push({ name: "x-gizstack-org", value: org }); }
+    let resp = TLS.openUrl(url!, { method: "POST", path: url!.target, headers, body: b"" })
+        .mapErr(e => `cannot yank ${scoped.full}@${version}: ${e.message}`);
+    const status = resp.status;
+    const rawBody = readIncoming(resp, 65536);
+    if (status !== HTTP.STATUS_OK) { throw registryHttpError(`yank ${scoped.full}@${version}`, status, rawBody); }
+    return true;
+}
+
+/** The read access of package PKGNAME on REGISTRY: "public", or "restricted" to its organization's members; with OPEN
+ * set ("public" or "restricted"), it is changed first (`POST ACCESS_PATH/{scope}/{name}`, a manager of the owning
+ * organization). A package that the caller cannot read answers as not found. */
+export function packageAccess(registry: string, pkgName: string, open: string, token: string): string throws string {
+    const scoped = parseScopedName(pkgName);
+    if (open !== "" && open !== "public" && open !== "restricted") { throw `access must be public or restricted (got "${open}")`; }
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) { throw "package access needs a registry server"; }
+    const url = HTTP.url(`${registryOriginOf(registry)}${ACCESS_PATH}/${HTTP.encode(scoped.scope)}/${HTTP.encode(scoped.name)}`);
+    if (url === undefined) { throw "invalid registry access URL"; }
+    let headers = authHeaders(url!, token);
+    const body = open === "" ? b"" : utf8(stringify(Json.object(["access"], [Json.string(open)])));
+    if (open !== "") { headers.push({ name: "content-type", value: "application/json" }); }
+    let resp = TLS.openUrl(url!, { method: open === "" ? "GET" : "POST", path: url!.target, headers, body })
+        .mapErr(e => `cannot reach the registry for ${scoped.full}: ${e.message}`);
+    const status = resp.status;
+    const raw = readIncoming(resp, 65536);
+    if (status !== HTTP.STATUS_OK) { throw registryHttpError(`access ${scoped.full}`, status, raw); }
+    try { return parseUnique(string(raw)).field("access").text(); } catch { throw `access ${scoped.full}: the registry's answer has no access`; }
+}
+
+export function unpackArchive(blob: bytes, expectedSha256: string): Vec<ArchiveFile> throws string {
+    if (expectedSha256 !== "" && digest(blob) !== expectedSha256) {
+        throw `archive SHA-256 mismatch: expected ${expectedSha256}, got ${digest(blob)}`;
+    }
+    if (blob.length < 4) { throw "archive is truncated"; }
+    let tar = b"";
+    if (blob[0] === 40u && blob[1] === 181u && blob[2] === 47u && blob[3] === 253u) {
+        tar = Compress.unzstd(blob, MAX_UNPACKED_BYTES).mapErr(e => `zstd decode failed: ${e.message}`);
+    } else if (blob[0] === 31u && blob[1] === 139u) {
+        tar = Compress.gunzip(blob, MAX_UNPACKED_BYTES).mapErr(e => `gzip decode failed: ${e.message}`);
+    } else {
+        throw "unsupported archive compression (expected zstd or gzip)";
+    }
+    const members = Archive.untar(tar, MAX_UNPACKED_BYTES).mapErr(e => `tar decode failed: ${e.message}`);
+    if (members.length > MAX_MEMBERS) { throw "archive exceeds maximum member count"; }
+    let out: Vec<ArchiveFile> = [];
+    for (const m of members) {
+        if (!Path.portable(m.path)) { throw `archive contains unsafe path: ${m.path}`; }
+        out.push({ path: m.path, data: m.data, executable: (m.mode & 73) !== 0 });
+    }
+    return out;
+}
+
+export function storePut(storeRoot: string, blob: bytes, expectedSha256: string): string throws string {
+    const actual = digest(blob);
+    if (expectedSha256 !== "" && actual !== expectedSha256) {
+        throw `CAS digest mismatch: expected ${expectedSha256}, got ${actual}`;
+    }
+    const shaRoot = `${storeRoot}/sha256`;
+    sys.makeDirectories(shaRoot).mapErr(e => `cannot create CAS store: ${e.message()}`);
+    const dest = `${shaRoot}/${actual}`;
+    if (sys.exists(dest)) { return dest; }
+    if (blob.length < 4) { throw "archive is truncated"; }
+    const isZstd = blob[0] === 40u && blob[1] === 181u && blob[2] === 47u && blob[3] === 253u;
+    const isGzip = blob[0] === 31u && blob[1] === 139u;
+    if (!isZstd && !isGzip) { throw "unsupported archive compression (expected zstd or gzip)"; }
+    using dir = sys.directory(shaRoot).mapErr(e => `cannot open CAS store: ${e.message()}`);
+    if (isZstd) {
+        // Stream zstd -> tar -> disk directly so large archives (@vok/native: 276 MiB) use O(chunk) RAM instead of 3x unpacked size.
+        let zstd = new Compress.ZstdDecoder(MAX_UNPACKED_BYTES, Compress.ZSTD_WINDOW_LIMIT);
+        zstd.write(blob);
+        zstd.dispose();
+        let reader = Archive.newTarReader();
+        let memberCount: i64 = 0;
+        let totalBytes: i64 = 0;
+        let extractErr = "";
+        dir.publishTree(actual, stage => {
+            let openPath = "";
+            let openExec = false;
+            let openStream: Option<Stream> = undefined;
+            const closeOpen = (): void throws IoError => {
+                if (openStream !== undefined) {
+                    openStream!.dispose();
+                    openStream = undefined;
+                    if (openExec) { stage.setMode(openPath, 493); }
+                    openPath = "";
+                    openExec = false;
+                }
+            };
+            try {
+                while (true) {
+                    let progressed = false;
+                    if (openStream !== undefined) {
+                        const chunk = reader.body();
+                        if (chunk.length > 0) {
+                            if (openStream!.write(chunk) !== chunk.length) { throw osError(IO_FAILURE); }
+                            progressed = true;
+                        }
+                        if (reader.left() === 0) { closeOpen(); progressed = true; }
+                    }
+                    if (openStream === undefined) {
+                        let entry: Option<Archive.TarEntry> = undefined;
+                        try { entry = reader.next(); } catch (e) { extractErr = `tar decode failed: ${e.message}`; throw osError(IO_FAILURE); }
+                        if (entry !== undefined) {
+                            progressed = true;
+                            const m = entry!.member;
+                            memberCount += 1;
+                            if (memberCount > MAX_MEMBERS) { extractErr = "archive exceeds maximum member count"; throw osError(IO_FAILURE); }
+                            totalBytes += entry!.size;
+                            if (totalBytes + reader.records() > MAX_UNPACKED_BYTES) { extractErr = "archive exceeds maximum unpacked size"; throw osError(IO_FAILURE); }
+                            if (!Path.portable(m.path)) { extractErr = `archive contains unsafe path: ${m.path}`; throw osError(IO_FAILURE); }
+                            if (m.kind === "file") {
+                                const slash = m.path.byteLastIndexOf("/");
+                                if (slash >= 0) { stage.makeDirectoriesUnsynced(m.path.byteSlice(0, slash)); }
+                                const s = stage.open(m.path, WRITE + CREATE + TRUNCATE);
+                                openPath = m.path;
+                                openExec = (m.mode & 73) !== 0;
+                                openStream = s;
+                                if (entry!.size === 0) { closeOpen(); }
+                            }
+                            continue;
+                        }
+                    }
+                    if (progressed) { continue; }
+                    if (zstd.done()) { break; }
+                    let part = b"";
+                    try { part = zstd.read(); } catch (e) { extractErr = `zstd decode failed: ${e.message}`; throw osError(IO_FAILURE); }
+                    if (part.length === 0 && !zstd.done()) { extractErr = "zstd decode failed: truncated frame"; throw osError(IO_FAILURE); }
+                    if (part.length > 0) { reader.write(part); }
+                }
+                if (openStream !== undefined || reader.left() > 0) {
+                    extractErr = "tar member runs past the archive";
+                    throw osError(IO_FAILURE);
+                }
+                return true;
+            } finally {
+                if (openStream !== undefined) { openStream!.dispose(); }
+            }
+        }).mapErr(e => extractErr !== "" ? extractErr : `CAS store publish failed: ${e.message()}`);
+        return dest;
+    }
+    const files = unpackArchive(blob, actual);
+    dir.publishTree(actual, stage => {
+        for (const f of files) {
+            const slash = f.path.byteLastIndexOf("/");
+            if (slash >= 0) { stage.makeDirectoriesUnsynced(f.path.byteSlice(0, slash)); }
+            if (stage.writeFile(f.path, f.data) !== f.data.length) { throw osError(IO_FAILURE); }
+            if (f.executable) { stage.setMode(f.path, 493); }
+        }
+        return true;
+    }).mapErr(e => `CAS store publish failed: ${e.message()}`);
+    return dest;
+}
+
+function materializeWalk(casDir: string, targetDir: string, rel: string): void throws string {
+    const srcFolder = rel === "" ? casDir : `${casDir}/${rel}`;
+    const dstFolder = rel === "" ? targetDir : `${targetDir}/${rel}`;
+    using d = sys.directory(srcFolder).mapErr(e => `cannot open CAS folder: ${e.message()}`);
+    using dstDir = sys.directory(dstFolder).mapErr(e => `cannot open target folder: ${e.message()}`);
+    for (const entry of d.list("").mapErr(e => `cannot list CAS folder: ${e.message()}`)) {
+        const childRel = rel === "" ? entry : `${rel}/${entry}`;
+        const info = d.info(entry).mapErr(e => `cannot inspect CAS entry: ${e.message()}`);
+        if (info.kind === "directory") {
+            sys.makeDirectories(`${targetDir}/${childRel}`).mapErr(e => `cannot create folder: ${e.message()}`);
+            materializeWalk(casDir, targetDir, childRel);
+        } else if (info.kind === "file") {
+            materializeFile(d, dstDir, entry);
+        }
+    }
+}
+
+/** Replace an installed file atomically. Across volumes the copy keeps the source mode. */
+export function materializeFile(src: Dir, dst: Dir, name: string): void throws string {
+    const pending = dst.exists(name) ? `.giz-link-${Text.hexEncode(sys.randomBytes(8).mapErr(e => e.message()))}` : name;
+    try { sys.linkPath(`${src.path}/${name}`, `${dst.path}/${pending}`); }
+    catch {
+        src.copyFileTo(name, dst, name).mapErr(e => `cannot install ${name}: ${e.message()}`);
+        return;
+    }
+    if (pending === name) { return; }
+    try { dst.rename(pending, name).mapErr(e => `cannot install ${name}: ${e.message()}`); }
+    // Renaming two hard links to the same inode is a no-op on POSIX.
+    finally { if (dst.exists(pending)) { dst.remove(pending).maybe(); } }
+}
+
+export function materializeFromStore(casDir: string, targetDir: string): void throws string {
+    sys.makeDirectories(targetDir).mapErr(e => `cannot create target directory: ${e.message()}`);
+    materializeWalk(casDir, targetDir, "");
+}
+
+export function storeGc(storeRoot: string, pinnedDigests: Set<string>): i64 throws string {
+    const shaRoot = `${storeRoot}/sha256`;
+    if (!sys.exists(shaRoot)) { return 0; }
+    using dir = sys.directory(shaRoot).mapErr(e => `cannot open CAS store: ${e.message()}`);
+    let removed: i64 = 0;
+    for (const entry of dir.list("").mapErr(e => `cannot list CAS store: ${e.message()}`)) {
+        if (pinnedDigests.has(entry)) { continue; }
+        try { dir.removeTree(entry); removed += 1; } catch { /* skip entry in use */ }
+    }
+    return removed;
+}
+
+// ---- Unified HTTP Registry Client (`gizstack.com/packages`) ---------------
+
+function registryOriginOf(registryUrl: string): string {
+    const trimmed = registryUrl.withoutSuffix("/");
+    return trimmed.endsWith(REGISTRY_PATH) ? trimmed.byteSlice(0, trimmed.byteLength - REGISTRY_PATH.byteLength) : trimmed;
+}
+
+function readIncoming(incoming: mut HTTP.Incoming, limit: i64): bytes throws string {
+    let data = b"";
+    while (true) {
+        let piece: Option<bytes>;
+        try { piece = incoming.next(); } catch (err) { incoming.dispose(); throw err.message; }
+        if (piece === undefined) { break; }
+        if (piece!.length > limit - data.length) { incoming.dispose(); throw "registry response exceeds byte bound"; }
+        data += piece!;
+    }
+    incoming.dispose();
+    return data;
+}
+
+function authHeaders(url: HTTP.Url, token: string): Vec<HTTP.Header> throws string {
+    if (token !== "") {
+        if (!url.secure) { throw "authenticated registry transport requires HTTPS"; }
+        return [{ name: "authorization", value: `Bearer ${token}` }];
+    }
+    return accessHeaders(url);
+}
+
+function decodeContentEncoding(headers: Vec<HTTP.Header>, body: bytes, limit: i64): bytes throws string {
+    const enc = (HTTP.header(headers, "content-encoding") ?? "").toLowerCase().trim();
+    if (enc === "zstd") { return Compress.unzstd(body, limit).mapErr(e => `zstd response decode failed: ${e.message}`); }
+    if (enc === "gzip") { return Compress.gunzip(body, limit).mapErr(e => `gzip response decode failed: ${e.message}`); }
+    return body;
+}
+
+/** Fetches a package's Sparse Index in 1 RTT from `GET /packages/index/{scope}/{name}.json` (or local dir),
+ * using ETag / `If-None-Match` (`304 Not Modified`) caching and `Accept-Encoding: zstd, gzip` when `cacheDir` is set. */
+export function fetchSparseIndex(
+    registry: string, pkgName: string, token: string, cacheDir: string = ""
+): SparseIndex throws string {
+    const scoped = parseScopedName(pkgName);
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        const file = `${registry}/index/${scoped.scope}/${scoped.name}.json`;
+        const raw = sys.readText(file).mapErr(e => `${scoped.full}: unavailable in local registry (${e.message()})`);
+        return decodeSparseIndex(raw);
+    }
+    const origin = registryOriginOf(registry);
+    const url = HTTP.url(`${origin}${INDEX_PATH}/${HTTP.encode(scoped.scope)}/${HTTP.encode(scoped.name)}.json`);
+    if (url === undefined) { throw "invalid registry URL"; }
+    let headers = authHeaders(url!, token);
+    headers.push({ name: "accept-encoding", value: "zstd, gzip" });
+    const cachedFile = cacheDir !== "" ? `${cacheDir}/index/${scoped.scope}/${scoped.name}.json` : "";
+    const etagFile = cacheDir !== "" ? `${cacheDir}/index/${scoped.scope}/${scoped.name}.etag` : "";
+    if (etagFile !== "" && sys.exists(etagFile) && sys.exists(cachedFile)) {
+        const savedTag = sys.readText(etagFile).valueOr("").trim();
+        if (savedTag !== "") { headers.push({ name: "if-none-match", value: savedTag }); }
+    }
+    let resp = TLS.openUrl(url!, { method: "GET", path: url!.target, headers, body: b"" })
+        .mapErr(e => `cannot fetch index for ${scoped.full}: ${e.message}`);
+    const status = resp.status;
+    const respHeaders = resp.headers;
+    const rawBody = readIncoming(resp, 4194304);
+    if (status === 304 && cachedFile !== "" && sys.exists(cachedFile)) {
+        return decodeSparseIndex(sys.readText(cachedFile).mapErr(e => e.message()));
+    }
+    if (status !== HTTP.STATUS_OK) { throw registryHttpError(scoped.full, status, rawBody); }
+    const body = decodeContentEncoding(respHeaders, rawBody, 4194304);
+    const decodedText = string(body);
+    const parsed = decodeSparseIndex(decodedText);
+    if (cachedFile !== "") {
+        try {
+            sys.makeDirectories(Path.dirname(cachedFile));
+            sys.replaceFile(cachedFile, body);
+            const etag = HTTP.header(respHeaders, "etag") ?? "";
+            if (etag !== "") { sys.replaceFile(etagFile, utf8(etag)); }
+        } catch { /* index cache write failure is non-fatal */ }
+    }
+    return parsed;
+}
+
+/** Downloads an immutable CAS blob from `GET /packages/blobs/sha256/{sha}.tar.zst` (or local dir), resuming partial
+ * transfers via HTTP `Range` on transient drops, and verifies SHA-256. */
+export function fetchBlob(registry: string, sha256: string, token: string, cacheDir: string = ""): bytes throws string {
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        const data = sys.readFile(`${registry}/blobs/sha256/${sha256}.tar.zst`)
+            .mapErr(e => `blob ${sha256}: ${e.message()}`);
+        if (digest(data) !== sha256) { throw `local CAS blob ${sha256} failed integrity check`; }
+        return data;
+    }
+    const origin = registryOriginOf(registry);
+    const url = HTTP.url(`${origin}${BLOB_PATH}/${sha256}.tar.zst`);
+    if (url === undefined) { throw "invalid registry blob URL"; }
+    // Only one writer owns a resumable file. Contending readers and read-only caches use memory.
+    if (cacheDir !== "") {
+        const path = `${cacheDir}/partials/${sha256}.part`;
+        let file: Option<Stream> = undefined;
+        try {
+            sys.makeDirectories(Path.dirname(path));
+            file = sys.open(path, READ | WRITE | CREATE);
+        } catch { /* A read-only cache can still download in memory. */ }
+        if (file !== undefined) {
+            using part = file!;
+            if (part.lock().valueOr(false)) {
+                const body = receiveBlob(url!, sha256, token, part);
+                try { sys.unlink(path); } catch {}
+                return body;
+            }
+        }
+    }
+    return receiveBlob(url!, sha256, token, undefined);
+}
+
+/** Keep the same handle from Range selection through verification, even if the cache entry disappears. */
+function receiveBlob(url: HTTP.Url, sha256: string, token: string, part: Option<Stream>): bytes throws string {
+    let memBuf = b"";
+    let lastErr = "";
+    const maxAttempts: i64 = 5;
+    for (const attempt of range(0, maxAttempts)) {
+        if (attempt > 0) { void Task.sleep(250 << Math.minI64(attempt - 1, 3)); }
+        const have = part === undefined ? memBuf.length : part!.info().mapErr(e => e.message()).size;
+        if (have > MAX_ARCHIVE_BYTES) { part!.truncate(0).mapErr(e => e.message()); continue; }
+        let headers = authHeaders(url, token);
+        // Blobs are pre-compressed `.tar.zst`; requesting identity avoids proxy re-compression and enables HTTP Range.
+        headers.push({ name: "accept-encoding", value: "identity" });
+        if (have > 0) { headers.push({ name: "range", value: `bytes=${have}-` }); }
+        let respOpt: Option<HTTP.Incoming> = undefined;
+        try {
+            respOpt = TLS.openUrl(url, { method: "GET", path: url.target, headers, body: b"" });
+        } catch (err) {
+            lastErr = `cannot download blob ${sha256}: ${err.message}`;
+            continue;
+        }
+        let resp = respOpt!;
+        const status = resp.status;
+        const respHeaders = resp.headers;
+        if (status === 416) {
+            resp.dispose();
+            const kept = part === undefined ? memBuf : part!.readAt(0, have).mapErr(e => e.message());
+            if (digest(kept) === sha256) { return kept; }
+            if (part !== undefined) { part!.truncate(0).mapErr(e => e.message()); }
+            memBuf = b"";
+            lastErr = `blob ${sha256}: range reset (HTTP 416)`;
+            continue;
+        }
+        if (status !== HTTP.STATUS_OK && status !== HTTP.STATUS_PARTIAL_CONTENT) {
+            const errBody = readIncoming(resp, 4096);
+            if (status >= 500 && status < 600) {
+                lastErr = registryHttpError(`blob ${sha256}`, status, errBody);
+                continue;
+            }
+            throw registryHttpError(`blob ${sha256}`, status, errBody);
+        }
+        const resuming = status === HTTP.STATUS_PARTIAL_CONTENT && have > 0;
+        let total = resuming ? have : 0;
+        if (!resuming) { memBuf = b""; }
+        try {
+            if (part !== undefined) {
+                if (!resuming) { part!.truncate(0).mapErr(e => e.message()); }
+                part!.seek(total).mapErr(e => e.message());
+            }
+            while (true) {
+                let piece: Option<bytes> = undefined;
+                try { piece = resp.next(); } catch (error) { throw error.message; }
+                if (piece === undefined) { break; }
+                if (piece!.length > MAX_ARCHIVE_BYTES - total) {
+                    if (part !== undefined) { part!.truncate(0).mapErr(e => e.message()); }
+                    throw `blob ${sha256}: response exceeds byte bound`;
+                }
+                if (part !== undefined) { part!.write(piece!).mapErr(e => e.message()); }
+                else { memBuf += piece!; }
+                total += piece!.length;
+            }
+        } catch (err) {
+            if (err.includes("exceeds byte bound")) { throw err; }
+            lastErr = `blob ${sha256} transfer interrupted at ${total} bytes: ${err}`;
+            continue;
+        } finally { resp.dispose(); }
+        let raw = memBuf;
+        if (part !== undefined) {
+            part!.seek(0).mapErr(e => e.message());
+            raw = part!.readExact(total).mapErr(e => e.message());
+        }
+        const body = decodeContentEncoding(respHeaders, raw, MAX_ARCHIVE_BYTES);
+        if (digest(body) === sha256) { return body; }
+        if (part !== undefined) { part!.truncate(0).mapErr(e => e.message()); }
+        memBuf = b"";
+        lastErr = `downloaded blob ${sha256} failed SHA-256 verification`;
+    }
+    throw lastErr !== "" ? lastErr : `cannot download blob ${sha256}`;
+}
+
+/** Publishes a `.vokpkg` archive to `POST /packages/publish` (or local filesystem registry), signing with Ed25519 when `signingSeed` is 32 bytes. */
+export function publishArchive(
+    registry: string, blob: bytes, org: string, visibility: string, token: string, signingSeed: bytes = b""
+): { name: string; version: string; sha256: string; signature: string; } throws string {
+    const blobSha = digest(blob);
+    const files = unpackArchive(blob, blobSha);
+    let manifestBytes = b"";
+    let audits: Vec<{ path: string; data: bytes; }> = [];
+    for (const f of files) {
+        if (f.path === "vok.json") { manifestBytes = f.data; }
+        audits.push({ path: f.path, data: f.data });
+    }
+    if (manifestBytes.length === 0) { throw "archive is missing root vok.json"; }
+    const manifest = parseVokManifest(manifestBytes);
+    auditCapabilities(manifest, audits);
+    const manifestSha = digest(manifestBytes);
+    const sig = signingSeed.length === 32
+        ? signPackage(signingSeed, manifest.name, manifest.version, blobSha, manifestSha)
+        : "";
+    if (!registry.startsWith("http://") && !registry.startsWith("https://")) {
+        const scoped = parseScopedName(manifest.name);
+        sys.makeDirectories(`${registry}/blobs/sha256`).mapErr(e => e.message());
+        sys.makeDirectories(`${registry}/index/${scoped.scope}`).mapErr(e => e.message());
+        sys.replaceFile(`${registry}/blobs/sha256/${blobSha}.tar.zst`, blob).mapErr(e => e.message());
+        const idxPath = `${registry}/index/${scoped.scope}/${scoped.name}.json`;
+        let current: SparseIndex = { name: manifest.name, description: manifest.description, versions: [] };
+        if (sys.exists(idxPath)) { current = decodeSparseIndex(sys.readText(idxPath).valueOr("")); }
+        for (const existing of current.versions) {
+            if (existing.version === manifest.version) { throw `${manifest.name}@${manifest.version} already exists`; }
+        }
+        let uncomp: i64 = 0;
+        for (const f of files) { uncomp += f.data.length; }
+        current.versions.push({
+            version: manifest.version, yanked: false, kind: manifest.kind, singleton: manifest.singleton,
+            abi: manifest.abi, manifestSha256: manifestSha, blob: blobSha,
+            compressedBytes: blob.length, uncompressedBytes: uncomp, signature: sig,
+            permissions: manifest.permissions, dependencies: manifest.dependencies, artifacts: manifest.artifacts
+        });
+        sys.replaceFile(idxPath, utf8(`${encodeSparseIndex(current)}\n`)).mapErr(e => e.message());
+        return { name: manifest.name, version: manifest.version, sha256: blobSha, signature: sig };
+    }
+    const origin = registryOriginOf(registry);
+    const url = HTTP.url(`${origin}${PUBLISH_PATH}`);
+    if (url === undefined || !url!.secure) { throw "remote package publication requires HTTPS"; }
+    let headers = authHeaders(url!, token);
+    headers.push({ name: "content-type", value: PACKAGE_MEDIA_TYPE });
+    headers.push({ name: "x-gizstack-org", value: org });
+    headers.push({ name: "x-gizstack-visibility", value: visibility });
+    if (sig !== "") { headers.push({ name: "x-gizstack-signature", value: sig }); }
+    let resp = TLS.openUrl(url!, { method: "POST", path: url!.target, headers, body: blob })
+        .mapErr(e => `cannot reach package registry: ${e.message}`);
+    const status = resp.status;
+    const reply = readIncoming(resp, 65536);
+    if (status !== 201) { throw registryHttpError(`publish ${manifest.name}`, status, reply); }
+    return { name: manifest.name, version: manifest.version, sha256: blobSha, signature: sig };
+}
+
+// ---- Compiler Package Input Helpers (for `sdk/package.json` & compiler) ---
+
+export type PackageFile = { path: string; sha256: string; data: bytes; };
+export type PackageClosure = { manifest: Json; files: Vec<PackageFile>; size: i64; };
+
+export function packageRead(dir: Dir, path: string, limit: i64): bytes throws string {
+    admitPath(path);
+    return dir.readBounded(path, limit).mapErr(e => e.message());
+}
+
+function collectCompilerFiles(
+    read: (path: string, limit: i64) => bytes throws string,
+    prefix: string,
+    raw: bytes,
+    depth: i64,
+    out: mut Vec<PackageFile>,
+    total: mut i64
+): Json throws string {
+    if (depth > 8) { throw "package dependencies nest too deep"; }
+    const manifest = parseUnique(string(raw)).mapErr(e => `package.json: ${e.message}`);
+    const cfg = manifest.field("vok");
+    out.push({ path: `${prefix}package.json`, sha256: digest(raw), data: raw });
+    total += raw.length;
+    const entry = cfg.get("entry");
+    if (entry !== undefined && entry!.isObject()) {
+        const p = admitPath(entry!.field("path").text());
+        const d = read(`${prefix}${p}`, MAX_PACKAGE_FILE_BYTES);
+        out.push({ path: `${prefix}${p}`, sha256: digest(d), data: d });
+        total += d.length;
+    }
+    const mods = cfg.get("modules");
+    if (mods !== undefined && mods!.isObject()) {
+        for (const k of mods!.keys()) {
+            const p = admitPath(mods!.field(k).field("path").text());
+            const d = read(`${prefix}${p}`, MAX_PACKAGE_FILE_BYTES);
+            out.push({ path: `${prefix}${p}`, sha256: digest(d), data: d });
+            total += d.length;
+        }
+    }
+    const deps = cfg.get("dependencies");
+    if (deps !== undefined && deps!.isObject()) {
+        for (const k of deps!.keys()) {
+            const p = admitPath(deps!.field(k).field("path").text());
+            const childPrefix = `${prefix}${p}/`;
+            const childRaw = read(`${childPrefix}package.json`, MAX_MANIFEST_BYTES);
+            collectCompilerFiles(read, childPrefix, childRaw, depth + 1, out, total);
+        }
+    }
+    return manifest;
+}
+
+export function packageClosure(
+    read: (path: string, limit: i64) => bytes throws string,
+    _publishing: bool = false,
+    _requireRootPins: bool = false
+): PackageClosure throws string {
+    const raw = read("package.json", MAX_MANIFEST_BYTES);
+    let files: Vec<PackageFile> = [];
+    let total: i64 = 0;
+    const manifest = collectCompilerFiles(read, "", raw, 0, files, total);
+    return { manifest, files, size: total };
+}
+
+/** PARSED, a dependency's manifest that a source snapshot carries, with each pin that holds for the declared bytes (WAS)
+ * moved to the snapshot's bytes (NOW). An unpinned or stale file keeps its declared pin, so the compiler refuses it
+ * (E_PACKAGE, E_PACKAGE_INTEGRITY): a snapshot never pins what the package's author did not. */
+export function pinManifest(
+    was: (path: string, limit: i64) => bytes throws string,
+    now: (path: string, limit: i64) => bytes throws string,
+    parsed: Json
+): Json throws string {
+    if (parsed.get("vok") === undefined) { return parsed; }
+    let pins = parsed.field("vok");
+    if (!pins.isObject()) { return parsed; }
+    const moved = (spec: Json, file: string): Json throws string => {
+        const declared = spec.field("sha256").text();
+        if (declared === "" || declared !== digest(was(file, MAX_PACKAGE_FILE_BYTES))) { return spec; }
+        return spec.with("sha256", Json.string(digest(now(file, MAX_PACKAGE_FILE_BYTES))));
+    };
+    const entry = pins.get("entry");
+    if (entry !== undefined && entry!.isObject()) {
+        pins = pins.with("entry", moved(entry!, admitPath(entry!.field("path").text())));
+    }
+    for (const field of ["modules", "dependencies"]) {
+        const list = pins.get(field);
+        if (list !== undefined && list!.isObject()) {
+            let updated = list!;
+            for (const name of updated.keys()) {
+                const spec = updated.field(name);
+                const p = admitPath(spec.field("path").text());
+                updated = updated.with(name, moved(spec, field === "dependencies" ? `${p}/package.json` : p));
+            }
+            pins = pins.with(field, updated);
+        }
+    }
+    return parsed.with("vok", pins);
+}

@@ -1,0 +1,564 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// model/gate.vok: who may read and write which rows of a Shape. It is the one place that applies the Policy (grants on records and
+// the ancestry of records, model/policy.vok) to a Shape's rows, so a page, an API, an agent's tool and a background job that act
+// through a Db with a Scope (model/data.vok) are all judged the same way, by the same function.
+//
+// A stored Shape is a record of the Policy named SPACE/table/NAME, and each of its rows is SPACE/NAME/KEY below it (or below the
+// row that its @Within field names). A grant on the table reaches every row; a grant on one row reaches that row and its children.
+// A read adds a condition to the query, so a row the actor may not read is never selected; a field the actor may not read is
+// selected as NULL. A write is checked before it runs, and a row is placed in the Policy in the transaction that inserts it.
+import * as Security from "vok/security";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {hexEncode, asciiDigit, asciiAlpha} from "vok/text";
+import * as Model from "./model.vok";
+import * as Policy from "./policy.vok";
+import * as Typed from "./typed.vok";
+import {Value} from "./value.vok";
+import {Source} from "./source.vok";
+import * as Tree from "./sql/tree.vok";
+import {expr, exprOf, lit, columnRef, select} from "./sql/ast.vok";
+import * as Ast from "./sql/ast.vok";
+
+/** Who acts: the actor, the Space whose records they are, and the time (ms since 1970) the Scope was made at, NOW, with
+ * the monotonic clock then, SINCE. A Scope keeps no decision: each read asks the Policy in its own snapshot at the time
+ * of that read (timeOf), so a Scope used again after a revoke, a rollback or past an expiry decides by what is true
+ * then: a job's or an agent's Scope that outlived a grant's expiry kept it (a lane keeps the Policy's answers for its
+ * snapshot: db/access.vok Answers). A Scope that kept its table decisions kept a revoked grant (DB-SCOPE-REVOKE).
+ * KEPT holds what the Policy read in one version of the data (Policy.Kept), never a decision: another version forgets it.
+ */
+export type Scope = { space: string; actor: Security.Principal; now: i64; since: i64; kept: Ref<Policy.Kept>; };
+const TABLE = "table";
+
+/** A Scope. A Space is named as a reference part is: 1 to 64 of a-z 0-9 _ . - */
+export function scope(space: string, actor: Security.Principal, now: i64): Scope throws string {
+    try {
+        Security.parseResourceRef(`${space}/${TABLE}/t`);
+        return { space, actor, now, since: Task.now(), kept: Memory.create(Policy.kept()) };
+    } catch {
+        throw "A Space is named by 1 to 64 of a-z 0-9 _ . -";
+    }
+}
+/** The time (ms since 1970) of a decision of S now: its time, and the time since it was made. */
+function timeOf(s: Scope): i64 { return s.now + (Task.now() - s.since); }
+/** The Policy record of a Shape's table: where its rows are placed, and what a grant on all of them is given on. */
+function tableRef(s: Scope, shape: Model.Shape): Security.ResourceRef {
+    return { space: s.space, type: TABLE, key: shape.table! };
+}
+/** The Policy record of the row with this key text. */
+function rowRef(s: Scope, shape: Model.Shape, key: string): Security.ResourceRef {
+    return { space: s.space, type: shape.table!, key };
+}
+/** The Policy record of the row with these values (its key fields are read): what a grant on the row is given on. */
+export function record(
+    s: Scope, shape: Model.Shape, values: Vec<Value>
+): Security.ResourceRef throws Model.Rejection {
+    return rowRef(s, shape, keyOf(shape, values));
+}
+
+function need(text: string): Security.Role {
+    try { const r = Security.parseRole(text); return r; } catch { return { kind: "owner" }; }
+}
+/** Whether a Shape can be judged: stored under a table that names a Policy record, with a key of text or integers. */
+export function checked(shape: Model.Shape): bool throws Model.Rejection {
+    if (shape.table === undefined) {
+        throw Model.rejection(500, `${shape.name} is not stored, so it has no rows to judge.`);
+    }
+    const table = shape.table!;
+    let named = true;
+    try { Security.parseResourceRef(`s/${table}/k`); } catch { named = false; }
+    if (table === TABLE || table === "group" || !named) {
+        throw Model.rejection(500, shape.name + ": the table `" + table + "` cannot name a Policy record.");
+    }
+    let keys: i64 = 0;
+    for (const f of shape.fields) {
+        if (!f.key) { continue; }
+        keys += 1;
+        const ty = f.contract.slot.ty;
+        if ((!ty.same({ kind: "text" }) && !ty.same({ kind: "int" })) || f.contract.slot.nullable) {
+            throw Model.rejection(500, `${shape.name}: a key is a required text or integer.`);
+        }
+    }
+    if (keys === 0) { throw Model.rejection(500, `${shape.name} has no key.`); }
+    return true;
+}
+/** The expression of a row's Policy reference, over the columns of its table. */
+function referenceOf(s: Scope, shape: Model.Shape): Tree.Expr {
+    const table = shape.table!;
+    let out = lit({ kind: "text", v: `${s.space}/${table}/` });
+    let first = true;
+    for (const f of shape.fields) {
+        if (!f.key) { continue; }
+        if (!first) { out = exprOf("||", [out, lit({ kind: "text", v: "%2F" })]); }
+        out = exprOf("||", [out, keyText(columnRef(table, f.column), f)]);
+        first = false;
+    }
+    return out;
+}
+/** Read the rows of SHAPE in SOURCE as grants, when it declares @Model.Grants(TYPE, TARGET, GRANTEE, ROLE): the person
+ * GRANTEE holds ROLE on the record TYPE/TARGET of the Space that reads. Nothing is copied: a changed or removed row
+ * changes the access in its own transaction. */
+export function relate(source: Source, shape: Model.Shape): void throws Model.Rejection {
+    const grants = Model.grantsOf(shape);
+    if (grants.length === 0) { return; }
+    const table = shape.table!;
+    let named: Vec<Model.Field> = [];
+    for (const name of grants.slice(1, 4)) {
+        const found = shape.fields.filter((f) => f.name === name);
+        if (found.length !== 1) { throw Model.invalid("", `@Grants names no field ${name} of ${shape.name}`); }
+        named.push(found[0]);
+    }
+    const type = grants[0];
+    Policy.relate(source, table, (space: string): Ast.Select => {
+        let q = select();
+        const person = exprOf("||", [lit({ kind: "text", v: "person:" }), columnRef(table, named[1].column)]);
+        const target = exprOf("||", [lit({ kind: "text", v: `${space}/${type}/` }), keyText(columnRef(table, named[0].column), named[0])]);
+        for (const e of [person, target, columnRef(table, named[2].column), lit({ kind: "int", v: 0 })]) {
+            q.items.push({ expr: e, alias: "", text: "", quoted: false });
+        }
+        let from = new Ast.From("table");
+        from.name = table;
+        q.from = [from];
+        return q;
+    });
+}
+/** The Policy record that the @Under field F of a row of TABLE names: SPACE/TYPE/VALUE. */
+function underOf(s: Scope, table: string, f: Model.Field): Tree.Expr {
+    return exprOf("||", [lit({ kind: "text", v: `${s.space}/${f.under}/` }), keyText(columnRef(table, f.column), f)]);
+}
+/** The column K of field F as a part of a record reference (keyPart in SQL). */
+function keyText(k: Tree.Expr, f: Model.Field): Tree.Expr {
+    if (f.contract.slot.ty.same({ kind: "text" })) {
+        // keyPart in SQL, in words SQLite and VokDB both read: GLOB, and hex() of the UTF-8 bytes in upper case.
+        let odd = exprOf("glob", [k, lit({ kind: "text", v: "*[^-A-Za-z0-9._~]*" })]);
+        odd.negated = true;
+        const plain = exprOf("and", [exprOf("<>", [k, lit({ kind: "text", v: "" })]), odd]);
+        let hex = expr("call");
+        hex.name = "hex";
+        hex.args = [k];
+        let part = exprOf("case", [plain, k, exprOf("||", [lit({ kind: "text", v: "%3A" }), hex])]);
+        part.distinct = true;
+        return part;
+    }
+    let part = expr("cast");
+    part.args = [k];
+    part.ty = "TEXT";
+    return part;
+}
+/** Whether a key part is made of the characters that a reference holds as they are: letters, digits and - . _ ~ */
+function plain(text: string): bool {
+    const data = utf8(text);
+    if (data.length === 0) { return false; }
+    for (const c of data) {
+        if (
+            !(
+                asciiDigit(c)
+                    || asciiAlpha(c)
+                    || c === 45u
+                    || c === 46u
+                    || c === 95u
+                    || c === 126u
+            )
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+/** A key part as its row's reference holds it: as it is when plain, else ":" and its UTF-8 bytes in hexadecimal, which no plain
+ * part can be. Any text is a key: "user:1" and URLs are common ones. referenceOf computes the same text in SQL; plain keys keep
+ * the references that the Policy holds already. */
+function keyPart(f: Model.Field, value: Value): string throws Model.Rejection {
+    const text = Model.wireValue(f, value);
+    if (text === undefined) { throw Model.invalid(f.name, `${f.label}: a key is required.`); }
+    if (plain(text)) { return text; }
+    return ":" + hexEncode(utf8(text)).toUpperCase();
+}
+/** The key text of a row's values (the parts of a composite key are joined by /). */
+export function keyOf(shape: Model.Shape, values: Vec<Value>): string throws Model.Rejection {
+    let out = "";
+    for (const at of Model.keyIndexes(shape)) {
+        if (out !== "") { out += "/"; }
+        out += keyPart(shape.fields[at], values[at]);
+    }
+    return out;
+}
+
+/** Whether the actor holds NEEDED on the table of SHAPE. */
+function onTable(source: Source, s: Scope, shape: Model.Shape, needed: Security.Role): bool throws Model.Rejection {
+    return (Policy.decide(source, s.actor, tableRef(s, shape), needed, timeOf(s), s.kept)
+        .mapErr((e) => e.rejection())).allowed;
+}
+/** The condition that the actor holds NEEDED on the rows of SHAPE: the one rule of every read and write. A grant
+ * reaches a row when it is on the row or on a record above it: its place in the Policy (and that place's ancestors),
+ * the record its @Under field names (a team, a group, and theirs), or its parent row by its @Within reference, by this
+ * same rule. A role on the table reaches every row of a Shape that has no @Within parent, with no join. The condition
+ * is standard SQL (OR, IN (SELECT ...)), so every store runs it. */
+function reach(
+    source: Source, s: Scope, shape: Model.Shape, needed: Security.Role, depth: i64 = 0
+): Tree.Expression<bool> throws Model.Rejection {
+    if (Security.rank(needed) > 0 && onTable(source, s, shape, needed)) {
+        return { tree: lit({ kind: "boolean", v: true }), codec: Typed.booleanCodec() };
+    }
+    let any = (Policy.reaches(source, s.actor, needed, timeOf(s), referenceOf(s, shape), s.space, s.kept).mapErr((e) => e.rejection())).tree;
+    const table = shape.table!;
+    for (const f of shape.fields) {
+        if (f.under !== "") {
+            const under = Policy.reaches(source, s.actor, needed, timeOf(s), underOf(s, table, f), s.space, s.kept).mapErr((e) => e.rejection());
+            any = exprOf("or", [any, under.tree]);
+        }
+        if (!f.within || depth >= Policy.DEPTH) { continue; }
+        const found = Model.storedShape(f.references!.table);
+        if (found === undefined) { continue; }
+        const parent = found!;
+        let q = select();
+        q.items = [{ expr: columnRef(parent.table!, f.references!.column), alias: "", text: "", quoted: false }];
+        let from = new Ast.From("table");
+        from.name = parent.table!;
+        q.from = [from];
+        q.where = [reach(source, s, parent, needed, depth + 1).tree];
+        let inside = expr("insub");
+        inside.args = [columnRef(table, f.column)];
+        inside.query = [q];
+        any = exprOf("or", [any, inside]);
+    }
+    return { tree: any, codec: Typed.booleanCodec() };
+}
+/** The best role of the actor that NEEDED or more passes TEST for, or a refusal naming WHAT. */
+function best(needed: Security.Role, what: string, test: (role: Security.Role) => bool throws Model.Rejection): Security.Role throws Model.Rejection {
+    const roles: Vec<Security.Role> = [Security.Role.owner(), Security.Role.manager(), Security.Role.editor(), Security.Role.commenter(), Security.Role.viewer()];
+    for (const r of roles) {
+        if (Security.rank(r) < Security.rank(needed)) { break; }
+        if (test(r)) { return r; }
+    }
+    throw Model.forbidden(`Your role on ${what} does not permit this.`);
+}
+/** Whether the row of SHAPE with the key VALUES is there and the actor holds ROLE on it (reach). */
+function reachesRow(source: Source, s: Scope, shape: Model.Shape, values: Vec<Value>, role: Security.Role): bool throws Model.Rejection {
+    const table = shape.table!;
+    let q = select();
+    q.items = [{ expr: lit({ kind: "int", v: 1 }), alias: "", text: "", quoted: false }];
+    let from = new Ast.From("table");
+    from.name = table;
+    q.from = [from];
+    let where = reach(source, s, shape, role).tree;
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (f.key) { where = exprOf("and", [where, exprOf("=", [columnRef(table, f.column), lit(values[at])])]); }
+    }
+    q.where = [where];
+    try { return Tree.rows(q, [{ name: "", ty: { kind: "int" }, nullable: false }]).fetch(source, true).length > 0; } catch (e) { throw e.rejection(); }
+}
+/** The condition that selects only the rows that the actor may read. */
+export function readable(source: Source, s: Scope, shape: Model.Shape): Tree.Expression<bool> throws Model.Rejection {
+    checked(shape);
+    if (shape.publicRead === true) {
+        return { tree: lit({ kind: "boolean", v: true }), codec: Typed.booleanCodec() };
+    }
+    return reach(source, s, shape, need(shape.read));
+}
+/** The Policy decision on a record, with the least role (viewer) that makes it allowed: the actor's best role through grants on it
+ * or on an ancestor. */
+function roleOn(source: Source, s: Scope, ref: Security.ResourceRef): Security.Role throws Model.Rejection {
+    return (Policy.decide(source, s.actor, ref, { kind: "viewer" }, timeOf(s), s.kept).mapErr((e) => e.rejection())).role;
+}
+/** What a role may do with the fields of a Shape. A field with a @Read role is read when the role is at least it; a field with a @Write
+ * role is written when the role is at least it and also the Shape's write role; a key and a computed field are never written. */
+export type Access = { readable: Vec<bool>; writable: Vec<bool>; role: Security.Role; mayWrite: bool; };
+function accessOf(shape: Model.Shape, role: Security.Role): Access {
+    let readable: Vec<bool> = [];
+    let writable: Vec<bool> = [];
+    const mayWrite = Security.rank(role) >= Security.rank(need(shape.write));
+    for (const f of shape.fields) {
+        const reads = f.readRole === "" || Security.rank(need(f.readRole)) <= Security.rank(role);
+        readable.push(reads);
+        writable.push(
+            mayWrite
+                && reads
+                && !f.key
+                && f.computed === undefined
+                && (f.writeRole === "" || Security.rank(need(f.writeRole)) <= Security.rank(role))
+        );
+    }
+    return { readable, writable, role, mayWrite };
+}
+/** The role of the actor on the stored row of SHAPE with the key VALUES, at least NEEDED: by the rule of its reads
+ * (reach), so a row that a host or a migration wrote itself is judged as one written through the Gate. */
+function holdsRow(
+    source: Source, s: Scope, shape: Model.Shape, values: Vec<Value>, needed: Security.Role
+): Security.Role throws Model.Rejection {
+    return best(needed, `${shape.name} ${keyOf(shape, values)}`, (r) => reachesRow(source, s, shape, values, r));
+}
+/** The access of the actor to the record `ref` (a row, or the table for a row that does not exist yet). */
+export function access(
+    source: Source, s: Scope, shape: Model.Shape, ref: Security.ResourceRef
+): Access throws Model.Rejection {
+    checked(shape);
+    let r = roleOn(source, s, ref);
+    if (shape.publicRead === true && Security.rank(r) === 0) { r = { kind: "viewer" }; }
+    return accessOf(shape, r);
+}
+/** The access to a row that is created below the table (the row is not there yet). */
+export function accessToTable(source: Source, s: Scope, shape: Model.Shape): Access throws Model.Rejection {
+    return access(source, s, shape, tableRef(s, shape));
+}
+/** The access to the row with these key values. */
+export function accessToRow(
+    source: Source, s: Scope, shape: Model.Shape, values: Vec<Value>
+): Access throws Model.Rejection {
+    checked(shape);
+    let role: Security.Role = holdsRow(source, s, shape, values, Security.Role.viewer()).valueOr({ kind: "none" });
+    if (shape.publicRead === true && Security.rank(role) === 0) { role = { kind: "viewer" }; }
+    return accessOf(shape, role);
+}
+
+/** The masks of the fields of SHAPE that the actor of S may read only on some rows: for each field the condition that is
+ * true on the rows where the actor may read it, none for a field that any reader sees (Model.selection). A role is judged
+ * once however many fields have it. */
+export function masks(source: Source, s: Scope, shape: Model.Shape): Vec<Option<Tree.Expr>> throws Model.Rejection {
+    checked(shape);
+    let out: Vec<Option<Tree.Expr>> = [];
+    let roles: Vec<string> = [];
+    let conditions: Vec<Tree.Expr> = [];
+    for (const f of shape.fields) {
+        if (f.readRole === "") { out.push(undefined); continue; }
+        let at: i64 = -1;
+        for (const i of range(0, roles.length)) { if (roles[i] === f.readRole) { at = i; } }
+        if (at < 0) {
+            roles.push(f.readRole);
+            conditions.push((reach(source, s, shape, need(f.readRole))).tree);
+            at = roles.length - 1;
+        }
+        out.push(conditions[at]);
+    }
+    return out;
+}
+
+/** What a write sets: `set` flags the fields that it writes, and `writes` are the Policy statements that go in its transaction. */
+export type Plan = { set: Vec<bool>; writes: Vec<Policy.Write>; };
+/** Whether `values` may be written by a role with this access. A value for a field that the role cannot write is refused if it differs
+ * from the row `old` (a new row has none: it must be empty); an empty value (NULL) means "not given" and is left out. A required field
+ * that the role writes must be given. */
+function planned(
+    shape: Model.Shape, a: Access, old: Option<Vec<Value>>, values: Vec<Value>
+): Vec<bool> throws Model.Rejection {
+    let set = a.writable;
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (f.key || f.computed !== undefined) { continue; }
+        // @Model.By is stamped by Gate.authored on create and is immutable on update.
+        if (old !== undefined && f.by) {
+            set[at] = false;
+            if (values[at].kind !== "null" && Model.wireValue(f, old[at]) !== Model.wireValue(f, values[at])) {
+                throw Model.forbidden(`Your role does not permit you to write ${f.label}.`);
+            }
+            continue;
+        }
+        if (set[at]) {
+            if (values[at].kind === "null" && !f.contract.slot.nullable) {
+                throw Model.invalid(f.name, `${f.label}: Enter a value.`);
+            }
+            continue;
+        }
+        if (values[at].kind === "null") { continue; }
+        const same = old !== undefined
+            && a.readable[at]
+            && Model.wireValue(f, old[at]) === Model.wireValue(f, values[at]);
+        if (!same) { throw Model.forbidden(`Your role does not permit you to write ${f.label}.`); }
+    }
+    return set;
+}
+function holds(
+    source: Source, s: Scope, ref: Security.ResourceRef, needed: Security.Role, what: string
+): Security.Role throws Model.Rejection {
+    const decision = Policy.decide(source, s.actor, ref, needed, timeOf(s), s.kept).mapErr((e) => e.rejection());
+    if (!decision.allowed) { throw Model.forbidden(`Your role on ${what} does not permit this.`); }
+    return decision.role;
+}
+/** The Policy record that a row is placed below: the row its @Within field names, else its table. (An @Under record
+ * is a parent by the row's own value: reach follows it with no place.) */
+function parentOf(s: Scope, shape: Model.Shape, values: Vec<Value>): Security.ResourceRef throws Model.Rejection {
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (!f.within || values[at].kind === "null") { continue; }
+        return { space: s.space, type: f.references!.table, key: keyPart(f, values[at]) };
+    }
+    return tableRef(s, shape);
+}
+/** The role of the actor, at least NEEDED, on all parent targets of a row VALUES of SHAPE: every non-null @Within
+ * parent row (holdsRow) and every non-null @Under record (unless onTable holds), or the table when none applies. */
+function holdsParent(
+    source: Source, s: Scope, shape: Model.Shape, values: Vec<Value>, needed: Security.Role
+): Security.Role throws Model.Rejection {
+    let bestRole: Option<Security.Role> = undefined;
+    const combine = (r: Security.Role): void => {
+        if (bestRole === undefined || Security.rank(r) < Security.rank(bestRole!)) { bestRole = r; }
+    };
+    let checkedAny = false;
+    let tableAllowed: Option<bool> = undefined;
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (!f.within || values[at].kind === "null") { continue; }
+        checkedAny = true;
+        const found = Model.storedShape(f.references!.table);
+        if (found !== undefined) {
+            const parent = found!;
+            let key: Vec<Value> = [];
+            for (const p of parent.fields) {
+                key.push(p.column === f.references!.column ? values[at] : { kind: "null" });
+            }
+            combine(holdsRow(source, s, parent, key, needed));
+        } else {
+            combine(
+                holds(source, s, { space: s.space, type: f.references!.table, key: keyPart(f, values[at]) }, needed, shape.name)
+            );
+        }
+    }
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (f.under === "" || values[at].kind === "null") { continue; }
+        if (tableAllowed === undefined) { tableAllowed = onTable(source, s, shape, needed); }
+        if (tableAllowed!) { continue; }
+        checkedAny = true;
+        combine(holds(source, s, { space: s.space, type: f.under, key: keyPart(f, values[at]) }, needed, shape.name));
+    }
+    if (!checkedAny) {
+        return holds(source, s, tableRef(s, shape), needed, shape.name);
+    }
+    return bestRole!;
+}
+/** Canonical authorization deduplication key covering the placement parent and every non-null @Within and @Under value. */
+function authKey(
+    s: Scope, shape: Model.Shape, values: Vec<Value>, parent: Security.ResourceRef
+): string throws Model.Rejection {
+    let key = parent.text();
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (values[at].kind === "null") { continue; }
+        if (f.within) { key += `\u0000w:${f.references!.table}:${keyPart(f, values[at])}`; }
+        if (f.under !== "") { key += `\u0000u:${f.under}:${keyPart(f, values[at])}`; }
+    }
+    return key;
+}
+/** VALUES of a new row of SHAPE with each @By field set to the principal (Security.principalText) of the person S acts
+ * for: an agent's is its person. */
+export function authored(s: Scope, shape: Model.Shape, values: Vec<Value>): Vec<Value> {
+    let by = s.actor;
+    match (s.actor) {
+        Security.Principal.agent(id, ceiling, onBehalf) => { by = { kind: "person", id: onBehalf }; }
+        Security.Principal.person(id) => {}
+        Security.Principal.link(digest) => {}
+        Security.Principal.system(id) => {}
+        Security.Principal.public() => {}
+        Security.Principal.group(team) => {}
+    }
+    let out = values;
+    for (const at of range(0, shape.fields.length)) {
+        if (shape.fields[at].by) { out[at] = { kind: "text", v: Security.principalText(by) }; }
+    }
+    return out;
+}
+/** Admit a new row: the actor holds the Shape's write role on its parent. The Plan places the row. */
+export function admitCreate(
+    source: Source, s: Scope, shape: Model.Shape, values: Vec<Value>
+): Plan throws Model.Rejection {
+    const plans = admitCreates(source, s, shape, [values]);
+    return { set: plans.sets[0], writes: plans.writes };
+}
+/** What a write of new rows sets: `sets` holds each row's Plan.set, and `writes` are the Policy statements of all the rows. */
+export type Plans = { sets: Vec<Vec<bool>>; writes: Vec<Policy.Write>; };
+/** The most records that one Policy.place statement places: its parameters stay under every engine's limit. */
+const PLACED: i64 = 256;
+/** Admit new rows as admitCreate admits each: one decision per distinct authorization target set (@Within/@Under/table),
+ * and one placement for each PLACED rows below a parent. */
+export function admitCreates(
+    source: Source, s: Scope, shape: Model.Shape, rows: Vec<Vec<Value>>
+): Plans throws Model.Rejection {
+    checked(shape);
+    let parents: Vec<Security.ResourceRef> = [];
+    let below: Vec<Vec<Security.ResourceRef>> = [];
+    let seen = new Map<string, i64>();
+    let authRoles = new Map<string, Security.Role>();
+    let sets: Vec<Vec<bool>> = [];
+    for (const values of rows) {
+        const key = keyOf(shape, values);
+        const parent = parentOf(s, shape, values);
+        const text = parent.text();
+        if (!seen.has(text)) {
+            seen.set(text, parents.length);
+            parents.push(parent);
+            below.push([]);
+        }
+        const akey = authKey(s, shape, values, parent);
+        let role = authRoles.get(akey);
+        if (role === undefined) {
+            const held = holdsParent(source, s, shape, values, need(shape.write));
+            authRoles.set(akey, held);
+            role = held;
+        }
+        const at = seen.get(text) ?? 0;
+        sets.push(planned(shape, accessOf(shape, role!), undefined, values));
+        below[at].push(rowRef(s, shape, key));
+    }
+    let writes: Vec<Policy.Write> = [];
+    for (const at of range(0, parents.length)) {
+        const nodes = below[at];
+        let from: i64 = 0;
+        while (from < nodes.length) {
+            const to = from + PLACED < nodes.length ? from + PLACED : nodes.length;
+            writes.push(Policy.place(nodes.slice(from, to), parents[at]).mapErr((e) => e.rejection()));
+            from = to;
+        }
+    }
+    return { sets, writes };
+}
+/** Admit a change of the row `old` (as the actor reads it) to `values`: the actor holds the write role on the row, and on all
+ * target parents whenever any @Within or @Under field changes (including clearing to NULL). */
+export function admitUpdate(
+    source: Source, s: Scope, shape: Model.Shape, old: Vec<Value>, values: Vec<Value>
+): Plan throws Model.Rejection {
+    checked(shape);
+    const ref = rowRef(s, shape, keyOf(shape, old));
+    const role = holdsRow(source, s, shape, old, need(shape.write));
+    const set = planned(shape, accessOf(shape, role), old, values);
+    const before = parentOf(s, shape, old);
+    const after = parentOf(s, shape, values);
+    let parentChanged = before.text() !== after.text();
+    for (const at of range(0, shape.fields.length)) {
+        const f = shape.fields[at];
+        if (!f.within && f.under === "") { continue; }
+        if (Model.wireValue(f, values[at]) !== Model.wireValue(f, old[at])) {
+            parentChanged = true;
+        }
+    }
+    if (parentChanged) {
+        holdsParent(source, s, shape, values, need(shape.write));
+    }
+    let writes: Vec<Policy.Write> = [];
+    if (before.text() !== after.text()) { writes.push(Policy.move(ref, after).mapErr((e) => e.rejection())); }
+    return { set, writes };
+}
+/** Admit the removal of the row `old`: the actor holds the write role on it. The Plan removes its grants and its place. */
+export function admitRemove(
+    source: Source, s: Scope, shape: Model.Shape, old: Vec<Value>
+): Plan throws Model.Rejection {
+    checked(shape);
+    const ref = rowRef(s, shape, keyOf(shape, old));
+    holdsRow(source, s, shape, old, need(shape.write));
+    return { set: [], writes: [Policy.remove(ref).mapErr((e) => e.rejection())] };
+}
+
+/** The statements that place the table record of each Shape (a scoped `Db.install` makes the Policy tables first), with the actor as its owner. Run them once for
+ * each Space; they can run again. */
+export function provision(s: Scope, shapes: Vec<Model.Shape>): Vec<Policy.Write> throws Model.Rejection {
+    let writes: Vec<Policy.Write> = [];
+    for (const shape of shapes) {
+        checked(shape);
+        const ref = tableRef(s, shape);
+        writes.push(Policy.root(ref));
+        writes.push(Policy.grant(s.actor, ref, { kind: "owner" }, 0, timeOf(s), s.actor).mapErr((e) => e.rejection()));
+    }
+    return writes;
+}

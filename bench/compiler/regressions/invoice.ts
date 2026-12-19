@@ -1,5 +1,5 @@
 // Invoices: the TypeScript side of the regression benchmark (README.md).
-// invoice.giz is the same program in Gizlang.
+// invoice.vok is the same program in Vok.
 export type Result<T, E> = { kind: "ok"; value: T } | { kind: "err"; error: E };
 
 export type Line = { sku: string; quantity: number; cents: number };

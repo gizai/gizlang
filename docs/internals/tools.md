@@ -1,37 +1,37 @@
 ---
-description: "How the toolchain is built and run: bin/gizlang, the command line and its caches."
+description: "How the toolchain is built and run: bin/vok, the command line and its caches."
 ---
 # Tools
 
-This page is for maintainers of the toolchain. It says how `bin/gizlang` builds the toolchain and how the command line,
+This page is for maintainers of the toolchain. It says how `bin/vok` builds the toolchain and how the command line,
 the formatter, the language server and the debugger work inside. The [command-line guide](../guides/command-line.md)
 and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) guides say how to use them.
 
-All tools are Gizlang programs in `tools/`. `bin/gizlang` builds the toolchain (the compiler and the C runtime), then runs
-the Gizlang command line, `tools/cli/main.giz`, for every command.
+All tools are Vok programs in `tools/`. `bin/vok` builds the toolchain (the compiler and the C runtime), then runs
+the Vok command line, `tools/cli/main.vok`, for every command.
 
-The person types one command, `giz`. Three programs answer it:
+The person types one command, `vok`. Three programs answer it:
 
 | Where | Program | Has |
 | --- | --- | --- |
-| `~/.giz/bin/giz` (the install script) | the native launcher of the installed toolchain; no Node.js | every command, giz.ai's (`auth`, `chat`, `generate`, …) included |
-| `giz` of npm | `@gizai/cli` (Node.js) | no command of its own: installs `~/.giz` on the first command and hands each command to `~/.giz/bin/giz` |
-| `bin/gizlang` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.giz` | every command; `bin/giz` runs it under the name `giz` |
+| `~/.giz/bin/vok` (the install script) | the native launcher of the installed toolchain; no Node.js | every command, giz.ai's (`auth`, `chat`, `generate`, …) included |
+| `vok` of npm | `@gizai/cli` (Node.js) | no command of its own: installs `~/.giz` on the first command and hands each command to `~/.giz/bin/vok` |
+| `bin/vok` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.vok` | every command; `bin/vok` runs it under the name `vok` |
 
-The help and the messages name the command the person typed: the launcher and the npm package pass `GIZ_COMMAND=giz`,
-and `bin/gizlang` of a checkout names itself. Scripts, services and build hosts run `~/.giz/bin/giz` or `bin/gizlang`
+The help and the messages name the command the person typed: the launcher and the npm package pass `VOK_COMMAND=vok`,
+and `bin/vok` of a checkout names itself. Scripts, services and build hosts run `~/.giz/bin/vok` or `bin/vok`
 themselves: they need no Node.js.
 
-A step of `bin/gizlang` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
-one) shows from its first moment: on a terminal a line that redraws in the form of `gizlang/progress`, which leaves
-`✓ built the compiler in 34 s`; in a log (a pipe, `TERM=dumb`, `GIZLANG_PROGRESS=plain`) one line for the compiler and
+A step of `bin/vok` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
+one) shows from its first moment: on a terminal a line that redraws in the form of `vok/progress`, which leaves
+`✓ built the compiler in 34 s`; in a log (a pipe, `TERM=dumb`, `VOK_PROGRESS=plain`) one line for the compiler and
 for a wait.
 
 - A compiler edit starts from the build folder's last compiler, which is a fixed point of the previous sources.
 - If that compiler emits the same IR, it is linked again. If not, the new IR is linked, and that compiler must compile
   its sources to the same IR (or link once more and do so).
 - New syntax that the last compiler cannot compile, or no fixed point, starts from the seed (`bootstrap/compiler.ll.xz`).
-  `giz bootstrap` always starts from the seed.
+  `vok bootstrap` always starts from the seed.
 - A code change compiles one unit for each changed function, then links (`ir_objects`). Each function has its own
   unit with the bodies of the small functions it calls, so every unit that did not change keeps its object.
 - The tools and the prebuilt SDK are keyed by the compiler's IR (`compiler_ir`), so a comment change rebuilds neither.
@@ -58,7 +58,7 @@ A source checkout and an installed release hold the same pieces. A checkout buil
 them built.
 
 Source tools link once against their host C library. Portable static tools belong to release construction; a source
-command does not relink its CLI or compiler against the Gizlang C library. Source execution prepares one fast program
+command does not relink its CLI or compiler against the Vok C library. Source execution prepares one fast program
 and starts no detached release build. `run --release` explicitly selects the optimized path. `build --store` uses
 normal build admission and prepares the cached program without copying an output file.
 
@@ -90,17 +90,17 @@ The preparation decisions have these owners:
 
 | Decision | Owner |
 | --- | --- |
-| Source discovery and package admission | `inputs.giz`, `nodelib.giz` |
-| Snapshot identity, publication and private live input refresh | `scriptinput.giz` |
-| Compiler arguments, request admission, stress isolation and resident transport | `compile.giz` |
-| SDK interface and selected native archives | `functions.giz` |
-| Library interfaces, objects and shared links | `unitlibs.giz` |
-| Native program identity and selected execution engine | `build.giz` `programSlot` |
-| Split units, backend identity and compilation of cache misses | `toolchain.giz` `partObjects` |
-| Generation linking, JIT manifest readiness and hosted program preparation | `units.giz` |
-| Test fingerprints, observed inputs, selection and verdicts | `test.giz` |
-| Build-host placement and outer command slots | `bin/gizlang` |
-| Live publication, code leases, rejection and execution | `runtime/live.giz` |
+| Source discovery and package admission | `inputs.vok`, `nodelib.vok` |
+| Snapshot identity, publication and private live input refresh | `scriptinput.vok` |
+| Compiler arguments, request admission, stress isolation and resident transport | `compile.vok` |
+| SDK interface and selected native archives | `functions.vok` |
+| Library interfaces, objects and shared links | `unitlibs.vok` |
+| Native program identity and selected execution engine | `build.vok` `programSlot` |
+| Split units, backend identity and compilation of cache misses | `toolchain.vok` `partObjects` |
+| Generation linking, JIT manifest readiness and hosted program preparation | `units.vok` |
+| Test fingerprints, observed inputs, selection and verdicts | `test.vok` |
+| Build-host placement and outer command slots | `bin/vok` |
+| Live publication, code leases, rejection and execution | `runtime/live.vok` |
 
 Test fingerprint metadata is kept for native and JIT generations independently of runnable code. An unchanged
 test file with valid passes needs neither emission nor linking. When a selected test must run, its generation
@@ -133,17 +133,17 @@ can be regenerated after a crash. User data retains durable publication by defau
 
 | Piece | Source checkout | Installed release (active profile under `~/.giz/profiles/`) |
 | --- | --- | --- |
-| Entry | `bin/gizlang`, a POSIX shell script | `bin/gizlang` (`@giz/core`, `tools/cli/host.giz`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
-| Developer CLI | `tools/cli/main.giz`, built once for each compiler | `lib/gizlang/tools/libgiz_tool_dev.so` (`tools/dev/main.giz`, inside `@giz/compiler`), loaded in-process via `dlopen` |
-| Compiler | `build/gizlang`, made by `bin/gizlang bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/gizlang/compiler` (inside `@giz/compiler`) |
-| Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/gizlang/tools/libgiz_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
-| Domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@giz/*` domains | `lib/gizlang/domain/libgiz_*.so` (`.a` on Windows, which a program links), each in its `@giz/*` component |
-| C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@giz/native`) |
-| Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/gizlang/TARGET` (sysroot and runtime in `@giz/native`) |
-| Reference and editor | generated from the sources | `share/gizlang` (`reference.json`, VS Code extension in `@giz/ide`) |
-| Integrity | git | Ed25519-signed profiles and release manifests, pinned root public keys in `bin/gizlang`, and append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
+| Entry | `bin/vok`, a POSIX shell script | `bin/vok` (`@vok/core`, `tools/cli/host.vok`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
+| Developer CLI | `tools/cli/main.vok`, built once for each compiler | `lib/vok/tools/libvok_tool_dev.so` (`tools/dev/main.vok`, inside `@vok/compiler`), loaded in-process via `dlopen` |
+| Compiler | `build/vok`, made by `bin/vok bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/vok/compiler` (inside `@vok/compiler`) |
+| Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/vok/tools/libvok_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
+| Domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@vok/*` domains | `lib/vok/domain/libvok_*.so` (`.a` on Windows, which a program links), each in its `@vok/*` component |
+| C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@vok/native`) |
+| Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/vok/TARGET` (sysroot and runtime in `@vok/native`) |
+| Reference and editor | generated from the sources | `share/vok` (`reference.json`, VS Code extension in `@vok/ide`) |
+| Integrity | git | Ed25519-signed profiles and release manifests, pinned root public keys in `bin/vok`, and append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
-`bin/gizlang` stores what it builds in `$GIZLANG_CACHE` (default `~/.cache/gizlang`), which every checkout on the machine
+`bin/vok` stores what it builds in `$VOK_CACHE` (default `~/.cache/vok`), which every checkout on the machine
 shares:
 
 - `compilers/KEY`: a bootstrapped compiler, keyed by the compiler sources, `runtime/glibc235.c` and the clang version.
@@ -154,16 +154,16 @@ A developer gets a release in one of two ways:
 
 - `npm install -g @gizai/cli` installs a starter (Node.js). It holds no compiler and no command. Its
   first command runs the install script of gizstack.com, which installs the signed toolchain into `~/.giz`.
-- The [install channels](https://github.com/gizai/gizlang/blob/main/tools/distribution/channels/README.md) (the
+- The [install channels](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (the
   install script, Homebrew, OCI images, a GitHub Action) run the same installer.
 
-`giz upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
+`vok upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
 the release signature and the SHA-256 of each file. Then it moves the active version. It keeps the
 previous version and removes older ones.
 
-Once a day, when `giz` runs in a terminal, it reads the same catalog in a background process (one GET, with no
+Once a day, when `vok` runs in a terminal, it reads the same catalog in a background process (one GET, with no
 identifier and no data about the machine) and says on standard error when a newer release is out.
-`GIZ_NO_UPDATE_CHECK=1` or `CI` turns this off.
+`VOK_NO_UPDATE_CHECK=1` or `CI` turns this off.
 
 The maintainers make each release from `main`. Each new toolchain program link runs twice before its result enters
 the linked artifact cache. Different bytes, a failed link or a missing output refuse construction. Object files may
@@ -180,40 +180,40 @@ the release metadata is signed, an installer is bound to the signature, and the 
 
 ## Commands
 
-The command table in `tools/cli/commands.giz` is the one source of the commands. Each entry has
+The command table in `tools/cli/commands.vok` is the one source of the commands. Each entry has
 the name, aliases, flags, operands, summary, examples, exit codes, the JSON output schema and the
 access (public, private or internal). These all come from it:
 
-- Dispatch. `giz` runs only a command in the table. An unknown command exits with status 2.
-- `giz help` lists every command by group (the repository's own only in a source checkout). `giz help COMMAND` and
-  `giz COMMAND --help` show one command.
-- `giz completion bash`.
-- `giz capabilities` (`gizlang.capabilities.v1`).
-- The `commands` of `giz doc --json`, and thus the command page of the site.
+- Dispatch. `vok` runs only a command in the table. An unknown command exits with status 2.
+- `vok help` lists every command by group (the repository's own only in a source checkout). `vok help COMMAND` and
+  `vok COMMAND --help` show one command.
+- `vok completion bash`.
+- `vok capabilities` (`vok.capabilities.v1`).
+- The `commands` of `vok doc --json`, and thus the command page of the site.
 
 `tests/tools/doc` runs each example of the table as a test.
 
 ### Reference
 
-`giz doc` assembles the reference of the SDK and the commands, as one versioned JSON
-(`gizlang.reference.v1`). The developer site, LSP hover, `llms.txt` and MCP read it. They do not
+`vok doc` assembles the reference of the SDK and the commands, as one versioned JSON
+(`vok.reference.v1`). The developer site, LSP hover, `llms.txt` and MCP read it. They do not
 parse sources.
 
 | Command | Result |
 | --- | --- |
-| `giz doc NAME` | The docs of a module (`gizlang/json`), a declaration (`Json.get`) or a command (`check`), as text. |
-| `giz doc --json` | The whole reference. |
-| `giz doc --json --package FILE` | The reference of one package (`package.json`) or file, not of the SDK. |
-| `giz doc --check` | Diagnostics `PATH:LINE: KIND: MESSAGE` for each problem, and exit status 1 if there is one. |
+| `vok doc NAME` | The docs of a module (`vok/json`), a declaration (`Json.get`) or a command (`check`), as text. |
+| `vok doc --json` | The whole reference. |
+| `vok doc --json --package FILE` | The reference of one package (`package.json`) or file, not of the SDK. |
+| `vok doc --check` | Diagnostics `PATH:LINE: KIND: MESSAGE` for each problem, and exit status 1 if there is one. |
 | `--previous FILE --release VERSION` | `since` of each declaration from the reference of the previous release. New declarations get VERSION. The ids that went away are in `removed`. |
 
 The compiler owns the facts. The outline gives each public declaration, its types, its effects and
-its doc comment. `giz doc` adds:
+its doc comment. `vok doc` adds:
 
 - The signature, from the declared source span, without the body, `export` or the native binding.
   A record with a hidden field (`_name`) shows only its name. A `_` name is not in the reference.
 - `refs`: each `[Name]` in a doc text, and each `@see` name, resolved to a declaration id
-  (`gizlang/json#Json.get`). A Markdown link, a code span, a fenced block and an index
+  (`vok/json#Json.get`). A Markdown link, a code span, a fenced block and an index
   (`v[i]`) are not references.
 - The checks of `--check`:
 
@@ -221,29 +221,29 @@ its doc comment. `giz doc` adds:
 | --- | --- |
 | `undocumented` | A public declaration has no doc comment. |
 | `reference` | A `[Name]` or `@see` name resolves to no public declaration. |
-| `example` | A Gizlang block of an `@example` is a whole program. It does not build, or exits with a status that is not 0. |
+| `example` | A Vok block of an `@example` is a whole program. It does not build, or exits with a status that is not 0. |
 
 `tests/tools/doc` holds the coverage ratchet of the SDK. Raise its numbers when you add docs. A
-release carries the reference as `share/gizlang/reference.json`, so an installed `giz doc`
+release carries the reference as `share/vok/reference.json`, so an installed `vok doc`
 needs no SDK sources. Packages and registries are in the [package guide](../guides/packages.md).
 
 ## REPL
 
-`giz repl` (`tools/repl/main.giz`) keeps one program for the session. Each entry is checked and run as part of it.
+`vok repl` (`tools/repl/main.vok`) keeps one program for the session. Each entry is checked and run as part of it.
 Statements run in `main()`, after the earlier statements of the session. The earlier statements run again
 with their output hidden, so their bindings stay visible. The [command-line guide](../guides/command-line.md#the-repl)
 has its commands.
 
 ## Catalogs of messages
 
-`giz i18n DIR [--add TAG]... [--prune] [--check]` brings the catalogs `locales/TAG.json` of the `.ghtml` files under DIR up to date: each
+`vok i18n DIR [--add TAG]... [--prune] [--check]` brings the catalogs `locales/TAG.json` of the `.vhtml` files under DIR up to date: each
 new message is added with an empty translation, and each catalog prints how much of it is translated. `--prune` removes the keys no file uses.
 `--check` writes nothing and fails on a catalog that is behind or a translation that does not fit
 ([localization](localization.md)).
 
 ## Formatter
 
-`giz fmt [--check | --bytes | --catches | --layouts] FILE...` lays out each line by its bracket depth: 4 spaces for each
+`vok fmt [--check | --bytes | --catches | --layouts] FILE...` lays out each line by its bracket depth: 4 spaces for each
 level, and one more level for a continued statement. It puts spaces between tokens by rule:
 
 - after `,` `;` `:`;
@@ -254,7 +254,7 @@ level, and one more level for a continued statement. It puts spaces between toke
 It keeps the lines of the author, the comments, the inside of braces, and the spacing of `<`
 and `>`.
 
-Before the layout, `fmt` rewrites old spellings to the modern ones (tools/cli/modern.giz). The rules are code of the
+Before the layout, `fmt` rewrites old spellings to the modern ones (tools/cli/modern.vok). The rules are code of the
 tool: they read the compiler's facts of the program ([COMPILER](compiler.md#facts)) and the tokens of the file, so a
 rule changes with no new compiler. Each round asks the facts, makes the rewrites the rules find, and checks the
 rewritten files before it writes them: a declaration whose rewrite fails the check keeps its text (fmt says why), and
@@ -279,7 +279,7 @@ only where the check finds that it does. A rewrite inside another waits for the 
 | `match (e) { Option.some(x) => {A} Option.none() => {B} }` | `const x = e; if (x !== undefined) {A} else {B}` | `e` is an `Option`; `if (e !== undefined)` when A does not read `x`, which no other token of the function may spell; an empty arm goes |
 | `(i: Item): bool => i.ok` | `i => i.ok` | the check gives the same parameter types without the annotations (a pass of its own, last) |
 
-An SDK import (`gizlang:...`) or a prelude name that the file no longer uses goes; a relative import stays, as other
+An SDK import (`vok:...`) or a prelude name that the file no longer uses goes; a relative import stays, as other
 code can need the methods of its module. A module of the SDK keeps its imports: the SDK builds its modules without the
 prelude. `--check` does not rewrite. It changes only the files it is given; the files of one program share each
 round's check. A file whose bytes a check with the same compiler and CLI found modern is not checked again (a mark
@@ -294,7 +294,7 @@ between them, and offsets that rise: a lower offset starts the block's next reco
 the files given load or store become the fields of `@Packed type Trb`, named by the words the constants share
 (`State` for `S_`, and for constants that share none when every access is at `s`; for a prefix of one letter, `N_`,
 by the first word of that letter in the comment above the block, `Node`; else by the file, `Thread` of
-`thread.giz`), with a gap field for the bytes between two fields and each constant's line comment at its field; a
+`thread.vok`), with a gap field for the bytes between two fields and each constant's line comment at its field; a
 function of the record's name (`trb(at)`) views it at an address; `load32(t + TRB_STATUS)` becomes `trb(t).status` and
 `store16(t + TRB_KIND, v)` becomes `trb(t).kind = (v) & 0xffffu` (a store through a view faults on a
 value wider than its field, so the mask keeps the old truncation; a literal that fits takes none). A constant that
@@ -304,7 +304,7 @@ through it, and the exported constant stays. A constant that stays takes its fie
 (`export const TRB_STATUS = offsetOf<Trb>("status");`), so the record owns the number; the pass does the same for a
 constant that stands in the block after a record written before and repeats a field's offset. A group keeps its text when its fields overlap, when a constant is
 accessed at two widths, or when the record's name is taken or unknown, and the pass prints each such group with its
-reason (`kernel/cow.giz: cow.J_NEXT and 22 more stay: ...`). A person names such a group by its file and first
+reason (`kernel/cow.vok: cow.J_NEXT and 22 more stay: ...`). A person names such a group by its file and first
 constant, `--layouts=cow.J_NEXT:Job,usb.HOST:Device`, and the pass makes those records too. Offsets written as
 numbers have no names: a person says which variable is the address of which record and names the fields,
 `--layouts=ext4.sb:Superblock@0=inodesCount/0x18=logBlockSize` (`FILE.FUNCTION.NAME` for the variable of one
@@ -320,11 +320,11 @@ the meaning of a file. `--check` lists the files that are not formatted and exit
 
 ## JSON codecs
 
-`giz codec FILE TYPE...` prints JSON functions for the named record types of FILE, and for
-the records that they contain (`tools/codec/main.giz`).
+`vok codec FILE TYPE...` prints JSON functions for the named record types of FILE, and for
+the records that they contain (`tools/codec/main.vok`).
 
 - For each named type: `encodeT(value): string` and `decodeT(text): T throws JsonError`.
-- For all types: `writeT` and `readT`, on the writer and pull reader of `gizlang/json`.
+- For all types: `writeT` and `readT`, on the writer and pull reader of `vok/json`.
 
 Fields can be:
 
@@ -341,11 +341,11 @@ Decode rules:
 
 Decoding builds each record with a literal that names every field. Thus, when a field is added
 or renamed, the old functions do not compile. Run the command again to replace them
-(`tests/tools/codec/run.giz`).
+(`tests/tools/codec/run.vok`).
 
 ## Language server
 
-`giz lsp` runs the Gizlang language server (`tools/lsp/main.giz`) over stdin and stdout.
+`vok lsp` runs the Vok language server (`tools/lsp/main.vok`) over stdin and stdout.
 
 - The source CLI builds the server and keeps it in the cache. An installed release uses its
   admitted prebuilt helper.
@@ -374,29 +374,29 @@ The server implements the
 - call hierarchy: prepare a source function, then list its incoming or outgoing calls in the checked program. The
   compiler's call targets preserve import aliases, generic templates and recursion; sites to the same function are
   grouped. Function values without a known call target are not guessed. An edit invalidates old hierarchy items;
-- code lenses: Run and Debug above `main` of a program file (not a test file), with the commands `gizlang.runFile` and
-  `gizlang.debugFile` and the document URI as their argument;
-- linked editing of a tag's name and its end tag in a `.ghtml` file; `gizlang/place` gives what a position of a
-  `.ghtml` file is (`code`, `tag`, `attribute`, `text` or `style`), `gizlang/embedded` gives the file as HTML or CSS
-  alone (the rest blank, each position kept) and `gizlang/endTag` gives the end tag of the start tag that ends at a
+- code lenses: Run and Debug above `main` of a program file (not a test file), with the commands `vok.runFile` and
+  `vok.debugFile` and the document URI as their argument;
+- linked editing of a tag's name and its end tag in a `.vhtml` file; `vok/place` gives what a position of a
+  `.vhtml` file is (`code`, `tag`, `attribute`, `text` or `style`), `vok/embedded` gives the file as HTML or CSS
+  alone (the rest blank, each position kept) and `vok/endTag` gives the end tag of the start tag that ends at a
   position, so an editor needs no second scanner of the markup;
 - completion: after `value.`, the fields and methods of its type ([COMPILER](compiler.md#completion)), from the
   project's resident compiler (its `complete` request, so a member list does not check the program again), also
-  while the edit does not check; elsewhere, the declarations of the last outline and the keywords. In a `.ghtml` file,
-  also the names its script and markup declare; at a tag name, the components it may use (Name.ghtml near it, as the
+  while the edit does not check; elsewhere, the declarations of the last outline and the keywords. In a `.vhtml` file,
+  also the names its script and markup declare; at a tag name, the components it may use (Name.vhtml near it, as the
   CLI finds them, and its imports); in a tag, the directives.
 - signature help: the parameters of the called function and the argument at the cursor, for a method
   from the compiler's completion of its receiver, for a function from the last outline.
-- formatting: the layout of `giz fmt`, as one edit of the whole buffer, and none when the layout would
-  change a token. A `.ghtml` file has no layout of its own and gets none;
+- formatting: the layout of `vok fmt`, as one edit of the whole buffer, and none when the layout would
+  change a token. A `.vhtml` file has no layout of its own and gets none;
 - rename of a declaration and its uses, by the compiler's rename transaction on a snapshot of the
   package ([COMPILER](compiler.md#rename)). The program must check after it, or the rename is refused.
-  Each changed file is one edit of the whole file; a `.ghtml` file gets an edit at each changed name, and the rename
+  Each changed file is one edit of the whole file; a `.vhtml` file gets an edit at each changed name, and the rename
   is refused unless the edited file makes the renamed module again. `prepareRename` gives the name at the cursor.
 - semantic tokens: each name the outline binds in the file, typed by the declaration it names (`type`,
   `enum` for a union, `interface`, `function`, `method`, `variable` for a constant), with the modifier
   `declaration` at the declaration. Locals have none; the grammar colors them;
-- folding ranges of brackets and block comments over more than one line; in a `.ghtml` file, of elements, comments
+- folding ranges of brackets and block comments over more than one line; in a `.vhtml` file, of elements, comments
   and the code of its script;
 - workspace symbols: the declarations of the programs of the open documents whose name contains the
   query, in any case.
@@ -410,20 +410,20 @@ Behavior:
 
 - Positions use UTF-16, also for astral text.
 - When a document closes, its diagnostics are cleared. Older document versions are ignored.
-- A document is checked on the compiler package that `giz check` makes of its file
-  (`tools/cli/nodelib.giz` `compilerInputWith`), with the open buffers as overlays: a module of a package with its
-  package, any other file with what it imports. One resident compiler (`gizlang --serve`) keeps each program: a check
+- A document is checked on the compiler package that `vok check` makes of its file
+  (`tools/cli/nodelib.vok` `compilerInputWith`), with the open buffers as overlays: a module of a package with its
+  package, any other file with what it imports. One resident compiler (`vok --serve`) keeps each program: a check
   moves it to the new snapshot and sends `edit FILE` for each changed file, so a changed function body is checked
   alone (the live host drives it the same way). No source file is ever changed.
 - At most three resident compilers run, one for each program of the open documents most recently checked; each keeps
-  its program checked (440 MB for a GizApp page, flat over 100 edits), and the oldest ends.
+  its program checked (440 MB for a VokApp page, flat over 100 edits), and the oldest ends.
 - A change of a buffer checks again the open documents whose program holds that file. A buffer opened or closed as
   its file is on disk checks no other document.
 - The outline is made only for a symbol, hover, definition, reference or completion request, once
   for each valid buffer.
 - Headers have a limit of 8 KiB. Bodies have a limit of 16 MiB.
 - Range formatting is not advertised.
-- The messages are framed by `tools/cli/frames.giz`, which `giz debug --dap` uses too.
+- The messages are framed by `tools/cli/frames.vok`, which `vok debug --dap` uses too.
 
 ### Editor buffers and the checked closure
 
@@ -436,17 +436,17 @@ Behavior:
 - The compiler outline gives checked file spans and resolved declaration bindings
   ([the compiler internals](compiler.md#outline)). Definitions, hover and references use those bindings across
   the checked closure. An unresolved or unsupported binding returns no result.
-- A `.ghtml` file is checked as the module the CLI writes from it. The names the two share are matched line by line
-  (`tools/cli/ghtml.giz` `aligned`), and the code of a hole that went to another line is found by its text; every
+- A `.vhtml` file is checked as the module the CLI writes from it. The names the two share are matched line by line
+  (`tools/cli/vhtml.vok` `aligned`), and the code of a hole that went to another line is found by its text; every
   place the compiler gives is shown at its name in the file, and an error the file has no name for at its line
-  (`placeOf`, which `giz check` uses too).
+  (`placeOf`, which `vok check` uses too).
 - Open buffers invalidate the affected contexts. Their checked closure can share one outline.
 - When a document closes, its overlay is discarded, and the remaining documents are read from
   disk again.
 - A maximum of 128 documents can be open. Their combined buffers must fit the source capacity
   of the compiler.
 - Document versions are signed LSP integers. Stale changes are ignored.
-- Only local `.giz` and `.ghtml` file URIs are admitted, with percent decoding and rejection of canonical-path
+- Only local `.vok` and `.vhtml` file URIs are admitted, with percent decoding and rejection of canonical-path
   collisions.
 - Checks stay synchronous. These operations are read-only, so they need no edit transaction.
 - Before it handles a message, the server reads every message that has already come. A change that a newer change of
@@ -455,47 +455,47 @@ Behavior:
 
 ### VS Code
 
-The extension is in `tools/vscode`, and each toolchain release carries it as `share/gizlang/vscode/gizlang.vsix`.
+The extension is in `tools/vscode`, and each toolchain release carries it as `share/vok/vscode/vok.vsix`.
 To build it from a checkout:
 
 ```sh
 cd tools/vscode
 npm install
 npm run package
-code --install-extension gizlang-0.6.0.vsix
+code --install-extension vok-0.6.0.vsix
 ```
 
-In a `.ghtml` file, completion and hover outside the Gizlang code also ask VS Code's HTML and CSS features, through a
+In a `.vhtml` file, completion and hover outside the Vok code also ask VS Code's HTML and CSS features, through a
 virtual document that keeps that language and blanks the rest (`src/embedded.ts`). What a position is, that document's
-text and the end tag that a typed `>` of a start tag adds come from the server (`gizlang/place`, `gizlang/embedded`,
-`gizlang/endTag`). Emmet works.
+text and the end tag that a typed `>` of a start tag adds come from the server (`vok/place`, `vok/embedded`,
+`vok/endTag`). Emmet works.
 
-The extension keeps no second copy of a rule of the toolchain: the Test Explorer reads `giz test --json`, the debug
-adapter is `giz debug --dap`, and every reading of `.ghtml` markup is the server's. The
+The extension keeps no second copy of a rule of the toolchain: the Test Explorer reads `vok test --json`, the debug
+adapter is `vok debug --dap`, and every reading of `.vhtml` markup is the server's. The
 [editors guide](../guides/editors.md) has its use and settings and the setup of other editors.
 
 ### Test
 
-Build the server before you run `bin/gizlang test tools/lsp`. The test starts that binary and
-drives a complete framed session through pipes. The test and the launcher inherit `GIZLANG_BUILD`.
+Build the server before you run `bin/vok test tools/lsp`. The test starts that binary and
+drives a complete framed session through pipes. The test and the launcher inherit `VOK_BUILD`.
 
 ## Debugger
 
 The [debugging guide](../guides/debugging.md) shows how to debug. This section is how it
 works.
 
-`giz build --debug FILE` builds the program at -O0 with DWARF for its Gizlang sources: line tables, a subprogram
-for each function, and the arguments and locals with their types (`tools/cli/debuginfo.giz`).
+`vok build --debug FILE` builds the program at -O0 with DWARF for its Vok sources: line tables, a subprogram
+for each function, and the arguments and locals with their types (`tools/cli/debuginfo.vok`).
 The IR goes to the link with a mark that names its folder and entry (`debugMark`). The link splits it into units as it
 splits any program, adds each unit's own metadata (`markedFiles`, `withDebugInfo`), and compiles and caches the units in
 parallel.
 
-`giz debug` (`tools/cli/debug.giz`) is the one debug engine of every client. It builds into the store, under a folder
+`vok debug` (`tools/cli/debug.vok`) is the one debug engine of every client. It builds into the store, under a folder
 named by the hash of the source's full path, so two files with one name in two folders are two programs. The engine is
-gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
+gdb (`gdb -i=dap`) or lldb-dap; Vok owns the DWARF, not a debugger.
 
 - `--dap` relays the Debug Adapter Protocol between the client and the debugger, in the framing of
-  `tools/cli/frames.giz` that `giz lsp` uses too. It rewrites the `program` of a `launch` of a `.giz` file to its
+  `tools/cli/frames.vok` that `vok lsp` uses too. It rewrites the `program` of a `launch` of a `.vok` file to its
   build. gdb 15 starts the program when it receives `launch`, before the client sends the breakpoints, so the adapter
   holds `launch` until `configurationDone`. Its relay rewrites the `variables` response of each scope of a frame
   (registers aside) with the one view of values below; its own requests take numbers above any client's
@@ -510,9 +510,9 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
   `{data, length}`, by its items, read with `evaluate`. gdb 15 cannot show a DWARF array with a dynamic data location
   (DW_AT_data_location) as a field or an item, so the DWARF does not describe one. A union is `{kind, cases}` in the
   DWARF: its tag as an enumeration of the case names, and a C union of one structure for each case
-  (`debuginfo.giz` `variants`, from the compiler's `; giz.union` line); the view shows the case `kind` names. Every
+  (`debuginfo.vok` `variants`, from the compiler's `; vok.union` line); the view shows the case `kind` names. Every
   client gets this view.
-- Every function that leaves with a fault calls `gizlang_fault_frame` before it releases its frame
+- Every function that leaves with a fault calls `vok_fault_frame` before it releases its frame
   ([compiler](compiler.md)), so a function breakpoint there stops at the fault with its locals. The failing function's
   callers call it too as the fault leaves them: a stop whose stack is the last fault stop's without its top frame goes
   on with no report. `setFunctionBreakpoints` of a client keeps this one.
@@ -523,10 +523,10 @@ gdb (`gdb -i=dap`) or lldb-dap; Gizlang owns the DWARF, not a debugger.
 - A session ends: after 100 stops, at the end of standard input, or after `--timeout` (the debugger is killed; with
   `--attach` it is asked to detach).
 
-`tests/tools/debug` checks the metadata, the binary's DWARF, `giz debug --json` and `--dap` (its values too) against a small adapter
-(`adapter.giz`), a session for an agent under gdb: requests on standard input, a condition, Gizlang values and the
+`tests/tools/debug` checks the metadata, the binary's DWARF, `vok debug --json` and `--dap` (its values too) against a small adapter
+(`adapter.vok`), a session for an agent under gdb: requests on standard input, a condition, Vok values and the
 stop at a fault, and `--attach` (a stop of a program that allows its tracer, and the refusal under `ptrace_scope` 1;
-skipped under 2 and 3). `tests/tools/vscode/manifest.test.giz` checks the debugger contribution.
+skipped under 2 and 3). `tests/tools/vscode/manifest.test.vok` checks the debugger contribution.
 
 ## Private native release construction
 
@@ -538,16 +538,16 @@ Run the adapter through the script command, with the normal source-launcher envi
 private request file:
 
 ```sh
-GIZLANG_BUILD=/absolute/private/build bin/gizlang tools/distribution/build.giz /absolute/private/request.json
+VOK_BUILD=/absolute/private/build bin/vok tools/distribution/build.vok /absolute/private/request.json
 ```
 
-The request uses the release metadata object of `tools/distribution/release.giz`. There is no
+The request uses the release metadata object of `tools/distribution/release.vok`. There is no
 other release schema.
 
 ```json
 {
   "operation": "construct",
-  "source": "/absolute/source/gizlang",
+  "source": "/absolute/source/vok",
   "output": "/absolute/private/candidate-payload",
   "metadataOutput": "/absolute/private/candidate.unsigned.json",
   "release": "INSERT_THE_EXISTING_RELEASE_METADATA_OBJECT_HERE",
@@ -599,14 +599,14 @@ unsigned canonical `Release.metadata` to `metadataOutput`.
 After the signed envelope exists, the same private script accepts `operation:"installer"`:
 
 ```sh
-GIZLANG_BUILD=/absolute/private/build bin/gizlang tools/distribution/build.giz /absolute/private/installer-request.json
+VOK_BUILD=/absolute/private/build bin/vok tools/distribution/build.vok /absolute/private/installer-request.json
 ```
 
 ```json
 {
   "operation": "installer",
   "source": "/absolute/private/source-checkout",
-  "output": "/absolute/private/gizlang-installer",
+  "output": "/absolute/private/vok-installer",
   "candidate": {
     "root": "/absolute/private/payload",
     "metadata": "/absolute/private/unsigned-release.json"
@@ -671,8 +671,8 @@ publisher and the installer of one revision share it, so the signed release name
 | --- | --- | --- |
 | core | the programs, shared objects and interfaces | the install |
 | `native` | the LLVM programs and their libraries, a target's archives and objects, its sysroot and clang's resources | the first command that runs clang or links (`nativeRoot`) |
-| `python` | CPython's library and libgizpython | the first Python program |
-| `ai-media`, `ai-train` | their tool plugins in `lib/gizlang/tools` | the first `giz ai` command (`runToolPlugin`) |
+| `python` | CPython's library and libvokpython | the first Python program |
+| `ai-media`, `ai-train` | their tool plugins in `lib/vok/tools` | the first `vok ai` command (`runToolPlugin`) |
 
 - A release is published as its whole archive `DIGEST.tar.zst` and as one archive per part,
   `DIGEST.core.tar.zst` and `DIGEST.PART.tar.zst` (`Release.partArchive`). DIGEST is the SHA-256 of the signed
@@ -688,15 +688,15 @@ publisher and the installer of one revision share it, so the signed release name
   command stops.
 - A candidate or a whole-archive install holds every part in its version folder. `partRoot` then returns that
   folder.
-- `tools/cli/ar.giz` writes every archive that a release ships and that the CLI makes, with the index that ld64.lld
+- `tools/cli/ar.vok` writes every archive that a release ships and that the CLI makes, with the index that ld64.lld
   and the COFF linker need. So no release ships llvm-ar.
 
 
 ### Specifications
 
-- `tests/tools/distribution/build.test.giz` specifies strict inputs, consistency of mapping
+- `tests/tools/distribution/build.test.vok` specifies strict inputs, consistency of mapping
   and pins, explicit installer key and path fields, private root separation, and
   refusal in an installed environment.
-- `tests/runtime/system/publication/run.giz` specifies atomic file conflicts, cleanup after a
+- `tests/runtime/system/publication/run.vok` specifies atomic file conflicts, cleanup after a
   failed stream, unchanged ordinary replacement, and tree publication.
 - These specifications have not run yet.

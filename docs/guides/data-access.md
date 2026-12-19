@@ -18,9 +18,9 @@ on a trusted `Db`, on a scoped `Db` (`db.as`) and inside a transaction.
 
 ## Open, write and read
 
-```typescript gizlang title="tasks.giz"
-import * as Model from "@giz/model/model";
-import * as Data from "@giz/model/data";
+```typescript vok title="tasks.vok"
+import * as Model from "@vok/model/model";
+import * as Data from "@vok/model/data";
 
 @Model.Table("tasks")
 type Task = { @Model.Key id: string; title: string; done: bool; owner: string; tries: i64; @Model.Version rev: i64; };
@@ -50,7 +50,7 @@ function main(): void {
 | --- | --- |
 | `app.db`, `:memory:` | SQLite |
 | `postgres://USER:PASSWORD@HOST/DB?sslmode=verify-full` | PostgreSQL |
-| `mysql://...`, `odbc:Dialect=NAME;...` | MySQL, MariaDB or another ODBC driver (giz only, not Node) |
+| `mysql://...`, `odbc:Dialect=NAME;...` | MySQL, MariaDB or another ODBC driver (vok only, not Node) |
 
 Options: `name` (the connection's name), `live` (a SQL store keeps
 the change feed that `watch` reads), `rowLimit` (the most rows `rows` answers; one row more is refused with a 413,
@@ -68,7 +68,7 @@ never query text.
 | `sorted((r) => r.total, true)` | Order by a value; `true` is descending |
 | `skip(n)`, `limit(n)`, `distinct()` | A page; equal rows as one |
 | `select((r): Out => ({ name: r.name }))` | Records of another type |
-| `summarize((r): Out => ({ owner: r.owner, n: count(), total: sum(r.cents) }))` | One record for each group; `count`, `sum`, `avg`, `min`, `max` are of `gizlang/expr` |
+| `summarize((r): Out => ({ owner: r.owner, n: count(), total: sum(r.cents) }))` | One record for each group; `count`, `sum`, `avg`, `min`, `max` are of `vok/expr` |
 | `union(other, all)` | The rows of both |
 
 A lambda holds field reads, comparisons, `&&`, `||`, `!`, arithmetic, `??`, null tests, `startsWith`, `endsWith`,
@@ -81,9 +81,9 @@ A join makes records of a type that you declare. Each field of that type is the 
 side. The condition is one lambda over that type, so it compares fields of both sides with every operator that
 `filter` has: comparisons, `&&`, `||`, `!`, arithmetic, null tests and the text methods.
 
-```typescript gizlang
-import * as Model from "@giz/model/model";
-import * as Data from "@giz/model/data";
+```typescript vok
+import * as Model from "@vok/model/model";
+import * as Data from "@vok/model/data";
 
 @Model.Table("people")
 type Person = { @Model.Key person: i64; name: string; city: string; boss: i64; };
@@ -196,12 +196,12 @@ Three rules keep writes safe:
   stored count is the record's, and adds one to it. A record that another writer saved is a 409; a record that is
   not there is a 404.
 - **One error.** Every verb and answer throws `Model.Rejection`. Its `kind()` is `"missing"`, `"conflict"`, `"denied"`,
-  `"invalid"`, `"tooLarge"` or `"failed"`; `message` is for people. GizApp turns it into the response by its `status`.
+  `"invalid"`, `"tooLarge"` or `"failed"`; `message` is for people. VokApp turns it into the response by its `status`.
 
 ## Scope data access to the caller
 
 A `Db` from `Data.open` is trusted. At a page, an API or an agent's tool, use `db.as(space, principal)`:
-it gives a `Db` whose every verb the Gate judges (`@giz/model/gate`, `@giz/model/policy`; the annotations are in
+it gives a `Db` whose every verb the Gate judges (`@vok/model/gate`, `@vok/model/policy`; the annotations are in
 [Model your data](model.md#judge-rows-and-fields-with-the-model)).
 
 - A row that the caller may not read is absent from `rows`, `first`, `one` and `count`.
@@ -213,7 +213,7 @@ it gives a `Db` whose every verb the Gate judges (`@giz/model/gate`, `@giz/model
   Raw `sql` and bulk `update` remain refused on a scoped `Db`.
 - `scoped.trusted()` is the same `Db` without the caller, for the host's own work (a worker's claim, an audit line).
 
-GizApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`,
+VokApp's forms and grids have a `Shape` and no type. They use the row verbs of the same `Db`: `row`,
 `createRow`, `createRows`, `saveRow`, `patchRow`, `removeRow`, `hasRow`. Code that has the record type uses `insert` and
 `save`.
 
@@ -221,9 +221,9 @@ GizApp's forms and grids have a `Shape` and no type. They use the row verbs of t
 
 `q.watch()` follows the records that `q` selects. Open it before you read them.
 
-```typescript gizlang
-import * as Model from "@giz/model/model";
-import * as Data from "@giz/model/data";
+```typescript vok
+import * as Model from "@vok/model/model";
+import * as Data from "@vok/model/data";
 
 @Model.Table("tasks")
 type Task = { @Model.Key id: string; title: string; done: bool; };
@@ -243,17 +243,17 @@ function main(): void {
   told; read again through the Gate.
 - A SQL store needs `{ live: true }`: the `Db` then writes a change notice
   in the same transaction as each write. A client that writes to that database another way is not seen. A server
-  that receives an external change stream keeps its own feed (`@giz/model/relay`, `Relay.ingest` after the source
+  that receives an external change stream keeps its own feed (`@vok/model/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,
   `Data.inside(tx)` is the `Db` of that transaction.
-- A GizApp page follows its reads for you; see [GizApp live updates](app-live.md#live-updates).
+- A VokApp page follows its reads for you; see [VokApp live updates](app-live.md#live-updates).
 
 ## Other databases
 
 | Database | Verified by tests | Notes |
 | --- | --- | --- |
 | PostgreSQL | reads, writes, schemas, feed watch | TLS: `sslmode=require`, `verify-ca`, `verify-full`; `sslrootcert=FILE`. `&pool=N` sets the pool |
-| SQLite | reads, writes, attached schemas, feed watch | A `DATABASE_URL` that ends in `.db` is a SQLite file, for GizApp's `Local.app` too |
+| SQLite | reads, writes, attached schemas, feed watch | A `DATABASE_URL` that ends in `.db` is a SQLite file, for VokApp's `Local.app` too |
 | MySQL, MariaDB, other ODBC | typed reads | Needs the system driver manager and the driver. Writes use PostgreSQL syntax (`ON CONFLICT`); test them on your driver |
 
 What an engine lacks is refused with a message, never approximated. Never write a password into source or logs.
@@ -283,10 +283,10 @@ with your database's migration tools.
 
 | Module | Responsibility |
 | --- | --- |
-| `@giz/model/data` | `Data.open`, `Db` and its verbs, scopes, transactions, watches |
-| `@giz/model/query` | `Query<R>` and its operators |
-| `@giz/model/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
-| `gizlang/sql` | The SQL driver under a `Db`: SQLite, PostgreSQL and ODBC |
+| `@vok/model/data` | `Data.open`, `Db` and its verbs, scopes, transactions, watches |
+| `@vok/model/query` | `Query<R>` and its operators |
+| `@vok/model/model` | Record Shape, fields, validation and DDL (see [Model guide](model.md)) |
+| `vok/sql` | The SQL driver under a `Db`: SQLite, PostgreSQL and ODBC |
 
 A framework that builds queries at run time (a grid over any Shape) uses the tree under `Query`
-(`@giz/model/sql/tree`) and the write specs of `@giz/model/data`. An application does not need them.
+(`@vok/model/sql/tree`) and the write specs of `@vok/model/data`. An application does not need them.

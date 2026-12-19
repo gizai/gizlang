@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// JavaScript leaf of sdk/sys/text.giz: the natives that bytes, base64 and decimal numbers need. Ranges that the C runtime
-// faults on (runtime/text.giz) throw here; the decoder accepts exactly what runtime/base64.c accepts. Node and Bun have
+// JavaScript leaf of sdk/sys/text.vok: the natives that bytes, base64 and decimal numbers need. Ranges that the C runtime
+// faults on (runtime/text.vok) throw here; the decoder accepts exactly what runtime/base64.c accepts. Node and Bun have
 // Buffer; a browser (the page client, app/client) has none and takes the paths that need no Buffer.
 
 const Buffer = globalThis.Buffer;
@@ -25,7 +25,7 @@ function latin1(data) {
 }
 
 /** bytes.copyFrom and bytes.copyWithin: SIZE bytes of SOURCE from FROM to DESTINATION at AT; the ranges may overlap. */
-export function gizlang_bytes_copy(destination, at, source, from, size) {
+export function vok_bytes_copy(destination, at, source, from, size) {
     if (size < 0 || at < 0 || from < 0 || at > destination.length - size || from > source.length - size) {
         throw new RangeError("bytes copy: range outside its buffer");
     }
@@ -33,7 +33,7 @@ export function gizlang_bytes_copy(destination, at, source, from, size) {
 }
 
 /** joinRanges: PREFIX, then parts[k] from spans[2k] to spans[2k+1] for each k, in one new buffer. */
-export function gizlang_bytes_join(prefix, parts, spans) {
+export function vok_bytes_join(prefix, parts, spans) {
     const count = parts.length;
     if (spans.length !== 2 * count) { throw new RangeError("bytes join: spans do not match the parts"); }
     let total = prefix.length;
@@ -53,12 +53,12 @@ export function gizlang_bytes_join(prefix, parts, spans) {
     return out;
 }
 /** base64Encode: DATA as padded base64 text. Never fails. */
-export function gizlang_text_base64_encode(data) {
+export function vok_text_base64_encode(data) {
     return { text: Buffer !== undefined ? view(data).toString("base64") : btoa(latin1(data)), error: 0 };
 }
 
 /** base64Decode: TEXT (UTF-8 bytes) as the bytes it encodes. error 1 when it is not padded base64. */
-export function gizlang_text_base64_decode(text) {
+export function vok_text_base64_decode(text) {
     const none = { data: new Uint8Array(0), error: 1 };
     if (text.length % 4 !== 0) { return none; }
     if (text.length === 0) { return { data: new Uint8Array(0), error: 0 }; }
@@ -70,7 +70,7 @@ export function gizlang_text_base64_decode(text) {
     return { data: out, error: 0 };
 }
 
-/** sdk/sys/text.giz hostIndexOf: NEEDLE in HAY[START, END), never found at or past END. */
+/** sdk/sys/text.vok hostIndexOf: NEEDLE in HAY[START, END), never found at or past END. */
 export function hostIndexOf(hay, needle, start, end) {
     // One byte (`<`, a line feed) needs no Buffer view: making one each call was most of a short search.
     if (needle.length === 1) { const at = hay.indexOf(needle[0], start); return at < 0 || at >= end ? -1 : at; }
@@ -86,13 +86,13 @@ export function hostIndexOf(hay, needle, start, end) {
     return -1;
 }
 
-/** sdk/sys/text.giz hostDecimal: the nearest f64 to the decimal number DATA[START, END) spells, as Number reads it. */
+/** sdk/sys/text.vok hostDecimal: the nearest f64 to the decimal number DATA[START, END) spells, as Number reads it. */
 export function hostDecimal(data, start, end) { return Number(latin1(data.subarray(start, end))); }
 
-/** sdk/sys/text.giz hostF64: X as String(x) writes it, in bytes. */
+/** sdk/sys/text.vok hostF64: X as String(x) writes it, in bytes. */
 export function hostF64(x) { return encoder.encode(String(x)); }
 
-// sdk/sys/text.giz hostWordHash: core/collections.giz wordHash, bit for bit, on 16-bit limbs (exact in a double), so no
+// sdk/sys/text.vok hostWordHash: core/collections.vok wordHash, bit for bit, on 16-bit limbs (exact in a double), so no
 // BigInt is made but the result's. A 64-bit value is four limbs, least significant first.
 const P0 = limbs(0xa0761d64, 0x78bd642f); // 11562461410679940143
 const P1 = limbs(0xe7037ed1, 0xa0b428db); // 16646288086500911323

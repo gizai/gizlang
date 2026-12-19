@@ -1,4 +1,4 @@
-// The hidden tests for invoice.ts; tests.giz checks the same facts.
+// The hidden tests for invoice.ts; tests.vok checks the same facts.
 import { addLine, discounted, largest, meanUnitPrice, money, parseQuantity, render, subtotal, total, type Invoice } from "./invoice.ts";
 
 function sample(): Invoice {

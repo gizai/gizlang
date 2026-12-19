@@ -3,20 +3,20 @@
 
 /* CPython itself beside the VM: binary extension modules (a wheel's .so, such as pydantic-core) and CPython's C
  * standard modules (array, _decimal, unicodedata, ...) run in CPython's own object model, built from CPython's source
- * into libgizpython (tools/cli/python.giz pythonRuntime). The VM loads it on the first message (vm/pycapi.giz).
+ * into libvokpython (tools/cli/python.vok pythonRuntime). The VM loads it on the first message (vm/pycapi.vok).
  *
  * The two object worlds meet by one rule. A value (None, bool, int, float, complex, slice, str, bytes, bytearray, and tuple,
- * list, dict, set and frozenset of values) is copied. Every other object stands for itself by a handle: a gizlang
- * object is here an instance of the mirror type of its class (a heap type of metatype GizType whose slots ask gizlang),
- * and a CPython object is there an instance of the mirror class of its type (vm/pycapi.giz capiClass, whose methods ask
+ * list, dict, set and frozenset of values) is copied. Every other object stands for itself by a handle: a vok
+ * object is here an instance of the mirror type of its class (a heap type of metatype VokType whose slots ask vok),
+ * and a CPython object is there an instance of the mirror class of its type (vm/pycapi.vok capiClass, whose methods ask
  * here). Classes named alike in builtins and types are one class on both sides. Within one exchange a copied container
- * is marked, so the same object crossing twice is one copy there; an instance's __dict__ (a view on the gizlang side)
+ * is marked, so the same object crossing twice is one copy there; an instance's __dict__ (a view on the vok side)
  * crosses as such a marked dict. A handle C releases goes back in the next reply, after the reply's values: C forgets
- * the marks before it writes a reply, and gizlang takes the values before it applies the releases.
+ * the marks before it writes a reply, and vok takes the values before it applies the releases.
  *
  * C runs on its own stacks (coroutines), so a request it makes (an attribute, a call, an import) switches back to the
- * gizlang side, which serves it and switches back in. Both directions speak one message shape (op, values, ints) with
- * one op set (OP_*), and values cross in one encoding (put / take; vm/pycapi.giz capiPut / capiTake are the other side). */
+ * vok side, which serves it and switches back in. Both directions speak one message shape (op, values, ints) with
+ * one op set (OP_*), and values cross in one encoding (put / take; vm/pycapi.vok capiPut / capiTake are the other side). */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <stdint.h>
@@ -27,10 +27,10 @@
 
 /* The bridge runs inside CPython, which has no fault to take from it: an allocation the host refuses ends the process
  * with this line, not with a bare abort. */
-static void exhausted(void) { fputs("gizlang: cpython: the host has no memory left\n", stderr); abort(); }
+static void exhausted(void) { fputs("vok: cpython: the host has no memory left\n", stderr); abort(); }
 static void *must(void *p) { if (!p) exhausted(); return p; }
 
-/* ---- the gizlang runtime's stack switch, given by the VM (vm/pycapi.giz gizpython_bind) */
+/* ---- the vok runtime's stack switch, given by the VM (vm/pycapi.vok vokpython_bind) */
 #include "coroutine.h"
 static SwitchFn switch_to; static PrepareFn stack_prepare;
 
@@ -58,20 +58,20 @@ static const char *in_text(In *i, size_t *n) {
     const char *p = (const char *)i->data + i->at; i->at += *n; return p;
 }
 
-/* ---- the ops of both directions (vm/pycapi.giz capiServe serves them there, serve() here) */
+/* ---- the ops of both directions (vm/pycapi.vok capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
        OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD };
-/* The binary operators of OP_BINARY, in vm/pycapi.giz's OP_ADD.. order, then divmod. */
+/* The binary operators of OP_BINARY, in vm/pycapi.vok's OP_ADD.. order, then divmod. */
 static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
     PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
     PyNumber_Rshift, PyNumber_And, PyNumber_Or, PyNumber_Xor, PyNumber_Divmod };
-/* What a class supports beyond attributes, repr, str, hash and comparison: vm/pycapi.giz capiFlags sends them for a gizlang
+/* What a class supports beyond attributes, repr, str, hash and comparison: vm/pycapi.vok capiFlags sends them for a vok
  * class, flags_of() for a CPython type. */
 enum { F_CALL = 1, F_ITER = 2, F_NEXT = 4, F_LEN = 8, F_GETITEM = 16, F_SETITEM = 32, F_CONTAINS = 64, F_GET = 128,
        F_BOOL = 256, F_NUMBER = 512, F_INDEX = 1024, F_INT = 2048, F_FLOAT = 4096, F_UNHASHABLE = 8192, F_FSPATH = 16384 };
 
-/* ---- coroutines: each entry runs on its own stack, so a request can switch back to the gizlang side */
+/* ---- coroutines: each entry runs on its own stack, so a request can switch back to the vok side */
 typedef struct Co {
     void *sp, *caller_sp, *stack;
     uint32_t id;
@@ -99,7 +99,7 @@ static Co *co_new(void) {
 }
 static void co_yield(void) { Co *c = co_current; switch_to(&c->sp, c->caller_sp); }
 
-/* ---- handles: what stands for a gizlang object here, and the CPython objects with a mirror there */
+/* ---- handles: what stands for a vok object here, and the CPython objects with a mirror there */
 typedef struct { int64_t key; int64_t value; } Slot;
 typedef struct { Slot *slots; size_t used, live, mask; } Table;
 static void table_put(Table *t, int64_t key, int64_t value);
@@ -131,7 +131,7 @@ static void table_put(Table *t, int64_t key, int64_t value) {
     }
 }
 static Table proxies;    /* handle -> the object standing for it here (borrowed; a type is held) */
-static Table handles;    /* address of an object standing for a gizlang object -> its handle */
+static Table handles;    /* address of an object standing for a vok object -> its handle */
 static Table mirrored;   /* address of a CPython object with a mirror there (held) -> 1 */
 #define ADDR(o) ((int64_t)(intptr_t)(o))
 static int64_t handle_of(PyObject *o) { return table_get(&handles, ADDR(o)); }
@@ -141,8 +141,8 @@ static void release_handle(int64_t h) {
     releases[release_count++] = h;
 }
 static PyObject *ABSENT;   /* 'X': no value (iteration ended, a deletion) */
-/* A list, dict or set gizlang sent ('m', its index) is a copy; while the exchange that sent it lasts (entries live), C
- * giving it back gives gizlang's own object back ('r'): pydantic-core's schema gather returns dicts of the schema it
+/* A list, dict or set vok sent ('m', its index) is a copy; while the exchange that sent it lasts (entries live), C
+ * giving it back gives vok's own object back ('r'): pydantic-core's schema gather returns dicts of the schema it
  * was given, which pydantic then edits in place. Each copy is held so its address stays its own. */
 static Table taken; static PyObject **held; static size_t held_count, held_capacity; static uint32_t live;
 static void take_mark(PyObject *v, uint32_t index) {
@@ -155,7 +155,7 @@ static void forget_marks(void) {
     for (size_t k = 0; k < n; k++) Py_DECREF(held[k]);
 }
 
-/* ---- requests: C asks the gizlang side, on that side's stack */
+/* ---- requests: C asks the vok side, on that side's stack */
 static void put(Out *o, PyObject *v);
 static PyObject *take(In *i);
 static PyObject *request(int op, int n, PyObject **args, const int64_t *ints, int nints) {
@@ -168,7 +168,7 @@ static PyObject *request(int op, int n, PyObject **args, const int64_t *ints, in
     if (PyErr_Occurred()) { Py_XDECREF(v); return NULL; }
     if (ok) return v;
     if (PyExceptionInstance_Check(v)) PyErr_SetRaisedException(v);
-    else { Py_DECREF(v); PyErr_SetString(PyExc_SystemError, "a gizlang exception crossed as no exception"); }
+    else { Py_DECREF(v); PyErr_SetString(PyExc_SystemError, "a vok exception crossed as no exception"); }
     return NULL;
 }
 static PyObject *ask1(int op, PyObject *a) { return request(op, 1, &a, NULL, 0); }
@@ -178,12 +178,12 @@ static Py_ssize_t ask_size(int op, PyObject *a) { PyObject *r = ask1(op, a); if 
 static int ask_truth(int op, PyObject *a, PyObject *b) { PyObject *r = b ? ask2(op, a, b) : ask1(op, a); if (!r) return -1; int t = r == Py_True; Py_DECREF(r); return t; }
 static PyObject *absent_or(PyObject *v) { if (v == ABSENT) { Py_DECREF(v); return NULL; } return v; }
 
-/* ---- the slots of a mirror type: each asks gizlang */
+/* ---- the slots of a mirror type: each asks vok */
 static PyObject *m_getattro(PyObject *s, PyObject *n) { return ask2(OP_GETATTR, s, n); }
 static int m_setattro(PyObject *s, PyObject *n, PyObject *v) { PyObject *r = ask3(OP_SETATTR, s, n, v ? v : ABSENT); if (!r) return -1; Py_DECREF(r); return 0; }
 static PyObject *m_call(PyObject *s, PyObject *a, PyObject *k) { return ask3(OP_CALL, s, a, k ? k : Py_None); }
 static PyObject *m_repr(PyObject *s) { return ask1(OP_REPR, s); }
-/* os.fspath looks __fspath__ up on the type, which getattro does not reach: a method that asks gizlang's. */
+/* os.fspath looks __fspath__ up on the type, which getattro does not reach: a method that asks vok's. */
 static PyObject *m_fspath(PyObject *s, PyObject *unused) {
     PyObject *n = PyUnicode_InternFromString("__fspath__"); if (!n) return NULL;
     PyObject *f = m_getattro(s, n); Py_DECREF(n); if (!f) return NULL;
@@ -214,11 +214,11 @@ static PyObject *m_pow(PyObject *a, PyObject *b, PyObject *c) {
     return m_binary(6, a, b);
 }
 
-/* ---- GizType: the metatype of mirror types; a mirror type's attributes, calls and checks are its gizlang class's */
+/* ---- VokType: the metatype of mirror types; a mirror type's attributes, calls and checks are its vok class's */
 typedef struct { PyTypeObject *solid; int forwarding; } Extra;   /* the builtin type laying out its instances */
-static PyTypeObject *GizType;
-static Extra *extra_of(PyObject *t) { return (Extra *)PyObject_GetTypeData(t, GizType); }
-static int is_mirror(PyObject *t) { return PyObject_TypeCheck(t, GizType); }
+static PyTypeObject *VokType;
+static Extra *extra_of(PyObject *t) { return (Extra *)PyObject_GetTypeData(t, VokType); }
+static int is_mirror(PyObject *t) { return PyObject_TypeCheck(t, VokType); }
 static PyObject *g_getattro(PyObject *t, PyObject *n) { return handle_of(t) ? ask2(OP_GETATTR, t, n) : PyType_Type.tp_getattro(t, n); }
 static int g_setattro(PyObject *t, PyObject *n, PyObject *v) { return handle_of(t) ? m_setattro(t, n, v) : PyType_Type.tp_setattro(t, n, v); }
 static PyObject *g_call(PyObject *t, PyObject *a, PyObject *k) { return handle_of(t) ? m_call(t, a, k) : PyType_Type.tp_call(t, a, k); }
@@ -227,33 +227,33 @@ static PyObject *g_instancecheck(PyObject *t, PyObject *o) { return ask2(OP_ISIN
 static PyObject *g_subclasscheck(PyObject *t, PyObject *o) { return ask2(OP_ISSUBCLASS, o, t); }
 static PyMethodDef g_methods[] = {
     { "__instancecheck__", g_instancecheck, METH_O, NULL }, { "__subclasscheck__", g_subclasscheck, METH_O, NULL }, { NULL } };
-static int gizlang_types(void) {
+static int vok_types(void) {
     PyType_Slot slots[] = { { Py_tp_getattro, g_getattro }, { Py_tp_setattro, g_setattro }, { Py_tp_call, g_call },
         { Py_tp_repr, g_repr }, { Py_tp_methods, g_methods }, { 0, NULL } };
-    PyType_Spec spec = { "gizlang.type", -(int)sizeof(Extra), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
-    GizType = (PyTypeObject *)PyType_FromSpecWithBases(&spec, (PyObject *)&PyType_Type);
-    return GizType ? 0 : -1;
+    PyType_Spec spec = { "vok.type", -(int)sizeof(Extra), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
+    VokType = (PyTypeObject *)PyType_FromSpecWithBases(&spec, (PyObject *)&PyType_Type);
+    return VokType ? 0 : -1;
 }
 
-/* A forwarding mirror type's `__dict__` and its class's `__slots__` names are GizSlot descriptors asking gizlang: C that
+/* A forwarding mirror type's `__dict__` and its class's `__slots__` names are VokSlot descriptors asking vok: C that
  * sets an attribute past tp_setattro (PyObject_GenericSetAttr, as pydantic-core sets a model's __dict__ and
- * __pydantic_fields_set__) finds them in the type and reaches the gizlang object. */
-typedef struct { PyObject_HEAD PyObject *name; } GizSlot;
-static PyTypeObject *GizSlotType;
-static PyObject *s_get(PyObject *d, PyObject *o, PyObject *t) { (void)t; return o ? ask2(OP_GETATTR, o, ((GizSlot *)d)->name) : Py_NewRef(d); }
+ * __pydantic_fields_set__) finds them in the type and reaches the vok object. */
+typedef struct { PyObject_HEAD PyObject *name; } VokSlot;
+static PyTypeObject *VokSlotType;
+static PyObject *s_get(PyObject *d, PyObject *o, PyObject *t) { (void)t; return o ? ask2(OP_GETATTR, o, ((VokSlot *)d)->name) : Py_NewRef(d); }
 static int s_set(PyObject *d, PyObject *o, PyObject *v) {   /* object.__setattr__, as the generic path means */
-    int64_t plain = 1; PyObject *a[3] = { o, ((GizSlot *)d)->name, v ? v : ABSENT };
+    int64_t plain = 1; PyObject *a[3] = { o, ((VokSlot *)d)->name, v ? v : ABSENT };
     PyObject *r = request(OP_SETATTR, 3, a, &plain, 1); if (!r) return -1; Py_DECREF(r); return 0;
 }
-static void s_dealloc(PyObject *d) { PyTypeObject *t = Py_TYPE(d); Py_XDECREF(((GizSlot *)d)->name); t->tp_free(d); Py_DECREF(t); }
+static void s_dealloc(PyObject *d) { PyTypeObject *t = Py_TYPE(d); Py_XDECREF(((VokSlot *)d)->name); t->tp_free(d); Py_DECREF(t); }
 static int slot_types(void) {
     PyType_Slot slots[] = { { Py_tp_descr_get, s_get }, { Py_tp_descr_set, s_set }, { Py_tp_dealloc, s_dealloc }, { 0, NULL } };
-    PyType_Spec spec = { "gizlang.slot", sizeof(GizSlot), 0, Py_TPFLAGS_DEFAULT, slots };
-    GizSlotType = (PyTypeObject *)PyType_FromSpec(&spec);
-    return GizSlotType ? 0 : -1;
+    PyType_Spec spec = { "vok.slot", sizeof(VokSlot), 0, Py_TPFLAGS_DEFAULT, slots };
+    VokSlotType = (PyTypeObject *)PyType_FromSpec(&spec);
+    return VokSlotType ? 0 : -1;
 }
 static int add_slot(PyObject *t, const char *name, size_t n) {
-    GizSlot *d = PyObject_New(GizSlot, GizSlotType); if (!d) return -1;
+    VokSlot *d = PyObject_New(VokSlot, VokSlotType); if (!d) return -1;
     d->name = PyUnicode_DecodeUTF8(name, (Py_ssize_t)n, NULL);
     if (!d->name) { Py_DECREF(d); return -1; }
     PyObject *dict = PyType_GetDict((PyTypeObject *)t);
@@ -261,10 +261,10 @@ static int add_slot(PyObject *t, const char *name, size_t n) {
     Py_XDECREF(dict); Py_DECREF(d); PyType_Modified((PyTypeObject *)t);
     return r;
 }
-/* NAME of a gizlang class over a CPython base: a GizSlot set as an attribute of its type T, so a special method also
+/* NAME of a vok class over a CPython base: a VokSlot set as an attribute of its type T, so a special method also
  * becomes T's slot (a __repr__ the class defines is T's tp_repr). */
 static int add_method(PyObject *t, const char *name, size_t n) {
-    GizSlot *d = PyObject_New(GizSlot, GizSlotType); if (!d) return -1;
+    VokSlot *d = PyObject_New(VokSlot, VokSlotType); if (!d) return -1;
     d->name = PyUnicode_DecodeUTF8(name, (Py_ssize_t)n, NULL);
     int r = d->name ? PyObject_SetAttr(t, d->name, (PyObject *)d) : -1;
     Py_DECREF(d);
@@ -280,14 +280,14 @@ static void m_dealloc(PyObject *o) {
     /* A heap base's dealloc lets go of the instance's type itself (CPython's subtype_dealloc does the same). */
     if (!(solid->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_DECREF(t);
 }
-/* The mirror type NAME of a gizlang class with BASES. It forwards to gizlang when its instances are laid out by a
+/* The mirror type NAME of a vok class with BASES. It forwards to vok when its instances are laid out by a
  * builtin type (object, int, Exception, ...); a subclass of a CPython type (an extension's) keeps that type's slots. */
 static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) {
     Py_ssize_t n = PyTuple_GET_SIZE(bases);
     PyObject *fixed = PyTuple_New(n);
     if (!fixed) return NULL;
-    for (Py_ssize_t i = 0; i < n; i++) {   /* a metaclass: its mirror is a GizType */
-        PyObject *b = PyTuple_GET_ITEM(bases, i); if (b == (PyObject *)&PyType_Type) b = (PyObject *)GizType;
+    for (Py_ssize_t i = 0; i < n; i++) {   /* a metaclass: its mirror is a VokType */
+        PyObject *b = PyTuple_GET_ITEM(bases, i); if (b == (PyObject *)&PyType_Type) b = (PyObject *)VokType;
         PyTuple_SET_ITEM(fixed, i, Py_NewRef(b));
     }
     PyTypeObject *solid = &PyBaseObject_Type; int forwarding = 1;
@@ -295,7 +295,7 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
         PyObject *b = PyTuple_GET_ITEM(fixed, i);
         if (!PyType_Check(b)) { Py_DECREF(fixed); PyErr_SetString(PyExc_TypeError, "a base of a class is not a class"); return NULL; }
         PyTypeObject *s; int f;
-        if (is_mirror(b) && b != (PyObject *)GizType) { s = extra_of(b)->solid; f = extra_of(b)->forwarding; }
+        if (is_mirror(b) && b != (PyObject *)VokType) { s = extra_of(b)->solid; f = extra_of(b)->forwarding; }
         else { s = (PyTypeObject *)b; f = handle_of(b) != 0; }
         if (s != &PyBaseObject_Type || !f) { solid = s; forwarding = f; }
         if (!f) break;
@@ -333,26 +333,26 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
     slots[k].slot = 0; slots[k].pfunc = NULL;
     char *dup = must(strdup(name));
     PyType_Spec spec = { dup, 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
-    PyObject *t = PyType_FromMetaclass(GizType, NULL, &spec, fixed);
+    PyObject *t = PyType_FromMetaclass(VokType, NULL, &spec, fixed);
     Py_DECREF(fixed);
     if (!t) { free(dup); return NULL; }
     Extra *x = extra_of(t); x->solid = solid; x->forwarding = forwarding;
     return t;
 }
-/* The type of a gizlang object whose class has no forwarding mirror (object itself, a function, a module): one per
+/* The type of a vok object whose class has no forwarding mirror (object itself, a function, a module): one per
  * FLAGS. */
 static PyObject *proxy_types[1 << 15];
 static PyObject *proxy_type(uint32_t flags) {
     flags &= (1 << 15) - 1;
     if (!proxy_types[flags]) {
         PyObject *bases = PyTuple_Pack(1, (PyObject *)&PyBaseObject_Type);
-        proxy_types[flags] = mirror_type("gizlang.object", flags, bases); Py_DECREF(bases);
+        proxy_types[flags] = mirror_type("vok.object", flags, bases); Py_DECREF(bases);
     }
     return proxy_types[flags];
 }
-/* The object standing for gizlang object H, of class T: an instance of its mirror type, holding PAYLOAD (its builtin
+/* The object standing for vok object H, of class T: an instance of its mirror type, holding PAYLOAD (its builtin
  * base's value, or an exception's args) when SOLID. Made by the builtin base, never by T's own __new__ (that asks
- * gizlang). */
+ * vok). */
 static PyObject *stand_in(int64_t h, uint32_t flags, PyObject *t, int solid, PyObject *payload) {
     PyObject *o = NULL;
     if (solid == 2 && PyType_Check(t) && PyType_IsSubtype((PyTypeObject *)t, (PyTypeObject *)PyExc_BaseException)) {
@@ -367,7 +367,7 @@ static PyObject *stand_in(int64_t h, uint32_t flags, PyObject *t, int solid, PyO
         if (o && (b == &PyList_Type || b == &PyDict_Type || b == &PySet_Type || b == &PyByteArray_Type) && b->tp_init(o, args, NULL) < 0) Py_CLEAR(o);
         Py_DECREF(args);
     } else {
-        /* A callable object of a class whose instances are not (a gizlang function's class has no __call__): a proxy. */
+        /* A callable object of a class whose instances are not (a vok function's class has no __call__): a proxy. */
         int fits = is_mirror(t) && extra_of(t)->forwarding && (((PyTypeObject *)t)->tp_call || !(flags & F_CALL));
         PyTypeObject *m = fits ? (PyTypeObject *)t : (PyTypeObject *)proxy_type(flags);
         if (m) o = m->tp_alloc(m, 0);
@@ -376,7 +376,7 @@ static PyObject *stand_in(int64_t h, uint32_t flags, PyObject *t, int solid, PyO
     return o;
 }
 
-/* ---- the encoding of a value (vm/pycapi.giz capiPut / capiTake are the other side) */
+/* ---- the encoding of a value (vm/pycapi.vok capiPut / capiTake are the other side) */
 static uint32_t flags_of(PyTypeObject *t) {
     PyNumberMethods *nb = t->tp_as_number; PyMappingMethods *mp = t->tp_as_mapping; PySequenceMethods *sq = t->tp_as_sequence;
     uint32_t f = 0;
@@ -408,9 +408,9 @@ static void put_items(Out *o, char tag, PyObject *seq) {
     Py_ssize_t n = PySequence_Fast_GET_SIZE(seq); PyObject **items = PySequence_Fast_ITEMS(seq);
     out_u8(o, (uint8_t)tag); out_u32(o, (uint32_t)n); for (Py_ssize_t i = 0; i < n; i++) put(o, items[i]);
 }
-/* A CPython type gizlang has no class for: its name, flags, bases, then the methods its mirror class calls by name
+/* A CPython type vok has no class for: its name, flags, bases, then the methods its mirror class calls by name
  * (KIND 1 for a classmethod or staticmethod), from the types up to the first builtin one. */
-/* A CPython type for gizlang: its mirror class. A type gizlang has a class of its own for (builtins, types) is that class
+/* A CPython type for vok: its mirror class. A type vok has a class of its own for (builtins, types) is that class
  * there, which cannot hold a CPython object; such an object's type crosses as MAPPED, a mirror class under that class,
  * at the type's address + 1 (take 'p' clears the bit). */
 static void put_type(Out *o, PyTypeObject *t, int mapped) {
@@ -543,7 +543,7 @@ static PyObject *take(In *i) {
     case 'm': { uint32_t index = in_u32(i); PyObject *v = take(i); take_mark(v, index); return v; }
     case 'k': { PyObject *v = (PyObject *)(intptr_t)table_get(&proxies, in_i64(i)); return Py_NewRef(v ? v : Py_None); }
     case 'p': return Py_NewRef((PyObject *)(intptr_t)(in_i64(i) & ~(int64_t)1));
-    case 'c': {   /* a gizlang class: its handle, name, flags, bases, its own __slots__ names, then the names it defines */
+    case 'c': {   /* a vok class: its handle, name, flags, bases, its own __slots__ names, then the names it defines */
         int64_t h = in_i64(i); s = in_text(i, &n); char *name = strndup(s, n); uint32_t flags = in_u32(i);
         PyObject *bases = take_seq(i, 0);
         PyObject *t = PyErr_Occurred() ? NULL : mirror_type(name, flags, bases);
@@ -551,13 +551,13 @@ static PyObject *take(In *i) {
         int forwarding = t && extra_of(t)->forwarding;
         if (forwarding && add_slot(t, "__dict__", 8) < 0) Py_CLEAR(t);
         for (uint32_t k = 0, ns = in_u32(i); k < ns; k++) { s = in_text(i, &n); if (t && forwarding && add_slot(t, s, n) < 0) Py_CLEAR(t); }
-        /* Over a CPython base (no forwarding getattro), C finds the gizlang methods on the type. */
+        /* Over a CPython base (no forwarding getattro), C finds the vok methods on the type. */
         for (uint32_t k = 0, ns = in_u32(i); k < ns; k++) { s = in_text(i, &n); if (t && !forwarding && add_method(t, s, n) < 0) Py_CLEAR(t); }
         if (!t) return Py_None;
         bind_handle(h, t);   /* the table holds the type */
         return Py_NewRef(t);
     }
-    case 'h': {   /* a gizlang object: its handle, its class's flags, its class, then whether a payload follows */
+    case 'h': {   /* a vok object: its handle, its class's flags, its class, then whether a payload follows */
         int64_t h = in_i64(i); uint32_t flags = in_u32(i); PyObject *t = take(i); uint8_t solid = in_u8(i);
         PyObject *payload = solid ? take(i) : NULL;
         PyObject *o = PyErr_Occurred() ? NULL : stand_in(h, flags, t, solid, payload);
@@ -565,11 +565,11 @@ static PyObject *take(In *i) {
         return o ? o : Py_None;
     }
     }
-    PyErr_Format(PyExc_SystemError, "bad gizlang message tag %d", tag);
+    PyErr_Format(PyExc_SystemError, "bad vok message tag %d", tag);
     return Py_None;
 }
 
-/* ---- serving gizlang: the ops on CPython objects */
+/* ---- serving vok: the ops on CPython objects */
 static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     (void)n;
     switch (op) {
@@ -604,17 +604,17 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         if (!g) return Py_NewRef(a[0]);
         return g(a[0], a[1] == Py_None ? NULL : a[1], a[2]);
     }
-    case OP_NEW: {   /* a gizlang subclass of a CPython type: made by tp_new; its __init__ reaches OP_INIT, as in type() */
+    case OP_NEW: {   /* a vok subclass of a CPython type: made by tp_new; its __init__ reaches OP_INIT, as in type() */
         PyTypeObject *t = (PyTypeObject *)a[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!PyType_Check(a[0]) || !t->tp_new) { PyErr_SetString(PyExc_TypeError, "cannot create instances"); return NULL; }
-        /* object.__new__ refuses arguments unless the class overrides __init__, which the gizlang subclass does
+        /* object.__new__ refuses arguments unless the class overrides __init__, which the vok subclass does
          * (CPython checks the subclass; T is its C base). */
         if (t->tp_new == PyBaseObject_Type.tp_new) {
             PyObject *none = PyTuple_New(0); PyObject *o = none ? t->tp_new(t, none, NULL) : NULL; Py_XDECREF(none); return o;
         }
         return t->tp_new(t, a[1], k);
     }
-    case OP_INIT: {   /* the tp_init of the CPython type at ints[0], on a gizlang subclass's instance */
+    case OP_INIT: {   /* the tp_init of the CPython type at ints[0], on a vok subclass's instance */
         PyTypeObject *t = (PyTypeObject *)(intptr_t)ints[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!t->tp_init) return Py_None;
         return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
@@ -632,11 +632,11 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         PyObject *r = PyObject_Call(f, a[2], a[3] == Py_None ? NULL : a[3]); Py_DECREF(f); return r;
     }
     }
-    PyErr_Format(PyExc_SystemError, "unknown gizlang op %d", op);
+    PyErr_Format(PyExc_SystemError, "unknown vok op %d", op);
     return NULL;
 }
 
-/* ---- compile(..., PyCF_ONLY_AST): CPython's parser; its tree's classes are _ast's, which gizlang takes from CPython. */
+/* ---- compile(..., PyCF_ONLY_AST): CPython's parser; its tree's classes are _ast's, which vok takes from CPython. */
 static PyObject *parse(PyObject *source, const char *file, const char *mode, int flags) {
     const char *text = PyUnicode_Check(source) ? PyUnicode_AsUTF8(source) : NULL; PyObject *name = PyUnicode_FromString(file);
     if (!text || !name) { Py_XDECREF(name); if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "compile() arg 1 must be a string"); return NULL; }
@@ -644,7 +644,7 @@ static PyObject *parse(PyObject *source, const char *file, const char *mode, int
     Py_DECREF(name);
     return code;
 }
-/* ---- imports: CPython keeps its own modules (builtin ones, and those it loaded); every other module is gizlang's, filed
+/* ---- imports: CPython keeps its own modules (builtin ones, and those it loaded); every other module is vok's, filed
  * in sys.modules as it is there (PyImport_Import reads it back). */
 static PyObject *cpython_import;   /* CPython's builtins.__import__ */
 static int cpython_only;            /* while CPython's own modules load (setup): every import is CPython's */
@@ -699,7 +699,7 @@ static PyObject *load(const char *path, const char *name) {
     return d;
 }
 
-/* The first message: each gizlang class of builtins and types by handle and name; the reply is the handles of those
+/* The first message: each vok class of builtins and types by handle and name; the reply is the handles of those
  * CPython has no class for. */
 static PyObject *setup(In *in) {
     PyObject *builtins = PyEval_GetBuiltins();
@@ -739,7 +739,7 @@ static void co_main(void) {
         char *file = strndup(fl, n1), *mode = strndup(md, n2); int flags = (int)in_u32(in);
         if (!PyErr_Occurred()) r = parse(source, file, mode, flags);
         free(file); free(mode); Py_DECREF(source);
-    } else PyErr_SetString(PyExc_SystemError, "bad gizlang entry");
+    } else PyErr_SetString(PyExc_SystemError, "bad vok entry");
     Out *o = &c->out; o->length = 0;
     if (r) { out_u8(o, 'D'); put(o, r); Py_DECREF(r); }
     else {
@@ -761,7 +761,7 @@ static void co_run(Co *c, const uint8_t **out, size_t *out_length) {
     switch_to(&c->caller_sp, c->sp);
     co_current = outer;
     /* Forgetting the copies first: the mirrors only they held die now, and their handles go back in this reply. Sent
-     * later, gizlang would name a handle C no longer holds and 'k' would find nothing. */
+     * later, vok would name a handle C no longer holds and 'k' would find nothing. */
     if (c->done && --live == 0) forget_marks();
     reply.length = 0;
     uint32_t id = c->id, count = (uint32_t)release_count;
@@ -776,29 +776,29 @@ static int initialize(void) {
     PyConfig config; PyConfig_InitIsolatedConfig(&config);
     config.install_signal_handlers = 0; config.site_import = 0; config.write_bytecode = 0; config.int_max_str_digits = 0;
     config.module_search_paths_set = 1;
-    /* An installed toolchain's library has no build path: the CLI passes its standard library (tools/cli/build.giz). */
-    const char *given = getenv("GIZPYTHONLIB");
-    wchar_t *lib = Py_DecodeLocale(given && *given ? given : GIZPYTHON_LIB, NULL);
+    /* An installed toolchain's library has no build path: the CLI passes its standard library (tools/cli/build.vok). */
+    const char *given = getenv("VOKPYTHONLIB");
+    wchar_t *lib = Py_DecodeLocale(given && *given ? given : VOKPYTHON_LIB, NULL);
     PyStatus st = PyWideStringList_Append(&config.module_search_paths, lib);
     if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config); PyMem_RawFree(lib);
     if (PyStatus_Exception(st)) return -1;
     ABSENT = PyBaseObject_Type.tp_new(&PyBaseObject_Type, PyTuple_New(0), NULL);
-    if (gizlang_types() < 0 || slot_types() < 0) return -1;
+    if (vok_types() < 0 || slot_types() < 0) return -1;
     PyObject *builtins = PyEval_GetBuiltins();
     cpython_import = Py_NewRef(PyDict_GetItemString(builtins, "__import__"));
     PyObject *f = PyCFunction_New(&import_def, NULL);
     return f && PyDict_SetItemString(builtins, "__import__", f) == 0 ? 0 : -1;
 }
 
-/* ---- the library's entries (vm/pycapi.giz calls them) */
-__attribute__((visibility("default"))) void gizpython_bind(SwitchFn sw, PrepareFn prepare) { switch_to = sw; stack_prepare = prepare; }
-__attribute__((visibility("default"))) int gizpython_enter(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+/* ---- the library's entries (vm/pycapi.vok calls them) */
+__attribute__((visibility("default"))) void vokpython_bind(SwitchFn sw, PrepareFn prepare) { switch_to = sw; stack_prepare = prepare; }
+__attribute__((visibility("default"))) int vokpython_enter(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
     if (initialize() < 0) return -1;
     Co *c = co_new(); live++; co_input(c, message, length); co_run(c, out, out_length);
     return 0;
 }
-__attribute__((visibility("default"))) int gizpython_resume(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+__attribute__((visibility("default"))) int vokpython_resume(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
     if (!message || length < 4) return -1;
     uint32_t id; memcpy(&id, message, 4);
     if (id >= co_count) return -1;

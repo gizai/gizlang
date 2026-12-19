@@ -1,11 +1,11 @@
-// Node's path, url, fs, crypto and zlib modules give the same answers on giz as on Node and Bun.
+// Node's path, url, fs, crypto and zlib modules give the same answers on vok as on Node and Bun.
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
-console.log(join("a", "b/../c", "d.ts"), dirname("/a/b/c"), basename("/x/page.ghtml", ".ghtml"), extname("a/b.tar.gz"));
+console.log(join("a", "b/../c", "d.ts"), dirname("/a/b/c"), basename("/x/page.vhtml", ".vhtml"), extname("a/b.tar.gz"));
 console.log(relative("/a/b", "/a/c/d"), resolve("/a", "b", "../c"));
 console.log(fileURLToPath("file:///tmp/a%20b.txt"), pathToFileURL("/tmp/a b.txt").href);
 

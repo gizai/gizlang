@@ -1,9 +1,9 @@
 ---
-description: Declare record models, validation, relations, schema migrations and access policies in Gizlang.
+description: Declare record models, validation, relations, schema migrations and access policies in Vok.
 ---
 # Model your data
 
-This guide owns the record definition: one Gizlang type gives the table, its field rules,
+This guide owns the record definition: one Vok type gives the table, its field rules,
 form inputs, JSON values and access policy. Use [Data access](data-access.md) to open
 external databases, run typed queries, handle transactions and subscribe to changes.
 
@@ -14,17 +14,17 @@ external databases, run typed queries, handle transactions and subscribe to chan
 
 You need:
 
-- The Gizlang toolchain. Refer to the [installation guide](../quickstart.md).
-- Model annotations are in `@giz/model/model`. For the DAL and drivers, see [Data access](data-access.md).
+- The Vok toolchain. Refer to the [installation guide](../quickstart.md).
+- Model annotations are in `@vok/model/model`. For the DAL and drivers, see [Data access](data-access.md).
 
 ## Declare the model
 
-A model is a record type. Annotations from `@giz/model/model` give its table, key, indexes,
+A model is a record type. Annotations from `@vok/model/model` give its table, key, indexes,
 relations and input rules. Each field type gives the column type and the input decoder.
 
-```typescript gizlang
-import {Option} from "gizlang/core";
-import * as Model from "@giz/model/model";
+```typescript vok
+import {Option} from "vok/core";
+import * as Model from "@vok/model/model";
 
 /** An order of a customer. */
 @Model.Table("orders") @Model.Submit("Save")
@@ -43,7 +43,7 @@ export type Order = {
 
 Do these steps:
 
-1. Write the model in a file, for example `model.giz`.
+1. Write the model in a file, for example `model.vok`.
 2. Read the Shape where you need it: `Model.shape<Order>()`. The program reads the declaration, its docs and its
    annotations at run time (`Memory.describe`), so no file is generated and a change of the type is a change of the Shape.
 3. Keep the Shape in a variable when you use it more than once: reading a declaration takes work.
@@ -53,7 +53,7 @@ The Shape is the one type source:
 
 | Use | Function |
 | --- | --- |
-| Table DDL for a dialect (`dialectOf("postgres")`, `"sqlite"` or `"mysql"`, of `@giz/model/sql/types/dialect`) | `Model.ddl(shape, dialect)` |
+| Table DDL for a dialect (`dialectOf("postgres")`, `"sqlite"` or `"mysql"`, of `@vok/model/sql/types/dialect`) | `Model.ddl(shape, dialect)` |
 | Decode a form or a JSON body (every field problem in one rejection) | `Model.read(shape, fields)` |
 | Decode a stored row | `Model.values(shape, row)` |
 | Input attributes and display text | `Forms.inputAttributes(field)`, `Model.display(field, value)` |
@@ -61,22 +61,22 @@ The Shape is the one type source:
 
 ## Try the model in one file
 
-`examples/data/model.giz` uses a record type with no web app. It reads the Shape,
+`examples/data/model.vok` uses a record type with no web app. It reads the Shape,
 makes the table for SQLite, checks a form with two problems, and turns a record into a row and the row into JSON:
-`giz examples/data/model.giz`. Its `// expect:` lines are its output, and a test checks them.
+`vok examples/data/model.vok`. Its `// expect:` lines are its output, and a test checks them.
 
-The program reads the type while it runs. `Memory.describe<T>()` (`gizlang/memory`) gives the declaration of a type
+The program reads the type while it runs. `Memory.describe<T>()` (`vok/memory`) gives the declaration of a type
 with its docs and annotations, `Model.shape<T>()` builds the Shape from it, and `Memory.flatten` and
-`Memory.unflatten<T>` turn any record into words and back (`examples/systems/memory.giz`). Nothing is generated, so a change of the type is a
+`Memory.unflatten<T>` turn any record into words and back (`examples/systems/memory.vok`). Nothing is generated, so a change of the type is a
 change of the Shape on the next build.
 
 ## Query by lambdas
 
-A query takes lambdas over the record, not column names. Each lambda becomes SQL (`gizlang/expr`). A value that it
+A query takes lambdas over the record, not column names. Each lambda becomes SQL (`vok/expr`). A value that it
 captures is read when the query is made.
 
 ```
-import {count, sum} from "gizlang/expr";
+import {count, sum} from "vok/expr";
 type ByState = { state: string; n: i64; cents: i64; };
 const big = db.from<Order>().filter((o) => o.cents >= least).sorted((o) => o.cents, true).limit(10).rows()!;
 const byState = db.from<Order>().summarize((o): ByState => ({ state: o.state, n: count(), cents: sum(o.cents) })).rows()!;
@@ -99,8 +99,8 @@ const every = db.from<Order>().distinct().sorted((o) => o.cents, true).limit(10)
 An action is a function of the app's context and an input record. It gives a record or a rejection. The
 registry is a function in your code, and the web layer, the agent tools and the tests read the same list:
 
-```typescript gizlang
-import * as Model from "@giz/model/model";
+```typescript vok
+import * as Model from "@vok/model/model";
 
 export type Session = { actor: string; };
 type Rename = { id: i64; name: string; };
@@ -148,7 +148,7 @@ For changes to existing values or columns, follow [Migrations and operations](da
 
 ## Control access
 
-The Policy (`@giz/model/policy`) keeps grants on records and the ancestry of records in two
+The Policy (`@vok/model/policy`) keeps grants on records and the ancestry of records in two
 tables. A record inherits the grants of its ancestors.
 
 | Step | Function |
@@ -162,7 +162,7 @@ tables. A record inherits the grants of its ancestors.
 
 `Policy.grant` takes a `Security.ResourceRef` record (`{ space, type, key }`, not a string) and returns a `Policy.Write` executed via `db.write`:
 
-```giz
+```vok
 const tableRef: Security.ResourceRef = { space: app.space, type: "table", key: "products" };
 const grantWrite = Policy.grant(
     Security.Principal.public(),
@@ -182,7 +182,7 @@ grant, its person's grant and its ceiling.
 
 ### Judge rows and fields with the Model
 
-The Gate (`model/gate.giz`, used through `db.as`) applies the Policy to the rows of a Shape, so a page, an API
+The Gate (`model/gate.vok`, used through `db.as`) applies the Policy to the rows of a Shape, so a page, an API
 call, an agent's tool and a job that use one scoped `Db` are judged by one function. A table is the record
 `SPACE/table/NAME`; a row is `SPACE/NAME/KEY` below it, or below the row that its `@Model.Within` field names. A key
 of a judged Shape is a required text or integer. Any text is a key ("user:1", a URL): a part of other characters than
@@ -223,7 +223,7 @@ a group is a record whose grant makes members, a team's role reaches all of its 
 that row with one person. A row's parents come from its own values, so a row that trusted code wrote is judged the same
 as one written through the Gate, and a row under no record of the reader's is read by no one. The condition is plain
 SQL (`OR`, `EXISTS`, `IN (SELECT ...)`): the SQL stores run the same rule. A table of `@Model.Grants` rows
-(gizapp's team members) is read as grants where they are, after `install`: a changed or removed row changes access in
+(vokapp's team members) is read as grants where they are, after `install`: a changed or removed row changes access in
 its own transaction, and an open live page follows it.
 
 A field may be a record of its own or a list. A required nested record is stored as columns prefixed by the field's name
@@ -234,8 +234,8 @@ records remain refused.
 
 ## Show the data
 
-GizApp renders the rows of a Shape into HTML. A filter is a GET form, so it works without
-JavaScript. Refer to [GizApp live updates](app-live.md#live-updates) for DOM patches and
+VokApp renders the rows of a Shape into HTML. A filter is a GET form, so it works without
+JavaScript. Refer to [VokApp live updates](app-live.md#live-updates) for DOM patches and
 [Data access live subscriptions](data-access.md#live-changes)
 for how the DAL delivers committed changes.
 
@@ -243,10 +243,10 @@ for how the DAL delivers committed changes.
 
 | Module | Owns |
 | --- | --- |
-| `@giz/model/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
-| `@giz/model/policy` | Grants, ancestry, roles and record-level access decisions |
-| `@giz/model/gate` | Enforces row and field policy on scoped model operations |
-| `@giz/model/schema` | Checked schema changes before migrations |
+| `@vok/model/model` | `Shape`, type annotations, input decoding, JSON, actions and DDL |
+| `@vok/model/policy` | Grants, ancestry, roles and record-level access decisions |
+| `@vok/model/gate` | Enforces row and field policy on scoped model operations |
+| `@vok/model/schema` | Checked schema changes before migrations |
 
 See [Data access](data-access.md#reference) for connections, drivers, transactions,
 typed queries, external sources and change delivery.

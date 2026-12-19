@@ -1,5 +1,5 @@
 // Experiment B, the JavaScript side: three hot functions of real packages on generated, realistic inputs.
-// The inputs come from the LCG of LangArena's helper, so bench.giz builds the same ones; the checksums agree.
+// The inputs come from the LCG of LangArena's helper, so bench.vok builds the same ones; the checksums agree.
 //   node|bun bench.mjs MODE PKGDIR [WARM_MS TIMED_MS [ONLY]]
 // MODE start: load the packages and exit. none: also build the inputs. once: also call each workload once.
 // warm: build, run each workload WARM_MS untimed, then TIMED_MS timed; print ns per workload call.
@@ -112,7 +112,7 @@ const durations = makeDurations();
 const headers = makeHeaders();
 if (mode === "none") process.exit(0);
 
-// The specialization of bench.giz written in JavaScript, to separate what the shape guard removes from what
+// The specialization of bench.vok written in JavaScript, to separate what the shape guard removes from what
 // native code adds: fields compared in reverse key order, the generic equal() for the other shape.
 function equalAddressHand(a, b) { return a.zip === b.zip && a.city === b.city && a.street === b.street; }
 function equalNumberHand(a, b) { return a === b || (a !== a && b !== b); }

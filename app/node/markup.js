@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The markup of a page on Node, Bun and Deno (`_J`): what tools/cli/ghtml.giz `javascript` lowers markup to. A run of markup is
-// `cat([...])` of fixed strings and holes, written with gizlang/html's own lowering calls, so the bytes are those that
-// compiler/markup.giz writes on giz. A hole is a thunk, run in order. A value is Html, or a Promise when a hole is one
+// The markup of a page on Node, Bun and Deno (`_J`): what tools/cli/vhtml.vok `javascript` lowers markup to. A run of markup is
+// `cat([...])` of fixed strings and holes, written with vok/html's own lowering calls, so the bytes are those that
+// compiler/markup.vok writes on vok. A hole is a thunk, run in order. A value is Html, or a Promise when a hole is one
 // (a region that reads the database): `cat` stays synchronous until the first Promise, so a row of `_R.list` is Html.
-import * as H from "gizlang/html";
-import * as $ from "gizlang/node/runtime.js";
+import * as H from "vok/html";
+import * as $ from "vok/node/runtime.js";
 
 export const string = $.string;
-/** The integers from FROM up to TO, as Gizlang's `range`. */
+/** The integers from FROM up to TO, as Vok's `range`. */
 export function range(from, to) { const out = []; for (let i = from; i < to; i++) { out.push(i); } return out; }
 /** A hole of content, of an attribute (NAME with its space before), of a class value, of a `class:name` directive. */
 export const c = (f) => ({ k: 0, f });

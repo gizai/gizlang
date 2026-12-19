@@ -1,0 +1,799 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Walks of a value by the layout descriptor the compiler emits (value_layout.h): trace its Refs for a collection, count
+// its buffers as generated dup and drop do, encode it into one buffer independently of its position (replay) and decode
+// it again, and flatten it into words a program reads (vok/memory flatten). Descriptors are trusted compiler
+// constants; each one is still checked before its first use, and a walk is bounded in depth.
+import {
+    Export,
+    machine_atomicLoad as loadAcquire,
+    machine_atomicStore as storeRelease,
+    machine_compareExchange as compareExchange,
+    machine_fetchAdd as fetchAdd
+} from "vok/target";
+import {bufferTake, bufferFree, run2, run3, word, setWord, half, codeRetain, codeRelease} from "memory";
+import {faultReason, faultMore} from "fault";
+import {FAULT_TASK} from "os";
+
+declare function calloc(count: i64, size: i64): i64 effects { io } from "c";
+declare function free(address: i64): void effects { io } from "c";
+declare function memmove(to: i64, from: i64, count: i64): i64 effects { io } from "c";
+declare function memset(to: i64, value: i32, count: i64): i64 effects { io } from "c";
+// The heap's visit of an edge a trace reached (heap.vok): a C symbol of this package, so the call needs no import.
+declare function vok_heap_edge(heap: i64, edge: i64): i32 effects { io } from "c";
+declare function vok_heap_seen(heap: i64, address: i64, element: i64, length: i64): i32 effects { io } from "c";
+
+// The kinds of value_layout.h.
+const SCALAR: i64 = 1;
+const REF: i64 = 2;
+const BYTES: i64 = 3;
+const VECTOR: i64 = 4;
+const PRODUCT: i64 = 5;
+const VARIANT: i64 = 6;
+const CALLABLE: i64 = 7;
+const BOXED: i64 = 8;
+// The errors of value_layout.h.
+const ARGUMENT: i64 = -40401;
+const LIMIT: i64 = -40402;
+const TAG: i64 = -40403;
+const MAX_FIELDS: i64 = 1000000;
+const MAX_DEPTH: i64 = 128;
+// max_align_t on every 64-bit target.
+const MAX_ALIGN: i64 = 16;
+const INT64_MAX: i64 = 9223372036854775807;
+// A Vok_ValueLayout: kind and count (32 bits each), size, alignment, fields, element, tag offset, live owner cell.
+const L_KIND: i64 = 0;
+const L_COUNT: i64 = 4;
+const L_SIZE: i64 = 8;
+const L_ALIGNMENT: i64 = 16;
+const L_FIELDS: i64 = 24;
+const L_ELEMENT: i64 = 32;
+const L_TAG: i64 = 40;
+const L_OWNER: i64 = 48;
+// A Vok_ValueField: its offset and layout.
+const FIELD_BYTES: i64 = 16;
+// A Vok_CallableBox: code, drop, mark, the captures' layout and offset.
+const BOX_DROP: i64 = 8;
+const BOX_MARK: i64 = 16;
+const BOX_CAPTURES: i64 = 24;
+const BOX_OFFSET: i64 = 32;
+const BOX_BYTES: i64 = 40;
+
+// The walks. TRACE visits each Ref; TRANSFER refuses a value that holds one; RETAIN and DROP count the top-level buffers
+// as generated dup and drop do; MEASURE sizes ENCODE, which writes a value into one buffer whose slices hold offsets into
+// it; DECODE gives each slice of such a buffer its own buffer, and RELEASE frees a partly decoded value again.
+const MEASURE: i64 = 1;
+const TRACE: i64 = 3;
+const TRANSFER: i64 = 4;
+const RELEASE: i64 = 5;
+const ENCODE: i64 = 6;
+const DECODE: i64 = 7;
+const RETAIN: i64 = 8;
+const DROP: i64 = 9;
+// OWNED sums the bytes of every buffer a value owns, through its elements, for Memory.census (heap.vok visit): a census
+// that counted an object's own buffers only (held) named no holder of a stage's 1.5 GB of kinds' vertices.
+const OWNED: i64 = 10;
+// The least bytes of a buffer that a census asks the holder of (owners): a large block is far past it.
+const OWNERS_LEAST: i64 = 32768;
+/** A walk: its mode, the buffer ENCODE writes or DECODE reads (CURSOR of CAPACITY bytes), STATE (the heap a trace
+ * marks in; the context whose buffers DECODE takes and DROP and RELEASE give back), and the values TRACE visited, what a
+ * collection pays for a root. */
+type Walk = { mode: i64; cursor: i64; capacity: i64; backing: i64; state: i64; steps: i64; };
+function walkOf(mode: i64, state: i64): Walk { return {mode, cursor: 0, capacity: 0, backing: 0, state, steps: 0}; }
+
+
+function kindOf(layout: i64): i64 { return half(layout, L_KIND) & 0x7fffffff; }
+function codeCell(layout: i64): i64 {
+    return layout !== 0 && (half(layout, L_KIND) & 0x80000000) !== 0 ? word(layout, L_OWNER) : 0;
+}
+/** Live metadata carries its owning module cell after the fixed layout prefix. */
+@Export("vok_value_code_retain")
+export function retainCode(layout: i64): i64 {
+    return codeRetain(codeCell(layout));
+}
+@Export("vok_value_code_release")
+export function releaseCode(layout: i64): void {
+    const cell = codeCell(layout);
+    codeRelease(cell !== 0 ? word(cell, 0) : 0);
+}
+function countOf(layout: i64): i64 { return half(layout, L_COUNT); }
+function sizeAt(layout: i64): i64 { return word(layout, L_SIZE); }
+function writes(walk: Walk): bool { return walk.mode === ENCODE || walk.mode === DECODE; }
+
+// The counted-buffer protocol of generated code (compiler/ownership.vok vok_rc_retain and _release): the count is at
+// data-16. A count n>0 is owned by this thread; -1-n is shared (atomic); -1 is immortal; 0 leases a live constant.
+function retainBuffer(address: i64): void {
+    if (address === 0) { return; }
+    const block = address - 16; const count = signed(loadAcquire(block), 64);
+    if (count === 0) { const meta = word(address, -24); if (meta !== 0) { codeRetain(meta); } return; }
+    if (count >= 0) { setWord(block, 0, count + 1); } else if (count < -1) { fetchAdd(block, wrappingSub(0u, 1u)); }
+}
+/** Drops one owner of the buffer at ADDRESS: whether that was its last. */
+function releaseBuffer(address: i64): bool {
+    if (address === 0) { return false; }
+    const block = address - 16; const count = signed(loadAcquire(block), 64);
+    if (count === 0) { const meta = word(address, -24); if (meta !== 0) { codeRelease(word(meta, 0)); } return false; }
+    if (count >= 0) { setWord(block, 0, count - 1); return count === 1; }
+    if (count < -1) { return fetchAdd(block, 1u) === wrappingSub(0u, 2u); }
+    return false;
+}
+
+/** 0 when LAYOUT is a well-formed descriptor, else ARGUMENT. */
+function validLayout(layout: i64): i64 {
+    if (layout === 0) { return ARGUMENT; }
+    const alignment = word(layout, L_ALIGNMENT); const size = sizeAt(layout); const kind = kindOf(layout);
+    if (alignment <= 0 || alignment > MAX_ALIGN || (alignment & (alignment - 1)) !== 0 || size % alignment !== 0) { return ARGUMENT; }
+    if (kind < SCALAR || kind > BOXED) { return ARGUMENT; }
+    if (kind === BOXED && (size !== 8 || countOf(layout) > 255)) { return ARGUMENT; }
+    if ((kind === REF || kind === CALLABLE) && size !== 8) { return ARGUMENT; }
+    if ((kind === BYTES || kind === VECTOR) && size !== 16) { return ARGUMENT; }
+    if ((kind === PRODUCT || kind === VARIANT) && ((word(layout, L_FIELDS) === 0 && countOf(layout) !== 0) || countOf(layout) > MAX_FIELDS)) {
+        return ARGUMENT;
+    }
+    if (kind === VARIANT && (word(layout, L_TAG) > size || 8 > size - word(layout, L_TAG))) { return ARGUMENT; }
+    if (kind === VECTOR && (word(layout, L_ELEMENT) === 0 || sizeAt(word(layout, L_ELEMENT)) === 0)) { return ARGUMENT; }
+    return 0;
+}
+
+// Descriptors are immutable compiler constants, so their admission and their Ref reachability are facts of an address.
+// A direct-mapped cache keeps TRACE from deriving them again for every value at every collection: these checks took 61%
+// of the CPU of a VokDB count over 100 rows (scale case DB-6). One word an entry, the address in the low 56 bits, then
+// REFS (bits 56-57) and OWNS (58-59): 0 unknown, 1 can hold a Ref (owns a counted buffer outside every Ref), 2 cannot.
+// One word is read and written whole, so threads share the cache without a lock. A live generation's descriptors are
+// unmapped when it closes, and a later one may take their addresses: forget() empties the cache then. Leaving them out
+// of the cache derived the facts again at every trace: 9 s of a VokDB test file's 35 s as a generation (2026-11-11).
+const FACTS: i64 = 8192;
+const FACT_ADDRESS: u64 = 0x00ffffffffffffffu;
+let facts: u64 = 0u;
+function factCell(layout: i64): i64 {
+    if (layout === 0 || (unsigned(layout, 64) & ~FACT_ADDRESS) !== 0u) { return 0; }
+    let table = signed(loadAcquire(i64(_mem_static(facts))), 64);
+    if (table === 0) {
+        const made = calloc(FACTS, 8); if (made === 0) { return 0; }
+        const won = compareExchange(i64(_mem_static(facts)), 0u, unsigned(made, 64));
+        if (won === 0u) { table = made; } else { free(made); table = signed(won, 64); }
+    }
+    const address = unsigned(layout, 64);
+    return table + signed(((address >> 4u) ^ (address >> 14u)) & unsigned(FACTS - 1, 64), 64) * 8;
+}
+/** Forgets every fact: the live host calls it after it unmaps a generation, whose values are gone by then (each held
+ * its module, retainCode), so no thread derives a fact of an unmapped descriptor after this. */
+@Export("vok_value_forget")
+export function forget(): void {
+    const table = signed(loadAcquire(i64(_mem_static(facts))), 64);
+    if (table !== 0) { for (let i: i64 = 0; i < FACTS; i += 1) { storeRelease(table + i * 8, 0u); } }
+    // A plan in use by another thread stays valid: only the table forgets it, and its memory is kept.
+    const planned = signed(loadAcquire(i64(_mem_static(plans))), 64);
+    if (planned !== 0) { for (let i: i64 = 0; i < PLANS; i += 1) { storeRelease(planned + i * 8, 0u); } }
+}
+/** The cell's word when it holds LAYOUT's facts, else LAYOUT's address with none known. */
+function factOf(cell: i64, layout: i64): u64 {
+    if (cell === 0) { return unsigned(layout, 64); }
+    const known = loadAcquire(cell);
+    return (known & FACT_ADDRESS) === unsigned(layout, 64) ? known : unsigned(layout, 64);
+}
+function mergeFact(cell: i64, layout: i64, mask: u64, bits: u64): void {
+    if (cell === 0) { return; }
+    const address = unsigned(layout, 64);
+    let current = loadAcquire(cell);
+    for (let tries: i64 = 0; tries < 8; tries += 1) {
+        const base = (current & FACT_ADDRESS) === address ? current : address;
+        const desired = (base & ~mask) | bits;
+        const seen = compareExchange(cell, current, desired);
+        if (seen === current) { return; }
+        current = seen;
+    }
+}
+function refsOf(fact: u64): i64 { return i64((fact >> 56u) & 3u); }
+function ownsOf(fact: u64): i64 { return i64((fact >> 58u) & 3u); }
+function admitted(layout: i64): i64 {
+    if (layout === 0) { return ARGUMENT; }
+    const cell = factCell(layout); const known = cell !== 0 ? loadAcquire(cell) : 0u;
+    if (cell !== 0 && (known & FACT_ADDRESS) === unsigned(layout, 64)) { return 0; }
+    const error = validLayout(layout); if (error === 0) { mergeFact(cell, layout, 0u, 0u); }
+    return error;
+}
+/** Whether a value of LAYOUT can reach a Ref, with the descriptors above it in PATH (DEPTH of them): FOUND is set. A
+ * back-edge of a recursive type adds no new kind; past the depth limit the answer is yes, and the value walk checks. */
+function referenceCapable(layout: i64, path: i64, depth: i64, found: mut bool): i64 {
+    if (depth > MAX_DEPTH) { found = true; return 0; }
+    for (let i: i64 = 0; i < depth; i += 1) { if (word(path, i * 8) === layout) { return 0; } }
+    const known = factOf(factCell(layout), layout);
+    if (layout !== 0 && refsOf(known) !== 0) { if (refsOf(known) === 1) { found = true; } return 0; }
+    setWord(path, depth * 8, layout);
+    const error = validLayout(layout); if (error !== 0) { return error; }
+    const kind = kindOf(layout);
+    if (kind === REF || kind === CALLABLE || (kind === BOXED && countOf(layout) !== 0)) { found = true; return 0; }
+    if (kind === VECTOR) { return referenceCapable(word(layout, L_ELEMENT), path, depth + 1, found); }
+    if (kind === PRODUCT || kind === VARIANT) {
+        const fields = word(layout, L_FIELDS);
+        for (let i: i64 = 0; i < countOf(layout) && !found; i += 1) {
+            const offset = word(fields, i * FIELD_BYTES); const field = word(fields, i * FIELD_BYTES + 8);
+            if (field === 0 || offset > sizeAt(layout) || sizeAt(field) > sizeAt(layout) - offset) { return ARGUMENT; }
+            const failed = referenceCapable(field, path, depth + 1, found); if (failed !== 0) { return failed; }
+        }
+    }
+    return 0;
+}
+/** Whether a value of LAYOUT can reach a Ref (FOUND), kept once computed from depth 0. */
+function references(layout: i64, found: mut bool): i64 {
+    const cell = factCell(layout); const known = factOf(cell, layout);
+    if (layout !== 0 && refsOf(known) !== 0) { found = refsOf(known) === 1; return 0; }
+    const path = calloc(MAX_DEPTH + 1, 8); if (path === 0) { found = true; return 0; }
+    let got = false; const error = referenceCapable(layout, path, 0, got); free(path);
+    if (error !== 0) { return error; }
+    mergeFact(cell, layout, 3u << 56u, got ? 1u << 56u : 2u << 56u); found = got; return 0;
+}
+/** Whether a value of LAYOUT can own a counted buffer: RETAIN, DROP and RELEASE skip a field that cannot, as TRACE skips
+ * one that cannot hold a Ref. They were most of the walks of a VokDB COPY. */
+function owning(layout: i64, depth: i64): bool {
+    if (depth > MAX_DEPTH) { return true; }
+    const kind = kindOf(layout);
+    if (kind === BYTES || kind === VECTOR || kind === CALLABLE) { return true; }
+    if (kind === PRODUCT || kind === VARIANT) {
+        const fields = word(layout, L_FIELDS);
+        for (let i: i64 = 0; i < countOf(layout); i += 1) {
+            const field = word(fields, i * FIELD_BYTES + 8);
+            if (field === 0 || validLayout(field) !== 0 || owning(field, depth + 1)) { return true; }
+        }
+    }
+    return false;
+}
+function owns(layout: i64): bool {
+    const cell = factCell(layout); const known = factOf(cell, layout);
+    if (ownsOf(known) !== 0) { return ownsOf(known) === 1; }
+    const got = validLayout(layout) !== 0 || owning(layout, 0);
+    mergeFact(cell, layout, 3u << 58u, got ? 1u << 58u : 2u << 58u); return got;
+}
+/** Whether WALK has anything to do below LAYOUT. Leaf kinds answer without the cache: most fields are scalars. */
+function needed(walk: Walk, layout: i64): bool {
+    const kind = kindOf(layout);
+    // OWNED counts buffers: it goes where a drop would, so a census passes a Vec of plain records in one step.
+    if (walk.mode === RETAIN || walk.mode === DROP || walk.mode === RELEASE || walk.mode === OWNED) {
+        if (kind === SCALAR || kind === REF || kind === BOXED) { return false; }
+        if (kind === BYTES || kind === VECTOR || kind === CALLABLE) { return true; }
+        return owns(layout);
+    }
+    if ((walk.mode === TRACE || walk.mode === TRANSFER) && (kind === SCALAR || kind === BYTES)) { return false; }
+    if (walk.mode === TRACE || walk.mode === TRANSFER) { let found = true; if (references(layout, found) !== 0) { return true; } return found; }
+    return true;
+}
+/** Room for BYTES at ALIGNMENT in the buffer WALK writes: their offset, or -1 when they do not fit. */
+function reserve(walk: mut Walk, bytes: i64, alignment: i64): i64 {
+    const padding = (0 - walk.cursor) & (alignment - 1);
+    if (walk.cursor > walk.capacity || padding > walk.capacity - walk.cursor || bytes > walk.capacity - walk.cursor - padding) { return -1; }
+    const offset = walk.cursor + padding; walk.cursor = offset + bytes; return offset;
+}
+/** A Ref (or a boxed word's reference, bit 63 set: heap.vok lookupEdge) that a trace reached. */
+function visited(walk: Walk, reference: i64): i64 {
+    if (walk.mode === TRANSFER) {
+        // The fault's name alone ("used after it ended or closed") sent a Desk's owner to the wrong place (2026-11-12).
+        faultReason(FAULT_TASK, i64(_mem_static("a value that goes to another thread holds a reference (an object, a Ref), which stays in the thread that made it: make it in the thread that uses it. Where: the reference")), 170);
+        return FAULT_TASK;
+    }
+    return i64(vok_heap_edge(walk.state, reference));
+}
+/** ERROR as it is; a transfer's refusal also says one more step of the path from the reference out to the value:
+ * WHAT (COUNT bytes), then N when it is not negative. Fields, cases and elements count from 0. */
+function within(walk: Walk, error: i64, what: i64, count: i64, n: i64): i64 {
+    if (error === FAULT_TASK && walk.mode === TRANSFER) { faultMore(what, count, n); }
+    return error;
+}
+function walkField(walk: mut Walk, parent: i64, index: i64, source: i64, target: i64, depth: i64): i64 {
+    const fields = word(parent, L_FIELDS); const offset = word(fields, index * FIELD_BYTES); const field = word(fields, index * FIELD_BYTES + 8);
+    if (field === 0 || offset > sizeAt(parent) || sizeAt(field) > sizeAt(parent) - offset) { return ARGUMENT; }
+    if (target === 0 && !needed(walk, field)) { return 0; }
+    return walkValue(walk, field, source + offset, target !== 0 ? target + offset : 0, depth + 1);
+}
+function walkValue(walk: mut Walk, layout: i64, source: i64, target: i64, depth: i64): i64 {
+    if (depth > MAX_DEPTH) { return LIMIT; }
+    walk.steps += 1;
+    const admission = admitted(layout); if (admission !== 0) { return admission; }
+    const kind = kindOf(layout); const size = sizeAt(layout);
+    if (kind === SCALAR) { if (writes(walk) && size !== 0) { memmove(target, source, size); } return 0; }
+    if (kind === REF || kind === BOXED) {
+        const value = word(source, 0);
+        if (writes(walk)) { setWord(target, 0, value); }
+        if (walk.mode !== TRACE && walk.mode !== TRANSFER) { return 0; }
+        if (kind === REF) { return value !== 0 ? visited(walk, value) : 0; }
+        const bits = unsigned(value, 64);
+        const tags = unsigned(countOf(layout), 64);
+        const reference = (bits >> 51u) === 0x1FFFu && ((tags >> ((bits >> 48u) & 7u)) & 1u) !== 0u && (bits & 0xffffffffffffu) !== 0u;
+        return reference ? visited(walk, signed((1u << 63u) | (bits & 0xffffffffffffu), 64)) : 0;
+    }
+    if (kind === CALLABLE) {
+        const address = word(source, 0);
+        if (writes(walk)) { setWord(target, 0, 0); }
+        if (walk.mode === ENCODE || walk.mode === DECODE) { return ARGUMENT; }
+        if (address === 0) { return 0; }
+        const captures = word(address, BOX_CAPTURES); const offset = word(address, BOX_OFFSET);
+        if (
+            word(address, 0) === 0 || word(address, BOX_DROP) === 0 || word(address, BOX_MARK) === 0 || validLayout(captures) !== 0
+                || offset < BOX_BYTES || offset % word(captures, L_ALIGNMENT) !== 0 || offset > INT64_MAX - sizeAt(captures)
+        ) {
+            return ARGUMENT;
+        }
+        if (walk.mode === RETAIN) { retainBuffer(address); return 0; }
+        // The box's own drop releases its captures (compiler/ownership.vok emitFunctionValueOps).
+        if (walk.mode === DROP) {
+            if (releaseBuffer(address)) {
+                run2(unsigned(word(address, BOX_DROP), 64), walk.state, address);
+                releaseCode(captures); bufferFree(walk.state, address);
+            }
+            return 0;
+        }
+        // A collection walks what a shared function captures once (heap.vok seen).
+        if (walk.mode === TRACE && vok_heap_seen(walk.state, address, captures, 1) !== 0) { return 0; }
+        return within(walk, walkValue(walk, captures, address + offset, 0, depth + 1), i64(_mem_static(" in what a function captures")), 28, -1);
+    }
+    if (kind === PRODUCT) {
+        if (writes(walk) && size !== 0) { memset(target, 0, size); }
+        for (let i: i64 = 0; i < countOf(layout); i += 1) {
+            const error = within(walk, walkField(walk, layout, i, source, target, depth), i64(_mem_static(" in field ")), 10, i);
+            if (error !== 0) { return error; }
+        }
+        return 0;
+    }
+    if (kind === VARIANT) {
+        const at = word(layout, L_TAG); const tag = word(source, at);
+        if (tag < 0 || tag >= countOf(layout)) { return TAG; }
+        // The tag is written before the payload, so a partly written value still names the case whose buffers RELEASE
+        // must free, and again after it, since a case's field layout may span the tag word.
+        if (writes(walk)) { memset(target, 0, size); setWord(target, at, tag); }
+        const error = within(walk, walkField(walk, layout, tag, source, target, depth), i64(_mem_static(" in case ")), 9, tag);
+        if (writes(walk)) { setWord(target, at, tag); }
+        return error;
+    }
+    // BYTES and VECTOR: a slice, its address and length.
+    const address = word(source, 0); const length = word(source, 8);
+    if (length < 0 || (address === 0 && length !== 0)) { return ARGUMENT; }
+    let stride: i64 = 1; let alignment: i64 = 1; let element: i64 = 0;
+    if (kind === VECTOR) {
+        element = word(layout, L_ELEMENT);
+        const error = admitted(element); if (error !== 0) { return error; }
+        stride = sizeAt(element); alignment = word(element, L_ALIGNMENT);
+    }
+    if (length > INT64_MAX / stride) { return LIMIT; }
+    const bytes = length * stride;
+    let input = address;
+    if (walk.mode === DECODE && bytes !== 0) {
+        if (address > walk.capacity || bytes > walk.capacity - address) { return ARGUMENT; }
+        input = walk.backing + address;
+    }
+    const elementKind = element !== 0 ? kindOf(element) : SCALAR;
+    const leaf = element === 0 || elementKind === SCALAR || elementKind === REF || elementKind === BOXED;
+    if (walk.mode === OWNED) {
+        if (address !== 0 && word(address - 16, 0) > 0) { walk.cursor += (word(address - 16, 8) & ((1 << 62) - 1)) + 16; }
+        // A census's large blocks (owners): only a buffer of a large block's size is looked up.
+        if (walk.backing !== 0 && address !== 0 && (word(address - 16, 8) & ((1 << 62) - 1)) >= OWNERS_LEAST) {
+            for (let k: i64 = 0; k < walk.capacity; k += 1) { if (word(walk.backing, k * 24) === address && word(walk.backing, k * 24 + 8) === 0) { setWord(walk.backing, k * 24 + 8, 1); } }
+        }
+        if (!leaf && needed(walk, element)) { for (let i: i64 = 0; i < length; i += 1) { const error = walkValue(walk, element, input + i * stride, 0, depth + 1); if (error !== 0) { return error; } } }
+        return 0;
+    }
+    // A buffer's elements are its own: a count covers everything below it.
+    if (walk.mode === RETAIN) { retainBuffer(address); return 0; }
+    if (walk.mode === DROP || walk.mode === RELEASE) {
+        if (walk.mode === DROP && !releaseBuffer(address)) { return 0; }
+        if (!leaf) {
+            for (let i: i64 = 0; i < length; i += 1) {
+                const error = walkValue(walk, element, input + i * stride, 0, depth + 1); if (error !== 0) { return error; }
+            }
+        }
+        if (walk.mode === DROP) { bufferFree(walk.state, address); }
+        else if (address !== 0) { bufferFree(walk.state, address); }
+        return 0;
+    }
+    let output: i64 = 0;
+    if ((walk.mode === MEASURE || walk.mode === ENCODE) && bytes !== 0) {
+        const offset = reserve(walk, bytes, alignment); if (offset < 0) { return LIMIT; }
+        if (walk.mode === ENCODE) { output = walk.backing + offset; }
+    }
+    if (walk.mode === DECODE && bytes !== 0) {
+        output = bufferTake(walk.state, bytes, 0); if (output === 0) { return LIMIT; }
+    }
+    if (writes(walk)) {
+        // Elements with storage of their own are written one by one below; until then they are zero, which RELEASE skips.
+        if (bytes !== 0) { if (leaf) { memmove(output, input, bytes); } else { memset(output, 0, bytes); } }
+        setWord(target, 0, walk.mode === ENCODE && output !== 0 ? output - walk.backing : output); setWord(target, 8, length);
+    }
+    if (element === 0 || elementKind === SCALAR) { return 0; }
+    const tracing = walk.mode === TRACE || walk.mode === TRANSFER;
+    if ((elementKind === REF || elementKind === BOXED) && !tracing) { return 0; }
+    if (tracing) { let found = false; const error = references(element, found); if (error !== 0) { return error; } if (!found) { return 0; } }
+    // A collection walks a buffer that many values share once (heap.vok seen).
+    if (walk.mode === TRACE && vok_heap_seen(walk.state, address, element, length) !== 0) { return 0; }
+    for (let i: i64 = 0; i < length; i += 1) {
+        const error = within(
+            walk, walkValue(walk, element, input + i * stride, output !== 0 ? output + i * stride : 0, depth + 1),
+            i64(_mem_static(" in element ")), 12, i
+        );
+        if (error !== 0) { return error; }
+    }
+    return 0;
+}
+
+/** A value that crosses Worlds (a task's argument or result) holds no Ref: FAULT_TASK when it does. */
+@Export("vok_value_transfer")
+export function transfer(layout: i64, value: i64): i32 {
+    if (value === 0) { return ARGUMENT; }
+    let walk = walkOf(TRANSFER, 0);
+    const error = walkValue(walk, layout, value, 0, 0); if (error === 0) { return 0; }
+    // A reference said itself and the path to it (visited, within); the caller says whose value it is (task.c).
+    if (error !== FAULT_TASK) {
+        faultReason(FAULT_TASK, i64(_mem_static("a value that goes to another thread could not be read (its layout is not valid)")), 79);
+    }
+    return FAULT_TASK;
+}
+/** Every Ref VALUE reaches, to HEAP's edge visit (heap.vok edge); the values walked add to the word at STEPS. */
+export function traceCounted(layout: i64, value: i64, heap: i64, steps: i64): i64 {
+    if (value === 0) { return ARGUMENT; }
+    let walk = walkOf(TRACE, heap);
+    const error = walkValue(walk, layout, value, 0, 0); setWord(steps, 0, word(steps, 0) + walk.steps); return error;
+}
+/** trace for a type's compiled walk (compiler/heaptype.vok): a callable's captures and a Memory.Boxed word. */
+@Export("vok_value_trace")
+export function trace(layout: i64, value: i64, heap: i64): i32 {
+    if (value === 0) { return ARGUMENT; }
+    let walk = walkOf(TRACE, heap); return walkValue(walk, layout, value, 0, 0);
+}
+@Export("vok_value_may_hold_refs")
+export function mayHoldRefs(layout: i64): i32 {
+    let found = true; if (references(layout, found) !== 0) { return 1; }
+    return found ? 1 : 0;
+}
+/** One more owner of VALUE's buffers, as generated dup gives (no copy). */
+@Export("vok_value_retain")
+export function retain(layout: i64, value: i64): void {
+    if (layout === 0 || value === 0 || !owns(layout)) { return; }
+    let walk = walkOf(RETAIN, 0); walkValue(walk, layout, value, 0, 0);
+}
+/** One owner fewer of VALUE's buffers, freeing those it held last, as generated drop does; VALUE is zero after. */
+@Export("vok_value_drop")
+export function drop(layout: i64, value: i64, context: i64): void {
+    if (layout === 0 || value === 0) { return; }
+    if (owns(layout)) { let walk = walkOf(DROP, context); walkValue(walk, layout, value, 0, 0); }
+    if (sizeAt(layout) !== 0) { memset(value, 0, sizeAt(layout)); }
+}
+/** VALUE written into the CAPACITY bytes at BUFFER, the root first, so every slice's offset is past it and never 0;
+ * without a buffer it only measures, from the same start, so the size is exact. The bytes used go to USED. */
+@Export("vok_value_encode")
+export function encode(layout: i64, value: i64, buffer: i64, capacity: i64, used: i64): i32 {
+    if (used !== 0) { setWord(used, 0, 0); }
+    if (layout === 0 || value === 0 || used === 0 || capacity < 0) { return ARGUMENT; }
+    if (sizeAt(layout) > capacity) { return LIMIT; }
+    let walk = walkOf(buffer !== 0 ? ENCODE : MEASURE, 0); walk.capacity = capacity; walk.backing = buffer; walk.cursor = sizeAt(layout);
+    const error = walkValue(walk, layout, value, buffer, 0);
+    if (error === 0) { setWord(used, 0, walk.cursor); }
+    return error;
+}
+/** The encoded value in the LENGTH bytes at BUFFER into DESTINATION, each slice in a new buffer of CONTEXT; on an error
+ * what was built is freed and DESTINATION is zero. */
+@Export("vok_value_decode")
+export function decode(layout: i64, buffer: i64, length: i64, destination: i64, context: i64): i32 {
+    if (layout === 0 || buffer === 0 || destination === 0 || context === 0 || length < 0) { return ARGUMENT; }
+    if (sizeAt(layout) > length) { return ARGUMENT; }
+    let walk = walkOf(DECODE, context); walk.capacity = length; walk.backing = buffer;
+    const error = walkValue(walk, layout, buffer, destination, 0);
+    if (error !== 0) {
+        walk.mode = RELEASE; walkValue(walk, layout, destination, 0, 0);
+        if (sizeAt(layout) !== 0) { memset(destination, 0, sizeAt(layout)); }
+    }
+    return error;
+}
+
+// The flat form of a value (vok/memory flatten, unflatten): little-endian 8-byte words that a program reads without
+// knowing the layout. A node is its layout's kind, then SCALAR, REF and BOXED the value zero-extended to a word; BYTES its
+// length and the bytes padded to words; VECTOR its count and each element; PRODUCT its field count and each field;
+// VARIANT its tag and the active case's payload. A callable has no flat form.
+/** Words being written into BUFFER (none: only counted), CURSOR of CAPACITY bytes so far. */
+type Flat = { buffer: i64; cursor: i64; capacity: i64; };
+function flatPut(flat: mut Flat, data: i64, bytes: i64): i64 {
+    const padded = (bytes + 7) & ~7;
+    if (padded < bytes || flat.cursor > INT64_MAX - padded) { return LIMIT; }
+    if (flat.buffer !== 0) {
+        if (flat.cursor > flat.capacity || padded > flat.capacity - flat.cursor) { return LIMIT; }
+        if (bytes !== 0) { memmove(flat.buffer + flat.cursor, data, bytes); }
+        memset(flat.buffer + flat.cursor + bytes, 0, padded - bytes);
+    }
+    flat.cursor += padded; return 0;
+}
+function flatWord(flat: mut Flat, value: i64): i64 {
+    if (flat.buffer !== 0) {
+        if (flat.cursor > flat.capacity || 8 > flat.capacity - flat.cursor) { return LIMIT; }
+        setWord(flat.buffer, flat.cursor, value);
+    }
+    flat.cursor += 8; return 0;
+}
+/** The low SIZE bytes (at most 8) of the value at AT, zero-extended. */
+function narrow(at: i64, size: i64): i64 {
+    if (size === 8) { return word(at, 0); }
+    let value: i64 = 0;
+    for (let i: i64 = size - 1; i >= 0; i -= 1) { value = (value << 8) | i64(_mem_load8(unsigned(at, 64), i)); }
+    return value;
+}
+function setNarrow(at: i64, size: i64, value: i64): void {
+    if (size === 8) { setWord(at, 0, value); return; }
+    for (let i: i64 = 0; i < size; i += 1) { _mem_store8(unsigned(at, 64), i, unsigned((value >> (i * 8)) & 255, 64)); }
+}
+// A fixed type (scalars, Refs and boxes in records: no bytes, vector, union or function) has the same flat words for
+// every value but its leaves'. Its plan, made once per layout and cached by the layout's address, is those words (the
+// template) and an op for each word: -1 for a word that is always the template's (a kind or a field count), else where
+// the leaf lies, its offset in the value times 16 plus its size. flatten copies the template in one memmove and writes
+// the leaves; unflatten checks each constant word and reads the leaves. Each other type walks its layout, and takes the
+// plan of each fixed part it reaches (a vector's elements, a record's field). A plan is the layout, its word count W (0:
+// the type is not fixed), W template words, then W ops.
+const PLANS: i64 = 4096;
+const PLAN_MAX_WORDS: i64 = 65536;
+let plans: u64 = 0u;
+/** The flat words of a value of fixed LAYOUT, or -1 when LAYOUT is not fixed or is malformed. */
+function fixedWords(layout: i64, depth: i64): i64 {
+    if (depth > MAX_DEPTH || validLayout(layout) !== 0) { return -1; }
+    const kind = kindOf(layout);
+    if (kind === SCALAR || kind === REF || kind === BOXED) { return sizeAt(layout) > 8 ? -1 : 2; }
+    if (kind !== PRODUCT) { return -1; }
+    const fields = word(layout, L_FIELDS); let total: i64 = 2;
+    for (let i: i64 = 0; i < countOf(layout); i += 1) {
+        const offset = word(fields, i * FIELD_BYTES); const field = word(fields, i * FIELD_BYTES + 8);
+        if (field === 0 || offset > sizeAt(layout) || sizeAt(field) > sizeAt(layout) - offset) { return -1; }
+        const inner = fixedWords(field, depth + 1); if (inner < 0) { return -1; }
+        total += inner; if (total > PLAN_MAX_WORDS) { return -1; }
+    }
+    return total;
+}
+/** Writes the template words and ops of fixed LAYOUT, at OFFSET in the value, from word AT of PLAN (of WORDS words);
+ * gives the word after them. */
+function planWords(plan: i64, words: i64, layout: i64, offset: i64, at: i64): i64 {
+    const template = plan + 16; const ops = template + words * 8; const kind = kindOf(layout);
+    setWord(template, at * 8, kind); setWord(ops, at * 8, -1);
+    if (kind !== PRODUCT) { setWord(template, at * 8 + 8, 0); setWord(ops, at * 8 + 8, offset * 16 + sizeAt(layout)); return at + 2; }
+    setWord(template, at * 8 + 8, countOf(layout)); setWord(ops, at * 8 + 8, -1);
+    const fields = word(layout, L_FIELDS); let next = at + 2;
+    for (let i: i64 = 0; i < countOf(layout); i += 1) {
+        next = planWords(plan, words, word(fields, i * FIELD_BYTES + 8), offset + word(fields, i * FIELD_BYTES), next);
+    }
+    return next;
+}
+/** LAYOUT's plan, made at its first use; 0 when its type is not fixed, its cache entry holds another layout's (the
+ * walk serves it), or memory is short. A plan is never freed: a thread may hold it while forget() empties the table. */
+function planOf(layout: i64): i64 {
+    let table = signed(loadAcquire(i64(_mem_static(plans))), 64);
+    if (table === 0) {
+        const made = calloc(PLANS, 8); if (made === 0) { return 0; }
+        const won = compareExchange(i64(_mem_static(plans)), 0u, unsigned(made, 64));
+        if (won === 0u) { table = made; } else { free(made); table = signed(won, 64); }
+    }
+    const address = unsigned(layout, 64);
+    const cell = table + signed(((address >> 4u) ^ (address >> 14u)) & unsigned(PLANS - 1, 64), 64) * 8;
+    let plan = signed(loadAcquire(cell), 64);
+    if (plan === 0) {
+        const words = fixedWords(layout, 0); const size = words < 0 ? 0 : words;
+        const made = calloc(2 + size * 2, 8); if (made === 0) { return 0; }
+        setWord(made, 0, layout); setWord(made, 8, size);
+        if (size !== 0) { planWords(made, size, layout, 0, 0); }
+        const won = compareExchange(cell, 0u, unsigned(made, 64));
+        if (won === 0u) { plan = made; } else { free(made); plan = signed(won, 64); }
+    }
+    return word(plan, 0) === layout && word(plan, 8) !== 0 ? plan : 0;
+}
+/** VALUE's flat words by PLAN: the template in one copy, then each leaf's value. */
+function flatPlan(flat: mut Flat, plan: i64, value: i64): i64 {
+    const words = word(plan, 8); const bytes = words * 8;
+    if (flat.buffer !== 0) {
+        if (flat.cursor > flat.capacity || bytes > flat.capacity - flat.cursor) { return LIMIT; }
+        const at = flat.buffer + flat.cursor; const ops = plan + 16 + bytes;
+        memmove(at, plan + 16, bytes);
+        for (let k: i64 = 0; k < words; k += 1) {
+            const op = word(ops, k * 8); if (op >= 0) { setWord(at, k * 8, narrow(value + (op >> 4), op & 15)); }
+        }
+    }
+    flat.cursor += bytes; return 0;
+}
+function flattenValue(flat: mut Flat, layout: i64, value: i64, depth: i64): i64 {
+    if (depth > MAX_DEPTH) { return LIMIT; }
+    let error = admitted(layout); if (error !== 0) { return error; }
+    const plan = planOf(layout); if (plan !== 0) { return flatPlan(flat, plan, value); }
+    const kind = kindOf(layout);
+    error = flatWord(flat, kind); if (error !== 0) { return error; }
+    if (kind === SCALAR || kind === REF || kind === BOXED) {
+        if (sizeAt(layout) > 8) { return ARGUMENT; }
+        return flatWord(flat, narrow(value, sizeAt(layout)));
+    }
+    if (kind === PRODUCT || kind === VARIANT) {
+        let first: i64 = 0; let count = countOf(layout);
+        if (kind === VARIANT) {
+            const tag = word(value, word(layout, L_TAG));
+            if (tag < 0 || tag >= countOf(layout)) { return TAG; }
+            error = flatWord(flat, tag); if (error !== 0) { return error; }
+            first = tag; count = 1;
+        } else {
+            error = flatWord(flat, countOf(layout)); if (error !== 0) { return error; }
+        }
+        const fields = word(layout, L_FIELDS);
+        for (let i = first; i < first + count; i += 1) {
+            const offset = word(fields, i * FIELD_BYTES); const field = word(fields, i * FIELD_BYTES + 8);
+            if (field === 0 || offset > sizeAt(layout) || sizeAt(field) > sizeAt(layout) - offset) { return ARGUMENT; }
+            error = flattenValue(flat, field, value + offset, depth + 1); if (error !== 0) { return error; }
+        }
+        return 0;
+    }
+    if (kind !== BYTES && kind !== VECTOR) { return ARGUMENT; }
+    const address = word(value, 0); const length = word(value, 8);
+    if (length < 0 || (address === 0 && length !== 0)) { return ARGUMENT; }
+    error = flatWord(flat, length); if (error !== 0) { return error; }
+    if (kind === BYTES) { return flatPut(flat, address, length); }
+    const element = word(layout, L_ELEMENT); const stride = sizeAt(element);
+    if (length > INT64_MAX / stride) { return LIMIT; }
+    const each = planOf(element);
+    for (let i: i64 = 0; i < length; i += 1) {
+        error = each !== 0 ? flatPlan(flat, each, address + i * stride) : flattenValue(flat, element, address + i * stride, depth + 1);
+        if (error !== 0) { return error; }
+    }
+    return 0;
+}
+/** VALUE's flat form in a new buffer of CONTEXT, whose address and length go to the two words at OUT. */
+@Export("vok_value_flatten")
+export function flatten(context: i64, layout: i64, value: i64, out: i64): i32 {
+    if (context === 0 || layout === 0 || value === 0 || out === 0) { return ARGUMENT; }
+    let flat: Flat = {buffer: 0, cursor: 0, capacity: 0};
+    let error = flattenValue(flat, layout, value, 0); if (error !== 0) { return error; }
+    const data = bufferTake(context, flat.cursor, 0); if (data === 0) { return LIMIT; }
+    flat.buffer = data; flat.capacity = flat.cursor; flat.cursor = 0;
+    error = flattenValue(flat, layout, value, 0);
+    if (error !== 0) { bufferFree(context, data); return error; }
+    setWord(out, 0, data); setWord(out, 8, flat.cursor); return 0;
+}
+/** Flat words being read: LENGTH bytes at DATA, CURSOR of them so far, each new buffer of CONTEXT. */
+type Unflat = { data: i64; length: i64; cursor: i64; context: i64; };
+/** The next word, or -1 in FAILED when none is left. */
+function unflatWord(flat: mut Unflat, failed: mut bool): i64 {
+    if (flat.cursor > flat.length || flat.length - flat.cursor < 8) { failed = true; return 0; }
+    const value = word(flat.data, flat.cursor); flat.cursor += 8; return value;
+}
+/** The value of PLAN's type from the next words of FLAT into TARGET: each constant word checked, each leaf read. */
+function unflatPlan(flat: mut Unflat, plan: i64, target: i64): i64 {
+    const words = word(plan, 8); const bytes = words * 8;
+    if (flat.cursor > flat.length || bytes > flat.length - flat.cursor) { return ARGUMENT; }
+    const at = flat.data + flat.cursor; const template = plan + 16; const ops = template + bytes;
+    for (let k: i64 = 0; k < words; k += 1) {
+        const op = word(ops, k * 8); const value = word(at, k * 8);
+        if (op < 0) {
+            if (value !== word(template, k * 8)) { return ARGUMENT; }
+        } else {
+            setNarrow(target + (op >> 4), op & 15, value);
+        }
+    }
+    flat.cursor += bytes; return 0;
+}
+function unflattenValue(flat: mut Unflat, layout: i64, target: i64, depth: i64): i64 {
+    if (depth > MAX_DEPTH) { return LIMIT; }
+    const error = admitted(layout); if (error !== 0) { return error; }
+    const plan = planOf(layout); if (plan !== 0) { return unflatPlan(flat, plan, target); }
+    let failed = false; const kind = kindOf(layout);
+    if (unflatWord(flat, failed) !== kind || failed) { return ARGUMENT; }
+    if (kind === SCALAR || kind === REF || kind === BOXED) {
+        if (sizeAt(layout) > 8) { return ARGUMENT; }
+        const value = unflatWord(flat, failed); if (failed) { return ARGUMENT; }
+        setNarrow(target, sizeAt(layout), value); return 0;
+    }
+    if (kind === PRODUCT || kind === VARIANT) {
+        const given = unflatWord(flat, failed); if (failed) { return ARGUMENT; }
+        let first: i64 = 0; let count = countOf(layout);
+        if (kind === VARIANT) {
+            if (unsigned(given, 64) >= unsigned(countOf(layout), 64)) { return TAG; }
+            setWord(target, word(layout, L_TAG), given); first = given; count = 1;
+        } else if (given !== countOf(layout)) {
+            return ARGUMENT;
+        }
+        const fields = word(layout, L_FIELDS);
+        for (let i = first; i < first + count; i += 1) {
+            const offset = word(fields, i * FIELD_BYTES); const field = word(fields, i * FIELD_BYTES + 8);
+            if (field === 0 || offset > sizeAt(layout) || sizeAt(field) > sizeAt(layout) - offset) { return ARGUMENT; }
+            const inner = unflattenValue(flat, field, target + offset, depth + 1); if (inner !== 0) { return inner; }
+        }
+        return 0;
+    }
+    if (kind !== BYTES && kind !== VECTOR) { return ARGUMENT; }
+    const count = unflatWord(flat, failed); if (failed) { return ARGUMENT; }
+    if (count < 0) { return LIMIT; }
+    const element = word(layout, L_ELEMENT); let stride: i64 = 1;
+    if (kind === VECTOR) { stride = sizeAt(element); if (count > INT64_MAX / stride) { return LIMIT; } }
+    const size = count * stride; let output: i64 = 0;
+    if (kind === BYTES) {
+        const padded = (size + 7) & ~7;
+        if (padded < size || padded > flat.length - flat.cursor) { return ARGUMENT; }
+        if (size !== 0) {
+            output = bufferTake(flat.context, size, 0); if (output === 0) { return LIMIT; }
+            memmove(output, flat.data + flat.cursor, size);
+        }
+        flat.cursor += padded;
+    } else if (size !== 0) {
+        output = bufferTake(flat.context, size, 1); if (output === 0) { return LIMIT; }
+    }
+    // Set before the elements, so a failure below releases what was built (RELEASE skips a zero element).
+    setWord(target, 0, output); setWord(target, 8, count);
+    if (kind === BYTES) { return 0; }
+    const each = planOf(element);
+    for (let i: i64 = 0; i < count; i += 1) {
+        const inner = each !== 0 ? unflatPlan(flat, each, output + i * stride) : unflattenValue(flat, element, output + i * stride, depth + 1);
+        if (inner !== 0) { return inner; }
+    }
+    return 0;
+}
+/** The value whose flat form is the LENGTH bytes at AT of the slice at DATA, into OUT: `_unflatten<T>(words)` reads the
+ * whole slice, `_unflatten<T>(words, at, length)` a part of it with no copy (World.record reads a row of a column). On
+ * an error what was built is freed and OUT is zero. */
+@Export("vok_value_unflatten")
+export function unflatten(context: i64, layout: i64, data: i64, at: i64, length: i64, out: i64): i32 {
+    if (context === 0 || layout === 0 || data === 0 || out === 0) { return ARGUMENT; }
+    const address = word(data, 0); const total = word(data, 8);
+    if (total < 0 || (address === 0 && total !== 0)) { return ARGUMENT; }
+    if (at < 0 || length < 0 || at > total || length > total - at) { return ARGUMENT; }
+    let flat: Unflat = {data: address + at, length, cursor: 0, context};
+    if (sizeAt(layout) !== 0) { memset(out, 0, sizeAt(layout)); }
+    let error = unflattenValue(flat, layout, out, 0);
+    if (error === 0 && flat.cursor !== flat.length) { error = ARGUMENT; }
+    if (error !== 0) {
+        let walk = walkOf(RELEASE, context); walkValue(walk, layout, out, 0, 0);
+        if (sizeAt(layout) !== 0) { memset(out, 0, sizeAt(layout)); }
+    }
+    return error;
+}
+/** The bytes of every buffer VALUE owns, through its elements and what a function captures, not through a Ref (its object
+ * counts itself): Memory.census's holders (heap.vok visit). It walks the whole value, so it is for a census only. */
+export function ownedBytes(layout: i64, value: i64): u64 {
+    if (layout === 0 || value === 0) { return 0u; }
+    // A walk that fails part way (a layout past MAX_DEPTH) still gives what it counted.
+    let walk = walkOf(OWNED, 0); walkValue(walk, layout, value, 0, 0); return unsigned(walk.cursor, 64);
+}
+/** Names the holder of each buffer of the COUNT entries at TABLE (an address, then two words that are 0) that the value
+ * of TYPE owns, through its elements as ownedBytes goes: the entry takes TYPE and the field (0 for a value that is no
+ * record). One walk of a value serves every entry: a census names the holders of its large blocks with it, and a walk
+ * a block made a census seconds long. */
+export function owners(layout: i64, value: i64, type: i64, table: i64, count: i64): void {
+    if (layout === 0 || value === 0 || count === 0) { return; }
+    const whole = kindOf(layout) !== PRODUCT; const fields = whole ? 0 : word(layout, L_FIELDS);
+    for (let i: i64 = 0; i < (whole ? 1 : countOf(layout)); i += 1) {
+        let walk = walkOf(OWNED, 0); walk.backing = table; walk.capacity = count;
+        if (whole) { walkValue(walk, layout, value, 0, 0); } else { walkValue(walk, word(fields, i * FIELD_BYTES + 8), value + word(fields, i * FIELD_BYTES), 0, 0); }
+        for (let k: i64 = 0; k < count; k += 1) { if (word(table, k * 24 + 8) === 1) { setWord(table, k * 24 + 8, type); setWord(table, k * 24 + 16, i); } }
+    }
+}
+/** EACH(USER, index, bytes) for each field of the record VALUE: what the field owns (ownedBytes). A census names the
+ * field of a holder with it: "the Stage holds 370 MB" did not say which of its forty fields. */
+export function ownedFields(layout: i64, value: i64, each: u64, user: i64): void {
+    if (layout === 0 || value === 0 || kindOf(layout) !== PRODUCT) { return; }
+    const fields = word(layout, L_FIELDS);
+    for (let i: i64 = 0; i < countOf(layout); i += 1) {
+        run3(each, user, i, signed(ownedBytes(word(fields, i * FIELD_BYTES + 8), value + word(fields, i * FIELD_BYTES)), 64));
+    }
+}
+/** The bytes of the buffers VALUE owns itself: its bytes and vectors, through inline records and the active case, but
+ * not what their elements own, nor an immortal buffer (a literal). A heap counts them toward its next collection
+ * (heap.vok countHeld): a Ref of a 20 MB buffer counted 64 bytes, so 40 dead ones held 800 MB and nothing collected. */
+@Export("vok_value_held")
+export function held(layout: i64, value: i64): u64 {
+    if (layout === 0 || value === 0) { return 0u; }
+    const kind = kindOf(layout);
+    // A record or union that owns no buffer (owns, cached per layout) holds none: each Memory.update's give-back walked it
+    // whole (heap.vok countHeld), a fifth of building a boxed value.
+    if ((kind === PRODUCT || kind === VARIANT) && !owns(layout)) { return 0u; }
+    if (kind === PRODUCT) {
+        const fields = word(layout, L_FIELDS); let total: u64 = 0u;
+        for (let i: i64 = 0; i < countOf(layout); i += 1) {
+            total += held(word(fields, i * FIELD_BYTES + 8), value + word(fields, i * FIELD_BYTES));
+        }
+        return total;
+    }
+    if (kind === VARIANT) {
+        const tag = word(value, word(layout, L_TAG)); if (tag < 0 || tag >= countOf(layout)) { return 0u; }
+        const fields = word(layout, L_FIELDS);
+        return held(word(fields, tag * FIELD_BYTES + 8), value + word(fields, tag * FIELD_BYTES));
+    }
+    if (kind !== BYTES && kind !== VECTOR) { return 0u; }
+    const address = word(value, 0); if (address === 0) { return 0u; }
+    const block = address - 16;
+    const count = word(block, 0);
+    return count === -1 || count === 0 ? 0u : unsigned((word(block, 8) & ((1 << 62) - 1)) + 16, 64);
+}

@@ -1,13 +1,13 @@
 ---
-description: Every difference between Gizlang and TypeScript, on one page.
+description: Every difference between Vok and TypeScript, on one page.
 ---
-# Gizlang for TypeScript programmers
+# Vok for TypeScript programmers
 
-Gizlang uses the spelling of TypeScript. This page shows only the differences. TypeScript
+Vok uses the spelling of TypeScript. This page shows only the differences. TypeScript
 features that are not on this page are compile errors. They never get a different meaning.
-`giz check FILE` gives the line, the rule and usually the fix.
+`vok check FILE` gives the line, the rule and usually the fix.
 
-This page is about Gizlang source: `.giz` files and the `.ts` files of a Gizlang project. Every form of both compiles to
+This page is about Vok source: `.vok` files and the `.ts` files of a Vok project. Every form of both compiles to
 static native code. A `.ts` file also runs unchanged on Node, Bun and Deno, so it holds only the forms whose result is the
 same there ([TypeScript files](#typescript-files)). Any other `.ts`, `.mts` or `.cts` file, npm's, keeps its TypeScript
 meaning on the JavaScript compatibility engine ([COMPILER: JavaScript entry](../internals/compiler.md#javascript-entry)).
@@ -33,7 +33,7 @@ the fields of records, unions and Vecs. `===` on class instances (`Ref` values) 
 
 **Records and unions** are values. Assignment copies them. They are never shared: where TypeScript would show a change of a copy through another name (`const b = a; b.x = 1;`, or `m = a; m.x = 1;` with `a` read after), the compiler refuses it and names a class, which is shared. A change of a value that is no place (`(c ? a : b).push(x)`, `made().push(x)`) is refused too: it would change a copy that no one reads. An operator on a
 record calls its method of that name: `a + b` is `a.add(b)` (`- * / ** < <= > >= -x`: sub mul div pow lt le gt ge neg).
-```typescript gizlang
+```typescript vok
 type Line = { sku: string; qty: i64; };
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
 
@@ -66,7 +66,7 @@ rejects a call spread when holding it before the statement would change this ord
 **Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. A constructor sets its fields in any order, an initialized one before one with no initializer too. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
 
 **`using x = e;`** disposes `x` at every exit of its block, as in TypeScript 5.2. `[Symbol.dispose]()` is the method `dispose`, and every resource of the SDK ends with `dispose()` (a `Stream`, a `Database`, a `Cell`), so `using` takes any of them. `await using` and `Symbol.asyncDispose` are refused, and the value is never `null`.
-```typescript gizlang
+```typescript vok
 class Counter {
     constructor(private count: i64) {}
     add(n: i64): void { this.count += n; }
@@ -92,19 +92,19 @@ records) are an error: use a union with `kind`. `typeof x` is only compared with
 `x instanceof T` is whether the type of `x` is `T`, which the compiler knows: a type has no subtypes, and the
 `catch (error)` of a function that throws `Error` holds one.
 
-A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of gizlang/core. `[a, b]` makes one where it is
+A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of vok/core. `[a, b]` makes one where it is
 expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
 fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
 `const [a, , c] = t;` binds items of a tuple or a Vec.
 
 **`async` and `await`**: as in TypeScript, a call of an async function gives its `Promise<T>` at once, and its body runs
-as a task of its own (gizlang/task `Promise`). The body is suspended where it waits (`await`, `sleep`, I/O), so calls
+as a task of its own (vok/task `Promise`). The body is suspended where it waits (`await`, `sleep`, I/O), so calls
 made one after another run at once. `await p` suspends the calling task until `p` settles: its value, or its rejection
 thrown. `await v` of a value that is not a Promise is `v`, as in TypeScript: a program for Node and Bun awaits the SDK's
 I/O (`await db.query(...)`), which is a Promise there and a value here. On Node and Bun a record of the SDK with a text
 `message` (a `SqlError`) is an `Error`, so `e instanceof Error` holds there as here. A body that throws rejects its Promise; `Promise<T, E>` (or `: Promise<T> throws E`) names the rejection, and a
 Promise with no rejection is `Promise<T, never>`. A fault in the body is a fault of the awaiter. `Promise.all(ps)` and
-`Promise.resolve(x)` are gizlang/task's `all` and `resolved`. `new Promise(resolve => ...)` (and
+`Promise.resolve(x)` are vok/task's `all` and `resolved`. `new Promise(resolve => ...)` (and
 `new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until it resolves:
 `await new Promise(r => setTimeout(r, 100))` waits 100 ms. A call of `reject` rejects it, and an async function that
 returns `new Promise(...)` gives that Promise's value. The body runs at the call up to its first wait, so a call that is never awaited still runs.
@@ -118,7 +118,7 @@ after the code before it, in the order the timers are due: while a `new Promise`
   where it is written, as the statements run in order.
 - An assignment, a changing method (`names.push(n)`) or an element assignment changes it. Only the functions of its own
   module reach it.
-- Under `giz live` it keeps its value across code changes.
+- Under `vok live` it keeps its value across code changes.
 
 A **module `const`** of one literal is that literal at each use. Any other value (`const NAMES = ["a", "b"];`, an
 object, a call) is computed once, at its first use (where it is written, in a file with top-level statements). No
@@ -130,7 +130,7 @@ nothing, and `readonly` on a field or a type changes nothing: a value is never c
 **switch** reads a union by its `kind`. Write one `case` for each kind and `{}` for no action. A `switch`
 that covers every kind needs no `default`. `status.kind === "paid"` (or `!==`) tests one case, and the compiler
 checks the name.
-```typescript gizlang
+```typescript vok
 type Status = | { kind: "open"; } | { kind: "paid"; amount: i64; };
 
 export function paid(status: Status): i64 {
@@ -179,14 +179,14 @@ faults. `Number(x)` of a number is that number.
   TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
   `a - b || c` of numbers gives a when it is not 0, else c.
 
-**Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). In a `.ts` file every failure is also an `Error`, as JavaScript sees each rejection: a function that throws `Error` may call one that fails with another type, whose `toError()` gives the Error (gizlang/core `Failure`; `SqlError` is one, named "SqlError"). One difference: a call that fails in a function without `throws` is a fault (R004) unless a `try` block catches it. The failure does not go on to the caller, as it does in TypeScript.
-```typescript gizlang
+**Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). In a `.ts` file every failure is also an `Error`, as JavaScript sees each rejection: a function that throws `Error` may call one that fails with another type, whose `toError()` gives the Error (vok/core `Failure`; `SqlError` is one, named "SqlError"). One difference: a call that fails in a function without `throws` is a fault (R004) unless a `try` block catches it. The failure does not go on to the caller, as it does in TypeScript.
+```typescript vok
 function half(n: i64): i64 throws Error { if (n % 2 !== 0) { throw new Error(`odd: ${n}`); } return n / 2; }
 function quarter(n: i64): i64 throws Error { return half(half(n)); }
 ```
 A value that may be absent is an `Option<T>`: the value itself, or `undefined`. `try e` is described in [LANGUAGE: Errors](language.md#errors).
-```typescript gizlang
-import {Option} from "gizlang/core";
+```typescript vok
+import {Option} from "vok/core";
 
 type Line = { sku: string; qty: i64; };
 
@@ -207,7 +207,7 @@ entries and a `Set` its values, in insertion order. A label (`outer: for (...)`)
 with a literal default and no type (`greeting = "hi"`) has the literal's type. `${x}` of an optional prints its value
 or `undefined`.
 
-**Optional values**: the rules are in [LANGUAGE: Types and values](language.md#optional-values). `x?: T` and `T | undefined` are `Option<T>` of `gizlang/core`, with no import.
+**Optional values**: the rules are in [LANGUAGE: Types and values](language.md#optional-values). `x?: T` and `T | undefined` are `Option<T>` of `vok/core`, with no import.
 
 **Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`
 bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
@@ -228,7 +228,7 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 **Console**: `console.log(a, b)` (also `info`, `debug`, `trace`) prints its arguments joined by spaces, and
 `console.error` and `console.warn` print them on standard error. An `async` function may return `Promise<void>`.
 
-**Process globals** are gizlang/node's, with no import and no System parameter:
+**Process globals** are vok/node's, with no import and no System parameter:
 - `fetch(url)` and `fetch(url, { method, body })` give a response with `status`, `ok`, `headers`, `text()` and `json()`;
   a URL that is not http or https, or a failed request, throws an `Error`.
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
@@ -244,13 +244,13 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `node:path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `relative`, `isAbsolute`, `sep`), `node:url`
   (`fileURLToPath`, `pathToFileURL`), `node:crypto` (`createHash` of sha1, sha256, sha384, sha512 and md5 with
   `update` and `digest("hex" | "base64")`, `randomBytes`) and `node:zlib` (`gzipSync`, `brotliCompressSync`) are
-  gizlang/node's too; `process.pid` is the process's number. `gizlang/crypto`, `gizlang/security` and `gizlang/text` have
-  the same names on giz and on these hosts: their primitives are `node:crypto` and WebCrypto (the Node leaves of
-  `sdk/node/`), and argon2id and bcrypt are generated from their one `.giz` form.
+  vok/node's too; `process.pid` is the process's number. `vok/crypto`, `vok/security` and `vok/text` have
+  the same names on vok and on these hosts: their primitives are `node:crypto` and WebCrypto (the Node leaves of
+  `sdk/node/`), and argon2id and bcrypt are generated from their one `.vok` form.
 - `Math.random()` gives a number in [0, 1).
 
 They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets
-none of them (`E_MODULE`): it takes a `System` parameter (gizlang/system) instead.
+none of them (`E_MODULE`): it takes a `System` parameter (vok/system) instead.
 
 **Built-in methods** need no import, as in TypeScript. A lambda takes its parameter types from the
 method, with no annotation, and compiles to a direct call.
@@ -270,7 +270,7 @@ method, with no annotation, and compiles to a direct call.
   `new Map()` takes its type arguments from the type expected. `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`.
 - `Array.from(x)` makes a Vec of a Vec, a Set, a Map's values or a string's characters (as `for...of` reads them), and `Array.from({ length: n }, (_, i) => f(i))` makes
   `n` items.
-- A regex literal `/a+b/u` is a gizlang/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
+- A regex literal `/a+b/u` is a vok/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
   import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
   for a group that took no part and `null` for no match; a literal keeps no `lastIndex`, so each search starts at 0.
   `s.replace(re, (all, a, b) => …)` and `replaceAll` call the function with the match and up to three groups (`""` for
@@ -280,7 +280,7 @@ method, with no annotation, and compiles to a direct call.
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
   the type expected (`const u: User = JSON.parse(s);`): a missing field is an error unless its type takes `undefined`,
   an unknown field is skipped, a record also reads from an array of its fields in order (`[3, 4]` for a `Point`, as
-  data files write points), and a wrong value throws a gizlang/json `JsonError`. JSON holds no code: a field of a
+  data files write points), and a wrong value throws a vok/json `JsonError`. JSON holds no code: a field of a
   function type (or an optional or a list of one) is left out when written, and starts undefined or empty when read,
   so a record of data and the code that uses it reads from a data file. Where no type is expected it reads a
   `Json` value, which reads as in TypeScript: `o.x`, `o["x"]` and `o[i]` (null when missing), and it prints as JSON. A
@@ -292,7 +292,7 @@ method, with no annotation, and compiles to a direct call.
   `c ? undefined : { a: 1 }` is an Option of that record. A method
   `{ reply(r: Request): Reply }` is a field of that function type, and an object literal's method `{ find(n: string):
   string { … } }` is a field of that function. `Uint8Array` is `bytes`. `View` and `MutableView`
-  are names as any other (the memory views are Gizlang's only).
+  are names as any other (the memory views are Vok's only).
 - `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
   empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
   type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
@@ -302,18 +302,18 @@ method, with no annotation, and compiles to a direct call.
 - A method with no other parameter also reads as a property: `m.size`.
 - Strings: `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `replaceAll`, `trim`, `concat`,
   `padStart`, `toUpperCase`, `charAt`, `substring`, `localeCompare`, ... Numbers: `x.toFixed(digits)`.
-- TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.max(...values)` (gizlang/math `maxOf`),
+- TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.max(...values)` (vok/math `maxOf`),
   `Math.PI`, `Math.E` and the other `Math`
   functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers), `Number.isInteger`,
   `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (its field names), and `parseInt(s, radix)` and
   `parseFloat(s)`, which give an `Option` (`parseInt(s) ?? 0`) where TypeScript gives `NaN`. `console.log` and `${x}`
   print an `Option` as its value or `undefined`.
-- Import the rest by name: `gizlang/text` (`parseI64`, a union by `kind`: `"ok"`, `"invalid"`, `"overflow"`,
-  `parseF64`, an `Option`, and `fixed(x, digits)`) and `gizlang/math` (`floor`, `round`, `min`, `max`, `pow`, ...).
+- Import the rest by name: `vok/text` (`parseI64`, a union by `kind`: `"ok"`, `"invalid"`, `"overflow"`,
+  `parseF64`, an `Option`, and `fixed(x, digits)`) and `vok/math` (`floor`, `round`, `min`, `max`, `pow`, ...).
 
-**Markup** is TSX that compiles to `Html` (`gizlang/html`). It is escaped by default.
-```typescript gizlang
-import {Html} from "gizlang/html";
+**Markup** is TSX that compiles to `Html` (`vok/html`). It is escaped by default.
+```typescript vok
+import {Html} from "vok/html";
 
 type Todo = { id: string; title: string; done: bool; };
 function Row(t: Todo): Html { return <li class="todo" data-k={t.id}>{t.title}<b if={t.done}>done</b></li>; }
@@ -325,7 +325,7 @@ export function page(todos: Vec<Todo>): Html {
 }
 ```
 Holes take text, numbers and `Html`. A `bool` attribute is present or absent. Markup has no
-spread, `&&`, `? :` or `.map`. Use the directives of GHTML (`if={c}`, `each={x of xs}`), or `when`, `each` and
+spread, `&&`, `? :` or `.map`. Use the directives of VHTML (`if={c}`, `each={x of xs}`), or `when`, `each` and
 `raw(trusted)` in an expression. `h.text()` is the response body.
 
 **Functions**: `function f(x: T): R { ... }`, and `: void` for no result. A function with no result type and no
@@ -336,37 +336,37 @@ declarations stay the module's, which its functions read. A file with `function 
 `main` returns is the exit status of the process; nothing prints it. Declare a method as
 `function Order.total(self: Order): i64` and call it as `o.total()`. The compiler infers effects.
 
-**Tests** use gizlang/test, with the API of vitest: `import {test, expect} from "gizlang/test"`, `test("name", () =>
-{ ... })` (or `it`, in `describe` groups, with hooks, `.each` rows and modifiers) at the top of a `*.test.giz` file
+**Tests** use vok/test, with the API of vitest: `import {test, expect} from "vok/test"`, `test("name", () =>
+{ ... })` (or `it`, in `describe` groups, with hooks, `.each` rows and modifiers) at the top of a `*.test.vok` file
 declares a test, and `expect(a).toBe(b)` and the other matchers are its assertions. `vitest` and `bun:test` import the
 same module, so a test file written for them runs unchanged ([command line](../guides/command-line.md#test-a-program)).
-`giz test FILE` runs them.
+`vok test FILE` runs them.
 
 ## TypeScript files
 
-A `.ts` file outside `node_modules` can be Gizlang source. Give its nearest `package.json` a `gizlang` field
+A `.ts` file outside `node_modules` can be Vok source. Give its nearest `package.json` a `vok` field
 and use imports that resolve without npm packages. The
-compiler compiles it statically, as a `.giz` file; it never goes to the JavaScript engine. A form that cannot compile
+compiler compiles it statically, as a `.vok` file; it never goes to the JavaScript engine. A form that cannot compile
 statically is a compile error. The same file runs on Node (`node app.ts`), Bun (`bun app.ts`) and Deno
-(`deno run -A app.ts`) with no build; `giz run --on node app.ts` (or `bun`, `deno`) does the same, and `giz app.ts` runs
-it as native code ([GHTML §10](ghtml.md#10-on-node-bun-deno-and-giz) for a GizApp app). A `.giz` file and a
+(`deno run -A app.ts`) with no build; `vok run --on node app.ts` (or `bun`, `deno`) does the same, and `vok app.ts` runs
+it as native code ([VHTML §10](vhtml.md#10-on-node-bun-deno-and-vok) for a VokApp app). A `.vok` file and a
 `.ts` file import each other. A `.ts` file that imports an npm package is a bridge to npm, which runs on the
 JavaScript engine ([JavaScript and Python](../guides/javascript-python.md#using-npm-and-pip-packages)).
 
 A `.ts` file holds TypeScript syntax only, so a host strips its types and runs it. The forms below are refused with
-`E_TYPESCRIPT`, whose message names the fix. Strings keep Gizlang's whole-character rule above: ranges and string-valued
+`E_TYPESCRIPT`, whose message names the fix. Strings keep Vok's whole-character rule above: ranges and string-valued
 unit reads can differ from Node and Bun when their boundary splits a surrogate pair.
 
-| In a `.giz` file | In a `.ts` file |
+| In a `.vok` file | In a `.ts` file |
 | --- | --- |
 | `function f(): T throws E` | `function f(): Throws<T, E>` |
 | `function add(o: mut Order)` | `function add(o: Mut<Order>)` |
 | `a / b` of two integers truncates | refused: give the operands the type `number`; `Math.trunc(a / b)` drops the fraction |
 | `<<`, `>>`, `&`, `\|`, `^` of 64-bit integers | refused: JavaScript's bit operators are 32-bit |
-| `a === b` of records or Vecs compares content | refused: write `equals(a, b)` (gizlang/core) |
+| `a === b` of records or Vecs compares content | refused: write `equals(a, b)` (vok/core) |
 | `a + b` of records is `a.add(b)` | refused: write the method |
 | decorators, `enum`, `namespace`, parameter properties | refused: Node does not run them |
-| `declare function f(): T` of a native function | refused: a native function belongs in a `.giz` file |
+| `declare function f(): T` of a native function | refused: a native function belongs in a `.vok` file |
 
 `i64`, `u64`, `i32`, `u32`, `i16`, `u16`, `i8`, `u8`, `f64`, `f32`, `f16`, `bool`, `bytes`, `Vec<T>`, `Throws<T, E>` and
 `Mut<T>` need no import: `sdk/core/globals.d.ts` declares them for Node, Bun and editors, which read an `i64` as a
@@ -374,16 +374,16 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 overflow, a bad index) is wrong, and Node may give another value there.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
-name that a module does not export as a value. Imports name a package as Node resolves it: `gizlang/json`, `@giz/app`,
-`@giz/model/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
-`"imports"`: giz takes its `"gizlang"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
-differs by host and the rest is one source (`"#leaf": { "gizlang": "./leaf.giz", "default": "./leaf.js" }`).
+name that a module does not export as a value. Imports name a package as Node resolves it: `vok/json`, `@vok/app`,
+`@vok/model/model`, and `./lib.ts` with its extension. A `#name` import is the file that the nearest `package.json` names in
+`"imports"`: vok takes its `"vok"` condition, else `"default"`, and Node, Bun and Deno take theirs, so one leaf
+differs by host and the rest is one source (`"#leaf": { "vok": "./leaf.vok", "default": "./leaf.js" }`).
 `export { f } from "./lib.ts"` and `export type { T } from "./lib.ts"` re-export, and `match`, `mut` and `effects` are
 names in a `.ts` file.
 
-## Gizlang `@Model.*` vs TypeScript `schema<T>()` parity
+## Vok `@Model.*` vs TypeScript `schema<T>()` parity
 
-| Capability | Native Gizlang (`.giz`) | TypeScript (`@giz/app` `schema<T>()`) |
+| Capability | Native Vok (`.vok`) | TypeScript (`@vok/app` `schema<T>()`) |
 | --- | --- | --- |
 | Primary key / identity | `@Model.Key`, `@Model.Identity` | `key()`, `identity()` |
 | Concurrency version | `@Model.Version` | `version()` |
@@ -392,4 +392,4 @@ names in a `.ts` file.
 | Validation & search | `@Model.Min`, `@Model.Max`, `@Model.MaxLength`, `@Model.Pattern`, `@Model.Search`, `@Model.Trim` | `text({ min, max, maxLength, pattern, search, trim })` |
 | Relations & indexes | `@Model.References`, `@Model.Unique`, `@Model.Index` | `{ references, unique, index }` |
 | Access & Gate policy | `@Model.PublicRead`, `@Model.Access`, `@Model.Read`, `@Model.Write`, `@Model.Under`, `@Model.Within`, `@Model.By` | `schema(name, cols, { publicRead, access })` + column `{ read, write, under, within, by }` |
-| Nested records | `ship: Address`, `opt?: Address`, `Vec<Variant>` | Native `.giz` only |
+| Nested records | `ship: Address`, `opt?: Address`, `Vec<Variant>` | Native `.vok` only |

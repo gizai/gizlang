@@ -1,9 +1,9 @@
 # Unicode tables
 
-`generate.giz` generates the tables of `sdk/core/unicode.giz` (`gizlang/unicode`) from the Unicode **17.0.0** UCD.
+`generate.vok` generates the tables of `sdk/core/unicode.vok` (`vok/unicode`) from the Unicode **17.0.0** UCD.
 The code before the first table is the SDK file's own, and the generator keeps it.
 
-> **Note:** Edit the code in `sdk/core/unicode.giz` and the tables only through `generate.giz`.
+> **Note:** Edit the code in `sdk/core/unicode.vok` and the tables only through `generate.vok`.
 
 ## API
 
@@ -57,14 +57,14 @@ Implementation:
 2. Run these commands outside the repository:
 
    ```sh
-   bin/gizlang build tools/unicode/generate.giz -o generate
-   cp sdk/core/unicode.giz current.giz
-   ./generate ucd current.giz unicode.giz
-   bin/gizlang build tools/unicode/conformance.giz -o conformance
+   bin/vok build tools/unicode/generate.vok -o generate
+   cp sdk/core/unicode.vok current.vok
+   ./generate ucd current.vok unicode.vok
+   bin/vok build tools/unicode/conformance.vok -o conformance
    ./conformance ucd
    ```
 
-3. Copy `unicode.giz` to `sdk/core/unicode.giz` and add it to `sdk/package.json`. No compiler change is needed.
+3. Copy `unicode.vok` to `sdk/core/unicode.vok` and add it to `sdk/package.json`. No compiler change is needed.
 
 ## Conformance
 
@@ -82,7 +82,7 @@ Implementation:
 | Failures | 0 |
 | Time | 0.39 s |
 
-`tests/sdk/unicode/unicode.giz` is the regression test in the repository.
+`tests/sdk/unicode/unicode.vok` is the regression test in the repository.
 `tests/sdk/unicode/emoji/` checks every fully qualified entry in the official
 `emoji-test.txt` from https://www.unicode.org/Public/17.0.0/emoji/.
-Run `bin/gizlang test sdk/unicode`. Keep the file unchanged as a test fixture.
+Run `bin/vok test sdk/unicode`. Keep the file unchanged as a test fixture.

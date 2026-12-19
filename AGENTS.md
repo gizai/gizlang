@@ -1,4 +1,4 @@
-# Gizlang contributor guide
+# Vok contributor guide
 
 Rules of this repository for people and coding agents alike. `CLAUDE.md` links to this file. Read only the documents
 your change needs.
@@ -19,9 +19,9 @@ your change needs.
 - **Fix the owner, once.** A defect is one of a class. Before the fix, find every site of the same shape. More than one
   site means copies: make them one owner, then fix there. A fix at one of several like sites, or a retry, a second
   check or a guard beside the owner, does not land.
-- **One design system.** A screen is a `.ghtml` template of GizApp's parts (`app/components/`) and tokens (`app/theme/`).
+- **One design system.** A screen is a `.vhtml` template of VokApp's parts (`app/components/`) and tokens (`app/theme/`).
   A product's stylesheet holds only its own layout: no copy of a part, no raw color or size, no inline style. Add a
-  missing part to GizApp.
+  missing part to VokApp.
 - **No dead or needless code.** Delete what nothing uses, and code, docs or tests that repeat another place. Never add
   generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
@@ -30,7 +30,7 @@ your change needs.
 - **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
   best of 3 runs. A full run in between is waste: the next change makes it old.
-- Write new repository tools in Gizlang. Existing bootstrap and installer scripts must work before a compiler is available.
+- Write new repository tools in Vok. Existing bootstrap and installer scripts must work before a compiler is available.
   Keep those scripts portable. Use the language of the host for integration fixtures that require it.
 
 ## Writing
@@ -46,35 +46,35 @@ your change needs.
 
 | When working on | Read |
 | --- | --- |
-| Writing Gizlang (differences from TypeScript) | [TYPESCRIPT](docs/reference/typescript.md), then [LANGUAGE](docs/reference/language.md) |
+| Writing Vok (differences from TypeScript) | [TYPESCRIPT](docs/reference/typescript.md), then [LANGUAGE](docs/reference/language.md) |
 | Compiler, bootstrap, goldens | [COMPILER](docs/internals/compiler.md) |
 | Runtime, memory, tasks, system | [RUNTIME](docs/internals/runtime.md), [MEMORY](docs/internals/memory.md), [SYSTEM](docs/internals/system.md) |
 | macOS: a port, a fix, tests on a Mac | [MACOS](docs/internals/macos.md) |
 | The command line and tools | [TOOLS](docs/internals/tools.md) |
 | Debugging a program: stops, values, faults, sessions for agents | [DEBUGGING](docs/guides/debugging.md) |
-| Markup files (`.ghtml`, pages) | [GHTML](docs/reference/ghtml.md) |
-| GizApp | [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
+| Markup files (`.vhtml`, pages) | [VHTML](docs/reference/vhtml.md) |
+| VokApp | [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
 | Measurements, profiles | [PERFORMANCE](docs/guides/performance.md), [BENCHMARKS](docs/operations/benchmarks.md), `bench/*/README.md` |
 
 ## Commands
 
 ```sh
-bin/gizlang bootstrap              # build the compiler from its seed (after each change of compiler/)
-bin/gizlang check FILE.giz         # errors with source lines, then the tests the edit affects
-bin/gizlang test FILE.test.giz     # the tests of one file
-bin/gizlang test NAME              # the cases and suites under tests/NAME
-bin/gizlang FILE.giz ARG...        # run a script
-bin/gizlang fmt FILE.giz           # lay out FILE; --check lists and changes nothing
-bin/gizlang profile run -- CMD     # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
-bin/gizlang debug FILE.giz ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
-bin/gizlang structure              # package imports, concepts and test data against structure/ (0 violations)
-bin/giz version                    # bin/gizlang under the installed command name giz
+bin/vok bootstrap              # build the compiler from its seed (after each change of compiler/)
+bin/vok check FILE.vok         # errors with source lines, then the tests the edit affects
+bin/vok test FILE.test.vok     # the tests of one file
+bin/vok test NAME              # the cases and suites under tests/NAME
+bin/vok FILE.vok ARG...        # run a script
+bin/vok fmt FILE.vok           # lay out FILE; --check lists and changes nothing
+bin/vok profile run -- CMD     # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
+bin/vok debug FILE.vok ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
+bin/vok structure              # package imports, concepts and test data against structure/ (0 violations)
+bin/vok version                    # bin/vok under the installed command name vok
 ```
 
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md). Check the files you change and run their focused tests before opening a pull request.
 - Use the profiler and the debugger first, not timers or prints you add by hand. A slow command is profiled before
-  it is tuned: record it with `giz profile run` (on a host without `giz`: `GIZLANG_PROFILE=DIR/profile.%p`, then copy
-  DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `giz debug`.
+  it is tuned: record it with `vok profile run` (on a host without `vok`: `VOK_PROFILE=DIR/profile.%p`, then copy
+  DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `vok debug`.
   When a view lacks what you needed, add it to the profiler. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
   `--warmup` for a database's kernels ([PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)).
@@ -83,8 +83,8 @@ bin/giz version                    # bin/gizlang under the installed command nam
   the compiler reads the names from the bundle the host appends, so no compiler source changes.
   Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
 - A new source file starts with the SPDX header (`Apache-2.0`). Other files take theirs from `REUSE.toml`; `reuse lint` stays compliant.
-- Copy bytes with `Stream.copyTo`, never a read-write loop; SigV4 only in `gizlang/crypto`.
-- `bin/gizlang structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
+- Copy bytes with `Stream.copyTo`, never a read-write loop; SigV4 only in `vok/crypto`.
+- `bin/vok structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
   test folder in `mirrors`, a data file the repository authors or records in `sources` (`structure/packages`); test
   data goes to the store (`tests/data.lock`). A helper both `tests/` and `bench/` use lives in `tools/`.
 

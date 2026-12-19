@@ -1,6 +1,6 @@
 # Encoding on the wire
 
-This folder measures the bytes a response body takes after each encoding: gzip (the codec in `gizlang/compress`),
+This folder measures the bytes a response body takes after each encoding: gzip (the codec in `vok/compress`),
 brotli and zstd. An encoder is added to `sdk/` only when its gain is material for our payloads.
 
 brotli and zstd come from the host's `libbrotlienc` and `libzstd` through the native loader. This folder measures only.
@@ -9,14 +9,14 @@ No encoder is added to `sdk/`, and no runtime dependency is added for deploy hos
 ## Run
 
 ```sh
-bin/gizlang bench/app/encoding/run.giz FILE...
+bin/vok bench/app/encoding/run.vok FILE...
 ```
 
 Each file is one body, compressed alone: the size on the wire of a response of that file. The run prints each file's
 sizes in bytes, then the totals and each total per mille of the gzip total. Levels: gzip is the default level,
 brotli at quality 5 (dynamic) and 11 (static, precompressed), zstd at 3 and 19. Brotli uses a 22-bit window.
 
-## Results (2026-10-22, `bin/gizlang bench/app/encoding/run.giz`)
+## Results (2026-10-22, `bin/vok bench/app/encoding/run.vok`)
 
 | Payload | Files | Raw | gzip | br 5 | br 11 | zstd 3 | zstd 19 |
 | --- | --- | --- | --- | --- | --- | --- | --- |

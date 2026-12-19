@@ -3,17 +3,17 @@ description: "How a page is translated: messages, catalogs, the language of a re
 ---
 # Multilingual architecture
 
-This document owns the localization contract of Gizlang pages: how a developer writes text once, how it is translated, how a request
+This document owns the localization contract of Vok pages: how a developer writes text once, how it is translated, how a request
 gets its language, and what that costs. The web stack is owned by [the web internals](app.md) and the page language by
-[GHTML](../reference/ghtml.md#9-languages).
+[VHTML](../reference/vhtml.md#9-languages).
 
 | Part | Owner |
 | --- | --- |
-| Locale data and formatting (CLDR 48.2.3: 445 locales, plurals, numbers, dates, lists, names) | `sdk/core/locale.giz` (`gizlang/locale`), tables from `tools/locale/generate.giz` |
-| Messages: extraction, catalogs, compiled variants, checks | `tools/cli/ghtml.giz` (messages), `tools/cli/sources.giz` (catalogOf) |
-| The language of a request, addresses, headers, links | `app/i18n.giz`, used by `app/pages.giz` |
-| Catalog maintenance | `giz i18n` (`tools/cli/i18n.giz`) |
-| Language picker | `app/components/LanguagePicker.ghtml` |
+| Locale data and formatting (CLDR 48.2.3: 445 locales, plurals, numbers, dates, lists, names) | `sdk/core/locale.vok` (`vok/locale`), tables from `tools/locale/generate.vok` |
+| Messages: extraction, catalogs, compiled variants, checks | `tools/cli/vhtml.vok` (messages), `tools/cli/sources.vok` (catalogOf) |
+| The language of a request, addresses, headers, links | `app/i18n.vok`, used by `app/pages.vok` |
+| Catalog maintenance | `vok i18n` (`tools/cli/i18n.vok`) |
+| Language picker | `app/components/LanguagePicker.vhtml` |
 
 ## 1. Principles
 
@@ -21,14 +21,14 @@ gets its language, and what that costs. The web stack is owned by [the web inter
   compiler finds the text a person reads. A file that no catalog translates compiles to the same code as before, byte for byte.
 - **The source text is the key.** A message is keyed by its text in [Unicode MessageFormat 2](https://www.unicode.org/reports/tr35/tr35-messageFormat.html)
   (`Hello {#b}{$name}{/b}!`). A changed English sentence is a new message; until it is translated it shows in English, and
-  `giz i18n` lists the old key as unused. A page never breaks for a missing translation.
+  `vok i18n` lists the old key as unused. A page never breaks for a missing translation.
 - **Translations are code.** Each translated message is compiled into the module of its file, beside the source, with the holes and
   elements of the source. A request parses nothing, looks nothing up and allocates no dictionary. A translation cannot add markup,
   drop a link or name a value the source does not have: the build fails, naming the file, line and catalog.
 - **One locale per request, passed explicitly.** The locale of a page is chosen once (the address, the person's choice, the browser) and
   reaches components as a prop. Nothing is global to the process.
 - **CLDR, not hand-written rules.** Plural categories, numbers, dates, lists, language names and fallback chains come from CLDR, checked
-  against every CLDR plural sample (`tools/locale/conformance.giz`: 7327 checked, 0 wrong).
+  against every CLDR plural sample (`tools/locale/conformance.vok`: 7327 checked, 0 wrong).
 
 ## 2. Writing pages
 
@@ -71,7 +71,7 @@ count wins over a category; `*` takes the rest and is required.
 | File | Locale |
 | --- | --- |
 | A page (route file) | `locale`, the request's (ambient, like `request`); `languages` lists the site's |
-| A component | the prop `locale: Locale` (`gizlang/locale` is imported for it); a caller passes `<Card {locale}/>` |
+| A component | the prop `locale: Locale` (`vok/locale` is imported for it); a caller passes `<Card {locale}/>` |
 | A file of functions | a function with a parameter `locale: Locale` |
 
 A component without a `locale` prop shows its source text. Numbers and dates are formatted with the same value:
@@ -89,12 +89,12 @@ message to its translation, `""` for one not yet translated.
 }
 ```
 
-- `giz i18n DIR` adds each new message to every catalog with `""`, and prints how much of each catalog is translated and how many keys
+- `vok i18n DIR` adds each new message to every catalog with `""`, and prints how much of each catalog is translated and how many keys
   no file uses. `--prune` removes those keys. `--add ko` starts a catalog. `--check` (for CI) changes nothing and fails when a catalog
   lacks a message or a translation does not fit.
 - A translation is MessageFormat 2: `{$name}` for a placeholder, `{#a}…{/a}` and `{#br/}` for elements, `\{`, `\}` and `\\` for the signs.
   Each element of the source appears once, opened and closed in order; a placeholder is one the source has. Otherwise the build fails:
-  `index.ghtml:6: locales/ko.json, "Read the {#a}terms{/a} now.": the element a of the source is missing.`
+  `index.vhtml:6: locales/ko.json, "Read the {#a}terms{/a} now.": the element a of the source is missing.`
 - A catalog `pt` serves `pt-BR` and `pt-PT` too: a locale takes the first catalog of its CLDR chain (`zh-TW` → `zh-Hant-TW`, `zh-Hant`).
 - The module of a file is made again from its text and its catalogs at each build, so a changed catalog changes the page at the next build.
 
@@ -113,13 +113,13 @@ const _k = locale.slot(["ko"]);
 
 - `_k` is the place of the request's locale among the file's catalogs (`Locale.slot`), computed once per page or component call.
 - A translation is one line, written where its source starts: the module keeps the lines of the file, so errors name the line of the
-  `.ghtml` file.
+  `.vhtml` file.
 - Holes are the source's own expressions, type-checked once; a translation only reorders them.
 
 ## 5. The language of a request
 
 A site of pages speaks English and the language of each catalog beside its pages (the `.routes` module calls
-`_P.speaking(site, "en", tags)`). `app/i18n.giz` answers each request in one of them:
+`_P.speaking(site, "en", tags)`). `app/i18n.vok` answers each request in one of them:
 
 1. the address: `/ko/pricing` is Korean, `/pricing` English (one address per language, which search engines index and people share);
 2. the person's choice: `?hl=ko` sets the cookie `locale` for a year and redirects (303) to the page's address in that language;
@@ -133,9 +133,9 @@ A site of pages speaks English and the language of each catalog beside its pages
   (`dir="rtl"` for Arabic, Hebrew, Persian, Urdu …), and the kernel updates both on client navigation.
 - The head lists `<link rel="alternate" hreflang>` for each language and `x-default`.
 - Root-relative `href` and `action` links of a page, and of its live patches, that name a route of the site point to the same language
-  (`/pricing` in a Korean page is `/ko/pricing`). Any other address (a file, `/_giz/…`, an app's own mount) and a link with `hreflang`
+  (`/pricing` in a Korean page is `/ko/pricing`). Any other address (a file, `/_vok/…`, an app's own mount) and a link with `hreflang`
   (the picker's) stay.
-- `<LanguagePicker {locale} {languages} path={request.path}/>` (gizapp) lists each language in its native autonym (English, Français, 日本語) with
+- `<LanguagePicker {locale} {languages} path={request.path}/>` (vokapp) lists each language in its native autonym (English, Français, 日本語) with
   `lang` and `hreflang`, marking the current one with `aria-current`.
 
 ## 6. Cost

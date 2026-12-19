@@ -1,4 +1,4 @@
-# Run by `giz run --python -m pkg` (run.giz).
+# Run by `vok run --python -m pkg` (run.vok).
 import os
 import sys
 

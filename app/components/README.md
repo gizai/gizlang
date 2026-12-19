@@ -21,12 +21,12 @@ This document owns the component APIs and examples. It does not define another f
 
 ## Markup
 
-Components and screens are `.ghtml` files ([GHTML](../../docs/reference/ghtml.md)): a `<template fn="NAME(PARAMS)"
-export>` is a typed server function that a `.giz` module imports and calls (`app/admin.ghtml` holds the Admin's screens).
+Components and screens are `.vhtml` files ([VHTML](../../docs/reference/vhtml.md)): a `<template fn="NAME(PARAMS)"
+export>` is a typed server function that a `.vok` module imports and calls (`app/admin.vhtml` holds the Admin's screens).
 
 - A capitalized tag calls a typed server function.
 - A lowercase tag writes native HTML.
-- Both use the existing compiler and `gizlang/html`.
+- Both use the existing compiler and `vok/html`.
 - There is no second parser, virtual DOM, client component tree or hydration step.
 
 ```html
@@ -35,8 +35,8 @@ export>` is a typed server function that a `.giz` module imports and calls (`app
 </template>
 ```
 
-Markup inside a `.giz` expression (GSX) is the same language for a value of a few tags, such as a test fixture; a
-screen is a `.ghtml` template. A program kept as one `.giz` file writes its screens as GSX with the same parts.
+Markup inside a `.vok` expression (GSX) is the same language for a value of a few tags, such as a test fixture; a
+screen is a `.vhtml` template. A program kept as one `.vok` file writes its screens as GSX with the same parts.
 
 ## Shadow DOM
 
@@ -50,7 +50,7 @@ screen is a `.ghtml` template. A program kept as one `.giz` file writes its scre
 
 ## Native primitives
 
-- `ui.ghtml` owns the native primitives: the style sheet of the design tokens of `app/theme/` (`style`), panel tabs, data region, time
+- `ui.vhtml` owns the native primitives: the style sheet of the design tokens of `app/theme/` (`style`), panel tabs, data region, time
   range, log view, and the documentation and site components. A control goes in when a product uses it.
 - Panel tabs and folded menus use native browser behavior (radio inputs, `<details>`).
 - The server owns record contents. The DOM transport keeps transient browser state separately.
@@ -118,11 +118,11 @@ transport, not an API or store specific to a component.
 
 - `Web.enhancement(shell, tag, script, style)` adds one Web Component. The kernel loads its module
   only on a page or patch that holds the tag.
-- `app/app.giz` and `app/kernel.giz` own the load of each boundary, and the DOM acceptance of streamed pages.
+- `app/app.vok` and `app/kernel.vok` own the load of each boundary, and the DOM acceptance of streamed pages.
 
 ## Verification
 
-The tests are `tests/sdk/html/shadow.test.giz`, `tests/app/ui.test.giz`, `tests/app/app.test.giz`
+The tests are `tests/sdk/html/shadow.test.vok`, `tests/app/ui.test.vok`, `tests/app/app.test.vok`
 (enhancements). Native controls, SSR with JavaScript disabled, shadow roots across
 navigation, and real custom-element behavior need the final desktop and phone checks.
 
@@ -131,7 +131,7 @@ HTML behavior follows the HTML Standard for
 
 ## Form and interaction controls
 
-`components/*.ghtml` holds the controls that need more than one element. Each works without script and takes its words
+`components/*.vhtml` holds the controls that need more than one element. Each works without script and takes its words
 from the caller.
 
 | Component | Elements | Notes |
@@ -140,19 +140,19 @@ from the caller.
 | `DateField` | `input type=date` | The browser's picker; `value`, `min` and `max` are `YYYY-MM-DD`. |
 | `Check` | `label` around the page's `input type=checkbox` | A click on the text toggles the box; the page keeps its binding. |
 | `Chip` | `span` | A short tag (a state, a kind); `tone` is `""`, `ok`, `warn` or `bad`. |
-| `Combobox` | `input role=combobox`, `datalist`, `ul role=listbox` | Without script the `datalist` suggests the values. `giz-combobox` (`comboboxScript()`) narrows the list as a person types; arrow keys, Enter and Escape work; an IME composition is left alone. |
-| `Level` | `progress` | The microphone's level, live. `giz-level` (`levelScript()`) asks for the microphone and moves the bar ten times a second while the page shows it; without script, or when the microphone is refused or missing, the `none` text shows. |
+| `Combobox` | `input role=combobox`, `datalist`, `ul role=listbox` | Without script the `datalist` suggests the values. `vok-combobox` (`comboboxScript()`) narrows the list as a person types; arrow keys, Enter and Escape work; an IME composition is left alone. |
+| `Level` | `progress` | The microphone's level, live. `vok-level` (`levelScript()`) asks for the microphone and moves the bar ten times a second while the page shows it; without script, or when the microphone is refused or missing, the `none` text shows. |
 | `Dialog` | `dialog`, `button command=show-modal` | The browser traps focus and closes on Escape. The kernel opens the dialog where the browser has no `command` attribute. A dialog that the address names takes `shown` and `back` (and `open=""` for no button): the kernel opens it as the page comes in, and closing it goes to `back`. A form action that succeeds closes its dialog. |
 | `Menu` | `button popovertarget aria-haspopup`, `div popover role=menu` (or `role=dialog` for a popover of fields) | Every menu of every product: `links` or children (`menuitem`, `menuitemradio`, a form's `button role=menuitem`), an `icon`, `compact` for an icon button (a text button without an icon shows a caret). The kernel moves with the arrow keys, Home and End, and focuses the first item when the menu opens. |
-| `Chart` | `giz-chart` with `svg role=img` and a `table` | A bar, line, scatter or pie chart under its title; `x` and `y` name the axes. The same numbers are in a table for assistive technology. With the `giz-chart` enhancement, ECharts draws it. |
+| `Chart` | `vok-chart` with `svg role=img` and a `table` | A bar, line, scatter or pie chart under its title; `x` and `y` name the axes. The same numbers are in a table for assistive technology. With the `vok-chart` enhancement, ECharts draws it. |
 
-Tests: `tests/app/controls.test.giz`. The a11y style rules (`prefers-contrast`, `forced-colors`, `prefers-reduced-motion`, print) are in `ui.css`.
+Tests: `tests/app/controls.test.vok`. The a11y style rules (`prefers-contrast`, `forced-colors`, `prefers-reduced-motion`, print) are in `ui.css`.
 
 ## Library elements
 
 Each element enhances a table that the server wrote; without its module the table is the content.
 
-- `giz-grid.js` is `giz-grid`, the client of a view (`app/view.giz`). It needs no client build: every Pages app serves it
+- `vok-grid.js` is `vok-grid`, the client of a view (`app/view.vok`). It needs no client build: every Pages app serves it
   through `Table.gridScript()` (`Web.gridScript()` for another shell), which embeds `controls.css` in its shadow root.
   That sheet also supplies document controls through `uiComponents()`: buttons, fields, focus, disabled states and wrapping
   view toolbars share one owner. The grid reads the host's theme tokens for its controls and canvas; it has no private palette.
@@ -175,14 +175,14 @@ Each element enhances a table that the server wrote; without its module the tabl
   of a view sorted by it are dragged to a new place by their numbers. With `data-edit` on a writable view, an edit, a
   paste, a fill, an insert or a delete is one transaction of the view, which checks each changed cell's old value. `data-spec` is the
   starting ViewSpec, `data-state` the id of a page field that keeps the current one, and `data-link` a group of elements whose picks filter
-  one another (the `giz-link` event). Its decisions are plain functions, which `tests/app/components/giz-grid.test.mjs` covers.
-- `src/chart.js` is `giz-chart`: ECharts draws the table that `Visual.figure` writes in the element,
+  one another (the `vok-link` event). Its decisions are plain functions, which `tests/app/components/vok-grid.test.mjs` covers.
+- `src/chart.js` is `vok-chart`: ECharts draws the table that `Visual.figure` writes in the element,
   in its shadow root. Without the module, the server's SVG of the same table is the chart. A patch
   that changes the table draws the chart again. With `data-src` it draws a view instead: `data-mark`, `data-x`, `data-y`, `data-series`
   and `data-agg` choose a bounded reduction (bins, a 2D bin heatmap, time buckets, M4 lines or the top groups) that the database
   computes, so a chart of a billion rows reads a few thousand values. A click or a zoom is a pick that filters the elements of its
   `data-link`.
-- `src/voice.js` is `giz-voice`: talking with a chat agent (GizStack). Pressed, it listens; a voice is recorded until
+- `src/voice.js` is `vok-voice`: talking with a chat agent (Vok Cloud). Pressed, it listens; a voice is recorded until
   a pause, sent through the element's file input and told with a `said` event (the page posts `Chat.spoken`). The
   sentences of the spoken answer (`<li data-url>`, Speech rows) play in order as they come. Talking over the answer
   stops the playing and fires `stop` (the page's `halt()`). Its decisions are plain functions in the same

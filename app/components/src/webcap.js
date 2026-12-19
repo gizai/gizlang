@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Orthogonal browser capability helpers for secure (HTTPS/localhost) and non-secure (LAN HTTP) contexts.
-// Single source of truth for clipboard, mediaDevices, and AudioWorklet across GizApp components.
+// Single source of truth for clipboard, mediaDevices, and AudioWorklet across VokApp components.
 
 function execCopy(text) {
   const ta = document.createElement("textarea");

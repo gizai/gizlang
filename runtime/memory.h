@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* runtime/memory.giz: blocks whose size the caller passes back, the budget and the process's bound, for C callers. */
-#ifndef GIZLANG_MEMORY_H
-#define GIZLANG_MEMORY_H
+/* runtime/memory.vok: blocks whose size the caller passes back, the budget and the process's bound, for C callers. */
+#ifndef VOK_MEMORY_H
+#define VOK_MEMORY_H
 #include <stdint.h>
 #include <stddef.h>
 /* A runtime thread-local. Initial-exec on ELF: the runtime is linked into a program or loaded with it (DT_NEEDED),
@@ -11,138 +11,138 @@
  * object called __tls_get_addr at each access: each owner check, allocation and root frame, about 4% of an Express
  * request (JS 2026-10-15). Mach-O, COFF and Wasm have their own model. */
 #if defined(__ELF__)
-#define GIZLANG_TLS __thread __attribute__((tls_model("initial-exec")))
+#define VOK_TLS __thread __attribute__((tls_model("initial-exec")))
 #else
-#define GIZLANG_TLS __thread
+#define VOK_TLS __thread
 #endif
 /* The size a block of `size` really has (its class's), which a buffer may
  * use as capacity: appends then grow in place until it is full. */
-uint64_t gizlang_block_size(uint64_t size);
+uint64_t vok_block_size(uint64_t size);
 /* A block of at least *size bytes, with *size set to the size it has. */
-void *gizlang_block_take(uint64_t *size);
+void *vok_block_take(uint64_t *size);
 /* The same, zeroed (filled(n, 0)). */
-void *gizlang_block_take_zeroed(uint64_t *size);
-/* Refill a context's budget from the shared one it draws on (memory.giz). */
-int32_t gizlang_memory_more(int64_t *context, int64_t needed);
+void *vok_block_take_zeroed(uint64_t *size);
+/* Refill a context's budget from the shared one it draws on (memory.vok). */
+int32_t vok_memory_more(int64_t *context, int64_t needed);
 /* The calling thread, as the address of a thread-local no other live thread
  * shares: an owner check costs a compare, not pthread_self and _equal. */
-extern GIZLANG_TLS int64_t gizlang_thread_mark;
-static inline const void *gizlang_thread(void) { return &gizlang_thread_mark; }
-/* The lowest stack address the calling thread's Gizlang frames may reach:
- * its stack's end plus GIZLANG_STACK_RESERVE for the C code they call
+extern VOK_TLS int64_t vok_thread_mark;
+static inline const void *vok_thread(void) { return &vok_thread_mark; }
+/* The lowest stack address the calling thread's Vok frames may reach:
+ * its stack's end plus VOK_STACK_RESERVE for the C code they call
  * (libuv, OpenSSL) and the frames outside every call cycle, which do not
  * check. Recursion past it faults with 9. */
-#define GIZLANG_STACK_RESERVE (256 * 1024)
-int64_t gizlang_stack_floor(void);
-int64_t gizlang_thread_stack_top(void);
-#define GIZLANG_MEMORY_LIMIT (4LL << 30)
-/* GIZLANG_MEMORY_LIMIT bytes when set to a positive number, else 80% of the
+#define VOK_STACK_RESERVE (256 * 1024)
+int64_t vok_stack_floor(void);
+int64_t vok_thread_stack_top(void);
+#define VOK_MEMORY_LIMIT (4LL << 30)
+/* VOK_MEMORY_LIMIT bytes when set to a positive number, else 80% of the
  * machine's memory (cgroup limits included; 4 GiB where it is not known):
  * each World's budget, the bound on bytes shared between threads, and the
- * bound on all the process's blocks together (gizlang_memory_resident). */
-int64_t gizlang_memory_limit(void);
-/* 2 MiB pages for the SIZE bytes at BLOCK when free 2 MiB blocks hold TOUCHED of them (memory.giz: a fragmented host compacts
+ * bound on all the process's blocks together (vok_memory_resident). */
+int64_t vok_memory_limit(void);
+/* 2 MiB pages for the SIZE bytes at BLOCK when free 2 MiB blocks hold TOUCHED of them (memory.vok: a fragmented host compacts
  * and fails on each first write). */
-void gizlang_memory_huge(void *block, uint64_t size, uint64_t touched);
+void vok_memory_huge(void *block, uint64_t size, uint64_t touched);
 #if defined(__linux__)
 /* The process's cgroup v2 folder ("/sys/fs/cgroup" and the path in /proc/self/cgroup) into PATH: 0, or -1 without
  * cgroup v2, for a path that is not plain, or one longer than ROOM. The memory room, the CPU quota (parallel.c) and the
  * spawn limits (isolate.c) read it here. */
-int gizlang_cgroup_folder(char *path, size_t room);
+int vok_cgroup_folder(char *path, size_t room);
 #endif
 /* The allocator's blocks for Memory.census, over all threads (read without locks, so a count may be off by the blocks
  * a thread takes meanwhile): per size class the blocks in use and their bytes, the bytes of pages that hold some, of
  * empty pages kept, and of empty pages given back; blocks past the largest class, and those kept for reuse. */
-enum { GIZLANG_BLOCK_CLASSES = 88 };
+enum { VOK_BLOCK_CLASSES = 88 };
 typedef struct {
-    uint64_t size[GIZLANG_BLOCK_CLASSES], count[GIZLANG_BLOCK_CLASSES], bytes[GIZLANG_BLOCK_CLASSES];
+    uint64_t size[VOK_BLOCK_CLASSES], count[VOK_BLOCK_CLASSES], bytes[VOK_BLOCK_CLASSES];
     uint64_t used_pages, empty_pages, released_pages, large_count, large_bytes, kept_bytes, largest_kept, asked_past;
-} Gizlang_BlockCensus;
+} Vok_BlockCensus;
 /* Wasm's live large blocks: up to MOST pairs of a block and its bytes at OUT, the largest first; how many (0 elsewhere). */
-int64_t gizlang_block_larges(uint64_t *out, int64_t most);
+int64_t vok_block_larges(uint64_t *out, int64_t most);
 /* Live blocks of the class of SIZE bytes: up to MOST addresses at OUT, from pages whose blocks are all in use; how many. */
-int64_t gizlang_block_samples(int64_t size, uint64_t *out, int64_t most);
-void gizlang_block_census(Gizlang_BlockCensus *census);
-/* Buffers shared between threads (marked, compiler/ownership.giz) leave the
+int64_t vok_block_samples(int64_t size, uint64_t *out, int64_t most);
+void vok_block_census(Vok_BlockCensus *census);
+/* Buffers shared between threads (marked, compiler/ownership.vok) leave the
  * budget of the World that marked them: the mark adds their bytes to this
- * thread's gizlang_marked_bytes (a -2 reclaim taking one back subtracts
- * them), settled into a budget by gizlang_memory_settle. A shared buffer freed
- * on any thread lowers gizlang_shared_bytes and credits no World, so a writer
+ * thread's vok_marked_bytes (a -2 reclaim taking one back subtracts
+ * them), settled into a budget by vok_memory_settle. A shared buffer freed
+ * on any thread lowers vok_shared_bytes and credits no World, so a writer
  * whose snapshots readers free keeps its budget. */
 #ifdef _WIN32
 /* Defined in the program (runtime/glibc235.c), whose generated code uses it: a DLL cannot share a thread-local variable. */
-int64_t *gizlang_win32_marked(void);
-#define gizlang_marked_bytes (*gizlang_win32_marked())
+int64_t *vok_win32_marked(void);
+#define vok_marked_bytes (*vok_win32_marked())
 #else
-extern GIZLANG_TLS int64_t gizlang_marked_bytes;
+extern VOK_TLS int64_t vok_marked_bytes;
 #endif
-extern _Atomic int64_t gizlang_shared_bytes;
-void gizlang_memory_settle(int64_t *context);
-/* A budget scope (memory.giz, Memory.budgeted), on the stack of the call it
+extern _Atomic int64_t vok_shared_bytes;
+void vok_memory_settle(int64_t *context);
+/* A budget scope (memory.vok, Memory.budgeted), on the stack of the call it
  * bounds. REST is the outer budget set aside, BUDGET the outer word 1,
  * TRACED the trace depth at entry, LEFT the scope's budget while its task is
  * parked. */
-typedef struct Gizlang_MemoryScope {
-    struct Gizlang_MemoryScope *parent;
+typedef struct Vok_MemoryScope {
+    struct Vok_MemoryScope *parent;
     int64_t rest, budget, traced, left;
-} Gizlang_MemoryScope;
-extern GIZLANG_TLS Gizlang_MemoryScope *gizlang_memory_scope;
-void gizlang_memory_scope_enter(int64_t *context, Gizlang_MemoryScope *scope, int64_t bytes);
+} Vok_MemoryScope;
+extern VOK_TLS Vok_MemoryScope *vok_memory_scope;
+void vok_memory_scope_enter(int64_t *context, Vok_MemoryScope *scope, int64_t bytes);
 /* STATUS of the bounded call; 0 when it was the scope's refusal (fault 11),
- * which gizlang_memory_scope_failed then reports once. */
-int32_t gizlang_memory_scope_leave(int64_t *context, Gizlang_MemoryScope *scope, int32_t status);
-int64_t gizlang_memory_scope_failed(int32_t *status, void *context);
+ * which vok_memory_scope_failed then reports once. */
+int32_t vok_memory_scope_leave(int64_t *context, Vok_MemoryScope *scope, int32_t status);
+int64_t vok_memory_scope_failed(int32_t *status, void *context);
 /* The running task's scopes leave and take back word 4 at a task switch. */
-void gizlang_memory_scope_park(int64_t *context);
-void gizlang_memory_scope_resume(int64_t *context);
-/* This OS thread's tag in runtime handles and channel ids (memory.giz). */
+void vok_memory_scope_park(int64_t *context);
+void vok_memory_scope_resume(int64_t *context);
+/* This OS thread's tag in runtime handles and channel ids (memory.vok). */
 enum {
-    GIZLANG_HANDLE_INDEX_BITS = 20, GIZLANG_HANDLE_THREAD_BITS = 12,
-    GIZLANG_HANDLE_GENERATION_SHIFT = GIZLANG_HANDLE_INDEX_BITS + GIZLANG_HANDLE_THREAD_BITS,
-    GIZLANG_HANDLE_INDEX_MASK = (1u << GIZLANG_HANDLE_INDEX_BITS) - 1,
-    GIZLANG_HANDLE_THREAD_MASK = (1u << GIZLANG_HANDLE_THREAD_BITS) - 1
+    VOK_HANDLE_INDEX_BITS = 20, VOK_HANDLE_THREAD_BITS = 12,
+    VOK_HANDLE_GENERATION_SHIFT = VOK_HANDLE_INDEX_BITS + VOK_HANDLE_THREAD_BITS,
+    VOK_HANDLE_INDEX_MASK = (1u << VOK_HANDLE_INDEX_BITS) - 1,
+    VOK_HANDLE_THREAD_MASK = (1u << VOK_HANDLE_THREAD_BITS) - 1
 };
-uint32_t gizlang_thread_tag(void);
-void *gizlang_block_alloc(uint64_t size);
-void gizlang_block_free(void *block, uint64_t size);
-void *gizlang_block_resize(void *block, uint64_t old, uint64_t size);
+uint32_t vok_thread_tag(void);
+void *vok_block_alloc(uint64_t size);
+void vok_block_free(void *block, uint64_t size);
+void *vok_block_resize(void *block, uint64_t old, uint64_t size);
 /* Before a thread waits: the blocks other threads freed into its inbox go back to its pages, and its empty pages go
  * back to the system, all of them when ALL (the thread may sleep long), else those empty for IDLE_MS. */
-void gizlang_memory_idle(int all);
+void vok_memory_idle(int all);
 /* Set by the Task.parallel pool once it has threads (parallel.c): over the limit, the allocator asks the threads that wait for a
- * section to give back what they keep (gizlang_memory_idle(1)) and waits until they did. */
-extern void (*gizlang_memory_reclaim_waiting)(void);
+ * section to give back what they keep (vok_memory_idle(1)) and waits until they did. */
+extern void (*vok_memory_reclaim_waiting)(void);
 /* Set by the event loops once one waits (io.c): over the limit, the allocator wakes the loops that wait to give back what their
  * threads keep and waits until they did, briefly. */
-extern void (*gizlang_memory_reclaim_loops)(void);
+extern void (*vok_memory_reclaim_loops)(void);
 /* The process's anonymous resident memory, less the freed large blocks it keeps for reuse (reclaim gives them back first):
- * what GIZLANG_MEMORY_LIMIT bounds for all Worlds together (memory.giz charge). A request past it, or past the limit less a
+ * what VOK_MEMORY_LIMIT bounds for all Worlds together (memory.vok charge). A request past it, or past the limit less a
  * reserve for a thread that is not essential, fails as a budget does: fault 11. */
-int64_t gizlang_memory_resident(void);
+int64_t vok_memory_resident(void);
 /* The program begins: the process's memory before (its host's) is not counted against the limit. */
-void gizlang_memory_begin(void);
+void vok_memory_begin(void);
 /* The bytes the host can still give before its kernel kills a process (cgroup and machine room); INT64_MAX where unknown. */
-int64_t gizlang_memory_room(void);
-/* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.giz
+int64_t vok_memory_room(void);
+/* How many times the allocator found the process past 3 / 4 of its limit and grown by a step since the last time (memory.vok
  * measured): a World collects when it moved. */
-uint64_t gizlang_memory_pressed(void);
+uint64_t vok_memory_pressed(void);
 /* Marks the calling thread as one that must not fail while others still use the limit (a server's engine loop): it may take the
  * reserve. */
-void gizlang_memory_essential(int on);
-/* The runtime's monotonic clocks (memory.giz). Milliseconds from the coarse clock, a few ns to read and ticking every few ms:
+void vok_memory_essential(int on);
+/* The runtime's monotonic clocks (memory.vok). Milliseconds from the coarse clock, a few ns to read and ticking every few ms:
  * for timeouts, idle pages and task slices. Nanoseconds from the precise one: for measured costs. */
-int64_t gizlang_clock_ms(void);
-int64_t gizlang_clock_ns(void);
+int64_t vok_clock_ms(void);
+int64_t vok_clock_ns(void);
 /* A buffer of BYTES owned once (its count 1 and capacity, then the data), charged to the budget of CONTEXT (word 4):
- * what generated code's gizlang_rc_alloc (compiler/ownership.giz) and runtime.h's gizlang_buffer_allocate take. The
+ * what generated code's vok_rc_alloc (compiler/ownership.vok) and runtime.h's vok_buffer_allocate take. The
  * data address, or 0 when the budget or the system refuses. */
-uint64_t gizlang_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed);
-/* Bit 62 of the capacity word marks a buffer whose bytes are all ASCII (compiler/ownership.giz gizlang_rc_ascii). Only
+uint64_t vok_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed);
+/* Bit 62 of the capacity word marks a buffer whose bytes are all ASCII (compiler/ownership.vok vok_rc_ascii). Only
  * generated code sets it, so a compiler built by an older seed never meets it. Every reader of the capacity masks it
  * here: an unmasked read frees a wrong size and corrupts the heap. */
-#define GIZLANG_BUFFER_ASCII (INT64_C(1) << 62)
-static inline int64_t gizlang_buffer_capacity(const int64_t *block) { return block[1] & (GIZLANG_BUFFER_ASCII - 1); }
-/* The uniquely owned buffer at ADDRESS with room for BYTES, its contents kept (gizlang_rc_grow): the same address or
+#define VOK_BUFFER_ASCII (INT64_C(1) << 62)
+static inline int64_t vok_buffer_capacity(const int64_t *block) { return block[1] & (VOK_BUFFER_ASCII - 1); }
+/* The uniquely owned buffer at ADDRESS with room for BYTES, its contents kept (vok_rc_grow): the same address or
  * a new one, or 0 when the budget or the system refuses (the old buffer is then unchanged). */
-uint64_t gizlang_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes);
+uint64_t vok_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes);
 #endif

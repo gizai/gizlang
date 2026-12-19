@@ -1,4 +1,4 @@
-// A Node-API addon (napi/addon.c, built by run.giz into $NAPI_ADDON): its functions, strings, callbacks, a class over
+// A Node-API addon (napi/addon.c, built by run.vok into $NAPI_ADDON): its functions, strings, callbacks, a class over
 // C state, errors and a promise of async work.
 const addon = require(process.env.NAPI_ADDON);
 console.log(Object.keys(addon).join(' '), addon.version);

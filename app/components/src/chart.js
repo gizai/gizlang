@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// <giz-chart>: ECharts draws a chart in the element's shadow root from one of three inputs.
-// - The table that the server wrote in the element (Visual.figure, app/visual.giz). The SVG and the table stay the light DOM that patches
+// <vok-chart>: ECharts draws a chart in the element's shadow root from one of three inputs.
+// - The table that the server wrote in the element (Visual.figure, app/visual.vok). The SVG and the table stay the light DOM that patches
 //   morph; a changed table is drawn again. Values stay the server's exact text; only coordinates are numbers.
-// - A view (`data-src`, app/view.giz) and a mark (`data-mark`, `data-x`, `data-y`, `data-series`, `data-agg`, `data-spec`): the database
+// - A view (`data-src`, app/view.vok) and a mark (`data-mark`, `data-x`, `data-y`, `data-series`, `data-agg`, `data-spec`): the database
 //   reduces the rows to what the plot shows (reduceOf), however many rows the relation holds.
-// - The `view` property, which giz-grid sets with a reduction it asked.
+// - The `view` property, which vok-grid sets with a reduction it asked.
 // A click on a category, a click on a heat map cell or a zoom of a numeric axis is a pick: the element sends `pick` with its filters, and
-// with `data-link` the views of the same link filter by it (`giz-link`), as linked grids do. While a line is brushed (zoomed), a linked chart
+// with `data-link` the views of the same link filter by it (`vok-link`), as linked grids do. While a line is brushed (zoomed), a linked chart
 // of a view draws each move from one cube of its reduction over the brushed column (fromCube), and asks the exact answer when it ends.
 // A map (`data-mark="map"`, X the longitude and Y the latitude in degrees) draws the bins of the points in the Web Mercator projection; with
 // `data-tiles` (a URL with {z}, {x} and {y}) the raster tiles of that server lie under them. No tile server is the default: the page names one.
@@ -18,7 +18,7 @@ import { init, use } from "echarts/core";
 import { BarChart, LineChart, ScatterChart, PieChart, HeatmapChart, CandlestickChart, BoxplotChart, TreemapChart, SankeyChart, CustomChart, FunnelChart, GaugeChart, RadarChart } from "echarts/charts";
 import { GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, VisualMapComponent, ToolboxComponent, MarkLineComponent, RadarComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
-import { remote, reduceOf, cubeOf, fromCube, ofFields, bucketX, mercator, latitudeOf, tilesOf, display, asType, wire, linked, compare, referenceLines, trendOf, waterfallOf, NUMERIC, TEMPORAL } from "../giz-grid.js";
+import { remote, reduceOf, cubeOf, fromCube, ofFields, bucketX, mercator, latitudeOf, tilesOf, display, asType, wire, linked, compare, referenceLines, trendOf, waterfallOf, NUMERIC, TEMPORAL } from "../vok-grid.js";
 use([BarChart, LineChart, ScatterChart, PieChart, HeatmapChart, CandlestickChart, BoxplotChart, TreemapChart, SankeyChart, CustomChart, FunnelChart, GaugeChart, RadarChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, VisualMapComponent, ToolboxComponent, MarkLineComponent, RadarComponent, CanvasRenderer]);
 
 const MARKS = new Set(["bar", "line", "area", "scatter", "pie", "histogram", "heatmap", "candle", "box", "treemap", "sankey", "map", "funnel", "gauge", "radar", "waterfall", "kpi"]);
@@ -32,7 +32,7 @@ function viewOption(v) {
   if (!s0 || !["bar", "line"].includes(s0.type) || !out.option.xAxis || (!v.ref && v.trend !== "linear")) return out;
   const category = out.option.xAxis.type === "category";
   // The values a reference line is of: each series' points, as it draws them (a waterfall's steps are its second and third series).
-  const shown = out.option.series.filter((s) => !s.giz_base).flatMap((s) => s.data.map((d) => (Array.isArray(d) ? d[1] : d?.value ?? d)));
+  const shown = out.option.series.filter((s) => !s.vok_base).flatMap((s) => s.data.map((d) => (Array.isArray(d) ? d[1] : d?.value ?? d)));
   const lines = referenceLines(shown, v.ref);
   if (lines.length) s0.markLine = { symbol: "none", silent: true, label: { position: "insideEndTop", formatter: (p) => `${p.name} ${display(p.value, "float")}` }, lineStyle: { type: "dashed" }, data: lines.map((l) => ({ name: l.name, yAxis: l.value })) };
   if (v.trend === "linear") {
@@ -73,7 +73,7 @@ function markOption(v) {
       title: { offsetCenter: [0, "75%"] }, data: [{ value, name: yName }, ...(target !== undefined ? [{ value: target, name: "Target", detail: { show: false }, title: { show: false }, progress: { show: false } }] : [])] }] } };
   }
   // Bins of one axis: a bar per bucket, empty buckets included.
-  if (names[1] === "giz_count" && names.length === 2 && axes) {
+  if (names[1] === "vok_count" && names.length === 2 && axes) {
     const counts = new Array(axes.buckets).fill(0);
     for (const [b, n] of rows) counts[b] = n;
     return { mark: "bar", option: { xAxis: { type: "category", name: v.x, data: counts.map((_, b) => label(b)) }, yAxis: { type: "value", name: "rows" }, series: [{ type: "bar", barCategoryGap: "4%", data: counts }] },
@@ -103,7 +103,7 @@ function markOption(v) {
       pick: (e) => (e.dataIndex === undefined ? [] : [{ field: v.x, op: "between", values: [wire(edge(rows[e.dataIndex][0])), wire(edge(rows[e.dataIndex][0] + 1))] }, { field: v.y, op: "between", values: [wire(edge(rows[e.dataIndex][1], true)), wire(edge(rows[e.dataIndex][1] + 1, true))] }]) };
   }
   // Bins of two axes: a heat map of counts.
-  if (names.length === 3 && names[2] === "giz_count" && axes?.ybuckets) {
+  if (names.length === 3 && names[2] === "vok_count" && axes?.ybuckets) {
     const most = Math.max(1, ...rows.map((r) => r[2]));
     const xs = Array.from({ length: axes.buckets }, (_, b) => label(b)), ys = Array.from({ length: axes.ybuckets }, (_, b) => label(b, true));
     const edge = (b, y) => { const lo = y ? axes.ylo : axes.lo, hi = y ? axes.yhi : axes.hi, n = y ? axes.ybuckets : axes.buckets; return lo + ((hi - lo) / n) * b; };
@@ -183,8 +183,8 @@ function markOption(v) {
     const w = waterfallOf(steps.map((r) => r[yi]));
     const labels = [...steps.map((r) => catLabel(r[xi])), "Total"];
     return { mark: "waterfall", option: { xAxis: { type: "category", name: v.x, data: labels }, yAxis: { type: "value", name: yName },
-      series: [{ type: "bar", stack: "w", giz_base: true, silent: true, itemStyle: { color: "transparent" }, emphasis: { disabled: true }, tooltip: { show: false }, data: w.base },
-        { type: "bar", stack: "w", name: "Increase", data: w.up }, { type: "bar", stack: "w", name: "Decrease", giz_down: true, data: w.down }] },
+      series: [{ type: "bar", stack: "w", vok_base: true, silent: true, itemStyle: { color: "transparent" }, emphasis: { disabled: true }, tooltip: { show: false }, data: w.base },
+        { type: "bar", stack: "w", name: "Increase", data: w.up }, { type: "bar", stack: "w", name: "Decrease", vok_down: true, data: w.down }] },
       pick: (e) => (e.dataIndex === undefined || e.dataIndex >= steps.length ? [] : [pickOf(steps[e.dataIndex][xi])]) };
   }
   if (v.mark === "pie") {
@@ -199,7 +199,7 @@ function markOption(v) {
   pick: (e) => (e.dataIndex === undefined ? [] : [pickOf(cats[e.dataIndex])]) };
 }
 
-class GizChart extends HTMLElement {
+class VokChart extends HTMLElement {
   set view(v) { this.given = v; if (this.isConnected) this.draw(); }
   get view() { return this.given; }
   connectedCallback() {
@@ -313,7 +313,7 @@ class GizChart extends HTMLElement {
     const fg = token("--color-fg", "#0f172a"), muted = token("--color-muted", "#526077"), line = token("--color-line", "#e2e8f0");
     const danger = token("--color-danger", "#be123c"), onAccent = token("--color-on-accent", "#ffffff");
     const series = (option.series || []).map((s) => {
-      if (s.giz_down) return { ...s, itemStyle: { ...(s.itemStyle || {}), color: danger } };
+      if (s.vok_down) return { ...s, itemStyle: { ...(s.itemStyle || {}), color: danger } };
       if (s.type === "pie" && s.label && !s.label.color) return { ...s, label: { ...s.label, color: onAccent } };
       return s;
     });
@@ -423,4 +423,4 @@ class GizChart extends HTMLElement {
       result: scatter ? { names, rows } : { names: s < 0 ? ["x", "value"] : ["x", "value", "series"], rows: rows.filter((r) => r[y] !== null).map((r) => (s < 0 ? [r[x], r[y]] : [r[x], r[y], r[s]])) } }));
   }
 }
-if (!customElements.get("giz-chart")) customElements.define("giz-chart", GizChart);
+if (!customElements.get("vok-chart")) customElements.define("vok-chart", VokChart);

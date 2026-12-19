@@ -27,7 +27,7 @@ Bun.serve({
       const n = count(query); const p = new Array(n); for (let i = 0; i < n; i++) p[i] = find(rand());
       const worlds: any[] = await Promise.all(p); for (const w of worlds) w.randomNumber = rand();
       const last = new Map<number, number>(); for (const w of worlds) last.set(w.id, w.randomNumber); const ids = [...last.keys()].sort((a, b) => a - b);
-      // The same batched UPDATE as the Gizlang entry (Bun 1.3.6 cannot bind VALUES of arrays).
+      // The same batched UPDATE as the Vok entry (Bun 1.3.6 cannot bind VALUES of arrays).
       let text = "UPDATE world SET randomnumber = CASE id"; const params: number[] = [];
       for (const id of ids) { text += " WHEN $" + (params.length + 1) + "::int THEN $" + (params.length + 2) + "::int"; params.push(id, last.get(id)!); }
       text += " END WHERE id IN (" + ids.map((_, i) => "$" + (2 * i + 1) + "::int").join(", ") + ")";

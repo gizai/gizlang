@@ -6,8 +6,8 @@
  * shim keeps the POSIX meaning the callers rely on (an munmap releases every allocation in its range, MADV_DONTNEED
  * leaves zero pages), so the callers stay one code path. winpthreads supplies pthread and clock_gettime. The build
  * passes -D_WIN32_WINNT=0x0A00 (Windows 10): pthread.h includes windows.h before this file can. */
-#ifndef GIZLANG_WIN32_H
-#define GIZLANG_WIN32_H
+#ifndef VOK_WIN32_H
+#define VOK_WIN32_H
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -40,22 +40,22 @@
 #define MAP_FAILED ((void *)-1)
 #define MADV_DONTNEED 4
 #define MADV_FREE 8
-static inline DWORD gizlang_win32_protection(int prot) {
+static inline DWORD vok_win32_protection(int prot) {
     return (prot & PROT_WRITE) ? PAGE_READWRITE : (prot & PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
 }
 /* The runtime's mmap, munmap, madvise and dl* are these inline shims under their POSIX names; the functions of those names
- * (win32.c) take the Linux flag values a Gizlang declaration passes (vm/heap.giz). */
-#define mmap gizlang_win32_mmap
-#define munmap gizlang_win32_munmap
-#define madvise gizlang_win32_madvise
-#define dlopen gizlang_win32_dlopen
-#define dlsym gizlang_win32_dlsym
-#define dlerror gizlang_win32_dlerror
+ * (win32.c) take the Linux flag values a Vok declaration passes (vm/heap.vok). */
+#define mmap vok_win32_mmap
+#define munmap vok_win32_munmap
+#define madvise vok_win32_madvise
+#define dlopen vok_win32_dlopen
+#define dlsym vok_win32_dlsym
+#define dlerror vok_win32_dlerror
 /* Anonymous memory only: the runtime maps no files. */
 static inline void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t offset) {
     (void)address; (void)flags; (void)offset;
     if (fd != -1) { errno = ENODEV; return MAP_FAILED; }
-    void *at = VirtualAlloc(NULL, length, MEM_RESERVE | MEM_COMMIT, gizlang_win32_protection(prot));
+    void *at = VirtualAlloc(NULL, length, MEM_RESERVE | MEM_COMMIT, vok_win32_protection(prot));
     if (!at) { errno = ENOMEM; return MAP_FAILED; }
     return at;
 }
@@ -81,16 +81,16 @@ static inline int munmap(void *address, size_t length) {
 }
 static inline int mprotect(void *address, size_t length, int prot) {
     DWORD old;
-    if (!VirtualProtect(address, length, gizlang_win32_protection(prot), &old)) { errno = EACCES; return -1; }
+    if (!VirtualProtect(address, length, vok_win32_protection(prot), &old)) { errno = EACCES; return -1; }
     return 0;
 }
 /* The committed pages of a range go back to the system and read as zero after, as Linux's MADV_DONTNEED (win32.c). */
-int gizlang_win32_discard(void *address, size_t length);
-/* MADV_DONTNEED is gizlang_win32_discard. MADV_FREE is MEM_RESET: the system may drop the contents instead of writing
+int vok_win32_discard(void *address, size_t length);
+/* MADV_DONTNEED is vok_win32_discard. MADV_FREE is MEM_RESET: the system may drop the contents instead of writing
  * them out, as on Linux (MEM_RESET ignores the protection, which must still be a valid one). */
 static inline int madvise(void *address, size_t length, int advice) {
     if (advice == MADV_FREE) return VirtualAlloc(address, length, MEM_RESET, PAGE_READWRITE) ? 0 : (errno = EINVAL, -1);
-    return advice == MADV_DONTNEED ? gizlang_win32_discard(address, length) : 0;
+    return advice == MADV_DONTNEED ? vok_win32_discard(address, length) : 0;
 }
 
 /* unistd.h sysconf */
@@ -105,7 +105,7 @@ static inline long sysconf(int name) {
     errno = EINVAL; return -1;
 }
 
-/* stdlib.h: UCRT has no aligned_alloc; its blocks are freed by _aligned_free (native.c gizlang_native_free). */
+/* stdlib.h: UCRT has no aligned_alloc; its blocks are freed by _aligned_free (native.c vok_native_free). */
 #define aligned_alloc(alignment, size) _aligned_malloc((size), (alignment))
 
 /* string.h: UCRT has no memmem. */
@@ -134,23 +134,23 @@ static inline void *memmem(const void *haystack, size_t length, const void *need
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
-/* errno.h: the Linux number the SDK reads (sdk/core/system.giz STALE_RESOURCE); the CRT has none. */
+/* errno.h: the Linux number the SDK reads (sdk/core/system.vok STALE_RESOURCE); the CRT has none. */
 #ifndef ESTALE
 #define ESTALE 116
 #endif
-int gizlang_win32_openat(int directory, const char *path, int flags, ...);
-#define open(...) gizlang_win32_openat(AT_FDCWD, __VA_ARGS__)
-#define openat gizlang_win32_openat
+int vok_win32_openat(int directory, const char *path, int flags, ...);
+#define open(...) vok_win32_openat(AT_FDCWD, __VA_ARGS__)
+#define openat vok_win32_openat
 /* struct stat with the fields fs.c compares: the volume and file id (st_dev, st_ino) and the write time in
  * nanoseconds (st_mtim). The macro renames both the type and the call. */
 #undef stat
 #undef fstat
-struct gizlang_win32_stat { uint64_t st_dev, st_ino; uint32_t st_mode, st_nlink; int64_t st_size; struct timespec st_mtim; };
-#define stat gizlang_win32_stat
-#define fstat gizlang_win32_fstat
-int gizlang_win32_stat(const char *path, struct gizlang_win32_stat *out);
-int gizlang_win32_fstat(int fd, struct gizlang_win32_stat *out);
-int fstatat(int directory, const char *name, struct gizlang_win32_stat *out, int flags);
+struct vok_win32_stat { uint64_t st_dev, st_ino; uint32_t st_mode, st_nlink; int64_t st_size; struct timespec st_mtim; };
+#define stat vok_win32_stat
+#define fstat vok_win32_fstat
+int vok_win32_stat(const char *path, struct vok_win32_stat *out);
+int vok_win32_fstat(int fd, struct vok_win32_stat *out);
+int fstatat(int directory, const char *name, struct vok_win32_stat *out, int flags);
 #ifndef S_IFLNK
 #define S_IFLNK 0xA000
 #endif
@@ -161,7 +161,7 @@ int unlinkat(int directory, const char *name, int flags);
 int mkdirat(int directory, const char *name, int mode);
 int renameat(int from_directory, const char *from, int to_directory, const char *to);
 /* renameat2 RENAME_NOREPLACE when REPLACE is 0. */
-int gizlang_win32_rename(int from_directory, const char *from, int to_directory, const char *to, int replace);
+int vok_win32_rename(int from_directory, const char *from, int to_directory, const char *to, int replace);
 int linkat(int from_directory, const char *from, int to_directory, const char *to, int flags);
 int symlinkat(const char *target, int directory, const char *name);
 ssize_t readlinkat(int directory, const char *name, char *out, size_t size);
@@ -180,27 +180,27 @@ int utimensat(int directory, const char *name, const struct timespec times[2], i
 int link(const char *from, const char *to);
 int statfs(const char *path, uint8_t *out);
 char *mkdtemp(char *pattern);
-/* glibc's layout up to d_name (d_type at 18, d_name at 19), which the SDK reads by offset (system.giz readDir). */
+/* glibc's layout up to d_name (d_type at 18, d_name at 19), which the SDK reads by offset (system.vok readDir). */
 struct dirent { uint64_t d_ino; int64_t d_off; unsigned short d_reclen; unsigned char d_type; char d_name[MAX_PATH * 3 + 1]; };
-typedef struct gizlang_win32_dir DIR;
+typedef struct vok_win32_dir DIR;
 DIR *fdopendir(int fd);
 DIR *opendir(const char *path);
 struct dirent *readdir(DIR *folder);
 int closedir(DIR *folder);
-/* A directory descriptor's path, UTF-8 with forward slashes and no \\?\ prefix: what gizlang_inputs_note records. */
-int gizlang_win32_descriptor_path(int fd, char *out, size_t size);
-char **gizlang_win32_utf8_arguments(int *argc);
+/* A directory descriptor's path, UTF-8 with forward slashes and no \\?\ prefix: what vok_inputs_note records. */
+int vok_win32_descriptor_path(int fd, char *out, size_t size);
+char **vok_win32_utf8_arguments(int *argc);
 /* The console prints UTF-8 while the program runs (win32.c). */
-void gizlang_win32_utf8_console(void);
-/* The module that holds the runtime: an installed toolchain's gizlang.dll, or a static program itself. Its exports are
- * what a loaded unit, plugin or generation binds to (gizlang_win32_dlopen, tls.c, memory.giz). */
-HMODULE gizlang_win32_runtime(void);
+void vok_win32_utf8_console(void);
+/* The module that holds the runtime: an installed toolchain's vok.dll, or a static program itself. Its exports are
+ * what a loaded unit, plugin or generation binds to (vok_win32_dlopen, tls.c, memory.vok). */
+HMODULE vok_win32_runtime(void);
 static inline int unsetenv(const char *name) { return _putenv_s(name, "") == 0 ? 0 : -1; }
 static inline int setenv(const char *name, const char *value, int overwrite) {
     if (!overwrite && getenv(name)) return 0;
     return _putenv_s(name, value) == 0 ? 0 : -1;
 }
-/* No /proc: readlink of a /proc path fails, so the build-input record (replay.c GIZLANG_INPUTS) is off, as on any read
+/* No /proc: readlink of a /proc path fails, so the build-input record (replay.c VOK_INPUTS) is off, as on any read
  * it cannot attribute. */
 ssize_t readlink(const char *path, char *out, size_t size);
 /* The final path of an existing file (links resolved, as realpath), with / separators, in RESOLVED (4096 bytes)
@@ -223,7 +223,7 @@ static inline int pipe(int fds[2]) { return _pipe(fds, 65536, _O_BINARY | _O_NOI
 /* sys/resource.h: the process's CPU times and peak working set (ru_maxrss in KiB, as on Linux). */
 #define RUSAGE_SELF 0
 struct rusage { struct timeval ru_utime, ru_stime; long ru_maxrss; };
-static inline void gizlang_win32_times(FILETIME time, struct timeval *out) {
+static inline void vok_win32_times(FILETIME time, struct timeval *out) {
     uint64_t ticks = ((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) / 10;
     out->tv_sec = (long)(ticks / 1000000); out->tv_usec = (long)(ticks % 1000000);
 }
@@ -232,7 +232,7 @@ static inline int getrusage(int who, struct rusage *usage) {
     if (who != RUSAGE_SELF) { errno = EINVAL; return -1; }
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)
         || !K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory))) { errno = EIO; return -1; }
-    gizlang_win32_times(user, &usage->ru_utime); gizlang_win32_times(kernel, &usage->ru_stime);
+    vok_win32_times(user, &usage->ru_utime); vok_win32_times(kernel, &usage->ru_stime);
     usage->ru_maxrss = (long)(memory.PeakWorkingSetSize / 1024); return 0;
 }
 
@@ -255,24 +255,24 @@ static inline int kill(int pid, int signal) {
 }
 
 /* dlfcn.h: a null path is the program itself, whose exports GetProcAddress searches (not every loaded module, as
- * POSIX's global namespace). A DLL that lists imports from the program (gizlang_unit_import_*, tools/cli/functions.giz
+ * POSIX's global namespace). A DLL that lists imports from the program (vok_unit_import_*, tools/cli/functions.vok
  * windowsImports) gets them bound at load from the program's exports, as an ELF unit binds to its host. */
 #define RTLD_LAZY 1
 #define RTLD_NOW 2
 #define RTLD_LOCAL 0
 #define RTLD_GLOBAL 0x100
 #define RTLD_DEFAULT NULL
-void *gizlang_win32_dlopen(const char *path, int flags);
+void *vok_win32_dlopen(const char *path, int flags);
 /* poll.h: WSAPoll on sockets; no descriptors and a timeout is a sleep (live.c, the VM's timers). */
 int poll(struct pollfd *fds, unsigned long count, int timeout);
 #ifndef SIGKILL
 #define SIGKILL 9
 #endif
-static inline void *gizlang_win32_dlsym(void *library, const char *name) {
-    return (void *)GetProcAddress(library ? (HMODULE)library : gizlang_win32_runtime(), name);
+static inline void *vok_win32_dlsym(void *library, const char *name) {
+    return (void *)GetProcAddress(library ? (HMODULE)library : vok_win32_runtime(), name);
 }
-static inline int dlclose(void *library) { return library == (void *)gizlang_win32_runtime() || FreeLibrary((HMODULE)library) ? 0 : -1; }
-char *gizlang_win32_dlerror(void);
+static inline int dlclose(void *library) { return library == (void *)vok_win32_runtime() || FreeLibrary((HMODULE)library) ? 0 : -1; }
+char *vok_win32_dlerror(void);
 
 /* spawn.h: the subset the runtime uses (functions.c): standard input and output from descriptors, PATH
  * searched, the child given exactly its three standard handles. waitpid takes the pid of a child posix_spawnp made. */
@@ -310,7 +310,7 @@ int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t 
 pid_t waitpid(pid_t pid, int *status, int options);
 
 /* The calling thread's stack: [low, high) of its reservation. */
-static inline int gizlang_win32_stack(void **low, size_t *size) {
+static inline int vok_win32_stack(void **low, size_t *size) {
     ULONG_PTR bottom, top; GetCurrentThreadStackLimits(&bottom, &top);
     *low = (void *)bottom; *size = (size_t)(top - bottom); return 1;
 }

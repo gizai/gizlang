@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // `using x = e` disposes x at every exit of its block, as TypeScript 5.2 does: the end, a return, a break and a throw,
-// two of them in reverse order, the same on giz, Node and Bun. A class's `[Symbol.dispose]()` is what it calls.
+// two of them in reverse order, the same on vok, Node and Bun. A class's `[Symbol.dispose]()` is what it calls.
 class Held {
     name: string;
     constructor(name: string) { this.name = name; }

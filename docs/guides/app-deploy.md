@@ -1,25 +1,25 @@
 ---
-description: Testing and deployment in a GizApp application.
+description: Testing and deployment in a VokApp application.
 ---
 # Testing and deployment
 
-[Build web apps with GizApp](app.md)
+[Build web apps with VokApp](app.md)
 
 ## Test a web app
 
 A handler is a function from `Request` to `Response`. Call it in a test. No server, port or
 browser is necessary. There are two kinds of test:
 
-- A test file `X.test.giz` has functions that start with `test`. It checks what needs no
+- A test file `X.test.vok` has functions that start with `test`. It checks what needs no
   `System`: a Shape (the checks of a form), a route table, a component. The compiler certifies a
   pure test, and a test that passed is not run again while its inputs are unchanged.
 - A program with `main()` can open a temporary database and test a handler with requests.
 
 The router can be tested alone:
 
-```typescript gizlang title="router.test.giz"
-import {expect, test} from "gizlang/test";
-import * as Http from "gizlang/http";
+```typescript vok title="router.test.vok"
+import {expect, test} from "vok/test";
+import * as Http from "vok/http";
 
 test("equal routes are refused", () => {
     expect(() => Http.router([Http.Route("GET", "/users/{id}", 1), Http.Route("GET", "/users/{name}", 2)]))
@@ -35,10 +35,10 @@ test("an invalid pattern is refused", () => {
 });
 ```
 
-The first run gives `✓ router.test.giz  3 passed`. A second run gives:
+The first run gives `✓ router.test.vok  3 passed`. A second run gives:
 
 ```text
-✓ router.test.giz  3 cached
+✓ router.test.vok  3 cached
 ```
 
 A test that passed before is not run again (`cached`) while its meaning and the inputs its run observed are unchanged.
@@ -51,7 +51,7 @@ For browser journeys, use a browser automation tool against the running server.
 Build a native executable, and run it on a server:
 
 ```sh
-giz build notes/app.ts -o notes-server
+vok build notes/app.ts -o notes-server
 ./notes-server
 ```
 
@@ -66,7 +66,7 @@ listening on http://127.0.0.1:61100
 
 ### Serve HTTPS
 
-`gizlang/tls` serves the same handler over TLS with your certificate. `Tls.credentials` reads the
+`vok/tls` serves the same handler over TLS with your certificate. `Tls.credentials` reads the
 PEM chain and the PEM private key from their paths.
 
 For a local test, make a self-signed certificate in `tls/`:
@@ -76,13 +76,13 @@ mkdir -p tls
 openssl req -x509 -newkey rsa:2048 -nodes -keyout tls/key.pem -out tls/cert.pem -days 1 -subj "/CN=localhost"
 ```
 
-`howto/https.giz`:
+`howto/https.vok`:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
-import * as Tls from "gizlang/tls";
+```typescript vok
+import * as Http from "vok/http";
+import * as Tls from "vok/tls";
 
-// giz howto/https.giz /absolute/cert.pem /absolute/key.pem
+// vok howto/https.vok /absolute/cert.pem /absolute/key.pem
 function main(): i64 {
     const args = sys.arguments();
     const credentials = Tls.credentials(args[0], args[1])!;   // PEM chain (own certificate first), PEM key
@@ -100,7 +100,7 @@ function main(): i64 {
 ```
 
 ```sh
-giz howto/https.giz "$PWD/tls/cert.pem" "$PWD/tls/key.pem"
+vok howto/https.vok "$PWD/tls/cert.pem" "$PWD/tls/key.pem"
 curl -k -i 'https://127.0.0.1:61105/?q=two+words'
 ```
 
@@ -118,14 +118,14 @@ Hello over TLS. q=two words
 - The server speaks HTTP/1.1, and HTTP/2 when the browser asks for it in the TLS handshake (ALPN). With
   `TLS_DOMAINS` set, `Server.listen` also serves HTTP/3 (QUIC, UDP on the same port number) to a browser that has seen the
   `alt-svc` header. A handler does not change. Several requests of a browser share one connection and do not wait for each other.
-  `gizlang/acme` gets certificates from an ACME authority such as Let's Encrypt.
+  `vok/acme` gets certificates from an ACME authority such as Let's Encrypt.
 ## Share requests among servers
 
 `Http.proxy(pool, upstream, request)` forwards a request to one server. `Http.balancer(pool, upstreams, holdMs)`
 shares requests among several. `balancer.send(request)` answers like `Http.proxy`:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
+```typescript vok
+import * as Http from "vok/http";
 
 function main(): void {
     const pool = Http.pool(Http.poolDefaults());
@@ -146,19 +146,19 @@ function main(): void {
 
 ## Publish content
 
-:::status{of="gizapp"}
+:::status{of="vokapp"}
 :::
 
-GizApp has a CMS: Markdown collections checked by a model, menus from one `nav.md`, blocks such as
+VokApp has a CMS: Markdown collections checked by a model, menus from one `nav.md`, blocks such as
 `:::cards` and `:::steps`, values bound from code, drafts and review, and `/llms.txt`,
 `/llms-full.txt` and `sitemap.xml` for free. This site runs on it.
 
-```typescript gizlang
-import {Dir} from "gizlang/system";
-import {Html} from "gizlang/html";
-import * as Model from "@giz/model/model";
-import * as Web from "@giz/app";
-import {Content} from "@giz/app";
+```typescript vok
+import {Dir} from "vok/system";
+import {Html} from "vok/html";
+import * as Model from "@vok/model/model";
+import * as Web from "@vok/app";
+import {Content} from "@vok/app";
 
 /** The pages under docs/ of ROOT, with the nav in nav.md: SHAPE types their frontmatter. */
 export function docs(root: Dir, shape: Model.Shape, layout: (view: Content.View) => Html, labels: Web.Labels): Content.Loaded {
@@ -170,13 +170,13 @@ export function docs(root: Dir, shape: Model.Shape, layout: (view: Content.View)
 
 ## Speak more than one language
 
-A site of `.ghtml` pages is written in English. Each run of text a person reads is one message, together with its holes
+A site of `.vhtml` pages is written in English. Each run of text a person reads is one message, together with its holes
 and inline elements (`Hello <b>{name}</b>!`). A catalog `locales/TAG.json` beside the pages translates the messages:
 
 ```sh
-giz i18n . --add ko      # create locales/ko.json with every message, untranslated
-giz i18n .               # add new messages; --prune removes the ones no file uses
-giz i18n . --check       # in CI: fail when a catalog is incomplete or a translation does not fit
+vok i18n . --add ko      # create locales/ko.json with every message, untranslated
+vok i18n .               # add new messages; --prune removes the ones no file uses
+vok i18n . --check       # in CI: fail when a catalog is incomplete or a translation does not fit
 ```
 
 - A catalog maps each message, written in Unicode MessageFormat 2 (`Hello {#b}{$name}{/b}!`), to its translation. An
@@ -187,5 +187,5 @@ giz i18n . --check       # in CI: fail when a catalog is incomplete or a transla
   language. The language picker's links add `?hl=ko`, and a cookie keeps the choice for a year. A browser that opens an
   English address while its languages say otherwise is sent to its own language's address (307); a crawler is not. Each
   page carries its `hreflang` alternates.
-- An application behind a sign-in keeps one address for every language with `byCookie(site)` (`@giz/app/pages`):
+- An application behind a sign-in keeps one address for every language with `byCookie(site)` (`@vok/app/pages`):
   the person's choice, then the browser's `Accept-Language`, picks the language.

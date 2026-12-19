@@ -1,18 +1,18 @@
 ---
-description: Run JavaScript, TypeScript and Python programs on the Gizlang VM, with npm packages, Node's modules and Python's standard library.
+description: Run JavaScript, TypeScript and Python programs on the Vok VM, with npm packages, Node's modules and Python's standard library.
 ---
 # JavaScript, TypeScript and Python
 
-The `giz` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
+The `vok` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
 a JIT that both languages share. You need no Node.js and no Python install.
 
 ## Run a program
 
 ```sh
-giz run main.ts          # also .js, .mjs, .cjs and .py
-giz main.py ARG...       # the short form
-giz run --python -c CODE # inline Python
-giz run --python -m MODULE # run a module
+vok run main.ts          # also .js, .mjs, .cjs and .py
+vok main.py ARG...       # the short form
+vok run --python -c CODE # inline Python
+vok run --python -m MODULE # run a module
 ```
 
 The first run builds the VM and caches it, as it caches any program. VM flags, such as `--no-jit`, go before the
@@ -21,7 +21,7 @@ file. The flags are listed in [the VM internals](../internals/vm.md#1-run).
 ## Build one executable
 
 ```sh
-giz build main.ts -o app
+vok build main.ts -o app
 ```
 
 The result is the VM with the files of your project: the folder of the nearest `package.json` at or above the script,
@@ -43,7 +43,7 @@ else the script's folder. The first start unpacks the project into the cache and
 Add an npm package to a project with its exact version. Installation scripts never run:
 
 ```sh
-giz get . npm:semver@7
+vok get . npm:semver@7
 ```
 
 ```typescript
@@ -53,9 +53,9 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 
 ## Python
 
-- `giz run --python` takes CPython's command line (`-c CODE`, `-m MODULE`, a script or `-`). It takes CPython's options,
+- `vok run --python` takes CPython's command line (`-c CODE`, `-m MODULE`, a script or `-`). It takes CPython's options,
   such as `-I`, `-u` and `-X`, but most of them have no effect. `sys.executable` is a launcher in the cache that runs
-  `giz run --python`, so `subprocess.run([sys.executable, ...])` runs Python again.
+  `vok run --python`, so `subprocess.run([sys.executable, ...])` runs Python again.
 - `sys.path` is the script's folder, then `PYTHONPATH`, then the `site-packages` of `$VIRTUAL_ENV` or of the nearest
   `.venv` above the script, then the standard library of CPython 3.15, which the toolchain ships (a source checkout
   fetches it once into the cache). Python needs no system Python, git or compiler.
@@ -64,10 +64,10 @@ console.log(semver.satisfies("1.2.3", "^1.0.0"));
 - Any other C module, such as a wheel's `.so` or pydantic-core, runs in CPython 3.15 through a bridge. The VM loads
   it at the first such import.
 
-## Call them from Gizlang
+## Call them from Vok
 
-A Gizlang program calls JavaScript, TypeScript and Python code in its own process. You write no glue code and no
-build setup: `giz` synthesizes the bridge module and calls the function in-process on the VM.
+A Vok program calls JavaScript, TypeScript and Python code in its own process. You write no glue code and no
+build setup: `vok` synthesizes the bridge module and calls the function in-process on the VM.
 
 Put the file beside the program and import it directly:
 
@@ -91,14 +91,14 @@ export function add(a, b) { return a + b; }
 export const PI = 3.141592653589793;
 ```
 
-```typescript gizlang run title="polyglot.giz"
+```typescript vok run title="polyglot.vok"
 import {area, greet} from "./shapes.ts";
 import {mean, double_it, FACTOR} from "./stats.py";
 import {add, PI} from "./math.js";
-import {Value} from "@giz/vm";
+import {Value} from "@vok/vm";
 
 function main(): void {
-    // Typed TypeScript and Python functions use native Gizlang types directly:
+    // Typed TypeScript and Python functions use native Vok types directly:
     console.log(`area: ${area(4.0)}`);
     console.log(greet("TypeScript"));
     console.log(`mean: ${mean([10.0, 20.0, 30.0])}`);
@@ -119,23 +119,23 @@ sum: 3, PI: 3.141592653589793
 ```
 
 - **In-process calls.** Calls execute within the VM heap without pipe serialization. The first call loads the module.
-- **Automatic type mapping.** TypeScript type annotations (`number`, `string`, `boolean`, `number[]`) and Python type hints (`float`, `int`, `str`, `bool`, `list[float]`) are mapped to Gizlang types (`f64`, `string`, `bool`, `Vec<f64>`, etc.).
-- **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `gizvm`.
+- **Automatic type mapping.** TypeScript type annotations (`number`, `string`, `boolean`, `number[]`) and Python type hints (`float`, `int`, `str`, `bool`, `list[float]`) are mapped to Vok types (`f64`, `string`, `bool`, `Vec<f64>`, etc.).
+- **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `vokvm`.
 - **Top-level constants.** Exported constants (`export const PI = ...`, `FACTOR: int = 10`) are imported with their static values.
-- **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript(ambient())` and `Vm.python(ambient())` from `gizvm` remain available for raw reflective manipulation.
+- **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript(ambient())` and `Vm.python(ambient())` from `vokvm` remain available for raw reflective manipulation.
 
 ### Using npm and pip packages
 
 You can use third-party packages installed via npm or pip directly through imported script files:
 
-1. **npm packages & Node builtins**: Add an npm package with `giz get . npm:semver@7`. Use it in a TypeScript or JavaScript file, and import that file directly from Gizlang:
+1. **npm packages & Node builtins**: Add an npm package with `vok get . npm:semver@7`. Use it in a TypeScript or JavaScript file, and import that file directly from Vok:
    ```ts title="version.ts"
    import semver from "semver";
    export function checkVersion(ver: string, req: string): boolean {
        return semver.satisfies(ver, req);
    }
    ```
-   ```gizlang title="npm-app.giz"
+   ```vok title="npm-app.vok"
    import {checkVersion} from "./version.ts";
    console.log(checkVersion("1.2.3", "^1.0.0")); // true
    ```
@@ -146,7 +146,7 @@ You can use third-party packages installed via npm or pip directly through impor
    def hypot(x: float, y: float) -> float:
        return math.hypot(x, y)
    ```
-   ```gizlang run title="python-app.giz"
+   ```vok run title="python-app.vok"
    import {hypot} from "./calc.py";
    console.log(hypot(3.0, 4.0)); // 5.0
    ```
@@ -157,8 +157,8 @@ You can use third-party packages installed via npm or pip directly through impor
 
 ### Shared libraries (.so) and C extensions
 
-- **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run seamlessly in CPython 3.15 through `libgizpython`. The VM automatically loads the extension on its first import inside Python code.
-- **C/C++ shared libraries (.so / .dylib)**: To call native system shared libraries from Gizlang, write a 2-line header with `#pragma comment(lib, "NAME")` or declare them directly with `declare function ... from "NAME"` as described in [the C/C++ guide](c-cpp.md#use-a-c-library).
+- **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run seamlessly in CPython 3.15 through `libvokpython`. The VM automatically loads the extension on its first import inside Python code.
+- **C/C++ shared libraries (.so / .dylib)**: To call native system shared libraries from Vok, write a 2-line header with `#pragma comment(lib, "NAME")` or declare them directly with `declare function ... from "NAME"` as described in [the C/C++ guide](c-cpp.md#use-a-c-library).
 
 ## Conformance
 
@@ -172,7 +172,7 @@ run` and `conformance cpython run`, each with `--engine` set to the VM).
 | CPython 3.15 `Lib/test`, all test cases | 19,048 | 11,988 | 62.9% |
 | CPython 3.15 `Lib/test`, cases that ran (not skipped) | 17,244 | 11,988 | 69.5% |
 
-The CPython row is gizlang e688a82, a release build copied before the run, 6 jobs. A test's subprocesses run that
+The CPython row is vok e688a82, a release build copied before the run, 6 jobs. A test's subprocesses run that
 build (`sys.executable` is a launcher of `--engine`). A module that runs out of its time counts its unreported tests
 as failed, so a loaded host lowers the number a little.
 

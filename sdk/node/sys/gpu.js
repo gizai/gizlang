@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of the GPU sys module (sdk/sys/gpu.giz). Not on node: EGL and OpenGL ES are C libraries, and node:* has
+// Node leaf of the GPU sys module (sdk/sys/gpu.vok). Not on node: EGL and OpenGL ES are C libraries, and node:* has
 // no equivalent.
 
 import { stub } from "./handles.js";

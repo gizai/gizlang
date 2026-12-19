@@ -3,10 +3,10 @@ description: "How the compiler works: its modules, the bootstrap from the seed, 
 ---
 # Compiler
 
-The compiler is the Gizlang package `compiler/`. Its `package.json` names each module (no sha256:
+The compiler is the Vok package `compiler/`. Its `package.json` names each module (no sha256:
 git owns the bytes). The compiler has one entry, `compile(input: bytes, w: MutableView<i64>, out: MutableView<u64>): i64`.
 It changes source, a canonical graph or a package into LLVM IR or a diagnostic. The compiler's main
-(`runtime/compiler.giz`, Gizlang in the runtime package) only reads files, allocates the workspace and writes the result.
+(`runtime/compiler.vok`, Vok in the runtime package) only reads files, allocates the workspace and writes the result.
 
 `--emit-target CPU-OS INPUT -o OUTPUT` (or `--emit-target-package`) emits a normal process with an explicit machine
 target, using the same `CPU-OS` names as `--emit-runtime-package`. The CLI passes a static Linux build's CPU here
@@ -32,18 +32,18 @@ executes a trap. Unsupported instructions never become undefined behavior that c
 | --- | --- |
 | Scan bytes into tokens. | `lexer` |
 | Parse source into nodes. | `parser`, `syntax` (node arena) |
-| Or import a `.gizgraph`. | `graph`, `json`, `index` |
+| Or import a `.vokgraph`. | `graph`, `json`, `index` |
 | Or load a package (two passes, refer to [Packages](#packages)). | `package`, `integrity` (sha256) |
 | Add the SDK modules that a program imports. | `sdk/package.json` only: `sdk_sources` reads the names from the bundle |
 | Resolve modules, imports and exports. | `modules` |
 | Specialize generics. Then check types, effects, borrows, contracts and constants. | `specialization`, `checker`, `queries`, `types` (questions about a checked type or place, which the back end and the tools ask too), `narrow` (what a test proves about a local: a held Option, a union case), `effects` (the fixed point of effect masks, the rows that bound them, and the checks after the bodies), `derive` (the functions the compiler writes for a type: JSON, shown, `_kind_name`, enum names), `native_module` (the native boundary: C and runtime declarations, their grants, native modules) |
-| Lower markup (TSX) to `gizlang/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
+| Lower markup (TSX) to `vok/html` calls on a hidden buffer, when the checker gets to it. | `markup` |
 | Emit LLVM IR. | `llvm` (programs, functions, statements and the recursive expression emitter), `emit` (shared emit pieces), `managed` (rooting), `heaptype` (heap types, layouts, trace), `places` (in-place analysis), `runtimecall` (runtime and C calls), `ownership` (buffers and frames), `entry` (process main, test runner, live link, host exports), `ir`, `text` |
 | Generate only the internal functions that the module's text names (`llvm` `emitReached`, after the entries: what each one names follows it), then remove the globals that nothing reaches. A process and a test program are closed: every function but their entries is internal. A live generation's units call one another, so its functions stay global and all are generated. | `llvm`, `prune` |
 | Or print source, or plan. | `projection`, `facts` (what the check recorded) and `factreply` (its reply) |
 | Answer a request: entry, tool protocol, edits, the resident check, error names and text, inspection. | `driver/`: `main`, `transaction`, `resident`, `explain`, `inspection` |
 
-The modules import one way: none imports a module that imports it (`bin/gizlang structure`). The core (`compiler/`) holds
+The modules import one way: none imports a module that imports it (`bin/vok structure`). The core (`compiler/`) holds
 the stages. The driver (`compiler/driver/`, package `compiler-driver`) answers requests on the core, and no core module
 imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `emit`, then `heaptype` and `places`,
 then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
@@ -68,11 +68,11 @@ ids. Byte scans (a listed word, `sameBytes`, eight bytes a step) belong to `lexe
 
 ### JavaScript entry
 
-A JavaScript program, and a TypeScript program outside a Gizlang project, is not compiled: it runs on the VM
-([VM](vm.md), `vm/`), as a Python program does. A `.ts` file of a Gizlang project is Gizlang source and compiles
+A JavaScript program, and a TypeScript program outside a Vok project, is not compiled: it runs on the VM
+([VM](vm.md), `vm/`), as a Python program does. A `.ts` file of a Vok project is Vok source and compiles
 statically ([TYPESCRIPT: TypeScript files](../reference/typescript.md#typescript-files)).
-`giz FILE.js` (`.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, an npm bin, or a folder with a package `main`) builds the
-VM and runs the script; `giz build FILE.js -o app` writes the VM with the files of the script's project. Node's
+`vok FILE.js` (`.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, an npm bin, or a folder with a package `main`) builds the
+VM and runs the script; `vok build FILE.js -o app` writes the VM with the files of the script's project. Node's
 own `lib/` runs on the VM over the bindings in `vm/node/`. The speed plan is in JS server ecosystem and
 [the final design note](vm.md).
 
@@ -95,9 +95,9 @@ not source, so one front end covers all of them. It uses the same pipeline as th
 [JavaScript entry](#javascript-entry): one front end, profiles, guards, generic bodies and live tier-up.
 
 **Requirements.**
-1. **Run unchanged.** `giz run app.jar`, or a Maven or Gradle project, runs as HotSpot runs it (Java 21 and 25
+1. **Run unchanged.** `vok run app.jar`, or a Maven or Gradle project, runs as HotSpot runs it (Java 21 and 25
    LTS), with Spring Boot, Quarkus and Micronaut apps unmodified.
-2. **Import from Gizlang.** `import {Lists} from "maven:com.google.guava:guava"` gives typed, direct calls, with the
+2. **Import from Vok.** `import {Lists} from "maven:com.google.guava:guava"` gives typed, direct calls, with the
    types taken from the class files.
 3. **Speed and footprint.** HotSpot's peak throughput, with native-image's start time (milliseconds) and memory,
    and no warm-up.
@@ -110,13 +110,13 @@ not source, so one front end covers all of them. It uses the same pipeline as th
 | --- | --- | --- |
 | GraalVM Native Image | Closed-world AOT; heap snapshot at build time; instant start and a small footprint | Reflection, JNI, proxy and resource configuration by hand or by a tracing agent; long builds; lower peak than HotSpot without PGO; dynamic class loading refused. We take the profile from the project's own tests automatically, keep generic bodies for what the profile missed, and load new classes as live units. |
 | HotSpot C2 | Speculative specialization (class hierarchy analysis, inline caches, escape analysis) gives top peak | Warm-up, JIT memory, deoptimization machinery. We specialize ahead of time under guards and tier up by live swap. |
-| Project Leyden, CRaC, OpenJ9 AOT cache | Shift work to build time; keep the trained state | They stay on the JVM, and CRaC needs checkpoint discipline. We compile to native once and keep the state through `gizlang/live`. |
+| Project Leyden, CRaC, OpenJ9 AOT cache | Shift work to build time; keep the trained state | They stay on the JVM, and CRaC needs checkpoint discipline. We compile to native once and keep the state through `vok/live`. |
 | TeaVM, J2ObjC, Kotlin/Native | Bytecode or source to another target works | Partial class libraries and different semantics. We compile OpenJDK's own class library from bytecode, so the semantics are the JDK's. |
 
 **Design.**
 - **Class library.** `java.base` and the rest of OpenJDK's library compile from OpenJDK's own class files (GPLv2 with
   the Classpath Exception, which allows linking with our runtime). A small native layer replaces HotSpot intrinsics
-  and JNI calls with Gizlang SDK calls (files, sockets, threads, time).
+  and JNI calls with Vok SDK calls (files, sockets, threads, time).
 - **Objects and dispatch.** Classes have fixed layouts, so fields are direct offsets. Virtual and interface calls are
   devirtualized by class hierarchy analysis over the closed world, under a guard that a newly loaded class
   invalidates (an epoch, as for JavaScript prototypes).
@@ -131,10 +131,10 @@ not source, so one front end covers all of them. It uses the same pipeline as th
 - **Memory and threads.**
   - The Java Memory Model (volatile, final fields, happens-before) maps to atomics.
   - `synchronized` uses thin locks that inflate under contention.
-  - Virtual threads lower onto Gizlang tasks; platform threads onto system threads.
+  - Virtual threads lower onto Vok tasks; platform threads onto system threads.
   - The collector keeps weak, soft and phantom references and `Cleaner` with Java semantics; `finalize` is
     supported where code uses it.
-- **Native code.** JNI and the FFM API (`java.lang.foreign`) call through `gizlang/native`.
+- **Native code.** JNI and the FFM API (`java.lang.foreign`) call through `vok/native`.
 - **Cache and prebuilt.** Keyed by artifact hash, the dependency lock (Gradle or Maven), compiler, target and profile.
   gizstack.com serves prebuilt units for Maven Central artifacts that are licensed for it, as for npm.
 
@@ -154,16 +154,16 @@ boundary. Each part gets one answer, the same for the three languages.
 | Part | Node | CPython | OpenJDK | Answer |
 | --- | --- | --- | --- | --- |
 | Library code in the language | `lib/*.js` (MIT) | `Lib/*.py` (PSF) | class files (GPLv2 + CE) | Compiled unchanged. Fetched by version and hash, never copied into the repository or edited. Its own tests are the measure. |
-| Native boundary | `internalBinding(name)` | C modules (`_io`, `posix`, `_hashlib`, `zlib`, `_socket`, …) | JNI natives, HotSpot intrinsics | One thin adapter per binding, onto the Gizlang SDK. The only native code written for a language. |
+| Native boundary | `internalBinding(name)` | C modules (`_io`, `posix`, `_hashlib`, `zlib`, `_socket`, …) | JNI natives, HotSpot intrinsics | One thin adapter per binding, onto the Vok SDK. The only native code written for a language. |
 | C/C++ below the boundary | V8 bindings, libuv, OpenSSL, zlib, llhttp, ada, simdutf, c-ares, nghttp2, brotli | libc wrappers, OpenSSL, zlib, expat | HotSpot, libjava | Not compiled. Each one duplicates an SDK capability. |
 
 Node's JavaScript dependencies that its lib requires as `internal/deps/...` (undici for fetch, Request, Response, Headers,
 WebSocket and EventSource; acorn; minimatch) are library code too: fetched with lib/ at the same commit and placed where
-js2c places them (tools/cli/bundle.giz `nodeLibrary`).
+js2c places them (tools/cli/bundle.vok `nodeLibrary`).
 
 **Why.**
 - *One implementation per capability.* Files, processes, sockets, TLS, HTTP, time, randomness, hashes, ciphers,
-  compression, text codecs (UTF-8/16, base64, hex) and the WHATWG URL parser live once in the SDK, in Gizlang.
+  compression, text codecs (UTF-8/16, base64, hex) and the WHATWG URL parser live once in the SDK, in Vok.
   Three languages share them, and the SDK's own programs use them too. A capability the SDK lacks (RSA and
   ECDSA, HTTP/2) is added to the SDK once. It is never added to one language's layer.
 - *The library's semantics come from the library.* The APIs, argument validation, error codes and messages, and event
@@ -241,7 +241,7 @@ All compiler data is in one `i64` workspace:
 - Nodes of 16 words: kind, token, type, a, b, c, d, next, binding, flags, scope, emitted, and
   four words specific to the kind.
 
-`compiler/layout.giz` names each header slot, node kind, flag and error code. **Read it before
+`compiler/layout.vok` names each header slot, node kind, flag and error code. **Read it before
 you read any other module.**
 
 - Checker and lowering loop stacks, graph import depth, projection traversal, and inspection
@@ -252,12 +252,12 @@ you read any other module.**
   named syntax owners access them.
 - The program (header, tokens and node arena) is one flat view. A request starts again by
   clearing the header, and any word can hold a node identity.
-- Code reads and writes a node word only through its accessor. `syntax.giz` owns each word that
+- Code reads and writes a node word only through its accessor. `syntax.vok` owns each word that
   more than one pass reads (`a`, `next`, `resolvedTo`, `literalDatum`, and the others). It also
   owns the moves of whole nodes: `copyNode`, `copyAlone`, `becomes` and `clearNode`. A word that
-  only one pass uses is a named constant in that pass, such as `FLATTENED` in `runtimecall.giz`.
+  only one pass uses is a named constant in that pass, such as `FLATTENED` in `runtimecall.vok`.
   A raw offset outside these owners is a defect.
-- Native layout queries use `ir.giz`'s existing `naturalSize`, `naturalAlign` and `naturalOffset`. The checker validates
+- Native layout queries use `ir.vok`'s existing `naturalSize`, `naturalAlign` and `naturalOffset`. The checker validates
   fixed unmanaged fields and contracts, and direct lowering and module-constant folding share `layoutQuery`.
   Queries remain semantic calls in canonical source; projecting a program never removes a layout contract.
 - Nodes and types live only in the arena. A pass may keep a scratch list (`Vec`) of arena offsets or spans for
@@ -290,12 +290,12 @@ you read any other module.**
 - A record-limit diagnostic names the type or case, the measured count and the limit.
 - The flattened size of a record or a union is not limited. A record value is one LLVM aggregate. A
   union is a tag word and the words of its largest case. A read or a write of a case field that is a
-  record goes through a slot of the union type in the entry block of the function (`ir.giz`
+  record goes through a slot of the union type in the entry block of the function (`ir.vok`
   `unionSlot`): one store, one `getelementptr` and one load or store. LLVM's SROA then keeps only the
   parts that are used in registers. Thus the code of a case access does not grow with the leaves. A
-  record of more than six words goes to a call as a pointer (`emit.giz` `byReference`), and a returned
+  record of more than six words goes to a call as a pointer (`emit.vok` `byReference`), and a returned
   aggregate goes through a pointer to the result.
-- A wide aggregate (more than 256 bytes, `ir.giz` `wide`) is built and read where it lies: a constructor
+- A wide aggregate (more than 256 bytes, `ir.vok` `wide`) is built and read where it lies: a constructor
   zeroes its temporary once and writes each field there, a `try` writes its failure into the result and
   reads its operand's parts from the operand's temporary, and a slot passed by reference drops in place.
   SelectionDAG splits each whole-aggregate load and store into one per scalar, so a 22 KB model record
@@ -310,24 +310,24 @@ you read any other module.**
 ## Driver
 
 ```sh
-gizlang-compiler --check FILE                  # .giz or .gizgraph
-gizlang-compiler --explain FILE                # the same, errors as text (explain.giz)
-gizlang-compiler --emit-llvm FILE -o OUT.ll
-gizlang-compiler --check-package package.json  # run from the package directory
-gizlang-compiler --emit-llvm-package package.json -o OUT.ll
-gizlang-compiler --emit-llvm-debug FILE -o OUT.ll  # with source places for a debugger (-package too)
-gizlang-compiler --project FILE -o OUT.giz     # canonical source projection
-gizlang-compiler --javascript FILE -o OUT.js   # ES module (-package, -module-package MODULE|* too)
-gizlang-compiler --declarations FILE -o OUT.d.ts  # its .d.ts (the same variants)
-gizlang-compiler --inspect FILE -o OUT.json    # entities and dependencies
-gizlang-compiler --outline FILE -o OUT.json    # declarations, effects, docs, annotations, hash
-gizlang-compiler --outline-package package.json -o OUT.json
-gizlang-compiler --edit FILE -o OUT < REQUEST   # edit transaction (--edit-package too)
-gizlang-compiler --emit-tool REQUEST -o OUT    # GIZLANG-TOOL-1 request
-gizlang-compiler --imports FILE -o OUT.json    # import and re-export specifiers
+vok-compiler --check FILE                  # .vok or .vokgraph
+vok-compiler --explain FILE                # the same, errors as text (explain.vok)
+vok-compiler --emit-llvm FILE -o OUT.ll
+vok-compiler --check-package package.json  # run from the package directory
+vok-compiler --emit-llvm-package package.json -o OUT.ll
+vok-compiler --emit-llvm-debug FILE -o OUT.ll  # with source places for a debugger (-package too)
+vok-compiler --project FILE -o OUT.vok     # canonical source projection
+vok-compiler --javascript FILE -o OUT.js   # ES module (-package, -module-package MODULE|* too)
+vok-compiler --declarations FILE -o OUT.d.ts  # its .d.ts (the same variants)
+vok-compiler --inspect FILE -o OUT.json    # entities and dependencies
+vok-compiler --outline FILE -o OUT.json    # declarations, effects, docs, annotations, hash
+vok-compiler --outline-package package.json -o OUT.json
+vok-compiler --edit FILE -o OUT < REQUEST   # edit transaction (--edit-package too)
+vok-compiler --emit-tool REQUEST -o OUT    # VOK-TOOL-1 request
+vok-compiler --imports FILE -o OUT.json    # import and re-export specifiers
 ```
 
-`bin/gizlang` wraps these modes.
+`bin/vok` wraps these modes.
 
 ### Freestanding and kernel images
 
@@ -347,16 +347,16 @@ exported function or such a `let` of any module the C symbol `name` instead, in 
 types. Another module of the package may call that symbol through a C declaration (`declare function name(...)
 from "c"`), which then declares nothing: no import, so no cycle. `_mem_static(x)` is the address of the module `let` x, and `_mem_static("text")` the address of a constant C
 string. `_context()` is the address of the running call's context, which a runtime package charges a new buffer to
-(`gizlang_buffer_take`); an `@Export` wrapper passes none, so there it is 0. Other module state needs a World and is
+(`vok_buffer_take`); an `@Export` wrapper passes none, so there it is 0. Other module state needs a World and is
 refused. `machine_clone` starts a Linux thread that runs a callback
 with one argument, `machine_threadPointer` reads the thread pointer, `machine_handler` gives the C entry of a callback of three words (a signal handler), `machine_stackAddress` gives an address in the calling frame and `machine_signalReturn` gives x86-64's signal
 restorer. `machine_copy` may copy between overlapping ranges. `machine_longjmp` jumps to a `setjmp` buffer;
 in the C library it also defines `setjmp`, a naked function that saves the callee-saved registers. A C function pointer is
-called through an `@Indirect` declaration (gizlang/target): its first parameter, a u64, is the address, and the other
+called through an `@Indirect` declaration (vok/target): its first parameter, a u64, is the address, and the other
 parameters and the result are the exact C type, which Wasm checks at each indirect call.
 
 The `--emit-tool REQUEST.json -o reset.ll` request
-`GIZLANG-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for
+`VOK-TOOL-1\nfirmware-entry\nPROFILE` emits the compiler-owned reset ABI for
 `aarch64`, `armv6`, `armv7`, `riscv32`, `riscv64`, `xtensa` or `avr`. Unknown profiles fail.
 Link this object with the freestanding program; the image owns its linker layout,
 `__stack_top`, `__bss_start` and `__bss_end`. Non-AVR entries clear BSS and call
@@ -365,7 +365,7 @@ emits its `main` bridge. The AArch64 secondary entry is a separate section: use
 `--gc-sections` to discard it on single-core boards. A PSCI HVC board can call
 `machine_startSecondaryAarch64(cpu)` and supply `__secondary_stack_top` and
 `secondary(): void`; check its returned status. Board selection and which CPUs to
-start are image policy. `gizlang/machine` `firmwareTarget` owns the matching LLVM
+start are image policy. `vok/machine` `firmwareTarget` owns the matching LLVM
 triple, ISA/ABI flags and linker emulation; CPU model and memory remain board facts.
 These reset contracts do not establish interrupts, MMU isolation or a full OS port.
 
@@ -378,7 +378,7 @@ zero to return its a0 value to the kernel caller. This boundary does not install
 PMP protection or an address space. The image owns memory and exception policy.
 
 `machine_syscallRiscv32` emits RV32 Linux's `ecall` register convention and
-sign-extends the 32-bit result. `gizlang/linux` owns the RV32 ELF class, wire
+sign-extends the 32-bit result. `vok/linux` owns the RV32 ELF class, wire
 identity and reviewed scalar syscall decoding; it does not substitute LP64
 structure or time layouts. Adding a board that uses this CPU boundary needs no
 copy of these instruction bodies or ABI tables.
@@ -397,30 +397,30 @@ The vectors spill and restore 4/8/12-register windows using the ABI stack areas.
 to the Call0 kernel caller. This is a flat execution boundary without isolation.
 `machine_syscallXtensa` uses a2 for the wire number/result and a6/a3/a4/a5/a8/a9
 for arguments, sign-extending the result. Linux wire identity and scalar decoding
-remain in `gizlang/linux`; FDPIC relocation and OS services are image responsibilities.
+remain in `vok/linux`; FDPIC relocation and OS services are image responsibilities.
 
 Xtensa codegen needs Espressif Clang and a CPU-specific GNU linker; generic
 LLD has no `elf32xtensa` emulation. The compiler suite accepts
-`GIZLANG_XTENSA_CLANG` for that vendor compiler.
+`VOK_XTENSA_CLANG` for that vendor compiler.
 
 `--emit-freestanding-linux CPU FILE -o OUT.ll` (and `-package`) adds the Linux process entry for CPU: `x86_64`,
-`aarch64`, `riscv64`, `riscv32` or `xtensa` (the `gizlang/linux` ABIs). `machine_syscall` takes that CPU's register
+`aarch64`, `riscv64`, `riscv32` or `xtensa` (the `vok/linux` ABIs). `machine_syscall` takes that CPU's register
 convention, `machine_linuxAbi()` is its ABI and `machine_setThreadPointer` sets its thread pointer. `_start` keeps the
 kernel's stack in word 0 of the process words (`machine_process`; words 1-15 are the program's, 16-21 the linker's
 bounds of the preinit, init and fini arrays), calls
 `run(): void` and, when the link has a `main` (a hosted program on `runtime/libc`), runs `main(argc, argv)` and
 exits with its result. Without a `main` the process exits with 0.
 
-`--emit-runtime-package CPU-OS PACKAGE.JSON -o OUT.ll` builds the runtime's Gizlang half (`runtime/package.json`) as a
+`--emit-runtime-package CPU-OS PACKAGE.JSON -o OUT.ll` builds the runtime's Vok half (`runtime/package.json`) as a
 freestanding package for one target: CPU as above, OS `linux`, `darwin` or `windows`. Its machine operations lower
 for that CPU (an `@Asm` variant, the system call registers), and `machine_os()` is the constant 1, 2 or 3, so a branch
-for another system folds away with the operations it calls. An export named `gizlang_*` takes the status word and the
+for another system folds away with the operations it calls. An export named `vok_*` takes the status word and the
 context first, as the runtime's C functions do, and a fault returns its status to the caller.
 
 `--emit-kernel FILE -o OUT.ll` (and `-package`) adds the x86-64 PVH boot entry and the trap ABI. A hypervisor or
 loader enters `_start` (named by a `.note.Xen` PHYS32_ENTRY note) in 32-bit mode; the entry maps the image owner's
 2 MiB identity pages and calls `boot(info: i64, imageEnd: u64): void` with the PVH start-info address. The image
-owner's linker script supplies the page-table storage, the page counts and the boot stack (`freestanding.giz`
+owner's linker script supplies the page-table storage, the page counts and the boot stack (`freestanding.vok`
 `kernelEntry` names the symbols). Compile IR with `-target x86_64-unknown-none`, `-ffreestanding`, `-mno-red-zone`
 and `-mgeneral-regs-only`.
 
@@ -435,21 +435,21 @@ The kernel owns its GDT, TSS, MSRs and scheduling; the compiler owns only these 
 
 `machine_secondary` gives the secondary-CPU entry: 16-bit code that the kernel copies below 1 MiB and starts the
 other CPUs at with INIT and SIPI. Each CPU takes a ticket, goes from real mode to long mode in one step and calls
-`secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`gizlang/target` lists the words the kernel
+`secondary(n: i64): void` (every kernel exports it, with `boot`, `trap` and `fault`) on the stack at the top of its CPU block (`vok/target` lists the words the kernel
 fills). `machine_loadGs64` and `machine_storeGs64` read and write the running CPU's record at the GS base.
 
-`gizlang/target` owns raw machine declarations. One with `@Asm(cpu, code, constraints)` annotations is that inline
-assembly, one annotation for each CPU (`freestanding.giz` `asmOperation`): x86 port I/O, IRQ controls, descriptor-table
+`vok/target` owns raw machine declarations. One with `@Asm(cpu, code, constraints)` annotations is that inline
+assembly, one annotation for each CPU (`freestanding.vok` `asmOperation`): x86 port I/O, IRQ controls, descriptor-table
 loads, MSRs, XCR0, page invalidation and the GS block. The image whose CPU the compiler knows (a Linux process, the
 x86-64 kernel) takes its CPU's variant; a firmware image, whose CPU only its link names, takes the one variant of an
 operation that has one; a hosted image (its IR is built for several CPUs and wasm64), and an image of a CPU without a
-variant, traps at a call. `freestanding.giz` writes the bodies that need IR or a CPU-dependent choice: volatile
+variant, traps at a call. `freestanding.vok` writes the bodies that need IR or a CPU-dependent choice: volatile
 memory, block copy and fill, aligned 64-bit acquire/release/CAS, control registers, CPUID, XSAVE state, the spin hint,
 cycles, CRC-32C and SHA-256 (which return 0 where the CPU lacks them) and plain-function callbacks. Callback status is
 stack-local, without host TLS. Machine operations have full target authority. A module that may declare a C function
 (the same authority) may declare its own `machine_` operation with `@Asm`; any other `machine_` declaration is
 `E_MODULE`. They lower the same way in a Linux program, which uses the system call, cycle and memory operations.
-Atomic addresses require aligned normal RAM, never MMIO. Hosted CPU topology remains in `gizlang/machine`.
+Atomic addresses require aligned normal RAM, never MMIO. Hosted CPU topology remains in `vok/machine`.
 
 `machine_svmEnter` switches an AMD SVM guest and host VMCB with VMSAVE, VMLOAD and VMRUN.
 It preserves the caller's ABI and exchanges guest general registers through the caller's buffer.
@@ -463,23 +463,23 @@ The target supplies no automatic heap, managed roots, task context or stack
 limit service. IR may contain unused hosted declarations. Freestanding images
 must reject undefined symbols after optimization and at the final link;
 unsupported runtime paths must never silently link the host runtime.
-Run `bin/gizlang test compiler/freestanding` to check the compiler output.
+Run `bin/vok test compiler/freestanding` to check the compiler output.
 
 ### Debug information
 
 `--emit-llvm-debug` is `--emit-llvm` with the source places as comments. Each function starts with
-`; giz.function OFFSET LINE COLUMN NAME`, and each statement has `; giz.at OFFSET LINE COLUMN` before it. OFFSET is in
-the prepared input; LINE and COLUMN are in the file. After the module, `; giz.file START END PATH` names each file by its
-bytes. A named local or parameter has `; giz.local SLOT LINE COLUMN NAME TYPE` (or `; giz.param`) when it is
-bound, and before it each record type it holds has `; giz.record IR-TYPE NAME`, then a tab, a field name and its type
+`; vok.function OFFSET LINE COLUMN NAME`, and each statement has `; vok.at OFFSET LINE COLUMN` before it. OFFSET is in
+the prepared input; LINE and COLUMN are in the file. After the module, `; vok.file START END PATH` names each file by its
+bytes. A named local or parameter has `; vok.local SLOT LINE COLUMN NAME TYPE` (or `; vok.param`) when it is
+bound, and before it each record type it holds has `; vok.record IR-TYPE NAME`, then a tab, a field name and its type
 for each field. TYPE is `i64`, `u8`, `f64`, `bool`, `string`, `bytes`, `Vec<T>`, a record's IR type, or `?` for
-another type. Other emits write none of them. `giz build --debug` (tools/cli/debuginfo.giz) turns them into DWARF and links
+another type. Other emits write none of them. `vok build --debug` (tools/cli/debuginfo.vok) turns them into DWARF and links
 the module whole: the unit split does not carry the metadata.
 
 ### Diagnostics and warnings
 
 - A diagnostic is one JSON line on stderr, with exit status 1.
-- `--explain` (used by `giz check`) writes the same errors as text. Each error is one line
+- `--explain` (used by `vok check`) writes the same errors as text. Each error is one line
   `LINE:COLUMN: error CODE in DECLARATION: meaning`, with the reason (`W_DETAIL`: expected and
   actual types, argument counts, a missing case or field), the source line, a caret and a hint.
 - Lines count in the checked file. In a package, lines count in the module that contains the
@@ -491,7 +491,7 @@ the module whole: the unit split does not carry the metadata.
 - A check that passes prints its warnings, if any, on stdout:
   `{"warnings":[{code, stable_id, location, message}]}`. With `--explain`, the warnings are
   text lines with `warning` in place of `error`.
-- The only warning that the driver gives is `W_DEPRECATED` (`compiler/doc.giz`). Thus a
+- The only warning that the driver gives is `W_DEPRECATED` (`compiler/doc.vok`). Thus a
   warning never changes a build.
 - An error inside embedded SDK code is reported at the call in the checked file that reaches
   it. As text, that line names the SDK function. As JSON, `call_site` is beside the SDK `location`.
@@ -516,10 +516,10 @@ word was added for them.
 
 The driver runs the entry two times for a package:
 
-1. `GIZLANG-PACKAGE-PATHS-1` lets `package.giz` parse the manifest and list the selected
+1. `VOK-PACKAGE-PATHS-1` lets `package.vok` parse the manifest and list the selected
    relative paths.
 2. The driver opens only those paths, with directory-relative opens that do not follow links
-   (no `..`, no symbolic links, no FIFOs). It sends their bytes back as `GIZLANG-PACKAGE-1`.
+   (no `..`, no symbolic links, no FIFOs). It sends their bytes back as `VOK-PACKAGE-1`.
 3. The compiler checks every pin (`E_PACKAGE_INTEGRITY`) before it parses. The package's own
    files may go unpinned; a dependency's manifest and files may not (`E_PACKAGE`).
 
@@ -530,9 +530,9 @@ program. The prelude contains core, collections, text and their imports. Its tok
 its source bytes still follow the input, so file offsets do not move. `W_PRELUDE_END` identifies its tokens and
 `W_PRELUDE_LAST` and `W_PRELUDE_HEAP` delimit the checked roots and nodes. Program checks extend the declaration index
 and check only the roots and nodes after those boundaries. Lookups can still see the SDK. Further SDK imports are
-appended after the program. `syntax.giz` owns these boundaries and SDK token membership.
+appended after the program. `syntax.vok` owns these boundaries and SDK token membership.
 
-The source, prebuilt and released compiler carries a checked image beside its SDK bundle. `--sdk-image INPUT.giz -o IMAGE`
+The source, prebuilt and released compiler carries a checked image beside its SDK bundle. `--sdk-image INPUT.vok -o IMAGE`
 makes it with the same parser and checker: a dense header, used tokens, used nodes and their source, without the unused
 arena reservation. Nodes have fixed arena identities; token source positions are shifted once when the host restores
 the image behind a new request. Image segments and the node arena are aligned to 64 KiB, covering supported host page
@@ -549,45 +549,45 @@ requests and inputs beyond the image's token capacity use ordinary preparation a
 Lexical import discovery does not restore the image. The resident compiler restores it for each whole check and keeps
 its existing incremental edit and forked emit paths. The profile counter `SDK image reused` reports actual use.
 
-The libraries of this repository are GizHW (`hw/`), GizModel (`model/`), GizApp (`app/`), GizBrowser (`browser/`),
-GizVM (`vm/`) and the tools (`giztools`, `tools/`); separately installed components add their own. Each is a package with its own name: a program imports
+The libraries of this repository are VokHW (`hw/`), VokModel (`model/`), VokApp (`app/`), VokBrowser (`browser/`),
+VokVM (`vm/`) and the tools (`voktools`, `tools/`); separately installed components add their own. Each is a package with its own name: a program imports
 it by that name, not by a relative path, as it imports a dependency (`package/module`).
 
 | Import | File |
 | --- | --- |
-| `@giz/app`, `@giz/vm` | `app/main.giz`, `vm/main.giz` |
-| `@giz/app/pages`, `@giz/model/data` | `app/pages.giz`, `model/data.giz` |
+| `@vok/app`, `@vok/vm` | `app/main.vok`, `vm/main.vok` |
+| `@vok/app/pages`, `@vok/model/data` | `app/pages.vok`, `model/data.vok` |
 
-- `gizlang/NAME` is only the standard library (the SDK). Scoped `@giz/*` packages resolve via `giz.work` / `giz.json` manifests (and installed `.giz/deps` or profile components).
+- `vok/NAME` is only the standard library (the SDK). Scoped `@vok/*` packages resolve via `vok.work` / `vok.json` manifests (and installed `.giz/deps` or profile components).
 
-- The CLI finds these files when it reads the imports of a script (`sources.giz libraryFile`). It
-  gives each one the module name `_gizlang_lib_` + the folder path, with `/` as `__`
+- The CLI finds these files when it reads the imports of a script (`sources.vok libraryFile`). It
+  gives each one the module name `_vok_lib_` + the folder path, with `/` as `__`
   (`libraryModule`; `librarySpecifier` is the way back).
-- The compiler resolves a library name to the module of that name (`modules.giz libraryOf`,
-  `libraryMatches`). One table, `compiler/libraries.giz`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
+- The compiler resolves a library name to the module of that name (`modules.vok libraryOf`,
+  `libraryMatches`). One table, `compiler/libraries.vok`, names the libraries and their folders for the compiler and the CLI. A name with no file fails with the path that is missing.
 - A library file that imports a sibling by a relative path gets the same module, because a module
-  is one file. A library reaches another library only by its name (`@giz/model/data` in `app/`),
+  is one file. A library reaches another library only by its name (`@vok/model/data` in `app/`),
   never by a `../` path into its folder, as the release builds it against their interfaces.
 - Library modules are not SDK modules. They get no SDK permissions, and they do not count against
   the limit of 62 SDK modules.
 - A release ships the libraries as interfaces and objects, not as source
-  (`builder.giz libraryArtifacts`):
+  (`builder.vok libraryArtifacts`):
   1. The builder makes one package for each library unit: each package of `structure/packages` whose paths lie in a
      library folder. The units come in the
      order of their `depends`, each after the ones it imports. A package holds the unit's files and the interfaces of
-     the units before it, each with its `gizlang:binary` grant, as an installed CLI gives them.
+     the units before it, each with its `vok:binary` grant, as an installed CLI gives them.
      Each module has the publication fields `["*"]`.
   2. The compiler checks each package once. With the selection `*`,
      `--interface-module-package` gives the interface of each module, and
      `--emit-library-module-package` gives one IR of the library, in which only the exports of
      its modules are global. Each IR is a unit of its own in the units store, so a change to one
      library builds only that library's object (a storage fix: 78 s instead of 264 s).
-  3. The interfaces go below `lib/gizlang/libraries/COMPONENT`, with each import changed to its
-     library name. Each unit's object becomes its domain library in `lib/gizlang/domain`: a shared
+  3. The interfaces go below `lib/vok/libraries/COMPONENT`, with each import changed to its
+     library name. Each unit's object becomes its domain library in `lib/vok/domain`: a shared
      library (on Windows a DLL with its import library `NAME.dll.a`). The release's own programs link
      all objects from one archive, which the release does not ship.
-  4. The installed CLI finds library interfaces below `lib/gizlang/libraries`, in the
-     folder of the component that ships it. It grants each interface its `gizlang:binary` functions
+  4. The installed CLI finds library interfaces below `lib/vok/libraries`, in the
+     folder of the component that ships it. It grants each interface its `vok:binary` functions
      and links the domain libraries of the components that the program reaches.
 - In a publication field, `"*"` approves each declaration of the module that its public API
   needs. It makes no declaration a root of its own. The SDK names each declaration for review.
@@ -595,7 +595,7 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 
 ### Tool requests
 
-A tool request has the form `GIZLANG-TOOL-1\n<operation>\n<payload>`. Tool requests are
+A tool request has the form `VOK-TOOL-1\n<operation>\n<payload>`. Tool requests are
 read-only. A tool payload cannot request files.
 
 | Operation | Result |
@@ -614,8 +614,8 @@ Empty named imports stay dependencies. Native library declarations are not inclu
 
 ### JavaScript back end
 
-`javascript` writes a checked module as an ES module, and `declarations` writes its `.d.ts`. `projection.giz` writes
-both in the traversal that writes canonical source; `javascript.giz` holds only the JavaScript spellings. The source
+`javascript` writes a checked module as an ES module, and `declarations` writes its `.d.ts`. `projection.vok` writes
+both in the traversal that writes canonical source; `javascript.vok` holds only the JavaScript spellings. The source
 stays the one original: nothing generated is kept in git.
 
 - Values: `i64` and `f64` are a `number`, `bytes` is a `Uint8Array`, and `u64` is a `number` up to 2^53-1, else a
@@ -648,31 +648,31 @@ stays the one original: nothing generated is kept in git.
   arguments (`Box$show$f64`), or a generic one beside it by its bounds (`Box$kind$Named`), and not the class's
   method. A generic's body that calls such a method is `E_PORTABLE`:
   its one body has no type argument to choose by.
-- The entry's `main` runs as giz runs it: `$.run(main)` makes a returned number the exit status, and a fault, or a
+- The entry's `main` runs as vok runs it: `$.run(main)` makes a returned number the exit status, and a fault, or a
   value thrown out of `main` (R004), prints `runtime RNNN` and exits 1.
-- Every module imports `gizlang/node/runtime.js`, the runtime of generated code (`sdk/node/runtime.js`); the SDK has a
-  module `gizlang/runtime` of its own.
+- Every module imports `vok/node/runtime.js`, the runtime of generated code (`sdk/node/runtime.js`); the SDK has a
+  module `vok/runtime` of its own.
 - A `declare function` has no JavaScript form, and the generator fails with `E_PORTABLE` on it, as on the memory,
-  code-call and layout builtins. What differs by host is a sys module (a file `AREA.giz` in a `sys/` folder): on a
+  code-call and layout builtins. What differs by host is a sys module (a file `AREA.vok` in a `sys/` folder): on a
   JavaScript host its Node leaf (`sdk/node/sys/AREA.js`) is its functions and constants, so only its record classes
-  are written. `giz publish --npm` adds `export * from` the leaf to them and exports the module as `gizlang/sys/AREA`.
+  are written. `vok publish --npm` adds `export * from` the leaf to them and exports the module as `vok/sys/AREA`.
 
-- `JAVASCRIPT` of `gizlang/sys/core` is true there: `if (JAVASCRIPT) { ... }` is written as its block alone, and when
+- `JAVASCRIPT` of `vok/sys/core` is true there: `if (JAVASCRIPT) { ... }` is written as its block alone, and when
   that block ends in a `return`, the rest of its block is not written. An SDK function that asks the host (`indexOf`,
   `decimalPrefix`, `writeF64` ask `sdk/node/sys/text.js`) carries no native path into a script.
 
 The module is named as in `--emit-llvm-module-package`; `*` writes every module that is a file of the package (not
-an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `giz publish
+an SDK module that it reaches), each after a line `//@module NAME`. A module that fails with `E_PORTABLE` there is the line `//@refused NAME` instead, and `vok publish
 --npm` leaves it out with each module that imports it. Any other error fails the run. `**` writes every module the
-package reaches, SDK modules too (named `gizlang/NAME`); a sys module is the line `//@sys NAME` and its records, which
-its leaf completes. The CLI links that output into one browser script (a folder's `.script`, [GHTML](../reference/ghtml.md)).
+package reaches, SDK modules too (named `vok/NAME`); a sys module is the line `//@sys NAME` and its records, which
+its leaf completes. The CLI links that output into one browser script (a folder's `.script`, [VHTML](../reference/vhtml.md)).
 
 ### Resident check
 
-`gizlang --serve` is one process that keeps the checked program between requests. It reads lines on stdin.
-`gizlang --serve-socket PATH PID` returns once it listens on the Unix socket PATH; a process of its own session then takes
+`vok --serve` is one process that keeps the checked program between requests. It reads lines on stdin.
+`vok --serve-socket PATH PID` returns once it listens on the Unix socket PATH; a process of its own session then takes
 connections there, one after the other, with the same requests, until the process PID ends. A fast `live` host uses one
-(below). A request there has 1800 seconds (`GIZLANG_COMPILER_SECONDS` sets another time): past them the server answers
+(below). A request there has 1800 seconds (`VOK_COMPILER_SECONDS` sets another time): past them the server answers
 it as failed and ends, so a compiler defect that never ends does not hold a build slot.
 
 | Request | Meaning |
@@ -681,7 +681,7 @@ it as failed and ends, so a compiler defect that never ends does not hold a buil
 | `move PACKAGE.JSON` | The program is now this package. INCREMENTAL is 1 when its manifest is the one checked; else nothing is kept until the next open or edit. |
 | `edit RELATIVE-PATH` | The file under the package folder changed on disk. |
 | `emit OUTPUT` | Write the kept program's live IR to OUTPUT, the bytes that `--emit-live-package` writes. |
-| `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. An edit moves the declarations it did not change to the new text of their file (resident.giz repoint), so no whole check comes first. |
+| `outline OUTPUT` | Write the kept program's outline to OUTPUT, with the file places that `--outline-package` gives. An edit moves the declarations it did not change to the new text of their file (resident.vok repoint), so no whole check comes first. |
 | `hints OUTPUT` | Write the kept program's inlay hints to OUTPUT, as `--hints-package` does. |
 | `complete RELATIVE PROBE OUTPUT` | Write to OUTPUT the completion that PROBE asks for: the file RELATIVE with `__complete__` written at the cursor ([Completion](#completion)). The kept program does not change. |
 | `quit` | End. |
@@ -697,7 +697,7 @@ with an empty body; checks reply with their warnings, and failures with their di
 image and compiler buffers stay in the process. Each request restores its own checked workspace, so declarations and
 errors cannot leak into the next program.
 
-`tools/cli/compile.giz` owns this transport for checks, source discovery, projection and emission. On Unix hosts the
+`tools/cli/compile.vok` owns this transport for checks, source discovery, projection and emission. On Unix hosts the
 CLI starts the existing socket resident for its process lifetime, with separate lanes for test and kernel workers.
 The source compiler and each prebuilt compiler have separate residents. Windows retains command-line execution.
 `compiler --MODE` remains the direct interface for bootstrap stages and isolated compiler tests; it shares the command
@@ -708,23 +708,23 @@ implementation with the resident. The profile counter `compiler resident request
 Both outputs start from the same checked workspace: projection can change nodes, so it cannot feed its mutations
 into emission. The bundle and `library-each` share the dense workspace save and restore owner.
 `--emit-sealed-library-bundle-package` is the same bundle naming no source: each function's symbol, fault frame and
-task site is its stable identity only (`gizlang_x…`), which ends its readable name in any other emit, and a frame shows
-no argument. A release builds the libraries of a held package this way (`tools/cli/unitlibs.giz`); the development
+task site is its stable identity only (`vok_x…`), which ends its readable name in any other emit, and a frame shows
+no argument. A release builds the libraries of a held package this way (`tools/cli/unitlibs.vok`); the development
 build of the same commit reads a sealed trace or profile back by those identities.
-The bundle takes the unit lists of a live emit (`GIZLANG_LIVE_UNITS`, below): a library in development is made of keyed
-units as a live generation is (`tools/cli/unitlibs.giz` `keyedLibrary`), so the `ir` field holds only the units the host
+The bundle takes the unit lists of a live emit (`VOK_LIVE_UNITS`, below): a library in development is made of keyed
+units as a live generation is (`tools/cli/unitlibs.vok` `keyedLibrary`), so the `ir` field holds only the units the host
 does not list. A function of a unit that is left out is declared `hidden` when it is internal, as the split declares
 it to the other units of an IR that defines it: a unit's text and its needs do not follow what else was emitted.
 
 A check does not lower, resident or not. Every judgment of a program is the checker's (`checkProgram`, then
 `checkNodes` over every node; an edit runs `checkNodesFrom` over its own nodes), so it answers as `--check-package`
 does: a Ref that crosses to a thread or a crossing channel, or a Ref whose target has no heap layout, is
-`E_MEMORY_UNSUPPORTED` in both. A `machine_` function declared outside `gizlang/target` is `E_MODULE`: its signature
+`E_MEMORY_UNSUPPORTED` in both. A `machine_` function declared outside `vok/target` is `E_MODULE`: its signature
 is that module's. What depends on the build is the build's error: a C export's signature in a freestanding image, a
 machine operation the target lacks (`machine_argument` on a 32-bit CPU), the IR's size against its output.
 
 An edit is a delta after the kept text: the new text of the file. The compiler scans and parses it behind the old tokens
-(`compiler/driver/resident.giz`), so every token and node of the program stays where it was. When the file differs from the old
+(`compiler/driver/resident.vok`), so every token and node of the program stays where it was. When the file differs from the old
 one only in the bodies of functions, those functions take the new bodies and are checked again (`recheckBody`); nothing
 else is checked. A function added to the file (with its doc) joins the program too: it goes among the roots after the
 declaration before it, as a fresh check has it, its signature resolves and it is checked (`checkAdded`) before the edited
@@ -742,12 +742,12 @@ fresh check. Slots 132 to 134 of the header carry the delta offset and the kept 
 After an edit, the program is the one a fresh check of the new text makes: the header nodes of an edited function take
 the new header's tokens, and the nodes of its old body, and those of the delta that the program did not take, become
 scratch, which every pass over the heap skips (`settle`). A unit key counts a node by the bytes of its token, so a
-token that a lowering spelled is told by its bytes, not by its number (`units.giz` `place`). String constants are written
+token that a lowering spelled is told by its bytes, not by its number (`units.vok` `place`). String constants are written
 in the order of their names. A body's nodes are told by the bytes of the token they were written
 at: a lowering's spelled token by its origin (`return v` in a function that throws is `return Result.ok(v)`). A
 closure's capture record goes with its closure, and the new body's closures take the old ones' place among the roots.
 The delta's end token names the scans before it, so a declaration at a token a lowering made is its own last token, as
-in a fresh check (`names.giz` `scanEnd`), and a made token has no file line (`scanned`). Markup is a body like any
+in a fresh check (`names.vok` `scanEnd`), and a made token has no file line (`scanned`). Markup is a body like any
 other: the instances an old body made for its own types (`Memory.region<F>` for each closure it passes) and their
 closures leave the roots (`dropInstances`), and the calls it wrote at a callee's token go with it (`dropCalls`).
 The roots the new body makes take the places of the ones it dropped, one for one, and its records take the places of the old
@@ -758,17 +758,17 @@ become scratch. So the resident `emit` writes the same bytes as `--emit-live-pac
 An emit, an outline, hints or a completion changes the workspace. So a child process of the server runs it, on a
 copy-on-write copy of the workspace, and replies; the server keeps the checked program for the next edit. The emit
 request is `W_DELTA_AT` = -3 (`RESIDENT_EMIT`), the outline -4 (`RESIDENT_OUTLINE`), the hints -5 and a completion -6
-(`RESIDENT_COMPLETE`). An editor (`giz lsp`) asks its project's resident compiler for them, so hover, definitions,
+(`RESIDENT_COMPLETE`). An editor (`vok lsp`) asks its project's resident compiler for them, so hover, definitions,
 semantic tokens and member completion do not check the program again in a new process. The server keeps its input
 buffer from request to request and writes only the 64 KiB pieces that changed, so a fork copies few pages.
 
-The units a live generation does not emit are the ones that its `// gizlang-cached:` line lists. The lists are no source:
+The units a live generation does not emit are the ones that its `// vok-cached:` line lists. The lists are no source:
 `emit OUTPUT UNITS` names their file, and `--emit-live` and `--emit-library-bundle-package` read it from
-`GIZLANG_LIVE_UNITS`. The transport puts them after
+`VOK_LIVE_UNITS`. The transport puts them after
 the program, at `W_UNITS_AT`. The driver splits them there and passes them separately through lowering; source comments
 cannot select cached units. Neither a source copy nor a search of SDK text is needed when the lists are empty.
 
-A fast `live` host builds each generation through its resident compiler (`tools/cli/compile.giz` `residentEmit`): the
+A fast `live` host builds each generation through its resident compiler (`tools/cli/compile.vok` `residentEmit`): the
 CLI sends `move` with the generation's package, an `edit` for each file that changed since the last generation and for
 the entry, and `emit`. Private live inputs use packages even for a single file, so those edits use the same resident
 path. Unsupported platforms or line-protocol paths select a complete framed command before work begins. A failed
@@ -779,7 +779,7 @@ only changed generated files before a compiler request and never shares this mut
 optimizer reads the generation's retained raw snapshot and makes its own immutable compiler input. A worker's scratch
 input needs no disk durability; immutable inputs in the shared store keep their atomic, durable publication.
 
-GHTML emits a page's content revision as a function, and the route calls it when making the site. A text edit then
+VHTML emits a page's content revision as a function, and the route calls it when making the site. A text edit then
 changes function bodies only; a module constant containing the revision would force a whole resident check.
 
 The profiler names `live generation`, `live prepare`, `live compiler input`, `live emit`, `live link` and each
@@ -811,7 +811,7 @@ count crossed bytes; emitted code can visit source positions in either order.
 
 ### IR names
 
-IR names do not depend on node addresses (`compiler/names.giz`).
+IR names do not depend on node addresses (`compiler/names.vok`).
 
 - A function has the name of its module and its name. An instance also has its type
   arguments. A closure has the function that contains it and its capture, parameter and
@@ -822,7 +822,7 @@ IR names do not depend on node addresses (`compiler/names.giz`).
 - Locals (`%p`, `%task`, ...) are numbered in each function, in the order of first use.
 
 Thus, when you add or change one function, the IR of every other function stays
-byte-identical. Per-function compile caches depend on this. `tests/tools/stable/run.giz` is
+byte-identical. Per-function compile caches depend on this. `tests/tools/stable/run.vok` is
 the contract.
 
 ## Native and live units
@@ -851,15 +851,15 @@ that starts at zero.
 ### Build model
 
 Every build uses one object store and one rule: an object is compiled once for each (IR bytes, flags, backend,
-target), and a build that finds it does not compile it again. The store is `$GIZLANG_CACHE`
-(`~/.cache/gizlang` by default). Sessions, slots, CI and release builds on one machine share it.
+target), and a build that finds it does not compile it again. The store is `$VOK_CACHE`
+(`~/.cache/vok` by default). Sessions, slots, CI and release builds on one machine share it.
 
 | Store | Holds | Key |
 | --- | --- | --- |
 | `units/KEY-sdk.ll` | the IR of one SDK module (`sdkModuleIRs`) | the compiler binary, the SDK manifest, the module and its SDK closure |
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
 | `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
-| `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/gizlang` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
+| `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/vok` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
 | `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
 | `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface, the library recipe and the interfaces the library compiles against |
 | `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
@@ -873,7 +873,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
   Thus a release that starts in a clean folder uses the objects of the last build.
 - **Large modules compile in units.** IR larger than 1 MB is cut at the compiler's unit marks (`partObjects`,
-  tools/cli/split.giz). Release parts are grouped by source module, compiled at `-O2` and kept in `units/` by their
+  tools/cli/split.vok). Release parts are grouped by source module, compiled at `-O2` and kept in `units/` by their
   bytes. An edit recompiles only the parts whose IR changed. Each part holds the bodies of the small functions it
   calls from other parts (`available_externally`), so LLVM inlines them with no link-time pass. Every program and
   the compiler build this way: there is no link-time optimizer.
@@ -896,10 +896,10 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
   (`pruneUnreached`), as the linker would (a game: 4,683 of 7,942 functions). So each function the IR declares is
   one the module needs of the runtime, and `linkWasm` asks lld for them from the runtime objects alone before a
   unit compiles: a program that starts a process fails in 0.3 s with the function that calls each one.
-- **The compiler links in units too.** bin/gizlang `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
-  unit for each function (split.giz EACH), each with the bodies of the small functions it calls. A compiler code
+- **The compiler links in units too.** bin/vok `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
+  unit for each function (split.vok EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
-- **The compiler is its IR.** bin/gizlang `compiler_ir` hashes `build/gizlang.ll` and the runtime compiler C files.
+- **The compiler is its IR.** bin/vok `compiler_ir` hashes `build/vok.ll` and the runtime compiler C files.
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
   again the symbols that the split made global (`llvm-objcopy --localize-hidden`). Thus each module keeps its
@@ -907,7 +907,7 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
 - **The SDK emits in groups.** `sdkModuleIRs` gives the modules whose IR is missing to at most `emitJobs` compiler
   processes. Each one checks the SDK once and emits each module of its group (`--emit-library-modules-package`). One
   process per module checked the SDK 49 times: 46 s after a compiler change, 23 s in one process, 3.7 s in five.
-  Each process also emits the IR prologue once (llvm.giz `emitPrologue`: the whole-program passes, types, layouts and
+  Each process also emits the IR prologue once (llvm.vok `emitPrologue`: the whole-program passes, types, layouts and
   strings, which read no module selection) and then only each module's functions. All 49 modules in one process went
   from 11.6 s to 7.1 s with byte-identical output.
 - **A program link is the last step.** `linkParts` (the CLI) and `linkNative` (the release) link the parts of the
@@ -920,22 +920,22 @@ target), and a build that finds it does not compile it again. The store is `$GIZ
     libraries of the components that the program reaches (shared libraries, or archives on Windows).
   - `--fast` compiles the program at `-O0` and links the `-O1` shared objects of its library units.
   - A release links each toolchain program statically from its optimized objects.
-  - `giz live` links live units at `-O0` into a shared object for each generation.
-- **A compiler change rebuilds the library units.** The first build or live generation of a GizApp app after
+  - `vok live` links live units at `-O0` into a shared object for each generation.
+- **A compiler change rebuilds the library units.** The first build or live generation of a VokApp app after
   it builds the prebuilt SDK and the units the app reaches, unless the build store holds them: fs, db and web, each
   after the units its `depends` names in `structure/packages`. A unit no file of the program reaches is not built
   or loaded. The program compiles against the
   interfaces it reaches, not all of each unit's. The CLI says each unit that it builds or waits for, and a live
   host shows that line in its heartbeat.
 - **A library unit compiles only its changed functions.** Its IR is cut into batches of up to 32 functions
-  (`split.giz` BATCH), and each function is known by the hash of its own unit. The next build of the same unit keeps
+  (`split.vok` BATCH), and each function is known by the hash of its own unit. The next build of the same unit keeps
   each earlier batch's unchanged functions that reach, in their batch, only unchanged ones (a batch's object may hold
   them inlined), and compiles the rest in new batches. The join links the new batches first, so the first definition
   of a symbol wins and the stale copies go (`--allow-multiple-definition --gc-sections`). A batch that keeps fewer
   than half of its functions is compiled again. After three hours of compiler changes, db compiled 155 of 884
   batches (41 % of the cold CPU time); the hashed units compiled 86 % of its IR again (2026-11-03).
-- **The runtime library is an archive of stored objects.** `bin/gizlang` `runtime_archive` makes the host's
-  (a release target builds its own with `tools/native/payload.giz`). An unchanged runtime compiles nothing (0.15 s), and an
+- **The runtime library is an archive of stored objects.** `bin/vok` `runtime_archive` makes the host's
+  (a release target builds its own with `tools/native/payload.vok`). An unchanged runtime compiles nothing (0.15 s), and an
   edit to one file compiles that file (0.3 s). One serial build of all files took 645 s in a release (2026-10-13).
 - **One slot for each build.** A release construction holds one build slot for all of its work. Its compiles and
   its 8 programs run in parallel in that slot, in groups of `buildJobs`.
@@ -945,7 +945,7 @@ prebuilt archive is then removed.
 
 ### Live units
 
-The compiler compiles the functions of a live generation in units (`compiler/units.giz`).
+The compiler compiles the functions of a live generation in units (`compiler/units.vok`).
 
 - Each function belongs to the unit `hash(name) % parts`. A unit has approximately 32 functions.
 - The key of a unit is a hash of:
@@ -956,13 +956,13 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
     values in the interface so clients can use both the type and its value namespace.
 - Thus a signature edit rebuilds the units of the function and of its callers. A body edit
   that changes inferred effects also rebuilds the units of its callers.
-- `giz live` lists the keys that it has compiled in a last source line. The compiler then
+- `vok live` lists the keys that it has compiled in a last source line. The compiler then
   emits only a `declare` for the functions of those units.
-- `tools/cli/split.giz` splits the IR into the units, a base unit (helpers, entries) and a data
+- `tools/cli/split.vok` splits the IR into the units, a base unit (helpers, entries) and a data
   unit (globals).
-- The CLI (`tools/cli/units.giz`, in its own process: only clang and the linker run) uses
-  `$GIZLANG_CACHE/units/kKEY-COMPILER-O0.o` again for listed units, and caches the other units
-  by content. `$GIZLANG_CACHE` is `~/.cache/gizlang` by default, one store for each machine.
+- The CLI (`tools/cli/units.vok`, in its own process: only clang and the linker run) uses
+  `$VOK_CACHE/units/kKEY-COMPILER-O0.o` again for listed units, and caches the other units
+  by content. `$VOK_CACHE` is `~/.cache/vok` by default, one store for each machine.
   The key also includes the sources of the compiler and the runtime, and the target (`compiler_id`).
 - Both live engines use this split, the unit keys and the dependency lists. For `--engine jit`, the CLI writes a
   manifest of cached objects and missing units. The host compiles only those misses through LLVM's target machine,
@@ -972,51 +972,51 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
   ORC uses RTDyld's SectionMemoryManager, which releases every mapped section when a generation closes.
   LLVM 18's default JITLink memory manager skips allocations with no deallocation actions.
 
-`tests/tools/units/run.giz` is the contract: for all kinds of edits, an unchanged key means
+`tests/tools/units/run.vok` is the contract: for all kinds of edits, an unchanged key means
 byte-identical IR, and a partial generation emits the same units as a full generation.
-`tests/tools/live-jit/run.giz` checks cached edits, rejected edits, old literals and HTTP serving across native optimization.
+`tests/tools/live-jit/run.vok` checks cached edits, rejected edits, old literals and HTTP serving across native optimization.
 
 ### Shared caches
 
-- `bin/gizlang` keeps bootstrapped compilers in `$GIZLANG_CACHE/compilers/KEY` (the binary and its
+- `bin/vok` keeps bootstrapped compilers in `$VOK_CACHE/compilers/KEY` (the binary and its
   IR). KEY is the hash of the compiler sources, `runtime/glibc235.c` and the clang version. No CPU
   identity enters a key: every build is for the baseline CPU ([the language reference](../reference/language.md)). It does not include the
   seed, because the fixed point makes one compiler from one source.
   A changed compiler source gives a new KEY, so a stored compiler is never used for other sources.
 - A full checkout uses the SDK objects named by `compiler/sdk.pin`. A shallow checkout or source archive uses the current SDK closure and includes it in the compiler cache key.
-  See [Verify the compiler bootstrap](https://github.com/gizai/gizlang/blob/main/bootstrap/README.md) for the stages and checks.
-- It keeps toolchain programs in `$GIZLANG_CACHE/tools/NAME-KEY`. The key is the compiler key,
+  See [Verify the compiler bootstrap](https://github.com/vok-sh/vok/blob/main/bootstrap/README.md) for the stages and checks.
+- It keeps toolchain programs in `$VOK_CACHE/tools/NAME-KEY`. The key is the compiler key,
   the SDK modules that the program imports and the program sources. The program's IR is kept beside it in the build
   folder by its own key, without the runtime: an edit of the runtime or the C library links the program again but
   compiles no module.
 - A bootstrap links the compiler on the system C library, since no CLI exists yet. The first CLI call after it links
-  the compiler again, static on the Gizlang C library (`giz _link-compiler`), under the build folder's lock, once
-  for each compiler it places (`build/gizlang.static`).
+  the compiler again, static on the Vok C library (`vok _link-compiler`), under the build folder's lock, once
+  for each compiler it places (`build/vok.static`).
 - A new build folder copies a stored compiler and CLI instead of a bootstrap and a link. A build
   folder whose compiler or tool is current but not in the store puts it back.
-  `bin/gizlang bootstrap` always bootstraps and checks the fixed point, then stores the result.
+  `bin/vok bootstrap` always bootstraps and checks the fixed point, then stores the result.
 - A write goes to a temporary name and is published with one rename. When two writers store the
   same KEY, the first one stays. A compiler is stored only if its sources did not change during
   the bootstrap.
 - A hit or a use touches the entry. The CLI evicts, at most once a day, every entry that nobody touched for seven
-  days (`tools/cli/files.giz` `pruneArtifacts`), in every cache folder of the store: a file by itself in the folders
+  days (`tools/cli/files.vok` `pruneArtifacts`), in every cache folder of the store: a file by itself in the folders
   of files, a whole entry in `compilers/`, `tools/` and `runtime/`. An entry is renamed out of the way and then
   removed, so no reader copies half of it. Test data, package sources and the bench store are not caches and keep
   what they hold.
-- Test passes proved on a different machine are read from `$GIZLANG_SHARED_CACHE`. This is the
+- Test passes proved on a different machine are read from `$VOK_SHARED_CACHE`. This is the
   store of that machine as a folder, or served over HTTP. The CLI never writes there.
 - A shared pass skips only a test whose key matches. The key is the meaning of the test, the
   sources of the compiler and the runtime, clang and the target. It is taken only when it is signed
-  (`outcomes/NAME.sig`) with a key in `GIZLANG_TRUSTED_KEYS`. If not, the test runs on this machine.
+  (`outcomes/NAME.sig`) with a key in `VOK_TRUSTED_KEYS`. If not, the test runs on this machine.
 - An executable comes from the shared cache only when it is signed (`NAME.sig`, written by a
-  machine with `GIZLANG_SIGNING_KEY`) with a key in `GIZLANG_TRUSTED_KEYS`. If not, the CLI
+  machine with `VOK_SIGNING_KEY`) with a key in `VOK_TRUSTED_KEYS`. If not, the CLI
   builds it on this machine.
 - The same rule applies to a missing keyed live unit (`units/NAME.o.sig`), before clang
   compiles the units that are still missing.
 
 ### Build locks
 
-- Cold executable builds share a native file lock for each content key under `$GIZLANG_CACHE/locks`.
+- Cold executable builds share a native file lock for each content key under `$VOK_CACHE/locks`.
 - A caller that waits checks the published executable again. Thus concurrent cold requests
   compile it one time.
 - Process exit releases the lock after a failure.
@@ -1029,15 +1029,15 @@ byte-identical IR, and a partial generation emits the same units as a full gener
 
 ## Edits
 
-Agents and tools change a program by declaration, not by text offsets (`compiler/driver/transaction.giz`).
+Agents and tools change a program by declaration, not by text offsets (`compiler/driver/transaction.vok`).
 
 ### Outline
 
-`giz outline FILE` (or a `package.json`) prints each declaration on a line: its file and line, its
-signature and inferred effects, and its doc summary under it. `giz outline --json FILE` lists every
+`vok outline FILE` (or a `package.json`) prints each declaration on a line: its file and line, its
+signature and inferred effects, and its doc summary under it. `vok outline --json FILE` lists every
 declaration (`name`, `kind`, byte span, inferred `effects`, `doc`, `annotations`, fields, cases, parameters,
 result), the source `hash` and `checked`, for scripts. A program that does not check still has an outline, for the
-editor; its `checked` is false, and `giz codec` refuses it.
+editor; its `checked` is false, and `vok codec` refuses it.
 
 The outline also has checked `files`, `symbols`, `bindings`, `calls` and `definitions`:
 
@@ -1053,16 +1053,16 @@ The outline also has checked `files`, `symbols`, `bindings`, `calls` and `defini
 - Only declarations in the supplied source or package transport are shown. Embedded private
   SDK declarations are not shown.
 - The bindings and definitions are those of the uses in the program's own files, not in a toolchain library's
-  (`_gizlang_lib_` modules). The resident compiler's outline,
-  which an editor asks for after each edit, also has only the library symbols that the program's files use; `giz
-  outline` and `giz doc` have them all.
+  (`_vok_lib_` modules). The resident compiler's outline,
+  which an editor asks for after each edit, also has only the library symbols that the program's files use; `vok
+  outline` and `vok doc` have them all.
 - Unsupported targets have no binding.
 - Diagnostic byte locations also include the exact selected source span when it is available.
   Otherwise the span is null.
 
 ### Completion
 
-`gizlang --complete FILE -o OUT` (or `--complete-package`) completes a member. The editor writes the
+`vok --complete FILE -o OUT` (or `--complete-package`) completes a member. The editor writes the
 member `__complete__` at the cursor (`p.__complete__`). The check types `p` and stops at that member,
 and OUT lists what the type of `p` offers:
 
@@ -1072,39 +1072,39 @@ and OUT lists what the type of `p` offers:
 
 - The fields of a record come first, then the methods of its type that are visible there.
 - A Vec also has `length`, its builtins `map`, `push` and `slice`, and the exported functions of
-  `gizlang/collections` that take a Vec first (`v.filter(f)`). A string has `length` and the functions of
-  `gizlang/text` that take a string first.
+  `vok/collections` that take a Vec first (`v.filter(f)`). A string has `length` and the functions of
+  `vok/text` that take a string first.
 - `detail` is the type of a field or the result of a function. A function also has `parameters`
   (`[{"name":"by","type":"i64"}]`), without the receiver; signature help reads them.
 - When the check stops before the member, there are no items.
 - The resident compiler completes too: `complete RELATIVE PROBE OUTPUT` reads PROBE, the file RELATIVE with the member
   written in, and checks it as an edit of the kept program in a child process (`RESIDENT_COMPLETE`, -6), so only the
-  changed declarations are checked again. The kept program stays as it was. `giz lsp` completes a member this way:
+  changed declarations are checked again. The kept program stays as it was. `vok lsp` completes a member this way:
   60 ms for `sys.` in a 1,700-line file, where a new process took 170 to 250 ms.
 
 ### Hints
 
-`gizlang --hints FILE -o OUT` (or `--hints-package`) gives the type of each local whose type is not
+`vok --hints FILE -o OUT` (or `--hints-package`) gives the type of each local whose type is not
 written: `const x = e;`, `let x = e;` and the item of `for (const x of v)`. Each hint is at the name of the
 local. When the check stops, the locals that it typed are still listed. A `let` that a lambda names is a shared
 cell, a traced Ref ([LANGUAGE](../reference/language.md#closures-and-function-values)): its value is freed at a collection and cannot go
 to another thread. Its hint says so, also when its type is written (`: i64 (shared cell)`, ` (shared cell)`).
 
 ```json
-{"hints":[{"location":{"path":"main.giz","start":110,"end":111},"label":": i64"}]}
+{"hints":[{"location":{"path":"main.vok","start":110,"end":111},"label":": i64"}]}
 ```
 
 An instance of a generic function repeats its locals, each with its type in that instance.
 
 ### Facts
 
-`gizlang --facts FILE -o OUT` (or `--facts-package`) checks the program and tells tools what the check found about
-the code as written. The rewrites of `giz fmt` read it ([TOOLS](tools.md#formatter)); the rules live in the tool, so a new
+`vok --facts FILE -o OUT` (or `--facts-package`) checks the program and tells tools what the check found about
+the code as written. The rewrites of `vok fmt` read it ([TOOLS](tools.md#formatter)); the rules live in the tool, so a new
 or changed rule needs no new compiler. The request is one line on stdin, the files to describe by their unit paths
 (none: every file of the program):
 
 ```json
-{"files": ["lib/money.giz"]}
+{"files": ["lib/money.vok"]}
 ```
 
 When the check fails, the reply is its diagnostic. Else it has one fact a line, its words split by tabs, each offset
@@ -1129,11 +1129,11 @@ a call with its receiver first. An
 expression of a generic function's body is listed once for each instance.
 
 The check runs in facts mode (`W_FACTS`): the parser keeps the tokens of each expression (node word 11) and the checker
-records each written expression before it rewrites the node (compiler/facts.giz). Facts mode changes no meaning.
+records each written expression before it rewrites the node (compiler/facts.vok). Facts mode changes no meaning.
 
 ### Context
 
-`giz context FILE WORD...` gives, in one call, what a change about those words must read:
+`vok context FILE WORD...` gives, in one call, what a change about those words must read:
 
 - In full, every declaration whose name or code contains a word (in an identifier, in any case).
 - The first line of each declaration that they use or that uses them.
@@ -1143,7 +1143,7 @@ For example, for depot and a request about holds, the output is 6 KB of the 21 K
 
 ### Edit requests
 
-`giz edit FILE` reads one request on stdin:
+`vok edit FILE` reads one request on stdin:
 
 ```json
 {"base": "<hash>", "edits": [{"replace": "Point.move", "with": "function Point.move(...) {...}"},
@@ -1151,9 +1151,9 @@ For example, for depot and a request about holds, the output is 6 KB of the 21 K
 ```
 
 - To name a declaration of another module of the program, use its file relative to FILE, as
-  the report names it: `{"replace": "lib/money.giz:Money.add", "with": "..."}`.
+  the report names it: `{"replace": "lib/money.vok:Money.add", "with": "..."}`.
 - `"from"` puts an insertion at the end of that module, not of FILE:
-  `{"insert": "...", "from": "./lib/money.giz"}`. Write the path as an import in FILE writes it.
+  `{"insert": "...", "from": "./lib/money.vok"}`. Write the path as an import in FILE writes it.
 
 #### Rename
 
@@ -1174,7 +1174,7 @@ gets `@was label`, so live state keeps the value ([SYSTEM](system.md#live-state)
 
 #### Move
 
-`{"move": "Money", "to": "./money.giz"}` moves a declaration (a type with its methods) to a
+`{"move": "Money", "to": "./money.vok"}` moves a declaration (a type with its methods) to a
 different module of the program. `"from"` names its module when it is not FILE. Write both as
 an import in FILE writes them.
 
@@ -1207,16 +1207,16 @@ The report lists:
 - the `changed`, `added` and `removed` declarations of the program;
 - every function whose effect row changed (`before` and `after`);
 - the `affected` functions: the changed functions and their callers, transitively;
-- the `tests` among them, which `giz test FILE` runs again;
+- the `tests` among them, which `vok test FILE` runs again;
 - the `files` written.
 
-`tests/tools/edit/run.giz` is the contract.
+`tests/tools/edit/run.vok` is the contract.
 
 ## Bootstrap
 
 `bootstrap/compiler.ll.xz` is the IR of the compiler, compiled by itself, and `bootstrap/runtime.ll.xz` the IR of the
 runtime package (`runtime/package.json`) that the compiler links, one section for each host that bootstraps
-(x86-64 and ARM64 Linux and macOS). `giz bootstrap` does these steps:
+(x86-64 and ARM64 Linux and macOS). `vok bootstrap` does these steps:
 
 1. It builds the seed, with the seed's runtime package of this host.
 2. It compiles `compiler/` with the seed (stage1), linked with the same runtime package.
@@ -1226,7 +1226,7 @@ runtime package (`runtime/package.json`) that the compiler links, one section fo
 `compiler/` imports no SDK module, so it keeps its own hex, base64 and sha256 encoders; `runtime/libc/` imports only the SDK's `target`, `linux`, `time` and `math`.
 
 The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
-and `bin/gizlang seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
+and `bin/vok seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
 and compare.
 
 A change to code generation shows first in stage2. In that case, the bootstrap builds stage3
@@ -1234,13 +1234,13 @@ with stage2, and requires that the IR of stage2 and stage3 is the same.
 
 ### Procedure to change the compiler
 
-1. Edit `compiler/*.giz`. A new file also goes in `compiler/package.json` (its path; no sha256).
-2. Run `bin/gizlang bootstrap && bin/gizlang test`.
-3. Commit the sources. Run `bin/gizlang pin compiler` first only to build the compiler from the current SDK
+1. Edit `compiler/*.vok`. A new file also goes in `compiler/package.json` (its path; no sha256).
+2. Run `bin/vok bootstrap && bin/vok test`.
+3. Commit the sources. Run `bin/vok pin compiler` first only to build the compiler from the current SDK
    (it rewrites `compiler/sdk.pin`).
 
 Do not commit a new seed with each change. Any seed that compiles the sources bootstraps them
-to a fixed point. Commit `bin/gizlang seed` output only when the committed seed cannot
+to a fixed point. Commit `bin/vok seed` output only when the committed seed cannot
 bootstrap the sources (refer to [New language features](#new-language-features)).
 
 ### Local loop and CI
@@ -1248,12 +1248,12 @@ bootstrap the sources (refer to [New language features](#new-language-features))
 The local loop is only the procedure above (nothing that is not necessary
 before a push).
 
-CI (`bin/gizlang ci`, ours: a fresh clone of each new `main`) runs every check:
+CI (`bin/vok ci`, ours: a fresh clone of each new `main`) runs every check:
 the live, edit, stable, unit and fault suites, the reference goldens, and the regression and
 agent benchmarks. Run one of those locally only when the change is in its area. While you
-work, use `bin/gizlang test NAME` for only the cases that a change touches.
+work, use `bin/vok test NAME` for only the cases that a change touches.
 
-`bin/gizlang test` runs cases and suites in sequence at -O0. Each build owns its backend
+`bin/vok test` runs cases and suites in sequence at -O0. Each build owns its backend
 parallelism:
 
 - Backend workers use the lower of `Task.cores()` and one worker for each
@@ -1277,18 +1277,18 @@ The execution host requires a systemd user manager. CI owns `gizlang-ci.slice` o
 | CPU | 2 CPU equivalents |
 
 - Bootstrap, dependency installation, test builds and delegated suite scopes all join this slice.
-- CI sets `GIZLANG_THREADS=1`.
-- `$GIZLANG_CI/runner.lock` serializes coordinator runs. On the execution host,
+- CI sets `VOK_THREADS=1`.
+- `$VOK_CI/runner.lock` serializes coordinator runs. On the execution host,
   `$XDG_RUNTIME_DIR/gizlang-ci-admission.lock` protects the slice.
 - CI runs where builds and tests run. The coordinator writes a temporary slots file with only the
-  remote `build` hosts of `GIZLANG_SLOTS_CONFIG`. The slot scheduler
+  remote `build` hosts of `VOK_SLOTS_CONFIG`. The slot scheduler
   selects the host with the most free slots and memory, and waits while all are full.
 - Only when the file has no remote `build` host does CI run locally. Then the coordinator checks
   local physical headroom against the 8 GiB budget plus a 4 GiB reserve, and refuses with exit
   status 3 if the headroom is low or unknown.
-- The coordinator sends a temporary Gizlang suite through `bin/gizlang test`. The suite and its
+- The coordinator sends a temporary Vok suite through `bin/vok test`. The suite and its
   copy of the coordinator are in `tests/ci-execution`, not in `tools/cli`: the launcher builds
-  `tools/cli`, and a second `ci.giz` there fails it. The suite removes its driver files, then runs
+  `tools/cli`, and a second `ci.vok` there fails it. The suite removes its driver files, then runs
   bootstrap, dependency installation and all tests. Nested builds keep the selected slot.
 - A local execution host checks headroom again before it installs the slice limits.
   Remote slots use the bounded scope and the fleet headroom policy. CI does not compare the
@@ -1322,7 +1322,7 @@ A new language feature that the compiler itself will use takes two commits:
 2. The second commit uses it.
 
 Module constants came into the compiler in this way. The second commit replaced the magic
-numbers of the compiler with `layout.giz` names. Its IR was identical to the IR of the
+numbers of the compiler with `layout.vok` names. Its IR was identical to the IR of the
 previous compiler.
 
 IR names are stable ([IR names](#ir-names)). Thus, to prove that a refactor changes nothing,
@@ -1330,11 +1330,11 @@ compare the IR of the two compilers.
 
 ## Tests
 
-Each golden case has an `.expected` file. A golden case is a `.giz` file, a package folder or a
-`.gizgraph` file anywhere under `tests/` ([tests/README](https://github.com/gizai/gizlang/blob/main/tests/README.md)). The `.expected`
+Each golden case has an `.expected` file. A golden case is a `.vok` file, a package folder or a
+`.vokgraph` file anywhere under `tests/` ([tests/README](https://github.com/vok-sh/vok/blob/main/tests/README.md)). The `.expected`
 file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 
-`bin/gizlang test` compiles, links, runs and compares each case. It also runs every example.
+`bin/vok test` compiles, links, runs and compares each case. It also runs every example.
 
 
 ### Result reuse
@@ -1343,27 +1343,27 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
   again. The reuse key includes the compiler, the runtime, the sources and the golden.
   Artifact reuse also includes the emitted IR and the link recipe.
 - Cases and tests with effects run again.
-- Every scenario suite (a folder of `tests/` with `run.giz`) runs on each selected run.
+- Every scenario suite (a folder of `tests/` with `run.vok`) runs on each selected run.
 - A repository read set does not prove that the environment, hardware, external services,
   cgroups or clocks are unchanged.
 - Earlier cache timings do not certify this implementation.
 
 ### Sharding and optimized links
 
-- `giz test --shard I/N` runs every Nth case and suite, from the Ith. Several machines can
+- `vok test --shard I/N` runs every Nth case and suite, from the Ith. Several machines can
   share a run. The wall time is then one bootstrap plus the slowest shard.
 - An -O2 link divides IR larger than 8 MiB into parts of approximately 8 MiB, to a maximum of
-  32 parts. Smaller IR uses one `clang -O2` (`tools/cli/toolchain.giz`).
+  32 parts. Smaller IR uses one `clang -O2` (`tools/cli/toolchain.vok`).
 - CPU admission independently limits concurrent optimizer children, also for
   a single worker. The LLVM splitter sets the actual balance of the parts.
 - This is a source policy.
 
 ### Ownership of link and file operations
 
-- `tools/cli/toolchain.giz` owns the link policy for native programs, shared generations and Wasm,
-  including split objects; `tools/cli/levels.giz` owns the CPU level copies of vector functions, and `tools/cli/machine.giz` the definitions of the
+- `tools/cli/toolchain.vok` owns the link policy for native programs, shared generations and Wasm,
+  including split objects; `tools/cli/levels.vok` owns the CPU level copies of vector functions, and `tools/cli/machine.vok` the definitions of the
   machine builtins (`aesRound`, `clmul`) for the target CPU, made where IR becomes an object.
-- `bin/gizlang` keeps only the prerequisite seed bootstrap to a fixed point, the build of the
+- `bin/vok` keeps only the prerequisite seed bootstrap to a fixed point, the build of the
   native C and libuv runtime, and the link of the first CLI executable.
 - Steady CLI file operations use the bounded copy, tree and atomic publication owners of the SDK.
 - HTTP downloads use the URL and streaming HTTP codecs of the SDK.
@@ -1375,14 +1375,14 @@ file contains `ok`, `error CODE`, the output of the program, or `runtime RNNN`.
 ### How goldens are written
 
 - Write a golden by hand from the specification. Check it against the native run.
-- Each `tests/language/graphs/NAME.giz` keeps its committed canonical `NAME.gizgraph`.
+- Each `tests/language/graphs/NAME.vok` keeps its committed canonical `NAME.vokgraph`.
 - Each case also has a second route to its golden, with no second implementation to maintain:
   its canonical projection must be a fixed point and print the golden.
   Thus this check is sharded and cached with the case.
 
 ## Canonical graph
 
-`.gizgraph` files are versioned JSON, `gizlang.graph.v8`, with four fields: `format`, `nodes`, `roots` and
+`.vokgraph` files are versioned JSON, `vok.graph.v8`, with four fields: `format`, `nodes`, `roots` and
 `metadata` (an empty list when there is none). Other versions are refused.
 
 - Every declaration and node has a stable ID. Edges are `{"$node": id}`.

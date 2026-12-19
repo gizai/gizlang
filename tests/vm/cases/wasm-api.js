@@ -1,4 +1,4 @@
-// The WebAssembly API over gizvm/wasm: a module from bytes, its imports and exports, a call into it and back out to
+// The WebAssembly API over vokvm/wasm: a module from bytes, its imports and exports, a call into it and back out to
 // JavaScript, its memory seen through Memory.buffer and grown, a table of its functions, a mutable global, traps as
 // RuntimeError, bad bytes as CompileError, a missing import as LinkError, and the promise forms.
 const bytes = new Uint8Array([

@@ -45,15 +45,15 @@ agent catches what its loop shows it, in the turn that shows it.
 
 The confirmation study (`20261009-093339`/`093342`):
 
-| Item | TypeScript | Gizlang |
+| Item | TypeScript | Vok |
 | --- | --- | --- |
 | Input tokens for a depot change, Sol | approximately 171k | 257k |
 | Program size | 5.3k tokens | 5.6k tokens (+7%) |
 | Language reference | — | 8.0k tokens |
 | `./check` runs in the four harder requests | 1.1-1.4 | 1.6-2.7 |
 
-At approximately 20k tokens for each turn, that is approximately three more turns for each Gizlang
-change, mostly in the four harder requests. The cost of Gizlang is turns.
+At approximately 20k tokens for each turn, that is approximately three more turns for each Vok
+change, mostly in the four harder requests. The cost of Vok is turns.
 
 ## Hypotheses and interventions
 
@@ -66,14 +66,14 @@ what any language gets from better tools.
 | H1 | Round trips are the largest cost. | 1 | A protocol of one read and one write. The request comes with all that it needs (the program, or its relevant part). One tool call applies a set of declaration edits, checks them, runs the tests, and returns a compact result. Prediction: turns fall toward 2-3, and input tokens by 40% or more, in both languages. What stays after it is the cost of the language itself. | Not shown by its bar (-28%). Adopted by the judging rule. |
 | H2 | Distance from the prior of the model costs repairs. | 3 | Each rule that a model does not know already (from TypeScript) is read in the reference, or learned from a failed check. Classify every failed `./check` by the rule that it hit (`tool_failures`). Then remove the top causes: accept the TypeScript form when its meaning is the same, or fix it in the same call when the fix is unique. Prediction: failed checks for each change fall to the level of TypeScript, and so do turns. | Top causes removed. The rerun did not show the primaries. |
 | H3 | Token density | 2 | A shorter program costs less on every turn (measured: 11% fewer tokens, 15% fewer input tokens). Each verbose form (`match` over `Option` where TypeScript writes `??`) is paid on every turn of every change. | Shown for the reference digest (-23%). |
-| H4 | Writes addressed by name | 3 | Edits addressed by declaration name (the graph transactions of Gizlang) cannot miss their target as text patches can. They fail whole, not half applied. | Not tested yet. |
+| H4 | Writes addressed by name | 3 | Edits addressed by declaration name (the graph transactions of Vok) cannot miss their target as text patches can. They fail whole, not half applied. | Not tested yet. |
 | H5 | Behavior in the check | Mistakes | The regressions so far were requests misread into a change of a fact that no checker sees. Facts written as examples beside the code, and run by the checker, put behavior in the same call that checks types, with no extra turn. Examples are cheaper to read than prose. | Fixed 2026-10-11 (`--facts`). |
 | H6 | One context read | 1, 2 | A tool that, from the words of the request, returns the declarations that mention them, with their callers and callees, replaces several search-and-read turns with one. | Not supported (2026-10-10): agents called it two times for each change and still searched. Input rose 3%. |
 | H7 | Diagnostics that are fixes | 3 | An error that shows the corrected line takes one write, instead of a read of the reference and a write. | Not tested yet. |
 
 ## Experiments, in order
 
-1. **Decomposition** (running). Sol, Gizlang, depot, five runs with `tool_failures` and `commands`
+1. **Decomposition** (running). Sol, Vok, depot, five runs with `tool_failures` and `commands`
    recorded. It finds where the turns go: reads of files, reads of the reference, failed checks (and
    which rules), tests.
 2. **H1, the one-shot protocol.** Fixed before the run (2026-10-09).
@@ -82,16 +82,16 @@ what any language gets from better tools.
    - The one-shot arm (`--oneshot`) puts the program in `AGENT.md`, and adds `./apply`: it replaces
      whole declarations by name, then checks and tests, in one call.
    - Primary: in each language, the median input tokens for each change of the one-shot arm are at least 30% less than those of the control.
-   - Secondary: commands for each change, regressions, acceptance failures, and the ratio Gizlang/TypeScript in each arm.
+   - Secondary: commands for each change, regressions, acceptance failures, and the ratio Vok/TypeScript in each arm.
 3. **H2**, from the failure classes of experiment 1. Remove the top causes in the compiler. Then do
    the depot study again against the confirmation baseline.
-4. **H3, reference size** (2026-10-10). The full reference against a digest of 0.8k tokens, Gizlang
+4. **H3, reference size** (2026-10-10). The full reference against a digest of 0.8k tokens, Vok
    only, both arms at the same time (`--reference`, fixed in [README.md](README.md)). Shown (2026-10-10):
    -23% input tokens, no regressions. The digest is now `docs/reference/typescript.md`.
 5. **H5 and H6**, if experiment 1 shows reads or misreads as a large share.
    - H6 is not supported (2026-10-10).
    - H5 was fixed on 2026-10-11 ([README.md](README.md), `--facts`). The regressions of the depot
-     rerun were misreads of facts that only comments stated. `giz check` now runs the tests of the program.
+     rerun were misreads of facts that only comments stated. `vok check` now runs the tests of the program.
 
 ### Sizes
 

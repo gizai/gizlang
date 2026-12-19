@@ -6,17 +6,17 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { launchOf } from "./debug";
 
-// The Test Explorer: the tests of a `*.test.giz` file are its symbols whose detail is "test", the kind that the
+// The Test Explorer: the tests of a `*.test.vok` file are its symbols whose detail is "test", the kind that the
 // compiler's outline gives through the language server. No second test rule lives here. A run runs
-// `giz test --json FILE` once for each file: one JSON line with each test's status, time, failure and line.
+// `vok test --json FILE` once for each file: one JSON line with each test's status, time, failure and line.
 
-/** One test of `giz test --json` (tools/cli/test.giz TestResult). */
+/** One test of `vok test --json` (tools/cli/test.vok TestResult). */
 type Result = { name: string; status: string; ms: number; message: string; line: number };
-/** One file of `giz test --json`: its tests, or the error that kept them from running. */
+/** One file of `vok test --json`: its tests, or the error that kept them from running. */
 type FileRun = { tests: Result[]; error: string };
 
-export function registerTests(context: vscode.ExtensionContext, giz: () => string): void {
-  const controller = vscode.tests.createTestController("gizlang", "Gizlang");
+export function registerTests(context: vscode.ExtensionContext, vok: () => string): void {
+  const controller = vscode.tests.createTestController("vok", "Vok");
   context.subscriptions.push(controller);
 
   function fileItem(uri: vscode.Uri): vscode.TestItem {
@@ -50,16 +50,16 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
       if (item.uri) await load(item.uri);
       return;
     }
-    for (const uri of await vscode.workspace.findFiles("**/*.test.giz", "**/node_modules/**")) fileItem(uri);
+    for (const uri of await vscode.workspace.findFiles("**/*.test.vok", "**/node_modules/**")) fileItem(uri);
   };
 
-  const watcher = vscode.workspace.createFileSystemWatcher("**/*.test.giz");
+  const watcher = vscode.workspace.createFileSystemWatcher("**/*.test.vok");
   context.subscriptions.push(
     watcher,
     watcher.onDidCreate((uri) => fileItem(uri)),
     watcher.onDidDelete((uri) => controller.items.delete(uri.toString())),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.uri.fsPath.endsWith(".test.giz")) void load(doc.uri);
+      if (doc.uri.fsPath.endsWith(".test.vok")) void load(doc.uri);
     }),
   );
 
@@ -88,13 +88,13 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
     for (const [uri, tests] of await selected(request)) {
       if (token.isCancellationRequested) break;
       tests.forEach((test) => run.started(test));
-      const result = await runFile(giz(), uri.fsPath, token);
+      const result = await runFile(vok(), uri.fsPath, token);
       if (result.error !== "") run.appendOutput(result.error.replace(/\r?\n/g, "\r\n") + "\r\n");
       for (const test of tests) {
         // A test inside `describe` is named by its labels joined with " > "; the outline names it by its own label.
         const found = result.tests.find((t) => t.name === test.label || t.name.endsWith(` > ${test.label}`));
         if (!found) {
-          run.errored(test, new vscode.TestMessage(result.error || "giz test did not report this test"));
+          run.errored(test, new vscode.TestMessage(result.error || "vok test did not report this test"));
         } else if (found.status === "failed") {
           const message = new vscode.TestMessage(found.message);
           if (found.line > 0) message.location = new vscode.Location(uri, new vscode.Position(found.line - 1, 0));
@@ -109,7 +109,7 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
     run.end();
   }, true);
 
-  // Debug a test: the file under the debugger (`giz debug --dap`), with its breakpoints.
+  // Debug a test: the file under the debugger (`vok debug --dap`), with its breakpoints.
   controller.createRunProfile("Debug", vscode.TestRunProfileKind.Debug, async (request) => {
     for (const uri of (await selected(request)).keys()) {
       await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), launchOf(uri));
@@ -117,9 +117,9 @@ export function registerTests(context: vscode.ExtensionContext, giz: () => strin
   });
 }
 
-function runFile(giz: string, file: string, token: vscode.CancellationToken): Promise<FileRun> {
+function runFile(vok: string, file: string, token: vscode.CancellationToken): Promise<FileRun> {
   return new Promise((resolve) => {
-    const child = spawn(giz, ["test", "--json", path.basename(file)], { cwd: path.dirname(file) });
+    const child = spawn(vok, ["test", "--json", path.basename(file)], { cwd: path.dirname(file) });
     let output = "";
     let errors = "";
     child.stdout.on("data", (data) => (output += data.toString()));
@@ -128,7 +128,7 @@ function runFile(giz: string, file: string, token: vscode.CancellationToken): Pr
     const done = () => {
       cancel.dispose();
       const line = output.split("\n").find((l) => l.startsWith("{"));
-      if (!line) return resolve({ tests: [], error: (errors + output).trim() || "giz test wrote no result" });
+      if (!line) return resolve({ tests: [], error: (errors + output).trim() || "vok test wrote no result" });
       // A line that is no JSON (a program's own output) is the run's error: the throw left the promise open for good.
       let told: FileRun;
       try { told = JSON.parse(line) as FileRun; } catch { return resolve({ tests: [], error: (errors + output).trim() }); }

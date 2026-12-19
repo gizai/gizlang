@@ -1,4 +1,4 @@
-# CPython's C modules through the bridge (vm/pycapi.giz): values cross by copy, objects by handle.
+# CPython's C modules through the bridge (vm/pycapi.vok): values cross by copy, objects by handle.
 import binascii
 print(binascii.hexlify(b"abc"), binascii.crc32(b"hello"), binascii.unhexlify("6869"))
 import _struct

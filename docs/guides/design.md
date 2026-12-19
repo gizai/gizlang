@@ -1,14 +1,14 @@
 ---
-description: Design the screens of any GizApp app with one design system of parts, tokens and themes.
+description: Design the screens of any VokApp app with one design system of parts, tokens and themes.
 ---
-# Design screens with GizApp
+# Design screens with VokApp
 
-GizApp ships one design system. Every app uses it: a site of pages, an admin, an agent workspace, a data
+VokApp ships one design system. Every app uses it: a site of pages, an admin, an agent workspace, a data
 studio. You write what a screen shows. The parts give it a look that works on a phone and on a desktop, in
 light and dark, with a keyboard and a screen reader, and under every accessibility setting of the browser.
 
-- The guide is for developers who build screens with GizApp. It assumes you can serve a page
-  ([GizApp guide](app.md)) and write a `.ghtml` file ([GHTML](../reference/ghtml.md)).
+- The guide is for developers who build screens with VokApp. It assumes you can serve a page
+  ([VokApp guide](app.md)) and write a `.vhtml` file ([VHTML](../reference/vhtml.md)).
 - The quick start builds one screen and changes its brand. Each later section answers one question.
 - Each example ran on the current toolchain. The screenshots are of that run.
 
@@ -21,7 +21,7 @@ light and dark, with a keyboard and a screen reader, and under every accessibili
  parts         app/components/{controls,ui}.css    .ui-card, .ui-table, .ui-button, <Dialog>, <Menu>
    │           cascade layer `components`
    ▼
- screens       your .ghtml files                   which parts, in which order, with what data
+ screens       your .vhtml files                   which parts, in which order, with what data
                scoped <style>: only the screen's own layout
 ```
 
@@ -30,22 +30,22 @@ Three rules follow from it:
 1. **A screen uses parts.** A card is `class="ui-card"`, not a rule of your own that looks like a card.
 2. **A value is a token.** A color, a size, a radius or a shadow is `var(--…)`. A raw `#5b5bd6` or `13px` is a
    defect.
-3. **A missing part goes into GizApp.** Then every app gets it, with its dark mode, its focus ring and its
+3. **A missing part goes into VokApp.** Then every app gets it, with its dark mode, its focus ring and its
    phone layout.
 
 This repository holds its own code to the same rule (the "One design system" line of
-[the contributor guide](https://github.com/gizai/gizlang/blob/main/AGENTS.md)). GizApp's own sheets (`ui.css`) still
+[the contributor guide](https://github.com/vok-sh/vok/blob/main/AGENTS.md)). VokApp's own sheets (`ui.css`) still
 hold raw pixel sizes in their older parts; a part that is changed takes tokens.
 
 ## Quick start: a screen and a brand
 
-A site of pages is a folder ([GHTML §7](../reference/ghtml.md#7-pages-a-folder-of-files-is-a-site)). This page
+A site of pages is a folder ([VHTML §7](../reference/vhtml.md#7-pages-a-folder-of-files-is-a-site)). This page
 shows a list of projects, two figures and a form. It writes no style of its own except the one rule that puts
 the two cards side by side.
 
-`pages/index.ghtml`:
+`pages/index.vhtml`:
 
-```html title="pages/index.ghtml"
+```html title="pages/index.vhtml"
 <script>
   type Project = { name: string; owner: string; state: string; runs: i64; };
   const projects: Vec<Project> = [Project("Billing", "Mina", "live", 1204), Project("Search", "Jon", "building", 87)];
@@ -105,13 +105,13 @@ the two cards side by side.
 }
 ```
 
-`main.giz` puts the brand over the default theme and serves the site:
+`main.vok` puts the brand over the default theme and serves the site:
 
-```typescript gizlang title="main.giz"
-import * as Web from "@giz/app";
-import * as Pages from "@giz/app/pages";
-import * as Sql from "gizlang/sql";
-import * as Tokens from "@giz/app/tokens";
+```typescript vok title="main.vok"
+import * as Web from "@vok/app";
+import * as Pages from "@vok/app/pages";
+import * as Sql from "vok/sql";
+import * as Tokens from "@vok/app/tokens";
 import {text as brand} from "./brand.json";
 import {site} from "./pages/.routes";
 
@@ -133,7 +133,7 @@ same screen in the default theme.
 
 ## Parts
 
-A part is a class on a native element, or a `.ghtml` component when it needs more than one element. A part has
+A part is a class on a native element, or a `.vhtml` component when it needs more than one element. A part has
 no state and needs no script; the browser gives the behavior (`<details>`, `<dialog>`, `popover`, radio
 inputs).
 
@@ -162,7 +162,7 @@ inputs).
 | `ui-tag` | `<span class="ui-tag">` | A plain label beside a name. A state with a meaning is a badge. |
 | meter | `<progress max="100" value={n} aria-label="Used">` | How much of a whole is done or used. A page sets only its width. |
 | `ui-output` | head with `data-s="ok"` or `"failed"`, `h3` and `pre` panes | The output of a run. An empty `pre` shows its `data-empty` text. |
-| Region | the `Region` component, a `Load` value | Loading, empty, failed and ready, with the same markup everywhere ([data states](https://github.com/gizai/gizlang/blob/main/app/components/README.md#data-states)). |
+| Region | the `Region` component, a `Load` value | Loading, empty, failed and ready, with the same markup everywhere ([data states](https://github.com/vok-sh/vok/blob/main/app/components/README.md#data-states)). |
 
 ### Forms and actions
 
@@ -179,7 +179,7 @@ inputs).
 | `[data-err]` | `<small data-err>` | The kernel writes a refusal there. It takes its own row, in the danger color, and is gone while empty. |
 
 The components with more than one element are `Field`, `DateField`, `Check`, `Chip`, `Combobox`, `Dialog`, `Menu`
-and `Chart`. Their props and markup are in [the components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md#form-and-interaction-controls).
+and `Chart`. Their props and markup are in [the components reference](https://github.com/vok-sh/vok/blob/main/app/components/README.md#form-and-interaction-controls).
 Documentation and site parts (`Callout`, `Tabs`, `SiteHeader`, `DocsLayout`, …) are there too, and so are the
 agent parts (`ChatWorkspace`, `ChatMessage`, the composer).
 
@@ -236,9 +236,9 @@ the code colors) below 4.5:1 is an error that names the pair and the ratio. A co
 
 `Web.uiTheme()` is the default base and its dark overlay. Add your themes after it:
 
-```typescript gizlang title="theme.giz"
-import * as Web from "@giz/app";
-import * as Tokens from "@giz/app/tokens";
+```typescript vok title="theme.vok"
+import * as Web from "@vok/app";
+import * as Tokens from "@vok/app/tokens";
 
 /** The default theme with a brand over it: BRAND for light pages, BRAND_DARK over the default dark values. */
 export function theme(brand: string, brandDark: string): string throws string {
@@ -251,11 +251,11 @@ An app shell of its own takes the same sheet: `App.shell(lang, handlers, theme +
 
 **With Tailwind.** Write the tokens as Tailwind's `@theme` (`Tokens.css(…, true)`) and give them to
 `Tailwind.stylesheet`; its sheet goes to `app.theme(css)`. A utility then reads the same tokens:
-`class="text-muted rounded-lg"`. See [GHTML §6](../reference/ghtml.md#6-style).
+`class="text-muted rounded-lg"`. See [VHTML §6](../reference/vhtml.md#6-style).
 
 ## The cascade
 
-GizApp's parts are in the cascade layer `components`, after `base`:
+VokApp's parts are in the cascade layer `components`, after `base`:
 
 ```css
 @layer base, components;
@@ -265,7 +265,7 @@ GizApp's parts are in the cascade layer `components`, after `base`:
 | Where a rule is | Wins over | Use it for |
 | --- | --- | --- |
 | `@layer base` | nothing | The app's element defaults: `a`, `svg`, `button`. |
-| `@layer components` | `base` | GizApp's parts. |
+| `@layer components` | `base` | VokApp's parts. |
 | Tailwind utilities | `components` | One-off changes on one element. |
 | A rule outside a layer, a scoped `<style>` | all layers, whatever their specificity | The screen's own layout. |
 
@@ -274,7 +274,7 @@ in a page beats the part.
 
 ## A screen's own style
 
-A `.ghtml` file's `<style>` is scoped. The compiler gives each element of the file a class `g-HASH` and adds it to
+A `.vhtml` file's `<style>` is scoped. The compiler gives each element of the file a class `g-HASH` and adds it to
 each selector. A part that a component writes is not an element of your file, so a scoped rule does not reach it.
 Name it with `:global(…)`:
 
@@ -282,7 +282,7 @@ Name it with `:global(…)`:
 .bar > :global(.ui-menu) { margin-inline-start: auto; }
 ```
 
-A scoped rule that reaches no element is an error, so `giz check` shows a renamed class ([GHTML](../reference/ghtml.md#6-style)).
+A scoped rule that reaches no element is an error, so `vok check` shows a renamed class ([VHTML](../reference/vhtml.md#6-style)).
 
 Keep in the screen's style only its own layout: a grid of its regions, an order, a gap. Leave colors, type,
 edges and states to the parts and tokens.
@@ -313,19 +313,19 @@ Every part already answers these settings. A screen made of parts gets them with
 | Keyboard | A visible `:focus-visible` ring in `--color-accent` (`--ring-width`, `--ring-offset`); menus and dialogs move with the arrow keys and close on Escape. |
 | Primitives & overlays | Built-in controls include `Field` (auto-wired `type` or custom slot), `Switch`, `Skeleton`, `Spinner`, `EmptyState`, `Toast`, `ConfirmDialog`, `Breadcrumb`, and `Avatar`. Theme overlays layer cleanly with `uiStyleOverlay` / `uiTokensOverlay` and semantic tokens (`--color-surface-raised`, `--color-accent-hover`, `--z-toast`, `--duration-fast`). |
 
-## Add a part to GizApp
+## Add a part to VokApp
 
-When no part fits, add one to GizApp, not to your app.
+When no part fits, add one to VokApp, not to your app.
 
-1. Search `app/components/ui.css` and `app/components/*.ghtml` for a part that is close. Extend it before you add
+1. Search `app/components/ui.css` and `app/components/*.vhtml` for a part that is close. Extend it before you add
    one.
 2. Write the rules in `ui.css`, after one comment line that says what the part is and its markup. Use only
    tokens. Use logical properties.
-3. If the part needs more than one element, write a component in `app/components/NAME.ghtml` that takes its words
+3. If the part needs more than one element, write a component in `app/components/NAME.vhtml` that takes its words
    from the caller.
 4. Check it in dark mode, at 390 px, with the keyboard, and under `forced-colors`.
-5. Test its markup in `tests/app/ui.test.giz` or `tests/app/controls.test.giz`, and add its row to this guide or to
-   [the components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md).
+5. Test its markup in `tests/app/ui.test.vok` or `tests/app/controls.test.vok`, and add its row to this guide or to
+   [the components reference](https://github.com/vok-sh/vok/blob/main/app/components/README.md).
 6. Remove the copies that apps kept of it, in the same change.
 
 ## Review a screen
@@ -339,8 +339,8 @@ When no part fits, add one to GizApp, not to your app.
 
 ## Where to go next
 
-- [GizApp guide](app.md): routes, actions, forms and live updates.
-- [GHTML](../reference/ghtml.md): the markup language, scoped style and Tailwind.
-- [Components reference](https://github.com/gizai/gizlang/blob/main/app/components/README.md): props and markup of each component, data states and Web
+- [VokApp guide](app.md): routes, actions, forms and live updates.
+- [VHTML](../reference/vhtml.md): the markup language, scoped style and Tailwind.
+- [Components reference](https://github.com/vok-sh/vok/blob/main/app/components/README.md): props and markup of each component, data states and Web
   Components.
 - [Web architecture](../internals/app.md): how the shell, the kernel and the parts fit together.

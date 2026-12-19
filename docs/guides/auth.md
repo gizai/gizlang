@@ -1,9 +1,9 @@
 ---
-description: Accounts, sessions, teams and sign-in in a GizApp app, with the library's identity module.
+description: Accounts, sessions, teams and sign-in in a VokApp app, with the library's identity module.
 ---
-# Accounts and sign-in with GizApp
+# Accounts and sign-in with VokApp
 
-GizApp's identity module, `Auth`, gives an app its people: accounts, sessions, mailbox
+VokApp's identity module, `Auth`, gives an app its people: accounts, sessions, mailbox
 proofs, teams with roles, API tokens, devices, passkeys and sign-in with an external
 provider. The library keeps the rules and the rows. Your app writes the routes and the
 pages, and it passes the words and the actions to the components.
@@ -40,12 +40,12 @@ app({ tables: [Todo], admin: "/admin", owner }).listen(8080);
   default-deny policies on every table, so public pages will silently render empty lists until you either mark public
   catalog tables with `@Model.PublicRead` (or `publicRead: true` in TypeScript `schema()`) or grant `Security.Role.viewer()`
   via `Policy.grant(principal, { space: app.space, type: "table", key: "table_name" }, ...)` executed with `db.write`.
-- Protect route folders in `_middleware.giz` with `Pages.requireSignIn(props)` and `Pages.hasRole(props, target, role)`:
+- Protect route folders in `_middleware.vok` with `Pages.requireSignIn(props)` and `Pages.hasRole(props, target, role)`:
 
-```giz
-import * as Http from "gizlang/http";
-import * as Pages from "@giz/app/pages";
-import * as Security from "gizlang/security";
+```vok
+import * as Http from "vok/http";
+import * as Pages from "@vok/app/pages";
+import * as Security from "vok/security";
 
 export function before(props: Pages.Props): Option<Http.Response> {
     const redirect = Pages.requireSignIn(props);
@@ -173,7 +173,7 @@ owner.
 - `Auth.Teams.holds(db, person, team, needed)` answers the one policy a route checks: whether the person
   holds at least that role in the team. `Auth.Gate.allows(member, needed)` answers the same for a member row
   that the route has already (from `Auth.Teams.membership`).
-- A stored role is read in one way, `Security.heldRole(text)` of `gizlang/security`: a text that is no role
+- A stored role is read in one way, `Security.heldRole(text)` of `vok/security`: a text that is no role
   holds nothing.
 
 ## API tokens
@@ -205,7 +205,7 @@ owner.
 
 ## Sign-in with a provider
 
-gizapp's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
+vokapp's `OAuth` runs the authorization code flow with PKCE (S256), a one-use state and an
 OpenID nonce.
 
 - `OAuth.start(secret, provider, callback, next)` returns the URL to send the browser to
@@ -250,7 +250,7 @@ The sign-in page then links to `PREFIX/sso`, which asks for the work email and s
 the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEAM/sso`.
 
 - **Domains.** `Teams.claimDomain` gives a token. The team proves the domain with a TXT record
-  `gizstack-verify=TOKEN` at `_gizstack.DOMAIN`, and `Teams.verifyDomain` checks it. A domain belongs to one
+  `vok-cloud-verify=TOKEN` at `_vokcloud.DOMAIN`, and `Teams.verifyDomain` checks it. A domain belongs to one
   team. A claim that is not verified never blocks the domain's owner, who takes it over. `Auth.Site.texts`
   answers for DNS in a test; otherwise `sys.texts` reads it.
 - **The issuer.** `Teams.setSso` saves the issuer, its endpoints and the client. A public client (PKCE alone) is the
@@ -264,7 +264,7 @@ the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEA
 
 ## Two-factor sign-in
 
-`app/auth/totp.giz` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
+`app/auth/totp.vok` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
 that common authenticator apps make.
 
 - `start(db, person, now)` makes a new secret, in base32, for the app to show. It is off
@@ -281,9 +281,9 @@ The routes and the second page are the app's. `Auth.signIn` checks the password 
 
 ## OpenID Connect issuer
 
-`app/auth/oidc.giz` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
+`app/auth/oidc.vok` is the issuer of this app for OpenID Connect: the code flow with PKCE (S256),
 an ID token (ES256), an access token and a refresh token that rotates on each use. The config
-is the JSON file that `GIZSTACK_OIDC` names; `OidcConfig` is its shape. The app reads it once with
+is the JSON file that `VOKCLOUD_OIDC` names; `OidcConfig` is its shape. The app reads it once with
 `Oidc.load(path)`, which also reads the key file the config names (the greatest `kid` signs,
 and every key is published).
 
@@ -310,7 +310,7 @@ clears `refreshToken`. A person signed out after the import gets nothing.
 
 ## Sub-namespaces
 
-`OAuth` is exported from gizapp itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
+`OAuth` is exported from vokapp itself. `Auth.Teams`, `Auth.Gate`, `Auth.Passkey`, `Auth.Totp`,
 `Auth.Oidc` and `Auth.Password` are the files of `app/auth/`. An app that stores its own account
 rows in its own transaction hashes a new password with `Auth.Password.credential(password)`
 and checks one with `Auth.Password.matches`, so every new hash is Argon2id.
@@ -330,7 +330,7 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | `Passkeys` | The passkeys, and a form that adds one on this device | `addAction`, `removeAction` |
 | `Devices` | The open devices, with a revoke for each other device and a sign-out of all | `revokeAction`, `signOutAction` |
 
-The components take their styles from GizApp's parts and tokens, so they match the rest of the app's pages.
+The components take their styles from VokApp's parts and tokens, so they match the rest of the app's pages.
 
 ## Limits
 
@@ -339,5 +339,5 @@ The components take their styles from GizApp's parts and tokens, so they match t
 
 ## Next steps
 
-- [GizApp guide](app.md): pages, actions and live data.
+- [VokApp guide](app.md): pages, actions and live data.
 - [Models and policies](model.md): who can read and change a record.

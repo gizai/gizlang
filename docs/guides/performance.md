@@ -1,10 +1,10 @@
 ---
-description: "Measure where a Gizlang program spends its time, CPU, memory, I/O and GPU, and why: giz profile sessions, critical paths, causes, comparisons, phases and spans."
+description: "Measure where a Vok program spends its time, CPU, memory, I/O and GPU, and why: vok profile sessions, critical paths, causes, comparisons, phases and spans."
 ---
 # Measure and improve performance
 
 This guide shows how to find where a program's time and memory go, why, and how to make it faster and smaller. One
-tool answers these questions for every Gizlang program, the compiler included: `giz profile`. It needs no perf, no
+tool answers these questions for every Vok program, the compiler included: `vok profile`. It needs no perf, no
 privileges, no install and no special build. Its answers are JSON, for a program or an agent to loop on. Published
 numbers and how to reproduce them are in [Benchmarks](../operations/benchmarks.md).
 
@@ -23,7 +23,7 @@ When two attempts at the same failure do not find its cause, stop guessing. Get 
 phase, a narrower `--focus`, a query of the records.
 
 Generated frame names are resolved from the executable's program table and 64 KiB name windows. Symbolication does
-not read the complete executable into memory. Keep a workload's memory scope inside `giz profile run` when the profile
+not read the complete executable into memory. Keep a workload's memory scope inside `vok profile run` when the profile
 reader itself needs a different limit; the recorded workload still runs under its own limit.
 Comparisons require at least one eligible warm run on each side. A side with only excluded cold runs is an error,
 never a zero-cost measurement.
@@ -31,25 +31,25 @@ never a zero-cost measurement.
 ## Record a session
 
 ```sh
-giz profile capabilities                         # what this host records, how exactly, and what is missing
-giz profile run -- giz check main.giz            # record a command in the foreground
-giz profile run --repeat 5 -- ./bench            # five runs; compare sets cold ones apart by their evidence
-giz profile run --repeat 5 --alternate "./old" -- ./new  # old and new runs in turn, then their comparison
-giz profile run --until listening -- ./server    # a server's start, up to its ready line
-giz profile start -- ./server --port 8080        # record a server that outlives this command
-giz profile start --paused -- ./server           # ... recording only from `attach` on
-giz profile attach latest                        # (and `pause`)
-giz profile stop latest                          # end the recording, then the program (--keep: not the program)
-giz profile status latest                        # recording state and every process
-giz profile list                                 # recorded sessions
-giz profile gc --days 7                          # collect old sessions
+vok profile capabilities                         # what this host records, how exactly, and what is missing
+vok profile run -- vok check main.vok            # record a command in the foreground
+vok profile run --repeat 5 -- ./bench            # five runs; compare sets cold ones apart by their evidence
+vok profile run --repeat 5 --alternate "./old" -- ./new  # old and new runs in turn, then their comparison
+vok profile run --until listening -- ./server    # a server's start, up to its ready line
+vok profile start -- ./server --port 8080        # record a server that outlives this command
+vok profile start --paused -- ./server           # ... recording only from `attach` on
+vok profile attach latest                        # (and `pause`)
+vok profile stop latest                          # end the recording, then the program (--keep: not the program)
+vok profile status latest                        # recording state and every process
+vok profile list                                 # recorded sessions
+vok profile gc --days 7                          # collect old sessions
 ```
 
-A session is a private folder (mode 0700) under `$GIZLANG_PROFILE_DIR/ID`, by default `$GIZLANG_CACHE/profile/ID`:
+A session is a private folder (mode 0700) under `$VOK_PROFILE_DIR/ID`, by default `$VOK_CACHE/profile/ID`:
 `session.json`, a folder for each run, the program's output in `output.log`, and a file for each process (mode 0600:
 stacks and arguments may be private). `latest` names the newest, and a view with no session reads it. A session's runs record every process the program
-starts (`GIZLANG_PROFILE=DIR/%p`): a test runner, the compiler, workers, servers it starts, also through a program that
-is not Gizlang (`env`, a shell). Each recording adds its start time and instance to the PID filename, preserving
+starts (`VOK_PROFILE=DIR/%p`): a test runner, the compiler, workers, servers it starts, also through a program that
+is not Vok (`env`, a shell). Each recording adds its start time and instance to the PID filename, preserving
 successive program images across `exec`. CPU totals cover each image separately; causal paths retain the predecessor.
 `--limit-bytes N` stops a process's recording at N bytes (1 GiB by default), and says
 so. Each new session first removes the sessions that ended 7 days ago and ends the recording of older running ones;
@@ -57,23 +57,23 @@ so. Each new session first removes the sessions that ended 7 days ago and ends t
 (`{"progress":{"session":...,"run":K,"of":N,"exit":...,"wallNs":...}}`). When both standard input and output are
 terminals, a foreground `run` keeps them for the program, so a TUI stays interactive; its errors go to `output.log`
 and the envelope follows its exit. Piped and detached runs log both outputs and print only the envelope. To record
-an interactive program, run `giz profile run -- ./tui-app` directly in the terminal without a pipe or redirect.
+an interactive program, run `vok profile run -- ./tui-app` directly in the terminal without a pipe or redirect.
 
-A host without `giz` records too: start the program there with `GIZLANG_PROFILE=DIR/profile.%p` (and
-`GIZLANG_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
+A host without `vok` records too: start the program there with `VOK_PROFILE=DIR/profile.%p` (and
+`VOK_PROFILE_GPU=kernels` for each kernel's time), copy DIR, and give DIR to any command as the session.
 
 Applications that record WebGPU render pass durations via `webgpu.duration.ns:NAME` counters report each pass by name in
 `resource DIR gpu` (`kernels`). Browsers do not expose a shared GPU clock, so pass durations do not appear on the
 timeline.
 
-A recorded `giz build` or `giz test` runs on this machine, in one of its local build slots. On a build host, record
-there: `GIZLANG_PROFILE=DIR/%p` goes with the command to the host, and `giz profile explain DIR` in the slot's tree
-reads it. A profile holds Gizlang processes; the launcher (`bin/gizlang`, a shell script) is not one. When a command is
-slow and its processes are not, time the launcher's steps: `PS4='+ $EPOCHREALTIME ' bash -x bin/gizlang COMMAND 2> trace`,
+A recorded `vok build` or `vok test` runs on this machine, in one of its local build slots. On a build host, record
+there: `VOK_PROFILE=DIR/%p` goes with the command to the host, and `vok profile explain DIR` in the slot's tree
+reads it. A profile holds Vok processes; the launcher (`bin/vok`, a shell script) is not one. When a command is
+slow and its processes are not, time the launcher's steps: `PS4='+ $EPOCHREALTIME ' bash -x bin/vok COMMAND 2> trace`,
 then read the gaps between the lines.
 
-A setting that changes how the program runs goes on its command, not on `giz`: `giz profile run -- env
-GIZLANG_WORKERS=4 ./server`. Every Gizlang program reads it, so on `giz` it would fork `giz` itself.
+A setting that changes how the program runs goes on its command, not on `vok`: `vok profile run -- env
+VOK_WORKERS=4 ./server`. Every Vok program reads it, so on `vok` it would fork `vok` itself.
 
 | Session command | Result |
 | --- | --- |
@@ -88,7 +88,7 @@ What a run records:
   since the previous one, so the tables add up to the CPU time of the run. Each sample carries its thread's task and
   span, its page faults and context switches, and its cycles, instructions, cache misses and branch misses when the
   kernel allows them (`perf_event_paranoid` 2 or less). A parked thread costs nothing. A thread that runs the VM
-  (gizvm: JavaScript, Python) has its guest frames too: each function shows as `vm NAME (FILE)` in the stack, where
+  (vokvm: JavaScript, Python) has its guest frames too: each function shows as `vm NAME (FILE)` in the stack, where
   the interpreter runs it, or outermost when compiled guest code cut the native stack. `flame --focus "vm "` and
   `top --sort inclusive --focus "vm "` rank them.
 - **Tasks.** The scheduler records each task's spawn (with its site), each run on a thread and why it stopped (it
@@ -101,12 +101,12 @@ What a run records:
 - **Network.** Each TLS handshake with its host and result, `TCP_INFO` at each connect, accept and close (round trip, retransmissions, delivery rate, receive-window
   and send-buffer limits), and when the peer acknowledged the bytes a write sent: a write ends when the kernel has the
   bytes, an acknowledgement when the peer has them, and a response is done when the program says so.
-- **GPU.** Each kernel, graph replay and copy of `@giz/hw/gpu`, timed on the GPU between two events that are read back
+- **GPU.** Each kernel, graph replay and copy of `@vok/hw/gpu`, timed on the GPU between two events that are read back
   without a sync between launches; their CPU submit, their mapping onto the CPU's clock with its
   error, the device memory, each device buffer with the stack that asked for it and when it was dropped, each time the
   CPU waited for the GPU, and the work a launch declares (`Gpu.work`: its operations and bytes moved), which gives each
   kernel's TOP/s and GB/s to set beside the device's peaks (kernels that call `Gpu.work` declare theirs). A graph
-  replay is one record; with `GIZLANG_PROFILE_GPU=kernels`, `Gpu.profiling` is on, and a program that records only when it is off
+  replay is one record; with `VOK_PROFILE_GPU=kernels`, `Gpu.profiling` is on, and a program that records only when it is off
   runs its kernels one by one, each timed (slower: for where the time goes, not for how fast). Each kernel's
   code (PTX, LLVM IR) is kept beside the recording with its registers, spilled bytes, workgroup memory and the
   workgroups that fit on a unit at once, and each tune keeps every choice's time (`kernels`). The measuring of a
@@ -118,7 +118,7 @@ What a run records:
   `query S --kind span --where name~gpu` names the call and sums its CPU time.
   Each launch keeps the stack that asked for it: `resource S gpu` gives the GPU's time by that code (`callers`: the
   first function past the GPU runtime and any plugin-configured wrapper frames, then its caller). The files kept beside a recording are written without disk syncs.
-- **Spans.** Code names its requests and steps with `gizlang/profile` (below). An HTTP server makes a span of each
+- **Spans.** Code names its requests and steps with `vok/profile` (below). An HTTP server makes a span of each
   request and joins the caller's span from its `traceparent`; an HTTP client sends its running span. Database engines
   and compute workloads can emit spans around statements, queries, or execution steps.
 - **Phases.** A worker marks each stage a job reports as a phase, and `idle` at its end. `phases S`
@@ -136,7 +136,7 @@ What a run records:
   and a malloc block per 512 KiB given on average with its stack and its free, so the sums are unbiased.
 - **Quality.** At exit each process records its CPU time, the recorder's own (image preservation, its sampler thread, its signal handler and
   its events), what was lost or cut, its exit status, and the cores `Task.cores()` gave it beside those its affinity and
-  quota allow and the machine has. Each file a process runs code from is kept once in `GIZLANG_PROFILE_FILES` (relative
+  quota allow and the machine has. Each file a process runs code from is kept once in `VOK_PROFILE_FILES` (relative
   to the profile's folder; `files` by default, a session's `files` for all its runs), so a program deleted or rebuilt
   after the run is still named. Images are preserved before events start, so a slow initial copy cannot fill the event
   rings while holding the recorder's writer lock. This preparation adds startup time and counts as recorder overhead.
@@ -169,7 +169,7 @@ reports instruction changes by kind over all the code, including kernels without
 `instructions` and `ops` describe the hot loop. Read `code` and `source` to
 check whether both sides of a comparison use SASS, PTX or LLVM IR.
 
-Source snapshots contain the code selected for compilation, including a `GIZLANG_GPU_SOURCES` override.
+Source snapshots contain the code selected for compilation, including a `VOK_GPU_SOURCES` override.
 The SASS cache names its PTX content hash in a header; a changed PTX or a cache without that header is rebuilt
 before analysis.
 
@@ -177,10 +177,10 @@ Every command prints one JSON envelope (`--text` renders the same answer for a p
 regression, 4 data, 5 not found, 6 unsupported, 7 the program failed):
 
 ```json
-{"schema":"gizlang.profile/2","command":"explain","ok":true,"session":"20261107-153012-ab12",
+{"schema":"vok.profile/2","command":"explain","ok":true,"session":"20261107-153012-ab12",
  "quality":{"complete":true,"processes":3,"ended":3,"coverage":97,"samples":2210,"events":18321,"lost":0,
             "overheadPpm":14000,"warnings":[]},
- "data":[...],"page":{"cursor":"100","more":true},"next":["giz profile critical-path 20261107-153012-ab12"]}
+ "data":[...],"page":{"cursor":"100","more":true},"next":["vok profile critical-path 20261107-153012-ab12"]}
 ```
 
 `quality` says what the data is worth: `complete` is false when a process has no end record (killed, or still
@@ -191,7 +191,7 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | Command | Answers |
 | --- | --- |
 | `explain S [--target T]` | Rows of `{run, cause}`, largest cost first. Each cause has what removing it saves at most (`costNs`, `lowNs`..`highNs`), how sure that is (measured, sampled, estimated), its evidence (record ids), a falsifiable hypothesis, the experiment that tests it, and the commands that look closer. A task that ended with a fault comes first (`kind: fault`): its claim names the task and the fault, its hypothesis is the fault's report. |
-| `critical-path S [--target T]` | The chain of work that set the target's end: each stretch's kind (cpu, queue: runnable but its thread ran other work, io, pool: waiting for a pool thread, dispatch, signal, sleep, gpu, blocked, spawn, unknown; inside a child: the path of its own recording when it is Gizlang, else child-cpu, child-queue and child-wait, measured from its scheduler counters at each 10 ms look, and child where no look covers it), its time, task, what it was and its records; the time of each kind; and over many targets (the runs of a repeated session, each its own target, or the spans of a route) their p50, p90, p95 and p99 and each kind's p50, p95 and p99 (`spread`). |
+| `critical-path S [--target T]` | The chain of work that set the target's end: each stretch's kind (cpu, queue: runnable but its thread ran other work, io, pool: waiting for a pool thread, dispatch, signal, sleep, gpu, blocked, spawn, unknown; inside a child: the path of its own recording when it is Vok, else child-cpu, child-queue and child-wait, measured from its scheduler counters at each 10 ms look, and child where no look covers it), its time, task, what it was and its records; the time of each kind; and over many targets (the runs of a repeated session, each its own target, or the spans of a route) their p50, p90, p95 and p99 and each kind's p50, p95 and p99 (`spread`). |
 | `query S [--kind K] [--where F=V] [--from MS] [--to MS] [--sort S]` | The records: runs, wakes, spawns, io, spans, kernels, waits, tcp, acks and the rest, filtered (`=`, `!=`, `>`, `<`, `>=`, `<=`, `~` holds) and paged; `--where id=eN` reads one record that `explain` cites. `--jsonl` gives a row a line. |
 | `top S [--measure cpu\|wall\|memory\|heap\|leak\|device] [--focus NAME] [--phase P] [--lines]` | The functions by their own and inclusive share, each with its sampling noise, IPC and cache misses, and with `--lines` its hottest source lines (from the program's debug information). With `--focus F` it also lists who called F and what F called, each with its share (`--depth N`: every function within N calls under F, once a stack). `--per OPS` adds the cost of one operation: OPS is a count, `span:TEXT` or `mark:TEXT` (for example, `--per span:SELECT` gives the CPU of one query span). `leak` ranks the code whose malloc blocks a process never freed before it ended. |
 | `flame S` | Folded stacks with their weight; `--text` prints a stack table. |
@@ -243,8 +243,8 @@ Combining `--kernels` with those filters is a usage error. `--kernel` and `--aga
 A span names a request or a step of the program, and ties to it the tasks it spawns, their I/O and CPU, and the
 processes it starts. When the program is not profiled, each call costs one test.
 
-```gizlang
-import {begin, counter} from "gizlang/profile";
+```vok
+import {begin, counter} from "vok/profile";
 
 type Request = { body: string; };
 type Response = { status: i64; body: string; };
@@ -261,16 +261,16 @@ export function handle(request: Request, waiting: i64): Response {
 ```
 
 `join(name, parent)` starts a span under a span of another process (the 16 hex digits of a traceparent), and
-`traceSpan()` gives the running span to send. `giz profile critical-path S --target span:checkout` then gives each
+`traceSpan()` gives the running span to send. `vok profile critical-path S --target span:checkout` then gives each
 request's critical path and their latency distribution.
 
 ## Phases
 
-A program names the parts of its run with `gizlang/profile`. A phase lasts until the next one or the end. When the
+A program names the parts of its run with `vok/profile`. A phase lasts until the next one or the end. When the
 program is not profiled, `phase` costs one test.
 
-```gizlang
-import {phase} from "gizlang/profile";
+```vok
+import {phase} from "vok/profile";
 
 export function main(): i64 {
     phase("parse");
@@ -282,9 +282,9 @@ export function main(): i64 {
 }
 ```
 
-`giz profile phases S` then gives each phase its time and memory, and `--phase report` restricts `top` and
+`vok profile phases S` then gives each phase its time and memory, and `--phase report` restricts `top` and
 every view to it. A wait, a child or an event that crosses a phase's start or end counts in it by the part inside it.
-A phase name that no process marked is an error, with the names that were marked. The GizBrowser command line marks
+A phase name that no process marked is an error, with the names that were marked. The VokBrowser command line marks
 `load`, `render` (which waits for the pictures) and `draw`.
 
 ## Memory
@@ -297,25 +297,25 @@ Three questions, three answers:
 
   | Owner | What it is |
   | --- | --- |
-  | `gizlang pages` | The runtime's pages of small blocks: values, buffers and heap objects ([Memory](../internals/memory.md)). |
-  | `gizlang large blocks` | Blocks past 64 KiB: large buffers, and freed ones kept for reuse. |
+  | `vok pages` | The runtime's pages of small blocks: values, buffers and heap objects ([Memory](../internals/memory.md)). |
+  | `vok large blocks` | Blocks past 64 KiB: large buffers, and freed ones kept for reuse. |
   | `task stacks` | The stacks of tasks. |
   | `vm heap`, `vm large range`, `vm code`, ... | The JavaScript and Python VM's heap, its large objects and its compiled code. |
   | `malloc` | Memory that no one named: the C library's blocks, the VM's compiled functions and other C code. |
   | `file NAME` | The pages of a file it maps, such as the program itself. |
 
-  `Memory.census(top)` (`gizlang/memory`) splits the runtime's part further: its heap objects by type and its blocks by
+  `Memory.census(top)` (`vok/memory`) splits the runtime's part further: its heap objects by type and its blocks by
   size class. A fault at the memory limit prints it.
 - **Who made it grow?** `top S --measure memory` ranks the functions by the memory they touched first.
 - **Who holds the `malloc` part?** `top S --measure heap` ranks the code that asked for the blocks held at the most.
 
-To find a program's real working set, lower its limit until it fails: `GIZLANG_MEMORY_LIMIT=150000000 PROGRAM`. Under a
+To find a program's real working set, lower its limit until it fails: `VOK_MEMORY_LIMIT=150000000 PROGRAM`. Under a
 limit, the allocator gives back what it keeps before it refuses. A run that passes at a limit far below its usual peak
 held memory that it did not need.
 
 ## Instrumentation API
 
-`gizlang/profile` exposes the whole instrumentation surface:
+`vok/profile` exposes the whole instrumentation surface:
 
 | API | Purpose |
 | --- | --- |
@@ -335,12 +335,12 @@ held memory that it did not need.
 Pick the cheapest measure that answers the question. Make one change at a time, and revert a change that does not move
 the measure.
 
-- **A session a side.** `giz profile run --repeat 5` records each side; `compare BASE NEW` gives the change with its
+- **A session a side.** `vok profile run --repeat 5` records each side; `compare BASE NEW` gives the change with its
   interval and effect size, the cold first run apart (`compare BASE NEW --measure gpu` breaks down GPU busy time,
-  recorded graph coverage, launch gaps, kernels, graphs and spans; plugins may register additional `--measure` modes). `giz profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
+  recorded graph coverage, launch gaps, kernels, graphs and spans; plugins may register additional `--measure` modes). `vok profile run --repeat 5 --baseline BASE --fail-if 5 -- PROGRAM`
   records the new side and judges it in one call (exit 3 when it regressed).
 - **Instructions** (`valgrind --tool=callgrind`) are stable on a shared machine. Measure the margin: run two lengths and
-  subtract, so that start-up is not spread over the work. For HTTP: `bin/gizlang bench/app/http/run.giz instructions PORT
+  subtract, so that start-up is not spread over the work. For HTTP: `bin/vok bench/app/http/run.vok instructions PORT
   COMMAND...`.
 - **CPU time** per unit of work comes from `/proc/PID/stat` of one pinned worker, or from a profile.
 - **Wall-clock rates** confirm the other two. Alternate both sides in the same period on pinned, separate CPUs, take the
@@ -349,7 +349,7 @@ the measure.
 
 ### A release build for an A/B
 
-Compare release builds, not debug builds. `giz build --release` builds one program at -O2 in minutes and reuses the
+Compare release builds, not debug builds. `vok build --release` builds one program at -O2 in minutes and reuses the
 cached units. Build the base and the change in the same checkout, each with its own `-o`.
 
 A program that makes code at run time (database kernels, functions built from text) also needs that code in the build.
@@ -357,7 +357,7 @@ A program that makes code at run time (database kernels, functions built from te
 source the program met. The command waits for a server itself:
 
 ```sh
-giz build --release --warmup "curl -s --retry 20 --retry-connrefused localhost:47610/warm" server.giz \
+vok build --release --warmup "curl -s --retry 20 --retry-connrefused localhost:47610/warm" server.vok \
     -o build/server-ab -- --port 47610
 ```
 
@@ -378,7 +378,7 @@ Most past gains came from a few habits. The mechanisms are documented in
   generic JSON tree.
 - **Share what threads compute.** When the timeline shows the same function on many threads at once, compute it once.
 - **Overlap waits with work.** When the critical path shows a task waiting on the network while work that does not
-  need the answer is ready, start the work first. GizBrowser loads a page's pictures while its scripts' timers run.
+  need the answer is ready, start the work first. VokBrowser loads a page's pictures while its scripts' timers run.
 - **Keep memory in proportion to use.** A cache of freed memory is bounded by what is in use now, not by the machine:
   malloc kept 64 MiB a size class on a 62 GB host, 100 MB of a page load's peak.
 - **State the cost.** A library function on a hot path documents what it allocates and copies, and the commit of an
@@ -386,23 +386,23 @@ Most past gains came from a few habits. The mechanisms are documented in
 
 ## Profiler plugins
 
-Domain packages can extend `giz profile` without modifying the core profiler engine using `tools/perf/plugin.giz`. A
+Domain packages can extend `vok profile` without modifying the core profiler engine using `tools/perf/plugin.vok`. A
 `Plugin` value declares:
 
 - `launchSkipFrames` and `deviceSkipFrames`: wrapper frame substrings skipped when attributing GPU launches and device
   allocations.
-- `resources` (`ResourcePlugin`): custom views invoked as `giz profile resource SESSION NAME`.
-- `comparators` (`ComparePlugin`): custom diff modes invoked as `giz profile compare BASE NEW --measure NAME`.
-- `analyzers` (`AnalyzerPlugin`): domain-specific causes ranked alongside core causes in `giz profile explain SESSION`.
+- `resources` (`ResourcePlugin`): custom views invoked as `vok profile resource SESSION NAME`.
+- `comparators` (`ComparePlugin`): custom diff modes invoked as `vok profile compare BASE NEW --measure NAME`.
+- `analyzers` (`AnalyzerPlugin`): domain-specific causes ranked alongside core causes in `vok profile explain SESSION`.
 - `sections` (`SectionPlugin`): optional extra JSON fields appended to built-in resource views (such as `gpu`).
 
-A custom profiler entry point imports `runProfile` from `@giz/tools/perf/profile`, optionally includes the built-in
-`gpuPlugin` from `@giz/tools/perf/gpu/plugin`, and passes its plugin list:
+A custom profiler entry point imports `runProfile` from `@vok/tools/perf/profile`, optionally includes the built-in
+`gpuPlugin` from `@vok/tools/perf/gpu/plugin`, and passes its plugin list:
 
-```gizlang
-import {runProfile} from "@giz/tools/perf/profile";
-import {gpuPlugin} from "@giz/tools/perf/gpu/plugin";
-import {Plugin} from "@giz/tools/perf/plugin";
+```vok
+import {runProfile} from "@vok/tools/perf/profile";
+import {gpuPlugin} from "@vok/tools/perf/gpu/plugin";
+import {Plugin} from "@vok/tools/perf/plugin";
 
 export function main(): i64 {
     const plugins: Vec<Plugin> = [gpuPlugin()];
@@ -410,23 +410,23 @@ export function main(): i64 {
 }
 ```
 
-The default public entry point (`tools/perf/profile.giz`) wires `[gpuPlugin()]` so `resource SESSION gpu`,
+The default public entry point (`tools/perf/profile.vok`) wires `[gpuPlugin()]` so `resource SESSION gpu`,
 `resource SESSION gpu --kernels`, `compare --measure gpu`, GPU causes in `explain`, and GPU wrapper frame skipping work
 out of the box, while `runProfile(args, plugins)` remains generic and can run with `[]` (pure CPU/host profiling) or
-additional domain plugins. `giz profile` resolves its runner in order: `GIZLANG_PROFILE_RUNNER`, a paired workspace's
-`tools/perf/main.giz`, the core `tools/perf/profile.giz`, or the shipped profiler in an installed toolchain. `giz
+additional domain plugins. `vok profile` resolves its runner in order: `VOK_PROFILE_RUNNER`, a paired workspace's
+`tools/perf/main.vok`, the core `tools/perf/profile.vok`, or the shipped profiler in an installed toolchain. `vok
 profile capabilities` lists each loaded plugin alongside the host recording capabilities.
 
 ## Limits
 
 - It records on Linux only: each thread is sampled by a timer on its own CPU clock, which other systems lack. On macOS
-  and Windows, `run` and `start` exit 6, and `GIZLANG_PROFILE` writes nothing.
+  and Windows, `run` and `start` exit 6, and `VOK_PROFILE` writes nothing.
 - The profile shows no kernel stacks and no GPU hardware counters: those need perf, eBPF, CUPTI or rocprofiler, which
   it does not use. `capabilities` lists each feature this host records, how exactly, and what it lacks.
-- It cannot attach to a process that it did not start (`attach PID` exits 6). Start the program with `giz profile
-  start` (with `--paused`, to record only from `attach` on), or set `GIZLANG_PROFILE`
+- It cannot attach to a process that it did not start (`attach PID` exits 6). Start the program with `vok profile
+  start` (with `--paused`, to record only from `attach` on), or set `VOK_PROFILE`
   ([Settings](../reference/settings.md)).
-- Programs that are not Gizlang write no profile and have no stacks: the recorder reads their scheduler counters and wait channel each 10 ms (`kin` records), so their CPU, run-queue and waits are on the critical path, and the descendant a program waited for is followed. A child that ends within 10 ms has no look.
+- Programs that are not Vok write no profile and have no stacks: the recorder reads their scheduler counters and wait channel each 10 ms (`kin` records), so their CPU, run-queue and waits are on the critical path, and the descendant a program waited for is followed. A child that ends within 10 ms has no look.
 - A thread's wait shorter than 10 ms counts as neither CPU nor wait; a task's waits are exact.
 - A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the records of its last
   10 ms are lost with its rings. `quality` names such processes and sets `complete` to false.
@@ -438,18 +438,18 @@ profile capabilities` lists each loaded plugin alongside the host recording capa
 - Lock waits are exact for tasks (a channel, a join, a child or a thread they park on). A thread's wait in a futex
   (a C library lock) is the 10 ms wchan estimate.
 
-The recorder is `runtime/profile.giz`. The wire numbers and fixed record sizes have one declaration,
-`sdk/core/profile-format.giz`, shared by the recorder, C hooks, SDK and reader.
-`tools/perf/format.giz` decodes it; `metrics.giz` owns selection and sample measurements; `graph.giz` builds the causal
-graph and critical paths; `stats.giz` owns comparison statistics, timeline bucketing, and event grouping; `resources.giz`
-owns host I/O, network, and memory views; `explain.giz` ranks core causes; `plugin.giz` defines the plugin interface;
-`gpu/` (`view.giz`, `kernels.giz`, `plugin.giz`) isolates GPU timing, code inspection, comparison, and causal analysis
-as a standalone plugin; `session.giz` owns recording lifecycle and envelopes; `cli.giz`, `record.giz`, `commands.giz`,
-and `trace.giz` implement the CLI verbs behind the thin `profile.giz` entry point (`analysis.giz` and `kernels.giz` stay
+The recorder is `runtime/profile.vok`. The wire numbers and fixed record sizes have one declaration,
+`sdk/core/profile-format.vok`, shared by the recorder, C hooks, SDK and reader.
+`tools/perf/format.vok` decodes it; `metrics.vok` owns selection and sample measurements; `graph.vok` builds the causal
+graph and critical paths; `stats.vok` owns comparison statistics, timeline bucketing, and event grouping; `resources.vok`
+owns host I/O, network, and memory views; `explain.vok` ranks core causes; `plugin.vok` defines the plugin interface;
+`gpu/` (`view.vok`, `kernels.vok`, `plugin.vok`) isolates GPU timing, code inspection, comparison, and causal analysis
+as a standalone plugin; `session.vok` owns recording lifecycle and envelopes; `cli.vok`, `record.vok`, `commands.vok`,
+and `trace.vok` implement the CLI verbs behind the thin `profile.vok` entry point (`analysis.vok` and `kernels.vok` stay
 thin re-export facades).
-`display.giz` renders answers without reading a recording. Source lines use the host's `addr2line`;
+`display.vok` renders answers without reading a recording. Source lines use the host's `addr2line`;
 symbol names use `nm`. `capabilities` reports whether source-line resolution through `addr2line` is available.
 Release packaging follows the reader's imports and preserves their relative paths under
-`share/gizlang/profile`, including the CLI command table. The packed reader runs without checkout sources.
+`share/vok/profile`, including the CLI command table. The packed reader runs without checkout sources.
 `export --redact` replaces recorded stack names with stable anonymous names in folded and pprof exports;
 weights and call structure remain available.

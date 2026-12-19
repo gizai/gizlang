@@ -1,0 +1,447 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Stable native entry: the installer owns activation and the versioned CLI
+// owns every other command. The launcher selects the version (the project pin,
+// else the active one) and runs `upgrade`. No shell, PATH discovery or second
+// command dispatcher.
+import {parseUnique} from "vok/json";
+import * as Path from "vok/path";
+import * as Progress from "vok/progress";
+import * as Http from "vok/http";
+import * as TLS from "vok/tls";
+import * as Crypto from "vok/crypto";
+import * as Text from "vok/text";
+import {Dir, spawnOptions} from "vok/system";
+import {attached, execute, complain, stop} from "../cli/files.vok";
+import {accessHeaders} from "./access.vok";
+import {resolveActive, restorePrevious, downloadInstaller, SOURCE} from "./install.vok";
+import * as Profile from "./profile.vok";
+import {toolchainLayout, Toolchain} from "./native.vok";
+import * as Release from "./release.vok";
+import {compareReleaseVersion} from "./packages.vok";
+import {TYPED, VARIABLES} from "./targets.vok";
+
+/** A version a project or the environment asks for, and why. */
+export type Pin = { version: string; reason: string; };
+
+/** Strictly validates a version string: 1..64 chars matching ^[0-9A-Za-z._-]+$, with no '..' or path separators. */
+function validVersion(version: string): bool {
+    if (version.byteLength === 0 || version.byteLength > 64) { return false; }
+    if (version === "." || version === ".." || version.includes("..")) { return false; }
+    for (const c of utf8(version)) {
+        const ok = (c >= 48u && c <= 57u) || (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u)
+            || c === 46u || c === 95u || c === 45u;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/** VOK_VERSION, else `vok.version` of the nearest package.json from
+ * `folder` up. A package.json without one stops the search: it is the project. */
+function pinFrom(folder: string): Option<Pin> throws string {
+    const value = sys.environment(`${VARIABLES}_VERSION`);
+    if (value !== undefined && value !== "" && value !== "latest") {
+        if (!validVersion(value)) {
+            throw `${VARIABLES}_VERSION must be a valid version string (letters, digits, '.', '_' or '-')`;
+        }
+        return Pin(value, `${VARIABLES}_VERSION`);
+    }
+    let at = folder;
+    let searching = true;
+    while (searching) {
+        let manifest: Option<bytes> = undefined;
+        try { using dir = sys.directory(at); manifest = dir.readBounded("package.json", 1048576); } catch { /* no manifest here: the folder above is next */ }
+        if (manifest !== undefined) { return manifestPin(manifest, `${at}/package.json`); }
+        const parent = Path.dirname(at);
+        searching = parent !== at;
+        at = parent;
+    }
+    return undefined;
+}
+export function manifestPin(data: bytes, path: string): Option<Pin> throws string {
+    if (!data.isUtf8(0, data.length)) { throw `${path} is not UTF-8`; }
+    const manifest = parseUnique(string(data)).mapErr(e => `${path} is not valid JSON`);
+    const version = manifest.field("vok").field("version");
+    if (version.kind === "null") { return undefined; }
+    if (version.kind !== "string" || !validVersion(version.text())) {
+        throw `${path}: vok.version must be a published version string`;
+    }
+    return Pin(version.text(), path);
+}
+/** The toolchain of `version` in the root kept for pins (pinned/VERSION), none when its active one is another. */
+function pinnedAt(rootPath: string, version: string): Option<string> throws string {
+    if (!validVersion(version)) { throw "pinned version identifier is invalid"; }
+    using pinned = sys.directory(`${rootPath}/pinned/${version}`);
+    const active = resolveActive(pinned, "toolchain");
+    if (active.release.version !== version) { return undefined; }
+    return `${rootPath}/pinned/${version}/versions/${active.id}`;
+}
+/** An installed toolchain of `version` for `target` under root: an active or
+ * earlier version of this root, or the root kept for pins (pinned/VERSION). */
+function installed(rootPath: string, target: string, version: string): Option<string> {
+    if (!validVersion(version)) { return undefined; }
+    try {
+        using versions = sys.directory(`${rootPath}/versions`);
+        const names: Vec<string> = versions.list("").valueOr([]);
+        for (const name of names) {
+            if (!name.startsWith(`toolchain-${target}-${version}-`)) { continue; }
+            try {
+                const data = versions.readBounded(`${name}/release.json`, Release.MOST_METADATA);
+                const release = Release.decode(string(data));
+                if (release.version === version && release.target === target && release.product === "toolchain") {
+                    return `${rootPath}/versions/${name}`;
+                }
+            } catch { /* a folder without a release that decodes is not this version */ }
+        }
+    } catch { /* no versions folder: the pinned one, below */ }
+    return pinnedAt(rootPath, version).valueOr(undefined);
+}
+/** Loads the trusted release signing keys anchored in the installed version's source.json (or VOK_TRUSTED_KEYS). */
+function trustedReleaseKeys(activePath: string): Vec<Release.TrustedKey> throws string {
+    let raw = b"";
+    try {
+        using dir = sys.directory(activePath);
+        raw = dir.readBounded(SOURCE, Release.MOST_METADATA + 65536);
+    } catch { /* fall through to environment key check */ }
+    if (raw.length > 0) {
+        try {
+            const value = parseUnique(string(raw)).mapErr(e => `the installed ${SOURCE} is invalid`);
+            if (value.field("trusted").kind === "array") {
+                return Release.decodeTrustedKeys(value.field("trusted"));
+            }
+        } catch { /* fall through to environment key check */ }
+    }
+    const envKeys = (sys.environment("VOK_TRUSTED_KEYS") ?? "").trim();
+    if (envKeys !== "") {
+        let keys: Vec<Release.TrustedKey> = [];
+        let idx: i64 = 0;
+        for (const part of envKeys.split(",")) {
+            const trimmed = part.trim();
+            if (trimmed === "") { continue; }
+            const decoded = Text.hexDecode(trimmed);
+            if (decoded !== undefined && decoded.length === Crypto.ED25519_PUBLIC_KEY_BYTES) {
+                keys.push({ id: `env-${idx}`, publicKey: decoded });
+                idx += 1;
+            }
+        }
+        if (keys.length > 0) { return keys; }
+    }
+    throw "cannot verify release catalog: no trusted release public keys are installed";
+}
+/** Verifies raw /api/releases payload bytes against trusted Ed25519 keys (signed envelope or detached signature). */
+function verifyCatalogBytes(
+    data: bytes, headers: Vec<Http.Header>, trusted: Vec<Release.TrustedKey>
+): string throws string {
+    if (data.length > Release.MOST_CATALOG * 2 || !data.isUtf8(0, data.length)) {
+        throw "the release catalog is invalid";
+    }
+    const text = string(data);
+    // Primary format: signed envelope { payload, key, signature } via Release.authenticatedPayload.
+    try {
+        return Release.authenticatedPayload(text, trusted);
+    } catch { /* check detached Ed25519 signature header or /api/releases.sig */ }
+    let sigBytes: Option<bytes> = undefined;
+    const headerSig = Http.header(headers, "x-giz-signature");
+    if (headerSig !== undefined && Release.hex(headerSig.trim(), Crypto.ED25519_SIGNATURE_BYTES)) {
+        sigBytes = Text.hexDecode(headerSig.trim());
+    }
+    if (sigBytes === undefined) {
+        const sigAddr = Http.url(`${Release.OFFICIAL_ORIGIN}/api/releases.sig`);
+        if (sigAddr !== undefined) {
+            try {
+                let sigResp = TLS.openUrl(
+                    sigAddr, { method: "GET", path: sigAddr.target, headers: accessHeaders(sigAddr), body: b"" }
+                );
+                let sigBody: Option<bytes> = undefined;
+                try { if (sigResp.status === Http.STATUS_OK) { sigBody = sigResp.rest(); } } finally { sigResp.dispose(); }
+                if (sigBody !== undefined) {
+                    if (sigBody.length === Crypto.ED25519_SIGNATURE_BYTES) {
+                        sigBytes = sigBody;
+                    } else if (sigBody.isUtf8(0, sigBody.length)) {
+                        const hex = string(sigBody).trim();
+                        if (Release.hex(hex, Crypto.ED25519_SIGNATURE_BYTES)) { sigBytes = Text.hexDecode(hex); }
+                    }
+                }
+            } catch { /* detached signature fetch is best-effort; caller falls through to unsigned rejection */ }
+        }
+    }
+    if (sigBytes !== undefined && sigBytes.length === Crypto.ED25519_SIGNATURE_BYTES) {
+        for (const key of trusted) {
+            if (key.publicKey.length === Crypto.ED25519_PUBLIC_KEY_BYTES && Crypto.ed25519Verify(key.publicKey, data, sigBytes)) {
+                return text;
+            }
+        }
+    }
+    throw "the release catalog Ed25519 signature is missing or untrusted; refusing to execute an unverified installer";
+}
+/** The catalog entry the channels install for `target`: `version`, or the
+ * newest when it is empty (the script's rule: channels/channels.vok). The daily check asks `anonymous`: one GET of the
+ * public catalog with no header at all, not even an access token, so it names no one. */
+function selected(
+    activePath: string, target: string, version: string, anonymous: bool = false
+): Release.CatalogEntry throws string {
+    const trusted = trustedReleaseKeys(activePath);
+    const address = Http.url(`${Release.OFFICIAL_ORIGIN}/api/releases`)!;
+    const asked = catalogHeaders(address, anonymous);
+    let response = TLS.openUrl(
+        address, { method: "GET", path: address.target, headers: asked, body: b"" }
+    ).mapErr(e => `cannot read the release catalog: ${e.message}`);
+    const status = response.status;
+    const headers = response.headers;
+    let body: Option<bytes> = undefined;
+    try { body = response.rest(); } catch {} finally { response.dispose(); }
+    if (status === Http.STATUS_UNAUTHORIZED) {
+        throw "gizstack.com is in private preview: run the install command on your signed-in page there once, which stores your access token";
+    }
+    if (status !== Http.STATUS_OK || body === undefined) {
+        throw `the release catalog is unavailable (HTTP ${status})`;
+    }
+    const verifiedCatalog = verifyCatalogBytes(body, headers, trusted);
+    let published: Vec<string> = [];
+    for (
+        const entry of Release.channelReleases(
+            Release.decodeCatalog(verifiedCatalog), target.includes("windows")
+        )
+    ) {
+        if (entry.target !== target) { continue; }
+        if (version === "" || entry.version === version) { return entry; }
+        published.push(entry.version);
+    }
+    if (published.length > 0) {
+        throw `Vok ${version} is not published for ${target}; published: ${published[0]}`;
+    }
+    throw `no Vok release for ${target} is published for upgrades yet: https://gizstack.com/download`;
+}
+/** Download the entry's installer (its digest checked) and run it on `installRoot`. */
+function install(
+    rootPath: string, installRoot: string, entry: Release.CatalogEntry
+): bool throws string {
+    sys.makeDirectories(`${rootPath}/downloads`);
+    const dir = sys.directory(`${rootPath}/downloads`);
+    const digest = Release.installerSha256(entry);
+    const suffix = entry.target.includes("windows") ? ".exe" : "";
+    const name = `installer-${digest}${suffix}`;
+    try { downloadInstaller(Http.url(entry.installer)!, dir, name, digest); } finally { dir.dispose(); }
+    const code = attached(
+        `${rootPath}/downloads/${name}`,
+        ["--root", installRoot],
+        []
+    );
+    if (code !== 0) { throw "the installer failed; the previous version stays active"; }
+    return true;
+}
+/** Requires explicit opt-in (VOK_AUTO_INSTALL=1) or interactive confirmation before installing a version pinned by a repository's package.json. */
+function confirmAutoInstall(pin: Pin): void throws string {
+    if (pin.reason === `${VARIABLES}_VERSION`) { return; }
+    if ((sys.environment("VOK_AUTO_INSTALL") ?? "") === "1") { return; }
+    if (!sys.isTerminal(0)) {
+        throw `${pin.reason} pins Vok ${pin.version}, which is not installed; run '${TYPED} upgrade --version ${pin.version}' or set VOK_AUTO_INSTALL=1 to allow automatic download`;
+    }
+    const answer = Progress.ask(`${pin.reason} pins Vok ${pin.version}. Download and install it now? [y/N] `).trim().toLowerCase();
+    if (answer === "y" || answer === "yes") { return; }
+    throw `refused automatic installation of Vok ${pin.version} from ${pin.reason}`;
+}
+/** Counts installed non-core modular components under ROOTPATH (or VOK_HOME) and how many do not yet match
+ * EXPECTEDVERSION (empty string marks all installed components as outdated). Local receipt check (< 1 ms, 0 network). */
+export function installedComponentsSummary(rootPath: string, expectedVersion: string): { total: i64; outdated: i64; } {
+    const custom = (sys.environment("VOK_HOME") ?? "").trim();
+    const base = custom !== "" ? custom : rootPath;
+    const dirPath = Profile.active(base) + "/components";
+    if (!sys.exists(dirPath)) { return { total: 0, outdated: 0 }; }
+    let total: i64 = 0;
+    let outdated: i64 = 0;
+    try {
+        using dir = sys.directory(dirPath);
+        for (const name of dir.list("").valueOr([])) {
+            if (name === "core") { continue; }
+            const metaPath = `${dirPath}/${name}/component.json`;
+            if (!sys.exists(metaPath)) { continue; }
+            total += 1;
+            if (expectedVersion === "") { outdated += 1; continue; }
+            const doc = parseUnique(sys.readText(metaPath).valueOr("{}")).valueOr({ kind: "null" });
+            const ver = doc.field("version").text();
+            const tc = doc.field("toolchain").text();
+            const blob = doc.field("blob").text();
+            if (ver !== expectedVersion || tc !== expectedVersion || blob === "") { outdated += 1; }
+        }
+    } catch { /* an unreadable components folder means no modular components are installed */ }
+    return { total, outdated };
+}
+/** Whether any modular component (other than core) is installed under ROOTPATH (or VOK_HOME). */
+export function hasInstalledComponents(rootPath: string): bool {
+    return installedComponentsSummary(rootPath, "").total > 0;
+}
+/** Runs the active toolchain's `component upgrade --yes` when any modular component is installed. */
+function upgradeInstalledComponents(rootPath: string, target: string, force: bool = false): i64 throws string {
+    if (!hasInstalledComponents(rootPath)) { return 0; }
+    using root = sys.directory(rootPath);
+    const active = resolveActive(root, "toolchain");
+    const layout = toolchainLayout(active.release.target !== "" ? active.release.target : target);
+    const cli = `${rootPath}/versions/${active.id}/${layout.cli}`;
+    let envAdds: Vec<string> = [`${NOTICED}=1`];
+    if ((sys.environment("VOK_COMMAND") ?? "").trim() === "") { envAdds.push(`VOK_COMMAND=${TYPED}`); }
+    const cmdArgs = force ? ["component", "upgrade", "--yes", "--force"] : ["component", "upgrade", "--yes"];
+    return attached(cli, cmdArgs, envAdds);
+}
+/** `vok upgrade [--version VERSION] [--force]`: install that or the newest release
+ * into this root, activate it, and upgrade any installed components. */
+function upgrade(rootPath: string, activePath: string, current: Release.Release, args: Vec<string>): i64 throws string {
+    let version = "";
+    let force = false;
+    for (const at of range(0, args.length)) {
+        if (args[at] === "--version") {
+            if (at + 1 >= args.length) { throw "--version needs a value"; }
+            version = args[at + 1];
+            if (!validVersion(version)) { throw `--version must be a valid version string: ${version}`; }
+        }
+        else if (args[at] === "--force") { force = true; }
+        else if (args[at] === "--help" || args[at] === "-h") {
+            console.log(
+                `Usage: ${TYPED} upgrade [--version VERSION] [--force]`
+            );
+            return 0;
+        }
+    }
+    const entry = selected(activePath, current.target, version);
+    if (entry.version === current.version) {
+        const summary = installedComponentsSummary(rootPath, current.version);
+        if (summary.total === 0) {
+            console.log(`Vok ${current.version} is installed and active; nothing to do.`);
+            return 0;
+        }
+        if (!force && summary.outdated === 0) {
+            console.log(`Vok ${current.version} is already up to date (${summary.total} installed components current).`);
+            return 0;
+        }
+        console.log(
+            force
+                ? `Vok ${current.version} is installed and active; re-checking ${summary.total} installed component(s)...`
+                : `Vok ${current.version} is installed and active; upgrading ${summary.outdated} outdated component(s)...`
+        );
+        return upgradeInstalledComponents(rootPath, current.target, force);
+    }
+    install(rootPath, rootPath, entry);
+    let code: i64 = 1;
+    try { code = upgradeInstalledComponents(rootPath, current.target, force); }
+    finally {
+        if (code !== 0) {
+            using root = sys.directory(rootPath);
+            restorePrevious(root, current, entry.version);
+            complain(`component upgrade failed; restored Vok ${current.version}`);
+        }
+    }
+    if (code === 0) { console.log(`✓ Upgraded Vok ${current.version} -> ${entry.version}.`); }
+    return code;
+}
+/** The headers of a read of the release catalog: none for the daily check (ANONYMOUS), which sends nothing about the
+ * machine or its user; an install or an upgrade sends the access token of the private preview. */
+export function catalogHeaders(address: Http.Url, anonymous: bool): Vec<Http.Header> {
+    return anonymous ? [] : accessHeaders(address);
+}
+/** Whether the daily check is due at NOW after the one at LAST (ms): a day after it, or at once when LAST is after NOW
+ * (the clock was set back), else no check would run until that time. */
+export function checkDue(now: i64, last: i64): bool { return now < last || now - last >= CHECK_EVERY_MS; }
+/** The file of the last update check in the installation's root: the time (ms) and the newest version then. */
+const CHECKED = "update-check";
+/** A day between two checks. */
+const CHECK_EVERY_MS: i64 = 86400000;
+/** Set in the environment of the program the launcher runs: the update notice is said once, not by each vok under it. */
+const NOTICED = "VOK_UPDATE_NOTICED";
+/** Says on standard error, in a terminal, that a newer release is out, as the last check found; once a day it starts
+ * the next check as a process of its own (`upgrade --check`), so no command waits on the network. The check is one GET
+ * of the public release catalog, with no identifier and no data about this machine; VOK_NO_UPDATE_CHECK=1 and CI turn it
+ * off. A native install said nothing of a new release: users ran a version a week old. */
+function notice(root: Dir, current: Release.Release): void {
+    // NOTICED is set under a vok command (run): a vok that a test or a build starts says nothing again.
+    if ((sys.environment("VOK_NO_UPDATE_CHECK") ?? "") === "1" || (sys.environment("CI") ?? "") !== ""
+        || (sys.environment(NOTICED) ?? "") !== "" || !sys.isTerminal(2)) { return; }
+    let last: i64 = 0; let newest = "";
+    try {
+        const words = string(root.readBounded(CHECKED, 256)).trim().split(" ");
+        last = parseI64(words[0]).valueOr(0); newest = words.length > 1 ? words[1] : "";
+    } catch { /* never checked */ }
+    if (newest !== "" && validVersion(newest) && compareReleaseVersion(newest, current.version) > 0) {
+        complain(`Vok ${newest} is out (this is ${current.version}): ${TYPED} upgrade`);
+    }
+    const now = sys.time();
+    if (!checkDue(now, last)) { return; }
+    // The time first: the commands of the next minutes start no second check.
+    try { root.replaceFile(CHECKED, utf8(`${now} ${newest}`), false); } catch { return; }
+    // The child is not disposed: a disposed Child is killed, and the launcher's exec came first (0.1.5 never checked).
+    try {
+        const executable = sys.executable().valueOr("");
+        if (executable === "") { return; }
+        sys.spawn(executable, ["upgrade", "--check"], {
+            ...spawnOptions(), detached: true, stdin: { kind: "ignore" }, stdout: { kind: "ignore" }, stderr: { kind: "ignore" }
+        });
+    } catch { /* the next day tries again */ }
+}
+/** `upgrade --check`: the newest release for this target into the check file, nothing printed. */
+function checked(root: Dir, activePath: string, current: Release.Release): i64 throws string {
+    const entry = selected(activePath, current.target, "", true);
+    try { root.replaceFile(CHECKED, utf8(`${sys.time()} ${entry.version}`), false); } catch {}
+    return 0;
+}
+/** The version directory to run: the pinned one (installed first when it is
+ * missing and confirmed, in its own root so the active version stays), else the active one. */
+function chosen(rootPath: string, activePath: string, current: Release.Release): string throws string {
+    let here = ""; try { here = sys.realPath("."); } catch { return activePath; }
+    const pin = pinFrom(here);
+    if (pin === undefined) { return activePath; } else {
+        if (pin.version === current.version) { return activePath; }
+        const path2 = installed(rootPath, current.target, pin.version);
+        if (path2 !== undefined) {
+            complain(`using Vok ${pin.version} (pinned by ${pin.reason})`);
+            return path2;
+        }
+        confirmAutoInstall(pin);
+        complain(
+            `${pin.reason} pins Vok ${pin.version}; installing it next to the active ${current.version}`
+        );
+        const entry = selected(activePath, current.target, pin.version);
+        install(rootPath, `${rootPath}/pinned/${pin.version}`, entry);
+        const path3 = installed(rootPath, current.target, pin.version);
+        if (path3 !== undefined) {
+            complain(`using Vok ${pin.version} (pinned by ${pin.reason})`);
+            return path3;
+        } else { throw `Vok ${pin.version} was installed but cannot be found`; }
+    }
+}
+/** The environment of the version's VokDB server: its CLI, which compiles the kernels of the statements it meets (db/sql/exec/compiled.vok,
+ * runtime/functions.c compile_unit) with the toolchain of the same version. Without it a server ran only the kernels its
+ * release linked at its warm-up, and every other scan and aggregate on the interpreter. */
+export function databaseEnvironment(version: string, layout: Toolchain): Vec<string> {
+    return [`VOK_CLI=${version}/${layout.cli}`];
+}
+function run(): i64 throws string {
+    const executable = sys.executable().mapErr(e => `cannot locate the native executable: ${e.message()}`);
+    const rootPath = Path.dirname(Path.dirname(executable));
+    using root = sys.directory(rootPath);
+    if (root.exists("bin/vok.exe.old")) { try { root.remove("bin/vok.exe.old"); } catch { /* still in use */ } }
+    const active = resolveActive(root, "toolchain");
+    const activePath = `${rootPath}/versions/${active.id}`;
+    const args = sys.arguments();
+    // The same launcher is installed as bin/vokdb (install.vok prepareLauncher): by that name it runs the version's VokDB server.
+    const name = Path.basename(executable);
+    const database = name === "vokdb" || name === "vokdb.exe";
+    if (!database && args.length > 0 && args[0] === "upgrade") {
+        if (args.length === 2 && args[1] === "--check") { return checked(root, activePath, active.release); }
+        return upgrade(rootPath, activePath, active.release, args.slice(1, args.length));
+    }
+    if (!database) { notice(root, active.release); }
+    const version = chosen(rootPath, activePath, active.release);
+    const layout = toolchainLayout(active.release.target);
+    if (database) {
+        return execute(`${version}/${layout.cli}`, ["_plugin", "db"].concat(args), databaseEnvironment(version, layout));
+    }
+    let envAdds: Vec<string> = (sys.environment("VOK_COMMAND") ?? "").trim() === "" && (name === "vok" || name === "vok.exe")
+        ? ["VOK_COMMAND=vok"]
+        : [];
+    envAdds.push(`${NOTICED}=1`);
+    return execute(`${version}/${layout.cli}`, args, envAdds);
+}
+// The status is the exit status (a returned i64 would be printed instead).
+function main(): void {
+    try { const code = run(); stop(code); } catch (error) { complain(error); stop(2); }
+}

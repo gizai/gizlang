@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* gizlang/math integer products. Every ISA reads the same immutable 16-column panels:
+/* vok/math integer products. Every ISA reads the same immutable 16-column panels:
  * 16 int32 column sums, then [ceil(k/64)*16, 16, 4] signed bytes in groups of four inputs. */
 #include "runtime.h"
-#if defined(__x86_64__) && !defined(GIZLANG_BARE)
+#if defined(__x86_64__) && !defined(VOK_BARE)
 #include <immintrin.h>
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/syscall.h>
 #endif
 #endif
-#if defined(__aarch64__) && !defined(GIZLANG_BARE)
+#if defined(__aarch64__) && !defined(VOK_BARE)
 #include <arm_neon.h>
 #endif
 
@@ -29,17 +29,17 @@ static int byte_value(float value, int8_t *out) {
     *out = v; return 1;
 }
 static void invalid(int32_t *status) {
-    *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "integer product: invalid shape, panel size or signed-byte value");
+    *status = vok_fault_because(VOK_FAULT_OVERFLOW, "integer product: invalid shape, panel size or signed-byte value");
 }
-void gizlang_math_i8_pack(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length,
-                          int64_t k, int64_t n, bool transposed, Gizlang_OwnedSlice *result) {
-    *result = (Gizlang_OwnedSlice){0, 0};
+void vok_math_i8_pack(int32_t *status, Vok_Context *ctx, int64_t address, int64_t length,
+                          int64_t k, int64_t n, bool transposed, Vok_OwnedSlice *result) {
+    *result = (Vok_OwnedSlice){0, 0};
     int64_t kp, stride, size;
-    if (!shape(k, n, &kp, &stride, &size) || !gizlang_span_ok(address, length) || length != k * n ||
+    if (!shape(k, n, &kp, &stride, &size) || !vok_span_ok(address, length) || length != k * n ||
         (uint64_t)length > SIZE_MAX / sizeof(float)) { invalid(status); return; }
     if (!size) return;
-    int8_t *packed = gizlang_buffer_allocate(ctx, (uint64_t)size);
-    if (!packed) { *status = GIZLANG_FAULT_MEMORY; return; }
+    int8_t *packed = vok_buffer_allocate(ctx, (uint64_t)size);
+    if (!packed) { *status = VOK_FAULT_MEMORY; return; }
     memset(packed, 0, (size_t)size);
     const float *values = (const float *)(uintptr_t)address;
     for (int64_t j = 0; j < n; j++) {
@@ -47,22 +47,22 @@ void gizlang_math_i8_pack(int32_t *status, Gizlang_Context *ctx, int64_t address
         for (int64_t p = 0; p < k; p++) {
             int8_t v;
             if (!byte_value(values[transposed ? j * k + p : p * n + j], &v)) {
-                gizlang_buffer_free(ctx, packed); invalid(status); return;
+                vok_buffer_free(ctx, packed); invalid(status); return;
             }
             panel[64 + p / 4 * 64 + (j % 16) * 4 + p % 4] = v;
             sum += v;
         }
         memcpy(panel + (j % 16) * 4, &sum, 4);
     }
-    *result = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)packed, size};
+    *result = (Vok_OwnedSlice){(uint64_t)(uintptr_t)packed, size};
 }
 
 enum { PORTABLE, AVX2, VNNI256, VNNI512, AMX, ARM_DOT };
-#if defined(__x86_64__) && !defined(GIZLANG_BARE)
+#if defined(__x86_64__) && !defined(VOK_BARE)
 static int amx_allowed(void) {
 #if defined(__linux__)
     /* Tile-data permission is per thread; another worker's success must never authorize this one. */
-    static GIZLANG_TLS int permission;
+    static VOK_TLS int permission;
     if (!permission) permission = syscall(SYS_arch_prctl, 0x1023, 18) == 0 ? 1 : -1;
     return permission > 0;
 #else
@@ -150,7 +150,7 @@ static void amx(const int8_t *a, const int8_t *b, int64_t m, int64_t k, int64_t 
     _tile_release();
 }
 #endif
-#if defined(__aarch64__) && !defined(GIZLANG_BARE)
+#if defined(__aarch64__) && !defined(VOK_BARE)
 __attribute__((target("dotprod")))
 static void arm_dot(const int8_t *a, const int8_t *panel, int64_t k, int rows, int32_t *out) {
     for (int j = 0; j < 16; j += 4) {
@@ -169,8 +169,8 @@ static void arm_dot(const int8_t *a, const int8_t *panel, int64_t k, int rows, i
 }
 #endif
 static int backend(int64_t rows) {
-#if !defined(GIZLANG_BARE)
-    const int64_t features = gizlang_machine_integer_features();
+#if !defined(VOK_BARE)
+    const int64_t features = vok_machine_integer_features();
 #if defined(__x86_64__)
     if (rows >= 16 && (features & 8) && amx_allowed()) return AMX;
     if (features & 4) return VNNI512;
@@ -182,14 +182,14 @@ static int backend(int64_t rows) {
 #endif
     return PORTABLE;
 }
-int64_t gizlang_math_i8_backend(int32_t *status, Gizlang_Context *ctx, int64_t rows) { return backend(rows); }
-void gizlang_math_i8_product(int32_t *status, Gizlang_Context *ctx, int64_t xa, int64_t xn, int64_t ba, int64_t bn,
+int64_t vok_math_i8_backend(int32_t *status, Vok_Context *ctx, int64_t rows) { return backend(rows); }
+void vok_math_i8_product(int32_t *status, Vok_Context *ctx, int64_t xa, int64_t xn, int64_t ba, int64_t bn,
                              int64_t m, int64_t k, int64_t n, bool transposed, int64_t first, int64_t last,
                              int64_t row_first, int64_t row_last,
-                             Gizlang_OwnedSlice *result) {
-    *result = (Gizlang_OwnedSlice){0, 0}; int64_t kp, stride, size;
+                             Vok_OwnedSlice *result) {
+    *result = (Vok_OwnedSlice){0, 0}; int64_t kp, stride, size;
     if (!shape(k, n, &kp, &stride, &size) || m < 0 || (k && m > INT64_MAX / k) ||
-        !gizlang_span_ok(xa, xn) || !gizlang_span_ok(ba, bn) || xn != m * k || bn != size ||
+        !vok_span_ok(xa, xn) || !vok_span_ok(ba, bn) || xn != m * k || bn != size ||
         first < 0 || last < first || last > n || first % 16 || (last != n && last % 16) ||
         row_first < 0 || row_last < row_first || row_last > m ||
         (m && (last - first) > INT64_MAX / 4 / m) || (kp && m > INT64_MAX / kp) ||
@@ -198,30 +198,30 @@ void gizlang_math_i8_product(int32_t *status, Gizlang_Context *ctx, int64_t xa, 
     const int64_t count = rows * (last - first);
     if ((uint64_t)count > SIZE_MAX / sizeof(float) || (uint64_t)(rows * kp) > SIZE_MAX) { invalid(status); return; }
     if (!count) return;
-    float *out = gizlang_buffer_allocate(ctx, (uint64_t)count * 4);
-    if (!out) { *status = GIZLANG_FAULT_MEMORY; return; }
-    if (!k) { memset(out, 0, (size_t)count * 4); *result = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)out, count}; return; }
-    int8_t *a = gizlang_buffer_allocate(ctx, (uint64_t)(rows * kp));
-    if (!a) { gizlang_buffer_free(ctx, out); *status = GIZLANG_FAULT_MEMORY; return; }
+    float *out = vok_buffer_allocate(ctx, (uint64_t)count * 4);
+    if (!out) { *status = VOK_FAULT_MEMORY; return; }
+    if (!k) { memset(out, 0, (size_t)count * 4); *result = (Vok_OwnedSlice){(uint64_t)(uintptr_t)out, count}; return; }
+    int8_t *a = vok_buffer_allocate(ctx, (uint64_t)(rows * kp));
+    if (!a) { vok_buffer_free(ctx, out); *status = VOK_FAULT_MEMORY; return; }
     memset(a, 0, (size_t)(rows * kp)); const float *x = (const float *)(uintptr_t)xa;
     for (int64_t r = 0; r < rows; r++) for (int64_t p = 0; p < k; p++) {
         if (!byte_value(x[transposed ? p * m + row_first + r : (row_first + r) * k + p], a + r * kp + p)) {
-            gizlang_buffer_free(ctx, a); gizlang_buffer_free(ctx, out); invalid(status); return;
+            vok_buffer_free(ctx, a); vok_buffer_free(ctx, out); invalid(status); return;
         }
     }
     const int8_t *b = (const int8_t *)(uintptr_t)ba; const int how = backend(rows);
-#if defined(__x86_64__) && !defined(GIZLANG_BARE)
+#if defined(__x86_64__) && !defined(VOK_BARE)
     if (how == AMX) { amx(a, b, rows, kp, stride, first, last, out); goto done; }
 #endif
     for (int64_t r = 0; r < rows; r += 4) for (int64_t j = first; j < last; j += 16) {
         const int count = rows - r < 4 ? (int)(rows - r) : 4;
         int32_t sums[64] = {0}; const int8_t *panel = b + j / 16 * stride;
-#if defined(__x86_64__) && !defined(GIZLANG_BARE)
+#if defined(__x86_64__) && !defined(VOK_BARE)
         if (how == VNNI512) vnni512(a + r * kp, panel, kp, count, sums);
         else if (how == VNNI256) vnni256(a + r * kp, panel, kp, count, sums);
         else if (how == AVX2) avx2(a + r * kp, panel, kp, count, sums);
         else
-#elif defined(__aarch64__) && !defined(GIZLANG_BARE)
+#elif defined(__aarch64__) && !defined(VOK_BARE)
         if (how == ARM_DOT) arm_dot(a + r * kp, panel, kp, count, sums);
         else
 #endif
@@ -230,9 +230,9 @@ void gizlang_math_i8_product(int32_t *status, Gizlang_Context *ctx, int64_t xa, 
         for (int i = 0; i < count; i++) for (int c = 0; c < 16 && j + c < last; c++)
             out[(r + i) * (last - first) + j - first + c] = (float)sums[i * 16 + c];
     }
-#if defined(__x86_64__) && !defined(GIZLANG_BARE)
+#if defined(__x86_64__) && !defined(VOK_BARE)
 done:
 #endif
-    gizlang_buffer_free(ctx, a);
-    *result = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)out, count};
+    vok_buffer_free(ctx, a);
+    *result = (Vok_OwnedSlice){(uint64_t)(uintptr_t)out, count};
 }

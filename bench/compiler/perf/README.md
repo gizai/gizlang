@@ -1,14 +1,14 @@
 # Language performance against Rust and Bun
 
-Small programs in Gizlang, C, Rust and TypeScript (`*.giz`, `*.c`, `*.rs`, `*.ts`). This README owns
+Small programs in Vok, C, Rust and TypeScript (`*.vok`, `*.c`, `*.rs`, `*.ts`). This README owns
 these results; [BENCHMARKS](../../../docs/operations/benchmarks.md) owns the method and rules.
 
 8. **Performance.** Faster than Rust wherever it costs no safety: overflow, bounds and stack checks
-stay. Bun is the floor (`bench/compiler/perf/run.giz`).
+stay. Bun is the floor (`bench/compiler/perf/run.vok`).
 - Startup is fixed: 1.4 ms to 0.4 ms (Rust 0.35 ms).
 - Best of 5 against Rust, 2026-10-09:
 
-  | Work | Gizlang against Rust |
+  | Work | Vok against Rust |
   | --- | --- |
   | records | 2.2x faster |
   | maps | 1.3x faster |

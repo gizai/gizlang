@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a wasm64 Gizlang program and grants it the
-// console it is given (gizlang.write), the clock, random bytes and the end of the run.
+// The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a wasm64 Vok program and grants it the
+// console it is given (vok.write), the clock, random bytes and the end of the run.
 //   const program = await instantiate(bytes);  // or a compiled WebAssembly.Module (Workers)
 //   program.call("act", input)  // an `export function act(input: bytes): bytes`
 //   program.main()              // a process main's exit status
@@ -10,7 +10,7 @@
 const textEncoder = new TextEncoder(), textDecoder = new TextDecoder();
 export async function instantiate(code, console = lines(), services = {}) {
     let memory;
-    // Stream 3 is the census (runtime/wasm.c gizlang_census), taken as text by census().
+    // Stream 3 is the census (runtime/wasm.c vok_census), taken as text by census().
     let counted = "";
     const write = (stream, address, length) => {
         const bytes = new Uint8Array(memory.buffer, Number(address), Number(length)).slice();
@@ -28,21 +28,21 @@ export async function instantiate(code, console = lines(), services = {}) {
     // System.exit ends the run: main returns its code, and a host call throws it.
     const quit = (code) => { throw new Exit(code); };
     // Bytes give {module, instance}; a Module (an edge host compiles it at deploy) gives the Instance.
-    const made = await WebAssembly.instantiate(code, { ...services, gizlang: { write, clock, nanos, random, quit } });
+    const made = await WebAssembly.instantiate(code, { ...services, vok: { write, clock, nanos, random, quit } });
     const instance = made instanceof WebAssembly.Instance ? made : made.instance;
     memory = instance.exports.memory;
     const x = instance.exports;
     // A call's fault as the native runtime reports one: its code, what was thrown, then the call path from the
-    // innermost frame, each `at NAME (FILE:LINE)` (runtime/wasm.c gizlang_traced_frame).
+    // innermost frame, each `at NAME (FILE:LINE)` (runtime/wasm.c vok_traced_frame).
     const fault = (status) => {
         const bytes = new Uint8Array(memory.buffer);
         const ends = (at) => { let end = at; while (bytes[end]) end++; return end; };
         let message = `runtime R${String(status).padStart(3, "0")}`;
-        const thrown = Number(x.gizlang_traced_thrown_length());
-        if (thrown >= 0) { const at = Number(x.gizlang_traced_thrown()); message += ` ${textDecoder.decode(bytes.subarray(at, at + Math.min(thrown, 65536)))}`; }
+        const thrown = Number(x.vok_traced_thrown_length());
+        if (thrown >= 0) { const at = Number(x.vok_traced_thrown()); message += ` ${textDecoder.decode(bytes.subarray(at, at + Math.min(thrown, 65536)))}`; }
         for (let frame = 0n; ; frame++) {
-            const at = Number(x.gizlang_traced_frame(frame)); if (!at) break;
-            const named = ends(at), filed = ends(named + 1), line = Number(x.gizlang_traced_line(frame));
+            const at = Number(x.vok_traced_frame(frame)); if (!at) break;
+            const named = ends(at), filed = ends(named + 1), line = Number(x.vok_traced_line(frame));
             const file = textDecoder.decode(bytes.subarray(named + 1, filed));
             const place = file && line > 0 ? `${file}:${line}` : file || (line > 0 ? `line ${line}` : "");
             message += `\n    at ${textDecoder.decode(bytes.subarray(at, named))}${place ? ` (${place})` : ""}`;
@@ -54,25 +54,25 @@ export async function instantiate(code, console = lines(), services = {}) {
         let encoded = names.get(name);
         if (!encoded) {
             encoded = textEncoder.encode(name);
-            if (!encoded.length || encoded.length > 256) throw new Error("gizlang: export name must hold 1 to 256 bytes");
+            if (!encoded.length || encoded.length > 256) throw new Error("vok: export name must hold 1 to 256 bytes");
             names.set(name, encoded);
         }
         return encoded;
     };
     const callView = (name, input = new Uint8Array(0)) => {
         const encoded = encodeName(name);
-        // Input may alias the previous output. Keep it before gizlang_call releases that output or memory grows.
+        // Input may alias the previous output. Keep it before vok_call releases that output or memory grows.
         if (input.buffer === memory.buffer) input = input.slice();
         let at = 0n;
         if (input.length) {
-            at = x.gizlang_input(BigInt(input.length));
-            if (!at) throw new Error("gizlang: no memory for the input");
+            at = x.vok_input(BigInt(input.length));
+            if (!at) throw new Error("vok: no memory for the input");
             new Uint8Array(memory.buffer, Number(at), input.length).set(input);
         }
-        new Uint8Array(memory.buffer, Number(x.gizlang_name()), encoded.length).set(encoded);
-        const status = x.gizlang_call(x.gizlang_name(), BigInt(encoded.length), at, BigInt(input.length));
+        new Uint8Array(memory.buffer, Number(x.vok_name()), encoded.length).set(encoded);
+        const status = x.vok_call(x.vok_name(), BigInt(encoded.length), at, BigInt(input.length));
         if (status) throw fault(status);
-        return new Uint8Array(memory.buffer, Number(x.gizlang_output()), Number(x.gizlang_output_length()));
+        return new Uint8Array(memory.buffer, Number(x.vok_output()), Number(x.vok_output_length()));
     };
     // Copies "NAME\n" + payload directly into Wasm linear memory without allocating a merged JS Uint8Array.
     const callNamedFile = (fileName, payload = new Uint8Array(0)) => {
@@ -80,14 +80,14 @@ export async function instantiate(code, console = lines(), services = {}) {
         const head = textEncoder.encode(`${fileName}\n`);
         const total = head.length + payload.length;
         if (payload.buffer === memory.buffer) payload = payload.slice();
-        const at = x.gizlang_input(BigInt(total));
-        if (!at) throw new Error("gizlang: no memory for the input");
+        const at = x.vok_input(BigInt(total));
+        if (!at) throw new Error("vok: no memory for the input");
         const dest = new Uint8Array(memory.buffer, Number(at), total);
         dest.set(head, 0); dest.set(payload, head.length);
-        new Uint8Array(memory.buffer, Number(x.gizlang_name()), encoded.length).set(encoded);
-        const status = x.gizlang_call(x.gizlang_name(), BigInt(encoded.length), at, BigInt(total));
+        new Uint8Array(memory.buffer, Number(x.vok_name()), encoded.length).set(encoded);
+        const status = x.vok_call(x.vok_name(), BigInt(encoded.length), at, BigInt(total));
         if (status) throw fault(status);
-        return new Uint8Array(memory.buffer, Number(x.gizlang_output()), Number(x.gizlang_output_length()));
+        return new Uint8Array(memory.buffer, Number(x.vok_output()), Number(x.vok_output_length()));
     };
     return {
         /** The module's linear memory. A view must be renewed after a call that can grow it. */
@@ -104,7 +104,7 @@ export async function instantiate(code, console = lines(), services = {}) {
         callNamedFile,
         /** Where the program's memory is now, as text (Memory.census of its TOP largest of each kind). */
         census(top = 16) {
-            counted = ""; const status = x.gizlang_census(BigInt(top));
+            counted = ""; const status = x.vok_census(BigInt(top));
             if (status) throw fault(status);
             return counted;
         },

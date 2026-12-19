@@ -1,0 +1,422 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Unified package CLI (`vok get`, `vok publish`, `vok yank`, `vok search`):
+// uses `vok.json` + `vok.lock`, Sparse Index (1 RTT), single `.tar.zst`/`.tar.gz` CAS blobs,
+// PubGrub backtracking solver, zero-trust capability checks, and `~/.giz/store`.
+import * as Path from "vok/path";
+import * as Text from "vok/text";
+import {digest} from "vok/security";
+import {Json, encode, parseUnique, stringifyIndented} from "vok/json";
+import * as Packages from "../distribution/packages.vok";
+import {TYPED} from "../distribution/targets.vok";
+import {ensureProjectRequirements, indexCacheRoot, registryToken, registryUrl, storeRoot} from "./component.vok";
+import {Env, absolute, call, complain, stop} from "./files.vok";
+import {setting} from "./settings.vok";
+
+/** The manifest of the program whose modules list FILE, or none (used by compiler input discovery). */
+export function packageOf(file: string): Option<string> {
+    const path = Path.normalize(absolute(file));
+    let folder = path;
+    while (folder.byteLastIndexOf("/") > 0) {
+        folder = folder.byteSlice(0, folder.byteLastIndexOf("/"));
+        if (!sys.exists(`${folder}/package.json`)) { continue; }
+        let manifest: Json = { kind: "null" };
+        try { manifest = parseUnique(sys.readText(`${folder}/package.json`).valueOr("")); } catch { return undefined; }
+        const config = manifest.field("vok");
+        if (manifest.field("name").text() === "@vok/sdk" || config.get("entry") === undefined
+            || (config.get("modules") === undefined && config.get("dependencies") === undefined)) { return undefined; }
+        const relative = path.byteSlice(folder.byteLength + 1, path.byteLength);
+        if (config.field("entry").field("path").text() === relative) { return `${folder}/package.json`; }
+        for (const spec of config.field("modules").values()) {
+            if (spec.field("path").text() === relative) { return `${folder}/package.json`; }
+        }
+        return undefined;
+    }
+    return undefined;
+}
+
+function collectFiles(root: string, rel: string, out: mut Vec<Packages.ArchiveFile>): void throws string {
+    const full = rel === "" ? root : `${root}/${rel}`;
+    using dir = sys.directory(full).mapErr(e => `cannot read ${full}: ${e.message()}`);
+    for (const entry of dir.list("").mapErr(e => `cannot list ${full}: ${e.message()}`)) {
+        if (entry === ".git" || entry === "node_modules" || entry === "build" || entry === ".vok") { continue; }
+        const child = rel === "" ? entry : `${rel}/${entry}`;
+        const info = dir.info(entry).mapErr(e => `cannot inspect ${child}: ${e.message()}`);
+        if (info.kind === "directory") {
+            collectFiles(root, child, out);
+        } else if (info.kind === "file") {
+            const data = dir.readFile(entry).mapErr(e => `cannot read ${child}: ${e.message()}`);
+            out.push({ path: child, data, executable: (info.mode & 73) !== 0 });
+        }
+    }
+}
+
+/** Strictly installs exact pinned packages from `vok.lock` with SHA-256 + Ed25519 signature verification
+ * without querying sparse indices or mutating `vok.lock`. Works offline when blobs are already in `~/.giz/store`. */
+function getFrozen(folder: string, env: Env): bool throws string {
+    const lockPath = `${folder}/${Packages.LOCKFILE}`;
+    if (!sys.exists(lockPath)) { throw `${lockPath} is missing; run \`vok get ${folder}\` first`; }
+    const locked = Packages.decodeLockfile(sys.readText(lockPath).mapErr(e => e.message()));
+    const store = registryUrl();
+    return installDependencies(env, folder, locked, store, registryToken(store), []);
+}
+
+function installDependencies(
+    env: Env, folder: string, packages: Vec<Packages.SolvedPackage>, store: string, token: string,
+    sumEntries: Vec<Packages.SumLogEntry>
+): bool throws string {
+    const cas = storeRoot(env);
+    const hostTarget = Packages.currentHostTarget();
+    for (const pkg of packages) {
+        const picked = Packages.selectVersionBlob(pkg.index, hostTarget);
+        Packages.verifyOfficialPackageSignature(picked.signature, pkg.name, pkg.version, picked.blob, picked.manifestSha256);
+        if (sumEntries.length > 0) {
+            Packages.verifySumLogInclusion(sumEntries, pkg.name, pkg.version, picked.blob);
+        }
+        let casDir = `${cas}/sha256/${picked.blob}`;
+        if (!sys.exists(casDir)) {
+            const blob = Packages.fetchBlob(store, picked.blob, token, indexCacheRoot(env));
+            casDir = Packages.storePut(cas, blob, picked.blob);
+        }
+        const scoped = Packages.parseScopedName(pkg.name);
+        Packages.materializeFromStore(casDir, `${folder}/.giz/deps/${scoped.scope}/${scoped.name}`);
+        console.log(`${pkg.name}@${pkg.version}`);
+    }
+    return true;
+}
+
+function publishBlob(blob: bytes): { name: string; version: string; sha256: string; signature: string; } throws string {
+    const store = registryUrl();
+    const org = setting("VOK_REGISTRY_ORG") ?? "vok";
+    const visibility = setting("VOK_REGISTRY_VISIBILITY") ?? "public";
+    return Packages.publishArchive(store, blob, org, visibility, registryToken(store, true), signingSeed());
+}
+
+function signingSeed(): bytes throws string {
+    const raw = (setting("VOK_SIGNING_KEY") ?? "").trim();
+    if (raw === "") { return b""; }
+    const hex = sys.exists(raw) ? sys.readText(raw).mapErr(e => e.message()).trim() : raw;
+    const decoded = Text.hexDecode(hex);
+    if (decoded === undefined || decoded!.length !== 32) {
+        throw "VOK_SIGNING_KEY must be a 64-hex Ed25519 seed (or path to one)";
+    }
+    return decoded!;
+}
+
+/** Resolves dependencies in `vok.json` via PubGrub + Sparse Index (with ETag cache), verifies signatures, writes `vok.lock`, and materializes from CAS. */
+function get(folder: string, given: Vec<string>, env: Env): bool throws string {
+    let npmSpecs: Vec<string> = [];
+    let addSpecs: Vec<{ name: string; range: string; }> = [];
+    for (const item of given) {
+        if (item.startsWith("npm:")) {
+            npmSpecs.push(item.byteSlice(4, item.byteLength));
+        } else {
+            const at = item.byteLastIndexOf("@");
+            if (at <= 0) {
+                addSpecs.push({ name: Packages.parseScopedName(item).full, range: "*" });
+            } else {
+                const name = Packages.parseScopedName(item.byteSlice(0, at)).full;
+                const range = item.byteSlice(at + 1, item.byteLength);
+                Packages.parseRange(range);
+                addSpecs.push({ name, range });
+            }
+        }
+    }
+    if (npmSpecs.length > 0) {
+        const installed = call("npm", ["install", "--prefix", folder, "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund"].concat(npmSpecs));
+        if (installed.code !== 0) { throw `npm install failed: ${installed.err}`; }
+    }
+    const manifestPath = `${folder}/vok.json`;
+    if (!sys.exists(manifestPath)) {
+        if (npmSpecs.length > 0) { return true; }
+        throw `no vok.json found in ${folder}`;
+    }
+    let raw = sys.readFile(manifestPath).mapErr(e => `cannot read ${manifestPath}: ${e.message()}`);
+    if (addSpecs.length > 0) {
+        let doc = parseUnique(string(raw)).mapErr(e => `vok.json: ${e.message}`);
+        let deps = doc.get("dependencies") ?? { kind: "object", keys: [], values: [] };
+        for (const s of addSpecs) { deps = deps.with(s.name, Json.string(s.range)); }
+        doc = doc.with("dependencies", deps);
+        raw = utf8(`${stringifyIndented(doc, 2)}\n`);
+        sys.replaceFile(manifestPath, raw).mapErr(e => e.message());
+    }
+    const manifest = Packages.parseVokManifest(raw);
+    ensureProjectRequirements(env, folder);
+    if (manifest.dependencies.size() === 0) { return true; }
+    const store = registryUrl();
+    const token = registryToken(store);
+    const idxCache = indexCacheRoot(env);
+    const solved = Packages.solveDependencies(manifest.name, manifest.dependencies, (pkg): Packages.SparseIndex throws string => {
+        return Packages.fetchSparseIndex(store, pkg, token, idxCache);
+    });
+    const lockText = Packages.encodeLockfile(solved, store);
+    let sumEntries: Vec<Packages.SumLogEntry> = [];
+    try { sumEntries = Packages.fetchSumLog(store, token, idxCache); } catch (err) {
+        throw `registry transparency log verification failed: ${err}`;
+    }
+    installDependencies(env, folder, solved, store, token, sumEntries);
+    sys.replaceFile(`${folder}/${Packages.LOCKFILE}`, utf8(lockText)).mapErr(e => e.message());
+    return true;
+}
+
+/** Packs `folder` (requiring `vok.json`) into a single verified `.vokpkg` zstd archive and publishes it to the registry. */
+export function publish(folder: string, assertion: string): bool throws string {
+    const manifestPath = `${folder}/vok.json`;
+    const manifestBytes = sys.readFile(manifestPath).mapErr(e => `cannot read ${manifestPath}: ${e.message()}`);
+    const manifest = Packages.parseVokManifest(manifestBytes);
+    const fullId = `${manifest.name}@${manifest.version}`;
+    if (assertion !== "" && assertion !== fullId) {
+        throw `publish identity "${assertion}" does not match vok.json "${fullId}"`;
+    }
+    let files: Vec<Packages.ArchiveFile> = [];
+    collectFiles(folder, "", files);
+    const packed = Packages.packArchive(files);
+    const receipt = publishBlob(packed.blob);
+    console.log(`${receipt.name}@${receipt.version} (${receipt.sha256})${receipt.signature !== "" ? " [signed]" : ""}`);
+    return true;
+}
+
+/** Extracts public `.voki` declaration headers (stripping implementation bodies) from a Vok source file
+ * so closed-source compiled packages expose full static types and autocomplete with zero source disclosure. */
+export function projectPublicInterface(sourceText: string): string {
+    let out: Vec<string> = ["// Auto-projected public interface (.voki) — implementation bodies omitted."];
+    for (const rawLine of sourceText.split("\n")) {
+        const line = rawLine.trim();
+        if (line.startsWith("export type ") || line.startsWith("export const ")) {
+            out.push(rawLine);
+        } else if (line.startsWith("export function ")) {
+            const brace = rawLine.byteIndexOf("{");
+            const header = brace >= 0 ? rawLine.byteSlice(0, brace).trim() : line;
+            out.push(`${header};`);
+        }
+    }
+    return `${out.join("\n")}\n`;
+}
+
+type ArtifactMeta = { abi: string; };
+type ArtifactDigest = { sha256: string; size: i64; };
+
+function stampArtifact(doc: Json, abi: string, key: string, sha256: string, size: i64): Json throws string {
+    const meta: ArtifactMeta = { abi };
+    const entry: ArtifactDigest = { sha256, size };
+    let arts = doc.get("artifacts") ?? parseUnique(encode(meta)).mapErr(e => e.message);
+    arts = arts.with(key, parseUnique(encode(entry)).mapErr(e => e.message));
+    return doc.with("artifacts", arts);
+}
+
+/** Packs `folder` as a `compiled` package containing zero-body `.voki` public interfaces plus real compiled target
+ * binaries (`bin/*` and `lib/<target>/*` with verified SHA-256 recorded in `artifacts`) and publishes it via zstd + Ed25519. */
+export function publishCompiled(
+    env: Env, folder: string, assertion: string, requestedTarget: string = "",
+    buildBin: Option<(src: string) => string> = undefined
+): bool throws string {
+    const manifestPath = `${folder}/vok.json`;
+    const manifestBytes = sys.readFile(manifestPath).mapErr(e => `cannot read ${manifestPath}: ${e.message()}`);
+    const manifest = Packages.parseVokManifest(manifestBytes);
+    if (manifest.kind !== "compiled" && manifest.kind !== "hybrid" && manifest.kind !== "tool") {
+        throw `${manifest.name}: --compiled requires vok.json kind "compiled", "hybrid", or "tool" (got "${manifest.kind}")`;
+    }
+    const fullId = `${manifest.name}@${manifest.version}`;
+    if (assertion !== "" && assertion !== fullId) {
+        throw `publish identity "${assertion}" does not match vok.json "${fullId}"`;
+    }
+    const target = requestedTarget !== "" ? requestedTarget : Packages.currentHostTarget();
+    let files: Vec<Packages.ArchiveFile> = [];
+    // 1. Project public .voki interfaces for all exported modules (zero source bodies in compiled packages).
+    for (const key of manifest.exports.keys().toSorted((a, b) => a < b)) {
+        const expPath = manifest.exports.get(key)!;
+        const rel = expPath.startsWith("./") ? expPath.byteSlice(2, expPath.byteLength) : expPath;
+        const srcFull = `${folder}/${rel}`;
+        if (!sys.exists(srcFull)) { throw `exported module missing: ${srcFull}`; }
+        const projected = projectPublicInterface(sys.readText(srcFull).mapErr(e => e.message()));
+        const vokiPath = `interface/${rel.endsWith(".vok") ? `${rel.byteSlice(0, rel.byteLength - 4)}.voki` : `${rel}.voki`}`;
+        files.push({ path: vokiPath, data: utf8(projected), executable: false });
+    }
+    // 2. Compile declared `bin` executables for this target at -Oz (or include prebuilt binaries under lib/<target>/).
+    let builtSha = "";
+    let builtSize: i64 = 0;
+    for (const binName of manifest.bins.keys().toSorted((a, b) => a < b)) {
+        const binRel = manifest.bins.get(binName)!;
+        const rel = binRel.startsWith("./") ? binRel.byteSlice(2, binRel.byteLength) : binRel;
+        const srcFull = `${folder}/${rel}`;
+        if (!sys.exists(srcFull)) { throw `declared bin source missing: ${srcFull}`; }
+        if (buildBin !== undefined) {
+            const builtPath = buildBin!(srcFull);
+            const binData = sys.readFile(builtPath).mapErr(e => e.message());
+            builtSha = digest(binData);
+            builtSize = binData.length;
+            files.push({ path: `bin/${binName}`, data: binData, executable: true });
+        }
+    }
+    const libRel = `lib/${target}`;
+    if (sys.exists(`${folder}/${libRel}`)) {
+        collectFiles(folder, libRel, files);
+    }
+    // 3. Stamp real artifact digest & size into vok.json before packing.
+    let doc = parseUnique(string(manifestBytes)).mapErr(e => `vok.json: ${e.message}`);
+    if (builtSha !== "") {
+        doc = stampArtifact(doc, manifest.abi, target, builtSha, builtSize);
+    }
+    const finalManifest = utf8(`${stringifyIndented(doc, 2)}\n`);
+    files.push({ path: "vok.json", data: finalManifest, executable: false });
+    const packed = Packages.packArchive(files);
+    const receipt = publishBlob(packed.blob);
+    console.log(`${receipt.name}@${receipt.version} [compiled:${target}/${manifest.abi}] (${receipt.sha256})${receipt.signature !== "" ? " [signed]" : ""}`);
+    return true;
+}
+
+/** Packs `folder` as a Tier-2 sandboxed WebAssembly (`kind: "wasm"`) package with `.voki` public interfaces
+ * and compiled `.wasm` modules, signs with Ed25519 when configured, and publishes to `/packages/publish`. */
+export function publishWasm(
+    env: Env, folder: string, assertion: string,
+    buildWasm: Option<(src: string) => string> = undefined
+): bool throws string {
+    const manifestPath = `${folder}/vok.json`;
+    const manifestBytes = sys.readFile(manifestPath).mapErr(e => `cannot read ${manifestPath}: ${e.message()}`);
+    const manifest = Packages.parseVokManifest(manifestBytes);
+    const fullId = `${manifest.name}@${manifest.version}`;
+    if (assertion !== "" && assertion !== fullId) {
+        throw `publish identity "${assertion}" does not match vok.json "${fullId}"`;
+    }
+    let files: Vec<Packages.ArchiveFile> = [];
+    let builtSha = "";
+    let builtSize: i64 = 0;
+    for (const key of manifest.exports.keys().toSorted((a, b) => a < b)) {
+        const expPath = manifest.exports.get(key)!;
+        const rel = expPath.startsWith("./") ? expPath.byteSlice(2, expPath.byteLength) : expPath;
+        const srcFull = `${folder}/${rel}`;
+        if (!sys.exists(srcFull)) { throw `exported module missing: ${srcFull}`; }
+        const projected = projectPublicInterface(sys.readText(srcFull).mapErr(e => e.message()));
+        const vokiPath = `interface/${rel.endsWith(".vok") ? `${rel.byteSlice(0, rel.byteLength - 4)}.voki` : `${rel}.voki`}`;
+        files.push({ path: vokiPath, data: utf8(projected), executable: false });
+        if (buildWasm !== undefined && builtSha === "") {
+            const wasmPath = buildWasm!(srcFull);
+            const wasmData = sys.readFile(wasmPath).mapErr(e => e.message());
+            builtSha = digest(wasmData);
+            builtSize = wasmData.length;
+            files.push({ path: "wasm/module.wasm", data: wasmData, executable: false });
+        }
+    }
+    if (sys.exists(`${folder}/wasm`)) { collectFiles(folder, "wasm", files); }
+    let doc = parseUnique(string(manifestBytes)).mapErr(e => `vok.json: ${e.message}`);
+    doc = doc.with("kind", Json.string("wasm"));
+    if (builtSha !== "") {
+        doc = stampArtifact(doc, "wasm64", "wasm", builtSha, builtSize);
+    }
+    const finalManifest = utf8(`${stringifyIndented(doc, 2)}\n`);
+    files.push({ path: "vok.json", data: finalManifest, executable: false });
+    const packed = Packages.packArchive(files);
+    const receipt = publishBlob(packed.blob);
+    console.log(`${receipt.name}@${receipt.version} [wasm] (${receipt.sha256})${receipt.signature !== "" ? " [signed]" : ""}`);
+    return true;
+}
+
+/** Searches packages in the configured registry (`vok search [QUERY]`). */
+export function search(query: string): bool throws string {
+    const store = registryUrl();
+    const token = registryToken(store);
+    const hits = Packages.searchRegistry(store, query, token);
+    if (hits.length === 0) { console.log("(no packages matched)"); return true; }
+    for (const h of hits) {
+        console.log(`${h.name}\t${h.latest !== "" ? h.latest : "-"}\t${h.description}`);
+    }
+    return true;
+}
+
+/** Yanks a published package version (`vok yank @scope/name@version`). */
+export function yank(spec: string): bool throws string {
+    const at = spec.byteLastIndexOf("@");
+    if (at <= 0 || at + 1 >= spec.byteLength) {
+        throw `yank requires @scope/name@version (got "${spec}")`;
+    }
+    const name = spec.byteSlice(0, at);
+    const version = spec.byteSlice(at + 1, spec.byteLength);
+    const store = registryUrl();
+    const org = setting("VOK_REGISTRY_ORG") ?? "";
+    const token = registryToken(store, true);
+    Packages.yankVersion(store, name, version, org, token);
+    console.log(`yanked ${name}@${version}`);
+    return true;
+}
+
+/** `package access get status @SCOPE/NAME` and `package access set status=public|private @SCOPE/NAME`, as `npm access`:
+ * who may read the package, everyone or the members of its organization. */
+export function access(given: Vec<string>): bool throws string {
+    const usage = "package access get status @SCOPE/NAME | package access set status=public|private @SCOPE/NAME";
+    if (given.length !== 4 || given[0] !== "access") { throw `usage: ${usage}`; }
+    let open = "";
+    if (given[1] === "set" && given[2] === "status=public") { open = "public"; }
+    else if (given[1] === "set" && given[2] === "status=private") { open = "restricted"; }
+    else if (given[1] !== "get" || given[2] !== "status") { throw `usage: ${usage}`; }
+    const store = registryUrl();
+    const now = Packages.packageAccess(store, given[3], open, registryToken(store, open !== ""));
+    console.log(`${given[3]}: ${now === "public" ? "public" : "private"}`);
+    return true;
+}
+
+/** Fetches and cryptographically verifies the append-only hash-chained registry transparency log (`sum.log`). */
+export function verifyLog(): bool throws string {
+    const store = registryUrl();
+    const token = registryToken(store);
+    const entries = Packages.fetchSumLog(store, token);
+    if (entries.length === 0) {
+        console.log(`sum.log (${store}): empty (0 entries)`);
+        return true;
+    }
+    const head = entries[entries.length - 1];
+    console.log(`sum.log verified: ${entries.length} entries, head seq=${head.seq} sha256=${head.entryHash}`);
+    return true;
+}
+
+/** Single CLI dispatcher for core package commands (`get`, source `publish`, `search`, `yank`, `verify-log`),
+ * shared by both the lean `host.vok` binary and the developer CLI `main.vok`. Returns true when handled. */
+export function dispatchPackageCommand(env: Env, cmd: string, given: Vec<string>, onUsage: Option<() => void> = undefined): bool {
+    const first = given.length > 0 ? given[0] : "";
+    const run = (work: () => bool throws string): void => {
+        try { if (!work()) { stop(1); } } catch (err) { complain(`${err}`); stop(1); }
+    };
+    const badUsage = (msg: string): void => {
+        if (onUsage !== undefined) { onUsage!(); return; }
+        complain(`usage: ${TYPED} ${msg}`);
+        stop(2);
+    };
+    if (cmd === "get") {
+        if (first === "--frozen") {
+            if (given.length !== 2) { badUsage("get --frozen DIR"); return true; }
+            run((): bool throws string => getFrozen(given[1], env));
+            return true;
+        }
+        if (given.length < 1) { badUsage("get DIR [SPEC...]"); return true; }
+        run((): bool throws string => get(first, given.slice(1, given.length), env));
+        return true;
+    }
+    if (cmd === "publish" && first !== "--npm" && first !== "--compiled" && first !== "--wasm") {
+        if (given.length < 1 || given.length > 2) { badUsage("publish DIR [SPEC]"); return true; }
+        const assertion = given.length === 2 ? given[1] : "";
+        run((): bool throws string => publish(first, assertion));
+        return true;
+    }
+    if (cmd === "search") {
+        if (given.length > 1) { badUsage("search [QUERY]"); return true; }
+        run((): bool throws string => search(given.length === 1 ? given[0] : ""));
+        return true;
+    }
+    if (cmd === "yank") {
+        if (given.length !== 1) { badUsage("yank @SCOPE/NAME@VERSION"); return true; }
+        run((): bool throws string => yank(given[0]));
+        return true;
+    }
+    if (cmd === "package") {
+        if (given.length !== 4) { badUsage("package access get status @SCOPE/NAME | package access set status=public|private @SCOPE/NAME"); return true; }
+        run((): bool throws string => access(given));
+        return true;
+    }
+    if (cmd === "verify-log") {
+        if (given.length !== 0) { badUsage("verify-log"); return true; }
+        run((): bool throws string => verifyLog());
+        return true;
+    }
+    return false;
+}
+

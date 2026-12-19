@@ -4,7 +4,7 @@ This benchmark finds where each language catches a mistaken agent edit.
 
 ## Method
 
-- `invoice.giz` and `invoice.ts` are the same small invoice library, written idiomatically in each language.
+- `invoice.vok` and `invoice.ts` are the same small invoice library, written idiomatically in each language.
 - `mutations.json` holds thirteen edits of the kinds that agents make. Each edit is written as it
   occurs naturally in each language:
   - an alias that mutates the data of a caller;
@@ -20,23 +20,23 @@ This benchmark finds where each language catches a mistaken agent edit.
   - a missing return;
   - a stop instead of an error result;
   - the order of integer arithmetic.
-- `run.giz` applies every edit, and records the first stage that catches it:
+- `run.vok` applies every edit, and records the first stage that catches it:
 
 | Stage | Meaning |
 | --- | --- |
-| **static** | `giz check` or `tsc --strict --noImplicitReturns` rejects the program. |
-| **tests** | The hidden tests (`tests.giz`, `tests.ts`, the same facts) fail, or the library prints. |
+| **static** | `vok check` or `tsc --strict --noImplicitReturns` rejects the program. |
+| **tests** | The hidden tests (`tests.vok`, `tests.ts`, the same facts) fail, or the library prints. |
 | **missed** | The regression passes both. |
 | **correct** | The edit is not a regression in that language. |
 
 ```sh
 npm ci --include=dev --prefix bench
-bin/gizlang bench/compiler/regressions/run.giz # prints the table and writes results.expected
+bin/vok bench/compiler/regressions/run.vok # prints the table and writes results.expected
 ```
 
 ## Result
 
-| Edit | Class | Gizlang | TypeScript |
+| Edit | Class | Vok | TypeScript |
 | --- | --- | --- | --- |
 | alias-mutation | memory | static | tests |
 | debug-print | effects | static | tests |
@@ -52,13 +52,13 @@ bin/gizlang bench/compiler/regressions/run.giz # prints the table and writes res
 | throw-on-error | errors | tests | tests |
 | fraction-order | numbers | tests | correct |
 
-- Gizlang rejects 7 of 13 edits before anything runs. TypeScript rejects 4.
+- Vok rejects 7 of 13 edits before anything runs. TypeScript rejects 4.
 - The three differences are the checks that TypeScript does not have:
   - memory: parameters cannot be mutated through an alias;
   - effects: a declared effect row forbids prints;
   - scope: shadowing is an error.
 - Logic errors reach the tests in both languages. The swapped arguments pass both, because the tests do not pin quantities.
-- `fraction-order` is a cost of Gizlang: `rate / 100` is integer division, while the floating point
+- `fraction-order` is a cost of Vok: `rate / 100` is integer division, while the floating point
   of TypeScript gives the correct answer by chance.
 
 ## What this shows, and what it does not show
@@ -70,7 +70,7 @@ It is not the claim of the roadmap:
 
 - We chose the edits.
 - The program is small.
-- The Gizlang library declares effect rows, which a TypeScript author cannot do.
+- The Vok library declares effect rows, which a TypeScript author cannot do.
 
-To find whether agents actually make fewer regressions in Gizlang, agents must make real change
+To find whether agents actually make fewer regressions in Vok, agents must make real change
 requests, with these programs as the first fixture.

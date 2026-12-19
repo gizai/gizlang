@@ -1,13 +1,13 @@
 ---
-description: Forms, actions and search in a GizApp application.
+description: Forms, actions and search in a VokApp application.
 ---
 # Forms, actions and search
 
-[Build web apps with GizApp](app.md)
+[Build web apps with VokApp](app.md)
 
 ## Handle forms and validate input
 
-GizApp derives the whole pattern from one record type ([Todo lab](../labs/todo-app.md#bind-the-page-to-the-table)):
+VokApp derives the whole pattern from one record type ([Todo lab](../labs/todo-app.md#bind-the-page-to-the-table)):
 the form, its parser and its validation. Without a model, the pattern is:
 
 1. A native `<form method="post" action={…}>`, with its URL from a route declaration.
@@ -19,9 +19,9 @@ the form, its parser and its validation. Without a model, the pattern is:
 
 - `Http.decode(text, true)` decodes one form value (`+` is a space). It gives none for a bad
   escape.
-- `gizlang/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB).
+- `vok/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB).
 - A body may come compressed (`Content-Encoding: gzip`, `deflate` or `zstd`). `Http.content(request)` undoes it
-  and `Http.contentText(request)` gives its UTF-8 text; every GizApp reader of a form, JSON or file body
+  and `Http.contentText(request)` gives its UTF-8 text; every VokApp reader of a form, JSON or file body
   (`Server.inputs`, `Server.fields`, the tools, views and sign-in) reads through them. An unknown coding is 415.
   A streamed body takes `Http.decoding(headers)`: `feed` each piece, then `finish`. A handler that stores the
   bytes as sent (S3, a relay) does not call them and keeps the header.
@@ -36,9 +36,9 @@ Mark a text field with `@File(accept, maxBytes, multiple)`. Its form control is 
 `multipart/form-data`. The field holds the file name (a JSON list of names with `multiple`), so a Shape checks that a
 file was chosen like any other value.
 
-```typescript gizlang
-import {Option} from "gizlang/core";
-import {Submit, File} from "@giz/model/model";
+```typescript vok
+import {Option} from "vok/core";
+import {Submit, File} from "@vok/model/model";
 
 @Submit("Send")
 export type Attach = {
@@ -72,11 +72,11 @@ served form.
 body { margin: 0; font-family: system-ui, sans-serif; }
 ```
 
-`style.giz`:
+`style.vok`:
 
-```typescript gizlang
+```typescript vok
 import {text as siteStyle} from "./site.css";
-import {Assets} from "@giz/app";
+import {Assets} from "@vok/app";
 
 export function style(): string { return Assets.minifyStyle(siteStyle); }
 ```
@@ -84,7 +84,7 @@ export function style(): string { return Assets.minifyStyle(siteStyle); }
 For an app with many files, `Assets.build(sources, roots, minify, maps)` reads the whole graph:
 
 - a script imports another by its logical name (`import {a} from "app/a.js"`); `import()` makes a lazy module;
-- a style sheet may `@import` another (inlined) or `layer()` it; its classes are global (a `.ghtml` file scopes its
+- a style sheet may `@import` another (inlined) or `layer()` it; its classes are global (a `.vhtml` file scopes its
   own `<style>`);
 - `var(--x)` with no fallback and no declaration, an import cycle, an import of a file that is no source, and a source
   that no root reaches are problems, not silent output;
@@ -95,7 +95,7 @@ page.
 
 ## See an edit at once
 
-Under `giz live` on this machine, the host tells an open page at once when a new generation serves. It updates the
+Under `vok live` on this machine, the host tells an open page at once when a new generation serves. It updates the
 page in place, as a link does (the stylesheets sync, the form values stay); a changed kernel reloads it. If the new
 generation cannot start, or an edit does not compile, its reason or the compiler's error covers the page until an
 edit fixes it, while the generation before keeps serving. The terminal that runs `live` shows the same error.
@@ -127,11 +127,11 @@ Put attributes on a form (`data-a`):
 
 The parts, tokens and themes of every screen are in [Design screens](design.md).
 
-GizApp includes accessible components in `@giz/app` that render standard HTML controls with proper ARIA attributes:
+VokApp includes accessible components in `@vok/app` that render standard HTML controls with proper ARIA attributes:
 
 ```html
 <script>
-import {Field, Check, Chip, Dialog, controlId, describedBy} from "@giz/app";
+import {Field, Check, Chip, Dialog, controlId, describedBy} from "@vok/app";
 
 let openDialog: bool = false;
 </script>
@@ -156,7 +156,7 @@ let openDialog: bool = false;
 
 `DateField`, `Combobox`, `Menu` and `Chart` use the native elements (`input`, `datalist`,
 `dialog`, `popover`, `svg` with a table for assistive technology), so they work without script, and the browser
-supplies the keyboard, the language and right-to-left layout. `Combobox` adds the `giz-combobox` element
+supplies the keyboard, the language and right-to-left layout. `Combobox` adds the `vok-combobox` element
 (`Web.comboboxScript()`, register it with `Server.enhancement`): the arrow keys move, Enter chooses, Escape closes, and an
 IME composition is left alone. `Web.uiStyle()` covers dark mode, `prefers-contrast`, `forced-colors`,
 `prefers-reduced-motion`, right-to-left and print.
@@ -169,7 +169,7 @@ For site navigation and data lists:
 
 ## Add search to a page
 
-A search box, its results and the marks on them use one engine: the typeahead matcher. On **GizDB** (`@giz/db/app`),
+A search box, its results and the marks on them use one engine: the typeahead matcher. On **VokDB** (`@vok/db/app`),
 `matches()` runs full BM25F over `@Model.Search` indexes with prefix matching, typos, Hangul initial consonants
 (chosung, e.g. `ㅎㅇㄹ` -> `회의록`, `ㅋㅂㄷ` -> `키보드`), and keyboard-layout conversion.
 
@@ -177,21 +177,21 @@ A search box, its results and the marks on them use one engine: the typeahead ma
 
 | Backend | `matches()` implementation | Chosung, typos, BM25F ranking |
 | --- | --- | --- |
-| **GizDB** (`@giz/db/app`) | Full BM25F over `@Model.Search` indexes | Supported natively |
-| **SQLite** (default for `app.ts` / `Sql.open`) | Case-insensitive `LIKE '%word%'` fallback | Not in SQL; use `Search.memory(docs, weights)` from `@giz/model/search` |
-| **PostgreSQL** | Emits GizDB `match()`/`score()` dialect | Use GizDB or `Search.memory` |
+| **VokDB** (`@vok/db/app`) | Full BM25F over `@Model.Search` indexes | Supported natively |
+| **SQLite** (default for `app.ts` / `Sql.open`) | Case-insensitive `LIKE '%word%'` fallback | Not in SQL; use `Search.memory(docs, weights)` from `@vok/model/search` |
+| **PostgreSQL** | Emits VokDB `match()`/`score()` dialect | Use VokDB or `Search.memory` |
 
 If your app runs on SQLite and needs Korean chosung or typo-tolerant BM25F ranking, index rows in memory with
-`Search.memory` (`@giz/model/search`):
+`Search.memory` (`@vok/model/search`):
 
-```giz
-import * as Search from "@giz/model/search";
+```vok
+import * as Search from "@vok/model/search";
 
 const index = Search.memory(items.map(p => [p.name, p.description]), [3.0, 1.0]);
 const hits = index.find(query, 20, true); // typeahead: chosung + prefix + typo + BM25F
 ```
 
-1. Mark the fields to search with `@Model.Search` (Gizlang) or `search: true` (TypeScript). On GizDB each gets a BM25 index:
+1. Mark the fields to search with `@Model.Search` (Vok) or `search: true` (TypeScript). On VokDB each gets a BM25 index:
 
    ```ts
    export type Note = { id: string; title: string; body: string };
@@ -202,7 +202,7 @@ const hits = index.find(query, 20, true); // typeahead: chosung + prefix + typo 
 
    ```html
    <script>
-   import {Marked} from "@giz/app";
+   import {Marked} from "@vok/app";
    const notes = table<Note>("id desc");
    let q = "" @url;
    const sought = q.trim();
@@ -247,7 +247,7 @@ In SQL, `match(column, query, 'typeahead')` runs the same search. Use `highlight
 list as the agent tools at `/_tools`), the subscription path and the served files. It is made from the declarations,
 so it cannot disagree with them.
 
-A site of pages (`@giz/app/pages`) answers `/_contract` from its router: each page and each endpoint with the methods
+A site of pages (`@vok/app/pages`) answers `/_contract` from its router: each page and each endpoint with the methods
 that the endpoint exports. A page event (`onclick`, a bound field) is not in the contract. It is a form action of a
 rendered page and needs that page's revision. Give an agent an endpoint or an action for each operation it must do.
 
@@ -257,7 +257,7 @@ Custom actions registered via `app.actions(() => [...])` automatically run insid
 `POST /_a/{name}` and `<form action={myAction}>`: if any table write rejects with `422` (`Model.invalid`), `403`,
 or `409` (`@Model.Version` optimistic concurrency conflict), every write in the action rolls back together.
 
-```giz
+```vok
 function checkoutAction(): Model.Action<Pages.Context, CheckoutIn, CheckoutOut> {
     return Model.action<Pages.Context, CheckoutIn, CheckoutOut>(
         "checkout", "Create an order and decrement inventory atomically",
@@ -277,6 +277,6 @@ function checkoutAction(): Model.Action<Pages.Context, CheckoutIn, CheckoutOut> 
 }
 ```
 
-In a `.ghtml` page, bind `<form action={checkout}>` with `<output if={error !== ""} role="alert">{error}</output>` (or
+In a `.vhtml` page, bind `<form action={checkout}>` with `<output if={error !== ""} role="alert">{error}</output>` (or
 per-field `<small data-err data-for="qty"></small>` slots) to display `422` validation rejections and `409` conflict
 messages inline.

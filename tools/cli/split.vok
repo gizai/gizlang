@@ -1,0 +1,1174 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Split one LLVM module from the Vok compiler into units that compile
+// separately (units.vok, a live generation). A function after a line
+// `; vok-unit: N` goes to unit N (compiler/units.vok assigns them and
+// keys them); other functions (helpers, entries) go to the base unit and
+// globals to the data unit, unless they follow such a line (they are then
+// unit N's, as its frame names and live cells are). Every unit gets the type definitions it uses and
+// declarations of what it references from other units, in first-use order,
+// so an unchanged unit is byte-identical. Internal and private symbols become
+// hidden so units can reference each other. Other comment lines are
+// dropped.
+//
+//   split(DIR, MODULE.ll)  ->  DIR/unit-data.ll, unit-base.ll, unit-N.ll
+//
+// A body or global is a span of the one module buffer, not a copy: a cold app
+// generation's IR is hundreds of MB, and copies of it took most of a build's
+// memory (STACK-APP-BUILD-OOM).
+//
+// The symbol characters are compiler/layout.vok llvmSymbolByte, as compiler/prune.vok reads them.
+import {IoError} from "vok/system";
+import * as Task from "vok/task";
+import {parseI64, newlines, zeroBytes} from "vok/text";
+import {fnv1a32} from "vok/compress";
+import {llvmSymbolByte as symbolByte, llvmSymbolEnd as symbolEnd} from "../../compiler/layout.vok";
+import {machineBound} from "./machine.vok";
+
+const MOST: i64 = 2048;
+/** Buckets for a release (releaseGroup). 1,024 bounds the relocatable ThinLTO join's module metadata while keeping edits in one
+ * stable bucket. 4,096 left a 3,724-function module almost one function per input and its 401 MB of objects reached
+ * 7.3 GB RSS in ld.lld (2026-11-19). */
+export const RELEASE_PARTS: i64 = 1024;
+/** The base functions (helpers and entries, with no unit mark) go to this many base units by the hash of their name,
+ * stable across edits. As one unit, the base was 7 MB of vokdb's IR (16,558 type helpers): a 22 s, 700 MB clang on the
+ * critical path of every cold build, and one ThinLTO module that every unit imports from (2026-10-14). */
+const BASE_PARTS: i64 = 16;
+/** The form of a keyed unit's text, in the name of its object (files.vok liveUnitToolchain): 2 since a live unit holds
+ * the string constants it names; 3 since every JIT unit has its thread locals lowered again (one compiled without it
+ * named @vok_native_frame, which the JIT cannot place, 2026-12-04). */
+export const UNIT_FORM: i64 = 3;
+/** The size above which a function compiles unoptimized: the largest the Express app's link finished at -O2 was 76k lines. */
+const HUGE: i64 = 80000;
+const HUGE_BYTES: i64 = 2000000;
+/** OWN: a function of more IR bytes than this is a unit of its own. Units take functions by their name's hash, and an edit to
+ * oracleFormat (178 KB) compiled Parser.statement (477 KB) again with it, 1.7 s of a 10.7 s --fast db edit. */
+const OWN_BYTES: i64 = 131072;
+// Below a release (a library unit at -O1 for `--fast` and tests), a function of more lines than FAST_HUGE compiles unoptimized too:
+// db's Parser.statement (11,033 lines) took 88.6 s at -O1 and 2.2 s as optnone, and every db edit that reached its unit waited
+// for it. A release keeps HUGE: the parser runs on every statement.
+const FAST_HUGE: i64 = 8000;
+const FAST_HUGE_BYTES: i64 = 300000;
+/** INLINED: a unit also holds the body of each small function it calls from another unit, as `available_externally`,
+ * so its own compile inlines the call; the object keeps none of the copy. The body is part of the caller's text, so an
+ * edit to a small function compiles its callers again, and no other unit. This is the inlining across units of a
+ * link-time optimizer with no link-time step: a unit compiled alone could not inline another unit's functions, and
+ * text.vok's byte writers stayed 75 million calls in one live edit (2026-10-15).
+ * The most lines of a body copied for a call in the unit's own code, and for a call in a copied body. At 270/135,
+ * after fault-line metadata grew small helpers, hot routines (newNode 309, findOutputByte 336, sourceText 341,
+ * packedBytes 359) fell past the cutoff and became cross-unit calls. 360/200 restores cross-unit inlining for them. */
+const INLINED_LINES: i64 = 360;
+const INLINED_NEXT_LINES: i64 = 200;
+/** A body of more bytes is not counted: over INLINED_LINES in any case. */
+const INLINED_BYTES: i64 = 40000;
+/** A function other units may copy: its definition as a copy, and its lines. */
+type Inlined = { piece: Piece; lines: i64; };
+
+/** Open-addressed byte-slice index: probes IR slices in place without slicing or UTF-8 validation. */
+type BytesMap = { keys: Vec<bytes>; vals: Vec<i64>; slots: Vec<i64>; };
+function newBytesMap(cap: i64 = 64): BytesMap {
+    return { keys: [], vals: [], slots: new Array(cap).fill(-1) };
+}
+function sameBytesAt(data: bytes, start: i64, len: i64, key: bytes): bool {
+    if (key.length !== len) { return false; }
+    let i: i64 = 0;
+    while (i + 8 <= len) {
+        if (_read_u64(data, start + i) !== _read_u64(key, i)) { return false; }
+        i += 8;
+    }
+    while (i < len) {
+        if (data[start + i] !== key[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+function bmGet(m: BytesMap, data: bytes, start: i64, end: i64): i64 {
+    const len = end - start;
+    const mask = m.slots.length - 1;
+    let slot = i64(data.hashAt(start, end) & u64(mask));
+    while (true) {
+        const entry = m.slots[slot];
+        if (entry < 0) { return -1; }
+        if (sameBytesAt(data, start, len, m.keys[entry])) { return m.vals[entry]; }
+        slot = (slot + 1) & mask;
+    }
+}
+function bmIntern(m: mut BytesMap, key: bytes, value: i64): i64 {
+    if ((m.keys.length + 1) * 2 >= m.slots.length) {
+        const cap = m.slots.length * 2;
+        const mask = cap - 1;
+        let next: Vec<i64> = new Array(cap).fill(-1);
+        for (const idx of range(0, m.keys.length)) {
+            const k = m.keys[idx];
+            let s = i64(k.hashAt(0, k.length) & u64(mask));
+            while (next[s] >= 0) { s = (s + 1) & mask; }
+            next[s] = idx;
+        }
+        m.slots = next;
+    }
+    const mask = m.slots.length - 1;
+    let slot = i64(key.hashAt(0, key.length) & u64(mask));
+    while (true) {
+        const entry = m.slots[slot];
+        if (entry < 0) {
+            m.slots[slot] = m.keys.length;
+            m.keys.push(key);
+            m.vals.push(value);
+            return value;
+        }
+        if (sameBytesAt(key, 0, key.length, m.keys[entry])) { return m.vals[entry]; }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/** A symbol: how another unit declares it ("" when none is known) and its
+ * defining unit (1 data, 2 base, 3 + N unit N; 0 none). */
+type Symbol = { declaration: bytes; unit: i64; };
+type Table = { index: BytesMap; symbols: Vec<Symbol>; };
+/** A unit line: PREFIX (a rewritten linkage) then the module's bytes from START to END. */
+type Piece = { prefix: bytes; start: i64; end: i64; };
+/** What a split module tells its linker: its `; vok-unit-key: ` lines (before the first
+ * function) and the libraries of its `; vok-link: ` lines, whole, without their newlines. */
+/** A split unit kept in memory: its file name, bytes, and whether it references @vok_marked_bytes. */
+export type UnitFile = { name: string; data: bytes; };
+/** A batch: its OBJECT (a unit's file name until it is compiled) and its MEMBERS, the names of its functions. */
+export type Batch = { object: string; members: Vec<string>; };
+/** UNITS: a BATCH split's units, not written: the caller writes only those it has no object for (partObjects).
+ * BATCHES: a BATCH split's batches, in link order. DEFINED: the names a BATCH split's module defines, without the @:
+ * only these stay global in the join (toolchain joinedObject). */
+export type Notes = {
+    keys: Vec<string>; links: Vec<string>; units: Vec<UnitFile>; batches: Vec<Batch>; defined: Vec<string>;
+};
+
+function intern(t: mut Table, name: bytes): i64 {
+    const fresh = t.symbols.length;
+    const at = bmIntern(t.index, name, fresh);
+    if (at === fresh) { t.symbols.push({ declaration: b"", unit: 0 }); }
+    return at;
+}
+export function starts(data: bytes, at: i64, end: i64, prefix: bytes): bool {
+    if (end - at < prefix.length) { return false; }
+    for (const i of range(0, prefix.length)) { if (data[at + i] !== prefix[i]) { return false; } }
+    return true;
+}
+/** `define [internal ]SIGNATURE {` or `declare SIGNATURE` as `declare [hidden ]SIGNATURE`
+ * without parameter names, so a function declares the same whether this module
+ * defines it or only declares it (a unit compiled before). */
+function functionDeclaration(data: bytes, line: i64, lineEnd: i64, internal: bool): bytes {
+    const defined = starts(data, line, lineEnd, b"define ");
+    let at = line + 8;
+    if (internal) { at = line + 16; } else if (starts(data, line, lineEnd, b"define available_externally ")) { at = line + 28; }
+    else if (defined) { at = line + 7; }
+    let end = lineEnd;
+    // A definition's attributes after its parameters ("frame-pointer"="all") are not part of the declaration: a unit
+    // compiled before declares the function without them, so they would make the base unit depend on the cache.
+    if (defined) { end -= 2; while (end > at && data[end - 1] !== 41u) { end -= 1; } }
+    if (data.indexOf(b" %", at, end) < 0) {
+        if (!defined && !internal) { return data.slice(line, end); }
+        return (internal ? b"declare hidden " : b"declare ") + data.slice(at, end);
+    }
+    let out = b"declare ";
+    if (internal) { out = b"declare hidden "; }
+    while (at < end) {
+        if (data[at] === 32u && at + 1 < end && data[at + 1] === 37u) {
+            let stop = at + 2;
+            while (stop < end && symbolByte(data[stop]) && data[stop] !== 46u && data[stop] !== 36u) { stop += 1; }
+            if (stop > at + 2 && stop < end && (data[stop] === 44u || data[stop] === 41u)) { at = stop; continue; }
+        }
+        out.push(data[at]);
+        at += 1;
+    }
+    return out;
+}
+/** The length of a global's type: the first bracketed aggregate or word of its initializer. */
+function initializerType(data: bytes, at: i64, end: i64): i64 {
+    if (at < end && (data[at] === 91u || data[at] === 123u)) {
+        let depth: i64 = 0;
+        for (const i of range(at, end)) {
+            const c = data[i];
+            if (c === 91u || c === 123u) { depth += 1; }
+            else if (c === 93u || c === 125u) { depth -= 1; if (depth === 0) { return i + 1 - at; } }
+        }
+        return end - at;
+    }
+    let i = at;
+    while (i < end && data[i] !== 32u) { i += 1; }
+    return i - at;
+}
+function indexOfByte(data: bytes, c: u64, at: i64, end: i64): i64 {
+    if (at >= end) { return -1; }
+    if (c === 64u) { return data.indexOf(b"@", at, end); }
+    if (c === 37u) { return data.indexOf(b"%", at, end); }
+    for (const i of range(at, end)) { if (data[i] === c) { return i; } }
+    return -1;
+}
+
+export function split(folder: string, input: string, constants: bool = false): bool throws IoError {
+    const notes = splitNotes(sys.readFile(input)!, false, false, "", false, false, constants);
+    if (notes === undefined) { return false; }
+    using out = sys.directory(folder);
+    for (const unit of notes.units) { out.writeFile(unit.name, unit.data); }
+    return true;
+}
+/** Split and return the module's notes. EACH groups release functions by source module in fixed
+ * buckets (`unit-eN.ll`), with the globals marked with them. A unit holds only the types it uses and defines
+ * the machine functions it calls for TRIPLE (machine.vok). */
+export function splitNotes(
+    ir: bytes, each: bool, own: bool, triple: string, batched: bool = false, inlined: bool = false,
+    constants: bool = false
+): Option<Notes> {
+    const module = withoutRoom(ir);
+    const size = module.length;
+    let t: Table = { index: newBytesMap(1024), symbols: [] };
+    let notes: Notes = { keys: [], links: [], units: [], batches: [], defined: [] };
+    let defined = false;
+    let prologue: Vec<bytes> = [];
+    // Module assembly (the kernel's trap vectors) goes to the data unit only: in each unit, its symbols were duplicates.
+    let assembly: Vec<bytes> = [];
+    let types: Vec<bytes> = [];
+    let data: Vec<Piece> = [];
+    let dataNames: Vec<string> = [];
+    let bodies: Vec<Piece> = [];
+    let bodyNames: Vec<string> = [];
+    // The compiler's machine functions (`define internal @machine_*`, freestanding.vok), by symbol: every unit that calls
+    // one defines its own copy, so it inlines. One hidden definition in another unit is a call, and a call breaks vfork
+    // (the child's next call overwrites the return address the parent returns through).
+    let machines = new Map<i64, Piece>();
+    let copied = new Map<i64, Inlined>();
+    // CONSTANTS: each string constant goes with every unit that uses it (unitText), so a unit's object needs no other
+    // part for one. A library or a live generation keeps a unit's object while it emits others (unitlibs.vok
+    // keyedLibrary, cachedUnits): the compiler writes a constant only for the code it emits, and a kept unit named a
+    // string that no part defined (a markup constant of a generic instance the generation did not make,
+    // JIT-SHARED-MARKUP-CONSTANT).
+    let strings = new Map<i64, Piece>();
+    let members: Vec<Vec<i64>> = [];
+    // The function that names an EACH or BATCH slot. Its globals travel with it.
+    let slotNames = new Map<i64, string>();
+    for (const m of range(0, MOST + BASE_PARTS)) { members.push([]); }
+    let pending: i64 = -1;
+    // EACH: the members slot of the function after the current unit mark, made by its first global or the function.
+    let marked: i64 = -1;
+    let line: i64 = 0;
+    // Pass 1: classify lines; a function's body is kept whole, its first line
+    // rewritten when its linkage becomes hidden.
+    while (line < size) {
+        let end = module.indexOf(b"\n", line);
+        if (end < 0) { end = size; }
+        const next = end + 1;
+        if (starts(module, line, end, b"define ")) {
+            // Another module's small function (withCopies): a body for the units that call it to copy, never a unit's own.
+            if (starts(module, line, end, b"define available_externally ")) {
+                const at = indexOfByte(module, 64u, line, end);
+                const symbol = intern(t, module.slice(at, symbolEnd(module, at, end)));
+                const stop = bodyStop(module, next, size);
+                t.symbols[symbol].declaration = functionDeclaration(module, line, end, false);
+                if (inlined) { copied.set(symbol, { piece: { prefix: b"", start: line, end: stop }, lines: newlines(module, next, stop) }); }
+                defined = true;
+                line = stop + 1;
+                continue;
+            }
+            const internal = starts(module, line, end, b"define internal ");
+            const at = indexOfByte(module, 64u, line, end);
+            const name = module.slice(at, symbolEnd(module, at, end));
+            const symbol = intern(t, name);
+            t.symbols[symbol].declaration = functionDeclaration(module, line, end, internal);
+            let body: Piece = { prefix: b"", start: line, end: end };
+            if (internal) { body = { prefix: b"define hidden ", start: line + 16, end: end }; }
+            const stop = bodyStop(module, next, size);
+            if (next < stop) { body.end = stop; }
+            // A function of more lines than HUGE compiles unoptimized: -O2 and ThinLTO are superlinear in one function, and
+            // the Express app's two (Node's internal/errors.js top level, 134k lines; AJV's generated validate10, 96k)
+            // held a link on one thread for over 23 minutes. Code that size is straight-line code that runs once.
+            let hugeBytes = FAST_HUGE_BYTES;
+            let hugeLines = FAST_HUGE;
+            if (each) { hugeBytes = HUGE_BYTES; hugeLines = HUGE; }
+            if (stop - next > hugeBytes && newlines(module, next, stop) > hugeLines) {
+                let close = end; while (close > line && module[close - 1] !== 123u) { close -= 1; }
+                if (close > line) {
+                    body = {
+                        prefix: body.prefix + module.slice(body.start, close - 1) + b" noinline optnone {",
+                        start: close,
+                        end: body.end
+                    };
+                }
+            }
+            if (internal && starts(name, 0, name.length, b"@machine_")) {
+                machines.set(symbol, { prefix: b"", start: line, end: body.end }); t.symbols[symbol].unit = -1;
+                defined = true;
+                line = stop + 1;
+                continue;
+            }
+            defined = true;
+            // A global body is copied too: its one definition stays global in its own unit. A library's IR keeps every
+            // function of its modules global (its dev units call one another), and with internal bodies alone a release
+            // unit of a library copied none: db's one-line isNullAt stayed 18 calls in its scan loops (2026-11-20).
+            if (inlined && stop - next <= INLINED_BYTES) {
+                const lines = newlines(module, next, stop);
+                if (
+                    lines <= INLINED_LINES && module.slice(line, end).indexOf(b" noinline", 0) < 0
+                        && module.slice(next, stop).indexOf(b"blockaddress(", 0) < 0
+                ) {
+                    const piece: Piece = internal
+                        ? { prefix: b"define available_externally hidden ", start: line + 16, end: body.end }
+                        : { prefix: b"define available_externally ", start: line + 7, end: body.end };
+                    copied.set(symbol, { piece, lines });
+                }
+            }
+            bodies.push(body);
+            bodyNames.push(string(name));
+            let slot = 1 + pending; if (pending < 0) { slot = baseSlot(name); }
+            if (each || batched) { slot = marked; if (slot < 0) { slot = members.length; members.push([]); } marked = -1; }
+            else if (own && body.end - body.start > OWN_BYTES) { slot = members.length; members.push([]); }
+            t.symbols[symbol].unit = 2 + slot;
+            members[slot].push(bodies.length - 1);
+            if (each || batched) { slotNames.set(slot, string(name)); }
+            pending = -1;
+            line = stop + 1;
+            continue;
+        }
+        // A global defined elsewhere (the runtime's, ownership.vok) is a declaration, as `declare` is.
+        // The words follow the name: found anywhere in the line, a string constant that holds them (a tool's own text of
+        // IR) was taken for a declaration, and the unit that used it did not build (16 test files of tools, 2026-11-11).
+        if (end > line && module[line] === 64u && starts(module, symbolEnd(module, line, end), end, b" = external ")) {
+            const symbol = intern(t, module.slice(line, symbolEnd(module, line, end)));
+            if (t.symbols[symbol].declaration.length === 0) {
+                t.symbols[symbol].declaration = module.slice(line, end);
+            }
+        } else if (end > line && module[line] === 64u) {
+            const nameEnd = symbolEnd(module, line, end);
+            const name = module.slice(line, nameEnd);
+            const symbol = intern(t, name);
+            let rest = nameEnd + 3;
+            const isPrivate = starts(module, rest, end, b"private ");
+            const local = isPrivate || starts(module, rest, end, b"internal ");
+            if (isPrivate) { rest += 8; } else if (local) { rest += 9; }
+            // Exported globals (the entry the host looks up) keep default visibility.
+            let rewritten = name + b" = ";
+            if (local) { rewritten = name + b" = hidden "; }
+            // A weak_odr global (compiler/runtimecall.vok vok_bind.NAME) keeps its linkage where it is defined;
+            // a declaration takes none ("external weak_odr" does not parse).
+            else if (starts(module, rest, end, b"weak_odr ")) { rest += 9; rewritten = name + b" = weak_odr "; }
+            // A global between a unit mark and its function (a frame name, a
+            // live cell) is that unit's, compiled and cached with it.
+            let owner = 1 + pending;
+            if (pending >= 0 && (each || batched)) { if (marked < 0) { marked = members.length; members.push([]); } owner = marked; }
+            // An alias goes with the function it names: in the data unit it named a declaration, and clang -O2 crashed.
+            let joined = pending >= 0;
+            if (starts(module, rest, end, b"alias ")) {
+                const at = indexOfByte(module, 64u, rest, end);
+                const target = at < 0 ? 0 : t.symbols[intern(t, module.slice(at, symbolEnd(module, at, end)))].unit;
+                if (target >= 2) { owner = target - 2; joined = true; }
+            }
+            // A string constant names no other symbol than a live generation's owner, which each copy declares.
+            if (
+                constants && !joined && isPrivate && starts(module, line, end, b"@str")
+                    && starts(module, rest, end, b"constant ") && namesOnlyOwner(module, rest, end)
+            ) {
+                strings.set(symbol, { prefix: b"", start: line, end: end });
+            }
+            if (joined) {
+                bodies.push({ prefix: rewritten, start: rest, end: end });
+                bodyNames.push(string(name));
+                members[owner].push(bodies.length - 1);
+            } else { data.push({ prefix: rewritten, start: rest, end: end }); dataNames.push(string(name)); }
+            let kind = rest;
+            // `thread_local` (or its initialexec form) and `unnamed_addr` come before `global TYPE`: the declaration keeps
+            // them and needs the type after them (a thread_local [2 x ptr] redeclared without its type broke every unit
+            // using a native callback).
+            let scan = kind;
+            if (starts(module, scan, end, b"thread_local(initialexec) ")) { scan += 26; }
+            else if (starts(module, scan, end, b"thread_local ")) { scan += 13; }
+            if (starts(module, scan, end, b"unnamed_addr ")) { scan += 13; }
+            const space = indexOfByte(module, 32u, scan, end);
+            let initializer = end;
+            if (space >= 0) { initializer = space + 1; }
+            const typeLength = initializerType(module, initializer, end);
+            let declaration = name + b" = external ";
+            if (local) { declaration += b"hidden "; }
+            declaration += module.slice(kind, initializer);
+            declaration += module.slice(initializer, initializer + typeLength);
+            t.symbols[symbol].declaration = declaration;
+            t.symbols[symbol].unit = 1;
+            if (joined) { t.symbols[symbol].unit = 2 + owner; }
+        } else if (end > line && module[line] === 37u && module.indexOf(b" = type ", line, end) >= 0) {
+            types.push(module.slice(line, end));
+        } else if (starts(module, line, end, b"declare ")) {
+            const at = indexOfByte(module, 64u, line, end);
+            const symbol = intern(t, module.slice(at, symbolEnd(module, at, end)));
+            if (t.symbols[symbol].declaration.length === 0) {
+                t.symbols[symbol].declaration = functionDeclaration(module, line, end, false);
+            }
+        } else if (starts(module, line, end, b"; vok-unit: ")) {
+            pending = parseI64(string(module.slice(line + 12, end))).valueOr(-2);
+            if (pending < 0 || pending >= MOST) {
+                sys.printError("vok: split: bad unit");
+                return undefined;
+            }
+        } else if (!defined && starts(module, line, end, b"; vok-unit-key: ")) {
+            notes.keys.push(string(module.slice(line, end)));
+        } else if (starts(module, line, end, b"; vok-link: ")) {
+            notes.links.push(string(module.slice(line, end)));
+        } else if (starts(module, line, end, b"module asm ")) {
+            assembly.push(module.slice(line, end));
+        } else if (end > line && module[line] !== 59u) {
+            prologue.push(module.slice(line, end));
+        }
+        line = next;
+    }
+    // A unit's functions in name order, so its text does not depend on where
+    // they are in the source.
+    const names = bodyNames;
+    for (const m of range(0, members.length)) { members[m].sort((a, b) => { return names[a] < names[b]; }); }
+    const first = MOST + BASE_PARTS;
+    if (each) {
+        let grouped: Vec<Vec<i64>> = []; for (const g of range(0, first + RELEASE_PARTS)) { grouped.push(g < first ? members[g] : []); }
+        let moved: Vec<i64> = [];
+        // The IR bytes of each source module, which give its number of buckets.
+        let sizes = new Map<string, i64>();
+        for (const m of range(first, members.length)) {
+            if (members[m].length === 0) { continue; }
+            const home = sourceModule(slotNames.get(m) ?? names[members[m][0]]);
+            let held: i64 = 0; for (const b of members[m]) { held += bodies[b].end - bodies[b].start; }
+            sizes.set(home, (sizes.get(home) ?? 0) + held);
+        }
+        for (const m of range(first, members.length)) {
+            if (members[m].length === 0) { moved.push(first); continue; }
+            const name = slotNames.get(m) ?? names[members[m][0]];
+            const group = first + releaseGroup(name, sizes);
+            moved.push(group); for (const b of members[m]) { grouped[group].push(b); }
+        }
+        for (const symbol of range(0, t.symbols.length)) {
+            const unit = t.symbols[symbol].unit; if (unit >= 2 + first) { t.symbols[symbol].unit = 2 + moved[unit - 2 - first]; }
+        }
+        members = grouped;
+        for (const m of range(first, members.length)) { members[m].sort((a, b) => { return names[a] < names[b]; }); }
+    }
+    // The data unit's globals in name order too: a live generation that leaves out cached units asks for the layouts in
+    // another order, and its data unit differed from the whole generation's (tests/tools/units).
+    let order: Vec<i64> = []; for (const i of range(0, data.length)) { order.push(i); }
+    const globalNames = dataNames; order.sort((a, b) => { return globalNames[a] < globalNames[b]; });
+    let ordered: Vec<Piece> = []; for (const i of order) { ordered.push(data[i]); }
+    data = ordered;
+    // Pass 2: write each unit with declarations of what it uses from others.
+    // Each unit defines only the types it uses (typeTable): with all of them, a field added to one record changed every
+    // unit, and vokdb compiled 315 of 315 units again.
+    const typeDefs = typeTable(types);
+    const parsed: Parsed = {
+        module: module, prologue: prologue, types: types, machines: machines, copied: copied, strings: strings,
+        triple: triple
+    };
+    const none: Vec<bytes> = [];
+    if (batched) {
+        const notesOf = batches(parsed, t, typeDefs, members, bodies, bodyNames, slotNames, data, assembly);
+        notes.batches = notesOf.batches;
+        for (const name of bodyNames.concat(dataNames)) {
+            let bare = name.byteSlice(1, name.byteLength);
+            if (bare.startsWith("\"")) { bare = bare.byteSlice(1, bare.byteLength - 1); }
+            notes.defined.push(bare);
+        }
+        for (const unit of notesOf.units) { notes.units.push(unit); }
+        return notes;
+    }
+    let jobs: Vec<UnitJob> = [];
+    for (const unit of range(1, members.length + 2)) {
+        let lines: Vec<Piece> = [];
+        if (unit === 1) { lines = data; } else { for (const b of members[unit - 2]) { lines.push(bodies[b]); } }
+        if (lines.length === 0 && (unit !== 1 || assembly.length === 0)) { continue; }
+        let name = `unit-${unit - 3}.ll`;
+        if (unit === 1) {
+            name = "unit-data.ll";
+        } else if (unit === 2) {
+            name = "unit-base.ll";
+        } else if (unit > MOST + 2) {
+            name = `unit-base-${unit - MOST - 2}.ll`;
+        }
+        if (unit - 2 >= MOST + BASE_PARTS) { name = `unit-e${unit - 2 - MOST - BASE_PARTS}.ll`; }
+        jobs.push({ name: name, unit: unit, lines: lines, assembly: unit === 1 ? assembly : none });
+    }
+    notes.units = runUnitJobs(parsed, t, typeDefs, jobs);
+    return notes;
+}
+type UnitJob = { name: string; unit: i64; lines: Vec<Piece>; assembly: Vec<bytes>; };
+type WorkerUnit = { index: i64; unit: UnitFile; };
+function runUnitJobs(p: Parsed, t: Table, typeDefs: TypeTable, jobs: Vec<UnitJob>): Vec<UnitFile> {
+    if (jobs.length === 0) { return []; }
+    const symCount = t.symbols.length;
+    const typeCount = p.types.length;
+    const cores = Task.cores();
+    const workers = cores < 2 ? 1 : (jobs.length < cores ? jobs.length : cores);
+    if (workers <= 1) {
+        let seen: Vec<i64> = new Array(symCount).fill(0);
+        let mark: Vec<i64> = new Array(typeCount).fill(-1);
+        let out: Vec<UnitFile> = [];
+        for (const job of jobs) {
+            const built = unitText(p, t, typeDefs, job.lines, job.assembly, job.unit, seen, mark);
+            out.push({ name: job.name, data: built.file });
+        }
+        return out;
+    }
+    // Partition jobs into `workers` balanced buckets by total IR byte size (LPT) so Task.parallel stays pure.
+    let sizes: Vec<i64> = [];
+    let order: Vec<i64> = [];
+    for (const i of range(0, jobs.length)) {
+        let sz: i64 = 0;
+        for (const piece of jobs[i].lines) { sz += piece.prefix.length + (piece.end - piece.start); }
+        sizes.push(sz);
+        order.push(i);
+    }
+    order.sort((a, b) => sizes[a] > sizes[b]);
+    let buckets: Vec<Vec<i64>> = [];
+    let loads: Vec<i64> = [];
+    for (const _w of range(0, workers)) { buckets.push([]); loads.push(0); }
+    for (const idx of order) {
+        let best: i64 = 0;
+        for (const w of range(1, workers)) { if (loads[w] < loads[best]) { best = w; } }
+        buckets[best].push(idx);
+        loads[best] += sizes[idx];
+    }
+    const assigned = buckets;
+    const chunks = Task.parallel(workers, (w: i64): Vec<WorkerUnit> => {
+        let seen: Vec<i64> = new Array(symCount).fill(0);
+        let mark: Vec<i64> = new Array(typeCount).fill(-1);
+        let local: Vec<WorkerUnit> = [];
+        for (const idx of assigned[w]) {
+            const job = jobs[idx];
+            const built = unitText(p, t, typeDefs, job.lines, job.assembly, job.unit, seen, mark);
+            local.push({ index: idx, unit: { name: job.name, data: built.file } });
+        }
+        return local;
+    });
+    let out: Vec<UnitFile> = new Array(jobs.length).fill({ name: "", data: b"" });
+    for (const chunk of chunks) {
+        for (const item of chunk) { out[item.index] = item.unit; }
+    }
+    return out;
+}
+/** What every unit of a module is written from: the module, its prologue lines, its type definitions, its machine
+ * functions by symbol, and the target TRIPLE. */
+type Parsed = {
+    module: bytes; prologue: Vec<bytes>; types: Vec<bytes>; machines: Map<i64, Piece>; copied: Map<i64, Inlined>;
+    strings: Map<i64, Piece>; triple: string;
+};
+/** A unit's text and the symbols it uses. */
+type UnitText = { file: bytes; used: Vec<i64>; };
+/** The unit UNIT of LINES (and ASSEMBLY): the prologue, the types and the declarations of what LINES use from other
+ * units, LINES, and a copy of each machine function they call. */
+function unitText(
+    p: Parsed, t: Table, typeDefs: TypeTable, lines: Vec<Piece>, assembly: Vec<bytes>, unit: i64,
+    seen: mut Vec<i64>, mark: mut Vec<i64>
+): UnitText {
+    const module = p.module;
+    let used: Vec<i64> = [];
+    let foundTypes: Vec<i64> = [];
+    let usesMachine = false;
+    for (const piece of lines) {
+        if (piece.prefix.length > 0 && scanRefs(t, typeDefs, piece.prefix, 0, piece.prefix.length, unit, used, foundTypes, seen, mark)) {
+            usesMachine = true;
+        }
+        if (scanRefs(t, typeDefs, module, piece.start, piece.end, unit, used, foundTypes, seen, mark)) {
+            usesMachine = true;
+        }
+    }
+    // The small functions of other units that this unit's code calls, and those their bodies call (INLINED): each
+    // round takes the symbols the last one added.
+    let bodies: Vec<Piece> = []; let taken = new Set<i64>();
+    if (p.copied.size() > 0 && unit !== 1) {
+        let at: i64 = 0; let most = INLINED_LINES;
+        for (const round of range(0, 2)) {
+            const stop = used.length;
+            while (at < stop) {
+                const s = used[at]; at += 1;
+                const found = p.copied.get(s);
+                if (found === undefined || t.symbols[s].unit === unit || found.lines > most) { continue; }
+                bodies.push(found.piece); taken.add(s);
+                if (found.piece.prefix.length > 0) {
+                    typesIn(typeDefs, found.piece.prefix, 0, found.piece.prefix.length, foundTypes, mark, unit);
+                }
+                if (scanRefs(t, typeDefs, module, found.piece.start, found.piece.end, unit, used, foundTypes, seen, mark)) {
+                    usesMachine = true;
+                }
+            }
+            most = INLINED_NEXT_LINES;
+        }
+    }
+    let copies: Vec<Piece> = [];
+    for (let i: i64 = 0; i < used.length; i += 1) {
+        const copy = p.machines.get(used[i]);
+        if (copy !== undefined) {
+            copies.push(copy);
+            if (uses(t, module, copy.start, copy.end, unit, used, seen)) { usesMachine = true; }
+        }
+    }
+    // The string constants of other units that this unit names, each as its own private copy (Parsed.strings).
+    if (p.strings.size() > 0) {
+        for (const s of used) {
+            const constant = p.strings.get(s);
+            if (constant !== undefined && t.symbols[s].unit !== unit) { copies.push(constant); taken.add(s); }
+        }
+        // A live copy names the owner: its declaration comes below.
+        for (const piece of copies) {
+            if (uses(t, module, piece.start, piece.end, unit, used, seen)) { usesMachine = true; }
+        }
+    }
+    const typeLines = usedTypesFrom(typeDefs, t, used, unit, p.types, foundTypes, mark);
+    let decls: Vec<bytes> = [];
+    for (const s of used) {
+        if (
+            t.symbols[s].unit !== unit && t.symbols[s].unit >= 0 && t.symbols[s].declaration.length > 0 && !taken.has(s)
+        ) {
+            decls.push(t.symbols[s].declaration);
+        }
+    }
+    let total: i64 = 0;
+    for (const line of p.prologue) { total += line.length + 1; }
+    for (const line of assembly) { total += line.length + 1; }
+    for (const line of typeLines) { total += line.length + 1; }
+    for (const line of decls) { total += line.length + 1; }
+    for (const piece of lines) { total += piece.prefix.length + (piece.end - piece.start) + 1; }
+    for (const piece of bodies) { total += piece.prefix.length + (piece.end - piece.start) + 1; }
+    for (const piece of copies) { total += (piece.end - piece.start) + 1; }
+    let file = zeroBytes(total);
+    let pos: i64 = 0;
+    for (const line of p.prologue) { file.copyFrom(pos, line, 0, line.length); pos += line.length; file[pos] = 10u; pos += 1; }
+    for (const line of assembly) { file.copyFrom(pos, line, 0, line.length); pos += line.length; file[pos] = 10u; pos += 1; }
+    for (const line of typeLines) { file.copyFrom(pos, line, 0, line.length); pos += line.length; file[pos] = 10u; pos += 1; }
+    for (const line of decls) { file.copyFrom(pos, line, 0, line.length); pos += line.length; file[pos] = 10u; pos += 1; }
+    for (const piece of lines) {
+        if (piece.prefix.length > 0) { file.copyFrom(pos, piece.prefix, 0, piece.prefix.length); pos += piece.prefix.length; }
+        const n = piece.end - piece.start;
+        if (n > 0) { file.copyFrom(pos, module, piece.start, n); pos += n; }
+        file[pos] = 10u; pos += 1;
+    }
+    for (const piece of bodies) {
+        if (piece.prefix.length > 0) { file.copyFrom(pos, piece.prefix, 0, piece.prefix.length); pos += piece.prefix.length; }
+        const n = piece.end - piece.start;
+        if (n > 0) { file.copyFrom(pos, module, piece.start, n); pos += n; }
+        file[pos] = 10u; pos += 1;
+    }
+    for (const piece of copies) {
+        const n = piece.end - piece.start;
+        if (n > 0) { file.copyFrom(pos, module, piece.start, n); pos += n; }
+        file[pos] = 10u; pos += 1;
+    }
+    // Each unit that calls a machine function defines it for TRIPLE itself (machine.vok): one definition in another
+    // unit would be a call per AES round, not an inlined instruction.
+    return { file: usesMachine ? machineBound(file, p.triple) : file, used: used };
+}
+/** Whether MODULE[from, end) names no symbol but the live generation's owner (compiler/emit.vok). */
+function namesOnlyOwner(module: bytes, from: i64, end: i64): bool {
+    let at = indexOfByte(module, 64u, from, end);
+    while (at >= 0) {
+        if (!starts(module, at, end, b"@vok_live_owner") || symbolEnd(module, at, end) !== at + 15) { return false; }
+        at = indexOfByte(module, 64u, at + 15, end);
+    }
+    return true;
+}
+/** MODULE without the comment lines of only spaces that the compiler leaves after a function's entry label: the room
+ * its entry allocas did not use (compiler/ir.vok unionRoom). Their width followed the compiler's own changes, not the
+ * function's, so a front end edit changed every unit's text, size and object key: a release candidate found 24 of
+ * 3,290 units in the store (2026-11-16). The same module when it has none. */
+function withoutRoom(module: bytes): bytes {
+    let startsOut: Vec<i64> = []; let endsOut: Vec<i64> = []; let total: i64 = 0;
+    let from: i64 = 0; let at: i64 = 0;
+    const len = module.length;
+    if (len > 1 && module[0] === 59u) {
+        let end = module.indexOf(b"\n", 1); if (end < 0) { end = len - 1; }
+        let room = end > 1;
+        for (let i: i64 = 1; i < end; i += 1) { if (module[i] !== 32u) { room = false; break; } }
+        if (room) { from = end + 1; at = end; }
+    }
+    while (at < len) {
+        const hit = module.indexOf(b"\n; ", at);
+        if (hit < 0) { break; }
+        const start = hit + 1;
+        let end = module.indexOf(b"\n", start + 2); if (end < 0) { end = len - 1; }
+        let room = true;
+        for (let i = start + 2; i < end; i += 1) { if (module[i] !== 32u) { room = false; break; } }
+        if (room) {
+            if (start > from) { startsOut.push(from); endsOut.push(start); total += start - from; }
+            from = end + 1;
+        }
+        at = end;
+    }
+    if (from === 0) { return module; }
+    if (len > from) { startsOut.push(from); endsOut.push(len); total += len - from; }
+    let kept = zeroBytes(total);
+    let pos: i64 = 0;
+    for (const i of range(0, startsOut.length)) {
+        const n = endsOut[i] - startsOut[i];
+        kept.copyFrom(pos, module, startsOut[i], n);
+        pos += n;
+    }
+    return kept;
+}
+/** BATCH: the most functions, and IR bytes, of a batch, about the units of a hashed split (units.vok). */
+/** A run of the functions in hash order, and the hash bit that cuts it next (batches). */
+type Cut = { from: i64; to: i64; bit: i64; };
+const BATCH_FUNCTIONS: i64 = 32;
+const BATCH_BYTES: i64 = 393216;
+/** A BATCH split (a joined -O1 object, toolchain joinedObject): the functions compile in batches, since a unit of one
+ * function took twice the clang time of all (18 ms a module). A batch is a function of its members alone and has no
+ * history: every build cuts all the functions the same way, and a batch's object is found by the hash of its text, on
+ * this host or in the build store. Batches that kept the last build's unchanged members differed with each host's
+ * past, so a comment in one file compiled 131 of a library's 182 batches on a slot that had not built it (2026-11-11). */
+function batches(
+    p: Parsed,
+    t: mut Table,
+    typeDefs: TypeTable,
+    members: Vec<Vec<i64>>,
+    bodies: Vec<Piece>,
+    bodyNames: Vec<string>,
+    slotNames: Map<i64, string>,
+    data: Vec<Piece>,
+    assembly: Vec<bytes>
+): Notes {
+    let notes: Notes = { keys: [], links: [], units: [], batches: [], defined: [] };
+    const none: Vec<bytes> = [];
+    let names: Vec<string> = []; let sizes: Vec<i64> = []; let missing: Vec<i64> = [];
+    for (const slot of range(0, members.length)) {
+        let size: i64 = 0; for (const b of members[slot]) { size += bodies[b].end - bodies[b].start; }
+        let name = slotNames.get(slot) ?? ""; if (name === "" && members[slot].length > 0) { name = bodyNames[members[slot][0]]; }
+        names.push(name); sizes.push(size);
+        if (members[slot].length > 0) { missing.push(slot); }
+    }
+    let order: Vec<u64> = []; for (const name of names) { order.push(fnv1a32(utf8(name))); }
+    missing.sort((a, b) => { return order[a] < order[b] || (order[a] === order[b] && names[a] < names[b]); });
+    // A group is the functions whose name hashes share a prefix of bits, cut one bit further while it is over a batch's
+    // size: its members depend on those functions alone. Filled in hash order up to the size, an edit to one function
+    // moved every later group's bounds (94 of the ai library's batches for a comment, 60 s, 2026-11-10).
+    let groups: Vec<Vec<i64>> = []; let small: Vec<i64> = [];
+    for (const slot of missing) { if (sizes[slot] > OWN_BYTES) { groups.push([slot]); } else { small.push(slot); } }
+    let open: Vec<Cut> = [{ from: 0, to: small.length, bit: 31 }];
+    while (open.length > 0) {
+        const cut = open.pop()!; if (cut.to === cut.from) { continue; }
+        let bytes: i64 = 0; for (const at of range(cut.from, cut.to)) { bytes += sizes[small[at]]; }
+        if (cut.bit < 0 || (cut.to - cut.from <= BATCH_FUNCTIONS && bytes <= BATCH_BYTES)) {
+            groups.push(small.slice(cut.from, cut.to)); continue;
+        }
+        let middle = cut.from; while (middle < cut.to && ((order[small[middle]] >> u64(cut.bit)) & 1u) === 0u) { middle += 1; }
+        open.push({ from: middle, to: cut.to, bit: cut.bit - 1 }); open.push({ from: cut.from, to: middle, bit: cut.bit - 1 });
+    }
+    let jobs: Vec<UnitJob> = [];
+    for (const g of range(0, groups.length)) {
+        let group = groups[g]; group.sort((a, b) => { return names[a] < names[b]; });
+        // The batch's own stamp, past every slot's: what its members define is no declaration in it.
+        const stamp = members.length + 3 + g;
+        let lines: Vec<Piece> = [];
+        for (const slot of group) {
+            for (const b of members[slot]) {
+                lines.push(bodies[b]);
+                const bn = utf8(bodyNames[b]);
+                const symbol = bmGet(t.index, bn, 0, bn.length);
+                if (symbol >= 0) { t.symbols[symbol].unit = stamp; }
+            }
+        }
+        let batch: Batch = { object: `unit-b${g}.ll`, members: [] };
+        for (const slot of group) { batch.members.push(names[slot]); }
+        jobs.push({ name: batch.object, unit: stamp, lines: lines, assembly: none });
+        notes.batches.push(batch);
+    }
+    if (data.length > 0 || assembly.length > 0) {
+        jobs.push({ name: "unit-data.ll", unit: 1, lines: data, assembly: assembly });
+    }
+    notes.units = runUnitJobs(p, t, typeDefs, jobs);
+    return notes;
+}
+function sameSpan(data: bytes, a: i64, b: i64, len: i64): bool {
+    let i: i64 = 0;
+    while (i + 8 <= len) {
+        if (_read_u64(data, a + i) !== _read_u64(data, b + i)) { return false; }
+        i += 8;
+    }
+    while (i < len) {
+        if (data[a + i] !== data[b + i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+type RefScanState = { lastAtStart: i64; lastAtLen: i64; lastPctStart: i64; lastPctLen: i64; sawMachine: bool; };
+function emptyRefScan(): RefScanState {
+    return { lastAtStart: -1, lastAtLen: 0, lastPctStart: -1, lastPctLen: 0, sawMachine: false };
+}
+function recordAtRef(
+    t: Table, data: bytes, start: i64, at: i64, end: i64, unit: i64,
+    used: mut Vec<i64>, seen: mut Vec<i64>, st: mut RefScanState
+): i64 {
+    const stop = symbolEnd(data, at, end);
+    const n = stop - at;
+    if (st.lastAtStart >= 0 && n === st.lastAtLen && sameSpan(data, at, st.lastAtStart, n)) { return stop; }
+    const symbol = bmGet(t.index, data, at, stop);
+    if (symbol >= 0) {
+        st.lastAtStart = at; st.lastAtLen = n;
+        if (seen[symbol] !== unit) { seen[symbol] = unit; used.push(symbol); }
+    } else if (
+        !st.sawMachine && at > start && data[at - 1] === 32u
+            && (starts(data, at, stop, b"@vok.aes_round")
+                || (starts(data, at, stop, b"@vok.clmul") && stop < end && data[stop] === 40u))
+    ) {
+        st.sawMachine = true;
+    }
+    return stop;
+}
+function recordPctRef(
+    typeDefs: TypeTable, data: bytes, at: i64, end: i64, stamp: i64,
+    foundTypes: mut Vec<i64>, mark: mut Vec<i64>, st: mut RefScanState
+): i64 {
+    if (at + 2 >= end || !typeDefs.leads[i64(data[at + 1]) * 256 + i64(data[at + 2])]) { return at + 1; }
+    const stop = symbolEnd(data, at, end);
+    const n = stop - at;
+    if (st.lastPctStart >= 0 && n === st.lastPctLen && sameSpan(data, at, st.lastPctStart, n)) { return stop; }
+    const idx = bmGet(typeDefs.index, data, at, stop);
+    if (idx >= 0) {
+        st.lastPctStart = at; st.lastPctLen = n;
+        if (mark[idx] !== stamp) { mark[idx] = stamp; foundTypes.push(idx); }
+    }
+    return stop;
+}
+/** Single SIMD pass collecting both `@` symbols (in first-use order) and `%` named types from DATA[start..end).
+ * Returns true when an uninterned `@vok.aes_round*` or `@vok.clmul` target call is seen (machineBound). */
+function scanRefs(
+    t: Table, typeDefs: TypeTable, data: bytes, start: i64, end: i64, unit: i64,
+    used: mut Vec<i64>, foundTypes: mut Vec<i64>, seen: mut Vec<i64>, mark: mut Vec<i64>
+): bool {
+    let i = start; let skip = start; let st = emptyRefScan();
+    if (end - i >= 32) {
+        const atLane = u8x32(64u);
+        const pctLane = u8x32(37u);
+        while (i + 32 <= end) {
+            const v = u8x32(data, i);
+            let hits = bitmask((v === atLane) | (v === pctLane));
+            while (hits !== 0u) {
+                const at = i + hits.trailingZeros();
+                hits = hits & (hits - 1u);
+                if (at < skip) { continue; }
+                skip = data[at] === 64u
+                    ? recordAtRef(t, data, start, at, end, unit, used, seen, st)
+                    : recordPctRef(typeDefs, data, at, end, unit, foundTypes, mark, st);
+            }
+            i += 32;
+            if (skip > i) { i = skip; }
+        }
+    }
+    if (skip > i) { i = skip; }
+    while (i < end) {
+        const ch = data[i];
+        if (ch === 64u) { i = recordAtRef(t, data, start, i, end, unit, used, seen, st); }
+        else if (ch === 37u) { i = recordPctRef(typeDefs, data, i, end, unit, foundTypes, mark, st); }
+        else { i += 1; }
+    }
+    return st.sawMachine;
+}
+/** Each symbol DATA references from START to END, in first-use order, once for UNIT. Returns true when an uninterned
+ * `@vok.aes_round*` or `@vok.clmul` target call is seen (machineBound). */
+function uses(t: Table, data: bytes, start: i64, end: i64, unit: i64, used: mut Vec<i64>, seen: mut Vec<i64>): bool {
+    let i = start; let skip = start; let st = emptyRefScan();
+    if (end - i >= 32) {
+        const atLane = u8x32(64u);
+        while (i + 32 <= end) {
+            let hits = bitmask(u8x32(data, i) === atLane);
+            while (hits !== 0u) {
+                const at = i + hits.trailingZeros();
+                hits = hits & (hits - 1u);
+                if (at < skip) { continue; }
+                skip = recordAtRef(t, data, start, at, end, unit, used, seen, st);
+            }
+            i += 32;
+            if (skip > i) { i = skip; }
+        }
+    }
+    if (skip > i) { i = skip; }
+    while (i < end) {
+        if (data[i] === 64u) { i = recordAtRef(t, data, start, i, end, unit, used, seen, st); }
+        else { i += 1; }
+    }
+    return st.sawMachine;
+}
+/** The source module in the symbol NAME (`_vok_lib_ai__llm__kv` of `@vok__vok_lib_ai__llm__kv__pairs.xHASH`,
+ * `_vok_sdk_collections` of a method of its Map), or "" for a name without one (a type helper, a closure). */
+function sourceModule(name: string): string {
+    const rest = name.byteSlice(4 < name.byteLength ? 4 : name.byteLength, name.byteLength);
+    const at = rest.byteIndexOf("_vok_");
+    if (at < 0) { return ""; }
+    let path = rest.byteSlice(at, rest.byteLength);
+    const dot = path.byteIndexOf(".");
+    if (dot >= 0) { path = path.byteSlice(0, dot); }
+    const last = path.byteLastIndexOf("__");
+    return last > 0 ? path.byteSlice(0, last) : path;
+}
+/** The IR bytes one bucket of a source module aims at. */
+const RELEASE_PART_BYTES: i64 = 1048576;
+/** The release bucket (below RELEASE_PARTS) of the function NAME. The functions of one source module go together, in
+ * as many buckets as its IR bytes (SIZES) ask, a power of two, by the hash of their names: a ThinLTO backend loads every
+ * module it imports from, and callees are mostly of the caller's own module. By the name alone, the 4,235 modules of
+ * the AI program each imported from 104 others (median; 365 at most) and their backends read 99 GB of bitcode for
+ * 962 MB of inputs: ld.lld held 11.7 GB with two jobs (2026-11-19). An edit still changes one bucket; a module that
+ * grows past a power of two moves only its own functions. A name with no module keeps its bucket by name. */
+function releaseGroup(name: string, sizes: Map<string, i64>): i64 {
+    const home = sourceModule(name);
+    const hash = i64(fnv1a32(utf8(name)));
+    let buckets: i64 = 1;
+    const held = sizes.get(home) ?? 0;
+    while (buckets < RELEASE_PARTS && buckets * RELEASE_PART_BYTES < held) { buckets = buckets * 2; }
+    return i64(fnv1a32(utf8(`${home}#${hash % buckets}`))) % RELEASE_PARTS;
+}
+/** The members slot of a base function NAME: 0 (unit-base) or MOST + K for the base unit K (unit-base-K), by an FNV-1a
+ * hash of the name. */
+function baseSlot(name: bytes): i64 {
+    const part = i64(fnv1a32(name) % u64(BASE_PARTS));
+    if (part === 0) { return 0; }
+    return MOST + part;
+}
+/** The type definitions of a module by name (`%NAME = type ...`), pre-scanned for parallel Pass 2 reads. LEADS marks
+ * the two bytes after the `%` of each name (256 × first + second): a body names a local value at almost every `%`, and
+ * only a `%` whose two bytes some type starts with is looked up. */
+type TypeTable = { index: BytesMap; leads: Vec<bool>; uses: Vec<Vec<i64>>; };
+function typeTable(types: Vec<bytes>): TypeTable {
+    let cap: i64 = 64;
+    while (cap < types.length * 2 + 1) { cap *= 2; }
+    let table: TypeTable = {
+        index: newBytesMap(cap), leads: new Array(65536).fill(false), uses: []
+    };
+    for (const i of range(0, types.length)) {
+        const p = types[i];
+        bmIntern(table.index, p.slice(0, symbolEnd(p, 0, p.length)), i);
+        if (p.length > 2) { table.leads[i64(p[1]) * 256 + i64(p[2])] = true; }
+    }
+    let mark: Vec<i64> = new Array(types.length).fill(-1);
+    for (const i of range(0, types.length)) {
+        let deps: Vec<i64> = [];
+        mark[i] = i;
+        typesIn(table, types[i], 0, types[i].length, deps, mark, i);
+        table.uses.push(deps);
+    }
+    return table;
+}
+/** Each type of TABLE that DATA names from START to END (a `%NAME`; local values match none), added once to FOUND. */
+function typesIn(
+    table: TypeTable, data: bytes, start: i64, end: i64, found: mut Vec<i64>, mark: mut Vec<i64>, stamp: i64
+): void {
+    let i = start; let skip = start; let st = emptyRefScan();
+    if (end - i >= 32) {
+        const pctLane = u8x32(37u);
+        while (i + 32 <= end) {
+            let hits = bitmask(u8x32(data, i) === pctLane);
+            while (hits !== 0u) {
+                const at = i + hits.trailingZeros();
+                hits = hits & (hits - 1u);
+                if (at < skip) { continue; }
+                skip = recordPctRef(table, data, at, end, stamp, found, mark, st);
+            }
+            i += 32;
+            if (skip > i) { i = skip; }
+        }
+    }
+    if (skip > i) { i = skip; }
+    while (i < end) {
+        if (data[i] === 37u) { i = recordPctRef(table, data, i, end, stamp, found, mark, st); }
+        else { i += 1; }
+    }
+}
+/** The type definitions a unit's scanned types and its declarations (USED, from other units than UNIT) need, with the
+ * types those name in turn, in the module's order. */
+function usedTypesFrom(
+    table: TypeTable, t: Table, used: Vec<i64>, unit: i64, types: Vec<bytes>,
+    found: mut Vec<i64>, mark: mut Vec<i64>
+): Vec<bytes> {
+    for (const s of used) {
+        const d = t.symbols[s].declaration;
+        if (t.symbols[s].unit !== unit && d.length > 0) { typesIn(table, d, 0, d.length, found, mark, unit); }
+    }
+    let at: i64 = 0;
+    while (at < found.length) {
+        const i = found[at];
+        at += 1;
+        for (const j of table.uses[i]) {
+            if (mark[j] !== unit) { mark[j] = unit; found.push(j); }
+        }
+    }
+    found.sort((a, b) => { return a < b; });
+    let out: Vec<bytes> = []; for (const i of found) { out.push(types[i]); }
+    return out;
+}
+/** The file beside the prebuilt SDK archive that holds its copies (copiesText). */
+export const COPIES_FILE = "copies.ll";
+/** Copies of other modules' small functions (copiesText): each body, the declaration of each symbol a body names,
+ * and the types. */
+export type Copies = { bodies: Map<string, bytes>; declarations: Map<string, bytes>; types: Map<string, bytes>; };
+/** The body of each function of MODULES (the prebuilt SDK's modules) that a unit of another module may copy, as the
+ * INLINED copies of one module's units: a small global function that names no local of its module and no global
+ * defined there. Each body is `define available_externally`; the declarations of what the bodies name and the type
+ * definitions follow. A release unit compiled alone could not inline an SDK function: Math.max and Math.min stayed
+ * 1,115 calls in the model tool, 23 s of the CPU of a city import (2026-11-25). */
+export function copiesText(modules: Vec<bytes>): bytes {
+    let c: Copies = { bodies: new Map<string, bytes>(), declarations: new Map<string, bytes>(), types: new Map<string, bytes>() };
+    for (const module of modules) {
+        const size = module.length;
+        // A module's locals and the globals it defines (not external), its functions' declarations, its definitions.
+        let local = new Set<string>(); let placed = new Set<string>(); let declared = new Map<string, bytes>();
+        let candidates: Vec<Piece> = [];
+        let line: i64 = 0;
+        while (line < size) {
+            let end = module.indexOf(b"\n", line); if (end < 0) { end = size; }
+            if (starts(module, line, end, b"define ")) {
+                const at = indexOfByte(module, 64u, line, end);
+                const name = string(module.slice(at, symbolEnd(module, at, end)));
+                const stop = bodyStop(module, end + 1, size);
+                if (starts(module, line, end, b"define internal ") || starts(module, line, end, b"define private ")) {
+                    local.add(name);
+                } else {
+                    declared.set(name, functionDeclaration(module, line, end, false));
+                    if (plainLinkage(module, line + 7, end) && stop - end <= INLINED_BYTES && newlines(module, end + 1, stop) <= INLINED_LINES
+                        && module.slice(line, end).indexOf(b" noinline", 0) < 0) {
+                        candidates.push({ prefix: b"", start: line, end: stop });
+                    }
+                }
+                line = stop + 1; continue;
+            }
+            if (starts(module, line, end, b"declare ")) {
+                const at = indexOfByte(module, 64u, line, end);
+                declared.set(string(module.slice(at, symbolEnd(module, at, end))), functionDeclaration(module, line, end, false));
+            } else if (end > line && module[line] === 64u) {
+                const stop = symbolEnd(module, line, end); const name = string(module.slice(line, stop));
+                if (starts(module, stop, end, b" = external ")) { declared.set(name, module.slice(line, end)); }
+                // A private constant that names no symbol (a frame's name, a string) goes with each copy: its name holds the
+                // hash of its function or bytes, so a module that has it has the same one.
+                else if (starts(module, stop, end, b" = private unnamed_addr constant ") && indexOfByte(module, 64u, stop, end) < 0) {
+                    declared.set(name, module.slice(line, end));
+                }
+                else if (starts(module, stop, end, b" = private ") || starts(module, stop, end, b" = internal ")) { local.add(name); }
+                else { placed.add(name); }
+            } else if (end > line && module[line] === 37u && module.slice(line, end).indexOf(b" = type ", 0) >= 0) {
+                const name = string(module.slice(line, symbolEnd(module, line, end)));
+                if (!c.types.has(name)) { c.types.set(name, module.slice(line, end)); }
+            }
+            line = end + 1;
+        }
+        for (const piece of candidates) {
+            const body = module.slice(piece.start, piece.end);
+            if (body.indexOf(b"blockaddress(", 0) >= 0 || body.indexOf(b" !", 0) >= 0) { continue; }
+            const named = symbolsOf(body, 64u);
+            const own = named[0];
+            if (c.bodies.has(own)) { continue; }
+            let fits = true;
+            for (const name of named) {
+                if (name !== own && (local.has(name) || placed.has(name) || !declared.has(name))) { fits = false; break; }
+            }
+            if (!fits) { continue; }
+            c.bodies.set(own, b"define available_externally " + body.slice(7, body.length));
+            for (const name of named) { if (name !== own && !c.declarations.has(name)) { c.declarations.set(name, declared.get(name)!); } }
+        }
+    }
+    let out = b"";
+    for (const entry of c.types.entries()) { out += entry.second; out.push(10u); }
+    for (const entry of c.declarations.entries()) { out += entry.second; out.push(10u); }
+    for (const entry of c.bodies.entries()) { out += entry.second; out.push(10u); }
+    return out;
+}
+/** The copies in TEXT (copiesText). */
+export function copiesOf(text: bytes): Copies {
+    let c: Copies = { bodies: new Map<string, bytes>(), declarations: new Map<string, bytes>(), types: new Map<string, bytes>() };
+    const size = text.length; let line: i64 = 0;
+    while (line < size) {
+        let end = text.indexOf(b"\n", line); if (end < 0) { end = size; }
+        if (starts(text, line, end, b"define ")) {
+            const at = indexOfByte(text, 64u, line, end);
+            const stop = bodyStop(text, end + 1, size);
+            c.bodies.set(string(text.slice(at, symbolEnd(text, at, end))), text.slice(line, stop));
+            line = stop + 1; continue;
+        }
+        if (end > line && text[line] === 37u) { c.types.set(string(text.slice(line, symbolEnd(text, line, end))), text.slice(line, end)); }
+        else if (end > line) {
+            const at = indexOfByte(text, 64u, line, end);
+            if (at >= 0) { c.declarations.set(string(text.slice(at, symbolEnd(text, at, end))), text.slice(line, end)); }
+        }
+        line = end + 1;
+    }
+    return c;
+}
+/** MODULE with the copies C of the functions it declares, and of those their bodies call (the two rounds of INLINED),
+ * in place of their declarations; the declarations and types the copies need come after. */
+export function withCopies(module: bytes, c: Copies): bytes {
+    if (c.bodies.size() === 0) { return module; }
+    const size = module.length;
+    let present = new Set<string>(); let declaredAt = new Map<string, Piece>(); let typed = new Set<string>();
+    let line: i64 = 0;
+    while (line < size) {
+        let end = module.indexOf(b"\n", line); if (end < 0) { end = size; }
+        if (starts(module, line, end, b"define ")) {
+            const at = indexOfByte(module, 64u, line, end); present.add(string(module.slice(at, symbolEnd(module, at, end))));
+        } else if (starts(module, line, end, b"declare ")) {
+            const at = indexOfByte(module, 64u, line, end); const name = string(module.slice(at, symbolEnd(module, at, end)));
+            declaredAt.set(name, { prefix: b"", start: line, end: end + 1 });
+        } else if (end > line && module[line] === 64u) {
+            present.add(string(module.slice(line, symbolEnd(module, line, end))));
+        } else if (end > line && module[line] === 37u && module.slice(line, end).indexOf(b" = type ", 0) >= 0) {
+            typed.add(string(module.slice(line, symbolEnd(module, line, end))));
+        }
+        line = end + 1;
+    }
+    let wanted: Vec<string> = []; let taken = new Set<string>();
+    for (const name of declaredAt.keys()) { if (c.bodies.has(name)) { wanted.push(name); taken.add(name); } }
+    const first = wanted.length;
+    for (const k of range(0, first)) {
+        for (const name of symbolsOf(c.bodies.get(wanted[k])!, 64u)) {
+            if (c.bodies.has(name) && !present.has(name) && taken.add(name)) { wanted.push(name); }
+        }
+    }
+    if (wanted.length === 0) { return module; }
+    let tail = b""; let added = new Set<string>(); let pending: Vec<bytes> = [];
+    for (const name of wanted) {
+        const body = c.bodies.get(name)!; pending.push(body); tail += body; tail.push(10u);
+        for (const named of symbolsOf(body, 64u)) {
+            if (present.has(named) || declaredAt.has(named) || taken.has(named) || !added.add(named)) { continue; }
+            const declaration = c.declarations.get(named);
+            if (declaration !== undefined) { tail += declaration!; tail.push(10u); pending.push(declaration!); }
+        }
+    }
+    // The types the copies name, and those the types name.
+    let k: i64 = 0;
+    while (k < pending.length) {
+        for (const name of symbolsOf(pending[k], 37u)) {
+            const definition = c.types.get(name);
+            if (definition !== undefined && typed.add(name)) { tail += definition!; tail.push(10u); pending.push(definition!); }
+        }
+        k += 1;
+    }
+    let cut: Vec<Piece> = []; for (const k2 of range(0, first)) { cut.push(declaredAt.get(wanted[k2])!); }
+    cut.sort((a, b) => { return a.start < b.start; });
+    let out = b""; let from: i64 = 0;
+    for (const piece of cut) { out += module.slice(from, piece.start); from = piece.end; }
+    out += module.slice(from, size);
+    if (out.length > 0 && out[out.length - 1] !== 10u) { out.push(10u); }
+    return out + tail;
+}
+/** The symbols of SIGIL (`@` or `%`) that DATA names, each once, in order. */
+function symbolsOf(data: bytes, sigil: u64): Vec<string> {
+    let out: Vec<string> = []; let seen = new Set<string>();
+    let at = indexOfByte(data, sigil, 0, data.length);
+    while (at >= 0) {
+        const stop = symbolEnd(data, at, data.length);
+        const name = string(data.slice(at, stop));
+        if (stop > at + 1 && seen.add(name)) { out.push(name); }
+        at = indexOfByte(data, sigil, stop, data.length);
+    }
+    return out;
+}
+/** Whether the definition after `define ` at AT has no linkage word that `available_externally` cannot replace. */
+function plainLinkage(data: bytes, at: i64, end: i64): bool {
+    for (const word of [b"weak", b"linkonce", b"private", b"internal", b"available_externally", b"extern", b"common", b"appending"]) {
+        if (starts(data, at, end, word)) { return false; }
+    }
+    return true;
+}
+/** The end of the body whose first line starts at NEXT: after its closing `}`. */
+function bodyStop(module: bytes, next: i64, size: i64): i64 {
+    if (starts(module, next, size, b"}\n")) { return next + 1; }
+    const close = module.indexOf(b"\n}\n", next);
+    return close >= 0 ? close + 2 : size;
+}
+/** The copies beside the SDK archive ARCHIVE (COPIES_FILE): none for "" or an SDK without them. */
+export function copiesBeside(archive: string): Copies {
+    const file = `${archive.byteSlice(0, archive.byteLastIndexOf("/") + 1)}${COPIES_FILE}`;
+    return copiesOf(archive === "" || !sys.exists(file) ? b"" : sys.readFile(file).valueOr(b""));
+}

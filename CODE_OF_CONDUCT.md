@@ -4,5 +4,5 @@ This project follows the [Contributor Covenant 2.1](https://www.contributor-cove
 Be kind, assume good intent, and keep the discussion on the work.
 
 Report unacceptable behavior privately through
-[GitHub](https://github.com/gizai/gizlang/security/advisories/new) with "Conduct" in the title. The maintainers read every report, keep the reporter's
+[GitHub](https://github.com/vok-sh/vok/security/advisories/new) with "Conduct" in the title. The maintainers read every report, keep the reporter's
 identity private, and may remove comments, commits or people from the project.

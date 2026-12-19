@@ -1,5 +1,5 @@
 // lastIndexOf starts at fromIndex (clamped; NaN is the end), in ASCII and non-ASCII text; and index reads in a long
-// non-ASCII text keep their place forward and back (object.giz walk).
+// non-ASCII text keep their place forward and back (object.vok walk).
 const a = "abcabcabc";
 console.log(a.lastIndexOf("abc"), a.lastIndexOf("abc", 5), a.lastIndexOf("abc", 2), a.lastIndexOf("abc", -4), a.lastIndexOf("abc", NaN), a.lastIndexOf("c", 100), a.lastIndexOf("", 4));
 const u = "éabé".repeat(100) + "end";

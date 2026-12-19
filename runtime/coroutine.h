@@ -3,8 +3,8 @@
 
 /* Shared coroutine stack management and context-switch function types for
  * native language bridges (runtime/cpython.c and runtime/napi.c). */
-#ifndef GIZLANG_COROUTINE_H
-#define GIZLANG_COROUTINE_H
+#ifndef VOK_COROUTINE_H
+#define VOK_COROUTINE_H
 
 #include <stddef.h>
 #include <sys/mman.h>

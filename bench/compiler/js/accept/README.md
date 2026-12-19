@@ -1,7 +1,7 @@
 # JavaScript acceptance benchmarks
 
 Six small programs that the JavaScript lane must run faster than Bun.
-Each is plain JavaScript: Node and Bun run the same file, and `bin/gizlang build` adds the script header itself.
+Each is plain JavaScript: Node and Bun run the same file, and `bin/vok build` adds the script header itself.
 
 | File | Measures |
 | --- | --- |
@@ -13,8 +13,8 @@ Each is plain JavaScript: Node and Bun run the same file, and `bin/gizlang build
 | `rx.js` | `RegExp.prototype.exec` with captures, then `parseFloat` |
 
 ```sh
-bin/gizlang run bench/compiler/js/accept/run.giz            # all six
-bin/gizlang run bench/compiler/js/accept/run.giz rx obj     # some
+bin/vok run bench/compiler/js/accept/run.vok            # all six
+bin/vok run bench/compiler/js/accept/run.vok rx obj     # some
 ```
 
 The runner builds each file with `--release`, runs the program, `node` and `bun` three times each under
@@ -26,7 +26,7 @@ from Node's. Use a quiet machine; for small changes compare instruction counts (
 2026-10-14, commit 7f28765c, a build host (32 cores), 1-minute load 19.7 during the run. Best of 3 wall time, peak RSS.
 The machine was shared, so treat differences under 0.02 s as noise.
 
-| Benchmark | Gizlang | Node 22 | Bun | Same output |
+| Benchmark | Vok | Node 22 | Bun | Same output |
 | --- | --- | --- | --- | --- |
 | fib | 0.09 s, 8 MB | 0.03 s, 48 MB | 0.01 s, 35 MB | yes |
 | loop | 0.14 s, 7 MB | 0.06 s, 49 MB | 0.04 s, 35 MB | yes |

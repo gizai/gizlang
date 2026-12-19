@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// <giz-desktop data-src="wss://…">: a Computer's desktop over VNC (noVNC's RFB) through the Cell's byte tunnel. The remote screen
+// <vok-desktop data-src="wss://…">: a Computer's desktop over VNC (noVNC's RFB) through the Cell's byte tunnel. The remote screen
 // takes the element's size (the server resizes its display, so text stays sharp), and keys and the pointer go to it while it has
 // focus. The server writes it empty: it makes its screen and a state line, and data-s is "connecting", "open" or "closed".
 // With data-tickets (the page's action, POST with the JSON data-ask, which answers {speaker, microphone}) the buttons of the bar
@@ -33,11 +33,11 @@ class Play extends AudioWorkletProcessor {
 class Record extends AudioWorkletProcessor {
   process(inputs) { const c = inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; }
 }
-registerProcessor("giz-play", Play);
-registerProcessor("giz-record", Record);
+registerProcessor("vok-play", Play);
+registerProcessor("vok-record", Record);
 `;
 
-class GizDesktop extends HTMLElement {
+class VokDesktop extends HTMLElement {
   static observedAttributes = ["data-src"];
 
   attributeChangedCallback(name, prev, next) {
@@ -151,7 +151,7 @@ class GizDesktop extends HTMLElement {
   // Play what the desktop plays: the tunnel's bytes are interleaved stereo samples; an odd byte waits for the next message.
   async speak(url) {
     const audio = await this.context();
-    const node = new AudioWorkletNode(audio, "giz-play", { outputChannelCount: [2] });
+    const node = new AudioWorkletNode(audio, "vok-play", { outputChannelCount: [2] });
     node.connect(audio.destination);
     const socket = new WebSocket(url, "binary");
     socket.binaryType = "arraybuffer";
@@ -183,7 +183,7 @@ class GizDesktop extends HTMLElement {
   async record(url, media) {
     const audio = await this.context();
     const source = audio.createMediaStreamSource(media);
-    const node = new AudioWorkletNode(audio, "giz-record");
+    const node = new AudioWorkletNode(audio, "vok-record");
     const socket = new WebSocket(url, "binary");
     const cleanup = () => {
       source.disconnect(); node.disconnect();
@@ -203,4 +203,4 @@ class GizDesktop extends HTMLElement {
     return stop;
   }
 }
-customElements.define("giz-desktop", GizDesktop);
+customElements.define("vok-desktop", VokDesktop);

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// app/sys/client.giz in a browser: the elements of a page's client section and its bindings. A binding is a closure of the
+// app/sys/client.vok in a browser: the elements of a page's client section and its bindings. A binding is a closure of the
 // page's module. A turn (an event the kernel hands over, or an answer to a call) runs its code, then renders every binding.
 // The events themselves are the kernel's (data-on, kernel/elements.js): this file adds no listener.
 const nodes = [];
@@ -31,7 +31,7 @@ export function register(dispatch) {
   for (let i = bindings.length - 1; i >= 0; i -= 1) {
     if (!bindings[i].el || !bindings[i].el.isConnected) bindings.splice(i, 1);
   }
-  globalThis.gizClient = (name, body) => turn(() => dispatch(name, body));
+  globalThis.vokClient = (name, body) => turn(() => dispatch(name, body));
 }
 export function render() {
   for (let i = bindings.length - 1; i >= 0; i -= 1) {

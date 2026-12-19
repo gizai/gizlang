@@ -1,0 +1,1167 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+// The network of a native host. Every request of a page (its document, style sheets, scripts, pictures and its
+// scripts' own fetches) goes through one Network: connections stay open per origin (a vok/tls pool, which also
+// keeps each TLS session, and speaks HTTP/2 to the origins that choose it), requests run as tasks, at most PER_ORIGIN at once to an origin, bodies come compressed,
+// each request has a deadline, and a GET's answer is kept, so a page asks for each URL once. The browser's own sites
+// (vok://NAME, its VHTML apps) are served by this program on Unix sockets, to their own pages only.
+import * as Locale from "vok/locale";
+import * as Wire from "vok/wire";
+import {Stream, IoError} from "vok/system";
+import {parseInt} from "vok/text";
+import * as Task from "vok/task";
+import * as Http from "vok/http";
+import {poolDefaults} from "vok/http";
+import {pool, client} from "vok/tls";
+import {WebUrl, webUrl, percentDecode, filePath} from "vok/url";
+import {base64Decode} from "vok/text";
+import {AGENT, SOCKET_OPENED, SOCKET_TEXT, SOCKET_BINARY, SOCKET_CLOSED, X_VOK_ORIGIN, X_VOK_CREDS} from "./script.vok";
+export {X_VOK_ORIGIN, X_VOK_CREDS};
+import {Cache, fresh, conditions} from "./cache.vok";
+
+/** The close code of a page that leaves (RFC 6455 7.4.1). */
+const CLOSE_GOING_AWAY = 1001;
+/** The most redirects one request follows, as browsers stop at about twenty. */
+const REDIRECTS = 20;
+/** The most requests open to one origin at once. An origin that speaks HTTP/2 carries them on one connection; one
+ * that speaks HTTP/1.1 takes a connection for each (2026-11-11, naver.com: 32 and 6 loaded in the same time). */
+const PER_ORIGIN = 32;
+/** The most milliseconds one request takes with its redirects: a server that never answers costs a page this, never
+ * a hang. It is longer than a VokApp server lets a handler run (30 s, app.vok serving), so a slow action ends with the
+ * server's own answer, never with a page that lost what the person typed. */
+const REQUEST_MS = 35000;
+/** A document asked for before its move (prefetch) is the move's own answer for this long; an older one is asked again. */
+const PREFETCH_MS = 5000;
+/** The pieces of a document's body that wait for its parser (document): the request's task waits when they are full. */
+const PIECES = 32;
+
+/** How soon a request goes when its origin has no free slot (Lane): the lower goes first, and among equals the one
+ * that asked first. The document of a move; what holds the first paint back (a style sheet, a script the parser waits
+ * for); a script's own request and a late script; a picture in the first screen; a picture below it and a frame; and
+ * what nobody waits for (a lazy picture, a prefetch). It is also the request's urgency for the server (RFC 9218). */
+export const P_DOCUMENT = 0;
+export const P_BLOCKING = 1;
+export const P_SCRIPT = 2;
+export const P_VISIBLE = 3;
+export const P_LATER = 4;
+export const P_IDLE = 5;
+
+/** An answer: its status (0 when none came, with the reason in error), headers, decoded body, and the URL that gave it
+ * after redirects. */
+export type Got = { status: i64; headers: Vec<Http.Header>; body: bytes; url: string; error: string; };
+
+/** A request that waits for a slot of its origin: its key, its priority, and the channel its slot comes on, made by the
+ * task that started it (a channel ends with the task that made it). */
+type Waiter = { key: string; priority: i64; gate: Task.Channel<bool>; };
+/** The slots of one origin, PER_ORIGIN at most: a request enters, and leaves when it ended. When none is free the
+ * requests wait, and a slot that frees goes to the one with the lowest priority number. This is the one scheduler of
+ * the page's requests: who asks (the parser, a layout, a script) only says how soon it needs the answer. */
+class Lane {
+    open: i64 = 0;
+    waiting: Vec<Waiter> = [];
+    constructor() {}
+    enter(w: Waiter): void {
+        if (this.open < PER_ORIGIN) { this.open += 1; return; }
+        this.waiting.push(w);
+        const slot = Task.receive(w.gate);
+    }
+    leave(): void {
+        if (this.waiting.length === 0) { this.open -= 1; return; }
+        let best = 0;
+        for (let i = 1; i < this.waiting.length; i += 1) { if (this.waiting[i].priority < this.waiting[best].priority) { best = i; } }
+        const next = this.waiting[best];
+        let rest: Vec<Waiter> = [];
+        for (let i = 0; i < this.waiting.length; i += 1) { if (i !== best) { rest.push(this.waiting[i]); } }
+        this.waiting = rest;
+        // The slot goes over as it is: open does not change.
+        const handed = Task.send(next.gate, true);
+    }
+    /** The waiting request KEY goes no later than PRIORITY says. */
+    raise(key: string, priority: i64): void {
+        for (let i = 0; i < this.waiting.length; i += 1) {
+            const w = this.waiting[i];
+            if (w.key === key && w.priority > priority) { this.waiting[i] = { ...w, priority }; }
+        }
+    }
+}
+/** A document whose head is in and whose body is not read yet (Network.document): its answer, the key and the request
+ * headers its content is kept under ("": not kept), and when it was asked. */
+type Head = Task.Channel<bytes>;
+
+/** A cookie a site set (RFC 6265bis): the host it is of (HOSTONLY), or the domain whose hosts it goes to; the path it
+ * is under; who gets it (SAMESITE: "strict", "lax" or "none"); and when it ends (EXPIRES in ms; 0: with the session). */
+export type Cookie = {
+    name: string; value: string; domain: string; hostOnly: bool; path: string;
+    secure: bool; httpOnly: bool; sameSite: string; expires: i64;
+};
+function ended(c: Cookie, now: i64): bool { return c.expires !== 0 && c.expires <= now; }
+/** How a page's request reaches a URL: from another origin (CROSS), within the page's site (SAMESITE), and with the
+ * cookies (CREDS). */
+type Access = { cross: bool; sameSite: bool; creds: bool; };
+
+/** Where a request to an http or https URL goes: its origin and its target. */
+type Hop = { origin: Http.Origin; target: string; };
+/** The headers (name, value, ...) a request carries on from FROM to TO after a redirect: all of them within one
+ * origin, and no Authorization to another one (Fetch, HTTP-redirect fetch): the credential was the first site's. */
+function carried(headers: Vec<string>, from: WebUrl, to: WebUrl): Vec<string> {
+    if (from.scheme === to.scheme && from.host === to.host && from.port === to.port) { return headers; }
+    let out: Vec<string> = [];
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+        const name = headers[i].toLowerCase();
+        if (name !== "authorization" && name !== "proxy-authorization") { out.push(headers[i]); out.push(headers[i + 1]); }
+    }
+    return out;
+}
+function hopOf(url: WebUrl): Hop {
+    const secure = url.scheme === "https";
+    return { origin: { secure, host: url.host, port: url.port >= 0 ? url.port : (secure ? 443 : 80) },
+        target: `/${url.path.join("/")}${url.hasQuery ? `?${url.query}` : ""}` };
+}
+function pathOf(url: WebUrl): string { return `/${url.path.join("/")}`; }
+function secureUrl(url: WebUrl): bool {
+    const h = url.host.toLowerCase();
+    return url.scheme === "https" || url.scheme === "wss" || url.scheme === "vok"
+        || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+function isIpHost(host: string): bool {
+    if (host === "" || host.includes(":")) { return true; }
+    for (let i = 0; i < host.byteLength(); i += 1) {
+        const b = host.byteAt(i);
+        if ((b < 48u || b > 57u) && b !== 46u) { return false; }
+    }
+    return true;
+}
+function siteKey(host: string): string {
+    const h = host.toLowerCase();
+    if (isIpHost(h) || !h.includes(".")) { return h; }
+    const parts = h.split(".");
+    if (parts.length < 2) { return h; }
+    return `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+}
+function sameSiteOf(fromOrigin: string, to: WebUrl): bool {
+    if (fromOrigin === "") { return true; }
+    const from = webUrl(fromOrigin, undefined);
+    if (from === undefined) { return false; }
+    const fs = from.scheme === "wss" ? "https" : from.scheme === "ws" ? "http" : from.scheme;
+    const ts = to.scheme === "wss" ? "https" : to.scheme === "ws" ? "http" : to.scheme;
+    return fs === ts && siteKey(from.host) === siteKey(to.host);
+}
+function domainMatches(host: string, domain: string, hostOnly: bool): bool {
+    const h = host.toLowerCase();
+    const d = domain.toLowerCase();
+    if (hostOnly) { return h === d; }
+    return h === d || (!isIpHost(h) && h.endsWith(`.${d}`));
+}
+function validCookieDomain(host: string, raw: string): Option<string> {
+    const h = host.toLowerCase();
+    let d = raw.trim().toLowerCase();
+    if (d.startsWith(".")) { d = d.slice(1); }
+    if (d === "" || d.endsWith(".")) { return undefined; }
+    if (isIpHost(h)) { return d === h ? d : undefined; }
+    // Prevent setting cookies on a single-label TLD when the request host is dotted.
+    if (h.includes(".") && !d.includes(".")) { return undefined; }
+    return h === d || h.endsWith(`.${d}`) ? d : undefined;
+}
+function defaultCookiePath(reqPath: string): string {
+    if (!reqPath.startsWith("/")) { return "/"; }
+    const cut = reqPath.lastIndexOf("/");
+    return cut <= 0 ? "/" : reqPath.slice(0, cut);
+}
+function pathMatches(reqPath: string, cookiePath: string): bool {
+    if (reqPath === cookiePath) { return true; }
+    if (!reqPath.startsWith(cookiePath)) { return false; }
+    return cookiePath.endsWith("/") || reqPath.slice(cookiePath.length, cookiePath.length + 1) === "/";
+}
+function headerPair(extra: Vec<string>, name: string): string {
+    for (let i = 0; i + 1 < extra.length; i += 2) {
+        if (extra[i].toLowerCase() === name) { return extra[i + 1]; }
+    }
+    return "";
+}
+function isSimpleMethod(method: string): bool {
+    return method === "GET" || method === "HEAD" || method === "POST";
+}
+function isSimpleRequestHeader(name: string, value: string): bool {
+    if (name === "accept" || name === "accept-language" || name === "content-language" || name === "range") { return true; }
+    if (name === "content-type") {
+        const mime = value.split(";")[0].trim().toLowerCase();
+        return mime === "application/x-www-form-urlencoded" || mime === "multipart/form-data" || mime === "text/plain";
+    }
+    return false;
+}
+/** Whether the network writes the header NAME itself: a script's value of it is not sent. */
+function owned(name: string): bool {
+    return name === X_VOK_ORIGIN || name === X_VOK_CREDS || name === "accept-encoding" || name === "connection"
+        || name === "content-length" || name === "host" || name === "origin" || name === "cookie" || name.startsWith("sec-fetch-");
+}
+function preflightHeaders(extra: Vec<string>): Vec<string> {
+    let out: Vec<string> = [];
+    for (let i = 0; i + 1 < extra.length; i += 2) {
+        const name = extra[i].toLowerCase();
+        if (!owned(name) && !isSimpleRequestHeader(name, extra[i + 1]) && !out.includes(name)) { out.push(name); }
+    }
+    return out;
+}
+function csvTokens(value: string): Vec<string> { return value.split(",").map(part => part.trim().toLowerCase()).filter(t => t !== ""); }
+function corsAllowsOrigin(pageOrigin: string, headers: Vec<Http.Header>, includeCreds: bool): bool {
+    const acao = field(headers, "access-control-allow-origin").trim();
+    if (acao === "") { return false; }
+    if (includeCreds) {
+        const acac = field(headers, "access-control-allow-credentials").trim().toLowerCase();
+        return acac === "true" && acao !== "*" && acao === pageOrigin;
+    }
+    return acao === "*" || acao === pageOrigin;
+}
+function isSafelistedResponseHeader(name: string): bool {
+    return name === "cache-control" || name === "content-language" || name === "content-length"
+        || name === "content-type" || name === "expires" || name === "last-modified" || name === "pragma";
+}
+function filterCorsHeaders(headers: Vec<Http.Header>, crossOrigin: bool, includeCreds: bool): Vec<Http.Header> {
+    const exposed = crossOrigin ? csvTokens(field(headers, "access-control-expose-headers")) : [];
+    const allowAll = !includeCreds && exposed.includes("*");
+    let out: Vec<Http.Header> = [];
+    for (const h of headers) {
+        const name = h.name.toLowerCase();
+        if (name === "set-cookie" || name === "set-cookie2") { continue; }
+        if (!crossOrigin || allowAll || isSafelistedResponseHeader(name) || exposed.includes(name)) { out.push(h); }
+    }
+    return out;
+}
+/** The file name a Content-Disposition of HEADERS gives (RFC 6266; filename* before filename), without its folders;
+ * "" when it gives none. */
+export function dispositionName(headers: Vec<Http.Header>): string {
+    let star = ""; let plain = "";
+    for (const part of field(headers, "content-disposition").split(";")) {
+        const cut = part.indexOf("=");
+        const key = cut < 0 ? "" : part.slice(0, cut).trim().toLowerCase();
+        let v = part.slice(cut + 1).trim();
+        if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) { v = v.slice(1, v.length - 1); }
+        if (key === "filename*") { const coded = v.indexOf("''"); star = string(percentDecode(utf8(coded < 0 ? v : v.slice(coded + 2)))); }
+        else if (key === "filename") { plain = v; }
+    }
+    const chosen = star !== "" ? star : plain;
+    const slash = chosen.lastIndexOf("/"); const back = chosen.lastIndexOf("\\");
+    const base = chosen.slice((slash > back ? slash : back) + 1).replaceAll("\u0000", "").trim();
+    return base === "." || base === ".." ? "" : base;
+}
+/** An atomically reserved download destination: final path, temporary .part path, and open exclusive fd. */
+export type ReservedDownload = { path: string; part: string; fd: i64; };
+
+export class Network {
+    connections: Http.Pool;
+    /** The browser's own sites, vok://NAME: the Unix socket each serves on (a VokApp app of this program, App.Serving.at),
+     * reached through `local`. Only a page of such a site reaches them (trusted): a web page's requests to them fail. */
+    sites: Sites;
+    local: Http.Pool;
+    trusted: bool = false;
+    /** Whether the page shown is a file, which alone reads files: a web page's fetch of file:///home/... fails. */
+    files: bool = false;
+    /** The document a move goes to, which may be a site's page or a file while a web page is still shown (View.begin). */
+    admitted: string = "";
+    /** The page's open WebSockets by number, and the next number. */
+    sockets: Map<i64, Http.WebSocket> = new Map();
+    socketTasks: Map<i64, Task.Task<bool>> = new Map();
+    socketsMade: i64 = 0;
+    /** The streamed requests (stream) by number: the open answer, its task, and whether the page stopped it. */
+    streams: Map<i64, Http.Incoming> = new Map();
+    streamTasks: Map<i64, Task.Task<bool>> = new Map();
+    streamStops: Map<i64, bool> = new Map();
+    streamsMade: i64 = 0;
+    /** The URLs of documents a view goes to (View.begin): an answer of a file to them is a download (follow). */
+    documents: Map<string, bool> = new Map();
+    /** Stored cookies with RFC 6265bis attributes (domain, path, Secure, HttpOnly, SameSite, expiry). */
+    cookies: Vec<Cookie> = [];
+    /** The file the cookies are kept in between runs (keepIn); "" keeps them for this run only. */
+    private jar: string = "";
+    /** The Accept-Language of each request and WebSocket: the person's language (their environment's). A VokApp page
+     * answers in it until they pick one. */
+    languages: string = Locale.acceptOf(Locale.preferred());
+    /** Called, from the task that got it, when a request ends or a WebSocket has an event: the host of a live page wakes
+     * its loop with it (View.pump). */
+    wake: () => void = (): void => {};
+    /** Asks the user whether the page of ORIGIN may use KINDS ("camera", "microphone", space-separated); ANSWER gets the
+     * answer once, later. A window sets it; with no window to ask in, a page may use none. */
+    permit: (origin: string, kinds: string, answer: (allowed: bool) => void) => void =
+        (origin, kinds, answer): void => { answer(false); };
+    /** The open descriptor of the device KIND ("camera", "microphone") the window handed after the user allowed it, taken
+     * once: -1 when this process opens its own (no window hands it any), -2 when none was handed. */
+    device: (kind: string) => i64 = (kind: string): i64 => -1;
+    /** The slots of each origin (Lane): a request takes one, and waits by its priority while PER_ORIGIN are taken. */
+    lanes: Map<string, Lane> = new Map();
+    pending: Map<string, Task.Task<Got>> = new Map();
+    answers: Map<string, Got> = new Map();
+    /** The kept answers of plain GETs (cache.vok): follow asks it at each hop. In memory, and in files once a host opens
+     * a folder (Cache.open). SITE is the host of the page shown, which the answers are kept under. */
+    cache: Cache = new Cache();
+    site: string = "";
+    /** The URL whose next request asks its server even when its kept answer is fresh (a reload's document). */
+    revalidate: string = "";
+    /** The documents whose head is in and whose body document() reads, by the URL they were started with. */
+    heads: Map<string, Head> = new Map();
+    /** The documents whose head is in and whose content is coming on their queue (follow). */
+    flowing: Map<string, bool> = new Map();
+    /** The document asked for before its move, and when (prefetch): forget keeps it for a move to it. */
+    prefetched: string = "";
+    prefetchedAt: i64 = 0;
+    /** The answers the cache gave with no request, the ones a server said still stand (304), and how long the last
+     * document's head took (ms). */
+    cached: i64 = 0;
+    validated: i64 = 0;
+    headMs: i64 = 0;
+    /** Whether the GET of URL was started (start) and its answer not taken. */
+    started(url: string): bool { return this.pending.has(url) || this.answers.has(url); }
+    /** Whether nothing of the page is under way or unread but the request of EXCEPT: no request, no answer a script
+     * has not taken, no socket and no stream. Only such a page loses nothing when forget ends its requests. */
+    idle(except: string): bool {
+        for (const [key, task] of this.pending) { if (key !== except) { return false; } }
+        for (const [key, ended] of this.done) { if (key !== except) { return false; } }
+        return this.waiting.size === 0 && this.sockets.size === 0 && this.streams.size === 0;
+    }
+    /** Whether the GET of URL ended: its answer is kept or its task is done. */
+    ready(url: string): bool { return this.answers.has(url) || this.done.has(url); }
+    /** The keys whose request ended but whose answer no one took yet, and what waits for a key's answer (whenDone). */
+    done: Map<string, bool> = new Map();
+    waiting: Map<string, Vec<() => void>> = new Map();
+    sent: i64 = 0;
+    requests: i64 = 0;
+    received: i64 = 0;
+    slowestMs: i64 = 0;
+    slowest: string = "";
+    failed: i64 = 0;
+    firstError: string = "";
+    constructor() {
+        let options = poolDefaults(); options.h2 = true;
+        this.connections = pool(options);
+        // The local pool dials through these same sites, which the host fills as its sites start.
+        const sites = new Sites();
+        this.sites = sites;
+        this.local = siteDial(sites);
+    }
+    /** Starts the GET of URL in a task of its own, unless its answer is kept or under way; one that waits for a slot
+     * goes no later than PRIORITY says. A fresh answer of the cache is the answer at once, with no task. */
+    start(url: string, priority: i64 = P_SCRIPT): void {
+        if (this.answers.has(url)) { return; }
+        if (this.pending.has(url)) { this.laneOf(url).raise(url, priority); return; }
+        const held = this.kept(url);
+        if (held !== undefined) { this.answers.set(url, held); return; }
+        const net = this;
+        // The gate is made here, by the caller's task, as a channel ends with the task that made it.
+        const lane = this.laneOf(url);
+        const waiter: Waiter = { key: url, priority, gate: Task.channel<bool>(1) };
+        // A document's content comes on a queue, made here for the same reason: content() reads it.
+        if (this.documents.has(url)) { this.heads.set(url, Task.channel<bytes>(PIECES)); }
+        this.pending.set(url, Task.spawn((): Got => {
+            const got = net.exchange(lane, waiter, "GET", url, [], b""); net.finished(url); return got;
+        }));
+    }
+    /** The fresh answer the cache has for a GET of URL that no redirect leads to; none when its server is asked. */
+    private kept(url: string): Option<Got> {
+        if (url === this.revalidate) { return undefined; }
+        const parsed = webUrl(url, undefined);
+        if (parsed === undefined || (parsed.scheme !== "http" && parsed.scheme !== "https")) { return undefined; }
+        const held = this.cache.lookup(this.cache.key(this.site, parsed.href()), this.fields(url, []));
+        if (held === undefined || !fresh(held, sys.time()) || (held.status >= 300 && held.status < 400)) { return undefined; }
+        this.cached += 1;
+        return { status: held.status, headers: held.headers, body: held.body, url: parsed.href(), error: "" };
+    }
+    /** Asks for the document at URL before a move to it (a link under the pointer): the move then finds its head in or
+     * on its way. One at a time: the last one ends. Its server is told it is a prefetch (Sec-Purpose), and may refuse. */
+    prefetch(url: string): void {
+        if (url === this.prefetched || this.started(url)) { return; }
+        this.unfetch();
+        this.prefetched = url; this.prefetchedAt = Task.now();
+        this.documents.set(url, true);
+        this.start(url, P_IDLE);
+    }
+    /** Ends the prefetch, when one was made and no move took it. */
+    private unfetch(): void {
+        const url = this.prefetched;
+        if (url === "") { return; }
+        this.prefetched = "";
+        const task = this.pending.get(url);
+        if (task !== undefined) { Task.cancel(task); Task.ended(task); }
+        this.pending.delete(url); this.answers.delete(url); this.done.delete(url); this.heads.delete(url); this.flowing.delete(url);
+        this.documents.delete(url);
+    }
+    /** Ends the requests no one asked for (a preloaded picture the page never showed) and closes the kept connections:
+     * a process ends only once its connections and tasks have. */
+    close(): void {
+        this.forget();
+        this.connections.dispose();
+        this.local.dispose();
+    }
+    /** Ends every request under way and drops the answers and the waits of the page that leaves: no answer of one page
+     * reaches the realm of the next. The kept connections and the cache stay for the next page. A move to MOVE keeps
+     * the prefetch of that URL, when it is young enough: it is the move's own request. */
+    forget(move: string = ""): void {
+        const keep = move !== "" && move === this.prefetched && Task.now() - this.prefetchedAt <= PREFETCH_MS ? move : "";
+        const task = keep === "" ? undefined : this.pending.get(keep);
+        const answer = keep === "" ? undefined : this.answers.get(keep);
+        const head = keep === "" ? undefined : this.heads.get(keep);
+        const ended = keep !== "" && this.done.has(keep);
+        const flows = keep !== "" && this.flowing.has(keep);
+        for (const [url, running] of this.pending) { if (url !== keep) { Task.cancel(running); Task.ended(running); } }
+        for (const [id, socket] of this.sockets) { socket.close(CLOSE_GOING_AWAY, ""); }
+        for (const [id, running] of this.socketTasks) { Task.cancel(running); Task.ended(running); }
+        for (const [id, incoming] of this.streams) { incoming.dispose(); }
+        for (const [id, running] of this.streamTasks) { Task.cancel(running); Task.ended(running); }
+        this.documents = new Map();
+        this.sockets = new Map();
+        this.socketTasks = new Map();
+        this.streams = new Map();
+        this.streamTasks = new Map();
+        this.streamStops = new Map();
+        this.pending = new Map();
+        this.answers = new Map();
+        this.done = new Map();
+        this.waiting = new Map();
+        this.heads = new Map();
+        this.flowing = new Map();
+        if (flows) { this.flowing.set(keep, true); }
+        // A request that was ended while it waited would be handed a slot nobody gives back: the lanes start again.
+        this.lanes = new Map();
+        this.prefetched = "";
+        if (task !== undefined) { this.pending.set(keep, task); }
+        if (answer !== undefined) { this.answers.set(keep, answer); }
+        if (head !== undefined) { this.heads.set(keep, head); }
+        if (ended) { this.done.set(keep, true); }
+    }
+    /** The answer to a GET of URL, kept for the next. */
+    get(url: string): Got {
+        if (this.answers.has(url)) { return this.answers.get(url)!; }
+        this.start(url);
+        // A document's answer is its head, in while its request still reads the content: the wait is for the head.
+        if (this.heads.has(url) && !this.answers.has(url)) {
+            const arrived = Task.channel<bool>(1);
+            this.whenDone(url, (): void => { const sent = Task.trySend(arrived, true); });
+            const head = Task.receive(arrived);
+            if (this.flowing.has(url) && this.answers.has(url)) { return this.answers.get(url)!; }
+        }
+        const task = this.pending.get(url);
+        if (task !== undefined) {
+            this.pending.delete(url);
+            let got: Got = Task.join(task).valueOr({ status: 0, headers: [], body: b"", url, error: `${url}: the request ended` });
+            this.done.delete(url);
+            this.answers.set(url, got);
+        }
+        return this.answers.get(url)!;
+    }
+    /** Calls NOTIFY when the answer of KEY (send) is in, at once when it is: in the request's task, so a script's loop
+     * takes the answer when it came, and a request that never answers holds no one but its own waiter. */
+    whenDone(key: string, notify: () => void): void {
+        if (this.answers.has(key) || this.done.has(key)) { notify(); return; }
+        let list = this.waiting.get(key) ?? [];
+        list.push(notify);
+        this.waiting.set(key, list);
+    }
+    /** The request of KEY ended: its waiters run. */
+    finished(key: string): void {
+        this.done.set(key, true);
+        this.wake();
+        const list = this.waiting.get(key);
+        if (list === undefined) { return; }
+        this.waiting.delete(key);
+        for (const notify of list) { notify(); }
+    }
+    /** The answer to a GET of URL, not kept: a picture's bytes are decoded once. */
+    take(url: string): Got {
+        const got = this.get(url);
+        this.answers.delete(url);
+        return got;
+    }
+    /** Starts a request of METHOD to URL with the extra HEADERS (name, value pairs) and BODY, and gives the key that
+     * receive answers. A plain GET is keyed by its URL and kept; any other is its own request, not kept (a POST). */
+    send(method: string, url: string, headers: Vec<string>, body: bytes): string {
+        if (method === "GET" && body.length === 0 && headers.length === 0) { this.start(url); return url; }
+        // A newline is in no URL, so this key never names a GET.
+        const key = `${this.sent}\n${url}`;
+        this.sent += 1;
+        const net = this;
+        const lane = this.laneOf(url);
+        const waiter: Waiter = { key, priority: P_SCRIPT, gate: Task.channel<bool>(1) };
+        this.pending.set(key, Task.spawn((): Got => {
+            const got = net.exchange(lane, waiter, method, url, headers, body); net.finished(key); return got;
+        }));
+        return key;
+    }
+    /** The content of the document of URL, whose answer GOT take gave (its request began with URL in documents): GOT
+     * with its content, each piece of it handed to PIECE as it comes, in the caller's task, so the caller parses the
+     * markup while the rest is on its way. A document with nothing to wait for (a file, a kept answer, an error) is
+     * one piece. The request's task reads and decodes the body, within REQUEST_MS for the whole request; a body that
+     * ends early is an answer of what came, as a browser shows it. */
+    content(url: string, got: Got, piece: (chunk: bytes) => void): Got {
+        const queue = this.heads.get(url);
+        if (queue === undefined || !this.flowing.has(url)) { if (got.body.length > 0) { piece(got.body); } return got; }
+        // An empty piece ends the queue (exchange sends it when the request ended, however it did).
+        let whole: bytes = b"";
+        while (true) {
+            const plain = Task.receive(queue);
+            if (plain === undefined || plain.length === 0) { break; }
+            whole += plain;
+            piece(plain);
+        }
+        const task = this.pending.get(url);
+        if (task !== undefined) { this.pending.delete(url); Task.ended(task); }
+        this.done.delete(url); this.heads.delete(url); this.flowing.delete(url);
+        this.received += whole.length;
+        return { ...got, body: whole };
+    }
+    /** Starts a request of METHOD to URL whose answer comes as it does, in a task of its own, and gives its number.
+     * HEAD gets the status and headers once they are in (false stops it); DATA each piece of the body (false stops it);
+     * DONE why it ended ("" when the body read to its end). The body is not decoded: a stream asks for identity. */
+    stream(id: i64, method: string, url: string, headers: Vec<string>, body: bytes,
+            head: (status: i64, headers: Vec<Http.Header>) => bool,
+            data: (chunk: bytes) => bool,
+            done: (why: string) => void): i64 {
+        this.streamStops.set(id, false);
+        const net = this;
+        this.streamTasks.set(id, Task.spawn((): bool => {
+            let why = "";
+            try { why = net.streamRun(id, method, url, headers, body, head, data); }
+            catch (failed: Http.HttpError) { why = failed.message; }
+            net.streams.delete(id);
+            net.streamTasks.delete(id);
+            net.streamStops.delete(id);
+            done(why);
+            return why === "";
+        }));
+        return id;
+    }
+    /** Stops the streamed request ID: its answer closes, and its callbacks end. */
+    streamClose(id: i64): void {
+        this.streamStops.set(id, true);
+        const incoming = this.streams.get(id);
+        if (incoming !== undefined) {
+            this.streams.delete(id);
+            incoming.dispose();
+        }
+    }
+    /** The request of stream ID: its head, then each piece of its body, until its end or a callback says stop. */
+    streamRun(id: i64, method: string, start: string, headers: Vec<string>, body: bytes,
+            head: (status: i64, headers: Vec<Http.Header>) => bool,
+            data: (chunk: bytes) => bool): string {
+        const parsed = webUrl(start, undefined);
+        if (parsed === undefined) { return `${start}: not a URL`; }
+        let url = parsed;
+        let verb = method;
+        let content = body;
+        // A file, a data: URL or a site of this browser is not streamed: its whole answer comes as one piece.
+        if (url.scheme !== "http" && url.scheme !== "https") {
+            const got = this.follow(verb, url.href(), headers, content);
+            if (got.status === 0) { return got.error !== "" ? got.error : `${start}: failed to fetch`; }
+            let go = true;
+            go = head(got.status, got.headers);
+            if (go && got.body.length > 0) { data(got.body); }
+            return "";
+        }
+        let asking = headers;
+        let pageOrigin = headerPair(asking, X_VOK_ORIGIN);
+        const credsMode = headerPair(asking, X_VOK_CREDS);
+        for (let hop = 0; hop <= REDIRECTS; hop += 1) {
+            if (url.scheme !== "http" && url.scheme !== "https") { return `${url.href()}: the scheme ${url.scheme} is not streamed`; }
+            const at = hopOf(url);
+            let fields: Vec<Http.Header> = [
+                { name: "User-Agent", value: AGENT }, { name: "Accept", value: "*/*" },
+                { name: "Accept-Language", value: this.languages }, { name: "Accept-Encoding", value: "identity" }
+            ];
+            for (let i = 0; i + 1 < asking.length; i += 2) {
+                if (!owned(asking[i].toLowerCase())) { fields.push({ name: asking[i], value: asking[i + 1] }); }
+            }
+            const way = this.access(this.connections, url, pageOrigin, credsMode, verb, asking, false, fields);
+            if (way === undefined) { return `${url.href()}: blocked by CORS preflight`; }
+            const request: Http.Request = { method: verb, path: at.target, body: content, headers: fields };
+            let incoming: Http.Incoming;
+            try { incoming = this.connections.open(at.origin, request); }
+            catch (why) { return `${url.href()}: ${why.message}`; }
+            if (way.cross && !corsAllowsOrigin(pageOrigin, incoming.headers, way.creds)) {
+                incoming.dispose();
+                return `${url.href()}: blocked by CORS policy`;
+            }
+            if (way.creds) { this.kept(url, incoming.headers); }
+            const location = field(incoming.headers, "location");
+            if (incoming.status >= 300 && incoming.status < 400 && location !== "") {
+                incoming.dispose();
+                const next = webUrl(location, url);
+                if (next === undefined) { return `${url.href()}: a redirect to ${location}, which is not a URL`; }
+                if (way.cross && next.origin() !== url.origin()) { pageOrigin = "null"; }
+                asking = carried(asking, url, next); url = next;
+                if (incoming.status === 303 || (verb === "POST" && incoming.status <= 302)) { verb = "GET"; content = b""; }
+                continue;
+            }
+            this.streams.set(id, incoming);
+            this.requests += 1;
+            const visible = pageOrigin !== "" ? filterCorsHeaders(incoming.headers, way.cross, way.creds) : incoming.headers;
+            let go = true;
+            go = head(incoming.status, visible);
+            if (!go) { incoming.dispose(); return ""; }
+            let why = "";
+            try {
+                while (true) {
+                    if (this.streamStops.get(id) === true) { break; }
+                    const piece = incoming.next();
+                    if (piece === undefined) { break; }
+                    this.received += piece.length;
+                    let keep = true;
+                    keep = data(piece);
+                    if (!keep) { break; }
+                }
+            } catch (failed: Http.HttpError) { why = `${url.href()}: ${failed.message}`; }
+            this.streams.delete(id);
+            incoming.dispose();
+            return why;
+        }
+        return `${start}: more than ${REDIRECTS} redirects`;
+    }
+    /** Opens a WebSocket to URL (ws:, wss:, or vok: of a page of the browser's own sites) with the subprotocols PROTOCOLS
+     * (comma-separated, "" for none) for the page at ORIGIN, in a task of its own; its number. EVENT gets, in that task,
+     * SOCKET_OPENED, then SOCKET_TEXT or SOCKET_BINARY with each message, then SOCKET_CLOSED with the reason ("" when it
+     * closed cleanly). */
+    socket(url: string, protocols: string, origin: string, event: (id: i64, kind: i64, data: bytes) => void): i64 {
+        const id = this.socketsMade;
+        this.socketsMade += 1;
+        const net = this;
+        this.socketTasks.set(id, Task.spawn((): bool => {
+            let why = "";
+            try {
+                let socket = net.openSocket(url, protocols, origin);
+                net.sockets.set(id, socket);
+                event(id, SOCKET_OPENED, b"");
+                net.wake();
+                while (true) {
+                    const got = socket.receive();
+                    if (got === undefined) { break; }
+                    event(id, got.text ? SOCKET_TEXT : SOCKET_BINARY, got.data);
+                    net.wake();
+                }
+            } catch (failed: Http.HttpError) { why = failed.message; }
+            net.sockets.delete(id);
+            event(id, SOCKET_CLOSED, utf8(why));
+            net.wake();
+            return why === "";
+        }));
+        return id;
+    }
+    /** The opened WebSocket of URL. */
+    openSocket(url: string, protocols: string, origin: string): Http.WebSocket throws Http.HttpError {
+        const u = webUrl(url, undefined);
+        const refused = (why: string): Http.HttpError => ({ status: 0, code: 0, message: `${url}: ${why}` });
+        if (u === undefined) { throw refused("not a URL"); }
+        const at = u;
+        const path = `/${at.path.join("/")}${at.hasQuery ? `?${at.query}` : ""}`;
+        // A browser says whether the page is of the socket's own site (Sec-Fetch-Site): VokApp refuses another site's
+        // opening, and the Origin of a vok: page names no http host it could match.
+        const http = at.scheme === "vok" ? "vok" : at.scheme === "wss" ? "https" : "http";
+        const own = origin === `${http}://${at.host}${at.port >= 0 ? `:${at.port}` : ""}`;
+        const sameSite = own || sameSiteOf(origin, at);
+        let headers: Vec<Http.Header> = [
+            { name: "Origin", value: origin }, { name: "User-Agent", value: AGENT },
+            { name: "Sec-Fetch-Site", value: own ? "same-origin" : sameSite ? "same-site" : "cross-site" }, { name: "Accept-Language", value: this.languages }
+        ];
+        if (protocols !== "") { headers.push({ name: "Sec-WebSocket-Protocol", value: protocols }); }
+        const jar = this.sent(at, sameSite);
+        if (jar !== "") { headers.push({ name: "Cookie", value: jar }); }
+        // The refusals come first: the try below only connects, and turns its IoError into the page's HttpError.
+        if (at.scheme !== "vok" && at.scheme !== "ws" && at.scheme !== "wss") { throw refused("a WebSocket opens a ws:, wss: or vok: URL"); }
+        const site = at.scheme === "vok" ? this.sites.get(at.host) : undefined;
+        if (at.scheme === "vok" && (site === undefined || !this.trusted)) { throw refused("not a page of this browser"); }
+        let stream: Option<Stream> = undefined;
+        try {
+            if (at.scheme === "vok") { stream = sys.connectUnix(site!); }
+            else {
+                const secure = at.scheme === "wss";
+                const plain = sys.connect(at.host, at.port >= 0 ? at.port : (secure ? 443 : 80));
+                stream = secure ? client(plain, at.host) : plain;
+            }
+        } catch (why: IoError) { throw refused(why.reason()); }
+        return Http.openWebSocket(stream!, at.host, path, headers);
+    }
+    /** Sends DATA on the WebSocket ID, as text unless BINARY; whether it went. */
+    socketSend(id: i64, binary: bool, data: bytes): bool {
+        const socket = this.sockets.get(id);
+        if (socket === undefined) { return false; }
+        try { return binary ? socket.sendBytes(data) : socket.send(string(data)); } catch (why: Http.HttpError) { return false; }
+    }
+    /** Closes the WebSocket ID with CODE and REASON. */
+    socketClose(id: i64, code: i64, reason: string): void {
+        const socket = this.sockets.get(id);
+        if (socket !== undefined) { socket.close(code, reason); }
+    }
+    /** The answer of the request KEY that send gave. */
+    receive(key: string): Got { return key.includes("\n") ? this.take(key) : this.get(key); }
+    laneOf(url: string): Lane {
+        const u = webUrl(url, undefined);
+        const origin = u === undefined ? "" : `${u.scheme}://${u.host}:${u.port}`;
+        const found = this.lanes.get(origin);
+        if (found !== undefined) { return found; }
+        const made = new Lane();
+        this.lanes.set(origin, made);
+        return made;
+    }
+    /** The request in a slot of its origin (LANE, which WAITER waits for), within REQUEST_MS. */
+    exchange(lane: Lane, waiter: Waiter, method: string, url: string, headers: Vec<string>, body: bytes): Got {
+        lane.enter(waiter);
+        const began = Task.now();
+        let got: Got = { status: 0, headers: [], body: b"", url, error: `${url}: no answer in ${REQUEST_MS} ms` };
+        got = Task.within(REQUEST_MS, (): Got => { return this.follow(method, url, headers, body, waiter.priority); }).valueOr(got);
+        lane.leave();
+        const took = Task.now() - began;
+        // A document whose content was handed on as it came (follow) ends here, also when the request was cut short.
+        const queue = this.heads.get(url);
+        if (queue !== undefined && this.flowing.has(url)) { const ended = Task.send(queue, b""); }
+        this.requests += 1;
+        this.received += got.body.length;
+        if (took > this.slowestMs) { this.slowestMs = took; this.slowest = url; }
+        if (got.status === 0) { this.failed += 1; }
+        if (got.status === 0 && this.firstError === "") {
+            // The reason first: an error starts with its URL, and a long one (an ad's) left no room for it.
+            const reason = got.error.startsWith(`${url}: `) ? got.error.slice(url.length + 2) : got.error;
+            this.firstError = `${reason} after ${took} ms (${url.slice(0, 100)})`;
+        }
+        return got;
+    }
+    /** What the network did: its requests, the bytes of their bodies (decoded), the slowest one, and the failed ones. */
+    summary(): string {
+        return `${this.requests} requests, ${(this.received + (1 << 19)) >> 20} MB, slowest ${this.slowestMs} ms ${this.slowest.slice(0, 100)}`
+            + `; document head ${this.headMs} ms; ${this.cached} from the cache, ${this.validated} still valid`
+            + (this.failed > 0 ? `; ${this.failed} failed, first: ${this.firstError.slice(0, 200)}` : "");
+    }
+    /** Saves the answer to a GET of URL (http or https, following redirects) as it comes, in the file RESERVE gives for
+     * the name the answer suggests (Content-Disposition; "": none): through its .part file, which becomes the file at
+     * the end. PROGRESS gets the bytes so far and the whole (-1: not said), and false from it stops the download. ""
+     * when it is saved, else why not. */
+    download(start: string, progress: (got: i64, whole: i64) => bool,
+            reserve: (suggested: string) => ReservedDownload throws IoError): string {
+        let at = webUrl(start, undefined);
+        for (let hop = 0; hop <= REDIRECTS && at !== undefined; hop += 1) {
+            const url = at!;
+            if (url.scheme !== "http" && url.scheme !== "https") { return `${url.href()}: only http and https are saved`; }
+            const to = hopOf(url);
+            // Identity: the bytes are saved as the server has them; matching cookies go with the request.
+            let headers: Vec<Http.Header> = [
+                { name: "User-Agent", value: AGENT },
+                { name: "Accept-Language", value: this.languages },
+                { name: "Accept-Encoding", value: "identity" }
+            ];
+            const jar = this.sent(url, true, true);
+            if (jar !== "") { headers.push({ name: "Cookie", value: jar }); }
+            const request: Http.Request = { method: "GET", path: to.target, body: b"", headers };
+            let incoming: Option<Http.Incoming> = undefined;
+            try { incoming = this.connections.open(to.origin, request); } catch (why) { return `${url.href()}: ${why.message}`; }
+            let got = incoming!;
+            this.kept(url, got.headers);
+            const location = field(got.headers, "location");
+            if (got.status >= 300 && got.status < 400 && location !== "") { got.dispose(); at = webUrl(location, url); continue; }
+            if (got.status >= 400) { got.dispose(); return `${url.href()}: the server answered ${got.status}`; }
+            const whole = parseInt(field(got.headers, "content-length")) ?? -1;
+            let why = "";
+            let part = "";
+            let fd: i64 = -1;
+            try {
+                const file = reserve(dispositionName(got.headers));
+                part = file.part; fd = file.fd;
+                let so = 0;
+                try {
+                    while (why === "") {
+                        const piece = got.next();
+                        if (piece === undefined) { break; }
+                        let done = 0;
+                        while (done < piece.length) { done += sys.writeFd(fd, piece.slice(done, piece.length), -1); }
+                        so += piece.length;
+                        if (!progress(so, whole)) { why = "stopped"; }
+                    }
+                } catch (failed: Error) { why = `${url.href()}: ${failed.message}`; }
+                try { sys.closeFd(fd); } catch (failed: IoError) { if (why === "") { why = failed.message(); } }
+                fd = -1;
+                if (why === "") { sys.renamePath(part, file.path); } else { try { sys.unlink(part); } catch {} }
+            } catch (failed: IoError) {
+                if (fd >= 0) { try { sys.closeFd(fd); } catch {} try { sys.unlink(part); } catch {} }
+                why = failed.message();
+            }
+            got.dispose();
+            return why;
+        }
+        return `${start}: not a URL, or more than ${REDIRECTS} redirects`;
+    }
+    /** Runs a CORS preflight OPTIONS request to AT for ORIGIN, METHOD and REQHEADERS; true when the server allows it. */
+    private preflight(connections: Http.Pool, at: Hop, pageOrigin: string, method: string, reqHeaders: Vec<string>, includeCreds: bool): bool {
+        let fields: Vec<Http.Header> = [
+            { name: "User-Agent", value: AGENT },
+            { name: "Origin", value: pageOrigin },
+            { name: "Access-Control-Request-Method", value: method },
+            { name: "Sec-Fetch-Site", value: "cross-site" },
+            { name: "Sec-Fetch-Mode", value: "cors" }
+        ];
+        if (reqHeaders.length > 0) { fields.push({ name: "Access-Control-Request-Headers", value: reqHeaders.join(", ") }); }
+        let answer: Http.Response = { status: 0, headers: [], body: b"" };
+        try { answer = connections.fetch(at.origin, { method: "OPTIONS", path: at.target, body: b"", headers: fields }); }
+        catch { return false; }
+        if (answer.status < 200 || answer.status >= 300) { return false; }
+        if (!corsAllowsOrigin(pageOrigin, answer.headers, includeCreds)) { return false; }
+        const allowMethods = csvTokens(field(answer.headers, "access-control-allow-methods"));
+        const methodLower = method.toLowerCase();
+        if (!isSimpleMethod(method) && !allowMethods.includes(methodLower) && !(!includeCreds && allowMethods.includes("*"))) { return false; }
+        if (reqHeaders.length > 0) {
+            const allowHeaders = csvTokens(field(answer.headers, "access-control-allow-headers"));
+            const wildcard = !includeCreds && allowHeaders.includes("*");
+            for (const h of reqHeaders) {
+                if (!allowHeaders.includes(h) && !(wildcard && h !== "authorization")) { return false; }
+            }
+        }
+        return true;
+    }
+    /** The headers of a request that started at START, with the EXTRA ones a script gave (name, value pairs). */
+    private fields(start: string, extra: Vec<string>, priority: i64 = P_SCRIPT): Vec<Http.Header> {
+        let fields: Vec<Http.Header> = [
+            { name: "User-Agent", value: AGENT }, { name: "Accept", value: "text/html,text/css,*/*;q=0.8" },
+            { name: "Accept-Language", value: this.languages }, { name: "Accept-Encoding", value: Http.REQUEST_CODINGS },
+            { name: "Priority", value: `u=${priority}` }
+        ];
+        if (this.documents.has(start)) {
+            fields.push({name: "Sec-Fetch-Mode", value: "navigate"});
+            fields.push({name: "Sec-Fetch-Dest", value: "document"});
+        }
+        if (start === this.prefetched) { fields.push({ name: "Sec-Purpose", value: "prefetch" }); }
+        const fromScript = headerPair(extra, X_VOK_ORIGIN) !== "";
+        for (let i = 0; i + 1 < extra.length; i += 2) {
+            const name = extra[i].toLowerCase();
+            // The network owns these: the codings it reads, the connection, the body's length, internal CORS markers and urgency.
+            if (name === "accept-encoding" || name === "connection" || name === "content-length" || name === "host"
+                || name === "sec-fetch-mode" || name === "sec-fetch-dest" || name === "priority" || name === "sec-purpose"
+                || name === X_VOK_ORIGIN || name === X_VOK_CREDS) { continue; }
+            if (fromScript && (name === "origin" || name === "cookie" || name.startsWith("sec-fetch-"))) { continue; }
+            fields.push({ name: extra[i], value: extra[i + 1] });
+        }
+        return fields;
+    }
+    /** How a request VERB to URL goes from the page at PAGE ("": the browser's own request) with the fetch credentials
+     * MODE, and its headers put on FIELDS: Origin, Sec-Fetch-Site, Sec-Fetch-Mode (not of a DOCUMENT) and the cookies.
+     * Undefined when the server's preflight answer refuses a request with the script's headers ASKING. */
+    private access(pool: Http.Pool, url: WebUrl, page: string, mode: string, verb: string, asking: Vec<string>,
+            document: bool, fields: mut Vec<Http.Header>): Option<Access> {
+        const cross = page !== "" && url.origin() !== page;
+        const sameSite = sameSiteOf(page, url);
+        const creds = page === "" || mode === "include" || (mode !== "omit" && !cross);
+        if (cross) {
+            const need = preflightHeaders(asking);
+            if ((!isSimpleMethod(verb) || need.length > 0) && !this.preflight(pool, hopOf(url), page, verb, need, creds)) {
+                return undefined;
+            }
+        }
+        if (page !== "") {
+            if (cross || (verb !== "GET" && verb !== "HEAD")) { fields.push({ name: "Origin", value: page }); }
+            fields.push({ name: "Sec-Fetch-Site", value: !cross ? "same-origin" : sameSite ? "same-site" : "cross-site" });
+            if (!document) { fields.push({ name: "Sec-Fetch-Mode", value: "cors" }); }
+        }
+        if (creds) {
+            const jar = this.sent(url, sameSite, document);
+            if (jar !== "") { fields.push({ name: "Cookie", value: jar }); }
+        }
+        return { cross, sameSite, creds };
+    }
+    /** Keeps the cookie C in place of the one of its name, domain and path; one that has ended only removes that one.
+     * A name's prefix holds (__Secure-, __Host-), and a SCRIPT does not set an HttpOnly cookie. */
+    private storeCookie(c: Cookie, script: bool): void {
+        if (c.name.startsWith("__Secure-") && !c.secure) { return; }
+        if (c.name.startsWith("__Host-") && (!c.secure || !c.hostOnly || c.path !== "/")) { return; }
+        if (script && c.httpOnly) { return; }
+        const now = sys.time();
+        let kept: Vec<Cookie> = [];
+        for (const old of this.cookies) {
+            if (ended(old, now)) { continue; }
+            if (old.name === c.name && old.domain === c.domain && old.path === c.path) {
+                // A script neither replaces nor removes a server's HttpOnly cookie.
+                if (script && old.httpOnly) { return; }
+                continue;
+            }
+            kept.push(old);
+        }
+        if (!ended(c, now)) { kept.push(c); }
+        this.cookies = kept;
+        this.saved();
+    }
+    /** Keeps the cookie NAME = VALUE of HOST; an empty NAME is none. */
+    cookie(host: string, name: string, value: string): void {
+        if (name === "") { return; }
+        this.storeCookie({ name, value, domain: host.toLowerCase(), hostOnly: true, path: "/", secure: false,
+            httpOnly: false, sameSite: "lax", expires: 0 }, false);
+    }
+    /** Keeps the cookie that RAW sets (RFC 6265bis): a Set-Cookie value of URL's answer, or what a SCRIPT of its page
+     * gave document.cookie. */
+    private setCookie(url: WebUrl, raw: string, script: bool): void {
+        const parts = raw.split(";");
+        const eq = parts[0].indexOf("=");
+        if (eq <= 0) { return; }
+        const now = sys.time();
+        let c: Cookie = { name: parts[0].slice(0, eq).trim(), value: parts[0].slice(eq + 1).trim(),
+            domain: url.host.toLowerCase(), hostOnly: true, path: defaultCookiePath(pathOf(url)), secure: false,
+            httpOnly: false, sameSite: "lax", expires: 0 };
+        let aged = false;
+        for (let i = 1; i < parts.length; i += 1) {
+            const attr = parts[i].trim();
+            const cut = attr.indexOf("=");
+            const key = (cut < 0 ? attr : attr.slice(0, cut)).trim().toLowerCase();
+            const val = cut < 0 ? "" : attr.slice(cut + 1).trim();
+            if (key === "secure") { c.secure = true; }
+            else if (key === "httponly") { c.httpOnly = true; }
+            else if (key === "domain") {
+                const checked = validCookieDomain(url.host, val);
+                if (checked === undefined) { return; }
+                c.domain = checked!; c.hostOnly = false;
+            }
+            else if (key === "path" && val.startsWith("/")) { c.path = val; }
+            else if (key === "max-age") {
+                // Max-Age wins over Expires; none or less of it ends the cookie now.
+                const secs = parseInt(val);
+                if (secs !== undefined) { aged = true; c.expires = now + (secs! > 0 ? secs! * 1000 : 0); }
+            }
+            else if (key === "expires" && !aged) {
+                // 0 is "with the session": a date at the epoch, which removes a cookie, is 1.
+                const when = Http.parseHttpDate(val, now);
+                if (when !== undefined) { c.expires = when! > 0 ? when! : 1; }
+            }
+            else if (key === "samesite" && ["strict", "lax", "none"].includes(val.toLowerCase())) { c.sameSite = val.toLowerCase(); }
+        }
+        if (c.name === "" || (c.secure && !secureUrl(url)) || (c.sameSite === "none" && !c.secure)) { return; }
+        this.storeCookie(c, script);
+    }
+    /** Keeps the cookies in FILE between runs, as a browser keeps its profile: what it holds now, and each change (the
+     * cookies as JSON; only its owner reads it). A terminal app then opens with the person's choices. */
+    keepIn(file: string): void {
+        this.jar = file;
+        const now = sys.time();
+        try { this.cookies = Wire.decode<Vec<Cookie>>(sys.readFile(file), "json").filter(c => !ended(c, now)); } catch { return; }
+    }
+    /** Writes the cookies to the file keepIn named; a failed write loses only their keeping. */
+    private saved(): void {
+        if (this.jar === "") { return; }
+        const now = sys.time();
+        const data = Wire.encode<Vec<Cookie>>(this.cookies.filter(c => !ended(c, now)), "json");
+        const cut = this.jar.lastIndexOf("/");
+        try {
+            const made = sys.makeDirectories(this.jar.slice(0, cut), false);
+            using d = sys.directory(this.jar.slice(0, cut));
+            const written = d.replaceWith(this.jar.slice(cut + 1, this.jar.length), (f): i64 throws IoError => {
+                f.setMode(384); // 0600: its owner reads it
+                return f.write(data);
+            }, false);
+        } catch (why: IoError) { return; }
+    }
+    /** Keeps the cookies the answer HEADERS of URL set (Set-Cookie). */
+    kept(url: WebUrl, headers: Vec<Http.Header>): void {
+        for (const h of headers) { if (h.name.toLowerCase() === "set-cookie") { this.setCookie(url, h.value, false); } }
+    }
+    /** The Cookie header of a request to URL ("": none), longer paths first (RFC 6265 5.4). A Secure cookie goes to a
+     * secure place only, an HttpOnly one not to a SCRIPT, and one of a request from another site (not SAMESITE) only
+     * as its SameSite says: "none", or "lax" when the request is a NAVIGATION. */
+    sent(url: WebUrl, sameSite: bool = true, navigation: bool = false, script: bool = false): string {
+        const now = sys.time(); const path = pathOf(url); const secure = secureUrl(url);
+        let matched = this.cookies.filter(c => !ended(c, now) && domainMatches(url.host, c.domain, c.hostOnly)
+            && pathMatches(path, c.path) && (secure || !c.secure) && !(script && c.httpOnly)
+            && (script || sameSite || c.sameSite === "none" || (navigation && c.sameSite === "lax")));
+        matched.sort((a, b) => b.path.length - a.path.length);
+        return matched.map(c => `${c.name}=${c.value}`).join("; ");
+    }
+    /** The cookies a script of the page at URL reads (document.cookie): not the HttpOnly ones. */
+    documentCookie(url: string): string {
+        const u = webUrl(url, undefined);
+        if (u === undefined || (u.scheme !== "http" && u.scheme !== "https" && u.scheme !== "vok")) { return ""; }
+        return this.sent(u, true, false, true);
+    }
+    /** The cookie a script of the page at URL sets (document.cookie = RAW). */
+    setDocumentCookie(url: string, raw: string): void {
+        const u = webUrl(url, undefined);
+        if (u === undefined || (u.scheme !== "http" && u.scheme !== "https" && u.scheme !== "vok")) { return; }
+        this.setCookie(u, raw, true);
+    }
+    /** METHOD to URL, following redirects (a 303, or a 301 or 302 of a POST, goes on as GET, as browsers do). A file:
+     * URL reads the file, a data: URL gives its own bytes. A vok: URL goes to its site's socket. Each hop of a plain
+     * GET (no header of a script's, no body) to the web asks the cache first: a fresh answer needs no request, a stale
+     * one is asked for with its validators, and an answer that may be kept is. A document's content is not read here:
+     * its head is the answer, and document() reads the rest as it comes. */
+    follow(method: string, start: string, headers: Vec<string>, body: bytes, priority: i64 = P_SCRIPT): Got {
+        const failed = (why: string): Got => ({ status: 0, headers: [], body: b"", url: start, error: why });
+        if (start.startsWith("data:")) { return { status: 200, headers: [], body: dataBytes(start), url: start, error: "" }; }
+        const parsed = webUrl(start, undefined);
+        if (parsed === undefined) { return failed(`${start}: not a URL`); }
+        let url = parsed;
+        if (url.scheme === "file") {
+            if (!this.files && url.href() !== this.admitted) { return failed(`${url.href()}: a file is read by a page of a file only`); }
+            const path = filePath(url, false);
+            if (path === undefined) { return failed(`${url.href()}: not a local file URL`); }
+            try { return { status: 200, headers: [], body: sys.readFile(path), url: start, error: "" }; }
+            catch (why) { return failed(why.reason()); }
+        }
+        let verb = method;
+        let content = body;
+        let asking = headers;
+        let pageOrigin = headerPair(asking, X_VOK_ORIGIN);
+        const credsMode = headerPair(asking, X_VOK_CREDS);
+        for (let hop = 0; hop <= REDIRECTS; hop += 1) {
+            const own = url.scheme === "vok";
+            if (!own && url.scheme !== "http" && url.scheme !== "https") {
+                return failed(`${url.href()}: the scheme ${url.scheme} is not fetched`);
+            }
+            const site = own ? this.sites.get(url.host) : undefined;
+            // An admitted app document may redirect within its own origin, including to its language address.
+            const reached = this.trusted || url.href() === this.admitted
+                || start === this.admitted && parsed.scheme === "vok" && url.host === parsed.host && url.port === parsed.port;
+            if (own && (site === undefined || !reached)) { return failed(`${url.href()}: not a page of this browser`); }
+            const at = hopOf(url);
+            const pool = own ? this.local : this.connections;
+            let fields = this.fields(start, asking, priority);
+            const document = this.documents.has(start) && verb === "GET";
+            const way = this.access(pool, url, pageOrigin, credsMode, verb, asking, document, fields);
+            if (way === undefined) { return failed(`${url.href()}: blocked by CORS preflight`); }
+            // Only a plain GET to the web is kept: a script's own headers or a body make a request of its own.
+            const key = !own && pageOrigin === "" && verb === "GET" && asking.length === 0 && content.length === 0 ? this.cache.key(this.site, url.href()) : "";
+            const held = key === "" ? undefined : this.cache.lookup(key, fields);
+            const asked = sys.time();
+            let answer: Http.Response = { status: 0, headers: [], body: b"" };
+            // Whether the answer is the cache's: its content is decoded already, and it is not kept again.
+            let known = false;
+            if (held !== undefined && start !== this.revalidate && fresh(held, asked)) {
+                answer = { status: held.status, headers: held.headers, body: held.body };
+                known = true; this.cached += 1;
+            } else {
+                if (start === this.revalidate) { this.revalidate = ""; }
+                if (held !== undefined) { for (const c of conditions(held)) { fields.push(c); } }
+                const request: Http.Request = { method: verb, path: at.target, body: content, headers: fields };
+                if (document) {
+                    // A document's head is its answer: a file (an attachment, or a type the engine does not show) is a
+                    // download the host saves (download), and a page's content is read as it comes (document).
+                    try {
+                        let incoming = pool.open(at.origin, request);
+                        if (way.creds) { this.kept(url, incoming.headers); }
+                        const redirect = incoming.status >= 300 && incoming.status < 400 && field(incoming.headers, "location") !== "";
+                        if (!redirect && saved(incoming.headers)) {
+                            incoming.dispose();
+                            return { status: incoming.status, headers: [{ name: DOWNLOAD, value: url.href() }], body: b"", url: url.href(), error: "" };
+                        }
+                        if (redirect || (held !== undefined && incoming.status === 304)) {
+                            answer = { status: incoming.status, headers: incoming.headers, body: incoming.rest() };
+                            incoming.dispose();
+                        } else {
+                            const queue = this.heads.get(start);
+                            if (queue === undefined) {
+                                answer = { status: incoming.status, headers: incoming.headers, body: incoming.rest() };
+                                incoming.dispose();
+                            } else {
+                                // The head is the answer now (get gives it, the host starts its parser); this task, which
+                                // owns the connection, reads on and hands each decoded piece to content().
+                                const head: Got = { status: incoming.status, headers: described(incoming.headers), body: b"", url: url.href(), error: "" };
+                                this.headMs = sys.time() - asked;
+                                this.flowing.set(start, true);
+                                this.answers.set(start, head);
+                                this.finished(start);
+                                let whole: bytes = b"";
+                                let coding = Http.decoding(incoming.headers);
+                                while (true) {
+                                    const part = incoming.next();
+                                    if (part === undefined) { break; }
+                                    const plain = coding.feed(part);
+                                    if (plain.length > 0) { whole += plain; const sent = Task.send(queue, plain); }
+                                }
+                                const tail = coding.finish();
+                                if (tail.length > 0) { whole += tail; const sent = Task.send(queue, tail); }
+                                incoming.dispose();
+                                // Only a body read to its end is kept: a cut one is shown, and asked again the next time.
+                                if (key !== "") { this.cache.store(key, fields, head.status, head.headers, whole, asked, sys.time()); }
+                                return head;
+                            }
+                        }
+                    } catch (why) { return failed(`${url.href()}: ${why.message}`); }
+                } else {
+                    try { answer = pool.fetch(at.origin, request); }
+                    catch (why) { return failed(`${url.href()}: ${why.message}`); }
+                    if (way.cross && !corsAllowsOrigin(pageOrigin, answer.headers, way.creds)) {
+                        return failed(`${url.href()}: blocked by CORS policy`);
+                    }
+                    if (way.creds) { this.kept(url, answer.headers); }
+                }
+                if (held !== undefined && answer.status === 304) {
+                    const now = this.cache.renewed(key, held, answer.headers, asked, sys.time());
+                    answer = { status: now.status, headers: now.headers, body: now.body };
+                    known = true; this.validated += 1;
+                }
+            }
+            const location = field(answer.headers, "location");
+            if (answer.status >= 300 && answer.status < 400 && location !== "") {
+                const next = webUrl(location, url);
+                if (next === undefined) { return failed(`${url.href()}: a redirect to ${location}, which is not a URL`); }
+                // A redirect that may be kept (a 301, a 308) is, with no content.
+                if (!known && key !== "") { this.cache.store(key, fields, answer.status, described(answer.headers), b"", asked, sys.time()); }
+                if (way.cross && next.origin() !== url.origin()) { pageOrigin = "null"; }
+                asking = carried(asking, url, next); url = next;
+                if (answer.status === 303 || (verb === "POST" && answer.status <= 302)) { verb = "GET"; content = b""; }
+                continue;
+            }
+            if (known) {
+                const visible = pageOrigin !== "" ? filterCorsHeaders(answer.headers, way.cross, way.creds) : answer.headers;
+                return { status: answer.status, headers: visible, body: answer.body, url: url.href(), error: "" };
+            }
+            let plain = answer.body;
+            try {
+                let coding = Http.decoding(answer.headers);
+                plain = coding.feed(answer.body) + coding.finish();
+            } catch (why) { return failed(`${url.href()}: ${why.message}`); }
+            const kept = described(answer.headers);
+            if (key !== "") { this.cache.store(key, fields, answer.status, kept, plain, asked, sys.time()); }
+            const visible = pageOrigin !== "" ? filterCorsHeaders(kept, way.cross, way.creds) : kept;
+            return { status: answer.status, headers: visible, body: plain, url: url.href(), error: "" };
+        }
+        return failed(`${start}: more than ${REDIRECTS} redirects`);
+    }
+}
+
+/** HEADERS without the ones that describe a body as it was sent: the body is decoded, so its coding and length no
+ * longer describe it. */
+function described(headers: Vec<Http.Header>): Vec<Http.Header> {
+    let kept: Vec<Http.Header> = [];
+    for (const h of headers) {
+        const name = h.name.toLowerCase();
+        if (name !== "content-encoding" && name !== "content-length") { kept.push(h); }
+    }
+    return kept;
+}
+
+/** The header a download's answer has (Network.follow): its URL. */
+export const DOWNLOAD = "x-gizbrowser-download";
+/** Whether an answer with HEADERS is a file to save rather than a page to show: an attachment, or a type the engine does
+ * not show (HTML, XML, SVG, text, images and JSON it shows). */
+export function saved(headers: Vec<Http.Header>): bool {
+    if (field(headers, "content-disposition").toLowerCase().trimStart().startsWith("attachment")) { return true; }
+    const type = field(headers, "content-type").toLowerCase().split(";")[0].trim();
+    if (type === "") { return false; }
+    return !(type.startsWith("text/") || type.startsWith("image/") || type.endsWith("+xml") || type === "application/xml"
+        || type === "application/xhtml+xml" || type === "application/json" || type.endsWith("javascript"));
+}
+/** The bytes a data: URL holds: base64 when its head ends in ;base64, else percent-encoded. */
+function dataBytes(url: string): bytes {
+    const comma = url.indexOf(",");
+    if (comma < 0) { return b""; }
+    const head = url.slice(5, comma);
+    const body = url.slice(comma + 1);
+    return head.endsWith(";base64") ? base64Decode(body) ?? b"" : percentDecode(utf8(body));
+}
+/** The value of the header NAME (lower case), or "". */
+export function field(headers: Vec<Http.Header>, name: string): string {
+    for (const h of headers) { if (h.name.toLowerCase() === name) { return h.value; } }
+    return "";
+}
+/** The browser's own sites by name: the Unix socket each serves on. A class, not a Map (a value): the dialer and the
+ * host that fills it later share one. */
+export class Sites {
+    paths: Map<string, string> = new Map();
+    constructor() {}
+    set(name: string, path: string): void { this.paths.set(name, path); }
+    get(name: string): Option<string> { return this.paths.get(name); }
+}
+/** A pool whose connections go to the browser's own sites: vok://NAME dials the Unix socket SITES names. */
+function siteDial(sites: Sites): Http.Pool {
+    return Http.poolDialing(poolDefaults(), (o): Stream throws Http.HttpError => {
+        const path = sites.get(o.host);
+        if (path === undefined) { throw { status: 0, code: 0, message: `vok://${o.host}: no such site` }; }
+        try { return sys.connectUnix(path); }
+        catch (why) { throw { status: 0, code: why.code, message: `vok://${o.host}: ${why.reason()}` }; }
+    });
+}

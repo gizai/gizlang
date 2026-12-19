@@ -1,0 +1,1318 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// tools/cli/toolchain.vok: The toolchain: LLVM tools, runtime objects, part compiling and linking of programs and shared units.
+import {Sha256} from "vok/crypto";
+import {digest} from "vok/security";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import {Ran, READ, IoError} from "vok/system";
+import {parseI64, hexEncode, zeroBytes} from "vok/text";
+import {llvmSymbolByte as symbolByte} from "../../compiler/layout.vok";
+import * as Task from "vok/task";
+import * as Progress from "vok/progress";
+import * as Profile from "vok/profile";
+import {parse, stringify} from "vok/json";
+import {Release} from "../distribution/release.vok";
+import {toolchainLayout, partOf, releaseClang} from "../distribution/native.vok";
+import {ensureComponentInstalled} from "./component.vok";
+import * as Ar from "./ar.vok";
+import {target as releaseTarget, apple} from "../distribution/targets.vok";
+import {Notes, splitNotes, starts, copiesBeside, withCopies} from "./split.vok";
+import {markedFiles, withDebugInfo} from "./debuginfo.vok";
+import {machineBound} from "./machine.vok";
+import {targetFlags} from "./bare.vok";
+import {
+    Env,
+    call,
+    complain,
+    copy,
+    distinct,
+    installedLayout,
+    linkingRecipe,
+    liveUnitToolchain,
+    makeFolders,
+    move,
+    remove,
+    touch,
+    unique,
+    scratch,
+    staged,
+    stamp,
+    writePath,
+    installedSuffix,
+    stop,
+    capture, working, detail, filled, toolPath} from "./files.vok";
+import {buildJobs, giveBackend, madeOnce, memoryBudget, slotCores, takeBackend} from "./slots.vok";
+import {setting} from "./settings.vok";
+import {
+    buildStore, fetchUnits, readManifest, sharedFile, signBuilt, storeSend
+} from "./buildstore.vok";
+
+/** The libraries IR asks for (`; vok-link: "NAME"` lines), as linker inputs, each once: a NAME is -lNAME, and a
+ * word with a `/` or a `-` first (a C file's object and pkg-config's flags, tools/cli/cfiles.vok) is itself. Found by search, not by line: a
+ * release asked three times of vokdb's 174 MB of IR, and splitting it into lines was a fifth of a one-line edit (2026-10-16). */
+export function libraries(data: bytes): Vec<string> {
+    let out: Vec<string> = [];
+    const mark = b"\n; vok-link: \"";
+    // The first line too, as if a line ended before it.
+    let at: i64 = 0;
+    if (!starts(data, 0, data.length, b"; vok-link: \"")) {
+        at = data.indexOf(mark, 0); if (at >= 0) { at = at + 1; }
+    }
+    while (at >= 0) {
+        let end = data.indexOf(b"\n", at);
+        if (end < 0) { end = data.length; }
+        const line = `${data.slice(at, end)}`;
+        if (line.endsWith("\"") && line.byteLength > 17) {
+            for (const word of line.byteSlice(17, line.byteLength - 1).split(" ")) {
+                const flag = word.startsWith("/") || word.startsWith("-") ? word : `-l${word}`;
+                if (word !== "" && !out.includes(flag)) { out.push(flag); }
+            }
+        }
+        at = data.indexOf(mark, end); if (at >= 0) { at = at + 1; }
+    }
+    return out;
+}
+/** The clang target of a release target. A bare aarch64-apple-darwin triple names no macOS version, and clang then
+ * targets one older than the release's minimum. */
+export function clangTarget(targetId: string): string {
+    const selected = releaseTarget(targetId);
+    if (selected === undefined || selected.os !== "macos") { return targetId; }
+    return apple(selected.architecture)!.clangTarget;
+}
+/** The flags of clang for RELEASE, whose native part (its sysroot, resources and LLVM programs) is in NATIVE (nativeRoot). */
+export function nativeCompilerArgs(native: string, release: Release): Vec<string> {
+    const layout = toolchainLayout(release.target);
+    // The Mac's clang knows its own SDK and resources (toolchainLayout).
+    if (layout.sysroot === "") { return [`--target=${clangTarget(release.target)}`]; }
+    let args = [`--target=${clangTarget(release.target)}`, `--sysroot=${native}/${layout.sysroot}`,
+        `-resource-dir=${native}/${layout.resources}`, `-B${Path.dirname(`${native}/${layout.backend}`)}`];
+    // llvm-mingw's own configuration (mingw32-common.cfg): its sysroot has compiler-rt and libunwind, not libgcc.
+    if (releaseTarget(release.target)!.os === "windows") {
+        args.push("-rtlib=compiler-rt");
+        args.push("-unwindlib=libunwind");
+    }
+    return args;
+}
+/** The admitted release target owns OS and architecture. Source builds retain
+ * the existing Linux backend until their runtime supports another host. */
+export function linkOS(env: Env): string {
+    const release = env.distribution;
+    if (release !== undefined) { return releaseTarget(release.target)!.os; } else { return env.host; }
+}
+/** The link flags of a shared object whose runtime symbols the loader finds in the program that loads it. ELF links
+ * leave them so by default; macOS's ld64 refuses each undefined symbol of a dylib unless told. */
+export function loaderSymbols(os: string): Vec<string> {
+    return os === "macos" ? ["-Wl,-undefined,dynamic_lookup"] : [];
+}
+/** The link flags that keep every member of ARCHIVES on system OS (linkOS): ld64 force-loads each archive by its own
+ * argument, an ELF or PE link puts them between --whole-archive and --no-whole-archive. */
+export function wholeArchives(os: string, archives: Vec<string>): Vec<string> {
+    let flags: Vec<string> = [];
+    if (os === "macos") {
+        for (const archive of archives) { flags.push("-Xlinker"); flags.push("-force_load"); flags.push("-Xlinker"); flags.push(archive); }
+        return flags;
+    }
+    flags.push("-Wl,--whole-archive");
+    for (const archive of archives) { flags.push(archive); }
+    flags.push("-Wl,--no-whole-archive");
+    return flags;
+}
+/** The link flags that bind a shared object's calls of its own definitions to them, not to a program's symbol of the
+ * same name: ELF's -Bsymbolic. A macOS dylib does so by its two-level namespace, a Windows DLL always. */
+export function selfBound(os: string): Vec<string> { return os === "macos" || os === "windows" ? [] : ["-Wl,-Bsymbolic"]; }
+// A part per MB of IR, by size alone: one source always splits the same way, so an edit recompiles only the
+// parts it touched (the rest come from the units store), and a large module compiles on every core (the
+// compiler's 33 MB at -O2: 34 s as one module, 7 s in parts).
+const OPTIMIZED_PART_IR_BYTES: i64 = 1048576;
+/** The inliner threshold of every call site in a release unit (LLVM's default is 225). A Vok function carries the
+ * bounds and overflow checks that a C function of the same work does not, so its calls cost more to keep. Measured at
+ * c6086407 on bench CPUs, 225 against 325: bench/db/engine olap (1M rows) 283-293 against 280-283 ms, parse 571-588
+ * against 559-571 ms, for 9% (olap) and 4% (parse) less code. The speed is worth more, so it stays at 325. */
+const INLINE_THRESHOLD = "-inline-threshold=325";
+/** A call site LLVM finds cold gets the cold threshold (45) instead: with no profile that is a block under 2% of the function's
+ * entry frequency, and every fault check (llvm.expect, 2000:1) multiplies the frequency below it, so the rest of a function of
+ * a few thousand checks, a typed Python loop body, was cold and kept its helper calls (extElement, sequenceExt: 90 and 49
+ * instructions of a nbody step's 66K). 0 makes no site cold. */
+const INLINE_COLD = "-cold-callsite-rel-freq=0";
+
+/** The flags of a release unit's compile beside -O2: the inliner settings above. This is the one release mode, for
+ * the CLI, the distribution builder and the compiler (bin/vok ir_objects): every program links native units, each
+ * with the bodies of the small functions it calls from other units (split.vok INLINED_LINES). A link-time optimizer
+ * over all the units was a second mode. vokdb's units without those bodies ran at 46-57% of its rate on PostgreSQL scan
+ * and point probes, and the compiler built from units with bodies of up to 270 lines compiles itself as fast as the
+ * one it linked (1.00 s against 1.02 s of CPU, the least of 12 runs each, 2026-11-19). */
+const RELEASE_FLAGS: Vec<string> = ["-mllvm", INLINE_THRESHOLD, "-mllvm", INLINE_COLD];
+const WHOLE_IR_BYTES: i64 = 8388608;
+export function clangProgram(env: Env): string {
+    const release = env.distribution;
+    if (release !== undefined) {
+        return releaseClang(nativeRoot(env), installedLayout(release));
+    } else {
+        return sys.environment("CLANG") ?? (setting("VOK_CLANG") ?? "clang");
+    }
+}
+/** Resolve a component once. A missing file in it cannot be fixed by downloading the same version again. */
+export function partRootFor(env: Env, path: string): string {
+    const part = partOf(path);
+    if (part === "" || sys.exists(`${env.root}/${path}`)) { return env.root; }
+    try { return ensureComponentInstalled(env, part); }
+    catch (error) { complain(error); stop(1); return env.root; }
+}
+/** The folder of the native part of the installed toolchain of ENV: its LLVM programs, archives, sysroot and resources.
+ * Its runtime archive marks it, the one file every target has there: a macOS toolchain uses the system's clang and has no
+ * libexec/llvm, so a probe of that folder fetched a part a complete candidate already held. */
+export function nativeRoot(env: Env): string { return partRootFor(env, installedLayout(env.distribution!).runtime); }
+function llvmTool(env: Env, name: string, version: string): string {
+    if (env.distribution !== undefined) {
+        return `${nativeRoot(env)}/libexec/llvm/${name}${installedSuffix(env)}`;
+    }
+    // Debian and Ubuntu name a version's programs NAME-VERSION; an upstream LLVM release (as on macOS) names them NAME.
+    const versioned = toolPath(`${name}-${version}`);
+    return versioned !== "" ? versioned : toolPath(name);
+}
+export type LinuxTools = {linker: string; objcopy: string;};
+/** The ELF relocatable linker and objcopy of a Linux link: ld.lld / llvm-objcopy when installed, else GNU ld / objcopy.
+ * Without them moduleObjects and libraryUnit fall back to single-core whole-IR compiles without unit caching or optnone. */
+export function linuxTools(env: Env, version: string): LinuxTools {
+    if (linkOS(env) !== "linux") { return {linker: "", objcopy: ""}; }
+    let linker = llvmTool(env, "ld.lld", version);
+    if (linker === "" && env.distribution === undefined) { linker = toolPath("ld"); }
+    let objcopy = llvmTool(env, "llvm-objcopy", version);
+    if (objcopy === "" && env.distribution === undefined) { objcopy = toolPath("objcopy"); }
+    return {linker, objcopy};
+}
+/** Failed tool answers are returned, never admitted to the cache. */
+export function clangAnswerFor(env: Env, clang: string, args: Vec<string>): Ran {
+    let binary = toolPath(clang);
+    binary = sys.realPath(binary).valueOr(binary);
+    let identity = binary;
+    try {
+        using open = sys.directory(Path.dirname(binary));
+        using stream = open.open(Path.basename(binary), READ);
+        const found = stream.info();
+        identity += `:${found.size}:${found.modified}`;
+    } catch { /* the binary is not read: its size and time are not in the identity */ }
+    // No question asked here depends on this machine's CPU: nothing is compiled for it (LANGUAGE.md, "The compiler
+    // does not know the CPU").
+    const key = digest(utf8(`${identity}\n${args.join("\n")}`)).byteSlice(0, 32);
+    const folder = `${env.cache}/clang`; const path = `${folder}/gizlang-v2-${key}`;
+    if (sys.exists(path)) {
+        touch(path);
+        const cached = parse(sys.readText(path).valueOr("")).valueOr({ kind: "null" });
+        if (cached.kind === "object") {
+            return { code: 0, out: cached.field("out").text(), err: cached.field("err").text() };
+        }
+    }
+    const answer = call(clang, args);
+    if (answer.code === 0) {
+        makeFolders(folder);
+        const payload = stringify({
+            kind: "object",
+            keys: ["out", "err"],
+            values: [{ kind: "string", value: answer.out }, { kind: "string", value: answer.err }]
+        });
+        sys.replaceFile(path, utf8(payload), false);
+    }
+    return answer;
+}
+/** Failed tool answers are returned, never admitted to the cache. */
+export function clangAnswer(env: Env, args: Vec<string>): Ran {
+    return clangAnswerFor(env, clangProgram(env), args);
+}
+/** The resource folder of ENV's clang: an installed release's own, since its clang reports one the release does not
+ * ship (stddef.h was then not found), else the one clang reports. */
+export function clangResource(env: Env): string {
+    const release = env.distribution;
+    if (release !== undefined && installedLayout(release).resources !== "") {
+        return `${nativeRoot(env)}/${installedLayout(release).resources}`;
+    }
+    return clangAnswer(env, ["-print-resource-dir"]).out.trim();
+}
+/** The target triple of FLAGS (a `--target=` flag), or else of this clang. */
+export function targetTriple(env: Env, flags: Vec<string>): string {
+    for (const flag of flags) { if (flag.startsWith("--target=")) { return flag.byteSlice(9, flag.byteLength); } }
+    return clangAnswer(env, ["-dumpmachine"]).out.trim();
+}
+/** IR, or OUTPUT holding it with the machine functions defined for TRIPLE (machine.vok). */
+export function machineIR(ir: string, triple: string, output: string): string {
+    const module = sys.readFile(ir); const bound = machineBound(module, triple);
+    if (bound.length === module.length) { return ir; }
+    writePath(output, bound); return output;
+}
+/** OBJECT compiled by CLANG at OPTIMIZATION from IR for TRIPLE, a target other than this build's (Wasm, static Linux,
+ * Windows). */
+export function targetObject(
+    clang: string, triple: string, ir: string, object: string, optimization: string
+): Ran {
+    const bound = machineIR(ir, triple, `${object}.ll`);
+    const sizeFlags = (optimization === "-Os" || optimization === "-Oz") && !triple.startsWith("wasm") ? ["-fno-addrsig"] : [];
+    const made = call(clang, [...targetFlags(triple), optimization, "-ffunction-sections", "-fdata-sections", ...sizeFlags, "-w", "-c", "-x", "ir", bound, "-o", object]);
+    if (bound !== ir) { remove(bound); }
+    return made;
+}
+/** The object of IR for TRIPLE at OPTIMIZATION, from the unit store by the IR's bytes: compiled (targetObject) when no
+ * build made it yet. For IR that is emitted again where its sources may be the same (a host's runtime package). */
+export function storedTargetObject(
+    env: Env, cfg: LinkConfig, triple: string, ir: string, optimization: string
+): string throws Ran {
+    const data = sys.readFile(ir).mapErr(failedRead);
+    const key = digest(utf8(`target-object\n${cfg.backend}\n${triple}\n${optimization}\n`) + data).byteSlice(0, 40);
+    makeFolders(`${env.cache}/units`);
+    const object = `${env.cache}/units/${key}-target.o`;
+    if (sys.exists(object)) { touch(object); return object; }
+    const temporary = staged(object);
+    const made = targetObject(cfg.clang, triple, ir, temporary, optimization);
+    if (made.code !== 0) { remove(temporary); throw made; }
+    const placed = move(temporary, object);
+    if (placed.code !== 0) { remove(temporary); throw placed; }
+    return object;
+}
+/** BACKEND is the identity of the C/LLVM backend (its --version answer): with the exact arguments and the input bytes,
+ * all that an object compiled from IR depends on. */
+export type LinkConfig = {
+    clang: string;
+    linker: string;
+    /** The lld program, or "": it links native programs (through clang) and Wasm (`-flavor wasm`, no wasm-ld copy). */
+    lld: string;
+    version: string;
+    backend: string;
+    target: Vec<string>;
+    machine: string;
+    jobs: i64;
+    cores: i64;
+    recipe: string;
+};
+/** The backend and machine keys of a toolchain whose `clang --version` says VERSION_TEXT, whose native files have the
+ * sums NATIVE (`path sha256`, a release's), and whose flags FLAGS hold its folder ROOT ("" for none). They name what the
+ * toolchain is, not where it is: `--version` prints InstalledDir, a release's flags hold its folder, and a release
+ * candidate installs each toolchain in a new folder, so it compiled all 171,516 units again and fetched 870 from the
+ * store (2026-11-07, 36 min a payload). */
+export function toolchainKeys(versionText: string, native: Vec<string>, flags: Vec<string>, root: string): Vec<string> {
+    let identity: Vec<string> = [];
+    for (const line of versionText.split("\n")) { if (!line.startsWith("InstalledDir:")) { identity.push(line); } }
+    for (const line of native) { identity.push(line); }
+    const placed = root !== "" ? flags.join("\n").replaceAll(root, "<native>") : flags.join("\n");
+    return [digest(utf8(identity.join("\n"))), digest(utf8(placed))];
+}
+/** The form of a large Mach-O module's object (partedArchive), in every macOS key of an object (linkConfig, the
+ * release's backendIdentity): the store kept the archives an earlier form made under the same keys, and a dylib linked
+ * from one held nothing. A change of the form changes this text. */
+export const MACHO_PARTS = "Mach-O parts joined as one object by ld64 -r";
+/** FLAGS as an object key reads them: a release's flags name its native root (--sysroot, -resource-dir), a folder of
+ * each candidate, so a key with it held nothing of the last candidate, and one release compiled 42,000 units
+ * (2026-11-16). The key reads the root as <native>, as toolchainKeys does. */
+export function placedFlags(env: Env, flags: Vec<string>): string {
+    const text = flags.join("\n");
+    return env.distribution !== undefined ? text.replaceAll(nativeRoot(env), "<native>") : text;
+}
+const cachedLinkConfigs = Memory.create<Map<string, LinkConfig>>(new Map<string, LinkConfig>());
+export function linkConfig(env: Env): LinkConfig {
+    const clang = clangProgram(env);
+    const jobs = buildJobs();
+    const cores = slotCores();
+    const release = env.distribution;
+    const cacheKey = `${clang}\t${env.host}\t${linkOS(env)}\t${env.root}\t${env.cache}\t${release !== undefined ? "1" : "0"}\t${jobs}\t${cores}\t${sys.environment("PATH") ?? ""}`;
+    const hit = Memory.load(cachedLinkConfigs).get(cacheKey);
+    if (hit !== undefined) { return hit; }
+    const versionText = clangAnswer(env, ["--version"]).out;
+    let version = ""; const marker = "clang version "; const start = versionText.byteIndexOf(marker);
+    if (start >= 0) {
+        const rest = versionText.byteSlice(start + marker.byteLength, versionText.byteLength);
+        version = rest.split(".")[0];
+    }
+    let flags: Vec<string>= []; let linker = ""; let lld = ""; let native: Vec<string> = [];
+    if (release !== undefined) {
+        const layout = installedLayout(release); const llvm = nativeRoot(env);
+        // The Mac's clang links with the Mac's ld (toolchainLayout).
+        if (layout.linker !== "") { lld = `${llvm}/${layout.linker}`; linker = `-fuse-ld=${lld}`; }
+        for (const flag of nativeCompilerArgs(llvm, release)) { flags.push(flag); }
+        // The sums of the native files (LLVM, its resources, the sysroot): a sysroot rebuilt under one clang version is
+        // another toolchain. The release's Vok-built files are not in them, so a new compiler keeps the keys. The
+        // Mac's tools are named by clang's version text alone.
+        for (const file of release.files) {
+            for (const prefix of ["libexec/llvm/", layout.sysroot, layout.resources]) {
+                if (prefix !== "" && file.path.startsWith(prefix)) { native.push(`${file.path} ${file.sha256}`); }
+            }
+        }
+    } else {
+        lld = llvmTool(env, "ld.lld", version); if (lld !== "") { linker = `-fuse-ld=${lld}`; }
+    }
+    if (linkOS(env) === "macos") { native.push(MACHO_PARTS); }
+    const keys = toolchainKeys(versionText, native, flags, release !== undefined ? nativeRoot(env) : "");
+    const cfg: LinkConfig = {
+        clang: clang,
+        linker: linker,
+        lld: lld,
+        version: version,
+        backend: keys[0],
+        target: flags,
+        machine: keys[1],
+        jobs: jobs,
+        cores: cores,
+        recipe: linkingRecipe(env)
+    };
+    Memory.update(cachedLinkConfigs, (stored: mut Map<string, LinkConfig>): bool => {
+        stored.set(cacheKey, cfg);
+        return true;
+    });
+    return cfg;
+}
+/** The linker driver flag for shared objects: lld when available, else ld.gold on Linux (which supports multi-threaded
+ * -shared links cleanly, whereas -static-pie passes --no-dynamic-linker which ld.gold rejects). */
+export function sharedLinker(env: Env, cfg: LinkConfig): string {
+    if (cfg.linker !== "") { return cfg.linker; }
+    if (env.distribution === undefined && linkOS(env) === "linux") {
+        const gold = toolPath("ld.gold");
+        if (gold !== "") { return `-fuse-ld=${gold}`; }
+    }
+    return "";
+}
+/** Multi-threaded linker flags for LINKER (`-fuse-ld=...`), matching lld vs GNU gold syntax. */
+export function linkerThreadFlags(linker: string, cores: i64): Vec<string> {
+    if (linker === "") { return []; }
+    if (linker.includes("gold")) { return ["-Wl,--threads", `-Wl,--thread-count=${cores}`]; }
+    return [`-Wl,--threads=${cores}`];
+}
+/** CWD is the folder the program runs in; "" is ours. */
+export type ToolCommand = {program: string; output: string; destination: string; args: Vec<string>; cwd: string;};
+/** At most JOBS children at once, each worker taking the next command as it finishes one: in waves of JOBS, one slow
+ * command (a large part) held its whole wave. MEMORY, when given, is what each command holds: a command starts only when
+ * it fits in the slot's budget beside the ones running, or runs alone. After a failure no command starts; the first error is
+ * returned. */
+export function runTools(
+    jobs: i64,
+    commands: Vec<ToolCommand>,
+    work: Progress.Work = Progress.none(),
+    memory: Vec<i64> = []
+): Ran {
+    if (commands.length === 0) { return {code: 0, out: "", err: ""}; }
+    const next = Task.atomic(0); const failed = Task.atomic(0); const ended = Task.atomic(0);
+    const cores = slotCores(); const budget = memoryBudget() ?? 0;
+    let count = jobs; if (count > commands.length) { count = commands.length; } if (count < 1) { count = 1; }
+    let workers: Vec<Task.Task<Ran>>= [];
+    for (const worker of range(0, count)) {
+        workers.push(Task.spawn((): Ran => {
+            while (failed.load() === 0) {
+                const index = next.fetchAdd(1); if (index >= commands.length) { break; }
+                const bytes = index < memory.length ? memory[index] : unitMemory(0);
+                if (!takeBackend(cores, bytes, budget)) { break; }
+                if (failed.load() !== 0) { giveBackend(bytes); break; }
+                const command = commands[index]; const none: Vec<string> = [];
+                let result: Ran;
+                try { result = capture(command.program, command.args, command.cwd, none, undefined); }
+                finally { giveBackend(bytes); }
+                if (result.code !== 0) { if (command.output !== "") { remove(`${command.output}.tmp`); } }
+                else if (command.destination !== "") {
+                    result = move(`${command.output}.tmp`, command.destination);
+                }
+                if (result.code !== 0) { failed.store(1); return result; }
+                work.advance(ended.fetchAdd(1) + 1);
+            }
+            return { code: 0, out: "", err: "" };
+        }));
+    }
+    let error: Ran = { code: 0, out: "", err: "" };
+    for (const task of workers) {
+        try {
+            const result = Task.join(task);
+            if (result.code !== 0 && error.code === 0) { error = result; }
+        } catch { if (error.code === 0) { error = { code: 1, out: "", err: "toolchain task failed\n" }; } }
+    }
+    return error;
+}
+/** What one unit's compile holds: 64 MiB and 100 bytes for each byte of its IR (2026-11-03: a 1.3 MB unit took 135 MB at -O2,
+ * the 6 MB data unit 96 MB). A count from 2 GiB for each compile ran db's library units two at a time in an 8 GiB slot.
+ * An optimized release unit is counted at 200 bytes: over 732 units of the AI program, a unit held 48 bytes for each
+ * byte of IR at the median, 115 at the 90th percentile and 485 at the 99th, and twelve at once peaked at 2.4 GiB in
+ * all. Counted at 512 bytes, the same build ran six at once on twelve cores for its first five minutes (2026-11-19).
+ * The units far over the count held wide values that LLVM split a word at a time; the compiler now moves those as
+ * memory (compiler/ir.vok wideCopies, pushedByAddress). */
+function unitMemory(irBytes: i64, optimized: bool = false): i64 {
+    return 67108864 + (optimized ? 200 : 100) * irBytes;
+}
+/** COMMANDS largest first on the slot's cores, each started when its compile fits in memory beside the running ones
+ * (runTools): the smaller units after the largest run more at once. A count from the first compiles held for the
+ * whole queue. Largest first, the largest unit starts at once: last, it ran alone after the rest (34 s of db's 81 s
+ * library build). */
+function unitJobs(commands: Vec<ToolCommand>, irBytes: Map<string, i64>, nativeRelease: bool, name: string): Ran {
+    // The units count up: on a terminal in place, in a log one line each 10 s (a cold build said nothing for minutes).
+    const compiling = commands.length > 1 ? working(`compiling ${commands.length} units for ${name}`, commands.length) : Progress.none();
+    const size = (c: ToolCommand): i64 => irBytes.get(c.destination) ?? 0;
+    const sorted = commands.toSorted((a, b) => size(a) > size(b));
+    let memory: Vec<i64>= [];
+    for (const command of sorted) {
+        const ir = command.args[command.args.length - 3];
+        memory.push(unitMemory(size(command), nativeRelease && !ir.endsWith("/unit-data.ll")));
+    }
+    const ran = runTools(slotCores(), sorted, compiling, memory);
+    compiling.done();
+    return ran;
+}
+/** How partObjects compiles: CLANG, target FLAGS, JOBS, and the backend KEY. JIT defers misses to the live host. */
+export type PartBackend = {clang: string; flags: Vec<string>; key: string; suffix: string; jobs: i64; jit?: bool;};
+/** A cache miss that the live host compiles in process before loading the generation. */
+export type PartCompile = {ir: string; object: string;};
+/** What partObjects compiles: the IR file SOURCE (GIVEN: its bytes, when the caller holds them), the folder WORK for
+ * the units that have no object yet, and the BACKEND and OPTIMIZATION of their compile. LIVE: a live generation, which
+ * omits the units whose keys it was given (compiler/units.vok); each such unit is the object stored by its key
+ * (`kKEY-ID-LEVEL-TARGET.o`), which an emitted keyed unit is stored as too. JOINED: a joined -O1 object, whose
+ * functions compile in batches (split.vok BATCH). LABEL: the name its progress shows, SOURCE's file name when none. */
+export type PartRequest = {
+    source: string; given?: bytes; work: string; backend: PartBackend; optimization: string;
+    live?: bool; joined?: bool; label?: string; library?: LibraryUnits; jitLink?: i64;
+};
+/** The keyed units of a library in development: made and left out as a live generation's, under TAG where that has
+ * its toolchain. READ: whether a unit's text holds a fact that the library's build reads from its IR (unitlibs.vok
+ * readUnit). Such a unit is a part by its bytes with no list of needs, so no emit leaves it out and the IR holds every
+ * one of them. */
+export type LibraryUnits = { tag: string; read: (unit: bytes) => bool; };
+/** The backend and ABI of cached live objects. JIT objects use indirect TLS and the selected LLVM distribution. */
+export function partLevel(env: Env, optimization: string, jit: bool): string {
+    if (jit) {
+        const library = env.jit;
+        // The objects hold IR as jitThreadLocals adapts it: its version is in their key.
+        const identity = utf8(`${library}\n${stamp(library)}\njit thread-locals 2\n`) + sys.readFile(`${env.root}/runtime/jit.vok`);
+        return `${optimization}j-${digest(identity).byteSlice(0,16)}`;
+    }
+    const flags = linkConfig(env).target;
+    const target = flags.length === 0 ? "" : `-${digest(utf8(placedFlags(env, flags))).byteSlice(0, 16)}`;
+    const level = optimization === "-O1" ? "-O1-native-2" : optimization;
+    return `${level}${target}`;
+}
+/** The IR that a JIT host compiles itself, at most (partObjects): about a second of its compile. */
+const JIT_PENDING_BYTES: i64 = 4194304;
+/** IR's objects: OBJECTS, the PARTS they were compiled from (none when IR is its own object), and LINKS, the
+ * libraries its `; vok-link:` lines name (split.vok Notes; empty when IR is its own object). GLOBALS, when OBJECTS
+ * are batches (split.vok BATCH), newest first: the file of the names IR defines. A later copy of a symbol is stale, and
+ * so is a name IR no longer defines: their link takes the first definition and keeps only these names global. */
+export type Parts = {objects: Vec<string>; links: Vec<string>; globals: string; pending: Vec<PartCompile>;};
+/** A file that partObjects cannot read, as the failure of a step that ran: its message on stderr. */
+function failedRead(e: IoError): Ran { return { code: 1, out: "", err: e.message() }; }
+/** The one way IR becomes cached objects (programs, SDK modules, library units, toolchain programs, live
+ * generations): the compiler's units (split.vok: `; vok-unit: N`, each function by its name, and the base and data
+ * units), each compiled at OPTIMIZATION once and kept in the units store by its bytes and flags. An edit keeps every
+ * other unit byte-identical, so an unchanged unit is a hit in every build (dev, test, release). llvm-split parts moved
+ * functions between them: one edit changed 7 of 32, and vokdb's release link optimized almost all again
+ * (2026-10-14). IR below OPTIMIZED_PART_IR_BYTES is its own object, unless it is a live generation. */
+export function partObjects(env: Env, request: PartRequest): Parts throws Ran {
+    const source = request.source; const work = request.work; const backend = request.backend;
+    const optimization = request.optimization; const library = request.library;
+    const live = (request.live ?? false) || library !== undefined;
+    const jit = backend.jit ?? false;
+    let pending: Vec<PartCompile> = []; let jitted: Vec<ToolCommand> = [];
+    let module: bytes = b"";
+    const data2 = request.given;
+    if (data2 !== undefined) { module = data2; } else { module = sys.readFile(source).mapErr(failedRead); }
+    // The machine functions get their definitions for the target (machine.vok): here for one module, in each unit for a
+    // split.
+    const triple = targetTriple(env, backend.flags);
+    // A debug build's IR (debuginfo.vok debugMark) splits as any other; each unit takes its own metadata below.
+    const debug = markedFiles(module);
+    // Mach-O debug maps name the objects: clang's temporary object disappears after a direct IR link. Keep debug units in the store.
+    const whole = !live && debug === undefined && module.length <= OPTIMIZED_PART_IR_BYTES;
+    const release = optimization === "-O2" && !live;
+    const sized = (optimization === "-Os" || optimization === "-Oz") && !live;
+    const optimized = release || sized;
+    // A release program's units copy the small functions of the prebuilt SDK that they call, so they inline (copiesText).
+    if (release) { module = withCopies(module, copiesBeside(env.sdkArchive)); }
+    if (whole && !release) {
+        let ir = source;
+        let bound = machineBound(jit ? jitThreadLocals(module) : module, triple);
+        if (bound.length !== module.length || jit) { ir = `${work}/machine.ll`; writePath(ir, bound); }
+        return {objects: [ir], links: [], globals: "", pending: pending};
+    }
+    const batched = (request.joined ?? false) && !optimized && !live;
+    let notes: Option<Notes> = whole
+    ? {keys: [], links: [], units: [{name: "whole.ll", data: machineBound(jit ? jitThreadLocals(module) : module, triple)}], batches: [], defined: []}
+    : splitNotes(module, release, !live, triple, batched, optimized, live || library !== undefined);
+    if (notes === undefined) { throw { code: 1, out: "", err: `vok: ${source}: a bad unit mark\n` }; }
+    const keys = notes.keys; const links = notes.links; const batches = notes.batches; const defined = notes.defined;
+    // Every split keeps its units in memory. Only units that need an object go to clang as files.
+    let parts: Vec<string>= [];
+    let held = new Map<string, bytes>();
+    const rawUnits = notes.units;
+    const doJit = jit && !whole;
+    if ((doJit || debug !== undefined) && rawUnits.length > 1 && backend.jobs > 1) {
+        const transformed = Task.parallel(rawUnits.length, (i: i64): bytes => {
+            const lowered = doJit ? jitThreadLocals(rawUnits[i].data) : rawUnits[i].data;
+            return debug === undefined ? lowered : withDebugInfo(lowered, debug);
+        });
+        for (const i of range(0, rawUnits.length)) {
+            const path = `${work}/${rawUnits[i].name}`;
+            parts.push(path);
+            held.set(path, transformed[i]);
+        }
+    } else {
+        for (const unit of rawUnits) {
+            const path = `${work}/${unit.name}`;
+            parts.push(path);
+            const lowered = doJit ? jitThreadLocals(unit.data) : unit.data;
+            held.set(path, debug === undefined ? lowered : withDebugInfo(lowered, debug));
+        }
+    }
+    module = b"";
+    notes = undefined;
+    let compile = [optimization];
+    // A Wasm module is fetched before it runs, so it keeps clang's own bounds: with a release's it was 15% larger.
+    if (release && !triple.startsWith("wasm")) { for (const flag of RELEASE_FLAGS) { compile.push(flag); } }
+    if (sized && !triple.startsWith("wasm")) {
+        compile.push("-fno-addrsig");
+        if ((setting("VOK_LTO") ?? "") === "thin") { compile.push("-flto=thin"); }
+    }
+    for (const flag of backend.flags) { compile.push(flag); }
+    // Keep sections separate so that the final ELF/Mach-O/PE link can collect unused code and data.
+    if (batched || library !== undefined || (optimized && (triple.includes("-linux") || triple.includes("-windows") || triple.includes("-mingw")))) {
+        if (!compile.includes("-ffunction-sections")) { compile.push("-ffunction-sections"); }
+        if (!compile.includes("-fdata-sections")) { compile.push("-fdata-sections"); }
+    }
+    for (const flag of ["-w", "-c", "-x", "ir"]) { compile.push(flag); }
+    let objects: Vec<string>= []; let commands: Vec<ToolCommand>= []; makeFolders(`${env.cache}/units`);
+    let irBytes = new Map<string, i64>();
+    // A live generation's keyed unit is the object of its key: from this store, a trusted machine's
+    // (VOK_SHARED_CACHE), or compiled under that name when emitted (and signed when this machine signs what it
+    // shares). One the compiler left out must be one of the first two. Other builds name every unit by its bytes.
+    let keyedUnits = new Set<string>(); let signed: Vec<string>= []; let linked: Vec<PartCompile> = []; let linkedIrs = new Set<string>();
+    // Keyed units this host lacks come from the build store before any is compiled: one the compiler left out is
+    // compiled nowhere else.
+    const level = partLevel(env, optimization, jit); let unitToolchain = ""; let fetched = new Set<string>();
+    if (live) {
+        unitToolchain = library !== undefined ? library.tag : liveUnitToolchain(env);
+        let absent: Vec<string>= [];
+        for (const line of keys) {
+            const name = `k${line.split(" ")[3]}-${unitToolchain}${level}.o`;
+            // A unit the compiler emitted is compiled here: only one it left out has to come from elsewhere.
+            if (held.has(`${work}/unit-${line.split(" ")[2]}.ll`)) { continue; }
+            if (!filled(`${env.cache}/units/${name}`) || !filled(`${env.cache}/units/${name}.needs`)) {
+                absent.push(name);
+                absent.push(`${name}.needs`);
+            }
+        }
+        if (!jit) { for (const name of fetchUnits(env, absent).values()) { if (name.endsWith(".o")) { fetched.add(name); } } }
+    }
+    if (live) {
+        const jitLink = request.jitLink;
+        const deferredJit = jit && (jitLink === undefined || keys.length < jitLink!);
+        for (const line of keys) {
+            const words = line.split(" "); const unit = `${work}/unit-${words[2]}.ll`;
+            const object = `${env.cache}/units/k${words[3]}-${unitToolchain}${level}.o`;
+            const data = held.get(unit);
+            // A unit that the library's build reads is a part by its bytes (LibraryUnits): the loop below takes it.
+            if (library !== undefined && data !== undefined && library.read(data)) { continue; }
+            objects.push(object);
+            const present = filled(object)
+                || (!jit && sharedFile(`units/${Path.basename(object)}`, `units/${Path.basename(object)}`, object));
+            // Any emitted unit that compiles via clang (not deferred to the JIT host) is compiled as a part by its IR
+            // bytes too, and its key's name is hardlinked to that object (below): compiler/SDK/interface changes that
+            // leave a unit's IR unchanged then reuse its existing object in 0 ms instead of recompiling every unit.
+            if (!present && !deferredJit && data !== undefined) {
+                try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
+                catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+                linked.push({ir: unit, object: object}); linkedIrs.add(unit);
+                if (library === undefined) { signed.push(object); }
+                continue;
+            }
+            if (data !== undefined) { keyedUnits.add(unit); }
+            if (present) {
+                touch(object);
+                if (data !== undefined && !filled(`${object}.needs`)) {
+                    try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
+                    catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+                }
+                continue;
+            }
+            if (data === undefined) {
+                throw {
+                    code: 1, out: "", err: `vok: unit ${words[2]} (${words[3]}) is neither emitted nor compiled\n`
+                };
+            }
+            // What the unit uses from the rest of the generation: a generation that does not emit it keeps them (unitNeeds).
+            writePath(unit, data);
+            try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
+            catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+            const temporary = staged(object);
+            const args = compile.concat([unit, "-o", `${temporary}.tmp`]);
+            const command: ToolCommand = {program: backend.clang, output: temporary, destination: object, args: args, cwd: ""};
+            if (jit) { pending.push({ir: unit, object: object}); jitted.push(command); } else { commands.push(command); }
+            irBytes.set(object, data.length);
+            signed.push(object);
+        }
+    }
+    if (parts.length === 0 && objects.length === 0) {
+        throw { code: 1, out: "", err: `vok: split ${source} gave no units\n` };
+    }
+    let objectOf = new Map<string, string>();
+    const partPrefix = utf8(`${backend.key}\n${placedFlags(env, compile)}\n`);
+    let unkeyedParts: Vec<string> = [];
+    let unkeyedData: Vec<bytes> = [];
+    for (const part of parts) {
+        if (keyedUnits.has(part)) { continue; }
+        unkeyedParts.push(part);
+        unkeyedData.push(held.get(part)!);
+    }
+    let partKeys: Vec<string> = [];
+    if (unkeyedData.length > 1 && backend.jobs > 1) {
+        const unkeyed = unkeyedData;
+        partKeys = Task.parallel(unkeyed.length, (i: i64): string => {
+            let partHash = new Sha256();
+            partHash.update(partPrefix);
+            partHash.update(unkeyed[i]);
+            return hexEncode(partHash.digest()).byteSlice(0, 40);
+        });
+    } else {
+        for (const data of unkeyedData) {
+            let partHash = new Sha256();
+            partHash.update(partPrefix);
+            partHash.update(data);
+            partKeys.push(hexEncode(partHash.digest()).byteSlice(0, 40));
+        }
+    }
+    for (const idx of range(0, unkeyedParts.length)) {
+        const part = unkeyedParts[idx];
+        const data = unkeyedData[idx];
+        const key = partKeys[idx];
+        const object = `${env.cache}/units/${key}${optimization}-${backend.suffix}.o`;
+        // A library's keyed unit is in the list under its key's name already.
+        if (!linkedIrs.has(part)) { objects.push(object); }
+        objectOf.set(part, object);
+        if (filled(object)) { touch(object); } else {
+            writePath(part, data);
+            const temporary = staged(object);
+            let args: Vec<string>= [];
+            for (const flag of compile) { args.push(flag); }
+            for (const flag of [part, "-o", `${temporary}.tmp`]) { args.push(flag); }
+            const command: ToolCommand = {program: backend.clang, output: temporary, destination: object, args: args, cwd: ""};
+            if (jit) { pending.push({ir: part, object: object}); jitted.push(command); } else { commands.push(command); }
+            irBytes.set(object, data.length);
+        }
+    }
+    // The JIT compiles in its host, one unit after another, while the program's time runs: right for an edit's few units,
+    // not for a cold generation's. Golden cases of ai/ timed out (20 s) compiling the library's units on a fresh host
+    // (2026-11-16). Past JIT_PENDING_BYTES they are compiled here, on every core and through the store, as for native.
+    if (jit) {
+        let bytes: i64 = 0; for (const unit of pending) { bytes += irBytes.get(unit.object) ?? 0; }
+        // More units than cores also go here: the host compiles one after another, the cores compile a round at once,
+        // and the store may hold them. A first run of a game on a desktop compiled its misses in the host, silent for
+        // minutes (2026-11-18). Large standalone programs (jitLink) link all objects into one ELF .so once instead of
+        // paying RuntimeDyld relocation on every launch.
+        const linkAt = request.jitLink;
+        if (bytes > JIT_PENDING_BYTES || pending.length > slotCores() || (linkAt !== undefined && objects.length >= linkAt)) {
+            for (const command of jitted) { commands.push(command); } pending = [];
+        }
+        // Manifests outlive a test or live build. Misses belong beside their keyed objects in the unit store.
+        let stored: Vec<PartCompile> = [];
+        for (const unit of pending) {
+            const storedIr = `${unit.object}.ll`;
+            if (!sys.exists(storedIr)) {
+                const irData = sys.readFile(unit.ir).mapErr(failedRead);
+                try { sys.replaceFile(storedIr, irData, false); }
+                catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+            }
+            touch(storedIr); stored.push({ir: storedIr, object: unit.object});
+        }
+        pending = stored;
+    }
+    // What another host compiled is fetched from the build store first (storeFetch), and what is compiled here is sent.
+    // A live edit's few units are its own: no host has them, and none will want them. The store's fetch and send were
+    // 400 ms of a 1 s edit of a 100,000-line program (2026-10-22); a live build uses it only for more than four rounds
+    // of the cores (a first generation).
+    const shared = !live || library !== undefined || commands.length > 4 * slotCores();
+    let wanted: Vec<string>= [];
+    if (shared) { for (const command of commands) { wanted.push(Path.basename(command.destination)); } }
+    let fromStore = fetchUnits(env, wanted);
+    for (const name of fetched.values()) { fromStore.add(name); wanted.push(name); }
+    let missing: Vec<ToolCommand>= [];
+    let made: Vec<string>= [];
+    for (const command of commands) {
+        if (!fromStore.has(Path.basename(command.destination))) {
+            missing.push(command);
+            made.push(command.destination);
+        }
+    }
+    held.clear();
+    const label = request.label ?? Path.basename(source);
+    const span = Profile.begin(`native objects ${label}`);
+    const compiled = unitJobs(missing, irBytes, release, label);
+    span.end();
+    // The units that did compile go to the store before the failure of another is thrown: a build that failed at its
+    // last unit sent none, and each other host compiled them all again.
+    if (compiled.code !== 0) {
+        if (shared) { storeSend(env, "units", made.filter((object: string): bool => sys.exists(object))); }
+        throw compiled;
+    }
+    for (const unit of linked) {
+        // Another build of the same unit may have made the link meanwhile (EEXIST): its object is the same bytes.
+        const from = objectOf.get(unit.ir)!;
+        try { sys.linkPath(from, unit.object); } catch (e) {
+            if (!sys.exists(unit.object)) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+        }
+    }
+    // A keyed unit goes with what it needs (unitNeeds).
+    let sent = made;
+    for (const object of signed) {
+        if (!fromStore.has(Path.basename(object)) && sys.exists(`${object}.needs`)) { sent.push(`${object}.needs`); }
+    }
+    if (shared) { storeSend(env, "units", sent); }
+    // The one line of a build step: how much the store held.
+    if (fromStore.size() > 0 || (made.length > 0 && (buildStore() !== undefined))) {
+        detail(
+            `store of ${Path.basename(source)}: ${fromStore.size()} of ${wanted.length} units fetched, ${made.length} compiled and sent`
+        );
+    }
+    if (!jit && (setting("VOK_SIGNING_KEY") ?? "") !== "") {
+        for (const object of signed) { signBuilt(`units/${Path.basename(object)}`, object); }
+    }
+    if (batched) {
+        let ordered: Vec<string>= [];
+        for (const batch of batches) { ordered.push(objectOf.get(`${work}/${batch.object}`)!); }
+        const data = objectOf.get(`${work}/unit-data.ll`); if (data !== undefined) { ordered.push(data); }
+        const globals = `${work}/globals`; writePath(globals, utf8(`${defined.join("\n")}\n`));
+        return {objects: ordered, links: links, globals: globals, pending: pending};
+    }
+    return {objects: distinct(objects.toSorted((a, b) => {
+        return a < b;
+    })), links: links, globals: "", pending: pending};
+}
+/** The symbols a split unit (tools/cli/split.vok) takes from the other units of its generation, separated by spaces:
+ * its `declare hidden` functions and `external hidden` globals. The compiler keeps them in a generation that does not
+ * emit the unit (compiler/prune.vok), so its compiled object still links. It ends with a line end, so a list of none is not
+ * empty: an empty one is a file a host lost when it stopped (filled). */
+export function unitNeeds(unit: bytes): string {
+    let names: Vec<string>= []; let line: i64 = 0;
+    const len = unit.length;
+    while (line < len) {
+        let end = unit.indexOf(b"\n", line); if (end < 0) { end = len; }
+        const first = unit[line];
+        // Split units emit all declarations before function definitions (tools/cli/split.vok unitText).
+        if (first === 100u && starts(unit, line, end, b"define ")) { break; }
+        let at: i64 = -1;
+        if (first === 100u && end - line > 15 && starts(unit, line, end, b"declare hidden ")) {
+            at = unit.indexOf(b"@", line, end);
+        }
+        else if (first === 64u) {
+            const external = unit.indexOf(b" = external hidden ", line, end);
+            if (external > 0) { at = line; }
+        }
+        if (at >= 0 && at < end) {
+            let stop = at + 1;
+            while (stop < end && symbolByte(unit[stop])) { stop += 1; }
+            names.push(`${unit.slice(at+1,stop)}`);
+        }
+        line = end + 1;
+    }
+    return `${names.join(" ")}\n`;
+}
+/** A unit of the store: its key and when it was written. */
+type Stored = { key: string; modified: i64; };
+/** The most bytes of unit lists a generation sends its compiler: far under its input limit (compiler/layout.vok
+ * SOURCE_LIMIT, 256 MB), and a fast read. */
+const MOST_LISTED: i64 = 32000000;
+/** The keys of the units of TOOLCHAIN at LEVEL that need not be emitted (compiler/units.vok): those of KNOWN (a host's
+ * last link), or for none the store's newest units, until their lists hold MOST_LISTED bytes (scanning 30,000 names was
+ * 20 ms). A unit is left out only with the list of what it uses (unitNeeds): the compiler keeps those, and
+ * leaves out every other type helper and table (compiler/prune.vok). The lists are written to UNITS for the compiler
+ * (VOK_LIVE_UNITS), beside the sources, not in them: in the entry they changed it every generation, and the
+ * resident compiler checked it whole. A unit not listed is only emitted again. */
+export function cachedUnits(
+    env: Env, toolchain: string, level: string, known: Vec<string>, units: string, bundlePath: string = ""
+): Vec<string> {
+    const suffix = `-${toolchain}${level}.o`;
+    let cached = known;
+    if (cached.length === 0) {
+        // The newest first: the units of the toolchain's current SDK and of the programs built last.
+        let found: Vec<Stored> = [];
+        try {
+            const dir = sys.directory(`${env.cache}/units`);
+            for (const name of dir.list("").valueOr([])) {
+                if (name.startsWith("k") && name.endsWith(suffix) && name.byteLength === 1 + 16 + suffix.byteLength) {
+                    // A unit the store pruned since the listing is not listed.
+                    try { found.push({ key: name.byteSlice(1, 17), modified: dir.info(name).modified }); } catch { continue; }
+                }
+            }
+            dir.dispose();
+        } catch {
+            // No store yet: nothing is cached.
+            const none: Vec<string> = []; return none;
+        }
+        found.sort((a, b) => a.modified > b.modified);
+        cached = found.map(f => f.key);
+    }
+    // Load the single-file bundle of immutable `key=sym1,sym2` entries to avoid opening hundreds of .needs files per edit.
+    let bundled = new Map<string, string>();
+    if (bundlePath !== "") {
+        const text = sys.readText(bundlePath).valueOr("");
+        if (text !== "") {
+            for (const row of text.split("\n")) {
+                const eq = row.byteIndexOf("=");
+                if (eq > 0) { bundled.set(row.byteSlice(0, eq), row); }
+            }
+        }
+    }
+    let bundleDirty = false;
+    let keys: Vec<string> = [];
+    let kept: Vec<string> = [];
+    let listed: i64 = 0;
+    for (const key of cached) {
+        const obj = `${env.cache}/units/k${key}${suffix}`;
+        if (!filled(obj)) { continue; }
+        let line = bundled.get(key) ?? "";
+        if (line === "") {
+            const needs = `${obj}.needs`;
+            if (!filled(needs)) { continue; }
+            line = `${key}=${sys.readText(needs).valueOr("").trim().replaceAll(" ", ",")}`;
+            bundleDirty = true;
+        }
+        // A store of 56,000 units listed 300 MB, past the compiler's input limit: the first generation of every
+        // program failed (`cannot read the units`, 2026-11-18).
+        if (listed + line.byteLength > MOST_LISTED) { break; }
+        listed += line.byteLength + 1;
+        keys.push(key);
+        kept.push(line);
+    }
+    if (bundlePath !== "" && kept.length > 0 && (bundleDirty || bundled.size() !== kept.length)) {
+        try { sys.replaceFile(bundlePath, utf8(`${kept.join("\n")}\n`), false); } catch { /* bundle cache is optional */ }
+    }
+    if (keys.length > 0) {
+        writePath(units, utf8(`\n// vok-cached: ${keys.join(" ")} \n// vok-keep: ${kept.join(" ")} \n`));
+    }
+    return keys;
+}
+/** The artifact of KEY (the digest of all inputs). BUILD writes to a private path on the cache filesystem.
+ * A successful result gives the immutable path in OUT when OUTPUT is empty. */
+export function storedLinkOf(env: Env, key: string, output: string, build: (path: string) => Ran, suffix: string = ""): Ran {
+    const name = `${key.byteSlice(0,40)}${suffix}`;
+    const cached = `${env.cache}/linked/${name}`;
+    let linked: Ran = {code: 0, out: "", err: ""};
+    try {
+        madeOnce<Ran>(env, `linked-${name}`, () => sys.exists(cached), () => {
+            makeFolders(Path.dirname(cached));
+            const temporary = `${staged(cached)}${suffix}`;
+            linked = build(temporary);
+            if (linked.code !== 0) { remove(temporary); remove(`${temporary}.a`); throw linked; }
+            // A Windows DLL's import library (NAME.dll.a, written by the same link) is kept with it.
+            if (sys.exists(`${temporary}.a`) && move(`${temporary}.a`, `${cached}.a`).code !== 0) {
+                remove(temporary); remove(`${temporary}.a`); throw { code: 1, out: "", err: `cannot keep ${cached}.a` };
+            }
+            const published = move(temporary, cached);
+            if (published.code !== 0) { remove(temporary); throw published; }
+        }, "");
+    } catch (error) { return error; }
+    touch(cached);
+    if (output === "") { return {...linked, out: cached}; }
+    // Both files stay as written when OUTPUT is in the store too (a program in runs/), so they may share one inode.
+    const immutable = output.startsWith(`${env.cache}/`);
+    if (sys.exists(`${cached}.a`)) {
+        const imports = placed(`${cached}.a`, `${output}.a`, immutable);
+        if (imports.code !== 0) { return imports; }
+    }
+    const installed = placed(cached, output, immutable);
+    return installed.code === 0 ? linked : installed;
+}
+/** TO as a copy of FROM, renamed into place whole: a reflink where the file system has one, a hard link when both files
+ * stay as written (IMMUTABLE), else a byte copy. Each link-store hit read, wrote and synced the whole program. */
+function placed(from: string, to: string, immutable: bool): Ran {
+    const temporary = `${to}.placed-${hexEncode(sys.randomBytes(6))}`;
+    try {
+        using source = sys.directory(Path.dirname(from));
+        using target = sys.directory(Path.dirname(to));
+        source.cloneFile(Path.basename(from), target, Path.basename(temporary), immutable);
+        const moved = move(temporary, to);
+        if (moved.code === 0) { return moved; }
+        remove(temporary);
+        return copy(from, to);
+    } catch { /* no clone on this file system: a copy, below */ }
+    return copy(from, to);
+}
+/** Builds a prebuilt folder in WORK: the compiler with the projected SDK interfaces beside it, and every SDK
+ * module compiled to one object of the archive. */
+/** The modules of sdk/package.json: their NAMES and PATHS, in its order. */
+export type SDKModules = {names: Vec<string>; paths: Vec<string>;};
+export function sdkModules(env: Env): SDKModules {
+    let names: Vec<string>= []; let paths: Vec<string>= [];
+    const modules = readManifest(`${env.root}/sdk`).field("vok").get("modules");
+    if (modules !== undefined) {
+        names = modules.keys();
+        for (const value of modules.values()) { paths.push(value.field("path").text()); }
+    }
+    return {names: names, paths: paths};
+}
+/** The file of each SDK module by its name (`vok:NAME`): sdk/ and the path sdk/package.json gives it. */
+export function sdkFiles(env: Env): Map<string, string> {
+    const sdk = sdkModules(env); let out = new Map<string, string>();
+    for (const i of range(0, sdk.names.length)) {
+        const key = sdk.names[i];
+        if (key.startsWith("_vok_sdk_")) {
+            out.set(key.withoutPrefix("_vok_sdk_"), `${env.root}/sdk/${sdk.paths[i]}`);
+        }
+    }
+    return out;
+}
+/** One module's interface (or IR) in a bundle of them, as bytes: the SDK's 110 MB of IR made strings and back again. */
+export type FramedInterface = {name: string; body: bytes;};
+/** The interfaces of BUNDLE, as --interface-module-package and --sdk-interface-package write them (compiler/sdk.vok
+ * libraryInterfaces): the module name, the byte length and the interface, each on its own line. */
+export function framedInterfaces(bundle: bytes): Vec<FramedInterface> throws string {
+    let found: Vec<FramedInterface>= []; let at: i64 = 0;
+    while (at < bundle.length) {
+        const nameEnd = bundle.indexOf(utf8("\n"), at);
+        if (nameEnd < 0) { throw "invalid library interface bundle"; }
+        const sizeEnd = bundle.indexOf(utf8("\n"), nameEnd + 1);
+        if (sizeEnd < 0) { throw "invalid library interface bundle"; }
+        const size = parseI64(`${bundle.slice(nameEnd+1,sizeEnd)}`).valueOr(-1);
+        if (size < 0 || sizeEnd + 1 + size > bundle.length) { throw "invalid library interface bundle"; }
+        found.push({name: `${bundle.slice(at,nameEnd)}`, body: bundle.slice(sizeEnd + 1, sizeEnd + 1 + size)});
+        at = sizeEnd + 2 + size;
+    }
+    return found;
+}
+/** What moduleObjects compiles a module with: BACKEND for its parts, and the ELF LINKER and OBJCOPY that join them
+ * ("" when the target is not ELF or they are missing: the module then compiles whole), at LEVEL.
+ * LOCALIZE: the joined object's hidden symbols become local (objcopy), for a static link beside other objects.
+ * ARCHIVE (COFF and Mach-O, which have no relocatable link here): a large module's parts go into an archive at its
+ * object path instead (partedArchive), its own symbols renamed apart in the IR. */
+export type ModuleTools = {
+    backend: PartBackend;
+    linker: string;
+    objcopy: string;
+    level: string;
+    localize: bool;
+    /** A COFF target: thread-locals are read indirectly (indirectThreadLocals). */
+    coff: bool;
+    archive: bool;
+};
+/** Whether a large module of a link for OS compiles as parts that no ld.lld joins (ModuleTools.archive, partedArchive): every native target
+ * but ELF. A Mac compiled the 203 MB ai library whole, on one core, in 46 min. */
+export function archivesParts(os: string): bool { return os === "macos" || os === "windows"; }
+/** One module's IR and the store path of its object. */
+export type ModuleObject = {ir: string; object: string; name?: string;};
+/** Compiles each missing OBJECT from its IR at tools.level with FLAGS. A large module (an SDK module is up to 21 MB of IR)
+ * compiles as native parts (partObjects), joined by the linker into one relocatable object; the symbols that the
+ * split made global are made local again, so each module keeps its own internal helpers. One clang compiled the
+ * largest module for minutes (221 s under load, 2026-10-13), the critical path of a cold build; split, it takes
+ * about a third of that on 8 cores, and an edit compiles only its changed parts again. */
+export function moduleObjects(
+    env: Env, tools: ModuleTools, flags: Vec<string>, modules: Vec<ModuleObject>,
+    prepare: Option<(path: string) => string> = undefined
+): Ran {
+    let small: Vec<ToolCommand>= []; let large: Vec<ModuleObject>= []; let whole: Vec<ToolCommand>= [];
+    let smallMemory: Vec<i64> = []; let wholeMemory: Vec<i64> = [];
+    // The adapted copies of modules' IR, removed once their objects are made: 3,625 of them stayed in a build folder.
+    let adaptedFiles: Vec<string> = [];
+    const triple = targetTriple(env, flags);
+    for (const each of modules) {
+        if (sys.exists(each.object)) { touch(each.object); continue; }
+        const ir = prepare === undefined ? each.ir : prepare(each.ir);
+        let item: ModuleObject = {ir, object: each.object, name: each.name ?? Path.basename(each.ir)};
+        const size = sys.info(ir).size;
+        const parted = size > OPTIMIZED_PART_IR_BYTES && (tools.archive || (tools.linker !== "" && tools.objcopy !== ""));
+        const archived = parted && tools.archive;
+        // A COFF module may link into a DLL (a live generation links the SDK and libraries): no direct thread-local. A
+        // module compiled whole here defines its machine functions (machine.vok); partObjects does it for the parts.
+        if (tools.coff || !parted || archived) {
+            const data = sys.readFile(ir); let adapted = data;
+            if (tools.coff) { adapted = coffWeaks(indirectThreadLocals(adapted)); }
+            if (!parted) { adapted = machineBound(adapted, triple); }
+            // The split makes the module's locals global: the parts of an archive keep apart from other modules' parts
+            // by a tag of the module's name. The name is stable, so each unit keeps its bytes and its stored object.
+            // Not the name of the prepared file: each library with level copies is prepared as `levels.ll`, so two
+            // of them had one tag, and a Windows program that linked both had each shared name twice.
+            if (archived) { adapted = renamedLocals(adapted, digest(utf8(item.name!)).byteSlice(0, 12)); }
+            if (adapted.length !== data.length) {
+                item.ir = `${unique(env, "module-ir")}.ll`; adaptedFiles.push(item.ir);
+                writePath(item.ir, adapted);
+            }
+        }
+        if (parted) {
+            large.push(item);
+            continue;
+        }
+        const temporary = staged(item.object);
+        let args = [tools.level, "-w"];
+        for (const flag of flags) { args.push(flag); }
+        for (const word of ["-c", "-x", "ir", item.ir, "-o", `${temporary}.tmp`]) { args.push(word); }
+        const command: ToolCommand = {
+            program: tools.backend.clang, output: temporary, destination: item.object, args: args, cwd: ""
+        };
+        // Without a part linker (Mach-O, wasm) a large module compiles whole, about 30 bytes per IR byte (vokdb: 6.7 GB): several at once
+        // ran the macOS release build out of its 16 GB (2026-10-14), so they run one after another.
+        if (size > WHOLE_IR_BYTES) { whole.push(command); wholeMemory.push(unitMemory(size)); }
+        else { small.push(command); smallMemory.push(unitMemory(size)); }
+    }
+    // The small modules and each large one run at once. One after another, the largest modules set the time of a
+    // cold build while most cores waited.
+    let tasks: Vec<Task.Task<Ran>>= []; const smallCommands = small; const smallBytes = smallMemory;
+    tasks.push(Task.spawn((): Ran => { return runTools(tools.backend.jobs, smallCommands, Progress.none(), smallBytes); }));
+    const wholeCommands = whole; const wholeBytes = wholeMemory;
+    tasks.push(Task.spawn((): Ran => { return runTools(1, wholeCommands, Progress.none(), wholeBytes); }));
+    // Bound concurrent large-module splits (each already saturates slotCores() inside unitJobs): spawning all 60 SDK
+    // modules at once held gigabytes of split IR in memory and caused lock contention and chaotic progress output.
+    const largeItems = large.toSorted((a, b) => sys.info(a.ir).size > sys.info(b.ir).size);
+    const largeNext = Task.atomic(0);
+    const largeFailed = Task.atomic(0);
+    let largeWorkers: i64 = slotCores() <= 2 ? 1 : 2;
+    if (largeWorkers > largeItems.length) { largeWorkers = largeItems.length; }
+    for (const _worker of range(0, largeWorkers)) {
+        tasks.push(Task.spawn((): Ran => {
+            while (largeFailed.load() === 0) {
+                const index = largeNext.fetchAdd(1);
+                if (index >= largeItems.length) { break; }
+                const item = largeItems[index];
+                const ran = tools.archive ? partedArchive(env, tools, flags, item) : joinedObject(env, tools, flags, item);
+                if (ran.code !== 0) { largeFailed.store(1); return ran; }
+            }
+            return { code: 0, out: "", err: "" };
+        }));
+    }
+    let failed: Ran = { code: 0, out: "", err: "" };
+    for (const task of tasks) {
+        try {
+            const ran = Task.join(task);
+            if (ran.code !== 0 && failed.code === 0) { failed = ran; }
+        } catch (fault) {
+            if (failed.code === 0) {
+                failed = { code: 1, out: "", err: `vok: a module object task failed: ${fault.described()}\n` };
+            }
+        }
+    }
+    for (const path of adaptedFiles) { try { sys.removeTree(path); } catch (why) { sys.printError(`vok: ${path} stays: ${why.message()}`); } }
+    return failed;
+}
+/** The link arguments that name OBJECTS. A release links one object per function (17,402 for vokdb; a toolchain library
+ * unit joined 11,525 and its ld.lld failed with "argument list too long"): past 1,000 they go in a response
+ * file in WORK, which clang and lld both read. */
+export function objectArguments(work: string, objects: Vec<string>): Vec<string> {
+    if (objects.length <= 1000) { return objects; }
+    writePath(`${work}/objects.rsp`, utf8(`${objects.join("\n")}\n`)); return [`@${work}/objects.rsp`];
+}
+/** Join the native parts of a large module into ITEM.object (moduleObjects). */
+function joinedObject(env: Env, tools: ModuleTools, flags: Vec<string>, item: ModuleObject): Ran {
+    const work = scratch(env, "module-parts"); makeFolders(work);
+    let parts: Option<Parts> = undefined;
+    try {
+        parts = partObjects(env, {
+            source: item.ir, work, backend: {...tools.backend, flags: flags}, optimization: tools.level, joined: true,
+            label: item.name
+        });
+    } catch (error) { remove(work); return error; }
+    const joined = joinParts(tools, work, parts!, item.object, parts!.globals !== "" || tools.level === "-O2" || tools.level === "-Os" || tools.level === "-Oz");
+    remove(work);
+    return joined;
+}
+/** PARTS joined by the linker into the relocatable OBJECT; WORK holds a long list of them. SECTIONS: the parts keep
+ * each function its own section, and --unique keeps them so, so the shared link of the object collects what nothing
+ * reaches. --gc-sections here has no roots and dropped nearly all of db (2026-11-03). Of batches (split.vok BATCH)
+ * only the names their IR defines stay global. */
+export function joinParts(tools: ModuleTools, work: string, parts: Parts, object: string, sections: bool): Ran {
+    const temporary = staged(object);
+    // --threads is lld-only (GNU BFD ld rejects it); with lld, bound threads to the slot so it does not claim every core.
+    let args = ["-r"];
+    if (Path.basename(tools.linker).includes("lld")) { args.push(`--threads=${slotCores()}`); }
+    if (sections) { args.push("--unique"); }
+    for (const word of objectArguments(work, parts.objects)) { args.push(word); }
+    args.push("-o");
+    args.push(temporary);
+    let joined = call(tools.linker, args);
+    let copied: Vec<string> = [];
+    if (parts.globals !== "") { copied.push(`--keep-global-symbols=${parts.globals}`); }
+    if (tools.localize) { copied.push("--localize-hidden"); }
+    if (joined.code === 0 && copied.length > 0) { copied.push(temporary); joined = call(tools.objcopy, copied); }
+    if (joined.code === 0) { joined = move(temporary, object); }
+    if (joined.code !== 0) { remove(temporary); }
+    return joined;
+}
+/** One large module compiled as native parts (partObjects) into ITEM.object, where no ld.lld joins them. The split made
+ * the module's internal symbols global; each is renamed with a tag of the module (renamedLocals), or two modules'
+ * helpers of one name (vok_dup5) would collide in a program that links both. Mach-O parts are joined by ld64 -r,
+ * which makes their hidden symbols local: the object is one module, as on ELF. As an archive, a program took only the
+ * members it called, and a library dylib that called another (db's System.signals) found none at load. COFF has no
+ * relocatable link and keeps an archive. A Windows library compiled whole took over 8 GB at -O2 and over two hours at
+ * -O1; a Mac's ai library 46 min. */
+function partedArchive(env: Env, tools: ModuleTools, flags: Vec<string>, item: ModuleObject): Ran {
+    const work = scratch(env, "module-parts"); makeFolders(work);
+    let parts: Option<Parts> = undefined;
+    try {
+        parts = partObjects(env, {
+            source: item.ir, work, backend: {...tools.backend, flags: flags}, optimization: tools.level, label: item.name
+        });
+    } catch (error) { remove(work); return error; }
+    const temporary = staged(item.object); let made: Ran = { code: 0, out: "", err: "" };
+    if (linkOS(env) === "macos") {
+        let args = ["-r", ...flags.filter(flag => flag.startsWith("--target="))];
+        for (const word of objectArguments(work, parts!.objects)) { args.push(word); }
+        args.push("-o"); args.push(temporary);
+        made = call(tools.backend.clang, args);
+    } else {
+        try { Ar.writeArchive(temporary, parts!.objects); } catch (error) { made = { code: 1, out: "", err: error }; }
+    }
+    if (made.code === 0) { made = move(temporary, item.object); }
+    remove(work); if (made.code !== 0) { remove(temporary); }
+    return made;
+}
+/** IR whose weak_odr globals (compiler/runtimecall.vok vok_bind.NAME) are each in a comdat of their name. COFF
+ * makes a weak_odr global with no comdat a weak external, `.weak.NAME.default` with the object's first defined name
+ * after it, and an archive part that defines no name of its own has none: two such parts of one module (each holds an
+ * imported copy) were a duplicate symbol, and every Windows candidate failed its link (2026-11-18). */
+export function coffWeaks(ir: bytes): bytes {
+    const linkage = b" = weak_odr ";
+    let out = b""; let comdats = b""; let copied: i64 = 0; let from: i64 = 0; let first: i64 = -1;
+    while (true) {
+        const at = ir.indexOf(linkage, from);
+        if (at < 0) { break; }
+        let start = at; while (start > 0 && ir[start - 1] !== 10u) { start -= 1; }
+        let end = ir.indexOf(b"\n", at); if (end < 0) { end = ir.length; }
+        from = end;
+        if (ir[start] !== 64u || ir.slice(at, end).indexOf(b"comdat", 0) >= 0) { continue; }
+        if (first < 0) { first = start; }
+        const name = ir.slice(start + 1, at);
+        comdats += b"$"; comdats += name; comdats += b" = comdat any\n";
+        const align = ir.slice(at, end).indexOf(b", align ", 0);
+        const cut = align < 0 ? end : at + align;
+        out += ir.slice(copied, cut); out += b", comdat"; copied = cut;
+    }
+    if (copied === 0) { return ir; }
+    out += ir.slice(copied, ir.length);
+    // Insert before the first changed definition, after all LLVM module header directives.
+    return out.slice(0, first) + comdats + out.slice(first, out.length);
+}
+/** IR whose accesses of the program's thread-local vok_marked_bytes (compiler/ownership.vok) read its address from
+ * vok_marked_address (runtime/memory.vok) instead: Windows DLLs and JIT modules cannot import native TLS. */
+export function indirectThreadLocals(ir: bytes): bytes {
+    return indirectThreadLocal(ir, b"@vok_marked_bytes", b"vok_marked_address");
+}
+/** IR whose accesses of the thread-local NAME read its address from the runtime's function ADDRESS: its declaration or
+ * definition (the line that starts `NAME = `) becomes ADDRESS's, and each use is of the address it returns. Found by
+ * search, not by line (a library is 235 MB of IR); idempotent, since the result names NAME no more. */
+function indirectThreadLocal(ir: bytes, name: bytes, address: bytes): bytes {
+    const declared = name + b" = ";
+    let spanStarts: Vec<i64> = []; let spanEnds: Vec<i64> = []; let inserts: Vec<bytes> = [];
+    let total: i64 = 0; let copied: i64 = 0; let from: i64 = 0; let count: i64 = 0;
+    while (true) {
+        const at = ir.indexOf(name, from);
+        if (at < 0) { break; }
+        const after = at + name.length;
+        if (after < ir.length && symbolByte(u64(ir[after]))) { from = after; continue; }
+        let start = at; while (start > 0 && ir[start - 1] !== 10u) { start -= 1; }
+        // Inside a string constant (an odd count of quotes before it: IR writes a quote in one as \22) it is text: a
+        // program that holds this file's own words (tests/tools) failed to load on the JIT.
+        let quotes: i64 = 0; for (const i of range(start, at)) { if (ir[i] === 34u) { quotes += 1; } }
+        if (quotes % 2 === 1) { from = after; continue; }
+        let end = ir.indexOf(b"\n", at); if (end < 0) { end = ir.length; }
+        spanStarts.push(copied); spanEnds.push(start); total += start - copied;
+        let repl = b"";
+        if (starts(ir, start, end, declared)) { repl = b"declare ptr @" + address + b"()"; }
+        else {
+            let indent = start; while (indent < at && ir[indent] === 32u) { indent += 1; }
+            const slot = utf8(`%${string(address)}.${count}`); count += 1;
+            repl = ir.slice(start, indent) + slot + b" = call ptr @" + address + b"()\n"
+                + ir.slice(start, at) + slot + ir.slice(after, end);
+        }
+        inserts.push(repl); total += repl.length;
+        copied = end; from = end;
+    }
+    if (copied === 0) { return ir; }
+    const tailLen = ir.length - copied;
+    total += tailLen;
+    let out = zeroBytes(total);
+    let pos: i64 = 0;
+    for (const i of range(0, inserts.length)) {
+        const n = spanEnds[i] - spanStarts[i];
+        if (n > 0) { out.copyFrom(pos, ir, spanStarts[i], n); pos += n; }
+        const r = inserts[i];
+        if (r.length > 0) { out.copyFrom(pos, r, 0, r.length); pos += r.length; }
+    }
+    if (tailLen > 0) { out.copyFrom(pos, ir, copied, tailLen); }
+    return out;
+}
+/** IR for the JIT (runtime/jit.vok): its thread-locals reached through the runtime. ORC's object linker places none
+ * ("allocation of TLS not implemented"): a C callback's @vok_native_frame (compiler/ownership.vok) aborted each JIT
+ * run that called back from C (tests/runtime/ffi/callback, 2026-11-16). */
+function jitThreadLocals(ir: bytes): bytes {
+    return indirectThreadLocal(indirectThreadLocals(ir), b"@vok_native_frame", b"vok_native_frame_address");
+}
+/** The names of IR's internal and private definitions (unquoted ones), which a split makes global. Found line by line
+ * in the bytes: a Windows library is 235 MB of IR. */
+export function moduleLocals(ir: bytes): Vec<string> {
+    let out: Vec<string>= []; let line: i64 = 0;
+    while (line < ir.length) {
+        let end = ir.indexOf(b"\n", line); if (end < 0) { end = ir.length; }
+        let at: i64 = -1;
+        if (starts(ir, line, end, b"define internal ") || starts(ir, line, end, b"define private ")) {
+            at = ir.indexOf(b"@", line) + 1;
+        } else if (ir[line] === 64u) {
+            // The linkage follows the name on its own line: a search past END scanned the rest of the IR for each global
+            // (a Windows candidate's link spent over 20 min in it, 2026-10-31).
+            let named = line; while (named < end && ir[named] !== 32u) { named += 1; }
+            if (starts(ir, named, end, b" = internal ") || starts(ir, named, end, b" = private ")) { at = line + 1; }
+        }
+        if (at > 0 && at < end && ir[at] !== 34u) {
+            let stop = at; while (stop < end && ir[stop] !== 40u && ir[stop] !== 32u) { stop += 1; }
+            out.push(`${ir.slice(at, stop)}`);
+        }
+        line = end + 1;
+    }
+    return out;
+}
+/** IR with each of its locals (moduleLocals) named NAME.TAG: every use, as `@NAME` followed by a byte that ends a
+ * symbol. Single linear pass with pre-sized output buffer to avoid quadratic byte concatenation on large library IR. */
+export function renamedLocals(ir: bytes, tag: string): bytes {
+    let locals = new Set<string>(); for (const name of moduleLocals(ir)) { locals.add(name); }
+    if (locals.size === 0) { return ir; }
+    const suffix = utf8(`.${tag}`);
+    let spanStarts: Vec<i64> = [];
+    let spanEnds: Vec<i64> = [];
+    let total: i64 = 0;
+    let copied: i64 = 0;
+    let i: i64 = 0;
+    let inQuote = false;
+    let inComment = false;
+    while (i < ir.length) {
+        const b = ir[i];
+        if (inComment) {
+            if (b === 10u) { inComment = false; }
+            i += 1;
+            continue;
+        }
+        if (inQuote) {
+            if (b === 34u) { inQuote = false; i += 1; continue; }
+            if (b === 92u) {
+                if (i + 1 < ir.length && ir[i + 1] === 92u) { i += 2; continue; }
+                if (i + 2 < ir.length) { i += 3; continue; }
+            }
+            i += 1;
+            continue;
+        }
+        if (b === 59u) { inComment = true; i += 1; continue; }
+        if (b === 34u) { inQuote = true; i += 1; continue; }
+        if (b === 64u) {
+            let end = i + 1;
+            while (end < ir.length && symbolByte(u64(ir[end]))) { end += 1; }
+            if (end > i + 1 && locals.has(`${ir.slice(i + 1, end)}`)) {
+                spanStarts.push(copied);
+                spanEnds.push(end);
+                total += (end - copied) + suffix.length;
+                copied = end;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if (spanStarts.length === 0) { return ir; }
+    const tailLen = ir.length - copied;
+    total += tailLen;
+    let out = zeroBytes(total);
+    let pos: i64 = 0;
+    for (const k of range(0, spanStarts.length)) {
+        const n = spanEnds[k] - spanStarts[k];
+        if (n > 0) { out.copyFrom(pos, ir, spanStarts[k], n); pos += n; }
+        out.copyFrom(pos, suffix, 0, suffix.length);
+        pos += suffix.length;
+    }
+    if (tailLen > 0) { out.copyFrom(pos, ir, copied, tailLen); }
+    return out;
+}
+/** The folder of ENV's native part: nativeRoot for an installed release, else the checkout, whose link reads no part. */
+export function nativeFolder(env: Env): string {
+    return env.distribution !== undefined ? nativeRoot(env) : env.root;
+}

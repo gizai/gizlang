@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// <giz-terminal>: a Computer's terminals in the browser (app/components/src/terminal/). The screen is xterm.js; each terminal is a tmux session in
+// <vok-terminal>: a Computer's terminals in the browser (app/components/src/terminal/). The screen is xterm.js; each terminal is a tmux session in
 // the Computer, so it keeps running when the page, the network or the Cell agent goes away, and every device sees the same tabs. The Cell
-// serves two sockets (stack/computer/agent.giz): one control socket for the Computer (the list of terminals, names, order, search, uploads)
+// serves two sockets (stack/computer/agent.vok): one control socket for the Computer (the list of terminals, names, order, search, uploads)
 // and a data socket for each terminal on screen. The page gives the element where to find them:
 //   data-cell     the Cell's socket base (wss://console/_cell/HOST, or ws://host:port for a local console)
 //   data-name     the Computer's name
@@ -40,7 +40,7 @@ const TOUCH_TIPS = ["Drag to scroll the history. Tap to type.", "Long press for 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const coarse = () => matchMedia("(pointer: coarse)").matches;
 
-class GizTerminal extends HTMLElement {
+class VokTerminal extends HTMLElement {
   connectedCallback() {
     if (this.started) return;
     this.started = true;
@@ -732,4 +732,4 @@ class GizTerminal extends HTMLElement {
   type(text) { this.sendActive(text); }
 }
 
-customElements.define("giz-terminal", GizTerminal);
+customElements.define("vok-terminal", VokTerminal);

@@ -2,21 +2,21 @@
 
 | Module | API |
 | --- | --- |
-| `resolve.giz` | Node 24 resolution: `resolveImport`, `resolveRequire`, options, formats and builtins. `packageLock` reads npm v2/v3 locks. `pnpmLock` reads pnpm v9 locks. |
-| `store.giz` | `diskFiles` adapter, SRI, bounded source fetcher, source store, unpack and install. |
-| `license.giz` | SPDX and license-file verdicts. Only permissive verdicts allow remote units. |
-| `cache.giz` | Machine store, metadata, HTTPS prebuilt client and signed revocations. |
-| `tar` | Package tarballs are read with `gizlang/compress` (`gunzip`) and `gizlang/archive` (`untar`); this module keeps no reader of its own. |
+| `resolve.vok` | Node 24 resolution: `resolveImport`, `resolveRequire`, options, formats and builtins. `packageLock` reads npm v2/v3 locks. `pnpmLock` reads pnpm v9 locks. |
+| `store.vok` | `diskFiles` adapter, SRI, bounded source fetcher, source store, unpack and install. |
+| `license.vok` | SPDX and license-file verdicts. Only permissive verdicts allow remote units. |
+| `cache.vok` | Machine store, metadata, HTTPS prebuilt client and signed revocations. |
+| `tar` | Package tarballs are read with `vok/compress` (`gunzip`) and `vok/archive` (`untar`); this module keeps no reader of its own. |
 
 The compiler module imports no tools. The CLI supplies the one unit key
-from `tools/cli/build.giz unitKey()`. Pass it as an opaque string.
+from `tools/cli/build.vok unitKey()`. Pass it as an opaque string.
 This module computes no unit key. Source tarballs keep their SRI names.
 
 ## Compiled units
 
 Use `compiledRegistry(version)`. It sends GET requests to
 `https://gizstack.com/units/KEY` and `/units/revoked`. It sends
-`User-Agent: gizlang/VERSION`, plus required protocol headers.
+`User-Agent: vok/VERSION`, plus required protocol headers.
 It sends no identifying headers. It refuses redirects.
 Responses are bounded: 1 GiB for units and 16 MiB for revocations.
 
@@ -36,10 +36,10 @@ Metadata schema 1 records the source SRI, package, license notices,
 compiler and ABI, target, profile, recipe and file hashes.
 The signature has `algorithm: ed25519`, a hex public `key` and hex `value`.
 The payload is compact metadata JSON without the signature.
-It uses the existing shared-store message in tools/cli/buildstore.giz:
+It uses the existing shared-store message in tools/cli/buildstore.vok:
 `utf8("units/KEY\n") + sha256(payload)`.
 The metadata hashes cover the files.
-All verification calls `buildstore.giz verifyShared()`.
+All verification calls `buildstore.vok verifyShared()`.
 
 Revocation replies have `sequence`, cumulative `keys` and
 `signature: {key, value}`.
@@ -60,11 +60,11 @@ Retry-After waits are bounded. Tarballs are at most 256 MiB.
 
 ## Tests
 
-- `bin/gizlang test tools/npm`: resolver, lockfile, store, cache and license tests.
-- `bin/gizlang test tools/npm`: source, license and unit tests.
+- `bin/vok test tools/npm`: resolver, lockfile, store, cache and license tests.
+- `bin/vok test tools/npm`: source, license and unit tests.
 - The existing `tools/npm/project` suite checks recorded Node 24.14
   answers, both stores and a fake compiled registry.
   It checks statuses, signatures, source hashes, license restrictions,
   daily refresh and install revocations. It stays offline.
-- `project/record.giz` records new Node goldens with the live installer.
-  Set `GIZLANG_TRUSTED_KEYS` to the trusted registry public keys.
+- `project/record.vok` records new Node goldens with the live installer.
+  Set `VOK_TRUSTED_KEYS` to the trusted registry public keys.

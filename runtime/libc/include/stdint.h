@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The C library's own, from the compiler's macros: clang's stdint.h, in a hosted build, includes the system's. */
-#ifndef GIZLANG_STDINT_H
-#define GIZLANG_STDINT_H
+#ifndef VOK_STDINT_H
+#define VOK_STDINT_H
 typedef __INT8_TYPE__ int8_t;
 typedef __INT16_TYPE__ int16_t;
 typedef __INT32_TYPE__ int32_t;
@@ -87,16 +87,16 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define WCHAR_MIN (-WCHAR_MAX - 1)
 #endif
 
-#define GIZLANG_JOIN_(c, suffix) c##suffix
-#define GIZLANG_JOIN(c, suffix) GIZLANG_JOIN_(c, suffix)
+#define VOK_JOIN_(c, suffix) c##suffix
+#define VOK_JOIN(c, suffix) VOK_JOIN_(c, suffix)
 #define INT8_C(c) c
 #define INT16_C(c) c
 #define INT32_C(c) c
-#define INT64_C(c) GIZLANG_JOIN(c, __INT64_C_SUFFIX__)
+#define INT64_C(c) VOK_JOIN(c, __INT64_C_SUFFIX__)
 #define UINT8_C(c) c
 #define UINT16_C(c) c
-#define UINT32_C(c) GIZLANG_JOIN(c, __UINT32_C_SUFFIX__)
-#define UINT64_C(c) GIZLANG_JOIN(c, __UINT64_C_SUFFIX__)
-#define INTMAX_C(c) GIZLANG_JOIN(c, __INTMAX_C_SUFFIX__)
-#define UINTMAX_C(c) GIZLANG_JOIN(c, __UINTMAX_C_SUFFIX__)
+#define UINT32_C(c) VOK_JOIN(c, __UINT32_C_SUFFIX__)
+#define UINT64_C(c) VOK_JOIN(c, __UINT64_C_SUFFIX__)
+#define INTMAX_C(c) VOK_JOIN(c, __INTMAX_C_SUFFIX__)
+#define UINTMAX_C(c) VOK_JOIN(c, __UINTMAX_C_SUFFIX__)
 #endif

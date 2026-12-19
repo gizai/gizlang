@@ -1,14 +1,14 @@
 ---
-description: "Learn Gizlang if you know TypeScript, JavaScript or Go: a first program, then a tour of the language."
+description: "Learn Vok if you know TypeScript, JavaScript or Go: a first program, then a tour of the language."
 ---
-# Gizlang language guide
+# Vok language guide
 
-This guide is for developers who know TypeScript, JavaScript or Go. You do not need to know Gizlang.
+This guide is for developers who know TypeScript, JavaScript or Go. You do not need to know Vok.
 
 - Part 1 is a tutorial. In approximately 15 minutes, you write, run and test a small program.
 - Part 2 is a tour of the main features. Each section is short and has one example.
 
-Every example on this page was compiled and run with the Gizlang toolchain. The output under each example is the real output.
+Every example on this page was compiled and run with the Vok toolchain. The output under each example is the real output.
 
 > [!NOTE]
 > **Strings are UTF-8 in memory, with TypeScript `.length` semantics.** Like JavaScript and TypeScript, `s.length`,
@@ -16,31 +16,31 @@ Every example on this page was compiled and run with the Gizlang toolchain. The 
 > For O(1) UTF-8 byte lengths and offsets (file I/O, protocols, parsers), use `s.byteLength`, `s.byteSlice(...)`, and
 > `s.byteIndexOf(...)` (e.g., `"한글".byteLength === 6`, `"😀".byteLength === 4`).
 
-# Tutorial: your first Gizlang program
+# Tutorial: your first Vok program
 
 In this tutorial, you write a small shopping cart program. It calculates a total and refuses a payment that is over a
-budget. Then you add tests. You write TypeScript: Gizlang compiles it to a native program.
+budget. Then you add tests. You write TypeScript: Vok compiles it to a native program.
 
 ## Before you start
 
-Install the [`giz` command](../quickstart.md) to run the examples on your computer.
+Install the [`vok` command](../quickstart.md) to run the examples on your computer.
 
 ## Step 1: Hello, world
 
-Make a file with the name `hello.giz`:
+Make a file with the name `hello.vok`:
 
-```typescript gizlang
-console.log("Hello, Gizlang.");
+```typescript vok
+console.log("Hello, Vok.");
 ```
 
 Run it:
 
 ```sh
-giz hello.giz
+vok hello.vok
 ```
 
 ```text
-Hello, Gizlang.
+Hello, Vok.
 ```
 
 - The statements at the top level of a file run in order, as in a TypeScript script.
@@ -48,9 +48,9 @@ Hello, Gizlang.
 
 ## Step 2: A function and a type
 
-Make a file with the name `cart.giz`:
+Make a file with the name `cart.vok`:
 
-```typescript gizlang
+```typescript vok
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -62,7 +62,7 @@ console.log(`${pen.name}: ${lineTotal(pen)}`);
 ```
 
 ```sh
-giz cart.giz
+vok cart.vok
 ```
 
 ```text
@@ -71,14 +71,14 @@ pen: 6
 
 - `type Item = { ... }` declares an object type with fixed fields.
 - Each parameter and each result has a type. `number` is a number, as in TypeScript.
-- A template literal (`${x}`) converts a value to text. Gizlang does not convert types in other places:
+- A template literal (`${x}`) converts a value to text. Vok does not convert types in other places:
   `"a" + 1` is a compile error.
 
 ## Step 3: A list of items
 
 Add `cartTotal` and change the last two lines:
 
-```typescript gizlang
+```typescript vok
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -111,7 +111,7 @@ console.log(`${items.length} items, total ${cartTotal(items)}`);
 A function fails with `throw`. The caller catches the error with `try` and `catch`. Add a `checkout` function and a
 `report` function:
 
-```typescript gizlang
+```typescript vok
 type Item = { name: string; price: number; qty: number };
 
 function lineTotal(item: Item): number {
@@ -163,12 +163,12 @@ refused: over budget by 1
 
 ## Step 5: Tests
 
-A test is `test("name", () => { ... })` of `gizlang/test`, and `expect` checks a value, as in vitest.
+A test is `test("name", () => { ... })` of `vok/test`, and `expect` checks a value, as in vitest.
 
-1. Add the import of `gizlang/test` as line 1 of `cart.giz`, and two tests at the end. The file is now:
+1. Add the import of `vok/test` as line 1 of `cart.vok`, and two tests at the end. The file is now:
 
-   ```gizlang
-   import {expect, test} from "gizlang/test";
+   ```vok
+   import {expect, test} from "vok/test";
 
    type Item = { name: string; price: number; qty: number };
 
@@ -222,17 +222,17 @@ A test is `test("name", () => { ... })` of `gizlang/test`, and `expect` checks a
 2. Run the tests:
 
    ```sh
-   giz test cart.giz
+   vok test cart.vok
    ```
 
    ```text
-   ✓ cart.giz  2 passed
+   ✓ cart.vok  2 passed
    ```
 
 3. Run the tests again:
 
    ```text
-   ✓ cart.giz  2 cached
+   ✓ cart.vok  2 cached
    ```
 
    The runner records each pass. It runs a test again only when the code that the test uses changes.
@@ -240,16 +240,16 @@ A test is `test("name", () => { ... })` of `gizlang/test`, and `expect` checks a
 To see a failure, change `17` to `18` and run the tests:
 
 ```text
-✗ cart.giz  1 failed, 1 passed
+✗ cart.vok  1 failed, 1 passed
   ✗ cart total  R004
-    gizlang: R004 thrown expected 17 to be 18 // Object.is equality
+    vok: R004 thrown expected 17 to be 18 // Object.is equality
 
     - Expected
     + Received
 
     - 18
     + 17
-        at cart total (cart.giz:43)
+        at cart total (cart.vok:43)
 ```
 
 - The failure shows the expected and received values, as vitest does, and the line of the test.
@@ -259,9 +259,9 @@ Change `18` back to `17`.
 
 ## Step 6: Run and check
 
-- `giz cart.giz` builds and runs the program.
-- `giz test cart.giz` runs the tests of the file.
-- `giz check cart.giz` checks the file for errors and does not run it. When the check passes, it also runs the tests
+- `vok cart.vok` builds and runs the program.
+- `vok test cart.vok` runs the tests of the file.
+- `vok check cart.vok` checks the file for errors and does not run it. When the check passes, it also runs the tests
   that changed.
 
 You wrote a program with an object type, an array, a loop, error handling and tests. The tour that follows shows more
@@ -273,14 +273,14 @@ of the language: fixed-size integers (`i64`, `u64`), `Vec`, and typed errors (`t
 
 ## Values and types
 
-```typescript gizlang
+```typescript vok
 function main(): void {
     const count: i64 = 7;
     const ratio: f64 = 0.5;
     const big: u64 = 18446744073709551615u;
     const ready: bool = true;
-    const name: string = "Gizlang";
-    const raw: bytes = b"GIZ";
+    const name: string = "Vok";
+    const raw: bytes = b"VOK";
     console.log(string(count / 2));
     console.log(string(f64(count) * ratio));
     console.log(string(big));
@@ -296,7 +296,7 @@ function main(): void {
 3.5
 18446744073709551615
 true
-Gizlang has 7 characters
+Vok has 7 characters
 3
 2 6
 ```
@@ -314,7 +314,7 @@ Gizlang has 7 characters
 - There are no implicit conversions. Use `i64(x)`, `u64(x)`, `f64(x)` and `string(x)`.
 - Integer overflow, division by zero and a bad index are faults. A fault stops the program. It is not a value.
 
-```typescript gizlang
+```typescript vok
 function double(x: i64): i64 {
     return x * 2;
 }
@@ -324,10 +324,10 @@ function main(): void {
 ```
 
 ```text
-gizlang: R003 integer overflow or conversion
-    at double (main.giz:2) (x = 9223372036854775807)
-    at main (main.giz:5)
-gizlang: replay: test("replay double", () => { double(9223372036854775807); });
+vok: R003 integer overflow or conversion
+    at double (main.vok:2) (x = 9223372036854775807)
+    at main (main.vok:5)
+vok: replay: test("replay double", () => { double(9223372036854775807); });
 runtime R003
 ```
 
@@ -335,7 +335,7 @@ The fault report names the function, its arguments and the call path. The progra
 
 ## Variables
 
-```typescript gizlang
+```typescript vok
 const LIMIT = 3;
 
 function main(): void {
@@ -358,7 +358,7 @@ function main(): void {
 - At module level, `const` and `let` work as in TypeScript: a `let` is state of its module ([details](../reference/typescript.md)).
 - You cannot assign to a `const`:
 
-```typescript gizlang error=E_IMMUTABLE
+```typescript vok error=E_IMMUTABLE
 function main(): void {
     const total = 1;
     total = 2;
@@ -367,18 +367,18 @@ function main(): void {
 ```
 
 ```sh
-giz check const_error.giz
+vok check const_error.vok
 ```
 
 ```text
-const_error.giz:3:5: error E_IMMUTABLE in main: cannot assign to, or pass as mut, a const binding or an immutable value: declare `total` with let
+const_error.vok:3:5: error E_IMMUTABLE in main: cannot assign to, or pass as mut, a const binding or an immutable value: declare `total` with let
         total = 2;
         ^^^^^
 ```
 
 - An inner scope cannot declare a name again:
 
-```typescript gizlang error=E_SHADOW
+```typescript vok error=E_SHADOW
 function main(): void {
     const total = 1;
     if (total > 0) {
@@ -389,14 +389,14 @@ function main(): void {
 ```
 
 ```text
-shadow.giz:4:15: error E_SHADOW in main: a local cannot reuse a name already in scope; rename it
+shadow.vok:4:15: error E_SHADOW in main: a local cannot reuse a name already in scope; rename it
             const total = 5;
                   ^^^^^
 ```
 
 ## Functions and closures
 
-```typescript gizlang
+```typescript vok
 function add(a: i64, b: i64): i64 {
     return a + b;
 }
@@ -440,7 +440,7 @@ function main(): void {
   other's changes, as in TypeScript. A call that changes it and then throws leaves it as the call changed it. A
   statement's call takes it as a `mut` argument; a call deeper in an expression takes a copy that you assign back.
 
-```typescript gizlang
+```typescript vok
 function main(): void {
     let count = 0;
     const next = (): void => { count += 1; };
@@ -456,7 +456,7 @@ function main(): void {
 
 ## Records and unions
 
-```typescript gizlang
+```typescript vok
 type Point = { x: i64; y: i64; };
 
 type Shape =
@@ -517,8 +517,8 @@ true
 
 ## Interfaces and generics
 
-```typescript gizlang
-import * as Text from "gizlang/text";
+```typescript vok
+import * as Text from "vok/text";
 
 interface Named {
     label(self: Self): string;
@@ -565,11 +565,11 @@ boxed
 - A type implements an interface when it has those methods. You do not declare `implements`.
 - Use an interface as a bound (`<T extends Named>`) or as a type (`Vec<Named>`).
 - The compiler specializes generics for each type argument.
-- String methods such as `toUpperCase` come from `gizlang/text`, which every program has.
+- String methods such as `toUpperCase` come from `vok/text`, which every program has.
 
 ## Collections
 
-```typescript gizlang
+```typescript vok
 function main(): void {
     const nums: Vec<i64> = [5, 3, 8, 1];
     const big = nums.filter(n => n > 2);
@@ -605,14 +605,14 @@ the,cat,saw,dog
 
 - `Vec<T>` is a value. `v.map(f)`, `v.slice(start, end)`, `v.length` and `v.push(x)` are built in.
 - `filter`, `find`, `findIndex`, `some`, `every`, `reduce`, `includes`, `indexOf`, `at`, `concat`, `toSorted` and `count`
-  come from `gizlang/collections`, which every program has: call them as methods with no import.
+  come from `vok/collections`, which every program has: call them as methods with no import.
 - `findIndex` and `indexOf` give -1 when no element matches. `find` and `at` give an optional value.
 - `new Map<K, V>()` and `new Set<K>()` make a map and a set. They keep insertion order.
 - `m.get(k)` gives an optional value. `m.get(k) ?? fallback` reads it with a default.
 
 ## Control flow
 
-```typescript gizlang
+```typescript vok
 function label(n: i64): string {
     if (n % 15 === 0) {
         return "FizzBuzz";
@@ -663,9 +663,9 @@ steps: 111
 
 ## Errors: throws, try and Option
 
-```typescript gizlang
-import {Option} from "gizlang/core";
-import {parseI64} from "gizlang/text";
+```typescript vok
+import {Option} from "vok/core";
+import {parseI64} from "vok/text";
 
 function parseAge(text: string): i64 throws string {
     const r = parseI64(text);
@@ -727,9 +727,9 @@ The rules are in [Errors](../reference/language.md#errors) and [Optional values]
 
 A file is a module. Use `export` to make a declaration visible to other modules. Make a folder with these three files.
 
-`geometry.giz`:
+`geometry.vok`:
 
-```typescript gizlang title="geometry.giz"
+```typescript vok title="geometry.vok"
 /** A point on a grid. */
 export type Point = { x: i64; y: i64; };
 
@@ -746,11 +746,11 @@ function abs(n: i64): i64 {
 }
 ```
 
-`main.giz`:
+`main.vok`:
 
-```typescript gizlang title="main.giz"
-import {Point, distance} from "./geometry.giz";
-import * as Text from "gizlang/text";
+```typescript vok title="main.vok"
+import {Point, distance} from "./geometry.vok";
+import * as Text from "vok/text";
 
 function main(): void {
     const a: Point = { x: 0, y: 0 };
@@ -761,18 +761,18 @@ function main(): void {
 ```
 
 ```sh
-giz main.giz
+vok main.vok
 ```
 
 ```text output
 ...7 steps
 ```
 
-`geometry.test.giz`:
+`geometry.test.vok`:
 
-```typescript gizlang title="geometry.test.giz"
-import {expect, test} from "gizlang/test";
-import {Point, distance} from "./geometry.giz";
+```typescript vok title="geometry.test.vok"
+import {expect, test} from "vok/test";
+import {Point, distance} from "./geometry.vok";
 
 test("distance", () => {
     const a: Point = { x: 1, y: 1 };
@@ -783,18 +783,18 @@ test("distance", () => {
 ```
 
 ```sh
-giz test geometry.test.giz
+vok test geometry.test.vok
 ```
 
 ```text
-✓ geometry.test.giz  1 passed
+✓ geometry.test.vok  1 passed
 ```
 
-- Import a file of your project by a relative path: `"./geometry.giz"`.
-- Import an SDK module by name: `"gizlang/text"`, `"gizlang/collections"`, `"gizlang/core"`.
+- Import a file of your project by a relative path: `"./geometry.vok"`.
+- Import an SDK module by name: `"vok/text"`, `"vok/collections"`, `"vok/core"`.
 - Named imports (`{a, b}`), namespace imports (`* as Text`) and aliases work as in TypeScript.
 - `abs` has no `export`. Other modules cannot import it.
-- Put the tests of `X.giz` in `X.test.giz` beside it. `giz check X.giz` also runs them.
+- Put the tests of `X.vok` in `X.test.vok` beside it. `vok check X.vok` also runs them.
 - `/** ... */` before a declaration is a doc comment. Tools read it.
 
 ## Packages
@@ -808,9 +808,9 @@ another by its manifest name (`"geometry"`). To make a package, add dependencies
 An `async` function runs as a task: its call gives a Promise at once, and `await` waits for its value
 ([details](../reference/typescript.md)). Tasks are the general form. A task is a closure that runs concurrently. `sleep`, `join` and I/O suspend only the calling task. I/O includes a call that names a path (open, info, make, rename, remove): the other tasks of the thread can run during it, so finish a step on shared state (a `Memory.take` and its store, a check and the make it guards) before such a call.
 
-```typescript gizlang
-import * as Task from "gizlang/task";
-import {Option} from "gizlang/core";
+```typescript vok
+import * as Task from "vok/task";
+import {Option} from "vok/core";
 
 function fib(n: i64): i64 {
     if (n < 2) {
@@ -865,8 +865,8 @@ squares: 9
 
 A fault in a task stops only that task. The parent catches it:
 
-```typescript gizlang
-import * as Task from "gizlang/task";
+```typescript vok
+import * as Task from "vok/task";
 
 function divide(a: i64, b: i64): i64 {
     return a / b;
@@ -895,8 +895,8 @@ Fault 2 is division by zero.
 A program gets access to the outside world through one value: `main()`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
 A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
 
-```typescript gizlang
-import {System, Dir, IoError} from "gizlang/system";
+```typescript vok
+import {System, Dir, IoError} from "vok/system";
 
 function saveAndCount(dir: Dir, name: string): i64 throws IoError {
     dir.writeFile(name, utf8("line one\nline two\n"));
@@ -921,7 +921,7 @@ function main(): void {
 ```
 
 ```sh
-giz files.giz alpha beta
+vok files.vok alpha beta
 ```
 
 ```text
@@ -937,9 +937,9 @@ io error: no such file or directory
 
 A TCP server and a client in one program:
 
-```typescript gizlang
-import {System, IoError} from "gizlang/system";
-import * as Task from "gizlang/task";
+```typescript vok
+import {System, IoError} from "vok/system";
+import * as Task from "vok/task";
 
 function ping(port: i64): void {
     try {
@@ -976,14 +976,14 @@ server got: ping
 - `sys.listen(host, 0)` selects a free port. `listener.port()` gives it.
 - `sys.connect(host, port)` opens a TCP `Stream`.
 - `accept` and `readAll` suspend only the calling task.
-- For HTTP servers and routing, use `gizlang/http` (shared `Cors`/`corsHeaders`/`withCorsHeaders`/`corsPreflight`, `sameOrigin`/`crossSite`, `jsonReply<T>`, `jsonBody<T>`, `formBody`, `queryOf`, `router`) and `@giz/app/server` for fluent `Server.routes<C>()` (`.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), `Server.service<C>(config)` (server-level `compress`, `security`, `origin`, `protectOrigin`), `Server.renderCache`, and `Compiled.handle`. For signed typed claim tokens, use `gizlang/security` (`Security.signClaims<T>`, `Security.verifyClaims<T>`). For HTTPS/URL requests, use `gizlang/tls` (`Tls.get`, `Tls.post`, `Tls.postJson`, `Tls.fetchUrl`).
+- For HTTP servers and routing, use `vok/http` (shared `Cors`/`corsHeaders`/`withCorsHeaders`/`corsPreflight`, `sameOrigin`/`crossSite`, `jsonReply<T>`, `jsonBody<T>`, `formBody`, `queryOf`, `router`) and `@vok/app/server` for fluent `Server.routes<C>()` (`.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), `Server.service<C>(config)` (server-level `compress`, `security`, `origin`, `protectOrigin`), `Server.renderCache`, and `Compiled.handle`. For signed typed claim tokens, use `vok/security` (`Security.signClaims<T>`, `Security.verifyClaims<T>`). For HTTPS/URL requests, use `vok/tls` (`Tls.get`, `Tls.post`, `Tls.postJson`, `Tls.fetchUrl`).
 
 ### Typed JSON serialization
 
-Gizlang derives JSON serialization, deserialization, and JSON Schema directly from your record and union types at compile time — no macros or manual `Json.object(...)` builders required:
+Vok derives JSON serialization, deserialization, and JSON Schema directly from your record and union types at compile time — no macros or manual `Json.object(...)` builders required:
 
-```typescript gizlang
-import * as Json from "gizlang/json";
+```typescript vok
+import * as Json from "vok/json";
 
 type User = { id: i64; name: string; role?: string; };
 
@@ -1004,10 +1004,10 @@ Use `Json.encode<T>(v)` / `JSON.stringify(v)` to serialize any typed value, `Jso
 
 ## Markup
 
-Markup is TSX in ordinary `.giz` files. It compiles to an `Html` value from `gizlang/html`. Text in holes is escaped.
+Markup is TSX in ordinary `.vok` files. It compiles to an `Html` value from `vok/html`. Text in holes is escaped.
 
-```typescript gizlang
-import {Html} from "gizlang/html";
+```typescript vok
+import {Html} from "vok/html";
 
 type Todo = { id: i64; title: string; done: bool; };
 
@@ -1040,14 +1040,14 @@ function main(): void {
 - Markup has no spread, `&&`, `? :` or `.map`. Use the directives `if={cond}` and `each={x of xs}`, and `raw(trustedText)`.
 - `page.text()` gives the HTML text.
 
-To serve pages, routes and static files, use GizApp (`gizapp`). Refer to the [GizApp guide](app.md).
+To serve pages, routes and static files, use VokApp (`vokapp`). Refer to the [VokApp guide](app.md).
 
 ## What differs from TypeScript
 
-Gizlang uses the spelling of TypeScript. A TypeScript feature that Gizlang does not have is a compile error. It never gets a
+Vok uses the spelling of TypeScript. A TypeScript feature that Vok does not have is a compile error. It never gets a
 different meaning. The largest difference: records, `Vec`, strings and bytes are values, not shared references.
 
-```typescript gizlang
+```typescript vok
 type Order = { id: string; qty: i64; };
 
 function bump(o: mut Order): void {
@@ -1081,4 +1081,4 @@ Every difference is listed on one page: [Differences from TypeScript](../referen
 ## Next steps
 
 - Read the [package guide](packages.md) for dependencies and pins.
-- Read the [GizApp guide](app.md) to serve a site.
+- Read the [VokApp guide](app.md) to serve a site.

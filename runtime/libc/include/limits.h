@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The C library's own, from the compiler's macros: clang's limits.h, in a hosted build, includes the system's. */
-#ifndef GIZLANG_LIMITS_H
-#define GIZLANG_LIMITS_H
+#ifndef VOK_LIMITS_H
+#define VOK_LIMITS_H
 #define CHAR_BIT __CHAR_BIT__
 #define MB_LEN_MAX 4
 #define SCHAR_MAX __SCHAR_MAX__

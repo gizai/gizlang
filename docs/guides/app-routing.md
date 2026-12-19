@@ -1,26 +1,26 @@
 ---
-description: Routing and components in a GizApp application.
+description: Routing and components in a VokApp application.
 ---
 # Routing and components
 
-[Build web apps with GizApp](app.md)
+[Build web apps with VokApp](app.md)
 
 ## Organize pages with file-system routing
 
-GizApp organizes applications into a `pages/` directory where the file structure directly defines the application routes ([GHTML reference](../reference/ghtml.md#7-pages-a-folder-of-files-is-a-site)):
+VokApp organizes applications into a `pages/` directory where the file structure directly defines the application routes ([VHTML reference](../reference/vhtml.md#7-pages-a-folder-of-files-is-a-site)):
 
 | Pattern | Route address | Description |
 | --- | --- | --- |
-| `pages/index.ghtml` | `/` | The root page of the directory |
-| `pages/blog/[slug].ghtml` | `/blog/{slug}` | Dynamic single parameter; read via `params.get("slug")` |
-| `pages/docs/[...path].ghtml` | `/docs/{path...}` | Catch-all segment; `docs/[...path].ghtml` matches `/docs/a/b/c` |
-| `pages/(admin)/settings.ghtml` | `/settings` | Route group; scopes `_layout.ghtml` without adding to the URL |
-| `pages/_layout.ghtml` | (none) | Nested layout wrapping descendant pages at `<slot/>` |
-| `pages/_middleware.giz` | (none) | Route middleware; exports `before(props): Option<Http.Response>` |
-| `pages/api/[id].giz` | `/api/{id}` | Endpoint handling any method: `export function handle(props)` |
-| `pages/404.ghtml` | (none) | Custom not-found error page (status 404) |
+| `pages/index.vhtml` | `/` | The root page of the directory |
+| `pages/blog/[slug].vhtml` | `/blog/{slug}` | Dynamic single parameter; read via `params.get("slug")` |
+| `pages/docs/[...path].vhtml` | `/docs/{path...}` | Catch-all segment; `docs/[...path].vhtml` matches `/docs/a/b/c` |
+| `pages/(admin)/settings.vhtml` | `/settings` | Route group; scopes `_layout.vhtml` without adding to the URL |
+| `pages/_layout.vhtml` | (none) | Nested layout wrapping descendant pages at `<slot/>` |
+| `pages/_middleware.vok` | (none) | Route middleware; exports `before(props): Option<Http.Response>` |
+| `pages/api/[id].vok` | `/api/{id}` | Endpoint handling any method: `export function handle(props)` |
+| `pages/404.vhtml` | (none) | Custom not-found error page (status 404) |
 | `pages/about.md` | `/about` | Markdown document rendered inside layouts |
-| `components/Card.ghtml` | (none) | Capitalized component; auto-imported without explicit `import` |
+| `components/Card.vhtml` | (none) | Capitalized component; auto-imported without explicit `import` |
 
 Every page automatically accesses ambient bindings in its script and markup:
 - `me`: The authenticated identity (`Option<Security.Identity>`), or `"public"`.
@@ -33,17 +33,17 @@ Every page automatically accesses ambient bindings in its script and markup:
 - `mount`: In a layout, its own address with the names filled in (`/{org}` gives `/acme`), so a layout that another
   site mounts below a path links from there.
 
-A `.giz` page whose subject is gone or is not the person's calls `Pages.answer(props, response)`: the request gets that
+A `.vok` page whose subject is gone or is not the person's calls `Pages.answer(props, response)`: the request gets that
 answer (a 404, a 403 or a redirect) in place of the page and its layouts.
 
-In `.ghtml` pages, use the syntax matching your project's entry language (never mix the two in one project):
+In `.vhtml` pages, use the syntax matching your project's entry language (never mix the two in one project):
 
-| Dialect | Entry file | URL state in `.ghtml` | Table binding in `.ghtml` | Table access in `.giz` endpoints |
+| Dialect | Entry file | URL state in `.vhtml` | Table binding in `.vhtml` | Table access in `.vok` endpoints |
 | --- | --- | --- | --- | --- |
-| **Native Gizlang** (recommended) | `main.giz` | `let filter = "all" @url;` | `const todos = table<Todo>("id desc");` | `Table.table<Todo>(props.context, "id desc")` |
+| **Native Vok** (recommended) | `main.vok` | `let filter = "all" @url;` | `const todos = table<Todo>("id desc");` | `Table.table<Todo>(props.context, "id desc")` |
 | **TypeScript** | `app.ts` | `let filter: string = url("all");` | `const todos = table(Todo, "id desc");` | `Table.table<Todo>(props.context, "id desc")` |
 
-In standalone `.giz` API endpoints (`pages/api/*.giz`), `table` is not a keyword and `props.context` has no `.table` method; import `* as Table from "@giz/app/table"` and call `Table.table<Todo>(props.context, "id desc")`.
+In standalone `.vok` API endpoints (`pages/api/*.vok`), `table` is not a keyword and `props.context` has no `.table` method; import `* as Table from "@vok/app/table"` and call `Table.table<Todo>(props.context, "id desc")`.
 
 ## Declare routes and read parameters
 
@@ -69,10 +69,10 @@ of endpoints.
 The how-to examples are in a folder `howto`, next to the app. Run them from the same folder as
 the tutorial.
 
-`howto/routes.giz`:
+`howto/routes.vok`:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
+```typescript vok
+import * as Http from "vok/http";
 
 type Endpoint = | { kind: "readme"; } | { kind: "file"; } | { kind: "user"; };
 function fileRoute(): Http.Route<Endpoint> { return Http.Route("GET", "/files/*path", Endpoint.file()); }
@@ -101,7 +101,7 @@ function main(): i64 {
 ```
 
 ```sh
-giz howto/routes.giz
+vok howto/routes.vok
 ```
 
 It prints the URL that `href` made, and then serves requests:
@@ -141,7 +141,7 @@ method not allowed
 
 `%2F` in `{id}` stays in the one segment: the value is `kim/x`.
 
-Parameters are text. Convert them with `params.integer` or your own check. With GizApp, a route
+Parameters are text. Convert them with `params.integer` or your own check. With VokApp, a route
 target is a typed record, so `{id}` is an `i64`, converted when the request comes.
 
 ## Name the parameters of a route in a record
@@ -150,9 +150,9 @@ A parameter named in a pattern is text that a handler reads by name, and a missp
 `Server.path<P>(method, pattern)` takes the parameters from a record `P` instead. The names in the pattern are
 exactly the field names of `P`. The program stops at start-up, not at the first request, when they differ:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
-import * as Server from "@giz/app/server";
+```typescript vok
+import * as Http from "vok/http";
+import * as Server from "@vok/app/server";
 
 type Site = { name: string; };
 type Thread = { target: string; page: i64; };
@@ -179,7 +179,7 @@ A feature is one value with everything a part of an app brings: its tables, acti
 upgrades and keepers. `Application.use` installs the tables, adds the rest, and runs each upgrade once (the table
 `upgrades` records the ones done):
 
-```giz
+```vok
 const notes: Pages.Feature = {
     name: "notes", shapes: [Model.shape<Note>()], actions: () => [share().any],
     upgrades: [{ id: "notes.titles", run: (app: Pages.Application): Vec<string> throws string => [] }]
@@ -195,8 +195,8 @@ JSON API and agents alike; its input may be any record, list or option.
 A component is a function. It takes a props record, and, if it has children, an `Html` value.
 It returns `Html`.
 
-```typescript gizlang
-import {Html} from "gizlang/html";
+```typescript vok
+import {Html} from "vok/html";
 
 type LayoutProps = { title: string; };
 export function Layout(p: LayoutProps, children: Html): Html {
@@ -213,20 +213,20 @@ export function Layout(p: LayoutProps, children: Html): Html {
 - Lists: `<li each={n of items}>{n.title}</li>`.
 - Conditions: `<p if={condition}>…</p>`, then `else-if` and `else` on the next elements.
 - A component has no state and no lifecycle. It runs on the server for each request.
-- Text that you trust as HTML goes in with `raw(text)` from `gizlang/html`. Do not use it for
+- Text that you trust as HTML goes in with `raw(text)` from `vok/html`. Do not use it for
   user input.
 
 ## Use Web Components
 
 Use a Web Component when a part of the page needs browser behavior. The `Shadow` component of
-`gizlang/html` writes a declarative shadow root. The browser makes the shadow DOM from the HTML,
+`vok/html` writes a declarative shadow root. The browser makes the shadow DOM from the HTML,
 before scripts run. Keep the meaningful content in light DOM, and show it through a `<slot>`.
 
-`howto/components.giz`:
+`howto/components.vok`:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
-import {Html, Shadow} from "gizlang/html";
+```typescript vok
+import * as Http from "vok/http";
+import {Html, Shadow} from "vok/html";
 
 type CounterProps = { start: i64; };
 /** A Web Component rendered on the server: the shadow root is in the HTML. */
@@ -277,7 +277,7 @@ customElements.define("note-counter", class extends HTMLElement {
 });
 ```
 
-Run `giz howto/components.giz`, and open <http://127.0.0.1:61104/>. The server sends:
+Run `vok howto/components.vok`, and open <http://127.0.0.1:61104/>. The server sends:
 
 ```text
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Counter</title><script type="module" src="/static/counter.js"></script></head><body><note-counter><template shadowrootmode="open" shadowrootclonable><button type="button">+1</button> <output>3</output> <slot></slot></template><span>clicks</span></note-counter></body></html>
@@ -287,9 +287,9 @@ In a Chromium browser, the element had its shadow root from the HTML. After two 
 `5`, and the light DOM `<span>` still said `clicks`.
 
 - The script does not make the DOM again. It only adds behavior to the DOM that the server sent.
-- With GizApp, register an island Web Component once on the shell with `Server.enhancement(shell, tag, script, style)`:
+- With VokApp, register an island Web Component once on the shell with `Server.enhancement(shell, tag, script, style)`:
   the kernel loads its module and style only on pages or patches that contain that tag. Pass typed JSON state via
   `data-props`, map `CustomEvent`s to server actions via `data-on="event:action"` (optimistic UI with automatic server
   rollback on refusal), and mark client-owned subtrees with `data-own` so live morphs preserve them. See
-  [`examples/apps/islands/main.giz`](https://github.com/gizai/gizlang/blob/main/examples/apps/islands/main.giz).
-- Browser code can also be Gizlang: `client` compiles it to WebAssembly, and a live update replaces it in place.
+  [`examples/apps/islands/main.vok`](https://github.com/vok-sh/vok/blob/main/examples/apps/islands/main.vok).
+- Browser code can also be Vok: `client` compiles it to WebAssembly, and a live update replaces it in place.

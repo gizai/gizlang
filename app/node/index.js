@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// gizapp on Node, Bun and Deno: the package's main module, whose `app(...).listen(port)` first compiles the pages folder
-// beside the program (`node app.ts`) into .gizapp/ with the GHTML compiler (tools/cli/ghtml.giz javascriptSite), then serves
-// its site. On giz the build passes the site to `app` instead (tools/cli/sources.giz gizappApp). Gizlang has no dynamic
+// vokapp on Node, Bun and Deno: the package's main module, whose `app(...).listen(port)` first compiles the pages folder
+// beside the program (`node app.ts`) into .vokapp/ with the VHTML compiler (tools/cli/vhtml.vok javascriptSite), then serves
+// its site. On vok the build passes the site to `app` instead (tools/cli/sources.vok vokappApp). Vok has no dynamic
 // import, so this file is JavaScript.
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ambient } from "gizlang/system";
-import * as Start from "../_gizlang_lib_app__start.js";
-import { javascriptSite } from "../_gizlang_lib_tools__cli__ghtml.js";
+import { ambient } from "vok/system";
+import * as Start from "../_vok_lib_app__start.js";
+import { javascriptSite } from "../_vok_lib_tools__cli__vhtml.js";
 
-export * from "../_gizlang_lib_app.js";
+export * from "../_vok_lib_app.js";
 
-// The generated code reads the ambient System as the free name `sys` (compiler/projection.giz prints it as written), and a
+// The generated code reads the ambient System as the free name `sys` (compiler/projection.vok prints it as written), and a
 // free name in a module finds only the global object. The name is bound here, before any app runs.
 globalThis.sys = ambient();
 

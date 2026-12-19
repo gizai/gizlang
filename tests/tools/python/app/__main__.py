@@ -1,4 +1,4 @@
-# Run by `giz run --python app` and from a zip of this folder (run.giz).
+# Run by `vok run --python app` and from a zip of this folder (run.vok).
 import os
 import sys
 

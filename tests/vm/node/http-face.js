@@ -1,4 +1,4 @@
-// node:http's face (vm/node/http.giz): each exchange goes over a raw socket, and the response bytes (less the Date
+// node:http's face (vm/node/http.vok): each exchange goes over a raw socket, and the response bytes (less the Date
 // value) must be Node's own, for plain responses, writeHead forms, chunked writes, HEAD, 204, HTTP/1.0, Connection:
 // close, pipelining, bodies read as streams, Express's prototype swap, events, errors and an upgrade.
 const http = require('http');

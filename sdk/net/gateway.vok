@@ -1,0 +1,1042 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok/gateway: the front door of a host. One program takes the HTTP and HTTPS ports (HTTP/1.1, HTTP/2 and HTTP/3), picks a route for
+// each request by its host and path, and relays the request to the route's upstreams (Http.Balancer: turns, failover, streamed bodies,
+// WebSocket and other upgrades). A JSON file describes the routes and the certificates; the program reads it again when the file changes,
+// and reloads a certificate when its file changes, with no restart and no dropped connection. It counts every request in vok/metrics
+// (GET /metrics on its own port) and writes one JSON line for each to an access log.
+//
+//   { "http": 80, "https": 443, "host": "", "metrics": "127.0.0.1:18082", "accessLog": "/var/log/gateway/access.log",
+//     "challenges": "/var/lib/gateway/challenges",
+//     "headers": { "strict-transport-security": "max-age=31536000; includeSubDomains" },
+//     "certs": [ { "names": ["example.com", "*.example.com"], "chain": "/etc/gateway/a.crt", "key": "/etc/gateway/a.key" },
+//                { "names": ["api.example.com"], "acme": { "folder": "/var/lib/gateway/api", "contact": "mailto:ops@example.com" } } ],
+//     "routes": [ { "name": "site", "hosts": ["example.com", "*.example.com"], "prefix": "/", "stripPrefix": false,
+//                   "upstreams": ["http://10.0.0.2:8800"], "standby": ["http://10.0.0.3:8800"], "holdMs": 2000, "keepHost": true, "headers": {}, "upstreamHeaders": {},
+//                   "priority": 0, "responseMs": 120000, "pathRegex": "^/v[0-9]+/", "hostRegex": "^app[0-9]+\\.example\\.com$",
+//                   "basicAuth": { "realm": "private", "users": ["alice:$apr1$salt$hash", "bob:{SHA}base64sha1"] },
+//                   "retry": { "attempts": 2, "statuses": [502] },
+//                   "errors": { "statuses": [502, 503, 504], "upstream": "http://127.0.0.1:18089" } },
+//                 { "name": "old", "hosts": ["old.example.com"], "redirect": { "to": "https://example.com/", "status": 301 } } ] }
+//
+// A host is exact or `*.suffix`; no hosts means any. A prefix matches a whole path segment ("/api" matches "/api" and "/api/x"). Of the
+// routes that match, an exact host beats a wildcard, a wildcard beats none, and then the longer prefix wins. The first certificate answers a
+// client that names no host or one no certificate has; the others answer for their names (the server name of the handshake).
+// `pathRegex` and `hostRegex` must also match the request path (without its query) and the host (lower case, without a port).
+// `basicAuth` answers 401 unless the request has a listed user and password; a user line is an htpasswd line with an `$apr1$`,
+// `$1$`, `$2y$` (bcrypt) or `{SHA}` hash (a bcrypt hash `$2y$` is checked once per password and remembered). A higher `priority` beats every other rule. `standby` upstreams get a request only when no upstream can take it (a refused
+// connection passes on any request, since nothing was sent). `responseMs` is the longest wait for an upstream's response head. `upstreamHeaders` are set on each request the route sends on, in place of any copy the client sent (a key the upstream checks). `retry` sends an idempotent
+// request again, up to `attempts` more times, when an upstream answers with one of the `statuses`. `errors` answers with the page that
+// `upstream` serves at "/", under the upstream's own status, when that status is listed or no upstream can be reached (502). A route with
+// `redirect` has no upstreams: it answers with the status (302 unless given) and the Location `to`. A top-level `limit`
+// { "requests": 600, "windowMs": 60000, "proxies": ["10.0.0.1"] } answers 429 with Retry-After to a client over it, before any route.
+// A request from one of the `proxies` keeps the scheme of its X-Forwarded-Proto (a TLS proxy in front of a plain port).
+import {Option} from "vok/core";
+import {IoError, Listener, Stream, Dir, WRITE, CREATE, APPEND, serveThreads, failed as ioFailed, IO_FAILURE} from "vok/system";
+import * as Http from "vok/http";
+import * as Http3 from "vok/http3";
+import * as Tls from "vok/tls";
+import * as J from "vok/json";
+import {Json} from "vok/json";
+import * as Metrics from "vok/metrics";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Time from "vok/time";
+import * as Acme from "vok/acme";
+import * as Crypto from "vok/crypto";
+import {Regex, regex} from "vok/regex";
+
+/** How often the program looks at its files, in milliseconds. */
+export const WATCH_MS: i64 = 2000;
+/** The ACME directory of a certificate that names none. */
+export const LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory";
+/** How often the issued certificates are looked at for renewal. */
+const RENEW_CHECK_MS: i64 = 21600000;
+/** How often the access log file is opened again (so that a rotation takes effect), in milliseconds. */
+export const REOPEN_MS: i64 = 30000;
+/** The status classes a request is counted under. */
+function classNames(): Vec<string> { return ["1xx", "2xx", "3xx", "4xx", "5xx"]; }
+/** The bounds of the latency histogram, in milliseconds. */
+function latencyBounds(): Vec<i64> { return [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]; }
+
+/** The http and https addresses of LIST, for the route NAME. */
+function origins(name: string, list: Json): Vec<Http.Origin> throws string {
+    let out: Vec<Http.Origin> = [];
+    for (const address of strings(list)) {
+        const url2 = Http.url(address);
+        if (url2 !== undefined) {
+            out.push(url2.origin());
+        } else {
+            throw `${name}: not an http or https address: ${address}`;
+        }
+    }
+    return out;
+}
+/** One route as the file describes it. */
+export type RouteConfig = {
+    name: string;
+    hosts: Vec<string>;
+    prefix: string;
+    strip: bool;
+    upstreams: Vec<Http.Origin>;
+    standby: Vec<Http.Origin>;
+    holdMs: i64;
+    keepHost: bool;
+    headers: Vec<Http.Header>;
+    upstreamHeaders: Vec<Http.Header>;
+    priority: i64; policy: Http.Policy; redirect: string; redirectStatus: i64;
+    pathRegex: Option<Regex>; hostRegex: Option<Regex>; realm: string; users: Vec<Login>;
+};
+/** A user of a route and the htpasswd hash of the password. */
+export type Login = { name: string; hash: string; };
+/** One certificate: the names it answers for and the PEM files of its chain and key. With `folder` it is issued and renewed by ACME
+ * (HTTP-01 on the plain port) from `directory`, `contact` being "mailto:..." or "", and the files are chain.pem and domain.key in the folder. */
+export type CertConfig = {
+    names: Vec<string>;
+    chain: string;
+    key: string;
+    folder: string;
+    directory: string;
+    contact: string;
+};
+/** At most `requests` requests from one client (Http.clientOf: the peer, or the X-Forwarded-For hop that one of `proxies` appended) in
+ * `windowMs`; 0 requests: no limit. */
+export type Limit = { requests: i64; windowMs: i64; proxies: Vec<string>; };
+/** What the file describes. `http` and `https` are ports (0: not served), `metrics` an address "host:port" ("": none). */
+export type Config = {
+    http: i64;
+    https: i64;
+    host: string;
+    metrics: string;
+    accessLog: string;
+    challenges: string;
+    headers: Vec<Http.Header>;
+    certs: Vec<CertConfig>;
+    routes: Vec<RouteConfig>;
+    threads: i64;
+    limit: Limit;
+};
+
+function strings(value: Json): Vec<string> {
+    let out: Vec<string> = [];
+    for (const item of value.list()) { out.push(item.text()); }
+    return out;
+}
+function headerFields(value: Json): Vec<Http.Header> {
+    let out: Vec<Http.Header> = [];
+    switch (value.kind) {
+        case "object": {
+            const keys = value.keys; const values = value.values;
+            for (const i of range(0, keys.length)) {
+                out.push({ name: keys[i].toLowerCase(), value: values[i].text() });
+            }
+            break;
+        }
+        case "null": { break; }
+        case "boolean": { break; }
+        case "number": { break; }
+        case "string": { break; }
+        case "array": { break; }
+    }
+    return out;
+}
+/** The setting NAME of an object as a number, or FALLBACK when it has none. */
+function setting(value: Json, name: string, fallback: i64): i64 {
+    return value.get(name).map(found => found.integer()) ?? fallback;
+}
+/** The configuration in TEXT, or why it cannot be used. */
+export function parse(source: string): Config throws string {
+    const root = J.parse(source).mapErr(e => `not JSON: ${e.message} at ${e.offset}`);
+    let certs: Vec<CertConfig> = [];
+    for (const item of root.field("certs").list()) {
+        const acme = item.field("acme");
+        const folder = acme.field("folder").text();
+        let cert: CertConfig = {
+            names: strings(item.field("names")),
+            chain: item.field("chain").text(),
+            key: item.field("key").text(),
+            folder,
+            directory: "",
+            contact: ""
+        };
+        if (folder !== "") {
+            if (cert.chain !== "" || cert.key !== "") {
+                throw "a certificate has acme or files, not both";
+            }
+            if (cert.names.length === 0) { throw "an acme certificate needs names"; }
+            const named = acme.field("directory").text();
+            cert = {
+                names: cert.names,
+                chain: `${folder}/chain.pem`,
+                key: `${folder}/domain.key`,
+                folder,
+                directory: named === "" ? LETS_ENCRYPT : named,
+                contact: acme.field("contact").text()
+            };
+        }
+        if (cert.chain === "" || cert.key === "") { throw "a certificate needs a chain and a key file"; }
+        certs.push(cert);
+    }
+    let routes: Vec<RouteConfig> = [];
+    for (const item of root.field("routes").list()) {
+        const name = item.field("name").text();
+        if (name === "") { throw "a route needs a name"; }
+        for (const earlier of routes) {
+            if (earlier.name === name) { throw `two routes are named ${name}`; }
+        }
+        let hosts: Vec<string> = [];
+        for (const host of strings(item.field("hosts"))) {
+            const lower = host.trim().toLowerCase();
+            if (
+                lower === ""
+                    || lower.includes(" ")
+                    || lower.includes("/")
+                    || (
+                        lower.includes("*")
+                            && !(lower.startsWith("*.") && !lower.byteSlice(1, lower.byteLength).includes("*"))
+                    )
+            ) {
+                throw `${name}: not a host: ${host}`;
+            }
+            hosts.push(lower);
+        }
+        const prefix = item.get("prefix").map(found => found.text()) ?? "/";
+        if (!prefix.startsWith("/")) { throw `${name}: a prefix starts with /`; }
+        const upstreams = origins(name, item.field("upstreams"));
+        const standby = origins(name, item.field("standby"));
+        let redirect = "";
+        let redirectStatus: i64 = 302;
+        const found2 = item.get("redirect");
+        if (found2 !== undefined) {
+            redirect = found2.field("to").text();
+            if (redirect === "") { throw `${name}: a redirect needs a target`; }
+            redirectStatus = setting(found2, "status", 302);
+            if (redirectStatus < 300 || redirectStatus > 399) {
+                throw `${name}: a redirect status is 3xx`;
+            }
+        }
+        if (upstreams.length === 0 && redirect === "") { throw `${name}: no upstreams`; }
+        let replaceOn: Vec<i64> = [];
+        let fallback: Http.Origin | undefined = undefined;
+        const found3 = item.get("errors");
+        if (found3 !== undefined) {
+            for (const status of found3.field("statuses").list()) { replaceOn.push(status.integer()); }
+            const url2 = Http.url(found3.field("upstream").text());
+            if (url2 !== undefined) {
+                fallback = url2.origin();
+            } else {
+                throw `${name}: errors needs an http or https upstream`;
+            }
+        }
+        let retryOn: Vec<i64> = [];
+        let retries: i64 = 0;
+        const found4 = item.get("retry");
+        if (found4 !== undefined) {
+            retries = setting(found4, "attempts", 1);
+            for (const status of found4.field("statuses").list()) { retryOn.push(status.integer()); }
+            if (retries < 0 || retries > 10) { throw `${name}: retry attempts are 0 to 10`; }
+        }
+        let pathRegex: Regex | undefined = undefined;
+        let hostRegex: Regex | undefined = undefined;
+        for (const kind of ["pathRegex", "hostRegex"]) {
+            const found5 = item.get(kind);
+            if (found5 !== undefined) {
+                const compiled = regex(found5.text(), "").mapErr(e => `${name}: ${kind}: ${e.message}`);
+                if (kind === "pathRegex") { pathRegex = compiled; } else { hostRegex = compiled; }
+            }
+        }
+        let users: Vec<Login> = [];
+        let realm = "";
+        const found6 = item.get("basicAuth");
+        if (found6 !== undefined) {
+            realm = found6.field("realm").text();
+            for (const line of strings(found6.field("users"))) {
+                const colon = line.byteIndexOf(":");
+                if (colon <= 0) { throw `${name}: a user is NAME:HASH`; }
+                const hash = line.byteSlice(colon + 1, line.byteLength);
+                if (
+                    !(
+                        hash.startsWith("$apr1$")
+                            || hash.startsWith("$1$")
+                            || hash.startsWith("{SHA}")
+                            || (
+                                (hash.startsWith("$2y$") || hash.startsWith("$2a$") || hash.startsWith("$2b$"))
+                                    && hash.byteLength === 60
+                            )
+                    )
+                ) {
+                    throw `${name}: the hash of ${line.byteSlice(0, colon)}` + " is not bcrypt, $apr1$, $1$ or {SHA}";
+                }
+                users.push({ name: line.byteSlice(0, colon), hash });
+            }
+            if (users.length === 0) { throw `${name}: basicAuth needs users`; }
+        }
+        const policy: Http.Policy = { waitMs: setting(item, "responseMs", 0), retries, retryOn, replaceOn, fallback };
+        let keepHost = true;
+        const flag2 = item.get("keepHost");
+        if (flag2 !== undefined) { keepHost = flag2.boolean(); }
+        let strip = false;
+        const flag3 = item.get("stripPrefix");
+        if (flag3 !== undefined) { strip = flag3.boolean(); }
+        routes.push({ name, hosts, prefix, strip, upstreams, standby, holdMs: setting(
+            item, "holdMs", 2000
+        ), keepHost, headers: headerFields(
+            item.field("headers")
+        ), upstreamHeaders: headerFields(
+            item.field("upstreamHeaders")
+        ), priority: setting(item,
+            "priority",
+            0), policy, redirect, redirectStatus, pathRegex, hostRegex, realm, users });
+    }
+    const config: Config = { http: setting(
+        root, "http", 0
+    ), https: setting(
+        root, "https", 0
+    ), host: root.field(
+        "host"
+    ).text(), metrics: root.field(
+        "metrics"
+    ).text(), accessLog: root.field(
+        "accessLog"
+    ).text(), challenges: root.field("challenges").text(), headers: headerFields(
+        root.field("headers")
+    ), certs, routes, threads: setting(root,
+        "threads",
+        0), limit: { requests: setting(root.field("limit"), "requests", 0),
+            windowMs: setting(root.field("limit"), "windowMs", 60000),
+            proxies: strings(root.field("limit").field("proxies")) }
+    };
+    if (config.limit.requests < 0 || config.limit.windowMs <= 0) {
+        throw "limit: requests is 0 or more and windowMs more than 0";
+    }
+    if (config.http < 0 || config.http > 65535 || config.https < 0 || config.https > 65535) {
+        throw "a port is between 0 and 65535";
+    }
+    if (config.https > 0 && certs.length === 0) { throw "https needs a certificate"; }
+    return config;
+}
+
+/** A route in use: its rule, its balancer and the series that count its requests. */
+export type Route = {
+    name: string;
+    hosts: Vec<string>;
+    prefix: string;
+    strip: bool;
+    balancer: Http.Balancer;
+    extra: Vec<Http.Header>;
+    upstreamHeaders: Vec<Http.Header>;
+    priority: i64;
+    redirect: string;
+    redirectStatus: i64;
+    pathRegex: Option<Regex>; hostRegex: Option<Regex>; realm: string; users: Vec<Login>; verified: Ref<Vec<string>>;
+    classes: Vec<Metrics.Series>; latency: Metrics.Series;
+};
+/** The routes of one configuration and the metrics that count them. */
+export type Table = {
+    routes: Vec<Route>;
+    unrouted: Metrics.Series;
+    limited: Metrics.Series;
+    limit: Limit;
+    metrics: Vec<Metrics.Metric>;
+};
+
+/** The table of CONFIG; its upstreams share POOL. Series are global by name, so the counts go on across a reload. */
+export function table(pool: Http.Pool, config: Config): Table throws string {
+    let names: Vec<Vec<string>> = [];
+    let classes: Vec<Vec<string>> = [];
+    for (const route of config.routes) {
+        names.push([route.name]);
+        for (const kind of classNames()) { classes.push([route.name, kind]); }
+    }
+    const none: Vec<Vec<string>> = [[""]];
+    const unroutedMetric = Metrics.counter("gateway_unrouted_total", "Requests that matched no route.", [], [[]]);
+    const limitedMetric = Metrics.counter(
+        "gateway_limited_total", "Requests refused (429) because their client was over the limit.", [], [[]]
+    );
+    const requests = Metrics.counter(
+        "gateway_requests_total",
+        "Requests answered, by route and status class.",
+        ["route", "class"],
+        classes.length === 0 ? [["", ""]] : classes
+    );
+    const latency = Metrics.histogram(
+        "gateway_request_seconds",
+        "Time from the request head to the end of the answer.",
+        ["route"],
+        names.length === 0 ? none : names,
+        latencyBounds(),
+        1000
+    );
+    let routes: Vec<Route> = [];
+    for (const route of config.routes) {
+        let counted: Vec<Metrics.Series> = [];
+        for (const kind of classNames()) { counted.push(requests.at([route.name, kind])!); }
+        let extra = route.headers;
+        for (const h of config.headers) { if (!hasField(extra, h.name)) { extra.push(h); } }
+        let balancer = Http.balancer(pool, route.upstreams, route.holdMs).under(route.policy).standing(route.standby);
+        if (route.keepHost) { balancer = balancer.keepingHost(); }
+        routes.push(
+            {
+                name: route.name,
+                hosts: route.hosts,
+                prefix: route.prefix,
+                strip: route.strip,
+                balancer,
+                extra,
+                upstreamHeaders: route.upstreamHeaders,
+                priority: route.priority,
+                redirect: route.redirect,
+                redirectStatus: route.redirectStatus,
+                pathRegex: route.pathRegex,
+                hostRegex: route.hostRegex,
+                realm: route.realm,
+                users: route.users,
+                verified: Memory.create<Vec<string>>([]),
+                classes: counted,
+                latency: latency.at([route.name])!
+            }
+        );
+    }
+    return {
+        routes,
+        unrouted: unroutedMetric.at([])!,
+        limited: limitedMetric.at([])!,
+        limit: config.limit,
+        metrics: [unroutedMetric, limitedMetric, requests, latency]
+    };
+}
+function hasField(headers: Vec<Http.Header>, name: string): bool {
+    for (const h of headers) { if (h.name === name) { return true; } }
+    return false;
+}
+
+/** How well HOST fits the patterns of a route: 2 exact, 1 wildcard, 0 a route for any host, -1 not at all. */
+function fit(patterns: Vec<string>, host: string): i64 {
+    if (patterns.length === 0) { return 0; }
+    let best: i64 = -1;
+    for (const pattern of patterns) {
+        if (pattern === host) { return 2; }
+        if (
+            pattern.startsWith("*.")
+                && host.byteLength > pattern.byteLength - 1
+                && host.endsWith(pattern.byteSlice(1, pattern.byteLength))
+        ) {
+            best = 1;
+        }
+    }
+    return best;
+}
+/** Whether PATH is under PREFIX: its own path, or one of its segments. */
+function under(prefix: string, path: string): bool {
+    if (prefix === "/") { return true; }
+    if (prefix.endsWith("/")) { return path.startsWith(prefix) || path === prefix.byteSlice(0, prefix.byteLength - 1); }
+    return path === prefix || path.startsWith(`${prefix}/`);
+}
+/** Whether TEXT matches the pattern, when there is one. */
+function matches(pattern: Option<Regex>, text: string): bool {
+    const re = pattern;
+    if (re !== undefined) { return re.test(text); } else { return true; }
+}
+/** Whether the Authorization field has a user of USERS and the password of its hash. */
+function allowed(users: Vec<Login>, verified: Ref<Vec<string>>, field: string): bool {
+    if (users.length === 0) { return true; }
+    if (field.byteLength < 7 || field.byteSlice(0, 6).toLowerCase() !== "basic ") { return false; }
+    const raw = Text.base64Decode(field.byteSlice(6, field.byteLength).trim());
+    if (raw === undefined) { return false; } else {
+        const pair = string(raw);
+        const colon = pair.byteIndexOf(":");
+        if (colon < 0) { return false; }
+        const name = pair.byteSlice(0, colon);
+        const password = utf8(pair.byteSlice(colon + 1, pair.byteLength));
+        let ok = false;
+        for (const user of users) {
+            if (user.name === name && sameHash(user, verified, password)) { ok = true; }
+        }
+        return ok;
+    }
+}
+/** Whether PASSWORD gives HASH (an htpasswd hash). */
+function sameHash(user: Login, verified: Ref<Vec<string>>, password: bytes): bool {
+    const hash = user.hash;
+    if (hash.startsWith("$2")) { return sameBcrypt(user, verified, password); }
+    if (hash.startsWith("{SHA}")) {
+        return Crypto.equal(utf8(hash), utf8(`{SHA}${Text.base64Encode(Crypto.sha1(password))}`));
+    }
+    const magic = hash.startsWith("$apr1$") ? "$apr1$" : "$1$";
+    const rest = hash.byteSlice(magic.byteLength, hash.byteLength);
+    const dollar = rest.byteIndexOf("$");
+    if (dollar < 0) { return false; }
+    return Crypto.equal(utf8(Crypto.md5Crypt(password, utf8(rest.byteSlice(0, dollar)), magic)), utf8(hash));
+}
+/** bcrypt is slow on purpose, so a login that gave its hash once is remembered by the SHA-256 of user and password (the last 32 per route). */
+function sameBcrypt(user: Login, verified: Ref<Vec<string>>, password: bytes): bool {
+    const key = Text.hexEncode(Crypto.sha256(utf8(`${user.name}:`) + password + utf8(user.hash)));
+    const keyBytes = utf8(key);
+    const known = Memory.update(verified, (v: mut Vec<string>): bool => {
+        let matched = false;
+        for (const item of v) { if (Crypto.equal(utf8(item), keyBytes)) { matched = true; } }
+        return matched;
+    });
+    if (known) { return true; }
+    if (!Crypto.equal(utf8(Crypto.bcrypt(password, user.hash)), utf8(user.hash))) { return false; }
+    Memory.update(verified, (v: mut Vec<string>): bool => {
+        let kept: Vec<string> = [];
+        const from = v.length >= 32 ? 1 : 0;
+        for (const i of range(from, v.length)) { kept.push(v[i]); }
+        kept.push(key);
+        v = kept;
+        return true;
+    });
+    return true;
+}
+/** The route for a request to HOST (lower case, without a port) and PATH. */
+export function Table.pick(self: Table, host: string, path: string): Option<Route> {
+    let found: Option<Route> = undefined;
+    let bestPriority: i64 = -2147483648;
+    let bestFit: i64 = -1;
+    let bestLength: i64 = -1;
+    for (const route of self.routes) {
+        const level = fit(route.hosts, host);
+        if (
+            level < 0
+                || !under(route.prefix, path)
+                || !matches(route.hostRegex, host)
+                || !matches(route.pathRegex, path)
+        ) {
+            continue;
+        }
+        if (
+            route.priority > bestPriority
+                || (
+                    route.priority === bestPriority
+                        && (level > bestFit || (level === bestFit && route.prefix.byteLength > bestLength))
+                )
+        ) {
+            found = route; bestPriority = route.priority; bestFit = level; bestLength = route.prefix.byteLength;
+        }
+    }
+    return found;
+}
+
+/** The running gateway: its table (replaced on a reload), its access log and its client limiter, which a reload keeps while the limit
+ * stays the same. Each serving thread has its own (a client that spreads its connections over N threads can get up to N times the limit). */
+export type Gateway = { _table: Ref<Table>; _log: Ref<Option<Stream>>; _limiter: Ref<Http.Limiter>; };
+/** A gateway that routes by TABLE, with no access log. */
+export function gateway(table: Table): Gateway {
+    return {
+        _table: Memory.create(table),
+        _log: Memory.create(Option.none<Stream>()),
+        _limiter: Memory.create(limiterOf(table.limit))
+    };
+}
+function limiterOf(limit: Limit): Http.Limiter { return Http.limiter(limit.requests, limit.windowMs, limit.proxies); }
+function sameLimit(a: Limit, b: Limit): bool {
+    return a.requests === b.requests && a.windowMs === b.windowMs && a.proxies.join(" ") === b.proxies.join(" ");
+}
+/** The routes of a new configuration take over; requests in flight finish on the old ones. */
+export function Gateway.use(self: Gateway, table: Table): void {
+    if (!sameLimit(Memory.load(self._table).limit, table.limit)) {
+        Memory.store(self._limiter, limiterOf(table.limit));
+    }
+    Memory.store(self._table, table);
+}
+/** The metrics of the gateway's current table. */
+export function Gateway.metrics(self: Gateway): Vec<Metrics.Metric> { return Memory.load(self._table).metrics; }
+/** Write the access log to the file PATH, appending ("" closes it). */
+export function Gateway.logTo(self: Gateway, dir: Dir, path: string): bool throws IoError {
+    let opened: Option<Stream> = undefined;
+    if (path !== "") { opened = dir.open(path, WRITE | CREATE | APPEND); }
+    const earlier = Memory.load(self._log);
+    Memory.store(self._log, opened);
+    const stream = earlier;
+    if (stream !== undefined) { stream.dispose(); }
+    return true;
+}
+/** The reply for requests that arrive by SCHEME ("http" or "https"): each is routed, relayed, counted and logged. */
+export function Gateway.answer(self: Gateway, scheme: string): (request: Http.Request) => Http.ReplyPlan {
+    return (request): Http.ReplyPlan => { return self.route(request, scheme); };
+}
+/** Chooses the requests whose body streams to the upstream: a chunked body or one of STREAM_FROM bytes or more, on a route that proxies
+ * (an upgrade, a redirect, a refusal or no route is answered as before, and the unread body ends the connection). */
+export function Gateway.uploads(self: Gateway, scheme: string): Http.RequestHead {
+    return (request): Option<Http.ExchangeHandler> => {
+        if (!Http.bodyOver(request, STREAM_FROM)) { return undefined; }
+        const upgrade = Http.header(request.headers, "upgrade") !== undefined;
+        if (upgrade) { return undefined; }
+        return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+            return Http.play(self.routeAs(exchange.request, scheme, true), exchange);
+        });
+    };
+}
+const STREAM_FROM: i64 = 262144;
+function Gateway.route(self: Gateway, request: Http.Request, scheme: string): Http.ReplyPlan {
+    return self.routeAs(request, scheme, false);
+}
+/** The reply for a request that is routed, relayed, counted and logged; STREAMED: its body is still on the client's connection and goes on as it arrives. */
+/** The scheme the client used: SCHEME of the port, or the X-Forwarded-Proto of a PEER listed in PROXIES (a TLS proxy in front). */
+function schemeOf(request: Http.Request, peer: string, scheme: string, proxies: Vec<string>): string {
+    for (const p of proxies) {
+        if (p === peer) {
+            const told = (Http.header(request.headers, "x-forwarded-proto") ?? "").trim().toLowerCase();
+            if (told === "http" || told === "https") { return told; }
+        }
+    }
+    return scheme;
+}
+function Gateway.routeAs(self: Gateway, request: Http.Request, scheme: string, streamed: bool): Http.ReplyPlan {
+    const started = Task.now();
+    const table = Memory.load(self._table);
+    const host = Http.hostOf(request);
+    const path = Http.pathOf(request);
+    const peer = Http.header(request.headers, Http.PEER_HEADER) ?? "";
+    const agent = Http.header(request.headers, "user-agent") ?? "";
+    const referrer = Http.header(request.headers, "referer") ?? "";
+    if (table.limit.requests > 0) {
+        const refused = Memory.load(self._limiter).admits(request);
+        if (refused !== undefined) {
+            table.limited.add(1);
+            self.record("", host, request, peer, agent, referrer, refused.status, 0, started);
+            return { kind: "buffered", response: refused };
+        }
+    }
+    const route = table.pick(host, path);
+    if (route === undefined) {
+        table.unrouted.add(1);
+        self.record("", host, request, peer, agent, referrer, 404, 0, started);
+        return { kind: "buffered", response: Http.text(404, `no route for ${host}`) };
+    } else {
+        if (!allowed(route.users, route.verified, Http.header(request.headers, "authorization") ?? "")) {
+            route.classes[3].add(1);
+            route.latency.observe(Task.now() - started);
+            self.record(route.name, host, request, peer, agent, referrer, 401, 0, started);
+            return { kind: "buffered", response: { status: 401, headers: Http.withExtra(
+                [
+                    {
+                        name: "www-authenticate",
+                        value: `Basic realm=${J.quote(route.realm === "" ? route.name : route.realm)}`
+                    },
+                    { name: "content-type", value: "text/plain; charset=utf-8" }
+                ],
+                route.extra
+            ), body: utf8("unauthorized") }
+            };
+        }
+        if (route.redirect !== "") {
+            route.classes[route.redirectStatus / 100 - 1].add(1);
+            route.latency.observe(Task.now() - started);
+            self.record(route.name, host, request, peer, agent, referrer, route.redirectStatus, 0, started);
+            return {
+                kind: "buffered",
+                response: {
+                    status: route.redirectStatus,
+                    headers: Http.withExtra([{ name: "location", value: route.redirect }], route.extra),
+                    body: b""
+                }
+            };
+        }
+        let forwarded = Http.forwarded(request, schemeOf(request, peer, scheme, table.limit.proxies));
+        if (route.strip && route.prefix !== "/") {
+            forwarded = {
+                method: forwarded.method,
+                path: stripped(route.prefix, forwarded.path),
+                headers: forwarded.headers,
+                body: forwarded.body
+            };
+        }
+        // A header the route sets (a capability its upstream checks) replaces any copy the client sent.
+        if (route.upstreamHeaders.length > 0) {
+            let kept: Vec<Http.Header> = [];
+            for (const h of forwarded.headers) {
+                if (!hasField(route.upstreamHeaders, h.name.toLowerCase())) { kept.push(h); }
+            }
+            for (const h of route.upstreamHeaders) { kept.push(h); }
+            forwarded = { method: forwarded.method, path: forwarded.path, headers: kept, body: forwarded.body };
+        }
+        const relay: Http.Relay = { extra: route.extra, done: (status, sent) => {
+            const kind = status / 100;
+            if (kind >= 1 && kind <= 5) { route.classes[kind - 1].add(1); }
+            route.latency.observe(Task.now() - started);
+            self.record(route.name, host, request, peer, agent, referrer, status, sent, started);
+        } };
+        return streamed ? route.balancer.forward(forwarded, relay) : route.balancer.relay(forwarded, relay);
+    }
+}
+/** The request target without PREFIX; the query stays, and the path is never empty. */
+function stripped(prefix: string, target: string): string {
+    const cut = target.byteIndexOf("?");
+    const path = cut < 0 ? target : target.byteSlice(0, cut);
+    const query = cut < 0 ? "" : target.byteSlice(cut, target.byteLength);
+    const trimmed = prefix.endsWith("/") ? prefix.byteSlice(0, prefix.byteLength - 1) : prefix;
+    let rest = path.byteSlice(trimmed.byteLength, path.byteLength);
+    if (rest === "") { rest = "/"; }
+    return rest + query;
+}
+function Gateway.record(
+    self: Gateway,
+    route: string,
+    host: string,
+    request: Http.Request,
+    peer: string,
+    agent: string,
+    referrer: string,
+    status: i64,
+    sent: i64,
+    started: i64
+): void {
+    const stream = Memory.load(self._log);
+    if (stream !== undefined) {
+        const line = `{"time":${J.quote(Time.iso(sys.time()))},"route":${J.quote(route)},"host":${J.quote(host)},"method":${J.quote(request.method)}`
+            +",\"path\":" + J.quote(
+                request.path
+            ) + ",\"status\":" + `${status}` + ",\"bytes\":" + `${sent}` + ",\"ms\":" + `${Task.now() - started}`
+            +",\"peer\":" + J.quote(
+                peer
+            ) + ",\"agent\":" + J.quote(
+                agent
+            ) + ",\"referrer\":" + J.quote(
+                referrer
+            ) + "}\n";
+        try { stream.write(utf8(line)); } catch {}
+    }
+}
+
+/** An address "host:port" of a listener. */
+function address(text: string): Option<Http.Origin> {
+    const colon = text.byteLastIndexOf(":");
+    if (colon < 0) { return undefined; }
+    const matched = Text.parseI64(text.byteSlice(colon + 1, text.byteLength)).option();
+    if (matched !== undefined) { const port = matched; return Http.Origin(false, text.byteSlice(0, colon), port); } else { return undefined; }
+}
+/** A certificate in use: its credentials, the files it comes from and when they were last read. */
+type Loaded = { credentials: Tls.Credentials; config: CertConfig; changed: Ref<i64>; };
+
+/** Run the gateway of the file PATH until the process ends: the ports of the file, its certificates, its routes, a reload when it changes.
+ * The status for the process. */
+export function run(path: string): i64 {
+    let source = "";
+    try {
+        const data = sys.readFile(path);
+        source = string(data);
+    } catch (e) {
+        console.log(e.message());
+        return 1;
+    }
+    let parsed: Option<Config> = undefined;
+    try { parsed = parse(source); } catch (why) { console.log(`${path}: ${why}`); return 1; }
+    const config = parsed!;
+    try { using checkRoot = sys.directory("/"); } catch (e) { console.log(e.message()); return 1; }
+    // Refuse ports already held by another program before worker threads join SO_REUSEPORT silently.
+    const bindHost = config.host === "" ? "0.0.0.0" : config.host;
+    for (const p of [config.http, config.https]) {
+        if (p > 0) {
+            try { using probe = sys.listen(bindHost, p); } catch (e) { console.log(e.message()); return 1; }
+        }
+    }
+    // Each thread serves on its own (own tables, pool, listeners; the kernel spreads the connections);
+    // thread 0 reports.
+    // The first certificate answers every name no other has, so it is there before the ports open; the issuing task
+    // gets the others while the gateway serves, and a reload that adds one gets it too.
+    if (config.certs.length > 0) {
+        try { issue(config, config.certs[0], true); } catch (why) {
+            console.log(`${config.certs[0].folder}: ${why}`);
+            return 1;
+        }
+    }
+    let issuingTask: Option<Task.Task<i64>> = undefined;
+    if (config.https > 0) { issuingTask = Task.spawn((): i64 => { return issuing(path); }); }
+    const count = config.threads > 0 ? config.threads : Task.cores();
+    const text = source;
+    try {
+        serveThreads(count, (i: i64): i64 throws IoError => {
+            using root = sys.directory("/");
+            return serve(i, path, text, config, root);
+        });
+        return 0;
+    } catch (e) {
+        console.log(e.message());
+        return 1;
+    } finally {
+        if (issuingTask !== undefined) { Task.cancel(issuingTask!); Task.ended(issuingTask!); }
+    }
+}
+/** Whether the ACME certificate of CERT is in its folder and has more than a third of its lifetime left. */
+function fresh(cert: CertConfig): bool {
+    try {
+        const chain = sys.readFile(cert.chain); const span = Crypto.certificateValidity(chain);
+        if (span === undefined) {
+            return false;
+        } else {
+            return span.until - (span.until - span.from) / 3 > sys.time();
+        }
+    } catch { return false; }
+}
+/** The ACME certificate of CERT issued or renewed now when it is missing or in its last third. With LISTEN the challenge is answered on
+ * the plain port for the time it takes (before the gateway serves); without it the gateway's plain port answers it. A certificate with
+ * files is left as it is. */
+function issue(config: Config, cert: CertConfig, listen: bool): bool throws string {
+    if (cert.folder === "" || fresh(cert)) { return true; }
+    if (config.http <= 0) { throw "acme needs the plain port (http) for HTTP-01"; }
+    sys.makeDirectories(cert.folder);
+    using dir = sys.directory(cert.folder);
+    if (!listen) {
+        try { Acme.certificate(dir, cert.directory, cert.names, cert.contact); } catch (e) {
+            throw `${e.stage}: ${e.detail}`;
+        }
+        return true;
+    }
+    using listener = sys.listenShared(config.host === "" ? "0.0.0.0" : config.host, config.http);
+    const answering = Task.spawn((): i64 => {
+        try {
+            Http.serve(listener, (request: Http.Request): Http.Response => { return Acme.challenge(dir, request); });
+        } catch { return 1; }
+        return 0;
+    });
+    try {
+        Acme.certificate(dir, cert.directory, cert.names, cert.contact);
+    } catch (e) {
+        throw `${e.stage}: ${e.detail}`;
+    } finally {
+        listener.dispose();
+        Task.cancel(answering);
+        Task.ended(answering);
+    }
+    return true;
+}
+/** The ACME certificates of the file PATH issued while the gateway serves: those missing or in their last third. A certificate is looked
+ * at two watches after it first shows in the file, when every thread answers its challenge folder, and then every RENEW_CHECK_MS, after
+ * a failure too (the CA limits failed tries). The watcher of each thread loads the new files. */
+function issuing(path: string): i64 {
+    let next = new Map<string, i64>();
+    let seen = "";
+    let config: Config | undefined = undefined;
+    while (true) {
+        let data: Option<bytes> = sys.readFile(path).maybe();
+        if (data !== undefined && string(data) !== seen) {
+            seen = string(data);
+            try { config = parse(seen); } catch {}
+        }
+        const c = config;
+        if (c !== undefined) {
+            for (const cert of c.certs) {
+                if (cert.folder === "") { continue; }
+                const now = Task.now();
+                const at = next.get(cert.folder);
+                if (at === undefined) { next.set(cert.folder, now + 2 * WATCH_MS); } else {
+                    if (at <= now) {
+                        next.set(cert.folder, now + RENEW_CHECK_MS);
+                        try { issue(c, cert, false); } catch (why) { console.log(`${cert.folder}: ${why}`); }
+                    }
+                }
+            }
+        }
+        Task.sleep(WATCH_MS);
+    }
+}
+/** The folders whose HTTP-01 token the plain port answers: the challenge folder and the folder of each ACME certificate. */
+function challengeFolders(config: Config): Vec<string> {
+    let folders: Vec<string> = [];
+    if (config.challenges !== "") { folders.push(config.challenges); }
+    for (const cert of config.certs) { if (cert.folder !== "") { folders.push(cert.folder); } }
+    return folders;
+}
+/** A thread other than the first cannot print (the console is main's): its messages are the first thread's to say. */
+function say(index: i64, text: string): void { if (index === 0) { console.log(text); } }
+/** PATH below the root directory the log is opened from: the config names the log by an absolute path. */
+function rooted(path: string): string { return path.startsWith("/") ? path.byteSlice(1, path.byteLength) : path; }
+function serve(index: i64, path: string, source: string, config: Config, dir: Dir): i64 throws IoError {
+    const pool = Tls.pool(Http.poolDefaults());
+    let built: Table;
+    try {
+        built = table(pool, config);
+    } catch (why) {
+        throw ioFailed(IO_FAILURE, path, why);
+    }
+    return serving(index, path, source, config, dir, pool, gateway(built));
+}
+function serving(
+    index: i64, path: string, source: string, config: Config, dir: Dir, pool: Http.Pool, front: Gateway
+): i64 throws IoError {
+    if (config.accessLog !== "") {
+        front.logTo(dir, rooted(config.accessLog));
+    }
+    let loaded: Vec<Loaded> = [];
+    for (const cert of config.certs) {
+        // An ACME certificate other than the first that is not issued yet is loaded by the watcher once it is.
+        if (loaded.length > 0 && cert.folder !== "" && stamp(cert) === 0) { continue; }
+        const credentials = Tls.credentials(cert.chain, cert.key);
+        loaded.push({ credentials, config: cert, changed: Memory.create(stamp(cert)) });
+    }
+    for (const i of range(1, loaded.length)) {
+        for (const name of loaded[i].config.names) {
+            loaded[0].credentials.alias(name, loaded[i].credentials);
+        }
+    }
+    let listeners: Vec<Listener> = [];
+    let serveTasks: Vec<Task.Task<i64>> = [];
+    const folders = Memory.create(challengeFolders(config));
+    try {
+        if (config.metrics !== "" && index === 0) {
+            const where = address(config.metrics);
+            if (where === undefined) { throw ioFailed(IO_FAILURE, "metrics", "metrics is an address host:port"); }
+            const listener = sys.listen(where.host, where.port);
+            listeners.push(listener);
+            serveTasks.push(Task.spawn((): i64 => { return observed(listener, front); }));
+        }
+        if (config.http > 0) {
+            const listener = sys.listenShared(config.host === "" ? "0.0.0.0" : config.host, config.http);
+            listeners.push(listener);
+            if (loaded.length > 0 && config.https > 0) {
+                serveTasks.push(Task.spawn((): i64 => { return redirecting(listener, config, folders); }));
+            } else {
+                serveTasks.push(Task.spawn((): i64 => { return plain(listener, front); }));
+            }
+        }
+        const first = loaded;
+        const watcher = Task.spawn((): i64 => {
+            return watching(index, path, pool, front, first, folders, dir, source, config);
+        });
+        try {
+            if (config.https > 0) {
+                using listener = sys.listenShared(config.host === "" ? "0.0.0.0" : config.host, config.https);
+                Http3.serveTls(listener, loaded[0].credentials, front.answer("https"), front.uploads("https"));
+            } else {
+                // Wait only on serving tasks (not the infinite watcher loop) so HTTP-only shutdown exits cleanly.
+                for (const task of serveTasks) { Task.ended(task); }
+            }
+        } finally {
+            Task.cancel(watcher);
+            Task.ended(watcher);
+        }
+        return 0;
+    } finally {
+        for (const listener of listeners) { listener.dispose(); }
+        for (const task of serveTasks) { Task.cancel(task); Task.ended(task); }
+    }
+}
+/** The newest change time of a certificate's files. */
+function stamp(cert: CertConfig): i64 {
+    let newest: i64 = 0;
+    for (const file of [cert.chain, cert.key]) {
+        let modified: i64 = 0;
+        try { modified = sys.info(file).modified; } catch {}
+        if (modified > newest) { newest = modified; }
+    }
+    return newest;
+}
+function plain(listener: Listener, front: Gateway): i64 {
+    try { Http.serveStreamed(listener, front.answer("http"), front.uploads("http")); return 0; } catch { return 1; }
+}
+/** The plain port of a gateway with TLS: the ACME challenge from the challenge folders of the latest file (FOLDERS), and everything else
+ * sent to HTTPS. */
+function redirecting(listener: Listener, config: Config, folders: Ref<Vec<string>>): i64 {
+    try {
+        Http.serve(listener, (request: Http.Request): Http.Response => {
+            if (request.path.startsWith("/.well-known/acme-challenge/")) {
+                for (const name of Memory.load(folders)) {
+                    try {
+                        using folder = sys.directory(name);
+                        const answer = Acme.challenge(folder, request);
+                        if (answer.status !== 404) { return answer; }
+                    } catch { /* no challenge folder under this name: the next one is asked */ }
+                }
+            }
+            return Http.toHttps(request, config.https);
+        }); return 0;
+    } catch { return 1; }
+}
+/** /metrics and /ping on the port for the operator. */
+function observed(listener: Listener, front: Gateway): i64 {
+    try {
+        Http.serve(listener, (request: Http.Request): Http.Response => {
+            if (Http.pathOf(request) === "/metrics") { return Metrics.handler(front.metrics()); }
+            if (Http.pathOf(request) === "/ping") { return Http.text(200, "OK"); }
+            return Http.text(404, "not found");
+        }); return 0;
+    } catch { return 1; }
+}
+/** Every WATCH_MS: the configuration when its file changed (a bad one is reported and the old one stays), the certificates whose files changed,
+ * the certificates of the file not loaded yet whose files are there (issued by ACME or added by a reload), and the access log opened again
+ * when REOPEN_MS passed. A certificate that fails to load is tried again when its files change. */
+function watching(
+    index: i64,
+    path: string,
+    pool: Http.Pool,
+    front: Gateway,
+    first: Vec<Loaded>,
+    folders: Ref<Vec<string>>,
+    dir: Dir,
+    source: string,
+    config: Config
+): i64 {
+    let loaded = first;
+    let known = new Map<string, i64>();
+    for (const cert of loaded) { known.set(cert.config.chain, 0); }
+    let wanted = config.certs;
+    let accessLog = config.accessLog;
+    let seen = source;
+    let logged = Task.now();
+    while (true) {
+        Task.sleep(WATCH_MS);
+        let data: Option<bytes> = sys.readFile(path).maybe();
+        if (data !== undefined && string(data) !== seen) {
+            seen = string(data);
+            let next: Option<Config> = undefined;
+            try { next = parse(seen); } catch (why) {
+                say(index, `${path}: ${why} (the earlier configuration stays)`);
+            }
+            if (next !== undefined) {
+                try {
+                    const built = table(pool, next); front.use(built);
+                    wanted = next.certs;
+                    accessLog = next.accessLog;
+                    Memory.store(folders, challengeFolders(next));
+                    say(index, `${path}: ${next.routes.length} routes`);
+                } catch (why) {
+                    say(index, `${path}: ${why} (the earlier configuration stays)`);
+                }
+            }
+        }
+        for (const cert of loaded) {
+            const now = stamp(cert.config);
+            if (now !== Memory.load(cert.changed)) {
+                try {
+                    cert.credentials.reload(); Memory.store(cert.changed, now);
+                    say(index, `${cert.config.chain}: certificate reloaded`);
+                } catch (e) {
+                    say(index, `${e.message()} (the earlier certificate stays)`);
+                }
+            }
+        }
+        if (loaded.length > 0) {
+            for (const cert of wanted) {
+                const now = stamp(cert);
+                // KNOWN holds 0 for a loaded chain and the file time of a failed try for one that failed.
+                const tried = known.get(cert.chain) ?? -1;
+                if (now === 0 || tried === 0 || tried === now) { continue; }
+                known.set(cert.chain, now);
+                let credentials: Option<Tls.Credentials> = undefined;
+                try { credentials = Tls.credentials(cert.chain, cert.key); } catch (e) {
+                    say(index, e.message());
+                }
+                if (credentials !== undefined) {
+                    known.set(cert.chain, 0);
+                    loaded.push({ credentials, config: cert, changed: Memory.create(now) });
+                    for (const name of cert.names) {
+                        try {
+                            loaded[0].credentials.alias(name, credentials);
+                        } catch (e) {
+                            say(index, e.message());
+                        }
+                    }
+                    say(index, `${cert.chain}: certificate loaded`);
+                }
+            }
+        }
+        if (Task.now() - logged >= REOPEN_MS) {
+            logged = Task.now();
+            if (accessLog !== "") { try { front.logTo(dir, rooted(accessLog)); } catch {} }
+        }
+    }
+}

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The runtime of the JavaScript that compiler/javascript.giz generates from Gizlang: every builtin by its name
-// (compiler/builtins.giz BUILTIN_NAMES) and the values of docs/internals/compiler.md#javascript-back-end. An i64 is a
+// The runtime of the JavaScript that compiler/javascript.vok generates from Vok: every builtin by its name
+// (compiler/builtins.vok BUILTIN_NAMES) and the values of docs/internals/compiler.md#javascript-back-end. An i64 is a
 // number, a u64 a number up to 2^53 - 1 and a bigint past it, an Option its value or undefined, a Result an Ok or an Err, a SIMD value an Array of its lanes.
-// It holds no algorithm of a library: those stay .giz and are generated.
+// It holds no algorithm of a library: those stay .vok and are generated.
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const encoder = new TextEncoder();
@@ -17,14 +17,14 @@ function encodeText(s) {
 }
 const decoder = new TextDecoder();
 
-/** A fault (language.md: Faults): what a Gizlang program stops with, as RangeError. CODE is its R code ("R003"). */
+/** A fault (language.md: Faults): what a Vok program stops with, as RangeError. CODE is its R code ("R003"). */
 export class Fault extends RangeError {
     constructor(code, message) { super(`${code}: ${message}`); this.code = code; }
 }
 function fault(code, message) { throw new Fault(code, message); }
-/** Whether E is a fault or a JavaScript defect: an Error that is no Gizlang error record. A record with a text `message`
- * (projection.giz messageField) extends Error, so a .ts caller's `e instanceof Error` holds as on giz, and is marked
- * `$failure`. Such a value goes on past a Gizlang catch; a record is caught. */
+/** Whether E is a fault or a JavaScript defect: an Error that is no Vok error record. A record with a text `message`
+ * (projection.vok messageField) extends Error, so a .ts caller's `e instanceof Error` holds as on vok, and is marked
+ * `$failure`. Such a value goes on past a Vok catch; a record is caught. */
 export function faulted(e) { return e instanceof Error && e.constructor.$failure !== true; }
 /** The fault number of E, as a task reports it (runtime/process.c fault_name): a Fault's own, 9 for an exhausted stack
  * (V8's RangeError), and 4 for any other value thrown out (R004). */
@@ -44,14 +44,14 @@ export function value(option) {
 export function kind(option) { return option === undefined ? "none" : "some"; }
 export function unwrap(option) { return value(option); }
 
-// Result: an Ok or an Err, each with `kind` as a Gizlang union case has; generated methods go on Result's prototype.
+// Result: an Ok or an Err, each with `kind` as a Vok union case has; generated methods go on Result's prototype.
 export class Result { static $record = true; }
 class Ok extends Result { constructor(v) { super(); this.kind = "ok"; this.value = v; } }
 class Err extends Result { constructor(e) { super(); this.kind = "err"; this.error = e; } }
 export function ok(v) { return new Ok(v); }
 export function err(e) { return new Err(e); }
 
-/** The error E of a Gizlang throw as a Result's err. A JavaScript Error (a fault, or a defect) is not one: it goes on. */
+/** The error E of a Vok throw as a Result's err. A JavaScript Error (a fault, or a defect) is not one: it goes on. */
 function errorOf(e) { if (faulted(e)) { throw e; } return err(e); }
 /** The Result of F, a call that throws in JavaScript: a raw call of a function that throws (checker FLAG_RAW). */
 export function attempt(f) {
@@ -61,7 +61,7 @@ export function attempt(f) {
         return ok(made);
     } catch (e) { return errorOf(e); }
 }
-/** The Result of an interface method's call F (projection.giz): what an implementation returns that is a Result, or a
+/** The Result of an interface method's call F (projection.vok): what an implementation returns that is a Result, or a
  * throwing implementation's value or error. */
 export function result(f) {
     const made = (m) => m instanceof Result ? m : ok(m);
@@ -72,7 +72,7 @@ export function result(f) {
     } catch (e) { return errorOf(e); }
 }
 /** Function F as one that returns the Result of its call (result): a throwing function passed as a generic's
- * type-parameter value, whose call natively is that Result (projection.giz callArguments). */
+ * type-parameter value, whose call natively is that Result (projection.vok callArguments). */
 export function resulting(f) { return (...args) => result(() => f(...args)); }
 const ABSENT = Symbol("absent");
 class Early { constructor(result) { this.result = result; } }
@@ -89,16 +89,16 @@ export function absent(e) { if (e === ABSENT) { return undefined; } throw e; }
 export function early(e) { if (e instanceof Early) { return e.result; } return errorOf(e); }
 /** E as a function that throws ends with it: an early return's Result (tryResult past a catch) throws its error. */
 export function unearly(e) { return e instanceof Early ? e.result.error : e; }
-/** E as a Gizlang catch takes it: a fault (a JavaScript Error), an early return and an absent value go on. */
+/** E as a Vok catch takes it: a fault (a JavaScript Error), an early return and an absent value go on. */
 export function caught(e) { if (faulted(e) || e instanceof Early || e === ABSENT) { throw e; } return e; }
 
 // Integers. An i64 is a number: its operators that JavaScript computes on 32 bits or as a float are these. A result
 // past 2^53 is not exact as a number, and a checked one faults R003.
 function small(a) { return a >= -0x80000000 && a <= 0x7fffffff; }
 function exact(r) { if (!Number.isSafeInteger(r)) { fault("R003", "integer overflow"); } return r; }
-/** The fault of an i64 sum past 2^53 (projection.giz scriptBinary checks the range inline). */
+/** The fault of an i64 sum past 2^53 (projection.vok scriptBinary checks the range inline). */
 export function overflow() { fault("R003", "integer overflow"); }
-/** X stored into a cell of BITS (i8..i32, u8..u32): it must fit, as on the native target (projection.giz narrowOpen). */
+/** X stored into a cell of BITS (i8..i32, u8..u32): it must fit, as on the native target (projection.vok narrowOpen). */
 export function narrow(x, bits, signed) {
     const least = signed ? -(2 ** (bits - 1)) : 0; const most = signed ? 2 ** (bits - 1) - 1 : 2 ** bits - 1;
     if (x < least || x > most) { fault("R003", "integer overflow"); }
@@ -155,7 +155,7 @@ export function shrU(a, n) { const k = count(n); return typeof a === "number" ? 
 export function notU(a) { return unsigned(BigInt.asUintN(64, ~BigInt(a))); }
 
 // Values.
-/** `a === b` of bytes, records and arrays: by value, as Gizlang compares them. */
+/** `a === b` of bytes, records and arrays: by value, as Vok compares them. */
 export function equal(a, b) {
     if (a === b) { return true; }
     if (a instanceof Uint8Array && b instanceof Uint8Array) {
@@ -257,9 +257,9 @@ export function send(value, name, ...args) {
 }
 /** The method table of a type argument whose caller passed none (a host's call of a generic, which has no types): each
  * method is found at run time by its receiver's value (send). A generic body calls `(T$ ?? $.dynamic).name(value, ...)`
- * (projection.giz dispatchCallee); its compiled callers pass the table of the type's own methods. */
-/** `await P` of gizlang/task: OWN(P) for its Promise (a record that holds its `_task`), else P, which the host awaited. A
- * host's fetch Response (a .ts handler's `Response.json(...)`) becomes gizlang/node's Response, whose body is read. */
+ * (projection.vok dispatchCallee); its compiled callers pass the table of the type's own methods. */
+/** `await P` of vok/task: OWN(P) for its Promise (a record that holds its `_task`), else P, which the host awaited. A
+ * host's fetch Response (a .ts handler's `Response.json(...)`) becomes vok/node's Response, whose body is read. */
 export function awaited(p, own) {
     if (p !== null && typeof p === "object" && "_task" in p) { return own(p); }
     if (typeof globalThis.Response === "function" && p instanceof globalThis.Response) { return hostResponse(p); }
@@ -273,7 +273,7 @@ async function hostResponse(r) {
 export const dynamic = new Proxy({}, { get: (_, name) => (value, ...args) => send(value, name, ...args) });
 /** As dynamic, for a method with a `mut` receiver: it takes the box `{ v }` of the receiver. */
 export const dynamicBoxed = new Proxy({}, { get: (_, name) => (box, ...args) => send(box.v, name, ...args) });
-/** Method NAME of VALUE as a function value, bound to VALUE (projection.giz storedValue: an interface method's value). */
+/** Method NAME of VALUE as a function value, bound to VALUE (projection.vok storedValue: an interface method's value). */
 export function bound(value, name) { return (...args) => send(value, name, ...args); }
 /** Accessor NAME (`get` or `set`) of class TYPE: FN of its receiver. */
 export function accessor(type, name, which, fn) {
@@ -340,7 +340,7 @@ export function byteLastIndexOf(s, t, from = Infinity) {
 export function len(x) { return typeof x === "string" ? byteLength(x) : x.length; }
 export function utf8(s) { return encodeText(s); }
 export function string(x) {
-    // Each ill-formed part of the bytes is U+FFFD, as on the native target (gizlang/runtime utf8Text).
+    // Each ill-formed part of the bytes is U+FFFD, as on the native target (vok/runtime utf8Text).
     if (x instanceof Uint8Array) { return decoder.decode(x); }
     if (x instanceof Some) { return string(x.some); }
     return String(x);
@@ -359,13 +359,13 @@ export function u64(x) {
     return Math.trunc(x) <= 9007199254740991 ? Math.trunc(x) : unsigned(BigInt.asUintN(64, BigInt(Math.trunc(x))));
 }
 export function f64(x) { return Number(x); }
-/** The entry's MAIN as giz runs it (language.md): a number it returns is the exit status; a fault, or a value thrown out
+/** The entry's MAIN as vok runs it (language.md): a number it returns is the exit status; a fault, or a value thrown out
  * of it (R004), prints `runtime RNNN` as the native runtime does and exits 1. */
-// main(sys: System) takes the ambient System; gizlang/system imports this module, so it loads late.
+// main(sys: System) takes the ambient System; vok/system imports this module, so it loads late.
 export async function run(main) {
     let status;
-    try { status = await (main.length > 0 ? main(await (await import("gizlang/system")).ambient()) : main()); } catch (e) {
-        console.error(`gizlang: ${e instanceof Error ? e.message : string(e)}`);
+    try { status = await (main.length > 0 ? main(await (await import("vok/system")).ambient()) : main()); } catch (e) {
+        console.error(`vok: ${e instanceof Error ? e.message : string(e)}`);
         console.log(`runtime R${String(faultCode(e)).padStart(3, "0")}`); process.exitCode = 1; return;
     }
     if (typeof status === "number") { process.exitCode = status; }
@@ -384,7 +384,7 @@ export function mulHigh(a, b) { return wide((BigInt(a) * BigInt(b)) >> 64n); }
 export function mulHighU(a, b) { return unsigned((BigInt(a) * BigInt(b)) >> 64n); }
 export function vec(...items) { return items; }
 export function emptyVec() { return []; }
-/** A value stored in a new place (compiler projection storedValue): a Gizlang Vec, bytes, record or union is a value and
+/** A value stored in a new place (compiler projection storedValue): a Vok Vec, bytes, record or union is a value and
  * a JavaScript Array or object is shared, so it is copied to its depth. Other objects (a host's handle) stay shared. What
  * a copy may keep, the program that writes it decides (projection keptField): a class compiled in another unit cannot. */
 export function copy(v) {
@@ -432,8 +432,8 @@ export function _rotate(v, from, to, shift) {
     return v;
 }
 export function _move(x) { return x; }
-// A function value's identity (vi.fn's registry keys a mock by it): a number for each value, as giz's code address is.
-// _code_call, which would call that address, has no JavaScript form (javascript.giz portableBuiltin).
+// A function value's identity (vi.fn's registry keys a mock by it): a number for each value, as vok's code address is.
+// _code_call, which would call that address, has no JavaScript form (javascript.vok portableBuiltin).
 const functionIds = new WeakMap(); let functionCount = 0;
 export function _fn_bits(f) { if (!functionIds.has(f)) { functionIds.set(f, ++functionCount); } return functionIds.get(f); }
 export function prefetch() { return true; }
@@ -575,7 +575,7 @@ export function min(a, b) { return lanes2(a, b, (x, y) => (y < x ? y : x)); }
 export function max(a, b) { return lanes2(a, b, (x, y) => (y > x ? y : x)); }
 export function abs(a) { return lanes1(a, (x) => (x < 0 ? -x : x)); }
 export function fma(a, b, c) { return Array.isArray(a) ? a.map((x, i) => x * b[i] + c[i]) : a * b + c; }
-// Saturating lanes clamp to the lane's range: BITS wide, SIGNED or not (projection.giz passes both).
+// Saturating lanes clamp to the lane's range: BITS wide, SIGNED or not (projection.vok passes both).
 function saturate(x, bits, signed) {
     if (typeof x === "bigint") { return x < 0n ? 0 : unsigned(x > MAX_U64 ? MAX_U64 : x); }
     if (bits >= 64) { return signed ? x : Math.max(0, x); }
@@ -680,7 +680,7 @@ export async function _task_spawn(work) {
     ).finally(() => { task.finished = true; });
     tasks.set(id, task); return id;
 }
-// The report of the fault the last join returned: what the thrown value says, and where (gizlang_task_fault_report).
+// The report of the fault the last join returned: what the thrown value says, and where (vok_task_fault_report).
 let joinedReport = "";
 export function faultReport() { return joinedReport; }
 export async function _task_join(id) {
@@ -704,17 +704,17 @@ export async function _task_yield() {
 }
 export function _task_now() { return Math.floor(performance.now()); }
 export { _task_spawn as _thread_spawn, _task_join as _thread_join, _task_take as _thread_take };
-// Sync: a parallel body only computes (gizlang/task parallel), so its call is not awaited.
+// Sync: a parallel body only computes (vok/task parallel), so its call is not awaited.
 export function _parallel(count, chunk, body = undefined) {
     if (body === undefined) { const out = []; for (let i = 0; i < count; i++) { out.push(chunk(i)); } return out; }
     // fill(total, chunk, body): body(start) makes the items from start, in order.
     const out = []; for (let at = 0; at < count; at += chunk) { out.push(...body(at)); } return out;
 }
 
-// Channels: a queue each of at most its capacity (runtime/task.c gizlang_channel_create). A wait is a Promise resolved by
+// Channels: a queue each of at most its capacity (runtime/task.c vok_channel_create). A wait is a Promise resolved by
 // the next change: a send or a take, or the close. One thread runs here, so a crossing channel is a channel. A cell is a
 // channel of capacity 1 whose send with KEEP replaces its value and whose take with KEEP leaves it; `version` counts
-// the values it has held (gizlang/sys/task gizlang_cell_version).
+// the values it has held (vok/sys/task vok_cell_version).
 const channels = new Map(); let nextChannel = 1;
 function changed(c, sent) { for (const wake of c.waiting.splice(0)) { wake(); } if (sent) { for (const fn of c.watchers.splice(0)) { queueMicrotask(fn); } } }
 export async function _channel_create(capacity, crossing) {
@@ -741,7 +741,7 @@ export async function _channel_take(id, keep = false) {
     const c = channels.get(id); if (keep) { return c.items[0]; }
     const v = c.items.shift(); changed(c, false); return v;
 }
-/** The channel ID's state, for the leaf of gizlang/sys/task (node/sys/task.js); undefined once there is none. */
+/** The channel ID's state, for the leaf of vok/sys/task (node/sys/task.js); undefined once there is none. */
 export function channelOf(id) { return channels.get(id); }
 /** A Promise resolved at the next change of channel C (a send, a take or the close). */
 export function nextChange(c, milliseconds = -1) {
@@ -757,14 +757,14 @@ export async function _channel_close(id) {
 export async function _channel_exchange(to, back, value) { await _channel_send(to, value); await _channel_wait(back); return _channel_take(back); }
 export { _channel_send as _channel_respond, _channel_take as _channel_take_local };
 /** Runs FN once, later, at the next send to channel ID or its close, or at once (later) when a value waits or it is
- * closed (runtime/task.c gizlang_channel_watch). False when there is no channel ID. */
+ * closed (runtime/task.c vok_channel_watch). False when there is no channel ID. */
 export function onSend(id, fn) {
     const c = channels.get(id); if (c === undefined) { return false; }
     if (c.items.length > 0 || c.closed) { queueMicrotask(fn); } else { c.watchers.push(fn); }
     return true;
 }
 
-// A generic whose one JavaScript body cannot be right for every type (projection.giz refusedBody): WHAT names the
+// A generic whose one JavaScript body cannot be right for every type (projection.vok refusedBody): WHAT names the
 // operation and its line.
 export function portable(what) { throw new Error(`not on node: ${what}`); }
 // Schemas are the native heap's layout: they have no meaning on Node.
@@ -775,7 +775,7 @@ export function annotated(description, name) {
     const has = (note) => note.type === name || note.type.endsWith("." + name);
     return (JSON.parse(decoder.decode(description)).fields ?? []).some((field) => (field.annotations ?? []).some(has)) ? 1 : 0;
 }
-/** A value's flat form here is the value itself, held (gizlang/memory flat is false): no words lay it out, so only the
+/** A value's flat form here is the value itself, held (vok/memory flat is false): no words lay it out, so only the
  * JSON forms of sdk/node/sys/memory.js read it, and unflatten gives it back. */
 class Flat { constructor(object) { this.object = object; } }
 export function flatForm(object) { return new Flat(object); }

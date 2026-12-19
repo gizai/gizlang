@@ -3,11 +3,11 @@
 This benchmark measures the memory for each task and the switch time at many tasks, against the
 goroutines of Go. Do this before anyone uses a task for each connection or each row.
 
-- `main.giz` spawns N tasks. Each task pauses 10 times. Then it joins them.
-- `main.go` does the same with goroutines on one OS thread (`GOMAXPROCS(1)`), as a Gizlang World runs its tasks.
+- `main.vok` spawns N tasks. Each task pauses 10 times. Then it joins them.
+- `main.go` does the same with goroutines on one OS thread (`GOMAXPROCS(1)`), as a Vok World runs its tasks.
 
 ```sh
-giz build bench/runtime/tasks/main.giz -o /tmp/tasks && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks
+vok build bench/runtime/tasks/main.vok -o /tmp/tasks && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks
 (cd bench/runtime/tasks && go build -o /tmp/tasks-go main.go) && N=100000 /usr/bin/time -f "%M KB" /tmp/tasks-go
 ```
 
@@ -15,7 +15,7 @@ giz build bench/runtime/tasks/main.giz -o /tmp/tasks && N=100000 /usr/bin/time -
 
 Measured 2026-10-10 (16 cores, Linux 6.17, Go 1.22, peak RSS):
 
-| N | Gizlang | Go |
+| N | Vok | Go |
 |---|---|---|
 | 10,000 | 46 MB; spawn 34 ms, run 72 ms | 27 MB; spawn 9 ms, run 19 ms |
 | 100,000 | 440 MB (4.4 KB for each task); spawn 193 ms (2 µs), run 557 ms | 254 MB (2.5 KB); spawn 197 ms, run 257 ms (0.26 µs) |
@@ -53,7 +53,7 @@ Measured 2026-11-07 on backup (Linux 7.0, peak values):
 
 At 100,000 tasks, with different round counts:
 
-| Operation | Gizlang | Go |
+| Operation | Vok | Go |
 | --- | --- | --- |
 | Switch between hot tasks (100 tasks that pause 10,000 times) | 18 ns (18 ms) | 73 ms |
 | Switch when the stack of every task is cold (rounds 10 to 40) | 0.33 µs | 0.2 µs |

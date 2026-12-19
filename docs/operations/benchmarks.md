@@ -1,11 +1,11 @@
 ---
-description: Published measurements of the Gizlang toolchain, GizApp and the language against widely used tools, and how to reproduce each one.
+description: Published measurements of the Vok toolchain, VokApp and the language against widely used tools, and how to reproduce each one.
 ---
 # Benchmarks
 
-This page holds the published measurements of the Gizlang toolchain, GizApp and the language against the tools they
-replace, and the steps to reproduce each one. The measurements of the GizStack components (inference, agents) are
-on [GizStack documentation](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
+This page holds the published measurements of the Vok toolchain, VokApp and the language against the tools they
+replace, and the steps to reproduce each one. The measurements of the Vok Cloud components (inference, agents) are
+on [Vok Cloud documentation](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 
 ## Results at a glance
@@ -14,13 +14,13 @@ View the [live tables](https://gizstack.com/docs/operations/benchmarks) or open 
 
 | Measurement | Results | How to reproduce |
 | --- | --- | --- |
-| Edit to live update | [Median latency by app size](https://github.com/gizai/gizlang/blob/main/bench/results/compiler/live.json) | [Live benchmark](https://github.com/gizai/gizlang/tree/main/bench/compiler/live/) |
-| Web frameworks | [Throughput and latency](https://github.com/gizai/gizlang/blob/main/bench/results/app/frameworks.json) | [Framework benchmark](https://github.com/gizai/gizlang/tree/main/bench/app/frameworks/) |
-| Task scheduling | [Task measurements](https://github.com/gizai/gizlang/blob/main/bench/results/runtime/tasks.json) | [Task benchmark](https://github.com/gizai/gizlang/tree/main/bench/runtime/tasks/) |
+| Edit to live update | [Median latency by app size](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [Live benchmark](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
+| Web frameworks | [Throughput and latency](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) | [Framework benchmark](https://github.com/vok-sh/vok/tree/main/bench/app/frameworks/) |
+| Task scheduling | [Task measurements](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [Task benchmark](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
 
 ## Reading a table
 
-- Each row gives the value of each subject, the day, the machine and the gizlang commit it was measured at.
+- Each row gives the value of each subject, the day, the machine and the vok commit it was measured at.
 - A row marked `migrated` comes from a recorded run before automated suite capture and omits a commit hash.
 - On a shared machine, treat a difference under 15% as noise.
 - A row where another subject is faster stays in the table.
@@ -34,7 +34,7 @@ View the [live tables](https://gizstack.com/docs/operations/benchmarks) or open 
 
 ### Web: a whole app against Next.js and Rust + React
 
-The same app on GizApp and on each comparison stack, with the same pages, actions, session token and data.
+The same app on VokApp and on each comparison stack, with the same pages, actions, session token and data.
 
 :::bench{suite="app/todos"}
 :::
@@ -49,8 +49,8 @@ The same app on GizApp and on each comparison stack, with the same pages, action
 
 ### Server frameworks
 
-TechEmpower's Express, Fastify and Nest apps, unchanged, under each JavaScript runtime, beside Gizlang's native server
-of the same tests ([README](https://github.com/gizai/gizlang/blob/main/bench/app/frameworks/README.md)).
+TechEmpower's Express, Fastify and Nest apps, unchanged, under each JavaScript runtime, beside Vok's native server
+of the same tests ([README](https://github.com/vok-sh/vok/blob/main/bench/app/frameworks/README.md)).
 
 :::bench{suite="app/frameworks"}
 :::
@@ -94,14 +94,14 @@ negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µ
 Each row names its commit. Measure that commit, or a later one:
 
 ```sh
-git clone https://github.com/gizai/gizlang && cd gizlang
+git clone https://github.com/vok-sh/vok && cd vok
 git checkout COMMIT
-bin/gizlang bench list                 # every suite and its published file
-bin/gizlang bench show app/http        # the published rows, with their machine and commit
+bin/vok bench list                 # every suite and its published file
+bin/vok bench show app/http        # the published rows, with their machine and commit
 ```
 
 An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that need no product source.
-`giz bench list` shows which ones those are.
+`vok bench list` shows which ones those are.
 
 ### 2. Install what the suite needs
 
@@ -110,24 +110,24 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | `tools/firstrun`, `compiler/live` | — | nothing |
 | `app/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
 | `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
-| `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/gizai/gizlang/blob/main/bench/app/httparena/README.md)); network namespaces |
-| `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `GIZLANG_LOCAL=1` |
+| `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/vok-sh/vok/blob/main/bench/app/httparena/README.md)); network namespaces |
+| `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `VOK_LOCAL=1` |
 | `runtime/tasks` | Go | `go` |
-| `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/js/README.md)) |
-| `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/gizai/gizlang/blob/main/bench/compiler/langarena/README.md)) |
+| `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/vok-sh/vok/blob/main/bench/compiler/js/README.md)) |
+| `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/vok-sh/vok/blob/main/bench/compiler/langarena/README.md)) |
 
 ### 3. Run
 
 ```sh
-bin/gizlang bench run app/http                   # the whole suite, printed beside the published rows
-bin/gizlang bench compare app/http/plaintext     # one row beside its published value
-bin/gizlang bench run tools/firstrun --size quick
+bin/vok bench run app/http                   # the whole suite, printed beside the published rows
+bin/vok bench compare app/http/plaintext     # one row beside its published value
+bin/vok bench run tools/firstrun --size quick
 ```
 
 `--size quick` uses the smallest input, `std` (the default) the published one, and `full` the largest. Set
-`GIZLANG_CPUS` to a CPU list to pin both sides to the same CPUs. A suite that cannot measure a row prints the reason.
+`VOK_CPUS` to a CPU list to pin both sides to the same CPUs. A suite that cannot measure a row prints the reason.
 
 ## Measuring a change
 
-How to find where a program's time and memory go (`giz profile`), how to compare a change (instructions, CPU time,
+How to find where a program's time and memory go (`vok profile`), how to compare a change (instructions, CPU time,
 release builds) and the rules that past gains came from are in [Measure and improve performance](../guides/performance.md).

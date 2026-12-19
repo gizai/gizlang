@@ -1,23 +1,23 @@
 # Server frameworks
 
 TechEmpower's own Express, Fastify and Nest apps (`frameworks/JavaScript` and `frameworks/TypeScript`
-at commit 57d92fbe, unchanged) under Node, Bun, Deno and Gizlang's JS VM, beside Gizlang's native
+at commit 57d92fbe, unchanged) under Node, Bun, Deno and Vok's JS VM, beside Vok's native
 server of the same tests. The published result is `bench/results/app/frameworks.json`
-(`giz bench show app/frameworks`).
+(`vok bench show app/frameworks`).
 
 | File | Owns |
 | --- | --- |
-| `run.giz` | The measurement: fetches the apps and their packages, builds the programs, starts PostgreSQL as TechEmpower configures it, and loads each test under each runtime in turn. |
-| `suite.giz` | The rows of `giz bench`. |
+| `run.vok` | The measurement: fetches the apps and their packages, builds the programs, starts PostgreSQL as TechEmpower configures it, and loads each test under each runtime in turn. |
+| `suite.vok` | The rows of `vok bench`. |
 
-A Gizlang JS VM program is `giz build --release` of the app's script. Gizlang native is
-[`../techempower/server.giz`](../techempower/server.giz) on the same database: one server, measured
+A Vok JS VM program is `vok build --release` of the app's script. Vok native is
+[`../techempower/server.vok`](../techempower/server.vok) on the same database: one server, measured
 again in each framework's turn.
 
 ```sh
-GIZLANG_LOCAL=1 bin/gizlang bench run app/frameworks                 # 3 rounds of 5 s a test, about 45 minutes
-GIZLANG_LOCAL=1 JSRT_ONLY=express ROUNDS=1 SECONDS=3 SERVER_CPUS=8-11,24-27 LOAD_CPUS=12-15,28-31 \
-    bin/gizlang bench/app/frameworks/run.giz                         # one framework, with latency and memory
+VOK_LOCAL=1 bin/vok bench run app/frameworks                 # 3 rounds of 5 s a test, about 45 minutes
+VOK_LOCAL=1 JSRT_ONLY=express ROUNDS=1 SECONDS=3 SERVER_CPUS=8-11,24-27 LOAD_CPUS=12-15,28-31 \
+    bin/vok bench/app/frameworks/run.vok                         # one framework, with latency and memory
 ```
 
 The run is in a private network and mount namespace: PostgreSQL 16 with TechEmpower's settings and

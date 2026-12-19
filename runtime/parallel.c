@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Task.parallel's threads (compiler/llvm.giz emitParallel): run(ctx, shared,
+/* Task.parallel's threads (compiler/llvm.vok emitParallel): run(ctx, shared,
  * index, cell) for every index below count, handed out one at a time from a
  * shared counter to the caller's thread and a pool of threads that live as
  * long as the process (as rayon's): one per CPU the process may use (its
  * affinity, as Rust's available_parallelism), less the caller. Pool threads
- * keep their allocator caches (runtime/memory.giz), so a section's memory is
+ * keep their allocator caches (runtime/memory.vok), so a section's memory is
  * reused by the next. Each thread gets its own context: no ambient authority,
  * no services, and slices of the caller's memory budget taken as it needs them
- * (gizlang_memory_more, runtime/memory.giz), so one busy thread may use what the others do not
+ * (vok_memory_more, runtime/memory.vok), so one busy thread may use what the others do not
  * (it was a fixed 1/threads share: 256 MB of 4 GiB on 16 CPUs). What the body reads is
- * marked shared by the caller (compiler/ownership.giz emitMarkOp): threads change
+ * marked shared by the caller (compiler/ownership.vok emitMarkOp): threads change
  * its reference counts atomically. The
  * first fault stops the handing out and is the result. A section too small
  * to pay for waking the pool (by its body's last measure, SERIAL_NS) runs on
@@ -39,8 +39,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-/* runtime/task.c: releases a gizlang_live_pin. */
-void gizlang_live_unpin(void *publication);
+/* runtime/task.c: releases a vok_live_pin. */
+void vok_live_unpin(void *publication);
 
 /* What one index of a section costs, by its body (run), measured on the
  * caller's thread, whose indexes never include waiting for the pool. A section
@@ -72,14 +72,14 @@ static _Atomic int64_t section_gap = SPIN_NS; /* from that end to the next secti
 static _Atomic uintptr_t cost_body[COSTS];
 static _Atomic int64_t cost_ns[COSTS];
 
-typedef int32_t (*Gizlang_ParallelRun)(Gizlang_Context *, void *, int64_t, void *);
+typedef int32_t (*Vok_ParallelRun)(Vok_Context *, void *, int64_t, void *);
 typedef struct {
-    Gizlang_ParallelRun run;
+    Vok_ParallelRun run;
     void *shared;
     char *cells;
     int64_t count, size;
     /* The caller's budget, which every thread takes from as it allocates
-     * (gizlang_memory_more): one group's worker may use what the others do not. */
+     * (vok_memory_more): one group's worker may use what the others do not. */
     _Atomic int64_t budget;
     /* What the threads take from: the budget, or for a parallel inside a
      * body the outer one's, so nesting does not split a slice again. */
@@ -92,7 +92,7 @@ typedef struct {
     /* When the caller suspends on the event loop (signal != NULL), pool threads run every index and the last one
      * removes posted[place], stores done, and fires signal to wake the caller task. */
     int place;
-    Gizlang_IOOp *signal;
+    Vok_IOOp *signal;
     int64_t ran_total, spent_total;
     _Atomic int done;
     void *live_generation;
@@ -100,7 +100,7 @@ typedef struct {
     uint64_t profile_task, profile_span;
     /* The frames of the first index that faulted, as its thread's context held them: the caller's report goes on from
      * them. Without them a fault in a body named only `parallel` and its callers, not where it failed. */
-    Gizlang_Context fault;
+    Vok_Context fault;
 } Work;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -114,13 +114,13 @@ static int64_t pool;            /* pool threads started */
 static int64_t parked;
 static uint64_t reclaims, reclaimed;
 /* Under `lock`: Task.thread work (task.c start_thread) handed to waiting pool threads, so one set of OS threads runs
- * both; a thread whose work returned comes back to the pool, and one whose work faulted exits (gizlang_pool_run). */
+ * both; a thread whose work returned comes back to the pool, and one whose work faulted exits (vok_pool_run). */
 typedef struct Job { int (*run)(void *); void *argument; struct Job *next; } Job;
 static Job *jobs;
 static int64_t jobs_queued;
 enum { RECLAIM_WAIT_NS = 100000000 };
 #ifndef _WIN32
-/* A forked child (live.giz, compiler.giz) inherits no pool threads: reset pool state so the child never deadlocks
+/* A forked child (live.vok, compiler.vok) inherits no pool threads: reset pool state so the child never deadlocks
  * waiting on vanished parent threads or a mutex held across fork(). */
 static void parallel_atfork_prepare(void) { pthread_mutex_lock(&lock); }
 static void parallel_atfork_parent(void) { pthread_mutex_unlock(&lock); }
@@ -146,7 +146,7 @@ static void wake_parked(int64_t need) {
     if (need >= parked) { pthread_cond_broadcast(&wake); return; }
     for (int64_t i = 0; i < need; i++) pthread_cond_signal(&wake);
 }
-/* Over the memory limit (memory.giz reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
+/* Over the memory limit (memory.vok reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
  * most RECLAIM_WAIT_NS, so the next measure sees it. A thread that runs a section frees into its pages as it goes. */
 static void reclaim_waiting(void) {
     pthread_mutex_lock(&lock);
@@ -164,7 +164,7 @@ static void reclaim_waiting(void) {
     pthread_mutex_unlock(&lock);
 }
 /* The fault report of FROM (its frames, lines and innermost arguments) into TO. */
-static void traced(Gizlang_Context *to, const Gizlang_Context *from) {
+static void traced(Vok_Context *to, const Vok_Context *from) {
     to->traced = from->traced; memcpy(to->trace, from->trace, sizeof to->trace); memcpy(to->lines, from->lines, sizeof to->lines);
     to->arguments = from->arguments; memcpy(to->argument_bits, from->argument_bits, sizeof to->argument_bits);
     memcpy(to->argument_text, from->argument_text, sizeof to->argument_text);
@@ -177,14 +177,14 @@ static void traced(Gizlang_Context *to, const Gizlang_Context *from) {
  * a pool thread, until a section is posted after JOINED (the generation it
  * joined at; NULL: the caller), counting the indexes it ran in RAN. */
 static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *joined, int64_t *ran) {
-    Gizlang_Context context = gizlang_context();
+    Vok_Context context = vok_context();
     context.stack_floor = floor;
     context.reserved1 = (int64_t)(uintptr_t)work->pool;
     context.memory_remaining = 0;
-    void *previous_generation=gizlang_live_generation;
-    __atomic_store_n(&gizlang_live_generation,work->live_generation,__ATOMIC_RELEASE);
-    const uint64_t task=gizlang_profile_task,span=gizlang_profile_span;
-    gizlang_profile_task=work->profile_task;gizlang_profile_span=work->profile_span;
+    void *previous_generation=vok_live_generation;
+    __atomic_store_n(&vok_live_generation,work->live_generation,__ATOMIC_RELEASE);
+    const uint64_t task=vok_profile_task,span=vok_profile_span;
+    vok_profile_task=work->profile_task;vok_profile_span=work->profile_span;
     for (;;) {
         if (atomic_load_explicit(&work->status, memory_order_relaxed)) break;
         if (joined && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) != *joined) break;
@@ -193,13 +193,13 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
         int32_t status = work->run(&context, work->shared, index, work->cells + index * work->size);
         if (status) { int expected = 0; if (atomic_compare_exchange_strong(&work->status, &expected, status)) traced(&work->fault, &context); break; }
         (*ran)++;
-        if (until && gizlang_clock_ns() >= until) break;
+        if (until && vok_clock_ns() >= until) break;
     }
     /* The slice it did not use, what it freed and what it shared go back. */
-    gizlang_memory_settle((int64_t *)&context);
+    vok_memory_settle((int64_t *)&context);
     atomic_fetch_add_explicit(work->pool, context.memory_remaining, memory_order_relaxed);
-    gizlang_profile_task=task;gizlang_profile_span=span;
-    __atomic_store_n(&gizlang_live_generation,previous_generation,__ATOMIC_RELEASE);
+    vok_profile_task=task;vok_profile_span=span;
+    __atomic_store_n(&vok_live_generation,previous_generation,__ATOMIC_RELEASE);
 }
 /* A thread starts from the sections posted before its own creation, so it
  * joins the section being posted as it is created (it used to read the count
@@ -219,7 +219,7 @@ static Work *joinable(void) {
     }
     return best;
 }
-/* Under `lock`: pool threads still needed by active posted sections, capped at gizlang_cpus(). */
+/* Under `lock`: pool threads still needed by active posted sections, capped at vok_cpus(). */
 static int64_t posted_demand(void) {
     int64_t demand = 0;
     for (int i = 0; i < POSTED; i++) {
@@ -229,7 +229,7 @@ static int64_t posted_demand(void) {
             && atomic_load_explicit(&work->status, memory_order_relaxed) == 0)
             demand += work->wanted;
     }
-    const int64_t cap = gizlang_cpus();
+    const int64_t cap = vok_cpus();
     return demand > cap ? cap : demand;
 }
 /* Under `lock`, which it holds again on return: JOB on this thread, outside the pool's count meanwhile; 0 when its
@@ -239,7 +239,7 @@ static int run_job(Job *job) {
     pthread_mutex_unlock(&lock);
     int ended = job->run(job->argument); free(job);
     if (ended) return 0;
-    gizlang_memory_idle(1);
+    vok_memory_idle(1);
     pthread_mutex_lock(&lock); pool++;
     return 1;
 }
@@ -258,12 +258,12 @@ static void pool_loop(uint64_t seen) {
         if (!work) {
             if (did_work && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen) {
                 pthread_mutex_unlock(&lock);
-                int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? gizlang_clock_ns() + SPIN_NS : 0;
+                int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? vok_clock_ns() + SPIN_NS : 0;
                 for (int turn = 1; until && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen; turn++) {
                     RELAX();
-                    if ((turn & 255) == 0 && gizlang_clock_ns() >= until) break;
+                    if ((turn & 255) == 0 && vok_clock_ns() >= until) break;
                 }
-                gizlang_memory_idle(0);
+                vok_memory_idle(0);
                 pthread_mutex_lock(&lock);
             }
             did_work = 0;
@@ -273,7 +273,7 @@ static void pool_loop(uint64_t seen) {
                 while (__atomic_load_n(&generation, __ATOMIC_RELAXED) == seen && reclaims == asked && !jobs) pthread_cond_wait(&wake, &lock);
                 parked--;
                 if (reclaims == asked) break;
-                pthread_mutex_unlock(&lock); gizlang_memory_idle(1); pthread_mutex_lock(&lock);
+                pthread_mutex_unlock(&lock); vok_memory_idle(1); pthread_mutex_lock(&lock);
                 reclaimed++; pthread_cond_broadcast(&reclaim_done_cond);
             }
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED);
@@ -286,9 +286,9 @@ static void pool_loop(uint64_t seen) {
         const int suspended = work->signal != NULL;
         pthread_mutex_unlock(&lock);
         int64_t ran = 0;
-        int64_t t0 = suspended ? gizlang_clock_ns() : 0;
-        work_on(work, gizlang_stack_floor(), 0, &joined, &ran);
-        int64_t elapsed = t0 ? gizlang_clock_ns() - t0 : 0;
+        int64_t t0 = suspended ? vok_clock_ns() : 0;
+        work_on(work, vok_stack_floor(), 0, &joined, &ran);
+        int64_t elapsed = t0 ? vok_clock_ns() - t0 : 0;
         pthread_mutex_lock(&lock);
         if (suspended) { work->ran_total += ran; work->spent_total += elapsed; }
         const int done_work = atomic_load_explicit(&work->next, memory_order_relaxed) >= work->count
@@ -296,13 +296,13 @@ static void pool_loop(uint64_t seen) {
         if (done_work) work->wanted = 0;
         if (--work->active == 0) {
             if (work->signal && done_work) {
-                Gizlang_IOOp *sig = work->signal;
+                Vok_IOOp *sig = work->signal;
                 work->signal = NULL;
                 posted[work->place] = NULL;
-                atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
+                atomic_store_explicit(&section_end, vok_clock_ns(), memory_order_relaxed);
                 atomic_store_explicit(&work->done, 1, memory_order_release);
                 pthread_mutex_unlock(&lock);
-                gizlang_io_signal(sig);
+                vok_io_signal(sig);
                 pthread_mutex_lock(&lock);
             } else {
                 pthread_cond_broadcast(&finished);
@@ -311,21 +311,21 @@ static void pool_loop(uint64_t seen) {
     }
 }
 static void *pool_main(void *before) {
-    gizlang_signal_stack();
-    gizlang_profile_thread();
+    vok_signal_stack();
+    vok_profile_thread();
     pthread_mutex_lock(&lock);
     pool_loop((uint64_t)(uintptr_t)before);
     pthread_mutex_unlock(&lock);
     return NULL;
 }
 static void *job_main(void *first) {
-    gizlang_signal_stack();
-    gizlang_profile_thread();
+    vok_signal_stack();
+    vok_profile_thread();
     Job *job = first;
     int ended = job->run(job->argument); free(job);
     if (ended) return NULL;
-    gizlang_memory_idle(1);
-    const int64_t max_idle = gizlang_cpus() * 2;
+    vok_memory_idle(1);
+    const int64_t max_idle = vok_cpus() * 2;
     pthread_mutex_lock(&lock);
     /* Keep finished Task.thread workers up to a bounded cap so thread bursts reuse threads without bloating the pool forever. */
     if (pool < max_idle || jobs || posted_demand() > 0) {
@@ -336,7 +336,7 @@ static void *job_main(void *first) {
     return NULL;
 }
 /* A pool thread: the stack of a main thread on Linux (8 MiB), as macOS gives another thread 512 KiB, which a parser's
- * recursion passed (GizDB faulted with R009 on its first SELECT). */
+ * recursion passed (VokDB faulted with R009 on its first SELECT). */
 static int start_pool_thread(void *(*main)(void *), void *argument) {
     pthread_attr_t attributes; pthread_t id;
     if (pthread_attr_init(&attributes) != 0) return 0;
@@ -348,7 +348,7 @@ static int start_pool_thread(void *(*main)(void *), void *argument) {
 }
 /* RUN(ARGUMENT) on a waiting pool thread, else on a new one that joins the pool after; RUN returns nonzero when the
  * thread must exit instead (task.c: work that faulted). 0 when no OS thread could be had. */
-int gizlang_pool_run(int (*run)(void *), void *argument) {
+int vok_pool_run(int (*run)(void *), void *argument) {
     pthread_once(&parallel_once, parallel_setup);
     Job *job = malloc(sizeof *job);
     if (!job) return 0;
@@ -366,8 +366,8 @@ int gizlang_pool_run(int (*run)(void *), void *argument) {
     free(job); return 0;
 }
 /* The CPUs this process may use (its affinity), at least 1, or fewer when
- * GIZLANG_THREADS=N says so (1: every section on its caller): the one count
- * behind the pool, GIZLANG_WORKERS=auto and Task.cores(). */
+ * VOK_THREADS=N says so (1: every section on its caller): the one count
+ * behind the pool, VOK_WORKERS=auto and Task.cores(). */
 /* A container's CPU quota (cgroup v2 cpu.max, "quota period"), rounded up; 0 when
  * unlimited or unknown. A container may see every CPU of its host while allowed
  * only a few: on a 512-CPU host limited to 16, one thread per visible CPU ran 32
@@ -391,7 +391,7 @@ static int64_t cgroup_quota(const char *path) {
 static int64_t cgroup_cpus(void) {
     const size_t root = strlen("/sys/fs/cgroup");
     char path[4096];
-    if (gizlang_cgroup_folder(path, sizeof path)) strcpy(path, "/sys/fs/cgroup");
+    if (vok_cgroup_folder(path, sizeof path)) strcpy(path, "/sys/fs/cgroup");
     /* A delegated leaf's quota and every visible ancestor constrain it; reading
      * only the mount root overstates Task.cores() and all runtime worker pools. */
     int64_t lowest = 0;
@@ -409,50 +409,50 @@ static int64_t cgroup_cpus(void) {
 }
 #endif
 /* The CPUs this process may use: its affinity (machine.c), then the cgroup quota on Linux. */
-int64_t gizlang_cpus_allowed(void) {
-    int64_t n = gizlang_machine_cpus();
+int64_t vok_cpus_allowed(void) {
+    int64_t n = vok_machine_cpus();
 #if defined(__linux__)
     int64_t quota = cgroup_cpus();
     if (quota >= 1 && quota < n) n = quota;
 #endif
     return n;
 }
-/* gizlang_cpus_allowed, then GIZLANG_THREADS, which only lowers it.
+/* vok_cpus_allowed, then VOK_THREADS, which only lowers it.
  * Found once: the quota is a file read and every parallel section asks. */
 static _Atomic int64_t cpus_found;
-int64_t gizlang_cpus(void) {
+int64_t vok_cpus(void) {
     int64_t found = atomic_load_explicit(&cpus_found, memory_order_relaxed);
     if (found) return found;
-    int64_t n = gizlang_cpus_allowed();
-    const char *text = gizlang_inputs_getenv("GIZLANG_THREADS"); /* an input of what runs: a pass under one count is not one under another */
+    int64_t n = vok_cpus_allowed();
+    const char *text = vok_inputs_getenv("VOK_THREADS"); /* an input of what runs: a pass under one count is not one under another */
     if (text) { char *end; long long wanted = strtoll(text, &end, 10); if (*end == 0 && wanted >= 1 && wanted < n) n = wanted; }
     atomic_store_explicit(&cpus_found, n, memory_order_relaxed);
     return n;
 }
-int64_t gizlang_task_cores(int32_t *status, Gizlang_Context *ctx) { (void)status; (void)ctx; return gizlang_cpus(); }
-int64_t gizlang_task_cores_allowed(int32_t *status, Gizlang_Context *ctx) { (void)status; (void)ctx; return gizlang_cpus_allowed(); }
-/* The cores for the profile's end record (profile.h gizlang_profile_cores): the profile does not link this file. */
-static void profile_cores(int64_t *out) { out[0] = gizlang_cpus(); out[1] = gizlang_cpus_allowed(); out[2] = gizlang_machine_cpus(); }
-__attribute__((constructor)) static void profile_cores_hook(void) { gizlang_profile_cores = (uint64_t)(uintptr_t)profile_cores; }
+int64_t vok_task_cores(int32_t *status, Vok_Context *ctx) { (void)status; (void)ctx; return vok_cpus(); }
+int64_t vok_task_cores_allowed(int32_t *status, Vok_Context *ctx) { (void)status; (void)ctx; return vok_cpus_allowed(); }
+/* The cores for the profile's end record (profile.h vok_profile_cores): the profile does not link this file. */
+static void profile_cores(int64_t *out) { out[0] = vok_cpus(); out[1] = vok_cpus_allowed(); out[2] = vok_machine_cpus(); }
+__attribute__((constructor)) static void profile_cores_hook(void) { vok_profile_cores = (uint64_t)(uintptr_t)profile_cores; }
 /* Task.stackLeft: the bytes between this frame and the floor below which a cyclic function faults with 9. */
-int64_t gizlang_task_stack_left(int32_t *status, Gizlang_Context *ctx) {
+int64_t vok_task_stack_left(int32_t *status, Vok_Context *ctx) {
     (void)status; int64_t left = (int64_t)(uintptr_t)__builtin_frame_address(0) - ctx->stack_floor;
     return left > 0 ? left : 0;
 }
 /* The caller's own indexes after work_on: what it ran and how long that took. */
 static int64_t caller_work(Work *work, int64_t floor, int64_t until, int64_t *ran) {
-    int64_t start = gizlang_clock_ns(), before = *ran;
+    int64_t start = vok_clock_ns(), before = *ran;
     work_on(work, floor, until, NULL, ran);
-    return *ran > before ? gizlang_clock_ns() - start : 0;
+    return *ran > before ? vok_clock_ns() - start : 0;
 }
-int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
+int32_t vok_parallel(Vok_Context *ctx, Vok_ParallelRun run, void *shared, int64_t count, void *cells, int64_t size) {
     if (count <= 0) return 0;
     /* Settle thread-local marked/shared counters before pool workers slice work.budget; a parked caller cannot settle them for workers. */
-    gizlang_memory_settle((int64_t *)ctx);
+    vok_memory_settle((int64_t *)ctx);
     const int64_t initial_budget = ctx->memory_remaining;
     Work work = { run, shared, cells, count, size, initial_budget, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
-    work.live_generation = gizlang_live_pin(1);
-    work.profile_task = gizlang_profile_task; work.profile_span = gizlang_profile_span;
+    work.live_generation = vok_live_pin(1);
+    work.profile_task = vok_profile_task; work.profile_span = vok_profile_span;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
     work.pool = outer ? outer : &work.budget;
     size_t slot = ((uintptr_t)run >> 4) % COSTS;
@@ -462,13 +462,13 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     /* Small by its last measure (< SERIAL_NS total): run briefly inline before opening a signal or waking the pool,
      * even on a listening scheduler — hopping threads for sub-20us work costs more than running it inline. */
     const int tiny = each >= 0 && (each == 0 || count <= (SERIAL_NS - 1) / each);
-    Gizlang_ParallelWait wait;
-    Gizlang_IOOp *signal = (!outer && !tiny) ? gizlang_task_parallel_open(&wait) : NULL;
+    Vok_ParallelWait wait;
+    Vok_IOOp *signal = (!outer && !tiny) ? vok_task_parallel_open(&wait) : NULL;
     int alone = !signal && count == 1;
     if (!signal && (alone || tiny)) {
-        spent = caller_work(&work, ctx->stack_floor, alone ? 0 : gizlang_clock_ns() + 2 * SERIAL_NS, &ran);
+        spent = caller_work(&work, ctx->stack_floor, alone ? 0 : vok_clock_ns() + 2 * SERIAL_NS, &ran);
         alone = alone || atomic_load(&work.next) >= count || atomic_load(&work.status);
-        if (!alone && !outer) signal = gizlang_task_parallel_open(&wait);
+        if (!alone && !outer) signal = vok_task_parallel_open(&wait);
     }
     int place = -1;
     if (!alone) {
@@ -478,8 +478,8 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
         if (place < 0) { pthread_mutex_unlock(&lock); spent += caller_work(&work, ctx->stack_floor, 0, &ran); alone = 1; }
     }
     if (!alone) {
-        int64_t cpus = gizlang_cpus(), threads = cpus < count ? cpus : count;
-        __atomic_store_n(&gizlang_memory_reclaim_waiting, reclaim_waiting, __ATOMIC_RELEASE);
+        int64_t cpus = vok_cpus(), threads = cpus < count ? cpus : count;
+        __atomic_store_n(&vok_memory_reclaim_waiting, reclaim_waiting, __ATOMIC_RELEASE);
         /* The pool grows to what every posted section wants together, up to one thread per CPU (all cpus when the
          * caller suspends, else cpus - 1 since the caller runs indexes too). */
         int64_t max_pool = signal ? cpus : cpus - 1;
@@ -497,18 +497,18 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
             pthread_mutex_unlock(&lock);
             spent += caller_work(&work, ctx->stack_floor, 0, &ran);
         } else if (signal) {
-            int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
+            int64_t start = vok_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
             atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
             work.wanted = want_here; work.place = place; work.signal = signal;
             posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
             wake_parked(want_here);
             pthread_mutex_unlock(&lock);
-            gizlang_task_parallel_park(&wait);
+            vok_task_parallel_park(&wait);
             (void)atomic_load_explicit(&work.done, memory_order_acquire);
             ran = work.ran_total; spent = work.spent_total;
             signal = NULL;
         } else {
-            int64_t start = gizlang_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
+            int64_t start = vok_clock_ns(), ended = atomic_load_explicit(&section_end, memory_order_relaxed);
             atomic_store_explicit(&section_gap, ended ? start - ended : SPIN_NS, memory_order_relaxed);
             work.wanted = want_here; posted[place] = &work; __atomic_store_n(&generation, cur_gen + 1, __ATOMIC_RELEASE);
             wake_parked(want_here);
@@ -518,11 +518,11 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
             /* No pool thread joins after this; wait for those that did. */
             work.wanted = 0; posted[place] = NULL;
             while (work.active > 0) pthread_cond_wait(&finished, &lock);
-            atomic_store_explicit(&section_end, gizlang_clock_ns(), memory_order_relaxed);
+            atomic_store_explicit(&section_end, vok_clock_ns(), memory_order_relaxed);
             pthread_mutex_unlock(&lock);
         }
     }
-    if (signal) { gizlang_io_signal(signal); gizlang_task_parallel_park(&wait); }
+    if (signal) { vok_io_signal(signal); vok_task_parallel_park(&wait); }
     if (ran > 0) {
         atomic_store_explicit(&cost_ns[slot], spent / ran, memory_order_relaxed);
         atomic_store_explicit(&cost_body[slot], (uintptr_t)run, memory_order_relaxed);
@@ -530,8 +530,8 @@ int32_t gizlang_parallel(Gizlang_Context *ctx, Gizlang_ParallelRun run, void *sh
     /* Apply the net budget delta rather than overwriting: while parked on a listening scheduler, sibling tasks mutate
      * ctx->memory_remaining on the same thread, and overwriting it loses their allocations/frees (leaked != 0). */
     if (!outer) ctx->memory_remaining += atomic_load_explicit(&work.budget, memory_order_acquire) - initial_budget;
-    /* Every thread has left the section: its pin (gizlang_live_pin) is released. */
-    gizlang_live_unpin(work.live_generation);
+    /* Every thread has left the section: its pin (vok_live_pin) is released. */
+    vok_live_unpin(work.live_generation);
     const int32_t status = atomic_load(&work.status);
     if (status) traced(ctx, &work.fault);
     return status;

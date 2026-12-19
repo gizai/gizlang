@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Python on the Gizlang VM.
+# Python on the Vok VM.
 def counts(text: str) -> str:
     seen = {}
     for word in text.split():

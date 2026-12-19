@@ -1,4 +1,4 @@
-// Frequent natives called from compiled code with no frame (builtins.giz nativeFast): the plain cases, and the cases
+// Frequent natives called from compiled code with no frame (builtins.vok nativeFast): the plain cases, and the cases
 // that fall back to the native (other receivers, objects as arguments, out of range, non-ASCII, errors).
 const words = ["Content-Type", "x-Powered-By", "ÉTÉ", "abc", ""];
 const arg = { toString() { return "b"; } };

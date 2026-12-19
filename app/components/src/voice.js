@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// <giz-voice>: talk with an agent. The server writes in the element the sentences of the
-// spoken answers as <li data-url> (GizDesk Speech rows), a file input bound to the page's recording state, a
+// <vok-voice>: talk with an agent. The server writes in the element the sentences of the
+// spoken answers as <li data-url> (VokDesk Speech rows), a file input bound to the page's recording state, a
 // button[data-talk] holding the agent's orb (.ui-orb) and a [data-state] line for the screen reader. Pressed, the
 // element listens: the microphone's level moves the orb, a voice is recorded until a pause, put in the file input (the
 // kernel sends it) and told with a "said" event, which the page turns into its message (Chat.spoken). Each sentence that
@@ -10,7 +10,7 @@
 // sentences not spoken yet are dropped. With data-call (the address of a conversation's WebSocket, gizai/tasks/dialogue),
 // the button calls instead: the microphone streams to a full-duplex model as 16-bit PCM at its rate and its frames play
 // as they come, so it listens while it speaks; data-character (JSON) is who it plays, and its words show in the live
-// line. What to do when is the plain functions below, which `node --test` (or `giz run`) covers without a browser or a
+// line. What to do when is the plain functions below, which `node --test` (or `vok run`) covers without a browser or a
 // microphone (voice.test.js). The page serves this one file as it is: no imports, no build.
 
 export const LOUD = 0.015; // the RMS level a voice passes, of 1 (works with browser AGC + noiseSuppression)
@@ -127,7 +127,7 @@ export function shown(st) {
 
 
 // Outside a browser (the tests) there is no element to define.
-class GizVoice extends (globalThis.HTMLElement ?? Object) {
+class VokVoice extends (globalThis.HTMLElement ?? Object) {
   connectedCallback() {
     this.st = listening();
     arrived(this.st, this.urls(), true);
@@ -274,11 +274,11 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     const frameTarget = Math.max(160, Math.round(rate * 0.02));
     if (this.audio.audioWorklet && typeof AudioWorkletNode === "function") {
       try {
-        const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(${frameTarget});this.n=0;}process(i){const c=i[0]&&i[0][0];if(!c)return true;for(let k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n>=this.b.length){this.port.postMessage(this.b);this.b=new Float32Array(${frameTarget});this.n=0;}}return true;}}registerProcessor("giz-pcm",P);`;
+        const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(${frameTarget});this.n=0;}process(i){const c=i[0]&&i[0][0];if(!c)return true;for(let k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n>=this.b.length){this.port.postMessage(this.b);this.b=new Float32Array(${frameTarget});this.n=0;}}return true;}}registerProcessor("vok-pcm",P);`;
         const blobUrl = URL.createObjectURL(new Blob([proc], { type: "application/javascript" }));
         try { await this.audio.audioWorklet.addModule(blobUrl); } finally { URL.revokeObjectURL(blobUrl); }
         if (!this.audio || !this.stream) return;
-        const node = new AudioWorkletNode(this.audio, "giz-pcm");
+        const node = new AudioWorkletNode(this.audio, "vok-pcm");
         node.port.onmessage = (ev) => {
           const input = ev.data;
           if (!input) return;
@@ -383,7 +383,7 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
   play() {
     const url = next(this.st);
     if (url === "") return;
-    const stage = (this.dataset.stage ? document.querySelector(this.dataset.stage) : null) || this.closest(".giz-studio")?.querySelector(".giz-character-stage");
+    const stage = (this.dataset.stage ? document.querySelector(this.dataset.stage) : null) || this.closest(".vok-studio")?.querySelector(".vok-character-stage");
     const screen = isVideo(url) ? stage?.querySelector("[data-character-video]") : null;
     this.activeStage = screen ? stage : null;
     this.player = screen || new Audio();
@@ -418,4 +418,4 @@ class GizVoice extends (globalThis.HTMLElement ?? Object) {
     this.player = null;
   }
 }
-globalThis.customElements?.define("giz-voice", GizVoice);
+globalThis.customElements?.define("vok-voice", VokVoice);

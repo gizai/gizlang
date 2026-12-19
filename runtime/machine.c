@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* gizlang/machine (sdk/core/machine.giz): what this machine is, detected, never inferred from a model name.
+/* vok/machine (sdk/core/machine.vok): what this machine is, detected, never inferred from a model name.
  *
- * gizlang_machine_cpu gives the architecture, then the instruction-set features as LLVM names them, separated by
- * spaces. On x86-64 the features stop at the level that code runs at (runtime/levels.c, GIZLANG_CPU): a program
+ * vok_machine_cpu gives the architecture, then the instruction-set features as LLVM names them, separated by
+ * spaces. On x86-64 the features stop at the level that code runs at (runtime/levels.c, VOK_CPU): a program
  * capped at v3 sees no AVX-512, so every choice made from the list (a kernel, a unit's -march) obeys the one cap.
  *
- * gizlang_machine_topology gives lines of text that sdk/core/machine.giz reads:
+ * vok_machine_topology gives lines of text that sdk/core/machine.vok reads:
  *   cpus LIST                 the CPUs this process may run on (its affinity)
  *   cache LEVEL BYTES LIST    one cache instance (data or unified) and the CPUs that share it
  *   node BYTES LIST           one memory node and its CPUs (LIST empty: memory with no CPUs, as CXL memory)
@@ -35,7 +35,7 @@
 #include <windows.h>
 #endif
 
-int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx);
+int64_t vok_machine_crypto(int32_t *status, Vok_Context *ctx);
 
 typedef struct Text { char *data; size_t used, room; int failed; } Text;
 static void add(Text *t, const char *s, size_t n) {
@@ -71,23 +71,23 @@ static void cpu_list(Text *t, const char *label, const unsigned char *on, int co
 static void topology_text(Text *t);
 static pthread_once_t read_once = PTHREAD_ONCE_INIT;
 static void read_facts(void) { cpu_text(&cpu); topology_text(&topology); text_failed = cpu.failed || topology.failed; }
-static void give(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out, const Text *t) {
+static void give(int32_t *status, Vok_Context *ctx, Vok_OwnedSlice *out, const Text *t) {
     out->address = 0; out->length = 0;
-    if (text_failed) { *status = GIZLANG_FAULT_MEMORY; return; }
-    void *data = gizlang_buffer_allocate(ctx, (int64_t)t->used);
-    if (!data && t->used) { *status = GIZLANG_FAULT_MEMORY; return; }
+    if (text_failed) { *status = VOK_FAULT_MEMORY; return; }
+    void *data = vok_buffer_allocate(ctx, (int64_t)t->used);
+    if (!data && t->used) { *status = VOK_FAULT_MEMORY; return; }
     if (t->used) memcpy(data, t->data, t->used);
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)t->used};
+    *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)t->used};
 }
-void gizlang_machine_cpu(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
+void vok_machine_cpu(int32_t *status, Vok_Context *ctx, Vok_OwnedSlice *out) {
     pthread_once(&read_once, read_facts); give(status, ctx, out, &cpu);
 }
-void gizlang_machine_topology(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
+void vok_machine_topology(int32_t *status, Vok_Context *ctx, Vok_OwnedSlice *out) {
     pthread_once(&read_once, read_facts); give(status, ctx, out, &topology);
 }
 /* The CPUs this process may run on: its affinity on Linux, the online CPUs on macOS, the active CPUs of every group on
  * Windows. At least 1. */
-int64_t gizlang_machine_cpus(void) {
+int64_t vok_machine_cpus(void) {
     int64_t n = 0;
 #if defined(__linux__)
     cpu_set_t set; CPU_ZERO(&set);
@@ -103,22 +103,22 @@ int64_t gizlang_machine_cpus(void) {
 #if defined(__x86_64__)
 /* AMX tiles: CPUID.7.0 EDX bit 24 at level 4, and the OS saving tile state (XCR0 bits 17-18). The one AMX check. */
 static int amx_tiles(void) {
-    if (gizlang_cpu_level() < 4 || !gizlang_cpu_has(GIZLANG_CPU_AMXTILE)) return 0;
+    if (vok_cpu_level() < 4 || !vok_cpu_has(VOK_CPU_AMXTILE)) return 0;
     unsigned lo, hi; __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     return (lo & (3u << 17)) == (3u << 17);
 }
 #endif
-int64_t gizlang_machine_integer_features(void) {
+int64_t vok_machine_integer_features(void) {
 #if defined(__x86_64__)
-    const int level = gizlang_cpu_level();
+    const int level = vok_cpu_level();
     int64_t found = 0;
-    if (level >= 3 && gizlang_cpu_has(GIZLANG_CPU_AVX2)) {
+    if (level >= 3 && vok_cpu_has(VOK_CPU_AVX2)) {
         found |= 1;
-        if (gizlang_cpu_has(GIZLANG_CPU_AVXVNNI)) found |= 2;
+        if (vok_cpu_has(VOK_CPU_AVXVNNI)) found |= 2;
     }
     if (level >= 4) {
-        if (gizlang_cpu_has(GIZLANG_CPU_AVX512VNNI)) found |= 4;
-        if (amx_tiles() && gizlang_cpu_has(GIZLANG_CPU_AMXINT8)) found |= 8;
+        if (vok_cpu_has(VOK_CPU_AVX512VNNI)) found |= 4;
+        if (amx_tiles() && vok_cpu_has(VOK_CPU_AMXINT8)) found |= 8;
     }
     return found;
 #elif defined(__aarch64__) && defined(__linux__)
@@ -133,8 +133,8 @@ static void cpu_text(Text *t0) {
     Text t = {0};
 #if defined(__x86_64__)
     word(&t, "x86-64");
-    const int32_t level = gizlang_cpu_level();
-#define X86(feature, name, at) if (level >= (at) && gizlang_cpu_has(GIZLANG_CPU_##feature)) word(&t, name)
+    const int32_t level = vok_cpu_level();
+#define X86(feature, name, at) if (level >= (at) && vok_cpu_has(VOK_CPU_##feature)) word(&t, name)
     X86(SSE42, "sse4.2", 2); X86(POPCNT, "popcnt", 2); X86(AES, "aes", 2); X86(PCLMUL, "pclmul", 2); X86(GFNI, "gfni", 2);
     X86(AVX, "avx", 3); X86(AVX2, "avx2", 3); X86(FMA, "fma", 3); X86(F16C, "f16c", 3); X86(BMI2, "bmi2", 3);
     X86(VPCLMULQDQ, "vpclmulqdq", 3);
@@ -147,18 +147,18 @@ static void cpu_text(Text *t0) {
 #undef X86
     if (amx_tiles()) {
         word(&t, "amx-tile");
-        if (gizlang_cpu_has(GIZLANG_CPU_AMXBF16)) word(&t, "amx-bf16");
-        if (gizlang_machine_integer_features() & 8) word(&t, "amx-int8");
+        if (vok_cpu_has(VOK_CPU_AMXBF16)) word(&t, "amx-bf16");
+        if (vok_machine_integer_features() & 8) word(&t, "amx-int8");
     }
 #elif defined(__aarch64__)
     word(&t, "aarch64"); word(&t, "neon");
 #if defined(__linux__)
     unsigned long caps = getauxval(AT_HWCAP), caps2 = getauxval(AT_HWCAP2);
     if (caps & (1UL << 22)) word(&t, "sve");
-    if (gizlang_machine_integer_features() & 16) word(&t, "dotprod");
+    if (vok_machine_integer_features() & 16) word(&t, "dotprod");
     if (caps & (1UL << 9)) word(&t, "fullfp16");
     if (caps & (1UL << 7)) word(&t, "crc");
-    if (gizlang_machine_crypto(NULL, NULL)) word(&t, "aes");
+    if (vok_machine_crypto(NULL, NULL)) word(&t, "aes");
     if (caps2 & (1UL << 1)) word(&t, "sve2");
     if (caps2 & (1UL << 14)) word(&t, "bf16");
     if (caps2 & (1UL << 23)) word(&t, "sme");
@@ -172,10 +172,10 @@ static void cpu_text(Text *t0) {
 }
 
 /* The x86-64 level code runs at (runtime/levels.c): 4, 3 or 2; 0 on another architecture. */
-int64_t gizlang_machine_level(int32_t *status, Gizlang_Context *ctx) {
+int64_t vok_machine_level(int32_t *status, Vok_Context *ctx) {
     (void)status; (void)ctx;
 #if defined(__x86_64__)
-    return gizlang_cpu_level();
+    return vok_cpu_level();
 #else
     return 0;
 #endif
@@ -315,11 +315,11 @@ static void topology_text(Text *t0) {
 }
 
 /* Whether the CPU has the AES round and the 64-bit carry-less product (the builtins aes_round and clmul,
- * tools/cli/machine.giz): AES-NI and PCLMULQDQ, or ARMv8 AES with PMULL. */
-int64_t gizlang_machine_crypto(int32_t *status, Gizlang_Context *ctx) {
+ * tools/cli/machine.vok): AES-NI and PCLMULQDQ, or ARMv8 AES with PMULL. */
+int64_t vok_machine_crypto(int32_t *status, Vok_Context *ctx) {
     (void)status; (void)ctx;
 #if defined(__x86_64__)
-    return gizlang_cpu_has(GIZLANG_CPU_AES) && gizlang_cpu_has(GIZLANG_CPU_PCLMUL);
+    return vok_cpu_has(VOK_CPU_AES) && vok_cpu_has(VOK_CPU_PCLMUL);
 #elif defined(__aarch64__) && defined(__linux__)
     return (getauxval(AT_HWCAP) & 24) == 24; /* HWCAP_AES (1 << 3) and HWCAP_PMULL (1 << 4) */
 #elif defined(__aarch64__) && defined(__APPLE__)

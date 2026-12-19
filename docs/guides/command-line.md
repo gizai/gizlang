@@ -1,9 +1,9 @@
 ---
-description: "The daily work with the giz command: make a project, run it, check it, test it and build it."
+description: "The daily work with the vok command: make a project, run it, check it, test it and build it."
 ---
-# Use the Gizlang command line
+# Use the Vok command line
 
-This guide shows the daily work with the `giz` command: make a project, run it, check it,
+This guide shows the daily work with the `vok` command: make a project, run it, check it,
 test it, format it, build an executable, update it live, and use packages. It also shows the
 machine-readable output for AI agents. Editors and debuggers have their own guide:
 [Editors](editors.md) and [Debugging](debugging.md).
@@ -14,59 +14,59 @@ machine-readable output for AI agents. Editors and debuggers have their own guid
 
 ## Before you start
 
-Run `giz help`. It prints what Gizlang is, every command by group, examples and the docs address, and exits with
-status 0. `giz` with no arguments does the same. The repository's own commands are listed only in a source checkout.
+Run `vok help`. It prints what Vok is, every command by group, examples and the docs address, and exits with
+status 0. `vok` with no arguments does the same. The repository's own commands are listed only in a source checkout.
 
 ```sh
-giz help
-giz help check
+vok help
+vok help check
 ```
 
 ```text
-Gizlang 0.1.0: natively compiled TypeScript, with the whole stack built in.
+Vok 0.1.0: natively compiled TypeScript, with the whole stack built in.
 
-Usage: giz COMMAND [ARGUMENT...]
+Usage: vok COMMAND [ARGUMENT...]
 
 Commands:
   init [DIR]       Create a project (--template todo or visits for an app)
-  run FILE         Build and run a program (.giz, .ts, .js or .py)
+  run FILE         Build and run a program (.vok, .ts, .js or .py)
   …
 ```
 
-- `giz help COMMAND` and `giz COMMAND --help` print the flags, examples and exit codes of one command.
+- `vok help COMMAND` and `vok COMMAND --help` print the flags, examples and exit codes of one command.
 - An unknown command prints `unknown command NAME` on stderr, with the command it is a typo of, and exits with status 2.
-  A program that does not exist (`giz run mian.giz`) is named as you typed it, with the file of its folder it is a typo
+  A program that does not exist (`vok run mian.vok`) is named as you typed it, with the file of its folder it is a typo
   of, and exits with status 1.
-- `giz --version` (or `giz version`) prints the identity of the toolchain. `giz capabilities` gives it as JSON ([agents](#identify-the-toolchain)).
-- `giz doctor` checks this machine: the system and its glibc, the toolchain, `giz` on PATH, free disk space, each GPU
+- `vok --version` (or `vok version`) prints the identity of the toolchain. `vok capabilities` gives it as JSON ([agents](#identify-the-toolchain)).
+- `vok doctor` checks this machine: the system and its glibc, the toolchain, `vok` on PATH, free disk space, each GPU
   with its memory and driver, the models downloaded and the release host. Each line says `ok`, `warn` or `fail`, and
   under a problem the one step that fixes it. It exits with status 1 when a check fails. Paste its output into a bug
   report.
-- `source <(giz completion bash)` loads the bash completion.
-- `giz doc NAME` prints the docs of a module, a declaration or a command, for example `giz doc Json.get`.
+- `source <(vok completion bash)` loads the bash completion.
+- `vok doc NAME` prints the docs of a module, a declaration or a command, for example `vok doc Json.get`.
 
 ## Make a project
 
-`giz init NAME` copies [examples/start](https://github.com/gizai/gizlang/tree/main/examples/start) (`main.giz` and
-`main.test.giz`) and writes a `giz.json` manifest naming the package, entry file, and toolchain version.
-`--template todo` copies the Native Gizlang live todo app (`examples/apps/todo-giz`, with `main.giz`, `model.giz`, `seed.giz`, and `giz.json`). `--template todo-ts` copies the TypeScript todo app (`examples/apps/todo`), and `--template visits` copies an API over SQL (`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
+`vok init NAME` copies [examples/start](https://github.com/vok-sh/vok/tree/main/examples/start) (`main.vok` and
+`main.test.vok`) and writes a `vok.json` manifest naming the package, entry file, and toolchain version.
+`--template todo` copies the Native Vok live todo app (`examples/apps/todo-vok`, with `main.vok`, `model.vok`, `seed.vok`, and `vok.json`). `--template todo-ts` copies the TypeScript todo app (`examples/apps/todo`), and `--template visits` copies an API over SQL (`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
 ```sh
-giz init hello
+vok init hello
 ```
 
 ### A program of one or more files
 
-A program is a `.giz` file with a `main` function. Relative imports bring in more files. No
+A program is a `.vok` file with a `main` function. Relative imports bring in more files. No
 manifest is necessary.
 
 Make a folder `hello` with these three files.
 
-`main.giz`:
+`main.vok`:
 
-```typescript gizlang title="main.giz"
-import {greeting} from "./greet.giz";
+```typescript vok title="main.vok"
+import {greeting} from "./greet.vok";
 
 function main(): void {
     const args = sys.arguments();
@@ -76,19 +76,19 @@ function main(): void {
 }
 ```
 
-`greet.giz`:
+`greet.vok`:
 
-```typescript gizlang title="greet.giz"
+```typescript vok title="greet.vok"
 export function greeting(name: string): string {
     return "Hello, " + name + ".";
 }
 ```
 
-`greet.test.giz` (the tests of `greet.giz`):
+`greet.test.vok` (the tests of `greet.vok`):
 
-```typescript gizlang title="greet.test.giz"
-import {expect, test} from "gizlang/test";
-import {greeting} from "./greet.giz";
+```typescript vok title="greet.test.vok"
+import {expect, test} from "vok/test";
+import {greeting} from "./greet.vok";
 
 test("greeting", () => {
     expect(greeting("Ada")).toBe("Hello, Ada.");
@@ -99,7 +99,7 @@ Run the program:
 
 ```sh
 cd hello
-giz main.giz Ada
+vok main.vok Ada
 ```
 
 ```text
@@ -111,7 +111,7 @@ took 0.66 s and the second run took 0.08 s.
 
 ### A package project
 
-Use `giz.json` for scoped dependencies, lockfiles (`giz.lock`), modular components (`giz component`),
+Use `vok.json` for scoped dependencies, lockfiles (`vok.lock`), modular components (`vok component`),
 and registry publication. The [Packages and components guide](packages.md) owns the manifest, components,
 registries, supply-chain security, and npm packages.
 
@@ -119,14 +119,14 @@ registries, supply-chain security, and npm packages.
 
 | Task | Command |
 | --- | --- |
-| Run a file | `giz main.giz ARG...` |
-| Run a file (the same, explicit) | `giz run main.giz ARG...` |
-| Run a package | `giz package.json ARG...` |
-| Record the inputs of a run | `giz run --record run.log main.giz ARG...` |
-| Run again from the record | `giz run --replay run.log main.giz` |
+| Run a file | `vok main.vok ARG...` |
+| Run a file (the same, explicit) | `vok run main.vok ARG...` |
+| Run a package | `vok package.json ARG...` |
+| Record the inputs of a run | `vok run --record run.log main.vok ARG...` |
+| Run again from the record | `vok run --replay run.log main.vok` |
 
 ```sh
-giz run main.giz Bob
+vok run main.vok Bob
 ```
 
 ```text
@@ -136,7 +136,7 @@ Hello, Bob.
 A package runs from its manifest:
 
 ```sh
-giz geo/package.json
+vok geo/package.json
 ```
 
 ```text
@@ -148,17 +148,17 @@ the process; nothing prints it.
 
 ### Scripts
 
-Use `giz run FILE` for Gizlang, JavaScript, TypeScript and Python. Use `giz run --node server.ts` for Node.js globals
-and built-in modules. For scripts, `--no-jit` selects the interpreter and `--dump` prints bytecode. Use `giz run --python -c CODE`
+Use `vok run FILE` for Vok, JavaScript, TypeScript and Python. Use `vok run --node server.ts` for Node.js globals
+and built-in modules. For scripts, `--no-jit` selects the interpreter and `--dump` prints bytecode. Use `vok run --python -c CODE`
 for inline Python.
 
-A `.giz` file can start with `#!/usr/bin/env giz`. Make it executable, and run it directly.
-`giz` must be on `PATH`.
+A `.vok` file can start with `#!/usr/bin/env vok`. Make it executable, and run it directly.
+`vok` must be on `PATH`.
 
 ```sh
-printf '#!/usr/bin/env giz\nfunction main(): void {\n    console.log("Hello from a script.");\n}\n' > script.giz
-chmod +x script.giz
-./script.giz
+printf '#!/usr/bin/env vok\nfunction main(): void {\n    console.log("Hello from a script.");\n}\n' > script.vok
+chmod +x script.vok
+./script.vok
 ```
 
 ```text
@@ -171,8 +171,8 @@ Hello from a script.
 runs the program again with those inputs.
 
 ```sh
-giz run --record run.log main.giz Zed
-giz run --replay run.log main.giz
+vok run --record run.log main.vok Zed
+vok run --replay run.log main.vok
 ```
 
 ```text
@@ -182,14 +182,14 @@ Hello, Zed.
 
 ## Check a program
 
-`giz check FILE...` checks the types and effects of each FILE. A FILE is a `.giz` file, a
-`.gizgraph` file or a `package.json`. With no FILE it checks each `.giz` file that git shows changed or new in the
+`vok check FILE...` checks the types and effects of each FILE. A FILE is a `.vok` file, a
+`.vokgraph` file or a `package.json`. With no FILE it checks each `.vok` file that git shows changed or new in the
 working tree: an edit of a module that the checked program does not import is checked too. `--json` takes one FILE. Then the command runs the tests of FILE and of each
-`X.test.giz` file beside its sources. It runs only the tests whose meaning changed since they
+`X.test.vok` file beside its sources. It runs only the tests whose meaning changed since they
 passed.
 
 ```sh
-giz check main.giz
+vok check main.vok
 ```
 
 ```text
@@ -199,11 +199,11 @@ giz check main.giz
 An error shows its file, line, column, code and source line. The exit status is 1.
 
 ```sh
-giz check bad.giz
+vok check bad.vok
 ```
 
 ```text
-bad.giz:2:11: error E_TYPE in main: type mismatch: expected i64, got string
+bad.vok:2:11: error E_TYPE in main: type mismatch: expected i64, got string
         const n: i64 = "text";
               ^
 ```
@@ -214,40 +214,40 @@ bad.giz:2:11: error E_TYPE in main: type mismatch: expected i64, got string
 | 1 | An error or a failed test. |
 | 2 | A usage error (for example, no FILE). |
 
-For JSON diagnostics without tests, use `giz check --json FILE`
+For JSON diagnostics without tests, use `vok check --json FILE`
 ([agents](#source-diagnostics-as-json)). To check many files and run no tests, use
-`giz check --types FILE...`. To fail CI on any compiler warning in your project (including unhandled
+`vok check --types FILE...`. To fail CI on any compiler warning in your project (including unhandled
 `throws` calls reported as `W_UNHANDLED_THROW`), pass `--deny-warnings` (combinable with `--types` or `--json`):
 
 ```sh
-giz check --deny-warnings main.giz
+vok check --deny-warnings main.vok
 ```
 
-`giz check --costs FILE` lists the lines of FILE's program with the most calls that its text does not show: copies of
+`vok check --costs FILE` lists the lines of FILE's program with the most calls that its text does not show: copies of
 a value that is shared (`copy`), drops (`drop`), reads and writes of module state such as a module `let` (`state`), and
 allocations (`alloc`). The counts are call sites in the unoptimized program, so a line in a loop costs that much each
 turn. Use it before a profile to see where a value is copied or a module name is looked up:
 
 ```sh
-giz check --costs main.giz
-main.giz:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
+vok check --costs main.vok
+main.vok:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
 ```
 
-`giz check --faults FILE...` lists each call of FILE that throws where neither its function nor a `try` block takes
+`vok check --faults FILE...` lists each call of FILE that throws where neither its function nor a `try` block takes
 the failure, and each `f()!`: a failure there is a fault (R004). Compare the list before and after an edit of error
 handling: a call that the edit moved out of a `try` block is a new line.
 
 ```sh
-giz check --faults main.giz
-main.giz:9: step(n)
+vok check --faults main.vok
+main.vok:9: step(n)
 ```
 
 ## Test a program
 
-A test is `test("name", () => { ... })` of `gizlang/test`. It passes when it returns without a fault. A vitest or Bun
-test file runs as it is: its imports of `vitest` and `bun:test` are `gizlang/test`, which has `expect` and its matchers:
+A test is `test("name", () => { ... })` of `vok/test`. It passes when it returns without a fault. A vitest or Bun
+test file runs as it is: its imports of `vitest` and `bun:test` are `vok/test`, which has `expect` and its matchers:
 
-```typescript gizlang title="math.test.giz"
+```typescript vok title="math.test.vok"
 import {describe, expect, it, test} from "vitest";
 
 function add(a: number, b: number): number { return a + b; }
@@ -266,7 +266,7 @@ describe("lists", () => {
 ```
 
 - `test("name", () => { ... })` and `it` declare a test at the top of a file or in a `describe` (or `suite`) group.
-  The name `giz test` shows is the groups' names and the test's, joined by ` > `, as vitest shows it.
+  The name `vok test` shows is the groups' names and the test's, joined by ` > `, as vitest shows it.
 - A test that reads files, opens sockets or reads the clock takes the System of its World, as `main` does:
   `test("saves", () => { ... })`. A test with no parameter gets no authority but the console.
 - A group holds tests, groups, hooks and statements its tests share (`let db = open();`). The hooks `beforeAll`,
@@ -289,22 +289,22 @@ describe("lists", () => {
   `toMatch`, `toBeTruthy`, `toBeFalsy`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`,
   `toBeLessThanOrEqual`, `toBeCloseTo`, `toBeNaN`, `toBeUndefined`, `toBeNull`, `toBeDefined`, `toBeOneOf`,
   `toSatisfy`, `toThrow` and `toThrowError`, each also after `.not`. `fail(message)` fails the test. A failure says
-  why, as vitest does (`expected 3 to be 4`), with a diff of the two values (`gizlang/inspect` writes them).
+  why, as vitest does (`expected 3 to be 4`), with a diff of the two values (`vok/inspect` writes them).
 
 Run the tests of one file:
 
 ```sh
-giz test math.test.giz
+vok test math.test.vok
 ```
 
 ```text
-✓ math.test.giz  2 passed
+✓ math.test.vok  2 passed
 ```
 
 Run them again. A test that passed at the same meaning does not run again:
 
 ```text
-✓ math.test.giz  2 cached
+✓ math.test.vok  2 cached
 ```
 
 The meaning of a test does not include names, comments or layout. Thus a rename or a comment
@@ -314,22 +314,22 @@ A failed expectation shows why, a diff of the two values, and the line of the te
 test:
 
 ```text
-✗ math.test.giz  1 failed, 1 passed
+✗ math.test.vok  1 failed, 1 passed
   ✗ adds two numbers  R004
-    gizlang: R004 thrown expected 3 to be 4 // Object.is equality
+    vok: R004 thrown expected 3 to be 4 // Object.is equality
 
     - Expected
     + Received
 
     - 4
     + 3
-        at adds two numbers (math.test.giz:6)
+        at adds two numbers (math.test.vok:6)
 ```
 
-- `giz test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `giz test greet.giz` does not run
-  `greet.test.giz`. Use `giz check greet.giz` to run both.
-- `giz test package.json` runs the tests of the package sources.
-- `giz test` with no argument runs every `*.test.giz` file under the current folder, outside
+- `vok test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `vok test greet.vok` does not run
+  `greet.test.vok`. Use `vok check greet.vok` to run both.
+- `vok test package.json` runs the tests of the package sources.
+- `vok test` with no argument runs every `*.test.vok` file under the current folder, outside
   hidden folders and `node_modules`. With more than one file, the totals follow:
 
   ```text
@@ -337,58 +337,58 @@ test:
         Tests  1 failed | 5 passed | 2 cached (8)
   ```
 
-- `giz test --json [FILE...]` writes one JSON line for each file, for an editor or an agent: its counts, an `error`
+- `vok test --json [FILE...]` writes one JSON line for each file, for an editor or an agent: its counts, an `error`
   that kept its tests from running (`""` when none) and each test with its `status` (`passed`, `failed`, `cached`,
   `skipped` or `todo`), its time in `ms`, and for a failure its `message` and its `line` in the test file:
 
   ```json
-  {"file":"m.test.giz","passed":1,"failed":1,"cached":0,"skipped":0,"todo":0,"error":"","tests":[{"name":"adds","status":"passed","ms":0,"message":"","line":0},{"name":"breaks","status":"failed","ms":0,"message":"…expected 4 to be 5…","line":5}]}
+  {"file":"m.test.vok","passed":1,"failed":1,"cached":0,"skipped":0,"todo":0,"error":"","tests":[{"name":"adds","status":"passed","ms":0,"message":"","line":0},{"name":"breaks","status":"failed","ms":0,"message":"…expected 4 to be 5…","line":5}]}
   ```
 
-- `giz test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
+- `vok test --watch [FILE...]` runs the tests again after each change of a file in the folders of their sources. A
   test whose meaning did not change stays cached, so a run after an edit runs only the tests that the edit reaches.
 - A test that passed is not run again (`cached`) while its meaning and each input its run observed are unchanged:
-  the files it read, listed or inspected, the variables it read and the Gizlang programs it started. A test that
+  the files it read, listed or inspected, the variables it read and the Vok programs it started. A test that
   started another program, reached past its own process on the network, read a clock or a random number, or
   loaded a foreign library always runs. A cached test that is not
   pure runs again once a day.
-- `giz test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
+- `vok test -t PATTERN [FILE...]` (`--testNamePattern`) runs only the tests whose name the regular expression
   matches, as vitest does: a name is its `describe` labels and its own label, joined by spaces. The others count as
   skipped.
 - `expect(value).toMatchSnapshot(hint?)` keeps the value in `__snapshots__/FILE.snap` beside the test file, in
   vitest's format. A run compares the value with the kept one and fails on a difference. A new snapshot is written,
-  except in CI (when `CI` is set). `giz test -u` (`--update`) replaces the snapshots that differ and drops the ones that no
+  except in CI (when `CI` is set). `vok test -u` (`--update`) replaces the snapshots that differ and drops the ones that no
   test takes. A file whose tests take snapshots always runs them: none of its tests is cached.
 - In a terminal, the marks are in color and each file shows its time.
-- At the top of a Gizlang checkout, `giz test` with no argument runs the toolchain's own cases and suites; there
-  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/gizai/gizlang/blob/main/tests/README.md)).
+- At the top of a Vok checkout, `vok test` with no argument runs the toolchain's own cases and suites; there
+  and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/vok-sh/vok/blob/main/tests/README.md)).
 
 ## Format source files
 
-`giz fmt FILE...` sets the indentation by bracket depth (4 spaces for each level) and the
+`vok fmt FILE...` sets the indentation by bracket depth (4 spaces for each level) and the
 spaces between tokens. It writes a file only when the tokens stay the same. Thus it cannot
 change the meaning of a file. Before the layout, it rewrites old spellings, such as
 `join(v, s)` and `"n=" + string(n)`, to the modern `v.join(s)` and `` `n=${n}` ``, where the
 checker proves them the same, and removes unused imports.
 
 ```sh
-giz fmt --check messy.giz main.giz greet.giz
+vok fmt --check messy.vok main.vok greet.vok
 ```
 
 ```text
-messy.giz
+messy.vok
 ```
 
 `--check` lists the files that are not formatted, and exits with status 1. Without `--check`,
 the command formats the files and lists the changed files.
 
 ```sh
-giz fmt messy.giz
+vok fmt messy.vok
 ```
 
 Before:
 
-```typescript gizlang
+```typescript vok
 function twice(x:i64):i64{
 return x*2;
 }
@@ -396,7 +396,7 @@ return x*2;
 
 After:
 
-```typescript gizlang
+```typescript vok
 function twice(x: i64): i64 {
     return x * 2;
 }
@@ -404,7 +404,7 @@ function twice(x: i64): i64 {
 
 ## Build an executable
 
-`giz build FILE -o OUT` writes `OUT.licenses` beside the executable. Keep
+`vok build FILE -o OUT` writes `OUT.licenses` beside the executable. Keep
 this file when you distribute the program. Each notice gives the component,
 its source or system package version, its SPDX identifier and its full license
 text. The link inputs select the components. A library outside those inputs is
@@ -416,7 +416,7 @@ The Wasm runtime has no third-party link inputs, so its notice file is empty.
 To print the native notices without building an executable, run:
 
 ```sh
-giz licenses main.giz
+vok licenses main.vok
 ```
 
 The text matches the native build's notice file on the same toolchain and
@@ -424,11 +424,11 @@ system. The command emits link declarations and asks the driver for its link
 command. It does not run the linker. A missing component mapping, version or
 license text is an error. The toolchain holds the component mappings and their license texts.
 
-`giz build [FILE]` compiles FILE (a `.giz` file or a `package.json`; by default the entry of `giz.json`) to a native executable
+`vok build [FILE]` compiles FILE (a `.vok` file or a `package.json`; by default the entry of `vok.json`) to a native executable
 for this CPU, in the current folder. It prints the path of the executable.
 
 ```sh
-giz build main.giz -o hello
+vok build main.vok -o hello
 ./hello Eve
 ```
 
@@ -437,10 +437,10 @@ hello
 Hello, Eve.
 ```
 
-On an installed toolchain, a program that imports a library (`@giz/model`, `@giz/app`, …) links the domain libraries
+On an installed toolchain, a program that imports a library (`@vok/model`, `@vok/app`, …) links the domain libraries
 of its components. On Linux and macOS these are shared libraries, so the output is a folder of files that stay
 together: the executable (`hello`), its code (`hello.so`), the file that names that code (`hello.program`) and the
-`libgiz_*` libraries it loads. Copy them together; they need no installed toolchain. On Windows the program links
+`libvok_*` libraries it loads. Copy them together; they need no installed toolchain. On Windows the program links
 the archives of those libraries into one executable.
 
 | Option | Result |
@@ -454,9 +454,9 @@ the archives of those libraries into one executable.
 | `--wasm` | A wasm64 module. |
 | `--wasm --needs` | Nothing is built. Each runtime function that the program calls and a Wasm module does not have is printed, with the function that calls it. The exit status is 1 when there is one. |
 
-`giz run FILE` (and running a `.giz` file directly) reuses one fast (-O0) program. It prepares only the SDK modules and library objects its dependency closure needs. `run --release` builds and runs the optimized program explicitly; `run --fast` also selects -O0.
+`vok run FILE` (and running a `.vok` file directly) reuses one fast (-O0) program. It prepares only the SDK modules and library objects its dependency closure needs. `run --release` builds and runs the optimized program explicitly; `run --fast` also selects -O0.
 
-- The build directory is `$GIZLANG_CACHE/build` for an installed toolchain
+- The build directory is `$VOK_CACHE/build` for an installed toolchain
   ([environment variables](#environment-variables)).
 - No build is for the CPU of the machine that builds it, so you can copy an executable to
   another machine of the same architecture. On x86-64, each function that uses SIMD types wider than 64 bits
@@ -470,8 +470,8 @@ A wasm64 module gets only the console. A program that uses `System` (for example
 `sys.arguments()`) does not link as a module.
 
 ```sh
-giz build --wasm plain.giz -o plain.wasm
-giz wasm plain.giz
+vok build --wasm plain.vok -o plain.wasm
+vok wasm plain.vok
 ```
 
 ```text
@@ -479,31 +479,31 @@ plain.wasm
 Hello from wasm.
 ```
 
-- `giz wasm FILE` runs the module in Node (`runtime/wasm.mjs`). An installed release does
+- `vok wasm FILE` runs the module in Node (`runtime/wasm.mjs`). An installed release does
   not have this host. It refuses the command and tells you to use `build --wasm`.
-- `giz build --wasm --needs FILE` answers in seconds whether FILE links as a module: it compiles no unit.
+- `vok build --wasm --needs FILE` answers in seconds whether FILE links as a module: it compiles no unit.
 
 ## Live updates
 
-`giz live FILE` runs `main`. When a `.giz` file or `package.json` in the folder of FILE
+`vok live FILE` runs `main`. When a `.vok` file or `package.json` in the folder of FILE
 changes, the command builds a new generation. It publishes that code when the code checks. With
-`--tests`, it also runs the tests first, also the `X.test.giz` files, and publishes the code only
+`--tests`, it also runs the tests first, also the `X.test.vok` files, and publishes the code only
 when they pass. The generation itself holds those tests: the command links no separate test
 program, and it runs them in a new process that loads the generation
-(`gizlang-live --run-tests`). A deployed host (`live --accept`, `deploy --live`)
+(`vok-live --run-tests`). A deployed host (`live --accept`, `deploy --live`)
 always tests a change.
 
 The live host keeps one builder worker resident. A warm edit reuses its package closure and resident compiler; a worker failure retries the generation with a fresh CLI and keeps the previous generation serving. Publication is atomic at the complete-generation boundary, so a signature, type, global, initialization or route change cannot mix layouts from different generations.
 
-`giz live` (Linux: `--engine jit` by default) loads each generation's checked IR in memory with LLVM instead of linking a
+`vok live` (Linux: `--engine jit` by default) loads each generation's checked IR in memory with LLVM instead of linking a
 shared object, and optimizes it in the background as the native engine does. It uses the LLVM shared library of the
-toolchain's clang, or `GIZLANG_JIT_LIBRARY`. Types, values and generations are the same on both engines; `--engine native`
+toolchain's clang, or `VOK_JIT_LIBRARY`. Types, values and generations are the same on both engines; `--engine native`
 selects the linked shared object engine, which a deployed host (`--accept`) uses.
 
-`tick.giz`:
+`tick.vok`:
 
-```typescript gizlang
-import * as Task from "gizlang/task";
+```typescript vok
+import * as Task from "vok/task";
 
 function message(): string {
     return "version 1";
@@ -519,20 +519,20 @@ function main(): void {
 ```
 
 ```sh
-giz live tick.giz
+vok live tick.vok
 ```
 
 Change `"version 1"` to `"version 2"` in the file while the program runs. The output (status
 lines go to standard error):
 
 ```text
-gizlang: generation built: prepare 136 ms, emit 30 ms, tests 5 ms, link 1910 ms
-gizlang-live: generation 1 published (10 functions, loaded in 0 ms)
+vok: generation built: prepare 136 ms, emit 30 ms, tests 5 ms, link 1910 ms
+vok-live: generation 1 published (10 functions, loaded in 0 ms)
 version 1
 version 1
 …
-gizlang: generation built: prepare 9 ms, emit 16 ms, tests 7 ms, link 82 ms
-gizlang-live: generation 2 published (10 functions, loaded in 0 ms)
+vok: generation built: prepare 9 ms, emit 16 ms, tests 7 ms, link 82 ms
+vok-live: generation 2 published (10 functions, loaded in 0 ms)
 version 2
 version 2
 …
@@ -545,10 +545,10 @@ version 2
   with the old code:
 
   ```text
-  tick.giz:4:5: error E_TYPE in message: type mismatch: expected string, got i64
+  tick.vok:4:5: error E_TYPE in message: type mismatch: expected string, got i64
           return 7;
           ^^^^^^
-  gizlang-live: generation rejected; generation 1 keeps running
+  vok-live: generation rejected; generation 1 keeps running
   ```
 
 ### Deploy to a live host
@@ -557,22 +557,22 @@ A deployed program runs under a live host too. Send it only the files that you c
 process, its named state and its open connections stay.
 
 1. On the server, run the program as a deployed host. KEYS is a file of the hex Ed25519 public
-   keys that the host trusts, one on each line (`giz public-key SEED` prints one):
+   keys that the host trusts, one on each line (`vok public-key SEED` prints one):
 
    ```sh
-   giz live --accept 0.0.0.0:7070 --trusted /etc/app/keys \
-     --tls-chain /etc/app/chain.pem --tls-key /etc/app/key.pem app/main.giz
+   vok live --accept 0.0.0.0:7070 --trusted /etc/app/keys \
+     --tls-chain /etc/app/chain.pem --tls-key /etc/app/key.pem app/main.vok
    ```
 
    With `--tls-chain` and `--tls-key` (a PEM certificate chain and its key) the files travel over
    TLS. Without them they travel as plain HTTP, readable on the way: use that only on loopback or
    inside a tunnel.
 
-2. In the folder of the program on your machine, send the changed files. `GIZLANG_SIGNING_KEY`
+2. In the folder of the program on your machine, send the changed files. `VOK_SIGNING_KEY`
    is the file of your 32-byte seed:
 
    ```sh
-   giz deploy --live https://server:7070 --json main.giz
+   vok deploy --live https://server:7070 --json main.vok
    ```
 
    ```text
@@ -595,20 +595,20 @@ encrypted. Put a TLS proxy in front of the host when the network is not trusted.
 
 ## The REPL
 
-`giz repl` reads, checks, runs and prints. Declarations stay in the session. Statements
+`vok repl` reads, checks, runs and prints. Declarations stay in the session. Statements
 run after the earlier statements. The REPL prints the value of an expression.
 
 ```sh
-printf 'function square(x: i64): i64 { return x * x; }\nconst n = square(7);\nn + 1\n:quit\n' | giz repl
+printf 'function square(x: i64): i64 { return x * x; }\nconst n = square(7);\nn + 1\n:quit\n' | vok repl
 ```
 
 ```text
-Gizlang REPL. :show, :reset, :quit
-giz> giz> giz> 50
-giz>
+Vok REPL. :show, :reset, :quit
+vok> vok> vok> 50
+vok>
 ```
 
-In a terminal, type the same lines after the `giz>` prompt.
+In a terminal, type the same lines after the `vok>` prompt.
 
 | Command | Effect |
 | --- | --- |
@@ -621,13 +621,13 @@ An entry continues on the next line while a bracket or a string is open.
 ## Environment variables
 
 A setting has one name, its environment variable. A flag is for what one command line does; a setting is for what a
-machine or a shell session is. `giz env` prints every setting with its value, `giz env NAME` one in full, and
-`giz help COMMAND` those that change COMMAND. [Settings](../reference/settings.md) is the same table.
+machine or a shell session is. `vok env` prints every setting with its value, `vok env NAME` one in full, and
+`vok help COMMAND` those that change COMMAND. [Settings](../reference/settings.md) is the same table.
 
 To set the cache for one command:
 
 ```sh
-GIZLANG_CACHE="$HOME/tmp/gizlang-cache" giz main.giz Cy
+VOK_CACHE="$HOME/tmp/vok-cache" vok main.vok Cy
 ```
 
 ```text
@@ -637,14 +637,14 @@ Hello, Cy.
 The cache folder then contains `clang`, `linked`, `locks`, `runs` and `units`. You can remove
 the cache folder. The next command builds again.
 
-The same hourly pass removes the temporary folders of Gizlang programs (`$TMPDIR/gizlang-XXXXXX`, else
-`/tmp/gizlang-XXXXXX`) that are older than a day and that no process has open or works in. These folders are what a
+The same hourly pass removes the temporary folders of Vok programs (`$TMPDIR/vok-XXXXXX`, else
+`/tmp/vok-XXXXXX`) that are older than a day and that no process has open or works in. These folders are what a
 program that was killed left behind.
 
-`giz public-key SEED` prints the public key of a signing seed, for `GIZLANG_TRUSTED_KEYS`:
+`vok public-key SEED` prints the public key of a signing seed, for `VOK_TRUSTED_KEYS`:
 
 ```sh
-giz public-key seed.key
+vok public-key seed.key
 ```
 
 ```text
@@ -653,30 +653,30 @@ giz public-key seed.key
 
 ## Machine-readable output for agents
 
-Humans, editors and agents use the same `giz` command. Read the exit status together with
+Humans, editors and agents use the same `vok` command. Read the exit status together with
 the output.
 
 | Task | Command | Output |
 | --- | --- | --- |
-| Identify the toolchain and its operations | `giz capabilities` | JSON (`gizlang.capabilities.v1`) |
-| Get source diagnostics, without tests or execution | `giz check --json FILE` | JSON, or nothing |
-| Run tests and read each result | `giz test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
-| Stop at lines and faults and read the frames and variables | `giz debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE`; `giz debug --attach PID` for a running program ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
-| Read declarations, effects and the source hash | `giz outline --json FILE` | JSON |
-| Change declarations in one checked transaction | `giz edit FILE` (request on standard input) | Report, or JSON (`gizlang.edit`) |
-| Read the declarations about some words | `giz context FILE WORD...` | Source text |
-| Read the canonical source, with sugar written out | `giz project FILE` | Source text |
-| Make JSON functions for record types | `giz codec FILE TYPE...` | Source text |
-| Validate pinned packages offline | `giz get --frozen DIR` | One line for each package |
+| Identify the toolchain and its operations | `vok capabilities` | JSON (`vok.capabilities.v1`) |
+| Get source diagnostics, without tests or execution | `vok check --json FILE` | JSON, or nothing |
+| Run tests and read each result | `vok test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
+| Stop at lines and faults and read the frames and variables | `vok debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE`; `vok debug --attach PID` for a running program ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
+| Read declarations, effects and the source hash | `vok outline --json FILE` | JSON |
+| Change declarations in one checked transaction | `vok edit FILE` (request on standard input) | Report, or JSON (`vok.edit`) |
+| Read the declarations about some words | `vok context FILE WORD...` | Source text |
+| Read the canonical source, with sugar written out | `vok project FILE` | Source text |
+| Make JSON functions for record types | `vok codec FILE TYPE...` | Source text |
+| Validate pinned packages offline | `vok get --frozen DIR` | One line for each package |
 
 ### Identify the toolchain
 
 ```sh
-giz capabilities
+vok capabilities
 ```
 
 ```text
-{"schema":"gizlang.capabilities.v1","toolchain":{"id":"c1b4eff5e7c7e66d","runtime":"164448871966e74d","mode":"source","releaseTarget":null,"revision":null,"moduleAbi":null},"operations":[{"command":"FILE.giz","usage":"giz FILE.giz ARG...       run FILE (also as #!/usr/bin/env giz)","available":true,"requiresPrivateSource":false},…],"safety":{…}}
+{"schema":"vok.capabilities.v1","toolchain":{"id":"c1b4eff5e7c7e66d","runtime":"164448871966e74d","mode":"source","releaseTarget":null,"revision":null,"moduleAbi":null},"operations":[{"command":"FILE.vok","usage":"vok FILE.vok ARG...       run FILE (also as #!/usr/bin/env vok)","available":true,"requiresPrivateSource":false},…],"safety":{…}}
 ```
 
 - `operations` lists each command with its `group` (as `help` shows it), `available` and `requiresPrivateSource`.
@@ -686,36 +686,36 @@ giz capabilities
 
 ### Source diagnostics as JSON
 
-`giz check --json FILE` prints nothing and exits with 0 when the source checks. It does
+`vok check --json FILE` prints nothing and exits with 0 when the source checks. It does
 not run tests. An error is one JSON object, and the exit status is 1:
 
 ```sh
-giz check --json bad.giz
+vok check --json bad.vok
 ```
 
 ```text
-{"error":{"code":"E_TYPE","token":8,"error_id":"gizlang.native.E_TYPE.8","stable_id":"main","location":{"buffer":"prepared_input","encoding":"utf8_bytes","start":55,"end":56,"source":{"path":"","start":55,"end":56}},"call_site":null,…,"counterexample":{"available":false,…},"replay":{"available":false,…}}}
+{"error":{"code":"E_TYPE","token":8,"error_id":"vok.native.E_TYPE.8","stable_id":"main","location":{"buffer":"prepared_input","encoding":"utf8_bytes","start":55,"end":56,"source":{"path":"","start":55,"end":56}},"call_site":null,…,"counterexample":{"available":false,…},"replay":{"available":false,…}}}
 ```
 
 - `code` is the error code. `stable_id` names the declaration.
 - The byte offsets in `location` are offsets in the prepared compiler input, not always in
   your file. For line and column, use the text output of
-  `giz check FILE`.
+  `vok check FILE`.
 
 ### Outline
 
 ```sh
-giz outline greet.giz
+vok outline greet.vok
 ```
 
 ```text
-greet.giz:1  export function greeting(name: string): string  effects {fail}
+greet.vok:1  export function greeting(name: string): string  effects {fail}
 ```
 
 A script reads the same as JSON:
 
 ```sh
-giz outline --json greet.giz
+vok outline --json greet.vok
 ```
 
 ```text
@@ -728,25 +728,25 @@ giz outline --json greet.giz
 
 ### Edit declarations
 
-`giz edit FILE` applies a JSON edit request from standard input as one transaction. The edits change declarations
+`vok edit FILE` applies a JSON edit request from standard input as one transaction. The edits change declarations
 by name:
 
 ```sh
-echo '{"base": "1da311351ed16034", "edits": [{"replace": "greeting", "with": "export function greeting(name: string): string { return `Hi, ${name}.`; }"}]}' | giz edit greet.giz
+echo '{"base": "1da311351ed16034", "edits": [{"replace": "greeting", "with": "export function greeting(name: string): string { return `Hi, ${name}.`; }"}]}' | vok edit greet.vok
 ```
 
 - An edit is `{"replace": NAME, "with": TEXT}`, `{"delete": NAME}` or `{"insert": TEXT}`. Instead of these, a request
   can hold only renames (`[{"rename": NAME, "to": NEW}]`) or one move to another module
   (`[{"move": NAME, "from": MODULE, "to": MODULE}]`), which also rewrites the importers.
-- `base` is the `hash` of `giz outline`. When the source changed since then, the edit is refused before anything is
+- `base` is the `hash` of `vok outline`. When the source changed since then, the edit is refused before anything is
   written. The edited program must also pass the full check, or no file changes.
 - The report names what changed, the effects that changed, the functions whose behavior can change and the tests
-  that cover them. `--json` gives it as `gizlang.edit`.
+  that cover them. `--json` gives it as `vok.edit`.
 
 ### Context
 
 ```sh
-giz context greet.giz greeting
+vok context greet.vok greeting
 ```
 
 ```text
@@ -759,7 +759,7 @@ export function greeting(name: string): string {
 
 ### Canonical source and codecs
 
-`giz project FILE` prints the source with sugar written out:
+`vok project FILE` prints the source with sugar written out:
 
 ```text
 function twice(x: i64): i64 {
@@ -767,15 +767,15 @@ return (x * 2);
 }
 ```
 
-`giz codec FILE TYPE...` prints `encodeT`, `decodeT`, `writeT` and `readT` for the record
+`vok codec FILE TYPE...` prints `encodeT`, `decodeT`, `writeT` and `readT` for the record
 types:
 
 ```sh
-giz codec types.giz Item
+vok codec types.vok Item
 ```
 
 ```text
-import {JsonReader, JsonError, reader, writeString, writeInteger, writeNumber} from "gizlang/json";
+import {JsonReader, JsonError, reader, writeString, writeInteger, writeNumber} from "vok/json";
 …
 export function encodeItem(value: Item): string { let out = b""; writeItem(out, value); return string(out); }
 export function decodeItem(text: string): Item throws JsonError {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Node leaf of the TLS stream layer (sdk/sys/tls.giz, gizlang/sys/tls) on node:tls. A stream is a TCP handle of the system
+// The Node leaf of the TLS stream layer (sdk/sys/tls.vok, vok/sys/tls) on node:tls. A stream is a TCP handle of the system
 // leaf: securing it puts a TLSSocket in the handle's place, so the handle keeps its id and its reads and writes go through TLS.
 // Credentials are a handle to a SecureContext that keeps its PEM; an alias is an entry of its map, which the server's SNICallback
 // reads. The codes are those of runtime/tls.c: a negative errno, a certificate check's VERIFY code (its X509 number, OpenSSL's),
@@ -29,7 +29,7 @@ const X509 = {
     UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 20, CERT_CHAIN_TOO_LONG: 22, INVALID_PURPOSE: 26, ERR_TLS_CERT_ALTNAME_INVALID: 62,
     UNABLE_TO_GET_ISSUER_CERT: 2, UNABLE_TO_VERIFY_LEAF_SIGNATURE: 21, CERT_REVOKED: 23,
 };
-// The texts of those numbers, as sdk/net/tls.giz verifyText gives them.
+// The texts of those numbers, as sdk/net/tls.vok verifyText gives them.
 const VERIFY_TEXT = {
     9: "certificate is not yet valid", 10: "certificate has expired", 18: "self-signed certificate",
     19: "self-signed certificate in certificate chain", 20: "unable to get local issuer certificate",
@@ -85,7 +85,7 @@ function handshake(secured, event) {
     });
 }
 
-export async function gizlang_tls_credentials(chain, key, previous) {
+export async function vok_tls_credentials(chain, key, previous) {
     if (chain.length <= 0 || chain.length > MOST_PEM_BYTES || key.length <= 0 || key.length > MOST_PEM_BYTES) { return EINVAL; }
     const pemChain = Buffer.from(chain);
     const pemKey = Buffer.from(key);
@@ -98,10 +98,10 @@ export async function gizlang_tls_credentials(chain, key, previous) {
     }
     return openHandle(CREDENTIALS, { chain: pemChain, key: pemKey, context, staple: Buffer.alloc(0), aliases: new Map() });
 }
-export async function gizlang_tls_chain(credentials) {
+export async function vok_tls_chain(credentials) {
     return new Uint8Array(handleOf(credentials, CREDENTIALS).chain);
 }
-export async function gizlang_tls_alias(credentials, name, other) {
+export async function vok_tls_alias(credentials, name, other) {
     const cred = credentialsAt(credentials);
     if (cred === undefined) { return EINVAL; }
     const length = Buffer.byteLength(name);
@@ -115,7 +115,7 @@ export async function gizlang_tls_alias(credentials, name, other) {
     cred.aliases.set(name, target);
     return 0;
 }
-export async function gizlang_tls_identity(credentials, name) {
+export async function vok_tls_identity(credentials, name) {
     const cred = handleOf(credentials, CREDENTIALS);
     let pem;
     if (name === "") { pem = cred; } else if (Buffer.byteLength(name) < 256) { pem = aliasFor(cred, name); }
@@ -127,7 +127,7 @@ export async function gizlang_tls_identity(credentials, name) {
     return new Uint8Array(Buffer.concat([header, pem.chain, pem.key, pem.staple]));
 }
 
-export async function gizlang_tls_server(stream, credentials, lazy) {
+export async function vok_tls_server(stream, credentials, lazy) {
     const entry = handleOf(stream, TCP);
     const cred = handleOf(credentials, CREDENTIALS);
     const secured = entry.upgrade((raw) => new tls.TLSSocket(raw, {
@@ -136,7 +136,7 @@ export async function gizlang_tls_server(stream, credentials, lazy) {
         SNICallback: (name, done) => done(null, (aliasFor(cred, name) ?? cred).context),
     }));
     entry.secured = secured;
-    // A lazy server's handshake runs in its first read (the task that reads it), as on giz.
+    // A lazy server's handshake runs in its first read (the task that reads it), as on vok.
     if (lazy !== 0) { return 0; }
     const code = await handshake(secured, "secure");
     if (code !== 0) { entry.secured = undefined; }
@@ -164,10 +164,10 @@ async function connect(stream, name, authority, unchecked, protocols) {
     if (code !== 0) { entry.secured = undefined; }
     return code;
 }
-export async function gizlang_tls_client(stream, host, authority, protocols) {
+export async function vok_tls_client(stream, host, authority, protocols) {
     return connect(stream, host, authority, false, protocols);
 }
-export async function gizlang_tls_client_unchecked(stream, name, authority, protocols) {
+export async function vok_tls_client_unchecked(stream, name, authority, protocols) {
     return connect(stream, name, authority, true, protocols);
 }
 
@@ -179,7 +179,7 @@ function escapeSessionField(value) {
         .replace(/\r/g, "\\r")
         .replace(/\0/g, "\\0");
 }
-// The peer's certificate as the session's lines: its names, the subject and the issuer, and its fields, as sdk/net/tls.giz reads them.
+// The peer's certificate as the session's lines: its names, the subject and the issuer, and its fields, as sdk/net/tls.vok reads them.
 function peerLines(secured) {
     const cert = secured.getPeerCertificate(true);
     if (!cert || Object.keys(cert).length === 0) { return []; }
@@ -191,8 +191,8 @@ function peerLines(secured) {
     lines.push(["fingerprint", cert.fingerprint], ["fingerprint256", cert.fingerprint256], ["raw", Buffer.from(cert.raw).toString("hex")]);
     return lines;
 }
-// What the stream negotiated, as tab-separated lines (sdk/net/tls.giz session); empty when it has no TLS yet.
-export async function gizlang_tls_session(stream) {
+// What the stream negotiated, as tab-separated lines (sdk/net/tls.vok session); empty when it has no TLS yet.
+export async function vok_tls_session(stream) {
     const entry = handleOf(stream, TCP);
     const secured = entry.secured;
     if (secured === undefined || entry.socket !== secured) { return new Uint8Array(0); }
@@ -214,14 +214,14 @@ export async function gizlang_tls_session(stream) {
 // The OCSP staple of a credentials entry is not on node: the Node TLSSocket has no OCSPRequest event to answer.
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
-export const { gizlang_tls_ocsp_staple } = stub("not yet on node");
+export const { vok_tls_ocsp_staple } = stub("not yet on node");
 
-// The sys module wrappers: the same work as the natives they call (sdk/sys/tls.giz).
-export async function client(stream, host, authority, protocols) { return gizlang_tls_client(stream, host, authority, protocols); }
-export async function server(stream, credentials, lazy) { return gizlang_tls_server(stream, credentials, lazy); }
+// The sys module wrappers: the same work as the natives they call (sdk/sys/tls.vok).
+export async function client(stream, host, authority, protocols) { return vok_tls_client(stream, host, authority, protocols); }
+export async function server(stream, credentials, lazy) { return vok_tls_server(stream, credentials, lazy); }
 // The engine callbacks of runtime/tls.c pass addresses, which mean nothing on node.
 export const {
-    gizlang_tls_begin, gizlang_tls_accept, gizlang_tls_name, gizlang_tls_choose, gizlang_tls_check, gizlang_tls_mark,
-    gizlang_tls_output, gizlang_tls_feed, gizlang_tls_eof, gizlang_tls_peer, gizlang_tls_verdict, gizlang_tls_plain,
-    gizlang_tls_describe, gizlang_tls_send, gizlang_tls_end,
+    vok_tls_begin, vok_tls_accept, vok_tls_name, vok_tls_choose, vok_tls_check, vok_tls_mark,
+    vok_tls_output, vok_tls_feed, vok_tls_eof, vok_tls_peer, vok_tls_verdict, vok_tls_plain,
+    vok_tls_describe, vok_tls_send, vok_tls_end,
 } = stub("not on node");

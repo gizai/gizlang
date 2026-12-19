@@ -1,9 +1,9 @@
 ---
-description: Live views and responses in a GizApp application.
+description: Live views and responses in a VokApp application.
 ---
 # Live views and responses
 
-[Build web apps with GizApp](app.md)
+[Build web apps with VokApp](app.md)
 
 ## Serve HTML without hydration
 
@@ -22,13 +22,13 @@ step.
 A handler can return `Http.progressive(render, release)` in place of a `Response`. The server sends the
 head and each piece when you write it. Use it to send the start of a page before slow work ends.
 
-`howto/server.giz` (this file is also used for static files and sessions below):
+`howto/server.vok` (this file is also used for static files and sessions below):
 
-```typescript gizlang
-import {Option} from "gizlang/core";
-import * as Http from "gizlang/http";
-import * as Task from "gizlang/task";
-import * as Security from "gizlang/security";
+```typescript vok
+import {Option} from "vok/core";
+import * as Http from "vok/http";
+import * as Task from "vok/task";
+import * as Security from "vok/security";
 
 type Endpoint = | { kind: "asset"; } | { kind: "login"; } | { kind: "me"; } | { kind: "clock"; };
 type Site = { routes: Http.Router<Endpoint>; secret: bytes; };
@@ -84,7 +84,7 @@ function main(): i64 {
 }
 ```
 
-Run `giz howto/server.giz`. `Http.serve` accepts a handler that returns `Response` or `ReplyPlan`. A
+Run `vok howto/server.vok`. `Http.serve` accepts a handler that returns `Response` or `ReplyPlan`. A
 buffered response becomes a plan with `.plan()`.
 
 ```sh
@@ -114,10 +114,10 @@ The pieces arrive 500 ms apart. (`curl --trace-ascii` shows the non-ASCII `…` 
 
 ## Live updates
 
-:::status{of="gizapp"}
+:::status{of="vokapp"}
 :::
 
-A GizApp page follows the rows that it shows. When a row commits, the server sends keyed DOM
+A VokApp page follows the rows that it shows. When a row commits, the server sends keyed DOM
 patches for the changed elements only, and the page keeps typed text and focus.
 
 A Pages app does this for each table read of a page: it follows the rows before it reads them, and the page kernel
@@ -125,19 +125,19 @@ takes the patches of the changed rows at `/_s`.
 
 See [Data access live changes](data-access.md#live-changes)
 for SQL change feeds and their limitations.
-With `gizlang/http` alone, use a streamed response ([Stream a response](#stream-a-response)) for a page
+With `vok/http` alone, use a streamed response ([Stream a response](#stream-a-response)) for a page
 that changes while it is open.
 
 ## Serve static files
 
 `Http.file(dir, request, path, nowMs)` serves a file below a directory, as nginx serves `root`.
-In `howto/server.giz` above, the route `GET /static/*path` serves the folder `howto/public`. For
+In `howto/server.vok` above, the route `GET /static/*path` serves the folder `howto/public`. For
 this example, `howto/public/site.css` contains `body { font-family: system-ui; }`.
 
 ```sh
 curl -i http://127.0.0.1:61103/static/site.css
 curl -i -H 'If-None-Match: "6accc7c7-21"' http://127.0.0.1:61103/static/site.css
-curl -i http://127.0.0.1:61103/static/%2e%2e/routes.giz
+curl -i http://127.0.0.1:61103/static/%2e%2e/routes.vok
 ```
 
 ```text
@@ -182,11 +182,11 @@ no wider than the picture (a PNG when it is transparent). `Web.Assets.font` take
 `Server.media` serves them under their content's names, for a year.
 Every page then preloads the fonts and links their faces, with `font-display: swap`.
 
-```giz
+```vok
 const hero = Web.Assets.picture(heroBytes, [480, 960, 1600])!;
 const inter = Web.Assets.font("Inter", "100 900", "normal", interBytes)!;
 const shell = Server.media(Server.shell("en", handlers, style), [hero], [inter]);
-// In a page (`import {Picture} from "@giz/app"`): the browser takes the file that `sizes` and the screen need.
+// In a page (`import {Picture} from "@vok/app"`): the browser takes the file that `sizes` and the screen need.
 <Picture picture={hero} alt="The dashboard" sizes="(min-width: 60rem) 50vw, 100vw" eager={true}/>
 ```
 
@@ -198,9 +198,9 @@ It loads when it nears the view; `eager` loads the first picture a person sees a
 `Server.prerender(answer, paths, dir)` asks `answer` for each path with a `GET`, as a browser does,
 and writes the answers to `dir`. The same routes and the same HTML writer make the pages. Run it when you deploy:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
-import * as Server from "@giz/app/server";
+```typescript vok
+import * as Http from "vok/http";
+import * as Server from "@vok/app/server";
 
 /** The function that your server passes to `Http.serve`. */
 function handle(request: Http.Request): Http.Response { return Http.text(Http.STATUS_OK, "a page"); }
@@ -220,10 +220,10 @@ function main(): void {
   no context is needed. The pages have the bytes of the live pages.
 - Only static pages belong here. A page that depends on the person who asks (the session, the query) is
   served by its route.
-- GizStack does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
+- Vok Cloud does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
   answers those paths from the files with `public, no-cache`.
 
 ## Scaling live views and feed polling
 
-- **Embedded GizDB watches**: GizDB tracks live queries over its WAL journal (`maxWatches = 1024`, `leaseMs = 60000`) and deduplicates identical live queries per principal/tenant, so thousands of visitors viewing the same catalog or flash-sale query share a single underlying watch slot while keeping independent cursor positions.
-- **SQLite / PostgreSQL `feed` polling**: On SQL stores without an embedded GizDB engine, `Relay` wakes same-worker subscribers immediately on commit and polls `SELECT min/max(position) FROM feed` every 25 ms only while at least one subscriber is connected (`_waiting > 0`). For high fan-out across multiple workers or write-heavy workloads, switch to embedded GizDB (`@giz/db/app`) or keep live-watched tables focused on high-signal rows rather than high-frequency audit logs.
+- **Embedded VokDB watches**: VokDB tracks live queries over its WAL journal (`maxWatches = 1024`, `leaseMs = 60000`) and deduplicates identical live queries per principal/tenant, so thousands of visitors viewing the same catalog or flash-sale query share a single underlying watch slot while keeping independent cursor positions.
+- **SQLite / PostgreSQL `feed` polling**: On SQL stores without an embedded VokDB engine, `Relay` wakes same-worker subscribers immediately on commit and polls `SELECT min/max(position) FROM feed` every 25 ms only while at least one subscriber is connected (`_waiting > 0`). For high fan-out across multiple workers or write-heavy workloads, switch to embedded VokDB (`@vok/db/app`) or keep live-watched tables focused on high-signal rows rather than high-frequency audit logs.

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Linked into every program (tools/cli/build.giz targetRuntime, bin/gizlang TARGET_CHECK),
+/* Linked into every program (tools/cli/build.vok targetRuntime, bin/vok TARGET_CHECK),
  * so it runs on glibc 2.35 and later. glibc 2.38's headers
  * turn strtol, strtoll, strtoul, sscanf and fscanf into __isoc23_* symbols
  * whenever _GNU_SOURCE is defined, which the runtime and libuv need, and no
@@ -42,13 +42,13 @@ int __isoc23_fscanf(FILE *stream, const char *format, ...) {
 #include <stdint.h>
 #include <sys/syscall.h>
 long syscall(long number, ...);
-/* The system glibc (a Linux program links the Gizlang C library instead, runtime/libc, and not this file; the JIT live
- * host links this one) tells the profile of no block: the heap profile needs the Gizlang C library. An exit that runs
- * no atexit handler (_exit, _Exit: a fault) tells the profiler here, as runtime/libc/start.giz does, so its recording
+/* The system glibc (a Linux program links the Vok C library instead, runtime/libc, and not this file; the JIT live
+ * host links this one) tells the profile of no block: the heap profile needs the Vok C library. An exit that runs
+ * no atexit handler (_exit, _Exit: a fault) tells the profiler here, as runtime/libc/start.vok does, so its recording
  * ends with the exit status: a faulted program on the JIT left none. */
 static int64_t exit_observer;
-void __gizlang_malloc_observe(int64_t given, int64_t freed) { (void)given; (void)freed; }
-void __gizlang_exit_observe(int64_t exited) { exit_observer = exited; }
+void __vok_malloc_observe(int64_t given, int64_t freed) { (void)given; (void)freed; }
+void __vok_exit_observe(int64_t exited) { exit_observer = exited; }
 static void observed_exit(int status) {
     if (exit_observer) { ((void (*)(int64_t, int64_t, int64_t))(intptr_t)exit_observer)(status, 1, 0); }
     for (;;) { syscall(SYS_exit_group, status); }
@@ -60,9 +60,9 @@ void _Exit(int status) { observed_exit(status); }
 #ifdef _WIN32
 #include <stdint.h>
 /* Windows: the thread's marked bytes live in the program, which generated code reads and writes directly
- * (compiler/ownership.giz). A thread-local variable cannot be imported from a DLL, so the runtime DLL reaches it
- * through this exported address (memory.h gizlang_win32_marked); without it the DLL could not settle shares. Weak: a
- * program that links the runtime in (compiler-runtime.o) has the runtime's own definition (memory.giz markedBytes). */
-__attribute__((weak)) __thread int64_t gizlang_marked_bytes;
-__declspec(dllexport) int64_t *gizlang_marked_bytes_address(void) { return &gizlang_marked_bytes; }
+ * (compiler/ownership.vok). A thread-local variable cannot be imported from a DLL, so the runtime DLL reaches it
+ * through this exported address (memory.h vok_win32_marked); without it the DLL could not settle shares. Weak: a
+ * program that links the runtime in (compiler-runtime.o) has the runtime's own definition (memory.vok markedBytes). */
+__attribute__((weak)) __thread int64_t vok_marked_bytes;
+__declspec(dllexport) int64_t *vok_marked_bytes_address(void) { return &vok_marked_bytes; }
 #endif

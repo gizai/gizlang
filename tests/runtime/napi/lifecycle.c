@@ -43,9 +43,9 @@ int main(void) {
     assert(napi_add_env_cleanup_hook(env, cleanup, (void *)2) == napi_ok);
     assert(napi_add_env_cleanup_hook(env, cleanup, (void *)3) == napi_ok);
     assert(napi_remove_env_cleanup_hook(env, cleanup, (void *)2) == napi_ok);
-    giznapi_teardown();
+    voknapi_teardown();
     assert(finalized == 6 && cleaned == 31 && instance_calls == 1);
-    giznapi_teardown();
+    voknapi_teardown();
     assert(finalized == 6 && cleaned == 31 && instance_calls == 1);
     puts("Node-API lifecycle passed");
     return 0;

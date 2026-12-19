@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* gizlang/native (sdk/core/native.giz): what a Gizlang library needs to drive code
+/* vok/native (sdk/core/native.vok): what a Vok library needs to drive code
  * it did not compile itself, such as a GPU driver or a kernel it generated:
  * a dynamic library's symbols, calls through them, raw memory, a CPU kernel
- * run on every core, and a native resource owned by a Gizlang value.
+ * run on every core, and a native resource owned by a Vok value.
  *
  * Calls pass integer-class arguments only (pointers, sizes, handles, flags):
  * every driver API this serves (CUDA driver, Vulkan, HSA) takes those, and a
- * kernel Gizlang generates takes its arguments as one array of words. */
+ * kernel Vok generates takes its arguments as one array of words. */
 #include "runtime.h"
 #include "process.h"
 #include "value_layout.h"
@@ -35,15 +35,15 @@
 enum { NATIVE_ARGUMENTS = 20 };
 
 static char *terminated(const void *address, int64_t length, char *small, size_t room) {
-    if (!gizlang_span_ok((uint64_t)(uintptr_t)address, length)) return NULL;
+    if (!vok_span_ok((uint64_t)(uintptr_t)address, length)) return NULL;
     char *text = (size_t)length < room ? small : malloc((size_t)length + 1);
     if (!text) return NULL;
-    if (!gizlang_cstring(text, text == small ? room : (size_t)length + 1, (uint64_t)(uintptr_t)address, length)) {
+    if (!vok_cstring(text, text == small ? room : (size_t)length + 1, (uint64_t)(uintptr_t)address, length)) {
         if (text != small) free(text); return NULL;
     }
     return text;
 }
-/* Why the last gizlang_native_open or gizlang_native_symbol of this thread failed, as the loader said (dlerror): the
+/* Why the last vok_native_open or vok_native_symbol of this thread failed, as the loader said (dlerror): the
  * loader's reason (a missing file, a refused TLS alignment) was lost, and finding it took a rebuild with a print. */
 static _Thread_local char native_failure[512];
 static void native_failed(const char *what) {
@@ -51,19 +51,19 @@ static void native_failed(const char *what) {
     size_t length = strlen(said); if (length >= sizeof native_failure) length = sizeof native_failure - 1;
     memcpy(native_failure, said, length); native_failure[length] = 0;
 }
-void gizlang_native_error(int32_t *status, Gizlang_Context *ctx, Gizlang_OwnedSlice *out) {
+void vok_native_error(int32_t *status, Vok_Context *ctx, Vok_OwnedSlice *out) {
     size_t length = strlen(native_failure);
-    void *data = length ? gizlang_buffer_allocate(ctx, (uint64_t)length) : NULL;
-    if (!data && length) { *status = GIZLANG_FAULT_MEMORY; *out = (Gizlang_OwnedSlice){0, 0}; return; }
+    void *data = length ? vok_buffer_allocate(ctx, (uint64_t)length) : NULL;
+    if (!data && length) { *status = VOK_FAULT_MEMORY; *out = (Vok_OwnedSlice){0, 0}; return; }
     if (length) memcpy(data, native_failure, length);
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
+    *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
 /* Opens the library NAME: a bare file name first beside the program, where a program ships the libraries it loads
- * (gizlang/webgpu's wgpu-native; tools/cli/libraries.giz puts them there), then as the system's loader finds it. A path
- * is opened as it is. Every native load goes through here, so a declaration and gizlang/native find the same file. */
+ * (vok/webgpu's wgpu-native; tools/cli/libraries.vok puts them there), then as the system's loader finds it. A path
+ * is opened as it is. Every native load goes through here, so a declaration and vok/native find the same file. */
 static void *native_load(const char *name, int flags) {
     if (name && !strchr(name, '/') && !strchr(name, '\\')) {
-        char self[4096]; size_t length = gizlang_executable_path(self, sizeof self);
+        char self[4096]; size_t length = vok_executable_path(self, sizeof self);
         while (length > 0 && self[length - 1] != '/' && self[length - 1] != '\\') length--;
         size_t n = strlen(name);
         if (length > 0 && length + n < sizeof self) {
@@ -80,20 +80,20 @@ static void *native_load(const char *name, int flags) {
     return dlopen(name, flags);
 }
 /* A library by path (as dlopen finds it), or 0 when it is not there. */
-int64_t gizlang_native_open(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t length, int64_t global) {
+int64_t vok_native_open(int32_t *status, Vok_Context *ctx, int64_t address, int64_t length, int64_t global) {
     (void)status; (void)ctx;
     char small[256]; char *path = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
     if (!path) return 0;
-    /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.giz recordedInputs). */
-    if (length) gizlang_inputs_note('x', -1, path, strlen(path));
-    /* RTLD_GLOBAL: the libraries loaded after it bind to its symbols (a CPython runtime, libgiznapi). */
+    /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.vok recordedInputs). */
+    if (length) vok_inputs_note('x', -1, path, strlen(path));
+    /* RTLD_GLOBAL: the libraries loaded after it bind to its symbols (a CPython runtime, libvoknapi). */
     void *library = length ? native_load(path, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL)) : dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
     if (!library) native_failed("the library does not load");
     if (path != small) free(path);
     return (int64_t)(uintptr_t)library;
 }
-/* A symbol's address in a library from gizlang_native_open, or 0. */
-int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t library, int64_t address, int64_t length) {
+/* A symbol's address in a library from vok_native_open, or 0. */
+int64_t vok_native_symbol(int32_t *status, Vok_Context *ctx, int64_t library, int64_t address, int64_t length) {
     (void)status; (void)ctx;
     if (!library) return 0;
     char small[256]; char *name = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
@@ -103,23 +103,23 @@ int64_t gizlang_native_symbol(int32_t *status, Gizlang_Context *ctx, int64_t lib
     if (name != small) free(name);
     return (int64_t)(uintptr_t)symbol;
 }
-/* Loads a compiled Gizlang shared plugin at PATH, applies optional NUL-separated KEY=VALUE
+/* Loads a compiled Vok shared plugin at PATH, applies optional NUL-separated KEY=VALUE
  * environment entries in ENV, binds NUL-separated ARGS to sys.arguments(), and runs its
- * gizlang_entry in-process on the current World. Returns the plugin's exit code (0..255),
- * or -1 if dlopen failed, or -2 if gizlang_entry is absent (leaving Native.error() set). */
-int64_t gizlang_native_run_plugin(
-    int32_t *status, Gizlang_Context *ctx,
+ * vok_entry in-process on the current World. Returns the plugin's exit code (0..255),
+ * or -1 if dlopen failed, or -2 if vok_entry is absent (leaving Native.error() set). */
+int64_t vok_native_run_plugin(
+    int32_t *status, Vok_Context *ctx,
     int64_t path_addr, int64_t path_len,
     int64_t args_addr, int64_t args_len,
     int64_t env_addr, int64_t env_len
 ) {
-    if (path_len <= 0 || !gizlang_span_ok((uint64_t)path_addr, path_len)) {
+    if (path_len <= 0 || !vok_span_ok((uint64_t)path_addr, path_len)) {
         native_failed("invalid plugin path"); return -1;
     }
-    if (args_len < 0 || (args_len > 0 && !gizlang_span_ok((uint64_t)args_addr, args_len))) {
+    if (args_len < 0 || (args_len > 0 && !vok_span_ok((uint64_t)args_addr, args_len))) {
         native_failed("invalid plugin arguments"); return -1;
     }
-    if (env_len < 0 || (env_len > 0 && !gizlang_span_ok((uint64_t)env_addr, env_len))) {
+    if (env_len < 0 || (env_len > 0 && !vok_span_ok((uint64_t)env_addr, env_len))) {
         native_failed("invalid plugin environment"); return -1;
     }
     char small_path[512];
@@ -154,9 +154,9 @@ int64_t gizlang_native_run_plugin(
     void *library = native_load(path, RTLD_NOW | RTLD_GLOBAL);
     if (path != small_path) free(path);
     if (!library) { native_failed("the plugin does not load"); return -1; }
-    Gizlang_Entry entry = (Gizlang_Entry)dlsym(library, "gizlang_entry");
-    if (!entry) { native_failed("the plugin has no gizlang_entry"); return -2; }
-    int32_t *kind_ptr = (int32_t *)dlsym(library, "gizlang_entry_kind");
+    Vok_Entry entry = (Vok_Entry)dlsym(library, "vok_entry");
+    if (!entry) { native_failed("the plugin has no vok_entry"); return -2; }
+    int32_t *kind_ptr = (int32_t *)dlsym(library, "vok_entry_kind");
     int32_t kind = kind_ptr ? *kind_ptr : 0;
     int argc = 0;
     char *args_copy = NULL;
@@ -185,26 +185,26 @@ int64_t gizlang_native_run_plugin(
     }
     int prev_argc = 0;
     char **prev_argv = NULL;
-    gizlang_system_arguments_get(&prev_argc, &prev_argv);
-    gizlang_system_arguments(argc, argv);
+    vok_system_arguments_get(&prev_argc, &prev_argv);
+    vok_system_arguments(argc, argv);
     int64_t result = entry(status, ctx);
-    gizlang_system_arguments(prev_argc, prev_argv);
+    vok_system_arguments(prev_argc, prev_argv);
     free(argv);
     free(args_copy);
     /* Report any uncaught plugin fault and return non-zero so failed commands never exit 0. */
     if (*status) {
-        gizlang_fault_report(ctx, *status);
+        vok_fault_report(ctx, *status);
         *status = 0;
         return 1;
     }
-    return (int64_t)gizlang_main_status(result, kind);
+    return (int64_t)vok_main_status(result, kind);
 }
-/* Preloads extended SDK domain libraries (libgiz_sdk-sql, libgiz_sdk-media) into global symbol scope beside the thin
- * bin/gizlang executable so live generations resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
+/* Preloads extended SDK domain libraries (libvok_sdk-sql, libvok_sdk-media) into global symbol scope beside the thin
+ * bin/vok executable so live generations resolve extended SDK symbols (sql, html, csv, graphics, etc.). */
 #if !defined(_WIN32)
 static pthread_once_t preload_sdk_once = PTHREAD_ONCE_INIT;
 static void preload_sdk_one(const char *root, const char *name, const char *ext) {
-    const char *dirs[2] = { "/lib/gizlang/domain/libgiz_", "/lib/libgiz_" };
+    const char *dirs[2] = { "/lib/vok/domain/libvok_", "/lib/libvok_" };
     for (int i = 0; i < 2; i++) {
         char candidate[4096];
         int len = snprintf(candidate, sizeof(candidate), "%s%s%s.%s", root, dirs[i], name, ext);
@@ -215,7 +215,7 @@ static void preload_sdk_one(const char *root, const char *name, const char *ext)
 }
 static void preload_sdk_init(void) {
     char exe[4096];
-    size_t n = gizlang_executable_path(exe, sizeof(exe));
+    size_t n = vok_executable_path(exe, sizeof(exe));
     if (n == 0 || n >= sizeof(exe)) return;
     char *slash = strrchr(exe, '/');
     if (!slash) return;
@@ -232,15 +232,15 @@ static void preload_sdk_init(void) {
     preload_sdk_one(exe, "sdk-media", ext);
 }
 #endif
-void gizlang_live_preload_sdk(void) {
+void vok_live_preload_sdk(void) {
 #if !defined(_WIN32)
     pthread_once(&preload_sdk_once, preload_sdk_init);
 #endif
 }
-/* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.giz loadedLibrary) in the first of its
+/* The address of a function declared `from "LIB LIB ..."` (compiler/runtimecall.vok loadedLibrary) in the first of its
  * libraries that defines it, which stays open; 0 when none does. TEXT holds the library names, then the function's
- * name, each ended by a zero byte. An isolated live host calls it before it is confined (runtime/live.giz preload). */
-void *gizlang_native_find(const char *text) {
+ * name, each ended by a zero byte. An isolated live host calls it before it is confined (runtime/live.vok preload). */
+void *vok_native_find(const char *text) {
     const char *name = text + strlen(text) + 1;
     for (const char *at = text; *at;) {
         size_t n = strcspn(at, " ");
@@ -257,24 +257,24 @@ void *gizlang_native_find(const char *text) {
     }
     return NULL;
 }
-/* The function TEXT names (gizlang_native_find), bound at its first call: SLOT keeps it. Fault 15 when no library
+/* The function TEXT names (vok_native_find), bound at its first call: SLOT keeps it. Fault 15 when no library
  * defines it. */
-void *gizlang_native_bind(int32_t *status, Gizlang_Context *ctx, _Atomic(void *) *slot, const char *text) {
+void *vok_native_bind(int32_t *status, Vok_Context *ctx, _Atomic(void *) *slot, const char *text) {
     (void)ctx;
     void *bound = atomic_load_explicit(slot, memory_order_acquire);
     if (bound) return bound;
-    bound = gizlang_native_find(text);
+    bound = vok_native_find(text);
     if (bound) { atomic_store_explicit(slot, bound, memory_order_release); return bound; }
-    *status = gizlang_fault_because(GIZLANG_FAULT_LIBRARY, "a native function is not in the libraries the program loaded: "); gizlang_fault_adding(text);
+    *status = vok_fault_because(VOK_FAULT_LIBRARY, "a native function is not in the libraries the program loaded: "); vok_fault_adding(text);
     return NULL;
 }
 typedef uint64_t W;
 /* FUNCTION called with the little-endian words of ARGUMENTS (at most 20);
  * its integer result, or 0 for a void function. Status 3 for more words. */
-int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t function, int64_t address, int64_t length) {
+int64_t vok_native_call(int32_t *status, Vok_Context *ctx, int64_t function, int64_t address, int64_t length) {
     (void)ctx;
-    if (!function || !gizlang_span_ok(address, length) || length % 8 || length / 8 > NATIVE_ARGUMENTS) {
-        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
+    if (!function || !vok_span_ok(address, length) || length % 8 || length / 8 > NATIVE_ARGUMENTS) {
+        *status = vok_fault_because(VOK_FAULT_OVERFLOW,
             "a native call's arguments are not whole words, or are more than it takes"); return 0; }
     W a[NATIVE_ARGUMENTS] = {0};
     if (length) memcpy(a, (const void *)(uintptr_t)address, (size_t)length);
@@ -287,10 +287,10 @@ int64_t gizlang_native_call(int32_t *status, Gizlang_Context *ctx, int64_t funct
 /* The Linux system call NUMBER with the little-endian words of ARGUMENTS (at most 6): its result, or a negative errno.
  * For the kernel interfaces no library wraps (FUSE mounts, io_uring), so a static program loads no C library for them.
  * -ENOSYS off Linux. Status 3 for more words. */
-int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t number, int64_t address, int64_t length) {
+int64_t vok_native_syscall(int32_t *status, Vok_Context *ctx, int64_t number, int64_t address, int64_t length) {
     (void)ctx;
-    if (!gizlang_span_ok(address, length) || length % 8 || length / 8 > 6) {
-        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW,
+    if (!vok_span_ok(address, length) || length % 8 || length / 8 > 6) {
+        *status = vok_fault_because(VOK_FAULT_OVERFLOW,
             "a native call's arguments are not whole words, or are more than it takes"); return 0; }
 #if defined(__linux__)
     W a[6] = {0};
@@ -304,15 +304,15 @@ int64_t gizlang_native_syscall(int32_t *status, Gizlang_Context *ctx, int64_t nu
 }
 
 /* Raw memory: aligned host blocks a driver or a kernel reads and writes. */
-int64_t gizlang_native_allocate(int32_t *status, Gizlang_Context *ctx, int64_t bytes) {
+int64_t vok_native_allocate(int32_t *status, Vok_Context *ctx, int64_t bytes) {
     (void)ctx;
-    if (bytes < 0) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "a native allocation of a negative size"); return 0; }
+    if (bytes < 0) { *status = vok_fault_because(VOK_FAULT_OVERFLOW, "a native allocation of a negative size"); return 0; }
     size_t size = ((size_t)bytes + 63) & ~(size_t)63;
     void *block = aligned_alloc(64, size ? size : 64);
-    if (!block) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    if (!block) { *status = VOK_FAULT_MEMORY; return 0; }
     return (int64_t)(uintptr_t)block;
 }
-int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t address) {
+int64_t vok_native_free(int32_t *status, Vok_Context *ctx, int64_t address) {
     (void)status; (void)ctx;
 #ifdef _WIN32
     _aligned_free((void *)(uintptr_t)address);
@@ -326,8 +326,8 @@ int64_t gizlang_native_free(int32_t *status, Gizlang_Context *ctx, int64_t addre
  * Task.parallel's one pool (runtime/parallel.c). */
 typedef void (*Kernel)(const uint64_t *, int64_t, int64_t);
 typedef struct { Kernel kernel; const uint64_t *arguments; int64_t count, grain; } Launch;
-int32_t gizlang_parallel(Gizlang_Context *ctx, int32_t (*run)(Gizlang_Context *, void *, int64_t, void *), void *shared, int64_t count, void *cells, int64_t size);
-static int32_t run_chunk(Gizlang_Context *ctx, void *shared, int64_t index, void *cell) {
+int32_t vok_parallel(Vok_Context *ctx, int32_t (*run)(Vok_Context *, void *, int64_t, void *), void *shared, int64_t count, void *cells, int64_t size);
+static int32_t run_chunk(Vok_Context *ctx, void *shared, int64_t index, void *cell) {
     (void)ctx; (void)cell;
     Launch *launch = shared;
     int64_t begin = index * launch->grain, left = launch->count - begin;
@@ -335,22 +335,22 @@ static int32_t run_chunk(Gizlang_Context *ctx, void *shared, int64_t index, void
     launch->kernel(launch->arguments, begin, end);
     return 0;
 }
-int64_t gizlang_native_parallel(int32_t *status, Gizlang_Context *ctx, int64_t kernel, int64_t arguments, int64_t count, int64_t grain) {
-    if (!kernel || count < 0 || grain <= 0) { *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "Task.parallel over a native kernel: no kernel, a negative count or a grain under 1"); return 0; }
+int64_t vok_native_parallel(int32_t *status, Vok_Context *ctx, int64_t kernel, int64_t arguments, int64_t count, int64_t grain) {
+    if (!kernel || count < 0 || grain <= 0) { *status = vok_fault_because(VOK_FAULT_OVERFLOW, "Task.parallel over a native kernel: no kernel, a negative count or a grain under 1"); return 0; }
     if (!count) return 0;
     Launch launch = { (Kernel)(uintptr_t)kernel, (const uint64_t *)(uintptr_t)arguments, count, grain };
     int64_t chunks = 1 + (count - 1) / grain;
-    int32_t failed = gizlang_parallel(ctx, run_chunk, &launch, chunks, NULL, 0);
+    int32_t failed = vok_parallel(ctx, run_chunk, &launch, chunks, NULL, 0);
     if (failed) *status = failed;
     return 0;
 }
 
-/* A native resource owned by a Gizlang value. gizlang_native_own returns a
+/* A native resource owned by a Vok value. vok_native_own returns a
  * function value () => u64 that gives VALUE; when its last copy is dropped,
  * RELEASE(A, B) runs, or with a QUEUE the call is put on it for the library
  * to run when it is safe (a GPU buffer the device may still be reading).
- * The box is the compiler's function-value layout (Gizlang_CallableBox,
- * compiler/llvm.giz emitErase): code, drop, mark, the captures' layout and
+ * The box is the compiler's function-value layout (Vok_CallableBox,
+ * compiler/llvm.vok emitErase): code, drop, mark, the captures' layout and
  * offset, then the captures. A collection reads the layout of every function
  * value it reaches; without it, it read VALUE as a layout (R-40401 in a GPU
  * Buffer under GC stress). The captures are words: nothing to trace. */
@@ -365,13 +365,13 @@ static void queue_unref(Queue *q) {
     free(q);
 }
 typedef struct { W value, release, a, b; Queue *queue; } OwnedCaptures;
-typedef struct { Gizlang_CallableBox box; OwnedCaptures captures; } OwnedBox;
-static const Gizlang_ValueLayout owned_captures = {GIZLANG_VALUE_SCALAR, 0, sizeof(OwnedCaptures), _Alignof(OwnedCaptures), NULL, NULL, 0};
+typedef struct { Vok_CallableBox box; OwnedCaptures captures; } OwnedBox;
+static const Vok_ValueLayout owned_captures = {VOK_VALUE_SCALAR, 0, sizeof(OwnedCaptures), _Alignof(OwnedCaptures), NULL, NULL, 0};
 typedef OwnedCaptures Owned;
-static int64_t owned_code(int32_t *status, Gizlang_Context *ctx, int64_t env) {
+static int64_t owned_code(int32_t *status, Vok_Context *ctx, int64_t env) {
     (void)status; (void)ctx; return (int64_t)((OwnedBox *)(uintptr_t)env)->captures.value;
 }
-static void owned_drop(Gizlang_Context *ctx, void *data) {
+static void owned_drop(Vok_Context *ctx, void *data) {
     (void)ctx;
     Owned *owned = &((OwnedBox *)data)->captures;
     if (!owned->release) return;
@@ -392,18 +392,18 @@ static void owned_drop(Gizlang_Context *ctx, void *data) {
     if (owned->queue) queue_unref(owned->queue);
 }
 static void owned_mark(void *data) { (void)data; }
-int64_t gizlang_native_own(int32_t *status, Gizlang_Context *ctx, int64_t value, int64_t release, int64_t a, int64_t b, int64_t queue) {
-    OwnedBox *owned = gizlang_buffer_allocate(ctx, sizeof(OwnedBox));
-    if (!owned) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+int64_t vok_native_own(int32_t *status, Vok_Context *ctx, int64_t value, int64_t release, int64_t a, int64_t b, int64_t queue) {
+    OwnedBox *owned = vok_buffer_allocate(ctx, sizeof(OwnedBox));
+    if (!owned) { *status = VOK_FAULT_MEMORY; return 0; }
     if (queue && release) atomic_fetch_add(&((Queue *)(uintptr_t)queue)->refs, 1);
     *owned = (OwnedBox){{(void (*)(void))owned_code, (void (*)(void *, void *))owned_drop, (void (*)(void *))owned_mark, &owned_captures, offsetof(OwnedBox, captures)},
                         {(W)value, (W)release, (W)a, (W)b, (Queue *)(uintptr_t)queue}};
     return (int64_t)(uintptr_t)owned;
 }
-int64_t gizlang_native_queue(int32_t *status, Gizlang_Context *ctx) {
+int64_t vok_native_queue(int32_t *status, Vok_Context *ctx) {
     (void)ctx;
     Queue *queue = calloc(1, sizeof(Queue));
-    if (!queue) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    if (!queue) { *status = VOK_FAULT_MEMORY; return 0; }
     atomic_store(&queue->refs, 1);
     return (int64_t)(uintptr_t)queue;
 }
@@ -426,14 +426,14 @@ static void ledger_lock(Ledger *l) {
     }
 }
 static void ledger_unlock(Ledger *l) { atomic_flag_clear_explicit(&l->lock, memory_order_release); }
-int64_t gizlang_native_ledger(int32_t *status, Gizlang_Context *ctx, int64_t first) {
+int64_t vok_native_ledger(int32_t *status, Vok_Context *ctx, int64_t first) {
     (void)ctx;
     Ledger *l = calloc(1, sizeof(Ledger));
-    if (!l) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    if (!l) { *status = VOK_FAULT_MEMORY; return 0; }
     atomic_flag_clear(&l->lock); l->first = (W)first;
     return (int64_t)(uintptr_t)l;
 }
-int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+int64_t vok_native_ledger_enter(int32_t *status, Vok_Context *ctx, int64_t ledger, int64_t release,
                                     int64_t a, int64_t b, int64_t c, int64_t d) {
     (void)ctx;
     Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l || !release) return 0;
@@ -441,7 +441,7 @@ int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64
     if (l->count == l->capacity) {
         int64_t grown = l->capacity ? l->capacity * 2 : 16;
         LedgerEntry *more = realloc(l->entries, (size_t)grown * sizeof(LedgerEntry));
-        if (!more) { ledger_unlock(l); *status = GIZLANG_FAULT_MEMORY; return 0; }
+        if (!more) { ledger_unlock(l); *status = VOK_FAULT_MEMORY; return 0; }
         l->entries = more; l->capacity = grown;
     }
     l->entries[l->count++] = (LedgerEntry){(W)release, (W)a, (W)b, (W)c, (W)d};
@@ -449,7 +449,7 @@ int64_t gizlang_native_ledger_enter(int32_t *status, Gizlang_Context *ctx, int64
     return 0;
 }
 /* Takes out the newest entry of RELEASE whose first COUNT (1 or 2) words are A and B: the library gave it back itself. */
-int64_t gizlang_native_ledger_leave(int32_t *status, Gizlang_Context *ctx, int64_t ledger, int64_t release,
+int64_t vok_native_ledger_leave(int32_t *status, Vok_Context *ctx, int64_t ledger, int64_t release,
                                     int64_t count, int64_t a, int64_t b) {
     (void)status; (void)ctx;
     Ledger *l = (Ledger *)(uintptr_t)ledger; if (!l) return 0;
@@ -477,7 +477,7 @@ static void ledger_run(Ledger *l) {
     }
     free(entries);
 }
-int64_t gizlang_native_ledger_run(int32_t *status, Gizlang_Context *ctx, int64_t ledger) {
+int64_t vok_native_ledger_run(int32_t *status, Vok_Context *ctx, int64_t ledger) {
     (void)status; (void)ctx;
     if (ledger) ledger_run((Ledger *)(uintptr_t)ledger);
     return 0;
@@ -508,7 +508,7 @@ static void queue_free(W queue, W unused) {
 }
 /* The releases queued so far, oldest first, as words (release, a, b), taken
  * off the queue: the library runs them once the device is done. */
-void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, Gizlang_OwnedSlice *out) {
+void vok_native_drain(int32_t *status, Vok_Context *ctx, int64_t queue, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     if (!queue) return;
     Queue *pending = (Queue *)(uintptr_t)queue;
@@ -516,7 +516,7 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
     int64_t count = 0;
     for (Released *at = list; at; at = at->next) count++;
     if (!count) return;
-    W *words = gizlang_buffer_allocate(ctx, (uint64_t)count * 24);
+    W *words = vok_buffer_allocate(ctx, (uint64_t)count * 24);
     if (!words) {
         /* Keep older releases behind any concurrently queued ones; a failed drain gives up no ownership. */
         for (;;) {
@@ -525,11 +525,11 @@ void gizlang_native_drain(int32_t *status, Gizlang_Context *ctx, int64_t queue, 
             Released *empty = NULL;
             if (atomic_compare_exchange_strong(&pending->head, &empty, list)) break;
         }
-        *status = GIZLANG_FAULT_MEMORY; return;
+        *status = VOK_FAULT_MEMORY; return;
     }
     int64_t i = count * 3;
     while (list) { Released *next = list->next; i -= 3; words[i] = list->release; words[i + 1] = list->a; words[i + 2] = list->b; free(list); list = next; }
-    *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)words, count * 24};
+    *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)words, count * 24};
 }
 /* C callbacks for a library that calls back on the caller's thread (NVDEC's
  * parser, a window's procedure): a fixed pool of functions of up to four integer
@@ -627,7 +627,7 @@ static W (*const slots[CALLBACKS])(W, W, W, W) = {
     callback_48, callback_49, callback_50, callback_51, callback_52, callback_53, callback_54, callback_55,
     callback_56, callback_57, callback_58, callback_59, callback_60, callback_61, callback_62, callback_63};
 /* A free slot set up as above: its function's address, or 0 when all are taken. */
-int64_t gizlang_native_callback(int32_t *status, Gizlang_Context *ctx, int64_t target, int64_t first, int64_t size, int64_t result, int64_t tag, int64_t records) {
+int64_t vok_native_callback(int32_t *status, Vok_Context *ctx, int64_t target, int64_t first, int64_t size, int64_t result, int64_t tag, int64_t records) {
     (void)status; (void)ctx;
     pthread_mutex_lock(&callbacks_lock);
     for (int i = 0; i < CALLBACKS; i++) {
@@ -643,7 +643,7 @@ int64_t gizlang_native_callback(int32_t *status, Gizlang_Context *ctx, int64_t t
     return 0;
 }
 /* Frees the slot of the function at ADDRESS. */
-int64_t gizlang_native_uncallback(int32_t *status, Gizlang_Context *ctx, int64_t address) {
+int64_t vok_native_uncallback(int32_t *status, Vok_Context *ctx, int64_t address) {
     (void)status; (void)ctx;
     pthread_mutex_lock(&callbacks_lock);
     for (int i = 0; i < CALLBACKS; i++) {
@@ -659,11 +659,11 @@ int64_t gizlang_native_uncallback(int32_t *status, Gizlang_Context *ctx, int64_t
     pthread_mutex_unlock(&callbacks_lock);
     return 0;
 }
-/* A new, empty list of records; gizlang_native_unrecord frees it and what it holds. */
-int64_t gizlang_native_records(int32_t *status, Gizlang_Context *ctx) {
+/* A new, empty list of records; vok_native_unrecord frees it and what it holds. */
+int64_t vok_native_records(int32_t *status, Vok_Context *ctx) {
     (void)ctx;
     Records *r = calloc(1, sizeof(Records));
-    if (!r) { *status = GIZLANG_FAULT_MEMORY; return 0; }
+    if (!r) { *status = VOK_FAULT_MEMORY; return 0; }
     atomic_store_explicit(&r->refs, 1, memory_order_relaxed);
     return (int64_t)(uintptr_t)r;
 }
@@ -675,14 +675,14 @@ static Record *records_take(Records *r) {
 }
 /* The records so far, oldest first, taken off the list: each is its tag and
  * size (8 bytes each, little-endian) and its bytes. */
-void gizlang_native_recorded(int32_t *status, Gizlang_Context *ctx, int64_t records, Gizlang_OwnedSlice *out) {
+void vok_native_recorded(int32_t *status, Vok_Context *ctx, int64_t records, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     if (!records) return;
     Record *list = records_take((Records *)(uintptr_t)records);
     int64_t total = 0;
     for (Record *r = list; r; r = r->next) total += 16 + r->size;
-    unsigned char *data = total ? gizlang_buffer_allocate(ctx, (uint64_t)total) : NULL;
-    if (total && !data) *status = GIZLANG_FAULT_MEMORY;
+    unsigned char *data = total ? vok_buffer_allocate(ctx, (uint64_t)total) : NULL;
+    if (total && !data) *status = VOK_FAULT_MEMORY;
     int64_t at = 0;
     while (list) {
         Record *next = list->next;
@@ -694,17 +694,17 @@ void gizlang_native_recorded(int32_t *status, Gizlang_Context *ctx, int64_t reco
         at += 16 + list->size;
         free(list); list = next;
     }
-    if (data) *out = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)data, total};
+    if (data) *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, total};
 }
-int64_t gizlang_native_unrecord(int32_t *status, Gizlang_Context *ctx, int64_t records) {
+int64_t vok_native_unrecord(int32_t *status, Vok_Context *ctx, int64_t records) {
     (void)status; (void)ctx;
     if (!records) return 0;
     records_release((Records *)(uintptr_t)records);
     return 0;
 }
 /* A C callback (Native.callback) and a records list (Native.records) given back, as releases. */
-static void callback_free(W address, W unused) { int32_t status = 0; (void)unused; gizlang_native_uncallback(&status, NULL, (int64_t)address); }
-static void records_free(W records, W unused) { int32_t status = 0; (void)unused; gizlang_native_unrecord(&status, NULL, (int64_t)records); }
+static void callback_free(W address, W unused) { int32_t status = 0; (void)unused; vok_native_uncallback(&status, NULL, (int64_t)address); }
+static void records_free(W records, W unused) { int32_t status = 0; (void)unused; vok_native_unrecord(&status, NULL, (int64_t)records); }
 /* A file descriptor closed, as a release. */
 static void descriptor_close(W fd, W unused) {
     (void)unused;
@@ -726,7 +726,7 @@ static void memory_unmap(W address, W length) {
 }
 /* The runtime's own releases, for an Owned or a ledger entry: 0 Native.allocate's memory, 1 a queue, 2 a ledger,
  * 3 a C callback, 4 a records list, 5 a file descriptor, 6 a mapping. */
-int64_t gizlang_native_release(int32_t *status, Gizlang_Context *ctx, int64_t kind) {
+int64_t vok_native_release(int32_t *status, Vok_Context *ctx, int64_t kind) {
     (void)ctx;
     switch (kind) {
     case 0: return (int64_t)(uintptr_t)block_free;
@@ -736,6 +736,6 @@ int64_t gizlang_native_release(int32_t *status, Gizlang_Context *ctx, int64_t ki
     case 4: return (int64_t)(uintptr_t)records_free;
     case 5: return (int64_t)(uintptr_t)descriptor_close;
     case 6: return (int64_t)(uintptr_t)memory_unmap;
-    default: *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "no such native release"); return 0;
+    default: *status = vok_fault_because(VOK_FAULT_OVERFLOW, "no such native release"); return 0;
     }
 }

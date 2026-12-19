@@ -1,4 +1,4 @@
-# A Python module that a Gizlang program loads (main.giz).
+# A Python module that a Vok program loads (main.vok).
 from dataclasses import dataclass
 import json
 

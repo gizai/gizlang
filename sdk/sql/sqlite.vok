@@ -1,0 +1,378 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok/sql/sqlite: SQLite through its C library. The same shape as
+// vok/sql/postgres: text parameters and values, SQL NULL as
+// Option.none(), thrown errors, and `transaction(work, failure)`.
+// Calls block the calling thread while SQLite works. The C library is
+// loaded by the sys module vok/sys/sqlite (core/sys/sqlite.vok), which holds
+// the handles and every SQLite call; this file holds the composition.
+import {Option} from "vok/core";
+import * as Memory from "vok/memory";
+import * as Text from "vok/text";
+import * as Collections from "vok/collections";
+import * as Task from "vok/task";
+import * as Sys from "vok/sys/sqlite";
+import {Fault} from "vok/sys/sqlite";
+
+/** `code` is SQLite's extended result code (0 for this module's own errors). */
+export type SqliteError = Fault;
+/** The result of a SQLite statement: the column names, the rows (NULL is none) and the rows changed. */
+export type Rows = { columns: Vec<string>; rows: Vec<Vec<Option<string>>>; affected: i64; };
+/** The open handle and its prepared statements by SQL hash, kept for reuse:
+ * an application runs the same few queries, and preparing is a parse and a
+ * plan each time (a third of a short query's cost). Only scalars, so loading
+ * the state copies no strings; a hash match is confirmed by the statement's text. */
+type State = {
+    handle: i64; closed: bool; hashes: Vec<u64>; statements: Vec<i64>; used: Vec<bool>; hand: i64;
+    /** `PRAGMA data_version`, prepared once: each kept read asks it (Database.version). */
+    version: i64;
+    /** Active cursor statements, finalized by Database.dispose() if still open. */
+    cursors: Vec<i64>;
+};
+/** Prepared statements kept per database. When all are kept, a new one takes the place of one not run since the hand last
+ * passed it (the clock of an LRU): a full cache kept the first 64 texts for good, so a program that ran one-off SQL early
+ * (a migration, a feed) prepared its every later query on each run, twice the cost of a short query. */
+const KEPT: i64 = 64;
+/** The answers of the reads Database.kept keeps, by their text and values, and the version of the data they hold for
+ * (Database.version). A commit of another connection changes the version, and so does every statement of this connection
+ * that is not a kept read (a write, a transaction, a script; `writes` counts them): an answer never outlives its data. */
+type Answers = { version: string; byKey: Map<string, Rows>; rows: i64; writes: i64; };
+/** The bounds of the answers: a read of more rows is run each time, and a full set starts again empty. */
+const ANSWER_ENTRIES: i64 = 1024;
+const ANSWER_ROWS: i64 = 65536;
+/** The version Database.version read last, and the task turn and count of WRITES it read it at. */
+type Seen = { turn: i64; writes: i64; version: string; };
+/** The statements that may change data, of every connection in this process: one of them ends what a turn has seen. */
+const WRITES = Task.atomicGlobal("vok.sqlite.writes");
+/** An open SQLite database. */
+export type Database = { _state: Ref<State>; _answers: Ref<Answers>; _seen: Ref<Seen>; };
+function noAnswers(version: string, writes: i64): Answers {
+    return { version, byKey: new Map<string, Rows>(), rows: 0, writes };
+}
+
+const NULL_TYPE: i64 = 5;
+const BLOB_TYPE: i64 = 4;
+
+function failure(message: string): SqliteError { return { code: 0, message }; }
+function hasNul(value: string): bool { return value.includes("\u0000"); }
+function handleOf(self: Database): i64 throws SqliteError {
+    const s = Memory.load(self._state);
+    if (s.closed) { throw failure("database is closed"); }
+    return s.handle;
+}
+
+/** A file path, created when missing, or ":memory:". */
+export function open(path: string): Database throws SqliteError {
+    if (hasNul(path)) { throw failure("invalid path"); }
+    const handle = Sys.open(path);
+    const hashes: Vec<u64> = [];
+    const statements: Vec<i64> = [];
+    const used: Vec<bool> = [];
+    const cursors: Vec<i64> = [];
+    let version: i64;
+    try { version = Sys.prepare(handle, "PRAGMA data_version"); }
+    catch (error) { Sys.close(handle); throw error; }
+    return {
+        _state: Memory.create(({ handle, closed: false, hashes, statements, used, hand: 0, version, cursors } satisfies State)),
+        _answers: Memory.create(noAnswers("", 0)),
+        _seen: Memory.create(({ turn: -1, writes: 0, version: "" } satisfies Seen))
+    };
+}
+/** Closes the database. It does nothing after the first call. */
+export function Database.dispose(self: Database): bool {
+    // The state is this call's until it is stored: a second task that reaches it meanwhile faults, it does not
+    // write over what this one changed.
+    let s = Memory.take(self._state); let handle: i64 = 0;
+    try {
+        if (s.closed) { return false; }
+        s.closed = true;
+        for (const statement of s.cursors) {
+            try { Sys.reset(statement); Sys.clearBindings(statement); } finally { Sys.finalize(statement); }
+        }
+        for (const statement of s.statements) { Sys.finalize(statement); }
+        Sys.finalize(s.version);
+        s.hashes = []; s.statements = []; s.used = []; s.cursors = []; handle = s.handle;
+    } finally { Memory.store(self._state, s); }
+    return Sys.close(handle);
+}
+/** One statement with text parameters ($1-style or ?), all its rows read. It may change the data, so the kept answers go. */
+export function Database.query(self: Database, sql: string, params: Vec<Option<string>>): Rows throws SqliteError {
+    forget(self);
+    return ran(self, sql, params);
+}
+/** A read whose answer depends only on the data it reads (no clock, no random draw, no function with effects): its
+ * answer is kept until the data changes (Answers). A page asks the same reads many times; each ran as a new query. */
+export function Database.kept(self: Database, sql: string, params: Vec<Option<string>>): Rows throws SqliteError {
+    const version = self.version();
+    let answers = Memory.take(self._answers);
+    if (answers.version !== version) { answers = noAnswers(version, answers.writes); }
+    let key = sql;
+    for (const p of params) { key += p === undefined ? "\u0000-" : `\u0000${p.length}:${p}`; }
+    const known = answers.byKey.get(key);
+    Memory.store(self._answers, answers);
+    if (known !== undefined) { return known; }
+    const got = ran(self, sql, params);
+    if (got.rows.length <= ANSWER_ROWS) {
+        let kept = Memory.take(self._answers);
+        if (kept.version === version) {
+            const full = kept.byKey.size() >= ANSWER_ENTRIES || kept.rows + got.rows.length > ANSWER_ROWS;
+            if (full) { kept = noAnswers(version, kept.writes); }
+            kept.byKey.set(key, got); kept.rows += got.rows.length;
+        }
+        Memory.store(self._answers, kept);
+    }
+    return got;
+}
+/** The version of the data this connection reads now: the commits of other connections (PRAGMA data_version) and the
+ * statements of its own that may change it. Two reads in one version see the same data. Within one task turn the version
+ * read first stands (Task.turn) until a connection of this process changes data: the task has learned of no other
+ * commit since, so its reads may all be at that moment. Each step of the pragma otherwise takes and releases SQLite's
+ * file lock repeatedly. */
+export function Database.version(self: Database): string throws SqliteError {
+    const turn = Task.turn(); const writes = WRITES.load();
+    const seen = Memory.load(self._seen);
+    if (seen.turn === turn && seen.writes === writes) { return seen.version; }
+    // Its own statement, stepped directly: through `ran` (the statement cache, rows of text) it was a tenth of a page.
+    const s = Memory.load(self._state);
+    if (s.closed) { throw failure("database is closed"); }
+    let data = "";
+    try { if (Sys.step(s.version)) { data = Sys.columnText(s.version, 0); } } finally { Sys.reset(s.version); }
+    const version = `${data}:${Memory.load(self._answers).writes}`;
+    Memory.store(self._seen, ({ turn, writes, version } satisfies Seen));
+    return version;
+}
+/** The kept answers go, and the version moves on: this connection may change the data, and every connection reads its
+ * version again (WRITES). */
+function forget(self: Database): void {
+    const answers = Memory.take(self._answers);
+    Memory.store(self._answers, noAnswers("", answers.writes + 1));
+    WRITES.fetchAdd(1);
+}
+/** One statement, run with a kept prepared statement of its text. */
+function ran(self: Database, sql: string, params: Vec<Option<string>>): Rows throws SqliteError {
+    let s = Memory.take(self._state);
+    try {
+        if (s.closed) { throw failure("database is closed"); }
+        const hash = sql.hash();
+        for (const i of range(0, s.hashes.length)) {
+            if (s.hashes[i] === hash && Sys.sql(s.statements[i]) === sql) {
+                if (!s.used[i]) { s.used[i] = true; }
+                // Reset whatever the run left (rows unread after an error, bindings),
+                // so the next run starts from the first row with no parameters bound.
+                try {
+                    return run(s.handle, s.statements[i], params);
+                } finally {
+                    Sys.reset(s.statements[i]);
+                    Sys.clearBindings(s.statements[i]);
+                }
+            }
+        }
+        if (hasNul(sql)) { throw failure("invalid query"); }
+        const statement = Sys.prepare(s.handle, sql);
+        if (statement === 0) { return { columns: [], rows: [], affected: 0 }; }
+        // A failed run throws: the finally still keeps or finalizes the statement, or each failure leaks one.
+        try { return run(s.handle, statement, params); } finally {
+            Sys.reset(statement);
+            Sys.clearBindings(statement);
+            if (s.hashes.length < KEPT) {
+                s.hashes.push(hash); s.statements.push(statement); s.used.push(false);
+            } else {
+                while (s.used[s.hand]) { s.used[s.hand] = false; s.hand = (s.hand + 1) % KEPT; }
+                Sys.finalize(s.statements[s.hand]);
+                s.hashes[s.hand] = hash; s.statements[s.hand] = statement; s.hand = (s.hand + 1) % KEPT;
+            }
+        }
+    } finally { Memory.store(self._state, s); }
+}
+/** A cursor of one read: its statement steps one row at a time, so a reader holds no whole answer. The state is one
+ * record the cursor reads and writes through, so a caller that keeps it may let one place step it. */
+type CursorState = { statement: i64; columns: Vec<string>; done: bool; owner: Ref<State>; };
+/** A statement that streams rows until the caller disposes it. */
+export type Cursor = { state: Ref<CursorState>; };
+/** The cursor of the read `params` binds ($1.. or ?, as `query` takes them): rows step in, one at a time; blob
+ * columns are returned as lowercase hex. The statement is tracked by the database until `dispose` ends it. */
+export function Database.cursor(self: Database, sql: string, params: Vec<Option<string>>): Cursor throws SqliteError {
+    let s = Memory.take(self._state);
+    let statement: i64 = 0;
+    let columns: Vec<string> = [];
+    try {
+        if (s.closed) { throw failure("database is closed"); }
+        if (hasNul(sql)) { throw failure("invalid query"); }
+        statement = Sys.prepare(s.handle, sql);
+        if (statement !== 0) {
+            try { bind(statement, params); } catch (error) { Sys.finalize(statement); throw error; }
+            const count = Sys.columnCount(statement);
+            for (const i of range(0, count)) { columns.push(Sys.columnName(statement, i)); }
+            s.cursors.push(statement);
+        }
+    } finally { Memory.store(self._state, s); }
+    if (statement === 0) {
+        return { state: Memory.create(({ statement: 0, columns: [], done: true, owner: self._state } satisfies CursorState)) };
+    }
+    forget(self);
+    return { state: Memory.create(({ statement, columns, done: false, owner: self._state } satisfies CursorState)) };
+}
+/** The column names the read answers. */
+export function Cursor.columns(self: Cursor): Vec<string> { return Memory.load(self.state).columns; }
+/** The next row of the cursor (its cells as text, NULL none), or none at the end. */
+export function Cursor.step(self: Cursor): Option<Vec<Option<string>>> throws SqliteError {
+    // The state is this call's until it is stored: a second task that steps the cursor meanwhile faults.
+    let c = Memory.take(self.state); let row: Vec<Option<string>> = []; let more = false;
+    try {
+        if (c.statement !== 0 && !c.done) {
+            if (Memory.load(c.owner).closed) {
+                c.statement = 0; c.done = true;
+                throw failure("database is closed");
+            }
+            if (!Sys.step(c.statement)) { c.done = true; } else {
+                more = true;
+                for (const i of range(0, c.columns.length)) {
+                    const kind = Sys.columnKind(c.statement, i);
+                    if (kind === NULL_TYPE) { row.push(undefined); }
+                    else if (kind === BLOB_TYPE) { row.push(Text.hexEncode(Sys.columnBytes(c.statement, i))); }
+                    else { row.push(Sys.columnText(c.statement, i)); }
+                }
+            }
+        }
+    } finally { Memory.store(self.state, c); }
+    if (!more) { return Option.none(); }
+    return Option.some(row);
+}
+/** The cursor ends: its rows unread are dropped and its statement goes. */
+export function Cursor.dispose(self: Cursor): bool throws SqliteError {
+    let c = Memory.take(self.state);
+    try {
+        const by = c.statement;
+        if (by === 0) { return true; }
+        c.statement = 0;
+        c.done = true;
+        let s = Memory.take(c.owner);
+        let owned = false;
+        try {
+            let rest: Vec<i64> = [];
+            for (const st of s.cursors) {
+                if (st === by && !owned) { owned = true; } else { rest.push(st); }
+            }
+            s.cursors = rest;
+        } finally { Memory.store(c.owner, s); }
+        if (owned) {
+            try { Sys.reset(by); Sys.clearBindings(by); } finally { Sys.finalize(by); }
+        }
+        return true;
+    } finally { Memory.store(self.state, c); }
+}
+/** Binds each parameter of STATEMENT from PARAMS: $N and ?N are argument N, whatever their index; $x, :x, @x and a
+ * bare ? are argument = index. A bare ? beside named parameters is refused. The count is the highest argument. */
+function bind(statement: i64, params: Vec<Option<string>>): bool throws SqliteError {
+    const indexes = Sys.parameterCount(statement);
+    let argument: Vec<i64> = [];
+    let named = false;
+    let unnamed = false;
+    let numbered = false;
+    let highest: i64 = 0;
+    for (const index of range(1, indexes + 1)) {
+        const name = Sys.parameterName(statement, index);
+        let at = index;
+        if (name === "") { unnamed = true; }
+        else {
+            if (name.slice(0, 1) !== "?") { named = true; }
+            const n = numberOf(name);
+            if (n > 0) { at = n; numbered = true; }
+        }
+        argument.push(at);
+        if (at > highest) { highest = at; }
+    }
+    if (named && unnamed) { throw failure("a bare ? beside named parameters"); }
+    if (params.length !== highest) {
+        throw failure(numbered && params.length < highest ? `no argument ${highest}` : "wrong number of parameters");
+    }
+    for (const index of range(1, indexes + 1)) {
+        const value = params[argument[index - 1] - 1];
+        if (value !== undefined) {
+            if (hasNul(value)) { throw failure("invalid parameter"); }
+            Sys.bindText(statement, index, value);
+        } else { Sys.bindNull(statement, index); }
+    }
+    return true;
+}
+const DIGITS = "0123456789";
+/** N of a numbered name ($N or ?N), or 0 for any other name. */
+function numberOf(name: string): i64 {
+    const sigil = name.slice(0, 1);
+    if (sigil !== "$" && sigil !== "?") { return 0; }
+    const digits = name.slice(1);
+    if (digits.length === 0) { return 0; }
+    let n: i64 = 0;
+    for (const i of range(0, digits.length)) {
+        const digit = DIGITS.indexOf(digits.slice(i, i + 1));
+        if (digit < 0) { return 0; }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+/** Binds each parameter from its argument, then runs the statement. $N and ?N are argument N, whatever their index: an
+ * UPDATE that writes $2 before its WHERE reads $1 binds each by its number. $x, :x, @x and a bare ? are argument = index.
+ * A bare ? beside named parameters is refused (its argument has no name). The count is the highest argument. */
+function run(database: i64, statement: i64, params: Vec<Option<string>>): Rows throws SqliteError {
+    bind(statement, params);
+    const count = Sys.columnCount(statement);
+    let columns: Vec<string> = [];
+    for (const i of range(0, count)) { columns.push(Sys.columnName(statement, i)); }
+    let rows: Vec<Vec<Option<string>>> = [];
+    while (Sys.step(statement)) {
+        let row: Vec<Option<string>> = [];
+        for (const i of range(0, count)) {
+            const kind = Sys.columnKind(statement, i);
+            if (kind === NULL_TYPE) { row.push(undefined); }
+            else if (kind === BLOB_TYPE) { row.push(Text.hexEncode(Sys.columnBytes(statement, i))); }
+            else { row.push(Sys.columnText(statement, i)); }
+        }
+        rows.push(row);
+    }
+    let affected: i64 = 0;
+    if (count === 0) { affected = Sys.changes(database); }
+    return { columns, rows, affected };
+}
+/** A script of statements without parameters or results. */
+export function Database.exec(self: Database, sql: string): bool throws SqliteError {
+    const handle = handleOf(self);
+    forget(self);
+    if (hasNul(sql)) { throw failure("invalid script"); }
+    Sys.exec(handle, sql);
+    return true;
+}
+/** Work receives the same database and returns `T throws E`; `failure`
+ * projects this module's own SqliteError (BEGIN, COMMIT) into E. A
+ * success commits, an error (or a failed commit) rolls back. Work that ends
+ * the transaction itself is an error; transactions do not nest. It holds the
+ * write lock from its start (BEGIN IMMEDIATE), waiting for it as the busy
+ * timeout allows: in WAL mode a transaction that read first could not write
+ * once another connection had committed. */
+export function Database.transaction<T, E>(self: Database, work: (connection: Database) => T throws E, failure: (error: SqliteError) => E): T throws E {
+    let handle: i64;
+    try { handle = beginTransaction(self); } catch (error) { throw failure(error); }
+    let value: T;
+    try { value = work(self); } catch (error) { try { finishTransaction(self, handle, false); } catch {} throw error; }
+    try { finishTransaction(self, handle, true); } catch (error) { throw failure(error); }
+    return value;
+}
+function beginTransaction(self: Database): i64 throws SqliteError {
+    const handle = handleOf(self);
+    if (!Sys.autocommit(handle)) { throw failure("transaction requires an idle database"); }
+    self.exec("BEGIN IMMEDIATE");
+    return handle;
+}
+function finishTransaction(self: Database, handle: i64, success: bool): bool throws SqliteError {
+    if (Sys.autocommit(handle)) {
+        if (success) { throw failure("transaction work ended the transaction"); } return false;
+    }
+    if (success) {
+        try { self.exec("COMMIT"); return true; } catch (e) { rollback(self); throw e; }
+    }
+    rollback(self); return false;
+}
+/** A failed rollback closes the database rather than leave an uncertain one. */
+function rollback(self: Database): void {
+    try { self.exec("ROLLBACK"); } catch { self.dispose(); }
+}

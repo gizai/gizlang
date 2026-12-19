@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* A process isolated from the machine: a process per tenant.
- * A program started with GIZLANG_ISOLATE=1 in its environment (gizlang/system
+ * A program started with VOK_ISOLATE=1 in its environment (vok/system
  * SpawnOptions.isolated) confines itself before any of its code runs, while
- * it still has one thread (gizlang_run_main):
+ * it still has one thread (vok_run_main):
  *
  * - new user, mount, network, IPC, UTS and cgroup namespaces, its user
  *   mapped to itself, so it is no one outside and owns nothing there;
@@ -19,7 +19,7 @@
  *   other processes, or reach kernel interfaces with a history of escapes
  *   (bpf, perf, userfaultfd, keyrings, io_uring);
  * - no new machine code: executable mappings come only from files, files are
- *   executable only in its code folder (gizlang_isolate's CODE, read-only
+ *   executable only in its code folder (vok_isolate's CODE, read-only
  *   inside: a live host's generations, written by its builder outside), and
  *   anonymous executable memory, mprotect to executable and memfd are refused.
  *
@@ -91,7 +91,7 @@ static const long refused[] = {
 };
 
 /* TENANT adds the rules of an isolated tenant: sockets other than unix and IPv4, and new machine code, are refused. A
- * confined process (gizlang_confine_if_asked) keeps both: a renderer reaches the network and may compile code. OFFLINE
+ * confined process (vok_confine_if_asked) keeps both: a renderer reaches the network and may compile code. OFFLINE
  * (a confined process asked for no network) refuses IPv4 and IPv6 sockets. */
 static int filter(int tenant, int offline) {
 #ifndef ISOLATE_ARCH
@@ -128,7 +128,7 @@ static int filter(int tenant, int offline) {
     /* Only pathname unix sockets can add a capability after confinement.
      * Handed TCP listeners and their accepted sockets need no socket call. IPv4
      * sockets reach only the loopback of its own network namespace
-     * (loopback_up), where an in-process GizDB's loops talk. */
+     * (loopback_up), where an in-process VokDB's loops talk. */
     if (tenant) {
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0);
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 5);
@@ -217,8 +217,8 @@ static int separate(void) {
 /* A pivot does not revoke an open file or socket. Retain only explicit
  * capabilities: stdio, handed resource grants, and the live builder's two pipes. */
 static int descriptors(int input, int output) {
-    gizlang_replay_confined();
-    const char *text = getenv("GIZLANG_HANDED");
+    vok_replay_confined();
+    const char *text = getenv("VOK_HANDED");
     char *end; long handed = text ? strtol(text, &end, 10) : 0;
     if (text && (!*text || *end || handed < 0 || handed > 16)) { errno = EINVAL; return -1; }
     for (int fd = 3; fd < 3 + handed; fd++) {
@@ -237,7 +237,7 @@ static int descriptors(int input, int output) {
     return 0;
 }
 /* Its loopback comes up, alone in its network namespace, which routes no address outside: without it an in-process
- * GizDB, whose loops talk over 127.0.0.1, does not start in a hosted app. */
+ * VokDB, whose loops talk over 127.0.0.1, does not start in a hosted app. */
 static int loopback_up(void) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -277,7 +277,7 @@ static int confine(const char *code, int input, int output) {
         if (mount(path, path, NULL, MS_BIND, NULL)) return -1;
         if (mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL)) return -1;
     }
-    /* Its temporary files (System.temporaryDir: an in-process GizDB's pending
+    /* Its temporary files (System.temporaryDir: an in-process VokDB's pending
      * pages) stay in the folder, on its disk and quota: no /tmp is inside, and
      * without this every hosted app's store failed to start (QA 2026-10-16). */
     if (mkdir(".tmp", 0700) && errno != EEXIST) return -1;
@@ -296,30 +296,30 @@ static int confine(const char *code, int input, int output) {
 
 /* CODE: a folder under the working directory whose files may be executed
  * (NULL: none). */
-void gizlang_isolate_if_asked(const char *code, int input, int output) {
-    const char *asked = getenv("GIZLANG_ISOLATE");
+void vok_isolate_if_asked(const char *code, int input, int output) {
+    const char *asked = getenv("VOK_ISOLATE");
     if (!asked || strcmp(asked, "1")) return;
 #if defined(__linux__)
     /* Only a folder below the working directory: an absolute or upward CODE would make outside files executable. */
-    if (code && (!code[0] || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "gizlang: the isolated code folder must be a name under the working directory\n"); exit(71); }
-    if (confine(code, input, output) == 0) { unsetenv("GIZLANG_ISOLATE"); unsetenv("GIZLANG_ISOLATE_CODE"); return; }
-    fprintf(stderr, "gizlang: cannot isolate this process: %s\n", strerror(errno));
+    if (code && (!code[0] || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "vok: the isolated code folder must be a name under the working directory\n"); exit(71); }
+    if (confine(code, input, output) == 0) { unsetenv("VOK_ISOLATE"); unsetenv("VOK_ISOLATE_CODE"); return; }
+    fprintf(stderr, "vok: cannot isolate this process: %s\n", strerror(errno));
 #else
     (void)code;
     (void)input; (void)output;
-    fprintf(stderr, "gizlang: cannot isolate this process: only Linux can\n");
+    fprintf(stderr, "vok: cannot isolate this process: only Linux can\n");
 #endif
     exit(71);
 }
 
 /* A confined process: a program that runs untrusted content, such as a browser's renderer or the commands an agent
- * runs for a person. It is started with GIZLANG_CONFINE_READ and GIZLANG_CONFINE_WRITE, each a list of paths separated
- * by ':' (';' on Windows), and GIZLANG_CONFINE_NETWORK=0 when it may not reach the network, and confines itself before
+ * runs for a person. It is started with VOK_CONFINE_READ and VOK_CONFINE_WRITE, each a list of paths separated
+ * by ':' (';' on Windows), and VOK_CONFINE_NETWORK=0 when it may not reach the network, and confines itself before
  * any of its code runs; what it starts is confined the same way:
  *
  * - Linux: files (Landlock, where the kernel has it): only below the READ paths, read and executed, and below the WRITE
  *   paths, also written, made, removed and controlled (ioctl). Nothing else, such as the user's home, is reached. A
- *   path that does not exist is skipped. A kernel without Landlock (before Linux 5.13, and GizOS) leaves files as they
+ *   path that does not exist is skipped. A kernel without Landlock (before Linux 5.13, and VokOS) leaves files as they
  *   were. no_new_privs, and the seccomp filter of an isolated tenant without its socket and machine-code rules: no
  *   tracing or reading another process, no namespaces or mounts, no bpf, perf, userfaultfd, keyrings or io_uring; and,
  *   offline, no IPv4 or IPv6 socket;
@@ -329,8 +329,8 @@ void gizlang_isolate_if_asked(const char *code, int input, int output) {
  *   may: each WRITE folder is labeled Low first (inherited by what is below it). Files are read everywhere, and the
  *   network stays.
  *
- * A child that a Gizlang program starts with these variables, whatever its program, is confined before its program
- * starts: the start goes through this executable first (io.c gizlang_io_spawn; process.c exec_child on Linux and
+ * A child that a Vok program starts with these variables, whatever its program, is confined before its program
+ * starts: the start goes through this executable first (io.c vok_io_spawn; process.c exec_child on Linux and
  * macOS, confined_child below on Windows), which confines itself and then becomes, or starts, the program. If it cannot
  * be confined, or the program does not start, it exits with status 71 or 127 and runs nothing. */
 #if defined(__linux__)
@@ -385,13 +385,13 @@ static int landlock(const char *reads, const char *writes) {
     return failed ? -1 : 0;
 }
 #endif
-/* GIZLANG_REFUSE_CALLS=NAME[:ERRNO],...: the kernel refuses each named system call of this process and its children
+/* VOK_REFUSE_CALLS=NAME[:ERRNO],...: the kernel refuses each named system call of this process and its children
  * with ERRNO (12, ENOMEM, when not given), so a test walks the path of a refusal that otherwise comes only under load:
  * a thread's io_uring ring was refused only when six test programs ran at once, and the path after it ended the
  * server. NAME is one of refusable[] or a call's number. The filter is the kernel's: it sees every call, whoever
  * makes it, and a program without the variable pays nothing. A name it does not know ends the program (status 71). */
-void gizlang_refuse_calls_if_asked(void) {
-    const char *asked = getenv("GIZLANG_REFUSE_CALLS");
+void vok_refuse_calls_if_asked(void) {
+    const char *asked = getenv("VOK_REFUSE_CALLS");
     if (!asked || !*asked) return;
 #if defined(__linux__) && defined(ISOLATE_ARCH)
     static const struct { const char *name; long number; } refusable[] = {
@@ -415,7 +415,7 @@ void gizlang_refuse_calls_if_asked(void) {
         at += size;
         if (*at == ':') { error = strtol(at + 1, NULL, 10); at += 1 + strcspn(at + 1, ","); }
         if (number < 0 || error <= 0 || error > 4095 || (*at && *at != ',')) {
-            fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS=%s names a system call or an error number this runtime does not know\n", asked);
+            fprintf(stderr, "vok: VOK_REFUSE_CALLS=%s names a system call or an error number this runtime does not know\n", asked);
             _exit(71);
         }
         if (*at == ',') at++;
@@ -423,14 +423,14 @@ void gizlang_refuse_calls_if_asked(void) {
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((unsigned)error & SECCOMP_RET_DATA));
     }
     if (*at) {
-        fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS=%s names more than 32 system calls\n", asked);
+        fprintf(stderr, "vok: VOK_REFUSE_CALLS=%s names more than 32 system calls\n", asked);
         _exit(71);
     }
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     struct sock_fprog fprog = { (unsigned short)n, program };
     if (!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog)) return;
 #endif
-    fprintf(stderr, "gizlang: GIZLANG_REFUSE_CALLS: this system cannot refuse calls\n");
+    fprintf(stderr, "vok: VOK_REFUSE_CALLS: this system cannot refuse calls\n");
     _exit(71);
 }
 #if defined(__APPLE__)
@@ -558,7 +558,7 @@ static const wchar_t *after_word(const wchar_t *line) {
 }
 /* PLACES (';'-separated) without a Low label: what the parent of a confined child that it killed does, as the child's
  * first step could not (io.c process_exited). 0, or -1. */
-int gizlang_confine_release(const char *places) { return labeled(places, L"S:"); }
+int vok_confine_release(const char *places) { return labeled(places, L"S:"); }
 /* LINE at Low integrity, confined to the variables: READ (the places of the scope) without a label before and after it,
  * so no label that an earlier command left lets it write, and none stays; WRITE labeled Low while it runs. Its status;
  * on failure the program ends with 71. A command killed in the middle leaves its labels to the next one. */
@@ -568,65 +568,65 @@ static int confined_low(const char *reads, const char *writes, const wchar_t *li
         int cleared_reads = labeled(reads, L"S:");
         int cleared_writes = labeled(writes, L"S:");
         if (status >= 0 && cleared_reads == 0 && cleared_writes == 0) return status;
-        if (status >= 0) { fprintf(stderr, "gizlang: cannot take the Low label away again: Windows error %lu\n", (unsigned long)GetLastError()); return 71; }
-        fprintf(stderr, "gizlang: cannot start the confined program: Windows error %lu\n", (unsigned long)GetLastError());
+        if (status >= 0) { fprintf(stderr, "vok: cannot take the Low label away again: Windows error %lu\n", (unsigned long)GetLastError()); return 71; }
+        fprintf(stderr, "vok: cannot start the confined program: Windows error %lu\n", (unsigned long)GetLastError());
         return 127;
     }
-    fprintf(stderr, "gizlang: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
+    fprintf(stderr, "vok: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
     return 71;
 }
-/* The first step of a child that gizlang_io_spawn starts confined on Windows: this executable, as `SELF
- * gizlang:confined-child PROGRAM ARGS...`. Called from gizlang_run_main (outside DllMain and after UTF-8 argv setup)
+/* The first step of a child that vok_io_spawn starts confined on Windows: this executable, as `SELF
+ * vok:confined-child PROGRAM ARGS...`. Called from vok_run_main (outside DllMain and after UTF-8 argv setup)
  * so DLL loader lock and uninitialized __argc/__argv never skip confinement. */
-int gizlang_win32_confined_child(void) {
-    const char *r = getenv("GIZLANG_CONFINE_READ"); const char *w = getenv("GIZLANG_CONFINE_WRITE");
+int vok_win32_confined_child(void) {
+    const char *r = getenv("VOK_CONFINE_READ"); const char *w = getenv("VOK_CONFINE_WRITE");
     char *reads = r ? _strdup(r) : NULL; char *writes = w ? _strdup(w) : NULL;
-    _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE="); _putenv("GIZLANG_CONFINE_NETWORK=");
+    _putenv("VOK_CONFINE_READ="); _putenv("VOK_CONFINE_WRITE="); _putenv("VOK_CONFINE_NETWORK=");
     int status = confined_low(reads, writes, after_word(after_word(GetCommandLineW())));
     free(reads); free(writes);
     return status;
 }
 #endif
-void gizlang_confine_if_asked(void) {
-    const char *reads = getenv("GIZLANG_CONFINE_READ"); const char *writes = getenv("GIZLANG_CONFINE_WRITE");
+void vok_confine_if_asked(void) {
+    const char *reads = getenv("VOK_CONFINE_READ"); const char *writes = getenv("VOK_CONFINE_WRITE");
     if (!reads && !writes) return;
-    const char *network = getenv("GIZLANG_CONFINE_NETWORK");
+    const char *network = getenv("VOK_CONFINE_NETWORK");
     int offline = network && strcmp(network, "0") == 0;
 #if defined(__linux__)
     int confined = landlock(reads, writes);
     if (confined == 1) {
-        const char *strict = getenv("GIZLANG_CONFINE_STRICT");
+        const char *strict = getenv("VOK_CONFINE_STRICT");
         if (strict && strcmp(strict, "1") == 0) {
             errno = ENOSYS;
             confined = -1;
         }
     }
     if (confined >= 0 && filter(0, offline) == 0) {
-        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
+        unsetenv("VOK_CONFINE_READ"); unsetenv("VOK_CONFINE_WRITE"); unsetenv("VOK_CONFINE_NETWORK");
         return;
     }
-    fprintf(stderr, "gizlang: cannot confine this process: %s\n", strerror(errno));
+    fprintf(stderr, "vok: cannot confine this process: %s\n", strerror(errno));
 #elif defined(__APPLE__)
     (void)reads;
     if (sandboxed(writes, offline) == 0) {
-        unsetenv("GIZLANG_CONFINE_READ"); unsetenv("GIZLANG_CONFINE_WRITE"); unsetenv("GIZLANG_CONFINE_NETWORK");
+        unsetenv("VOK_CONFINE_READ"); unsetenv("VOK_CONFINE_WRITE"); unsetenv("VOK_CONFINE_NETWORK");
         return;
     }
-    fprintf(stderr, "gizlang: cannot confine this process: the sandbox profile was refused\n");
+    fprintf(stderr, "vok: cannot confine this process: the sandbox profile was refused\n");
 #elif defined(_WIN32)
     (void)offline;
     /* A program started with the variables by another program: it starts itself again at Low integrity. */
-    const char *low = getenv("GIZLANG_CONFINE_LOW");
+    const char *low = getenv("VOK_CONFINE_LOW");
     char *kept = writes ? _strdup(writes) : NULL; char *places = reads ? _strdup(reads) : NULL;
     /* _putenv changes the C library's environment and the system's, which a started program inherits. */
-    _putenv("GIZLANG_CONFINE_READ="); _putenv("GIZLANG_CONFINE_WRITE=");
-    _putenv("GIZLANG_CONFINE_NETWORK="); _putenv("GIZLANG_CONFINE_LOW=");
+    _putenv("VOK_CONFINE_READ="); _putenv("VOK_CONFINE_WRITE=");
+    _putenv("VOK_CONFINE_NETWORK="); _putenv("VOK_CONFINE_LOW=");
     if (low && strcmp(low, "1") == 0) return;  /* this program again, at Low integrity */
-    _putenv("GIZLANG_CONFINE_LOW=1");
+    _putenv("VOK_CONFINE_LOW=1");
     exit(confined_low(places, kept, GetCommandLineW()));
 #else
     (void)reads; (void)writes; (void)offline;
-    fprintf(stderr, "gizlang: cannot confine this process on this system\n");
+    fprintf(stderr, "vok: cannot confine this process on this system\n");
 #endif
     exit(71);
 }
@@ -635,13 +635,13 @@ void gizlang_confine_if_asked(void) {
  * runs in a cgroup (v2) of its own below the spawner's, which must be
  * delegated (systemd Delegate=yes): memory.max, cpu.max in thousandths of
  * a core, pids.max. The spawner makes the cgroup and passes it as
- * GIZLANG_CGROUP; the child moves itself in before any of its code runs
- * (gizlang_limits_enter_if_asked), so nothing it forks starts outside. A child that cannot move in exits 71 and runs nothing.
+ * VOK_CGROUP; the child moves itself in before any of its code runs
+ * (vok_limits_enter_if_asked), so nothing it forks starts outside. A child that cannot move in exits 71 and runs nothing.
  * An OOM kills the cgroup's largest process, not the whole cgroup: a live
  * host's optimizer (clang, 2 GB for gizstack.com's www) dies alone and the host
  * goes on serving its unoptimized generation; with memory.oom.group the host
  * died with it, restarted cold and optimized again (10/14, every ~10 min).
- * A child that dies leaves no process behind: gizlang_limits_remove kills them. */
+ * A child that dies leaves no process behind: vok_limits_remove kills them. */
 #if defined(__linux__)
 static char limits_base[4096];
 static pthread_mutex_t limits_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -665,7 +665,7 @@ static int limits_delegated(const char *dir) {
 static int limits_prepare(void) {
     if (__atomic_load_n(&limits_base[0], __ATOMIC_ACQUIRE)) return 0;
     char base[4096], leaf[4200];
-    if (gizlang_cgroup_folder(base, sizeof(base))) { errno = ENOTSUP; return -1; }
+    if (vok_cgroup_folder(base, sizeof(base))) { errno = ENOTSUP; return -1; }
     size_t length = strlen(base);
     if (length > 5 && strcmp(base + length - 5, "/self") == 0) base[length - 5] = 0;
     if (!limits_delegated(base)) { errno = EPERM; return -1; }
@@ -702,7 +702,7 @@ static int limit_file(const char *dir, const char *name, const char *value) {
 #endif
 /* A new cgroup with these limits (0: that one unlimited) in PATH (size
  * bytes); 0, or -1 with errno. */
-int gizlang_limits_create(int64_t memory, int64_t millicores, int64_t processes, char *path, size_t size) {
+int vok_limits_create(int64_t memory, int64_t millicores, int64_t processes, char *path, size_t size) {
 #if defined(__linux__)
     static unsigned long sequence;
     if (memory < 0 || millicores < 0 || processes < 0) { errno = EINVAL; return -1; }
@@ -732,7 +732,7 @@ int gizlang_limits_create(int64_t memory, int64_t millicores, int64_t processes,
 }
 /* The cgroup's processes killed (the child's leftover descendants) and the
  * cgroup removed, once the child has ended. */
-void gizlang_limits_remove(const char *path) {
+void vok_limits_remove(const char *path) {
 #if defined(__linux__)
     limit_file(path, "cgroup.kill", "1");
     for (int tries = 0; tries < 100 && rmdir(path) && errno == EBUSY; tries++) usleep(1000);
@@ -740,14 +740,14 @@ void gizlang_limits_remove(const char *path) {
     (void)path;
 #endif
 }
-void gizlang_limits_enter_if_asked(void) {
-    const char *path = getenv("GIZLANG_CGROUP");
+void vok_limits_enter_if_asked(void) {
+    const char *path = getenv("VOK_CGROUP");
     if (!path) return;
 #if defined(__linux__)
-    if (limit_file(path, "cgroup.procs", "0") == 0) { unsetenv("GIZLANG_CGROUP"); return; }
-    fprintf(stderr, "gizlang: cannot enter its resource limits: %s\n", strerror(errno));
+    if (limit_file(path, "cgroup.procs", "0") == 0) { unsetenv("VOK_CGROUP"); return; }
+    fprintf(stderr, "vok: cannot enter its resource limits: %s\n", strerror(errno));
 #else
-    fprintf(stderr, "gizlang: cannot enter its resource limits: only Linux can\n");
+    fprintf(stderr, "vok: cannot enter its resource limits: only Linux can\n");
 #endif
     exit(71);
 }

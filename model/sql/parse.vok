@@ -1,0 +1,1783 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The SQL parser: recursive descent over lex.vok's tokens into ast.vok's nodes. It accepts the
+// union of the dialects' syntax where they do not collide (LIMIT, TOP, FETCH FIRST and ROWNUM
+// limits; `::` and CAST; || and CONCAT; $1, ?, :name and @name parameters; [ ], " " and ` `
+// identifiers), so a statement written for SQLite, PostgreSQL, SQL Server or Oracle reads as
+// the same tree. Keywords are case-insensitive; identifiers keep their spelling and are compared
+// case-insensitively by the binder.
+import * as Task from "vok/task";
+import {signed, parseF64, parseI64, digitValue, join, asciiDigit} from "vok/text";
+import {Value, compareValues} from "../value.vok";
+import {DbError, dbError, positioned} from "../error.vok";
+import {isAggregate, isAggregateCall} from "./aggnames.vok";
+import {parseDecimal} from "../decimal.vok";
+import {Token, lex, IDENT, QUOTED, STRING, NUMBER, OP, END, keyword, engineNameOf} from "./lex.vok";
+import {
+    Expr,
+    Item,
+    From,
+    Cte,
+    Select,
+    Assign,
+    Conflict,
+    Statement,
+    exprAny,
+    expr,
+    columnRef,
+    exprOf,
+    lit,
+    select,
+    statement,
+    window
+} from "./ast.vok";
+import {hostSettingDenied} from "./catalog/gucs.vok";
+import {} from "./parsedml.vok";
+import {} from "./parsecreate.vok";
+import {} from "./parsegrant.vok";
+import {} from "./parseroutine.vok";
+import {} from "./parsecolumn.vok";
+import {} from "./parsecatalog.vok";
+import {} from "./parsealter.vok";
+import {} from "./parsequery.vok";
+import {} from "./parseexpr.vok";
+import {} from "./parsejson.vok";
+import {} from "./parsehierarchy.vok";
+
+/** `into`: the table of SELECT ... INTO (\u0001 first when TEMP), made as by CREATE TABLE AS. */
+/** `connecting`: inside CONNECT BY, where PRIOR reads the parent row. */
+export type Parser = {
+    toks: Vec<Token>;
+    at: i64;
+    params: i64;
+    error: string;
+    sql: string;
+    depth: i64;
+    /** The operands on the path from the statement's expression to the one read now (MAX_CHAIN). */
+    chain: i64;
+    into: string;
+    connecting: bool;
+    named: bool;
+    /** The tablespaces of USING INDEX TABLESPACE in the statement. */
+    indexSpaces: Vec<string>;
+    /** In an object type's body: the type's name, and whether the routine now read is a member (it takes SELF first). */
+    memberType: string;
+    memberSelf: bool;
+};
+/** Expressions nest at most this deep: deeper ones would exhaust the stack of the binder after the parser. */
+export const MAX_NESTING: i64 = 128;
+/** One expression chains at most this many operands (`a + b + c ...`, `x OR y OR ...`), counted along the path through
+ * the expressions it is nested in. A chain is a tree as deep as it is long: the binder exhausted its stack on a longer
+ * one, and at 80,000 the release of the tree ended the process, which no fault boundary holds. */
+export const MAX_CHAIN: i64 = 10000;
+
+/** PostgreSQL's OPERATOR(schema.op) (psql's \d writes OPERATOR(pg_catalog.~)) as the bare operator. */
+function operators(toks: Vec<Token>): Vec<Token> {
+    let out: Vec<Token> = [];
+    let changed = false;
+    let i: i64 = 0;
+    while (i < toks.length) {
+        const t = toks[i];
+        if (
+            t.kind === IDENT
+                && i + 1 < toks.length
+                && toks[i + 1].kind === OP
+                && toks[i + 1].text === "("
+                && keyword(t, "operator")
+        ) {
+            let j = i + 2;
+            while (
+                j + 1 < toks.length && toks[j].kind === IDENT && toks[j + 1].kind === OP && toks[j + 1].text === "."
+            ) {
+                j += 2;
+            }
+            if (j + 1 < toks.length && toks[j].kind === OP && toks[j + 1].kind === OP && toks[j + 1].text === ")") {
+                // Ordinary SQL keeps the lexer's vector; allocate only for a qualified operator.
+                if (!changed) { out = toks.slice(0, i); changed = true; }
+                out.push(toks[j]);
+                i = j + 2;
+                continue;
+            }
+        }
+        if (changed) { out.push(t); }
+        i += 1;
+    }
+    return changed ? out : toks;
+}
+type Parsed = { statements: Vec<Statement>; error: Option<string>; };
+/** Every statement of `sql`, or the first syntax error. The parser runs inside a fault boundary (Task.contained): a
+ * runtime fault of it fails this text as a syntax error does, not the caller's loop with every session on it. */
+export function parse(sql: string): Vec<Statement> throws string {
+    let got: Parsed = { statements: [], error: undefined };
+    try {
+        Task.contained(got, (out: mut Parsed): bool => {
+            try { out.statements = parsed(sql); } catch (m) { out.error = m; }
+            return true;
+        });
+    } catch (fault) { throw `the statement could not be parsed (runtime fault ${fault.code}): ${fault.described()}`; }
+    const failed = got.error;
+    if (failed !== undefined) { throw failed; }
+    return got.statements;
+}
+function parsed(sql: string): Vec<Statement> throws string {
+    const toks = operators(lex(sql));
+    let p: Parser = {
+        toks: toks,
+        at: 0,
+        params: 0,
+        error: "",
+        sql: sql,
+        depth: 0,
+        chain: 0,
+        into: "",
+        connecting: false,
+        named: false,
+        indexSpaces: [],
+        memberType: "",
+        memberSelf: false
+    };
+    let out: Vec<Statement> = [];
+    while (true) {
+        while (p.op(";")) {}
+        if (p.peek().kind === END) { break; }
+        const from = p.at; let s = p.statement();
+        if (p.error !== "") { throw p.error; }
+        s.named = p.named; p.named = false;
+        for (const i of range(from, p.at)) {
+            if (
+                i + 1 < p.at
+                    && p.toks[i].kind === IDENT
+                    && p.toks[i].text.toLowerCase() === "pg_temp"
+                    && p.toks[i + 1].text === "."
+            ) {
+                s.tempNamed = true;
+            }
+        }
+        if (p.into !== "" && s.op === "create_view") {
+            throw "\u00030A000views must not contain SELECT INTO";
+        }
+        if (p.into !== "") { throw "SELECT ... INTO is not allowed here"; }
+        out.push(s);
+        if (!p.op(";") && p.peek().kind !== END) { p.fail("expected ; or the end"); throw p.error; }
+    }
+    return out;
+}
+
+/** The operator whose function PostgreSQL names `name` (range_contains is @>), or "". */
+export function rangeOperator(name: string): string {
+    const n = name.toLowerCase();
+    if (!n.startsWith("range_") && !n.startsWith("multirange_") && !n.startsWith("elem_contained_by_")) { return ""; }
+    if (
+        n === "range_contains"
+            || n === "range_contains_elem"
+            || n === "range_contains_multirange"
+            || n === "multirange_contains_elem"
+            || n === "multirange_contains_range"
+            || n === "multirange_contains_multirange"
+    ) {
+        return "@>";
+    }
+    if (
+        n === "range_contained_by"
+            || n === "elem_contained_by_range"
+            || n === "elem_contained_by_multirange"
+            || n === "range_contained_by_multirange"
+            || n === "multirange_contained_by_range"
+            || n === "multirange_contained_by_multirange"
+    ) {
+        return "<@";
+    }
+    if (
+        n === "range_overlaps"
+            || n === "range_overlaps_multirange"
+            || n === "multirange_overlaps_range"
+            || n === "multirange_overlaps_multirange"
+    ) {
+        return "&&";
+    }
+    if (
+        n === "range_adjacent"
+            || n === "range_adjacent_multirange"
+            || n === "multirange_adjacent_range"
+            || n === "multirange_adjacent_multirange"
+    ) {
+        return "-|-";
+    }
+    if (
+        n === "range_before"
+            || n === "range_before_multirange"
+            || n === "multirange_before_range"
+            || n === "multirange_before_multirange"
+    ) {
+        return "<<";
+    }
+    if (
+        n === "range_after"
+            || n === "range_after_multirange"
+            || n === "multirange_after_range"
+            || n === "multirange_after_multirange"
+    ) {
+        return ">>";
+    }
+    if (
+        n === "range_overleft"
+            || n === "range_overleft_multirange"
+            || n === "multirange_overleft_range"
+            || n === "multirange_overleft_multirange"
+    ) {
+        return "&<";
+    }
+    if (
+        n === "range_overright"
+            || n === "range_overright_multirange"
+            || n === "multirange_overright_range"
+            || n === "multirange_overright_multirange"
+    ) {
+        return "&>";
+    }
+    if (n === "range_minus" || n === "multirange_minus") { return "-"; }
+    if (n === "range_union" || n === "multirange_union") { return "+"; }
+    if (n === "range_intersect" || n === "multirange_intersect") { return "*"; }
+    return "";
+}
+/** A binary operator OP of `args`; containment and overlap (@>, <@, &&) are calls (db/sql/functions/func.vok). */
+export function operatorExpr(op: string, args: Vec<Expr>): Expr {
+    if (op === "@>" || op === "<@" || op === "&&") {
+        let e = exprOf("call", args);
+        e.name = op === "@>" ? "\u0001contains" : op === "<@" ? "\u0001contained" : "\u0001overlaps";
+        return e;
+    }
+    return exprOf(op, args);
+}
+// ---- tokens ---------------------------------------------------------------------------------
+
+/** The token at the current position, which is not consumed. */
+export function Parser.peek(self: Parser): Token { return self.toks[self.at]; }
+/** The token K places past the current one, or the last token when that is past the end. */
+export function Parser.peekAt(self: Parser, k: i64): Token {
+    let i = self.at + k;
+    if (i >= self.toks.length) { i = self.toks.length - 1; }
+    return self.toks[i];
+}
+/** The Oracle error of a syntax error by what the parser expected: 0 for ORA-00900. */
+function oracleSyntax(why: string): i64 {
+    if (why === "expected )") { return 907; }
+    if (why === "expected (") { return 906; }
+    if (why === "expected =") { return 927; }
+    if (why === "expected FROM") { return 923; }
+    if (why === "expected SELECT") { return 928; }
+    if (why === "expected ; or the end") { return 933; }
+    if (why === "expected an expression") { return 936; }
+    if (why.startsWith("expected ") && why.byteSlice(9, why.byteLength).byteIndexOf(" ") < 0) { return 905; }
+    return 0;
+}
+/** Records a syntax error at the current token, unless one is already recorded, and stops the parse; WHY selects the Oracle error number when it has one. */
+export function Parser.fail(self: mut Parser, why: string): void {
+    if (self.error !== "") { return; }
+    const t = self.peek();
+    // PostgreSQL's wording; WHY stays out of the message as it does there. The position leads, between U+0004.
+    const near = t.kind === END ? "at end of input" : `at or near "${t.text}"`;
+    self.error = `\u0004${t.at}\u0004syntax error ${near}`;
+    const oracle = oracleSyntax(why);
+    if (oracle > 0) { self.error += `\u0005${oracle}`; }
+    // Stop consuming: every loop checks for END.
+    self.at = self.toks.length - 1;
+}
+/** Whether the next token is keyword `w` (case-insensitive, unquoted). */
+export function Parser.is(self: Parser, w: string): bool {
+    const t = self.peek();
+    return keyword(t, w);
+}
+/** Whether the token K places past the current one is the keyword W. */
+export function Parser.isAt(self: Parser, k: i64, w: string): bool {
+    const t = self.peekAt(k);
+    return keyword(t, w);
+}
+/** Consumes the keyword W when it is the current token; returns whether it did. */
+export function Parser.word(self: mut Parser, w: string): bool { if (self.is(w)) { self.at += 1; return true; } return false; }
+/** Consumes the keywords WS in order when they all follow; returns whether they did. */
+export function Parser.words(self: mut Parser, ws: Vec<string>): bool {
+    for (const k of range(0, ws.length)) { if (!self.isAt(k, ws[k])) { return false; } }
+    self.at += ws.length;
+    return true;
+}
+/** Consumes the keyword W, or records a syntax error and stops the parse. */
+export function Parser.expect(self: mut Parser, w: string): void { if (!self.word(w)) {
+    self.fail(`expected ${w.toUpperCase()}`);
+} }
+/** AND [NO] CHAIN after COMMIT or ROLLBACK: "chain" when a new transaction follows. */
+function Parser.chain(self: mut Parser): string {
+    if (!self.word("and")) { return ""; }
+    const no = self.word("no");
+    self.expect("chain");
+    if (no) { return ""; }
+    return "chain";
+}
+/** Consumes the operator O when it is the current token; returns whether it did. */
+export function Parser.op(self: mut Parser, o: string): bool {
+    const t = self.peek();
+    if (t.kind === OP && t.text === o) { self.at += 1; return true; }
+    return false;
+}
+/** Whether the current token is the operator O. */
+export function Parser.isOp(self: Parser, o: string): bool { const t = self.peek(); return t.kind === OP && t.text === o; }
+/** Consumes the operator O, or records a syntax error. */
+export function Parser.expectOp(self: mut Parser, o: string): void { if (!self.op(o)) { self.fail(`expected ${o}`); } }
+
+/** Words that end an expression or a list where an alias could stand. */
+export function reserved(w: string): bool {
+    const r = ["select", "from", "where", "group", "having", "order", "limit", "offset", "union", "intersect", "except", "on", "using", "join", "inner", "left",
+        "right",
+        "full",
+        "cross",
+        "natural",
+        "outer",
+        "as",
+        "and",
+        "or",
+        "not",
+        "is",
+        "in",
+        "between",
+        "like",
+        "ilike",
+        "glob",
+        "regexp",
+        "then",
+        "when",
+        "else",
+        "end",
+        "case",
+        "values",
+        "set",
+        "returning",
+        "into",
+        "fetch",
+        "window",
+        "for",
+        "lateral",
+        "with",
+        "asc",
+        "desc",
+        "nulls",
+        "collate",
+        "escape",
+        "over",
+        "filter",
+        "do",
+        "default",
+        "to",
+        "by",
+        "all",
+        "distinct",
+        "null",
+        "true",
+        "false",
+        "rows",
+        "range",
+        "partition",
+        "only",
+        "first",
+        "next",
+        "top",
+        "minus",
+        "connect",
+        "start",
+        "qualify",
+        "similar",
+        "create",
+        "grant"];
+    for (const x of r) { if (x === w) { return true; } }
+    return false;
+}
+/** An identifier: bare (not reserved here) or quoted. */
+export function Parser.ident(self: mut Parser): string {
+    const t = self.peek();
+    if (t.kind === QUOTED) { self.at += 1; return t.text; }
+    if (t.kind === IDENT) { self.at += 1; return t.text; }
+    self.fail("expected a name");
+    return "";
+}
+/** Whether the current token can be a name: a quoted identifier, or a plain identifier that is not reserved. */
+export function Parser.isName(self: Parser): bool {
+    const t = self.peek();
+    return t.kind === QUOTED || (t.kind === IDENT && !reserved(t.text.toLowerCase()));
+}
+/** Named windows fold bare identifiers, while quoted names retain their identity. */
+export function Parser.windowName(self: mut Parser): string {
+    const quoted = self.peek().kind === QUOTED;
+    const name = self.ident();
+    if (quoted) { return name; }
+    return name.toLowerCase();
+}
+/** A possibly qualified name a.b.c, as its parts. */
+export function Parser.qualified(self: mut Parser): Vec<string> {
+    let parts: Vec<string> = [self.ident()];
+    while (self.isOp(".")) { self.at += 1; parts.push(self.ident()); }
+    return parts;
+}
+/** An alias after AS, or a bare one when the next word is not reserved. */
+export function Parser.alias(self: mut Parser): string {
+    if (self.pivotNext()) { return ""; }
+    if (self.word("as")) {
+        const t = self.peek();
+        if (t.kind === STRING) { self.at += 1; return t.text; }
+        return self.ident();
+    }
+    // Oracle's t SAMPLE (p) is no alias.
+    if (self.is("sample") && (self.isAt(1, "block") || (self.peekAt(1).kind === OP && self.peekAt(1).text === "("))) {
+        return "";
+    }
+    // ASOF is no keyword (a column may be named so) but begins a join here.
+    if (
+        self.is("asof")
+            && (self.peekAt(1).text.toLowerCase() === "join" || self.peekAt(1).text.toLowerCase() === "left")
+    ) {
+        return "";
+    }
+    if (self.isName()) { return self.ident(); }
+    const t = self.peek();
+    if (t.kind === STRING) { self.at += 1; return t.text; }
+    return "";
+}
+/** A FROM alias's column names, each with a type in a function's column definition list: x(a int, b text). */
+export function Parser.aliasColumns(self: mut Parser, f0: From): From {
+    let f = f0;
+    self.expectOp("(");
+    if (self.op(")")) { return f; }
+    while (true) {
+        f.columns.push(self.ident());
+        if (self.isOp(",") || self.isOp(")")) { f.types.push(""); } else { f.types.push(self.declaredType()); }
+        if (!self.op(",")) { break; }
+    }
+    self.expectOp(")");
+    return f;
+}
+/** Parses a parenthesized list of names, such as (a, b), and returns them; an empty list is allowed. */
+export function Parser.names(self: mut Parser): Vec<string> {
+    let out: Vec<string> = [];
+    self.expectOp("(");
+    if (self.op(")")) { return out; }
+    out.push(self.ident());
+    while (self.op(",")) { out.push(self.ident()); }
+    self.expectOp(")");
+    return out;
+}
+
+// ---- statements -----------------------------------------------------------------------------
+
+/** Parses one statement at the current token: pg_dump's SELECT setval calls, Oracle's WITH FUNCTION form, a WITH clause before a data change, or a statement that its keyword starts. */
+export function Parser.statement(self: mut Parser): Statement {
+    // pg_dump's SELECT setval('sequence', value [, is_called]), one or more, moves each sequence (the session runs them
+    // as a statement). The arguments are expressions: literals, or an extended query's parameters ($1, $2::bigint).
+    if (self.is("select")) {
+        const from = self.at;
+        self.at += 1;
+        let calls: Vec<Statement> = [];
+        while (true) {
+            if (self.word("pg_catalog")) { self.op("."); }
+            if (!(self.word("setval") && self.op("("))) { calls = []; break; }
+            let s = statement("setval");
+            // The sequence is a literal or a parameter: 'seq'::regclass and $1::text name it by its text too.
+            let name = self.expression();
+            if (name.op === "cast" && (name.ty.toLowerCase() === "regclass" || name.ty.toLowerCase() === "text")) {
+                name = name.args[0];
+            }
+            if (self.error !== "" || (name.op !== "lit" && name.op !== "param") || !self.op(",")) {
+                self.error = ""; calls = []; break;
+            }
+            s.value = [name, self.expression()];
+            if (self.op(",")) { s.value.push(self.expression()); }
+            if (self.error !== "" || !self.op(")")) { self.error = ""; calls = []; break; }
+            calls.push(s);
+            if (!self.op(",")) { break; }
+        }
+        if (calls.length > 0 && (self.peek().kind === END || self.isOp(";"))) {
+            let s = calls[0];
+            for (const i of range(1, calls.length)) { s.inner.push(calls[i]); }
+            return s;
+        }
+        self.at = from;
+    }
+    // Oracle: WITH FUNCTION f ... ; query, functions that only the query sees (op with_function: `inner` the functions, then the query).
+    if (self.is("with") && (self.isAt(1, "function") || self.isAt(1, "procedure"))) {
+        let w = statement("with_function");
+        self.at += 1;
+        while (self.is("function") || self.is("procedure")) {
+            const kind = self.peek().text.toLowerCase(); self.at += 1;
+            w.inner.push(self.routine(kind, true, ""));
+            self.expectOp(";");
+        }
+        if (self.error !== "") { return w; }
+        w.inner.push(self.statement());
+        return w;
+    }
+    // WITH ctes INSERT | UPDATE | DELETE | MERGE: the statement, each CTE read in place.
+    if (self.is("with")) {
+        const from = self.at; self.at += 1;
+        const ctes = self.withList();
+        if (self.error === "" && (self.is("insert") || self.is("update") || self.is("delete") || self.is("merge"))) {
+            if (self.is("merge")) {
+                for (const c of ctes) {
+                    if (c.recursive) {
+                        self.failCode("42601", "WITH RECURSIVE is not supported for MERGE statement");
+                        return statement("select");
+                    }
+                }
+            }
+            let plain: Vec<Cte> = []; for (const c of ctes) { if (c.dml.length === 0) { plain.push(c); } }
+            return dmlWith(withInlined(self.statement(), plain), ctes);
+        }
+        if (self.error === "") { self.at = from; }
+    }
+    if (
+        self.is("select")
+            || self.is("with")
+            || self.is("values")
+            || self.isOp("(")
+            || (self.is("table") && self.peekAt(1).kind === IDENT)
+    ) {
+        let s = statement("select"); s.query = [self.query()];
+        if (self.into !== "") {
+            let c = statement("create_table");
+            c.asQuery = true;
+            c.what = "into";
+            c.query = s.query;
+            c.temporary = self.into.startsWith("\u0001");
+            c.table = self.into.replaceAll("\u0001", "");
+            self.into = "";
+            return c;
+        }
+        return dmlWith(s, []);
+    }
+    if (self.word("explain")) {
+        let s = statement("explain");
+        if (self.word("query")) { self.expect("plan"); }
+        if (self.word("analyze")) { s.what = "analyze"; }
+        self.word("verbose");
+        // PostgreSQL: EXPLAIN (ANALYZE [bool], COSTS off, FORMAT text, ...). Only ANALYZE changes what runs.
+        const query = self.peekAt(1).text.toLowerCase();
+        if (
+            s.what === ""
+                && self.isOp("(")
+                && query !== "select"
+                && query !== "with"
+                && query !== "values"
+                && query !== "("
+        ) {
+            self.at += 1;
+            while (self.error === "") {
+                if (self.peek().kind === END) { break; }
+                const option = self.peek().text.toLowerCase(); self.at += 1;
+                let on = true;
+                if (!self.isOp(",") && !self.isOp(")") && self.peek().kind !== END) {
+                    const v = self.peek().text.toLowerCase();
+                    self.at += 1;
+                    on = v !== "false" && v !== "off" && v !== "0";
+                }
+                if (option === "analyze" && on) { s.what = "analyze"; }
+                if (!self.op(",")) { break; }
+            }
+            self.expectOp(")");
+        }
+        s.inner = [self.statement()];
+        return s;
+    }
+    if (self.is("insert") || self.is("replace")) { return self.insert(); }
+    if (self.word("merge")) { return self.merge(); }
+    if (self.word("update")) { return self.update(); }
+    if (self.word("delete")) { return self.delete(); }
+    if (self.word("create")) { return self.create(); }
+    if (self.word("drop")) { return self.drop(); }
+    // SECURITY LABEL [FOR provider] ON object IS 'label': no label provider is loaded (Conn.work).
+    if (self.is("security") && self.isAt(1, "label")) {
+        self.at += 2; let s = statement("noop"); s.what = "SECURITY LABEL";
+        if (self.word("for")) { s.name = self.peek().text; self.at += 1; }
+        while (self.peek().kind !== END && !self.isOp(";")) { self.at += 1; }
+        return s;
+    }
+    // Oracle's RENAME old TO new of a table.
+    if (self.is("rename") && !self.isAt(1, "to")) {
+        self.at += 1;
+        self.word("table");
+        let s = statement("alter");
+        s.table = self.tableName();
+        self.expect("to");
+        s.action = "rename";
+        s.name = self.tableName();
+        return s;
+    }
+    if (self.word("alter")) {
+        // ALTER x ... OWNER TO r of an object other than a table carries the role in `inner` (op alter_owner): the
+        // session checks it can SET ROLE to r, and the statement runs as before.
+        const owner = self.ownerTo(); let s = self.alter();
+        if (owner !== "" && s.op !== "alter" && s.inner.length === 0) {
+            let o = statement("alter_owner");
+            o.name = owner;
+            s.inner = [o];
+        }
+        return s;
+    }
+    if (self.word("comment")) {
+        // COMMENT ON TABLE t | COLUMN t.c | VIEW v IS 'text'.
+        self.expect("on");
+        let s = statement("comment");
+        if (self.word("column")) {
+            s.what = "column";
+            const parts = self.qualified();
+            s.name = parts[parts.length - 1];
+            s.table = parts[parts.length - 2];
+        }
+        else if (self.is("table") || self.is("view") || (self.is("materialized") && self.isAt(1, "view"))) {
+            self.word("materialized");
+            self.at += 1;
+            s.what = "table";
+            s.table = self.tableName();
+        }
+        else {
+            // Another object (DOMAIN d, FUNCTION f(int), INDEX i, ...): its kind and its text up to IS.
+            s.what = "object"; let depth: i64 = 0; let text = "";
+            while (self.peek().kind !== END && !(depth === 0 && self.is("is"))) {
+                if (self.isOp("(")) { depth += 1; } else if (self.isOp(")")) { depth -= 1; }
+                if (text !== "") { text += " "; } text += self.peek().text.toLowerCase(); self.at += 1;
+            }
+            s.table = text;
+        }
+        self.expect("is");
+        if (self.word("null")) {
+            s.text = "";
+        } else if (self.peek().kind === STRING) {
+            s.text = self.peek().text;
+            self.at += 1;
+        } else {
+            self.fail("expected the comment as a string");
+        }
+        return s;
+    }
+    if (self.word("copy")) { return self.copy(); }
+    // BACKUP [DATABASE] TO 'directory': an online base backup (the server runs it).
+    if (self.word("backup")) {
+        let s = statement("backup"); self.word("database");
+        if (!self.word("to") || self.peek().kind !== STRING) { self.fail("expected BACKUP TO 'directory'"); return s; }
+        s.text = self.peek().text; self.at += 1;
+        return s;
+    }
+    // LOG's final string is the branch identity: a matching byte offset cannot prove ancestry.
+    if (self.word("replication")) {
+        let s = statement("replication"); s.name = self.ident().toLowerCase();
+        while (self.peek().kind === NUMBER) {
+            if (s.text !== "") { s.text += " "; }
+            s.text += self.peek().text;
+            self.at += 1;
+        }
+        if (
+            ["log", "vote", "base", "join", "add", "remove", "slot", "unslot", "logical", "note"].includes(s.name)
+                && self.peek().kind === STRING
+        ) {
+            s.text += ` ${self.peek().text}`;
+            self.at += 1;
+        }
+        return s;
+    }
+    if (self.word("grant")) { return self.grant("grant"); }
+    if (self.word("revoke")) { return self.grant("revoke"); }
+    if (self.word("truncate")) {
+        // PostgreSQL's list of tables is in `columns` after the first. ONLY: `options` "only" for the first, and `what`
+        // one letter for each later one ("o" ONLY, "-" not). `method` "cascade"; `action` "restart" (RESTART IDENTITY).
+        let s = statement("truncate");
+        self.word("table");
+        if (self.word("only")) { s.options = "only"; }
+        s.table = self.tableName();
+        self.op("*");
+        while (self.op(",")) {
+            s.what += self.word("only") ? "o" : "-";
+            s.columns.push(self.tableName());
+            self.op("*");
+        }
+        while (true) {
+            if (self.word("cascade")) {
+                s.method = "cascade";
+            } else if (self.word("restart")) {
+                s.action = "restart";
+            } else if (!(self.word("continue") || self.word("identity") || self.word("restrict"))) {
+                break;
+            }
+        }
+        return s;
+    }
+    // DECLARE name [BINARY] [[NO] SCROLL] CURSOR [WITH[OUT] HOLD] FOR query: `what` is "hold" or "".
+    if (self.is("declare") && self.peekAt(1).kind === IDENT) {
+        let k: i64 = 2;
+        // `method`: "no scroll" or "scroll" as written, else "".
+        let scroll = ""; let binary = false;
+        while (
+            self.isAt(k, "binary")
+                || self.isAt(k, "insensitive")
+                || self.isAt(k, "asensitive")
+                || self.isAt(k, "no")
+                || self.isAt(k, "scroll")
+        ) {
+            if (self.isAt(k, "binary")) { binary = true; }
+            if (self.isAt(k, "scroll")) {
+                if (self.isAt(k - 1, "no")) { scroll = "no scroll"; } else { scroll = "scroll"; }
+            }
+            k += 1;
+        }
+        if (self.isAt(k, "cursor")) {
+            self.at += 1;
+            let s = statement("declare_cursor");
+            s.name = self.ident().toLowerCase();
+            s.method = scroll;
+            if (binary) { s.options = "binary"; }
+            self.at += k - 1;
+            if (self.word("with")) {
+                self.expect("hold");
+                s.what = "hold";
+            } else if (self.word("without")) {
+                self.expect("hold");
+            }
+            self.expect("for");
+            const inner = self.statement();
+            if (inner.op !== "select") { self.fail("DECLARE CURSOR takes a query"); }
+            s.inner.push(inner);
+            return s;
+        }
+    }
+    // FETCH or MOVE [direction] [FROM | IN] name: `what` is the direction (next, prior, first, last,
+    // absolute, relative, forward, backward) and `text` its count ("all" or an integer).
+    if (self.is("fetch") || self.is("move")) {
+        let s = statement(self.ident().toLowerCase());
+        s.what = "forward"; s.text = "1";
+        if (self.word("next")) {} else if (self.word("prior")) { s.what = "backward"; }
+        else if (self.word("first")) {
+            s.what = "absolute";
+        } else if (self.word("last")) {
+            s.what = "absolute";
+            s.text = "-1";
+        }
+        else if (self.word("absolute")) { s.what = "absolute"; s.text = self.count(); }
+        else if (self.word("relative")) { s.what = "relative"; s.text = self.count(); }
+        else if (self.word("all")) { s.text = "all"; }
+        else if (self.word("forward") || self.word("backward")) {
+            s.what = self.toks[self.at - 1].text.toLowerCase();
+            if (self.word("all")) {
+                s.text = "all";
+            } else if (!self.is("from")
+                    && !self.is("in")
+                    && (self.peek().kind === NUMBER || self.isOp("-") || self.isOp("+"))) {
+                        s.text = self.count();
+                    }
+        }
+        else if (self.peek().kind === NUMBER || self.isOp("-") || self.isOp("+")) { s.text = self.count(); }
+        if (!self.word("from")) { self.word("in"); }
+        s.name = self.ident().toLowerCase();
+        return s;
+    }
+    if (self.word("close")) {
+        let s = statement("close_cursor");
+        if (!self.word("all")) { s.name = self.ident().toLowerCase(); }
+        return s;
+    }
+    if (self.is("declare") || (self.is("begin") && self.blockFollows())) {
+        let s = statement("do");
+        s.method = "plsql";
+        s.text = self.blockText();
+        return s;
+    }
+    if (self.word("do")) {
+        let s = statement("do"); s.method = "plpgsql";
+        if (self.word("language")) { s.method = self.ident().toLowerCase(); }
+        if (self.peek().kind !== STRING) { self.fail("expected the block as a string"); return s; }
+        s.text = self.peek().text; self.at += 1;
+        if (self.word("language")) { s.method = self.ident().toLowerCase(); }
+        return s;
+    }
+    if (self.word("begin") || self.words(["start", "transaction"])) {
+        const start = self.toks[self.at - 1].text.toLowerCase() === "transaction";
+        self.word("deferred");
+        self.word("immediate");
+        self.word("exclusive");
+        self.word("transaction");
+        self.word("tran");
+        self.word("work");
+        let s = statement("begin"); if (start) { s.what = "START TRANSACTION"; }
+        // Modes in any order, commas between them: ISOLATION LEVEL, READ ONLY or READ WRITE, [NOT] DEFERRABLE.
+        let more = true;
+        while (more) {
+            if (self.words(["isolation", "level"])) {
+                if (self.words(["read", "committed"])) {
+                    s.text += "read committed ";
+                } else if (self.words(["read", "uncommitted"])) {
+                    s.text += "read uncommitted ";
+                }
+                else if (self.words(["repeatable", "read"])) {
+                    s.text += "repeatable read ";
+                } else if (self.word("serializable")) {
+                    s.text += "serializable ";
+                } else if (self.word("snapshot")) {
+                    s.text += "snapshot ";
+                }
+                else { self.fail("expected an isolation level"); return s; }
+            } else if (self.words(["read", "only"])) { s.text += "read only "; }
+            else if (self.words(["read", "write"])) { s.text += "read write "; }
+            else if (self.words(["not", "deferrable"])) {} else if (self.word("deferrable")) {
+                s.text += "deferrable ";
+            }
+            else { more = false; }
+            if (more) { self.op(","); }
+        }
+        return s;
+    }
+    // Two-phase commit: PREPARE TRANSACTION, COMMIT PREPARED, ROLLBACK PREPARED (Conn.statementBacking).
+    if (
+        self.words(["prepare", "transaction"])
+            || self.words(["commit", "prepared"])
+            || self.words(["rollback", "prepared"])
+    ) {
+        let s = statement("two_phase");
+        s.what = self.toks[self.at - 2].text.toLowerCase();
+        s.name = self.peek().text;
+        self.at += 1;
+        return s;
+    }
+    if (self.word("commit") || self.word("end")) {
+        self.word("transaction");
+        self.word("tran");
+        self.word("work");
+        let s = statement("commit");
+        s.text = self.chain();
+        return s;
+    }
+    // REASSIGN OWNED BY a, ... TO b: `columns` the old owners, `name` the new.
+    if (self.words(["reassign", "owned", "by"])) {
+        let r = statement("noop");
+        r.what = "REASSIGN OWNED";
+        r.columns = self.roleNames();
+        self.expect("to");
+        r.name = self.roleNames()[0];
+        while (self.peek().kind !== END && !self.isOp(";")) { self.at += 1; }
+        return r;
+    }
+    // LOAD 'library': plpgsql is built in; VokDB loads no other library.
+    if (self.word("load")) {
+        let r = statement("noop"); r.what = "LOAD"; const lib = self.peek().text; self.at += 1;
+        if (lib !== "plpgsql" && lib !== "$libdir/plpgsql") {
+            self.failCode("58P01", `could not access file "${lib}": No such file or directory`);
+        }
+        return r;
+    }
+    // ABORT is ROLLBACK; DISCARD, LISTEN, UNLISTEN and NOTIFY change nothing here.
+    if (self.is("discard") || self.is("listen") || self.is("unlisten") || self.is("notify")) {
+        let s = statement("noop"); s.what = self.peek().text.toUpperCase(); self.at += 1;
+        if (s.what === "DISCARD") {
+            s.what += ` ${self.peek().text.toUpperCase()}`;
+            if (s.what === "DISCARD TEMPORARY") { s.what = "DISCARD TEMP"; }
+        }
+        while (self.peek().kind !== END && !self.isOp(";")) { self.at += 1; }
+        return s;
+    }
+    if (self.word("rollback") || self.word("abort")) {
+        self.word("transaction"); self.word("tran"); self.word("work");
+        if (self.word("to")) {
+            self.word("savepoint");
+            let s = statement("rollback_to");
+            s.name = self.ident();
+            return s;
+        }
+        let s = statement("rollback"); s.text = self.chain(); return s;
+    }
+    if (self.word("savepoint")) { let s = statement("savepoint"); s.name = self.ident(); return s; }
+    if (self.word("release")) { self.word("savepoint"); let s = statement("release"); s.name = self.ident(); return s; }
+    if (self.word("pragma")) {
+        let s = statement("pragma");
+        const parts = self.qualified();
+        s.name = parts[parts.length - 1].toLowerCase();
+        if (self.op("=")) { s.text = self.pragmaValue(); }
+        else if (self.op("(")) { s.text = self.pragmaValue(); self.expectOp(")"); }
+        return s;
+    }
+    // SET TIME ZONE x is SET timezone TO x (and RESET TIME ZONE is RESET timezone).
+    if (self.word("set")) {
+        let s = statement("set");
+        if ((self.is("local") || self.is("session")) && self.isAt(1, "time") && self.isAt(2, "zone")) {
+            s.text = `${self.peek().text} `;
+            self.at += 1;
+        }
+        if (self.is("time") && self.isAt(1, "zone")) { s.text += "timezone to "; self.at += 2; }
+        while (self.peek().kind !== END && !self.isOp(";")) { s.text += `${self.peek().text} `; self.at += 1; }
+        return s;
+    }
+    // RESET x is SET x TO DEFAULT.
+    if (self.word("reset")) {
+        let s = statement("set");
+        s.what = "RESET";
+        if (self.is("time") && self.isAt(1, "zone")) { s.text = "timezone "; self.at += 2; }
+        while (self.peek().kind !== END && !self.isOp(";")) { s.text += `${self.peek().text} `; self.at += 1; }
+        s.text += "to default";
+        return s;
+    }
+    if (self.word("show")) {
+        let s = statement("show");
+        while (self.peek().kind !== END && !self.isOp(";")) { s.name += self.peek().text.toLowerCase(); self.at += 1; }
+        return s;
+    }
+    // REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA] (Conn.refreshMatview).
+    if (self.words(["refresh", "materialized", "view"])) {
+        let s = statement("alter_view");
+        s.what = "REFRESH MATERIALIZED VIEW";
+        s.action = "other";
+        if (self.word("concurrently")) { s.options = "concurrently"; }
+        s.name = self.tableName().toLowerCase();
+        // WITH NO DATA empties the view and marks it not populated (`text` "no data").
+        if (self.words(["with", "no", "data"])) { s.text = "no data"; } else { self.words(["with", "data"]); }
+        while (self.peek().kind !== END && !self.isOp(";")) { self.at += 1; }
+        return s;
+    }
+    // VACUUM, ANALYZE and REINDEX keep their options (`options`, lower case, "," between), their tables as
+    // "name\u0002col,col" (`columns`) and REINDEX's object kind (`what`); the rest of a maintenance statement is skipped.
+    if (
+        self.word("analyze")
+            || self.word("vacuum")
+            || self.word("reindex")
+            || self.word("checkpoint")
+            || self.word("lock")
+            || self.word("cluster")
+    ) {
+        let s = statement("maintain");
+        s.name = self.toks[self.at - 1].text.toLowerCase();
+        if (s.name === "analyze" || s.name === "vacuum" || s.name === "reindex") {
+            let opts: Vec<string> = [];
+            if (self.op("(")) {
+                let part = ""; let depth: i64 = 0;
+                while (self.peek().kind !== END && !(depth === 0 && self.isOp(")"))) {
+                    if (self.isOp("(")) { depth += 1; } else if (self.isOp(")")) { depth -= 1; }
+                    if (depth === 0 && self.isOp(",")) {
+                        opts.push(part.trim());
+                        part = "";
+                    } else {
+                        part += ` ${self.peek().text.toLowerCase()}`;
+                    }
+                    self.at += 1;
+                }
+                self.op(")"); if (part.trim() !== "") { opts.push(part.trim()); }
+            }
+            if (s.name === "reindex") {
+                for (const w of ["index", "table", "schema", "database", "system"]) {
+                    if (s.what === "" && self.word(w)) { s.what = w; }
+                }
+                if (self.word("concurrently")) { opts.push("concurrently"); }
+                if (self.peek().kind === IDENT || self.peek().kind === QUOTED) {
+                    s.columns.push(`${self.tableName().toLowerCase()}\u0002`);
+                }
+            } else {
+                for (const w of ["full", "freeze", "verbose", "analyze", "analyse"]) {
+                    if (self.word(w)) { opts.push(w); }
+                }
+                // Oracle's ANALYZE TABLE t COMPUTE STATISTICS: only the table counts.
+                if (s.name === "analyze") { self.word("table"); }
+                while (self.peek().kind === IDENT || self.peek().kind === QUOTED) {
+                    let item = `${self.tableName().toLowerCase()}\u0002`;
+                    if (self.op("(")) {
+                        let cols: Vec<string> = [self.ident().toLowerCase()];
+                        while (self.op(",")) { cols.push(self.ident().toLowerCase()); }
+                        self.expectOp(")");
+                        for (const i of range(0, cols.length)) { if (i > 0) { item += ","; } item += cols[i]; }
+                    }
+                    s.columns.push(item);
+                    if (!self.op(",")) { break; }
+                }
+            }
+            for (const i of range(0, opts.length)) { if (i > 0) { s.options += ","; } s.options += opts[i]; }
+        }
+        // LOCK [TABLE] [ONLY] name [*], ... [IN mode MODE] [NOWAIT]: the tables, and the mode in `what`.
+        if (s.name === "lock") {
+            self.word("table");
+            while (true) {
+                const only = self.word("only");
+                s.columns.push(`${self.tableName().toLowerCase()}\u0002${only ? "\u0002only" : ""}`);
+                self.op("*");
+                if (!self.op(",")) { break; }
+            }
+            s.what = "access exclusive";
+            if (self.word("in")) {
+                let mode = "";
+                while (self.peek().kind !== END && !self.is("mode")) {
+                    mode += ` ${self.peek().text.toLowerCase()}`;
+                    self.at += 1;
+                }
+                s.what = mode.trim();
+                self.word("mode");
+            }
+        }
+        // CLUSTER [(options) | VERBOSE] [table [USING index]] | CLUSTER index ON table: the table in `columns`, the
+        // index in `method`.
+        if (s.name === "cluster") {
+            if (self.op("(")) { while (self.peek().kind !== END && !self.isOp(")")) { self.at += 1; } self.op(")"); }
+            self.word("verbose");
+            if (self.peek().kind === IDENT || self.peek().kind === QUOTED) {
+                const first = self.tableName().toLowerCase();
+                if (self.word("on")) { s.method = first; s.columns.push(`${self.tableName().toLowerCase()}\u0002`); }
+                else {
+                    s.columns.push(`${first}\u0002`);
+                    if (self.word("using")) { s.method = self.ident().toLowerCase(); }
+                }
+            }
+        }
+        while (self.peek().kind !== END && !self.isOp(";")) { self.at += 1; }
+        return s;
+    }
+    // PREPARE name [(type, ...)] AS statement; EXECUTE name(args) parses as a call (below).
+    if (self.word("prepare")) {
+        let s = statement("prepare");
+        s.name = self.peek().text.toLowerCase(); self.at += 1;
+        if (self.op("(")) {
+            s.columns.push(self.typeName());
+            while (self.op(",")) { s.columns.push(self.typeName()); }
+            self.expectOp(")");
+        }
+        self.expect("as");
+        const from = self.at;
+        s.inner.push(self.statement());
+        s.text = self.source(from, self.at);
+        return s;
+    }
+    if (self.word("deallocate")) {
+        let s = statement("deallocate");
+        self.word("prepare");
+        if (!self.word("all")) { s.name = self.peek().text.toLowerCase(); self.at += 1; }
+        return s;
+    }
+    if (self.word("call") || self.word("exec") || self.word("execute")) {
+        let s = statement("call");
+        if (self.toks[self.at - 1].text.toLowerCase() === "execute") { s.what = "execute"; }
+        s.name = self.routineName();
+        if (self.op("(")) {
+            if (!self.op(")")) {
+                s.value.push(self.argument());
+                while (self.op(",")) { s.value.push(self.argument()); }
+                self.expectOp(")");
+            }
+        } else if (self.peek().kind !== END && !self.isOp(";")) {
+            // SQL Server: EXEC p 1, 2.
+            s.value.push(self.expression()); while (self.op(",")) { s.value.push(self.expression()); }
+        }
+        return s;
+    }
+    self.fail("expected a statement");
+    return statement("noop");
+}
+function Parser.pragmaValue(self: mut Parser): string {
+    const t = self.peek();
+    if (t.kind === OP && t.text === "-") { self.at += 1; return `-${self.peek().text}`; }
+    self.at += 1;
+    return t.text;
+}
+/** A qualified name as a table is stored: SCHEMA.NAME in a schema of its own (pgml too), the bare
+ * name in the one database's default schema (public, main, dbo) and in the catalogs (FROM keeps those in From.schema). */
+/** The stored name of the relation TEXT names as regclass input does ('"public"."s"', 'App.S'): an unquoted part
+ * folded to lowercase, a quoted one as engineNameOf keeps it, then kept. TEXT lowercased when it is no such name. */
+export function relationText(text: string, dialect: string): string {
+    let toks: Vec<Token> = [];
+    try { const t = lex(text); toks = t; } catch { return text.toLowerCase(); }
+    let parts: Vec<string> = []; let at: i64 = 0;
+    while (at < toks.length && (toks[at].kind === IDENT || toks[at].kind === QUOTED)) {
+        parts.push(toks[at].kind === QUOTED ? engineNameOf(toks[at].text, dialect) : toks[at].text.toLowerCase());
+        at += 1;
+        if (at < toks.length && toks[at].kind === OP && toks[at].text === ".") { at += 1; } else { break; }
+    }
+    if (parts.length === 0 || at >= toks.length || toks[at].kind !== END) { return text.toLowerCase(); }
+    return kept(parts);
+}
+/** The name of a qualified name as the catalog keeps it: its last part, with its schema before it unless the schema is a default one such as public or pg_catalog. */
+export function kept(parts: Vec<string>): string {
+    const last = parts[parts.length - 1];
+    if (parts.length === 1) { return last; }
+    const schema = parts[parts.length - 2].toLowerCase();
+    if ("|public|main|dbo|temp|pg_temp|pg_catalog|information_schema|sys|".includes(`|${schema}|`)) { return last; }
+    return `${schema}.${last}`;
+}
+/** The schema of a name as kept stores it: its prefix, or `home` for an unqualified one. */
+export function schemaOfName(name: string, home: string): string {
+    const dot = name.byteIndexOf(".");
+    if (dot <= 0) { return home; }
+    return name.byteSlice(0, dot);
+}
+/** A name as kept stores it, without its schema. */
+export function bareName(name: string): string { return name.byteSlice(name.byteIndexOf(".") + 1, name.byteLength); }
+/** A stored relation's name as PostgreSQL shows it: without its schema, and a temporary one (pg_temp_STAMP_NAME,
+ * pg_temp_vSTAMP_NAME, or pg_temp_STAMP_K_NAME when another table took the name, Conn.work) without its prefix. */
+export function shownName(physical: string): string {
+    if (!physical.startsWith("pg_temp_")) {
+        return physical.byteSlice(physical.byteLastIndexOf(".") + 1, physical.byteLength);
+    }
+    let rest = physical.byteSlice(8, physical.byteLength);
+    let at = rest.byteIndexOf("_");
+    if (at < 0) { return physical; }
+    rest = rest.byteSlice(at + 1, rest.byteLength); at = rest.byteIndexOf("_");
+    if (at > 0 && onlyDigits(rest.byteSlice(0, at))) { return rest.byteSlice(at + 1, rest.byteLength); }
+    return rest;
+}
+function onlyDigits(t: string): bool {
+    for (const c of utf8(t)) { if (c < 48u || c > 57u) { return false; } }
+    return t !== "";
+}
+/** A table name, possibly schema-qualified: SCHEMA.NAME for the catalogs and kept()'s schemas. */
+export function Parser.tableName(self: mut Parser): string {
+    const parts = self.qualified();
+    if (parts.length === 1) { return parts[0]; }
+    const schema = parts[parts.length - 2].toLowerCase();
+    if (schema === "information_schema" || schema === "pg_catalog" || schema === "sys") {
+        return `${schema}.${parts[parts.length - 1]}`;
+    }
+    return kept(parts);
+}
+
+/** A type name as the catalog keys it: lower case, single spaces, PostgreSQL's internal names for the usual aliases. */
+export function normalType(t0: string): string {
+    let t = t0.trim().toLowerCase(); while (t.includes("  ")) { t = t.replaceAll("  ", " "); }
+    t = t.withoutPrefix("pg_catalog.");
+    if (t.endsWith("[]")) { return `${normalType(t.byteSlice(0, t.byteLength - 2))}[]`; }
+    if (t === "integer" || t === "int") { return "int4"; }
+    if (t === "bigint") { return "int8"; }
+    if (t === "smallint") { return "int2"; }
+    if (t === "double precision" || t === "float") { return "float8"; }
+    if (t === "real") { return "float4"; }
+    if (t === "boolean") { return "bool"; }
+    if (t === "character varying") { return "varchar"; }
+    if (t === "character" || t === "char") { return "bpchar"; }
+    if (t === "decimal") { return "numeric"; }
+    if (t === "timestamp without time zone") { return "timestamp"; }
+    if (t === "timestamp with time zone") { return "timestamptz"; }
+    if (t === "time without time zone") { return "time"; } if (t === "time with time zone") { return "timetz"; }
+    return t;
+}
+/** The expression of generated SQL text. */
+export function snippet(text: string): Expr {
+    const s = parse(`SELECT ${text}`).valueOr([]);
+    if (s.length === 1 && s[0].query.length === 1 && s[0].query[0].items.length === 1) {
+        return s[0].query[0].items[0].expr;
+    }
+    return lit({ kind: "null" });
+}
+/** `left`, `item`: a cross join. When `item` is B JOIN LATERAL R (inner or left), R may read `left` too, so the cross
+ * join goes under it: (left, B) JOIN LATERAL R, the same rows. */
+export function commaJoin(left: From, item: From): From {
+    if (
+        item.kind === "join"
+            && item.alias === ""
+            && item.using.length === 0
+            && (item.join === "inner" || item.join === "cross" || item.join === "left")
+            && item.right.length === 1
+            && item.right[0].lateral
+    ) {
+        let out = item; out.left = [commaJoin(left, item.left[0])]; return out;
+    }
+    let j = new From("join"); j.join = "cross"; j.left = [left]; j.right = [item];
+    return j;
+}
+/** The names of the columns `e` reads (lowercase), into `out`. */
+function columnNames(e: Expr, out: mut Vec<string>): void {
+    if (e.op === "column") { out.push(e.name.toLowerCase()); }
+    for (const a of e.args) { columnNames(a, out); }
+    for (const w of e.filter) { columnNames(w, out); }
+}
+/** `e` with each argument of its aggregate calls read only where `when` holds: CASE WHEN when THEN arg END
+ * (count(*) counts the rows where it holds). */
+export function pivotArgs(e: Expr, when: Expr): Expr {
+    let x = e;
+    if (e.op === "call" && e.star) {
+        x.star = false;
+        x.args = [exprOf("case", [when, lit({ kind: "int", v: 1 })])];
+        return x;
+    }
+    if (e.op === "call") { x.args = []; for (const a of e.args) { x.args.push(exprOf("case", [when, a])); } return x; }
+    x.args = []; for (const a of e.args) { x.args.push(pivotArgs(a, when)); }
+    return x;
+}
+/** The query of a pivot FROM item (Parser.pivoted) over a source of visible columns `names`: the columns that no
+ * aggregate and no FOR column reads are the groups, and each IN row and aggregate is a column, its aggregate taking
+ * only the rows of that row's values. A column is named by the row's name, then _ and the aggregate's alias. */
+export function pivotQuery(f: From, names: Vec<string>): From {
+    const spec = f.query[0];
+    let used: Vec<string> = [];
+    for (const g of spec.groupBy) { columnNames(g, used); }
+    for (const it of spec.items) { columnNames(it.expr, used); }
+    let q = select(); q.from = [f.left[0]];
+    for (const n of names) {
+        let read = false; for (const u of used) { if (u === n.toLowerCase()) { read = true; } }
+        if (read) { continue; }
+        q.items.push({ expr: columnRef("", n), alias: "", text: n, quoted: false }); q.groupBy.push(columnRef("", n));
+    }
+    for (const i of range(0, spec.values.length)) {
+        const row = spec.values[i];
+        let when = exprOf("=", [spec.groupBy[0], row[0]]);
+        for (const k of range(1, row.length)) {
+            if (k < spec.groupBy.length) { when = exprOf("and", [when, exprOf("=", [spec.groupBy[k], row[k]])]); }
+        }
+        for (const it of spec.items) {
+            let name = f.columns[i]; if (it.alias !== "") { name = `${name}_${it.alias}`; }
+            q.items.push({ expr: pivotArgs(it.expr, when), alias: name, text: "", quoted: false });
+        }
+    }
+    let out = new From("query"); out.query = [q]; out.alias = f.alias;
+    return out;
+}
+/** The query of an unpivot FROM item (Parser.pivoted) over a source of visible columns `names`: for each IN row, the
+ * columns it does not name, its label in each FOR column (the IN columns' names in uppercase without one) and its
+ * columns as the values; UNION ALL of them. EXCLUDE NULLS (the default) drops a row whose values are all NULL. */
+export function unpivotQuery(f: From, names: Vec<string>): From {
+    const spec = f.query[0]; const labels = f.query[1];
+    let used: Vec<string> = [];
+    for (const row of spec.values) { for (const c of row) { columnNames(c, used); } }
+    let parts: Vec<Select> = [];
+    for (const i of range(0, spec.values.length)) {
+        const row = spec.values[i];
+        let p = select(); p.from = [f.left[0]];
+        for (const n of names) {
+            let read = false; for (const u of used) { if (u === n.toLowerCase()) { read = true; } }
+            if (!read) { p.items.push({ expr: columnRef("", n), alias: "", text: n, quoted: false }); }
+        }
+        for (const k of range(0, f.using.length)) {
+            let label = lit({ kind: "null" });
+            if (labels.values[i].length > k) { label = labels.values[i][k]; }
+            else if (labels.values[i].length === 0) {
+                let t = "";
+                for (const c of row) { if (t !== "") { t += "_"; } t += c.name.toUpperCase(); }
+                label = lit({ kind: "text", v: t });
+            }
+            p.items.push({ expr: label, alias: f.using[k], text: "", quoted: false });
+        }
+        let present: Vec<Expr> = [];
+        for (const k of range(0, spec.items.length)) {
+            if (k < row.length) {
+                p.items.push({ expr: row[k], alias: spec.items[k].alias, text: "", quoted: false });
+                let nn = exprOf("isnull", [row[k]]);
+                nn.negated = true;
+                present.push(nn);
+            }
+        }
+        if (f.join !== "include" && present.length > 0) {
+            let w = present[0];
+            for (const k of range(1, present.length)) { w = exprOf("or", [w, present[k]]); }
+            p.where = [w];
+        }
+        parts.push(p);
+    }
+    let whole = parts[parts.length - 1];
+    let i = parts.length - 2;
+    while (i >= 0) { let p = parts[i]; p.setOp = "union all"; p.right = [whole]; whole = p; i -= 1; }
+    let out = new From("query"); out.query = [whole]; out.alias = f.alias;
+    return out;
+}
+
+// ---- expressions ----------------------------------------------------------------------------
+
+/** Whether W is a time unit name, singular or plural: year, month, day, hour, minute, second or week. */
+export function isUnit(w: string): bool {
+    const units = [
+        "year",
+        "years",
+        "month",
+        "months",
+        "day",
+        "days",
+        "hour",
+        "hours",
+        "minute",
+        "minutes",
+        "second",
+        "seconds",
+        "week",
+        "weeks"
+    ];
+    for (const u of units) { if (u === w) { return true; } }
+    return false;
+}
+/** A number literal: an integer when it fits, else a decimal, else a float. 0x, 0o and 0b literals are integers too. */
+export function numberValue(text: string): Value {
+    const d = utf8(text);
+    if (
+        d.length > 2
+            && d[0] === 48u
+            && (d[1] === 120u || d[1] === 88u || d[1] === 111u || d[1] === 79u || d[1] === 98u || d[1] === 66u)
+    ) {
+        const base = d[1] === 120u || d[1] === 88u ? 16 : d[1] === 111u || d[1] === 79u ? 8 : 2;
+        let v = 0u; let wide = 0.0; let fits = true;
+        for (const i of range(2, d.length)) {
+            const x = digitValue(d[i], base);
+            wide = wide * f64(base) + f64(x);
+            if (v > (18446744073709551615u - u64(x)) / u64(base)) { fits = false; } else { v = v * u64(base) + u64(x); }
+        }
+        if (!fits) { return { kind: "float", v: wide }; }
+        if (v <= 9223372036854775807u) { return { kind: "int", v: signed(v, 64) }; }
+        return numberValue(`${v}`);
+    }
+    let integral = true;
+    for (const i of range(0, d.length)) { if (d[i] < 48u || d[i] > 57u) { integral = false; } }
+    if (integral && (d.length <= 18 || (d.length === 19 && text <= "9223372036854775807"))) {
+        let v: i64 = 0;
+        for (const i of range(0, d.length)) { v = v * 10 + (i64(d[i]) - 48); }
+        return { kind: "int", v };
+    }
+    // A fraction or exponent is an exact decimal, as SQL's numeric literals are (an integer past i64 too, as
+    // PostgreSQL's NUMERIC); past the decimal limits it is a float.
+    const x2 = parseDecimal(text);
+    if (x2 !== undefined) { return { kind: "decimal", d: x2 }; }
+    const f = parseF64(text);
+    if (f !== undefined) { return { kind: "float", v: f }; } else { return { kind: "float", v: 0.0 }; }
+}
+/** `q` grouped by each of `sets`, as PostgreSQL does it: a UNION ALL of one grouped query per set. In each part a
+ * grouping expression outside its set is NULL and grouping(...) is its bit mask; ORDER BY and limits apply to the whole. */
+export function groupingSets(q: Select, sets: Vec<Vec<Expr>>): Select {
+    if (sets.length === 1) {
+        let one = q; one.groupBy = sets[0];
+        // grouping(...) of one set is 0 for each of its expressions.
+        let calls = false;
+        for (const it of q.items) { if (callsGrouping(it.expr)) { calls = true; } }
+        for (const h of q.having) { if (callsGrouping(h)) { calls = true; } }
+        if (calls) {
+            let items: Vec<Item> = [];
+            for (const it of q.items) {
+                items.push(
+                    { expr: ungrouped(it.expr, sets[0], sets[0]), alias: it.alias, text: it.text, quoted: false }
+                );
+            }
+            one.items = items;
+            let having: Vec<Expr> = [];
+            for (const h of q.having) { having.push(ungrouped(h, sets[0], sets[0])); }
+            one.having = having;
+        }
+        return one;
+    }
+    let all: Vec<Expr> = [];
+    for (const s of sets) { for (const x of s) { if (!hasExpr(all, x)) { all.push(x); } } }
+    let parts: Vec<Select> = [];
+    for (const s of sets) {
+        let part = q; part.groupBy = s; part.orderBy = []; part.limit = []; part.offset = [];
+        let items: Vec<Item> = [];
+        for (const it of q.items) {
+            items.push({ expr: ungrouped(it.expr, all, s), alias: it.alias, text: it.text, quoted: false });
+        }
+        part.items = items;
+        let having: Vec<Expr> = []; for (const h of q.having) { having.push(ungrouped(h, all, s)); }
+        part.having = having;
+        // GROUP BY (): one group, aggregates or not.
+        if (s.length === 0 && having.length === 0) { part.having = [lit({ kind: "boolean", v: true })]; }
+        parts.push(part);
+    }
+    let whole = parts[parts.length - 1];
+    let i = parts.length - 2;
+    // SELECT DISTINCT is distinct across the sets, as UNION is.
+    let joined = "union all"; if (q.distinct && q.distinctOn.length === 0) { joined = "union"; }
+    while (i >= 0) { let p = parts[i]; p.setOp = joined; p.right = [whole]; whole = p; i -= 1; }
+    whole.orderBy = q.orderBy; whole.limit = q.limit; whole.offset = q.offset;
+    return whole;
+}
+/** Whether XS holds an expression that is the same as X. */
+export function hasExpr(xs: Vec<Expr>, x: Expr): bool {
+    for (const y of xs) { if (sameExpr(x, y)) { return true; } }
+    return false;
+}
+/** Whether the lists A and B hold the same expressions, in any order. */
+export function sameSet(a: Vec<Expr>, b: Vec<Expr>): bool {
+    if (a.length !== b.length) { return false; }
+    for (const x of a) { if (!hasExpr(b, x)) { return false; } }
+    return true;
+}
+/** Whether expressions A and B are the same tree. */
+export function sameExpr(a: Expr, b: Expr): bool {
+    if (
+        a.op !== b.op
+            || a.name.toLowerCase() !== b.name.toLowerCase()
+            || a.args.length !== b.args.length
+            || a.negated !== b.negated
+            || a.ty !== b.ty
+            || a.star !== b.star
+    ) {
+        return false;
+    }
+    if (a.query.length > 0 || b.query.length > 0) { return false; }
+    if (a.table !== "" && b.table !== "" && a.table.toLowerCase() !== b.table.toLowerCase()) { return false; }
+    if (a.op === "lit" && compareValues(a.value, b.value) !== 0) { return false; }
+    for (const k of range(0, a.args.length)) { if (!sameExpr(a.args[k], b.args[k])) { return false; } }
+    return true;
+}
+/** grouping(a, b) and Oracle's grouping_id(a, b): the bit vector of the arguments that the set leaves out. */
+function isGroupingCall(x: Expr): bool {
+    if (x.op !== "call") { return false; }
+    const n = x.name.toLowerCase();
+    return n === "grouping" || n === "grouping_id";
+}
+function callsGrouping(x: Expr): bool { return exprAny(x, isGroupingCall); }
+/** `x` in the part grouped by `set`: grouping expressions of other sets (`all`) are NULL. A constant that replaces
+ * a column or a grouping() call keeps its name, which labels the result column (bind.vok exprName). */
+function ungrouped(x: Expr, all: Vec<Expr>, set: Vec<Expr>): Expr {
+    if (hasExpr(all, x)) {
+        if (hasExpr(set, x)) { return x; }
+        let n = lit({ kind: "null" });
+        if (x.op === "column" || x.op === "call") { n.name = x.op === "column" ? x.name : x.name.toLowerCase(); }
+        return n;
+    }
+    if (isGroupingCall(x)) {
+        let bits: i64 = 0;
+        for (const a of x.args) { bits = bits * 2; if (!hasExpr(set, a)) { bits += 1; } }
+        let g = lit({ kind: "int", v: bits }); g.name = x.name.toLowerCase(); return g;
+    }
+    if (x.op === "call" && (x.window.length > 0 || isAggregate(x.name.toLowerCase()))) { return x; }
+    if (x.query.length > 0) { return x; }
+    let out = x; let args: Vec<Expr> = [];
+    for (const a of x.args) { args.push(ungrouped(a, all, set)); }
+    out.args = args;
+    return out;
+}
+
+// ---- interval qualifiers ----------------------------------------------------------------------
+
+/** A unit word as an interval field: year, month, day, hour, minute or second. */
+export function smallInt(t: string): i64 {
+    let n: i64 = 0;
+    for (const c of utf8(t)) { if (asciiDigit(c) && n < 100000) { n = n * 10 + i64(c - 48u); } }
+    return n;
+}
+/** The array of a query's rows, (SELECT array_agg(v) FROM (query) AS _array(v)); an empty result is the empty array. A query
+ * of several columns, named `fields`, gives a ROW of them for each element. */
+export function arrayOf(query: Vec<Select>, fields: Vec<string>, joiner: string): Expr {
+    let inner = new From("query");
+    inner.query = query;
+    inner.alias = "_array"; inner.columns = ["v"];
+    let v = expr("column"); v.name = "v";
+    if (fields.length > 0) {
+        inner.columns = fields;
+        let parts: Vec<Expr> = [];
+        for (const f of fields) { let c = expr("column"); c.name = f; parts.push(c); }
+        v = exprOf("row", parts);
+    }
+    let agg = exprOf("call", [v]); agg.name = "array_agg";
+    let none = "{}";
+    // An Oracle collection takes its elements as one text joined by `joiner` (\u0001coll_from_array).
+    if (joiner !== "") { agg.name = "listagg"; agg.args = [v, lit({ kind: "text", v: joiner })]; none = ""; }
+    let q = select();
+    let whole = exprOf("call", [agg, lit({ kind: "text", v: none })]); whole.name = "coalesce";
+    let named = ""; if (joiner === "") { named = "array"; }
+    q.items = [{ expr: whole, alias: named, text: "", quoted: false }];
+    q.from = [inner];
+    let e = expr("subquery");
+    e.query = [q];
+    return e;
+}
+/** A call of the function NAME with ARGS. */
+export function callOf(name: string, args: Vec<Expr>): Expr { let c = exprOf("call", args); c.name = name; return c; }
+/** An INSERT column: a name and the subscripts after it (a[i] or a[i:j], one or two bounds each), then the fields
+ * of a composite it sets, each with its own subscripts (f.a[1].b). */
+export type Target = { name: string; subs: Vec<Vec<Expr>>; path: Vec<Target>; };
+/** `value` put into `base` at the subscripts `subs` and then the fields `path` from `at`: \u0001array_set and
+ * \u0001field_set, each reading the part it changes from `base`. */
+export function assignedPath(base: Expr, subs: Vec<Vec<Expr>>, path: Vec<Target>, at: i64, value: Expr): Expr {
+    if (subs.length > 0) {
+        let kinds = ""; let part = expr("subscripts"); part.args = [base];
+        for (const sub of subs) {
+            if (sub.length === 1) { kinds += "e"; } else { kinds += "s"; }
+            part.args.push(sub[0]);
+            part.args.push(sub[sub.length - 1]);
+        }
+        part.name = kinds;
+        let c = expr("call");
+        c.name = "\u0001array_set";
+        c.args = [base, assignedPath(part, [], path, at, value), lit({ kind: "text", v: kinds })];
+        for (const sub of subs) { c.args.push(sub[0]); c.args.push(sub[sub.length - 1]); }
+        return c;
+    }
+    if (at >= path.length) { return value; }
+    let field = expr("field"); field.args = [base]; field.name = path[at].name;
+    let c = expr("call");
+    c.name = "\u0001field_set";
+    c.args = [base, assignedPath(field, path[at].subs, path, at + 1, value), lit({ kind: "text", v: path[at].name })];
+    return c;
+}
+/** The column names of INSERT targets. Targets with subscripts (a[1], a[2]) become one column a whose value in each
+ * VALUES row sets those elements of an empty array (\u0001array_set, as UPDATE ... SET a[i] does). Targets with fields
+ * (f.a, f.b) set those fields of a NULL of the column's type (a lit of type "\u0001target", Conn.insert). */
+export function elementTargets(targets: Vec<Target>, rows: mut Vec<Vec<Expr>>): Vec<string> {
+    let names: Vec<string> = []; let any = false;
+    for (const t of targets) { if (t.subs.length > 0 || t.path.length > 0) { any = true; } }
+    for (const t of targets) {
+        let seen = false;
+        for (const n of names) { if (n.toLowerCase() === t.name.toLowerCase()) { seen = true; } }
+        if (!seen || !any) { names.push(t.name); }
+    }
+    if (!any) { return names; }
+    for (const r of range(0, rows.length)) {
+        if (rows[r].length !== targets.length) { continue; }
+        let values: Vec<Expr> = [];
+        for (const n of names) {
+            let value = lit({ kind: "null" }); let plain = true;
+            for (const i of range(0, targets.length)) {
+                const t = targets[i]; if (t.name.toLowerCase() !== n.toLowerCase()) { continue; }
+                if (t.subs.length === 0 && t.path.length === 0) { value = rows[r][i]; continue; }
+                // DEFAULT into an element or a field is refused at bind (0A000).
+                if (rows[r][i].op === "default") {
+                    rows[r][i].name = t.path.length > 0 ? "\u0001subfield" : "\u0001element";
+                }
+                if (t.path.length > 0) {
+                    if (plain && value.op === "lit" && value.ty === "") { value.ty = "\u0001target"; }
+                    plain = false;
+                    value = assignedPath(value, t.subs, t.path, 0, rows[r][i]);
+                    continue;
+                }
+                plain = false;
+                let kinds = "";
+                for (const sub of t.subs) { if (sub.length === 1) { kinds += "e"; } else { kinds += "s"; } }
+                let c = expr("call");
+                c.name = "\u0001array_set";
+                c.args = [value, rows[r][i], lit({ kind: "text", v: kinds })];
+                for (const sub of t.subs) { c.args.push(sub[0]); c.args.push(sub[sub.length - 1]); }
+                value = c;
+            }
+            values.push(value);
+        }
+        rows[r] = values;
+    }
+    return names;
+}
+/** Whether the select-list ROW holds a set-returning call: generate_series or unnest. */
+export function setReturning(row: Vec<Expr>): bool {
+    for (const x of row) {
+        if (x.op === "call" && (x.name === "generate_series" || x.name === "unnest")) { return true; }
+    }
+    return false;
+}
+/** A statement whose WITH holds data-modifying CTEs as "with_dml": their statements in order, then the statement
+ * itself, `columns` naming the CTEs (session.vok Conn.withDml). Any other statement as it is. */
+function dmlWith(s0: Statement, ctes: Vec<Cte>): Statement {
+    let main = s0;
+    let all = ctes;
+    if (main.op === "select" && main.query.length === 1) {
+        let q = main.query[0]; let kept: Vec<Cte> = [];
+        for (const c of q.with) { if (c.dml.length > 0) { all.push(c); } else { kept.push(c); } }
+        q.with = kept; main.query = [q];
+    }
+    // A data-modifying CTE reads the plain CTEs as the statement does.
+    let plain: Vec<Cte> = []; for (const c of all) { if (c.dml.length === 0) { plain.push(c); } }
+    if (main.op === "select" && main.query.length === 1) { for (const c of main.query[0].with) { plain.push(c); } }
+    let w = statement("with_dml");
+    for (const c of all) {
+        if (c.dml.length > 0) { w.inner.push(withInlined(c.dml[0], plain)); w.columns.push(c.name); }
+    }
+    if (w.inner.length === 0) { return s0; }
+    w.inner.push(main);
+    return w;
+}
+/** CTE `name` over rows already computed (a data-modifying CTE's RETURNING rows). */
+export function valuesCte(name: string, columns: Vec<string>, rows: Vec<Vec<Value>>): Cte {
+    let q = select();
+    if (rows.length === 0) {
+        q.items = [];
+        for (const c of columns) { q.items.push({ expr: lit({ kind: "null" }), alias: c, text: "", quoted: false }); }
+        q.where = [lit({ kind: "boolean", v: false })];
+    } else {
+        for (const r of rows) { let row: Vec<Expr> = []; for (const v of r) { row.push(lit(v)); } q.values.push(row); }
+    }
+    return { name: name, columns: columns, query: q, recursive: false, dml: [] };
+}
+/** `s` with the CTEs `ctes` visible: each query in it takes them, and a FROM item that names one reads it. */
+export function withInlined(s0: Statement, ctes: Vec<Cte>): Statement {
+    let s = s0;
+    let queries: Vec<Select> = []; for (const q of s.query) { queries.push(selectWith(q, ctes)); } s.query = queries;
+    let from: Vec<From> = []; for (const f of s.from) { from.push(fromWith(f, ctes)); } s.from = from;
+    s.where = exprsWith(s.where, ctes);
+    let rows: Vec<Vec<Expr>> = []; for (const r of s.rows) { rows.push(exprsWith(r, ctes)); } s.rows = rows;
+    let sets: Vec<Assign> = [];
+    for (const a of s.sets) { let b = a; b.value = exprWith(a.value, ctes); sets.push(b); }
+    s.sets = sets;
+    let returning: Vec<Item> = [];
+    for (const it of s.returning) { let j = it; j.expr = exprWith(it.expr, ctes); returning.push(j); }
+    s.returning = returning;
+    let conflicts: Vec<Conflict> = [];
+    for (const c of s.conflict) {
+        let d = c;
+        let cs: Vec<Assign> = [];
+        for (const a of c.sets) { let b = a; b.value = exprWith(a.value, ctes); cs.push(b); }
+        d.sets = cs;
+        d.where = exprsWith(c.where, ctes);
+        conflicts.push(d);
+    }
+    s.conflict = conflicts;
+    // MERGE ... USING cte: its source is a FROM item too.
+    let inner: Vec<Statement> = []; for (const t of s.inner) { inner.push(withInlined(t, ctes)); } s.inner = inner;
+    // The target named like a CTE stays the table.
+    return s;
+}
+function selectWith(q0: Select, ctes: Vec<Cte>): Select {
+    let q = q0;
+    let all = ctes; for (const c of q0.with) { all.push(c); }
+    q.with = all;
+    return q;
+}
+function fromWith(f0: From, ctes: Vec<Cte>): From {
+    let f = f0;
+    if (f.kind === "table" && f.schema === "") {
+        for (const c of ctes) {
+            if (c.name.toLowerCase() !== f.name.toLowerCase()) { continue; }
+            let q = select(); q.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+            let t = new From("table"); t.name = f.name; q.from = [t]; q.with = ctes;
+            let g = new From("query");
+            g.query = [q];
+            g.alias = f.alias;
+            if (g.alias === "") { g.alias = f.name; }
+            g.columns = f.columns;
+            g.lateral = true;
+            return g;
+        }
+        return f;
+    }
+    let qs: Vec<Select> = []; for (const q of f.query) { qs.push(selectWith(q, ctes)); } f.query = qs;
+    let l: Vec<From> = []; for (const x of f.left) { l.push(fromWith(x, ctes)); } f.left = l;
+    let r: Vec<From> = []; for (const x of f.right) { r.push(fromWith(x, ctes)); } f.right = r;
+    f.on = exprsWith(f.on, ctes); f.args = exprsWith(f.args, ctes);
+    return f;
+}
+function exprsWith(xs: Vec<Expr>, ctes: Vec<Cte>): Vec<Expr> {
+    let out: Vec<Expr> = [];
+    for (const x of xs) { out.push(exprWith(x, ctes)); }
+    return out;
+}
+function exprWith(x0: Expr, ctes: Vec<Cte>): Expr {
+    let x = x0;
+    let qs: Vec<Select> = []; for (const q of x.query) { qs.push(selectWith(q, ctes)); } x.query = qs;
+    x.args = exprsWith(x.args, ctes); x.filter = exprsWith(x.filter, ctes);
+    return x;
+}
+/** A constructor's value that is JSON already (FORMAT JSON, or the result of another constructor) goes in as it is. */
+export function jsonRaw(x: Expr, formatted: bool): Expr {
+    const nested = x.op === "call" && (x.name === "\u0001json_ctor" || x.name === "json");
+    if (!formatted && !nested) { return x;
+    }
+    return callOf("\u0001json_typed", [x, lit({ kind: "text", v: "JSON" })]); }
+/** A parse error with its own SQLSTATE: "\u0003" and the code lead the message, and syntaxError reads them. */
+export function Parser.failCode(self: mut Parser, code: string, message: string): void {
+    self.failPlain(`\u0003${code}${message}`);
+}
+/** Refuses (42501) a statement that sets a host setting (gucs.vok hostSettingDenied). */
+export function Parser.settable(self: mut Parser, name: string): void {
+    const denied = hostSettingDenied(name);
+    if (denied !== undefined) { self.failCode("42501", denied.message); }
+}
+/** The error a parse message gives: its own SQLSTATE (Parser.failCode), else a syntax error. */
+export function syntaxError(message0: string): DbError {
+    let message = message0;
+    let at: i64 = -1;
+    if (message.startsWith("\u0004")) {
+        const cut = message.byteSlice(1, message.byteLength).byteIndexOf("\u0004") + 1;
+        const matched = parseI64(message.byteSlice(1, cut)).option();
+        if (matched !== undefined) { const n = matched; at = n; }
+        message = message.byteSlice(cut + 1, message.byteLength);
+    }
+    // Parser.fail ends the message with U+0005 and the Oracle error of the syntax error.
+    let oracle: i64 = 0;
+    const mark = message.byteIndexOf("\u0005");
+    if (mark >= 0) {
+        const matched2 = parseI64(message.byteSlice(mark + 1, message.byteLength)).option();
+        if (matched2 !== undefined) { const n = matched2; oracle = n; }
+        message = message.byteSlice(0, mark);
+    }
+    let error = positioned(parseError(message), at);
+    error.nativeCode = oracle;
+    return error;
+}
+/** An error that is not a syntax error, with its message as PostgreSQL words it. */
+function parseError(message: string): DbError {
+    // An Oracle error (model/sql/errors.vok): \u0003 GZnnnn \u0003 message.
+    if (message.startsWith("\u0003GZ")) {
+        const end = message.byteSlice(1, message.byteLength).byteIndexOf("\u0003") + 1;
+        return dbError(
+            { kind: "sqlstate", state: message.byteSlice(1, end) }, message.byteSlice(end + 1, message.byteLength)
+        );
+    }
+    if (message.startsWith("\u0003") && message.byteLength > 6) {
+        return dbError({ kind: "sqlstate", state: message.byteSlice(1, 6) }, message.byteSlice(6, message.byteLength));
+    }
+    return dbError({ kind: "syntax" }, message);
+}
+/** The parse fails with Oracle's error `number` (a GZ state of model/sql/errors.vok). */
+export function Parser.failOracle(self: mut Parser, number: i64, message: string): void {
+    self.failPlain(`\u0003GZ${number}\u0003${message}`);
+}
+/** Records MESSAGE as the syntax error, unless one is already recorded, and stops the parse without a position. */
+export function Parser.failPlain(self: mut Parser, message: string): void {
+    if (self.error !== "") { return; }
+    self.error = message;
+    self.at = self.toks.length - 1;
+}
+
+// ---- Oracle joins and hierarchies ------------------------------------------------------------
+
+/** Whether `e` holds an Oracle (+) mark. */
+export function hasMark(e: Expr): bool { return exprAny(e, (x: Expr): bool => x.op === "outer_mark"); }
+/** `e` without its (+) marks; `table` gets the table they qualify, "?" for two different ones. */
+export function unmarked(e: Expr, table: mut string): Expr {
+    if (e.op === "outer_mark") {
+        const t = e.args[0].table.toLowerCase();
+        if (table === "") { table = t; } else if (table !== t) { table = "?"; }
+        return e.args[0];
+    }
+    let out = e; out.args = [];
+    for (const a of e.args) { out.args.push(unmarked(a, table)); }
+    return out;
+}
+/** The terms of conjunction E, in order, into OUT: E itself when it is not an AND. */
+export function conjuncts(e: Expr, out: mut Vec<Expr>): void {
+    if (e.op !== "and") { out.push(e); return; }
+    for (const a of e.args) { conjuncts(a, out); }
+}
+/** Whether `x` calls an aggregate that is not a window function. */
+/** Whether `x` calls an aggregate outside a subquery's own scope; `windows`: also one with OVER.
+ * The one test that binding (grouping) and SQL function inlining use. */
+export function hasAggregate(x: Expr, windows: bool): bool {
+    // A WITHIN GROUP call (rank(3) WITHIN GROUP (ORDER BY x)) is an aggregate.
+    if (
+        x.op === "call"
+            && (
+                x.ty === "ordered"
+                    || (
+                        (windows || x.ty !== "over")
+                            && (x.table === "" || x.table === "pg_catalog")
+                            && isAggregateCall(x.name, x.args.length)
+                    )
+            )
+    ) {
+        return true;
+    }
+    for (const a of x.args) { if (hasAggregate(a, windows)) { return true; } }
+    return false;
+}
+/** `text` without parentheses around all of it: "(1)" is "1", "(a) + (b)" stays. */
+export function unwrapped(text: string): string {
+    const d = utf8(text);
+    if (d.length < 2 || d[0] !== 40u || d[d.length - 1] !== 41u) { return text; }
+    let depth: i64 = 0; let quoted = false;
+    for (const i of range(0, d.length)) {
+        const c = d[i];
+        if (c === 39u) { quoted = !quoted; }
+        if (quoted) { continue; }
+        if (c === 40u) {
+            depth += 1;
+        } else if (c === 41u) {
+            depth -= 1;
+            if (depth === 0 && i < d.length - 1) { return text; }
+        }
+    }
+    return string(d.slice(1, d.length - 1)).trim();
+}
+/** PostgreSQL's name of a fixed-length type (stored inline, never compressed), "" for another type. */
+export function inlineTypeName(declared: string): string {
+    const t = normalType(declared);
+    if (t === "int2") { return "smallint"; }
+    if (t === "int4") { return "integer"; }
+    if (t === "int8") { return "bigint"; }
+    if (t === "float4" || t === "real") { return "real"; }
+    if (t === "float8" || t === "double precision") { return "double precision"; }
+    if (t === "bool" || t === "boolean") { return "boolean"; }
+    if (t === "date" || t === "uuid" || t === "oid") { return t; }
+    return "";
+}

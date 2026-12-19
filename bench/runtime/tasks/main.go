@@ -1,4 +1,4 @@
-// Tasks at scale: the goroutine side of main.giz (README.md).
+// Tasks at scale: the goroutine side of main.vok (README.md).
 package main
 
 import (

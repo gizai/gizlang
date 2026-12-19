@@ -3,7 +3,7 @@ description: "How a program reaches outside itself: the System value, files, pro
 ---
 # System interface
 
-This document describes the parts of Gizlang that a program uses to reach outside itself:
+This document describes the parts of Vok that a program uses to reach outside itself:
 tasks, files, the network, processes, native libraries and live state. The language itself is
 in [LANGUAGE](../reference/language.md).
 
@@ -22,9 +22,9 @@ in [LANGUAGE](../reference/language.md).
 
 ## Tasks
 
-```typescript gizlang
-import {System, Dir} from "gizlang/system";
-import * as Task from "gizlang/task";
+```typescript vok
+import {System, Dir} from "vok/system";
+import * as Task from "vok/task";
 
 function fib(n: i64): i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
 function countLines(dir: Dir, path: string): i64 { return string(dir.readFile(path)!).split("\n").length; }
@@ -45,7 +45,7 @@ function main(): void {
 
 ### Tasks on one thread
 
-`gizlang/task` runs closures as tasks on the thread of the program.
+`vok/task` runs closures as tasks on the thread of the program.
 
 | Function | Meaning |
 | --- | --- |
@@ -122,7 +122,7 @@ function main(): void {
   is a crossing channel with one slot: a store replaces it, and a load copies it.
 - A load costs approximately 11 ns.
 
-`Atomic` is one `i64` that every task of every thread changes. The Gizlang runtime uses LLVM atomics with C11's orders. They do not
+`Atomic` is one `i64` that every task of every thread changes. The Vok runtime uses LLVM atomics with C11's orders. They do not
 wait and do not allocate. Each one takes an optional memory order, sequentially consistent (`"seqCst"`) by default:
 a load `"relaxed"`, `"acquire"` or `"seqCst"`, a store `"relaxed"`, `"release"` or `"seqCst"`, and `fetchAdd` and
 `compareExchange` any of these or `"acqRel"` (`counter.fetchAdd(1, "relaxed")`). The types `LoadOrder`, `StoreOrder`
@@ -163,7 +163,7 @@ pool of one thread for each CPU that it can use). It gives the results in index 
   time in total than to wake the threads (20 µs). A section that becomes longer shares the remainder.
 
 The number of threads is the number of CPUs that the process can use: its affinity, or fewer
-when the CPU quota of a container (cgroup v2 `cpu.max`) allows less. `GIZLANG_THREADS=N` sets a
+when the CPU quota of a container (cgroup v2 `cpu.max`) allows less. `VOK_THREADS=N` sets a
 maximum of N threads, and also limits `Task.cores()` to N.
 
 A thread that has finished its part of a section waits 100 µs for the next section before it
@@ -214,7 +214,7 @@ event loop, tasks, handles and memory budget. `sys` is its own root `System`, as
 ## System
 
 The authority of a program over the outside world comes as one value: `main()`
-from `gizlang/system`. All other authority comes from it, and the program passes it on
+from `vok/system`. All other authority comes from it, and the program passes it on
 explicitly. These types have private fields. Thus library code cannot forge them, and cannot
 reach anything that it was not given. A helper takes the narrowest value it needs, such as a
 `Dir` for files, not the whole `System`.
@@ -235,8 +235,8 @@ reach anything that it was not given. A helper takes the narrowest value it need
 | `sys.printError(line)` | Writes `line` and a newline on standard error, for diagnostics. |
 | `sys.exit(code)` | Ends the process. Refer to [Temporary directories and exit](#temporary-directories-and-exit). |
 
-```typescript gizlang
-import {Dir, IoError} from "gizlang/system";
+```typescript vok
+import {Dir, IoError} from "vok/system";
 function count(dir: Dir): i64 throws IoError {
     const text = dir.readFile("notes.txt");
     return text.length;
@@ -258,7 +258,7 @@ CPU microseconds, and physical disk bytes, from `getrusage` and `/proc`.
 
 ### Memory limit
 
-`gizlang/memory.limitBytes()` gives the configured World and shared memory limit of the allocator. It is not free RAM,
+`vok/memory.limitBytes()` gives the configured World and shared memory limit of the allocator. It is not free RAM,
 and it is not the remaining allocation credit. The DB resource policy gets the limit from this owner. It does not parse
 the environment and defaults again.
 
@@ -365,7 +365,7 @@ No operation normalizes malformed paths or permits `..` or absolute paths.
 - A delegated cursor keeps its directory descriptor after its parent capability closes.
   `close()` releases it.
 - A concurrent change of the directory does not give a stable snapshot.
-- `dir.list(path)` uses the same cursor and sorts the full listing in Gizlang. If you need
+- `dir.list(path)` uses the same cursor and sorts the full listing in Vok. If you need
   bounded memory, use the cursor directly.
 
 ### Temporary directories and exit
@@ -421,9 +421,9 @@ A `Stream` is a file or a connection.
 - Every handle belongs to the task that opened it, and closes when that task ends. A use of a
   closed handle is fault 14.
 - `stream.detach()` gives a TCP stream to no task, thus it stays open after its task ends. `stream.adopt()`
-  gives it to the calling task. The client `Pool` of `gizlang/http` keeps its idle connections in this way.
+  gives it to the calling task. The client `Pool` of `vok/http` keeps its idle connections in this way.
 - `stream.last()` gives a file or TCP stream to the root task of its thread: it stays open after its task ends
-  and closes when the thread ends. The page cache of `fs/disk.giz` keeps the files that its read tasks open in this way.
+  and closes when the thread ends. The page cache of `fs/disk.vok` keeps the files that its read tasks open in this way.
 - I/O suspends only the calling task. When the task is cancelled, its pending operation is cancelled.
 - A handle has one pending operation at a time. A second operation from a different task fails
   immediately (busy). Thus one task accepts connections and gives them to other tasks.
@@ -453,12 +453,12 @@ independent I/O ownership. It narrows the permissions when you request it.
 
 ## TLS
 
-`gizlang/tls` secures a TCP `Stream` in place with the Gizlang TLS 1.3 and 1.2 engines of `sdk/net/tls.giz`, on every
+`vok/tls` secures a TCP `Stream` in place with the Vok TLS 1.3 and 1.2 engines of `sdk/net/tls.vok`, on every
 target ([RUNTIME](runtime.md#without-a-system-c-library)). The runtime links no OpenSSL.
 
-```typescript gizlang
-import {System, Stream, IoError} from "gizlang/system";
-import * as Tls from "gizlang/tls";
+```typescript vok
+import {System, Stream, IoError} from "vok/system";
+import * as Tls from "vok/tls";
 
 /** A TLS stream to example.com. */
 export function secure(): Stream throws IoError {
@@ -471,11 +471,11 @@ export function secure(): Stream throws IoError {
 | `Tls.client(stream, host)` | Verifies the server against the trusted roots of the system, and checks that its certificate names `host`. |
 | `Tls.clientTrusting(stream, host, pem)` | Trusts only the given certificates. It refuses an empty explicit authority. |
 | `Tls.credentials(chainPath, keyPath)` | Reads absolute PEM paths and validates the chain and private key. Returns shared `Credentials`. |
-| `Tls.credentialsOf(chain, key)` | The same from PEM values, such as a certificate that `gizlang/acme` issued. `reload` has no files to read for them. |
+| `Tls.credentialsOf(chain, key)` | The same from PEM values, such as a certificate that `vok/acme` issued. `reload` has no files to read for them. |
 | `credentials.replace(chain, key)` | Validates PEM bytes, then swaps the TLS context atomically. A failed replacement keeps the current context. |
 | `credentials.reload()` | Reads the configured files and replaces the context. |
 | `Tls.server(stream, credentials)` | Secures any accepted byte stream with the current credentials. |
-| `Tls.serve(listener, credentials, handler)` | Serves HTTPS with the handler of [HTTP serve](../reference/language.md#gizlanghttp); `Tls.serveStreamed(listener, credentials, handler, onHead)` adds its request-head hook. ALPN offers h2 and http/1.1, so a browser can choose HTTP/2. |
+| `Tls.serve(listener, credentials, handler)` | Serves HTTPS with the handler of [HTTP serve](../reference/language.md#voklanghttp); `Tls.serveStreamed(listener, credentials, handler, onHead)` adds its request-head hook. ALPN offers h2 and http/1.1, so a browser can choose HTTP/2. |
 | `Tls.authority(pem)` | An explicit trust authority. |
 | `Tls.openUrlTrusting(system, url, request, pem)`, `openAtTrusting` | HTTPS with explicit trust. `openAtTrusting` takes an admitted connection address. |
 
@@ -495,7 +495,7 @@ export function secure(): Stream throws IoError {
 - Explicit trust refuses empty bundles and HTTP before it connects. It checks the URL host. It
   never uses the system roots in place of the given authority.
 - `client` is the separate operation with system roots.
-- `tests/sdk/tls/authority/run.giz` verifies these limits and real TLS requests
+- `tests/sdk/tls/authority/run.vok` verifies these limits and real TLS requests
   with the test credentials on Linux.
 
 ### System roots
@@ -516,7 +516,7 @@ export function secure(): Stream throws IoError {
 
 A server with many connections keeps them in a `Ready` set, not in a task for each
 connection, as nginx keeps them in epoll. One task, or a few, can serve thousands of
-connections in this way (`serve` of `gizlang/http`).
+connections in this way (`serve` of `vok/http`).
 
 1. `ready(idleMs)` makes a set. It grants nothing.
 2. `set.accept(listener)` accepts into the set.
@@ -557,10 +557,10 @@ does this for `Server.listen`. Turn it on only for a port that nothing but a bal
 threads of their own (`Task.thread`), each with its own `System`, `Ready` set and memory. Each call listens on the same port with
 `listenShared`, and the kernel spreads the connections among them. This is the way for a server of any protocol, not only HTTP:
 
-```typescript gizlang
-import {System, IoError, serveThreads} from "gizlang/system";
-import * as Task from "gizlang/task";
-import * as Http from "gizlang/http";
+```typescript vok
+import {System, IoError, serveThreads} from "vok/system";
+import * as Task from "vok/task";
+import * as Http from "vok/http";
 
 function handlerOf(): (request: Http.Request) => Http.Response {
     return (request: Http.Request): Http.Response => { return Http.text(200, "hello"); };
@@ -581,7 +581,7 @@ function main(): void throws IoError {
 - A listener handed to the process (`sys.handed`) is index 0's, so it must be made with `listenShared`: the other threads join its port.
 - `Server.listen` does this with `Serving.threads` (default `Task.cores()`).
 
-### Which servers are alive (`gizlang/mesh`)
+### Which servers are alive (`vok/mesh`)
 
 `Mesh.join(id, host, port, meta, seeds, intervalMs, holdMs)` makes this process a node of a service. Each interval it exchanges
 its view with every node it knows (and the seeds) in one short TCP connection. A node not heard of for `holdMs` is dead.
@@ -595,7 +595,7 @@ its view with every node it knows (and the seeds) in one short TCP connection. A
 
 ### Worker processes
 
-`GIZLANG_WORKERS=N` (or `auto`, one for each CPU) runs `main` in N processes, as nginx runs workers.
+`VOK_WORKERS=N` (or `auto`, one for each CPU) runs `main` in N processes, as nginx runs workers.
 
 - Each worker has its own memory and event loop.
 - Listening sockets share their port, and the kernel distributes connections among the workers.
@@ -618,7 +618,7 @@ its view with every node it knows (and the seeds) in one short TCP connection. A
 Arguments are passed literally, without a shell.
 
 A child ends with the process that started it, also when that process is killed (`SIGKILL`, out of memory). The
-program's own executable starts first as `gizlang:exec-child:PID PROGRAM ARGS…` and execs `program` with the same
+program's own executable starts first as `vok:exec-child:PID PROGRAM ARGS…` and execs `program` with the same
 process id (runtime/process.c `exec_child`).
 
 - On Linux the child takes the parent-death signal first: the kernel sends it `SIGTERM` when the process ends, and
@@ -628,7 +628,7 @@ process id (runtime/process.c `exec_child`).
   `SIGTERM` when the process that started it ends first.
 - On Windows libuv puts the child in a job object that ends it when the process ends.
 
-A process that the child starts in turn (a shell's `cmd &`, `setsid`) is not its child and keeps running. A Gizlang
+A process that the child starts in turn (a shell's `cmd &`, `setsid`) is not its child and keeps running. A Vok
 library in another program starts children as they are.
 
 `spawnOptions()` starts with inherited streams, the current working directory and the
@@ -642,7 +642,7 @@ current environment. A `SpawnOptions` has:
 | `isolated: bool` | Refer to [Isolation](#isolation). |
 | `handed` | Refer to [Handed resources](#handed-resources). |
 | `limits` | Refer to [Resource limits](#resource-limits). |
-| `detached: bool` | The child runs in a session of its own and outlives this process: neither its exit nor the `Child`'s end stops it (`giz profile start`). |
+| `detached: bool` | The child runs in a session of its own and outlives this process: neither its exit nor the `Child`'s end stops it (`vok profile start`). |
 
 `Stdio.stream(stream)` gives a native file or an imported descriptor to the child as the
 selected standard descriptor. It requires the corresponding read or write access, and the
@@ -650,8 +650,8 @@ full physical access rights of the OS descriptor, as a stream grant does. Native
 can use either direction, whatever the standard name of the descriptor is. Thus a narrowed
 capability cannot export broader access.
 
-```typescript gizlang
-import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "gizlang/system";
+```typescript vok
+import {System, IoError, SpawnOptions, Stdio, spawnOptions} from "vok/system";
 
 export function runBoth(): i64 throws IoError {
     const output = sys.run("printf", ["hello %s", "world"]);
@@ -677,7 +677,7 @@ A `Child` has:
 The child and its pipes belong to the task that spawned them. When that task ends, it kills
 and reaps a child that still runs.
 
-`sys.run(program, args)` is written in Gizlang over spawn and tasks. It ignores stdin, drains
+`sys.run(program, args)` is written in Vok over spawn and tasks. It ignores stdin, drains
 both output pipes concurrently, closes them, and gives `Output`, or throws `IoError`, with
 `status`, `stdout` bytes and `stderr` bytes.
 
@@ -685,8 +685,8 @@ both output pipes concurrently, closes them, and gives `Output`, or throws `IoEr
 
 A program reads process signals as a stream in a task. It does not install handlers:
 
-```typescript gizlang
-import {System, TERM, INT, HUP} from "gizlang/system";
+```typescript vok
+import {System, TERM, INT, HUP} from "vok/system";
 
 function main(): void {
     const signals = sys.signals([TERM, INT, HUP])!;
@@ -710,13 +710,13 @@ function main(): void {
   subscription also closes when the task that opened it ends.
 
 The runtime installs one handler for each signal. The handler only counts the signal and wakes
-the event loop of each reader, so no Gizlang code runs in a signal handler. The runtime does not
+the event loop of each reader, so no Vok code runs in a signal handler. The runtime does not
 use `signalfd`: `signalfd` needs the signal blocked in all threads from the start of the process,
 and threads that the runtime does not start (the libuv pool, a host program) do not block it.
 
 ### Isolation
 
-`isolated: true` starts a Gizlang program on Linux that is confined to `cwd`. `cwd` is
+`isolated: true` starts a Vok program on Linux that is confined to `cwd`. `cwd` is
 required. Before any of its code runs, the program:
 
 1. Moves into its own user, mount, network, IPC, UTS, cgroup and PID namespaces.
@@ -744,10 +744,10 @@ The implementation is `runtime/isolate.c`.
 ### Confinement
 
 `confined: Confinement(reads, writes, network)` confines a child that runs untrusted content but
-needs the network, such as a browser's renderer (`browser/renderer.giz`) or an agent's command
-(Agent isolation). It works for every program, not only a Gizlang one.
+needs the network, such as a browser's renderer (`browser/renderer.vok`) or an agent's command
+(Agent isolation). It works for every program, not only a Vok one.
 
-```giz
+```vok
 let o = spawnOptions();
 o.cwd = work;
 o.confined = { reads: ["/"], writes: [work, "/tmp"], network: false };
@@ -760,12 +760,12 @@ const ran = sys.ranBounded("/bin/sh", ["-lc", "make"], o, undefined, { milliseco
 | `writes` | Paths that the child may also write, make, remove and control. On Windows `%LOCALAPPDATA%\Temp\Low` is added and named by `TEMP` and `TMP`, as a Low process writes no other temporary folder. |
 | `network` | False: the child reaches no network. |
 
-`System.spawn` passes them as the internal variables `GIZLANG_CONFINE_READ`, `_WRITE` and
+`System.spawn` passes them as the internal variables `VOK_CONFINE_READ`, `_WRITE` and
 `_NETWORK` ([settings](../reference/settings.md)), which it takes out of `environment`. The child
 starts as the runtime's own executable first (`runtime/io.c`): that step confines itself, then
 becomes the program (Linux, macOS) or starts it (Windows), so the child never runs unconfined. A
 child that cannot start that way is refused (`EPERM`), and so is a `detached` one on Windows, whose job would end
-it; on Linux and macOS a detached child is confined the same way and outlives this process. A Gizlang program started with the
+it; on Linux and macOS a detached child is confined the same way and outlives this process. A Vok program started with the
 variables by another program confines itself before any of its code runs, while it has one
 thread. The variables are removed, so what the child starts is confined the same way but not told
 so.
@@ -783,7 +783,7 @@ Of `/dev` it opens only those and the null, zero and random devices: no camera, 
 disk or terminal. When the user lets a page use a camera or microphone, the window opens it and
 hands the renderer the open descriptor over a unix socket (descriptor 3,
 `Native.sendDescriptor` and `receiveDescriptor`). The renderer of a `file:` page reads every
-file outside `/dev` (`tests/browser/renderer.test.giz`).
+file outside `/dev` (`tests/browser/renderer.test.vok`).
 
 ### Handed resources
 
@@ -791,7 +791,7 @@ file outside `/dev` (`tests/browser/renderer.test.giz`).
 grants a maximum of 16 resources to any child, isolated or not.
 
 - Both kinds use descriptor slots 3, 4, ... in list order.
-- A Gizlang child takes a listener one time with `sys.handed(index)`. Native consumers use the
+- A Vok child takes a listener one time with `sys.handed(index)`. Native consumers use the
   descriptor ABI.
 - Stream grants must keep the full access rights of the actual descriptor. A narrowed
   capability cannot export broader OS access.
@@ -802,18 +802,18 @@ grants a maximum of 16 resources to any child, isolated or not.
 
 ### Isolated live host
 
-The live host (`_live-host`, which `giz live` and the web stack run) keeps its builder
+The live host (`_live-host`, which `vok live` and the web stack run) keeps its builder
 outside when it is spawned isolated.
 
 - The builder watches the sources and runs the compilers.
 - Only the forked host, which loads generations and runs the program, is confined.
 - Its work folder must be inside `cwd`. It is the only folder from which the host can execute
   files, and it is read-only there. Thus the host runs only code that its builder wrote
-  (`runtime/live.giz`).
+  (`runtime/live.vok`).
 
 ### Resource limits
 
-`limits: Limits(memory, cpu, processes)` runs a Gizlang child in its own cgroup (v2) below
+`limits: Limits(memory, cpu, processes)` runs a Vok child in its own cgroup (v2) below
 the cgroup of the spawner. The units are bytes, thousandths of a core, and processes and
 threads. 0 leaves a limit off.
 
@@ -833,16 +833,16 @@ threads. 0 leaves a limit off.
 callbacks and authority. This section says how they work.
 
 - A declared C function (`declare function ... from "LIBRARY"`) is linked with `-lLIBRARY`. The compiler calls it with
-  the C ABI (compiler/runtimecall.giz `nativeCall`). Each argument becomes its C type in a stack frame of its own.
+  the C ABI (compiler/runtimecall.vok `nativeCall`). Each argument becomes its C type in a stack frame of its own.
   Out-parameters and structs are read back into their locals after the call, and string copies are released.
 - A callback is a C-ABI trampoline (`emitCallbacks`). It finds the calling task's status and context in
-  `@gizlang_native_frame`, which the native call sets. Once anything has failed, it returns 0 without running. The
+  `@vok_native_frame`, which the native call sets. Once anything has failed, it returns 0 without running. The
   native call propagates the failure when C returns.
 - The checker gives a C call that can fault (a narrowed, string or callback parameter, or a string result) the effect
-  `fail` in its caller (effects.giz `rowCallMask`), so callers check the status after it.
-- A C or C++ file is read by clang (tools/cli/cfiles.giz, the one owner of how C and C++ meet Gizlang). Its
+  `fail` in its caller (effects.vok `rowCallMask`), so callers check the status after it.
+- A C or C++ file is read by clang (tools/cli/cfiles.vok, the one owner of how C and C++ meet Vok). Its
   angle-bracket includes are read from a precompiled header, and clang dumps only what the file's own text declares.
-  The CLI writes the Gizlang module of the declarations and a shim object, and caches both by the file's bytes, the
+  The CLI writes the Vok module of the declarations and a shim object, and caches both by the file's bytes, the
   flags and the files it includes in quotes.
 - A shim is a C function of that object that takes pointers and scalars only. It calls what a declaration cannot call
   as it is: a struct by value, a `static inline` function, every C++ function. A C++ shim also catches the exception.
@@ -850,11 +850,11 @@ callbacks and authority. This section says how they work.
 ### JavaScript and Python
 
 A program calls JavaScript, TypeScript and Python in its own process through the library
-`gizvm` (`vm/main.giz`). The VM runs them ([VM](vm.md)). No other process starts.
+`vokvm` (`vm/main.vok`). The VM runs them ([VM](vm.md)). No other process starts.
 
 ```typescript
-import * as Vm from "@giz/vm";
-import {Value} from "@giz/vm";
+import * as Vm from "@vok/vm";
+import {Value} from "@vok/vm";
 
 function base(path: string): string throws string {
     return Vm.javascript().load("node:path").call("basename", [Value.text(path)]).toText();
@@ -877,35 +877,35 @@ function base(path: string): string throws string {
   `string`: its message and stack.
 - Tasks enter a realm one at a time. Each task's stack is scanned by the VM's collector.
 - A `declare function` from a runtime module (`from "node:path"`) is `E_MODULE`.
-- `tests/vm/embed/main.giz` covers these rules.
+- `tests/vm/embed/main.vok` covers these rules.
 - `Vm.web()` opens the Web realm: JavaScript as a page runs it, with no Node lib and no Node
   global. The host gives it its platform: `Realm.install(BIND)` calls BIND with the host API
-  (`gizvm/host`), where the host makes the window, the DOM and the other globals of its
+  (`vokvm/host`), where the host makes the window, the DOM and the other globals of its
   scripts. `Realm.script(NAME, SOURCE)` runs a classic script at global scope, then its jobs.
   `Realm.run(MS)` runs the timers and jobs for at most MS milliseconds and stops the loop's
   wait. A module named by an http(s) URL resolves its imports as URLs, and a bare name (`react`)
-  by `moduleResolve` in `gizvm/host` (a page's import map); `moduleSource` gives their source,
-  and `importUrl` runs one. `script` (gizvm) runs a classic
-  script from a host function, as a page runs one it inserts. GizBrowser
-  (`browser/script.giz`) is the host; `tests/browser/script.giz` covers it. A `giz://NAME` module URL
-  resolves as an http(s) one: it is a GizBrowser app's own site.
+  by `moduleResolve` in `vokvm/host` (a page's import map); `moduleSource` gives their source,
+  and `importUrl` runs one. `script` (vokvm) runs a classic
+  script from a host function, as a page runs one it inserts. VokBrowser
+  (`browser/script.vok`) is the host; `tests/browser/script.vok` covers it. A `vok://NAME` module URL
+  resolves as an http(s) one: it is a VokBrowser app's own site.
 - `Vm.newWeb()` opens a Web realm for a new document, beside the documents that live (the
   tabs of a window, an app's bar). Each takes the next free heap slot, so nothing of one document
   reaches another. `Realm.close()` ends one: its state stops and its heap memory goes back to the
   system. `Realm.nextTimer()` says how long until its first timer is due, so a window that runs a
-  page in real time sleeps that long. `tests/browser/view.test.giz` covers it.
-- GizBrowser opens a realm only for a document that runs a script (a script element, a handler
-  attribute, a `javascript:` URL, a GizApp app's custom elements). Its HTML responses are decoded before tokenization:
+  page in real time sleeps that long. `tests/browser/view.test.vok` covers it.
+- VokBrowser opens a realm only for a document that runs a script (a script element, a handler
+  attribute, a `javascript:` URL, a VokApp app's custom elements). Its HTML responses are decoded before tokenization:
   a BOM precedes the HTTP charset, then a meta declaration in the first 1024 bytes, then Windows-1252. Classic scripts
-  and style sheets inherit the document encoding when they declare none; module scripts use UTF-8. `gizlang/encoding`
+  and style sheets inherit the document encoding when they declare none; module scripts use UTF-8. `vok/encoding`
   owns decoding and label aliases for UTF-8, UTF-16LE/BE, Windows-1252, EUC-KR (including Windows-949) and
   Shift_JIS. Invalid sequences become U+FFFD, or throw in the SDK decoder's fatal mode. Its EUC-KR and JIS X 0208
-  indexes come from the WHATWG Encoding Standard and are reproduced by `tools/encoding/generate.giz` from the pinned
+  indexes come from the WHATWG Encoding Standard and are reproduced by `tools/encoding/generate.vok` from the pinned
   upstream indexes. Other legacy encodings are not implemented.
-- A GizApp app's page runs no script for its kernel:
-  the engine is the host of GizApp's one kernel (`app/client/kernel.giz`, through `browser/client.giz`), and the view's loop takes the answers of its requests
-  and its live channel. The user's input is the engine's in Gizlang either way
-  (`browser/interact.giz`): the focus, a field's editing and undo, checkboxes, form submission,
+- A VokApp app's page runs no script for its kernel:
+  the engine is the host of VokApp's one kernel (`app/client/kernel.vok`, through `browser/client.vok`), and the view's loop takes the answers of its requests
+  and its live channel. The user's input is the engine's in Vok either way
+  (`browser/interact.vok`): the focus, a field's editing and undo, checkboxes, form submission,
   popovers and modal dialogs, their state in the Document. A page's scripts see each step as an
   event, which a handler may prevent; the prelude's element methods are bindings to it. A page
   with no script takes no VM memory: a renderer of a static page holds 2.4 MB of its own, not 14.
@@ -913,16 +913,16 @@ function base(path: string): string throws string {
 ### Import limits
 
 The `"imports"` field of a manifest entry limits what a module can reach to the modules that
-it lists (`"gizlang/core"`, or a file by its path in the package, `"./stack.giz"`).
+it lists (`"vok/core"`, or a file by its path in the package, `"./stack.vok"`).
 
-- The limit applies to imports, re-exports and qualified names (`_gizlang_sdk_text__join`,
+- The limit applies to imports, re-exports and qualified names (`_vok_sdk_text__join`,
   the import that the projection writes inline).
 - Anything else is `E_MODULE` at the import, or an unknown name.
 - An entry with `"imports"` is code that the application does not trust, for example the test
   file of a hosted app that runs as the entry. Thus it too can declare C functions only with `"native"`.
 
 A script folder can grant its own files in this way. Put a `package.json` in the folder that
-lists them by `"path"`, with `"imports"` or `"native"` and no `"sha256"`. `giz` pins the
+lists them by `"path"`, with `"imports"` or `"native"` and no `"sha256"`. `vok` pins the
 files when it builds the script. Thus a host that writes a file and its grant again together
 never sees them out of step. This is for a host that confines each app that it runs
 (`tests/tools/scripts`).
@@ -947,13 +947,13 @@ A ring belongs to one thread: its submitter and its reaper.
 
 ## Live state
 
-`Live.state(name, initial)` from `gizlang/live` returns the managed object (`Ref<T>`) bound to
-`name`. The first time, it creates the object from `initial`. Under `giz live`, every
+`Live.state(name, initial)` from `vok/live` returns the managed object (`Ref<T>`) bound to
+`name`. The first time, it creates the object from `initial`. Under `vok live`, every
 generation sees the same named state.
 
-```typescript gizlang
-import * as Live from "gizlang/live";
-import * as Memory from "gizlang/memory";
+```typescript vok
+import * as Live from "vok/live";
+import * as Memory from "vok/memory";
 type Counter = { count: i64; label: string; };   // label added while running
 function step(): i64 {
     const state = Live.state("counter", Counter(0, "new"));
@@ -965,15 +965,15 @@ function step(): i64 {
 
 When a generation changes the type of the state, the stored value moves into a new object:
 
-- Each field whose name and type are unchanged keeps its value. A field that `giz edit`
+- Each field whose name and type are unchanged keeps its value. A field that `vok edit`
   renamed keeps its value through its `@was` doc tag.
 - Each other field gets its value from `initial`.
 - A field whose value is not kept (removed, or with a changed type) is named on stderr:
-  `gizlang: live state NAME: field F not kept: removed, or its type changed`. Thus a value is
+  `vok: live state NAME: field F not kept: removed, or its type changed`. Thus a value is
   never dropped silently.
-- A deployed host (`giz live --accept`, [CLI guide](../guides/command-line.md#deploy-to-a-live-host))
+- A deployed host (`vok live --accept`, [CLI guide](../guides/command-line.md#deploy-to-a-live-host))
   keeps every field: it refuses a change that drops one. The bind fails, the stored value stays,
-  and the generation that asked is withdrawn (`runtime/state.giz`, `runtime/live.giz`).
+  and the generation that asked is withdrawn (`runtime/state.vok`, `runtime/live.vok`).
 
 `Live.generation()` is the number of the newest generation (1, 2, ...; 0 outside a live host). A program that
 keeps a value made at its start compares it to see that a new generation took over. `Live.made(make)` keeps what a
@@ -987,7 +987,7 @@ result types, names included. Thus a call that already runs in old code continue
 code, and never receives a value of a changed type. A lambda is replaced the same way: its key is
 its function's name, its place among that function's lambdas of the same types, and its layout,
 captures included. A closure that an older generation made and still holds (a server's handler,
-a callback) runs its lambda's newest code at its next call (`runtime/live.giz` gizlang_live_closure).
+a callback) runs its lambda's newest code at its next call (`runtime/live.vok` vok_live_closure).
 Called outside a live call, a closure does not hold its table: a closure that runs a server's loop
 for the life of its thread serves each request with the newest generation. A lambda whose captures or types changed is a new one: the closures made before keep the old code.
 A loop is the exception, since it can run for the life of the process: in a `while` whose condition or body can wait
@@ -995,15 +995,15 @@ A loop is the exception, since it can run for the life of the process: in a `whi
 of a spawned task follows each swap, but the loop's own statements stay as they were when it began. A loop in a
 function that `main` calls directly, without `Task.spawn`, is part of that one call and keeps its code: spawn it.
 
-The task of an `async` call is part of its call: under `giz live` it keeps that call's code until it ends, even
+The task of an `async` call is part of its call: under `vok live` it keeps that call's code until it ends, even
 when a newer generation runs. A spawned task or thread (`Task.spawn`, `Task.thread`) is work of its own: wherever
 it starts, even inside a call, it takes the newest code at each request boundary. Thus work that lives as long as
 its server (a serve loop, an accept loop, a renewal loop) is a spawned task whose body does not throw, and the
-workers of `gizlang/http` serve each request with the newest generation. An async call's task that keeps old code
+workers of `vok/http` serve each request with the newest generation. An async call's task that keeps old code
 while a newer generation is published prints this notice once at a request boundary:
 
 ```text
-gizlang-live: the task started at SITE still runs generation N, not generation M: it keeps the code of
+vok-live: the task started at SITE still runs generation N, not generation M: it keeps the code of
 the async call that started it until it ends (work that outlives a request, such as a serve loop, is a
 spawned task: Task.spawn takes newer code)
 ```
@@ -1014,13 +1014,13 @@ spawned task: Task.spawn takes newer code)
 (`*_no_context_takeover`), and sends a message of 128 bytes or more compressed (RSV1). `Http.openWebSocket` offers it when its
 headers carry `Sec-WebSocket-Extensions: permessage-deflate`; `send` and `receive` then compress and inflate on their own.
 
-### gRPC and protobuf (`gizlang/grpc`, `gizlang/protobuf`)
+### gRPC and protobuf (`vok/grpc`, `vok/protobuf`)
 
-`gizlang/protobuf` is the wire format: a message is a `Vec<Field>`; `encode` and `decode` convert it, `varintField`, `stringField`,
+`vok/protobuf` is the wire format: a message is a `Vec<Field>`; `encode` and `decode` convert it, `varintField`, `stringField`,
 `messageField`, `packedField`, `fixed32Field` and `fixed64Field` make fields, and `last`, `all` and `unpacked` read them. The schema
 stays in your code: you read the numbers you know and skip the rest.
 
-`gizlang/grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
+`vok/grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
 TLS that chose h2. A handler gets the request and its messages, sends replies with `replies.send` as it makes them, and returns a
 `Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A client is `Grpc.dial(host, port)` (or `Grpc.use` on
 a TLS stream) and `channel.call(path, messages, metadata)`, which sends the request messages and returns all replies: unary,
@@ -1030,18 +1030,18 @@ supported. Messages are not compressed. `Http.openH2` is the HTTP/2 client under
 ### OCSP stapling
 
 `credentials.staple()` asks the OCSP responder named in the certificate (its AIA extension) for the certificate's status, checks the
-answer with `gizlang/crypto` `ocspSeconds` (signed by the issuer or a responder it signed for OCSP, good, current) and keeps it: a
+answer with `vok/crypto` `ocspSeconds` (signed by the issuer or a responder it signed for OCSP, good, current) and keeps it: a
 client that asks for the status gets the answer in the TLS handshake.
 The issuer must be the second certificate of the chain. It returns the seconds until the answer's next update; `Tls.keepStapled`
 asks again at half that time, in a task of its own. Replacing the credentials drops the answer, since the certificate changed.
 
 ### QUIC
 
-`gizlang/quic` is QUIC version 1 (RFC 9000) in Gizlang, on a UDP socket of `gizlang/system`. The TLS 1.3 engines of `gizlang/tls`
+`vok/quic` is QUIC version 1 (RFC 9000) in Vok, on a UDP socket of `vok/system`. The TLS 1.3 engines of `vok/tls`
 run in QUIC mode (`Tls.quicClient`, `Credentials.quicServer`, RFC 9001): they carry the transport parameters, send no record,
 session id or ChangeCipherSpec, and hand their handshake bytes and secrets to the connection per encryption level. Packets are
 protected with AES-128-GCM or ChaCha20-Poly1305 and their headers with AES or ChaCha20; a peer's key update is followed. Losses,
-probe timeouts and the congestion window (NewReno) follow RFC 9002 in `gizlang/recovery`, a record of plain numbers that any
+probe timeouts and the congestion window (NewReno) follow RFC 9002 in `vok/recovery`, a record of plain numbers that any
 transport can keep. `Quic.listen(credentials, host, port, protocols)` gives an `Endpoint`: `accept()` returns each connection
 whose handshake is done, and `Connection.acceptStream()` each stream its peer opens. `Quic.connect(host, port, name, roots,
 protocols)` returns a client connection once its handshake is done. A `Stream` reads with `read()` (empty at its end; it throws
@@ -1054,18 +1054,18 @@ reader; a connection idle for 30 s ends.
 
 ### HTTP/3
 
-`gizlang/http3` serves HTTP/3 (RFC 9114) over `gizlang/quic`. `Http3.open(credentials, host, port)` listens on UDP (host `""`
+`vok/http3` serves HTTP/3 (RFC 9114) over `vok/quic`. `Http3.open(credentials, host, port)` listens on UDP (host `""`
 is every address, port 0 any) with the certificate of the TLS credentials and its aliases, and `server.serve(reply, head)`
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
 0). `Server.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
 `alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
-handshake offers it. `tests/sdk/http/http3.giz` runs a client and a server of its own against each other.
+handshake offers it. `tests/sdk/http/http3.vok` runs a client and a server of its own against each other.
 
 ### Gateway
 
-`gizlang/gateway` is a reverse proxy for a host: `giz tools/gateway/main.giz CONFIG.json`. The JSON file names the ports
+`vok/gateway` is a reverse proxy for a host: `vok tools/gateway/main.vok CONFIG.json`. The JSON file names the ports
 (`http`, `https`, `host`), a `metrics` address, an absolute `accessLog` path (JSON lines, reopened every 30 s), a `challenges` folder
 (HTTP-01 files for ACME, and every other plain-HTTP request is redirected to HTTPS when `https` is set), `headers` added to every answer,
 `certs` (`names`, `chain`, `key`, or `names` and `acme` (`folder`, `directory`, `contact`) for a certificate that the gateway issues and

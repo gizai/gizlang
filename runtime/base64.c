@@ -6,7 +6,7 @@
 #include "runtime.h"
 #include <string.h>
 
-/* Base64 (RFC 4648, padded) for gizlang/text base64Encode/base64Decode:
+/* Base64 (RFC 4648, padded) for vok/text base64Encode/base64Decode:
  * 24 bytes to 32 characters per step with AVX2 when the CPU has it
  * (W. Muła and D. Lemire, "Faster Base64 Encoding and Decoding Using AVX2
  * Instructions", 2018; the decoder's lookup tables are aklomp/base64's), else
@@ -14,7 +14,7 @@
  * Decoding rejects any other character, a length not a multiple of four and
  * padding anywhere but the last one or two characters; bits left over by
  * padding are not checked (as JavaScript's atob). */
-typedef struct { Gizlang_OwnedSlice data; int64_t error; } Gizlang_Coded;
+typedef struct { Vok_OwnedSlice data; int64_t error; } Vok_Coded;
 static const char base64_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -67,17 +67,17 @@ __attribute__((target("avx2"), aligned(64))) static int64_t base64_decode_avx2(c
     }
     *produced = o; return i;
 }
-static int base64_avx2(void) { static GIZLANG_TLS int known = -1; if (known < 0) known = gizlang_cpu_has(GIZLANG_CPU_AVX2); return known; }
+static int base64_avx2(void) { static VOK_TLS int known = -1; if (known < 0) known = vok_cpu_has(VOK_CPU_AVX2); return known; }
 #endif
-void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
+void vok_text_base64_encode(int32_t *status, Vok_Context *ctx, int64_t address, int64_t n, Vok_Coded *result) {
     memset(result, 0, sizeof(*result));
-    if (!gizlang_span_ok(address, n) || n > INT64_MAX / 4 * 3) {
-        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
+    if (!vok_span_ok(address, n) || n > INT64_MAX / 4 * 3) {
+        *status = vok_fault_because(VOK_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;
     int64_t length = (n + 2) / 3 * 4;
-    char *out = gizlang_buffer_allocate(ctx, (uint64_t)length);
-    if (!out) { *status = GIZLANG_FAULT_MEMORY; return; }
+    char *out = vok_buffer_allocate(ctx, (uint64_t)length);
+    if (!out) { *status = VOK_FAULT_MEMORY; return; }
     int64_t i = 0, o = 0;
 #if defined(__x86_64__)
     if (base64_avx2()) i = base64_encode_avx2(in, n, out, &o);
@@ -92,22 +92,22 @@ void gizlang_text_base64_encode(int32_t *status, Gizlang_Context *ctx, int64_t a
         out[o] = base64_alphabet[v >> 18]; out[o + 1] = base64_alphabet[v >> 12 & 63];
         out[o + 2] = i + 1 < n ? base64_alphabet[v >> 6 & 63] : '='; out[o + 3] = '=';
     }
-    result->data = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)out, length};
+    result->data = (Vok_OwnedSlice){(uint64_t)(uintptr_t)out, length};
 }
-void gizlang_text_base64_decode(int32_t *status, Gizlang_Context *ctx, int64_t address, int64_t n, Gizlang_Coded *result) {
+void vok_text_base64_decode(int32_t *status, Vok_Context *ctx, int64_t address, int64_t n, Vok_Coded *result) {
     memset(result, 0, sizeof(*result));
-    if (!gizlang_span_ok(address, n)) {
-        *status = gizlang_fault_because(GIZLANG_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
+    if (!vok_span_ok(address, n)) {
+        *status = vok_fault_because(VOK_FAULT_OVERFLOW, "base64: the input's length is not valid"); return; }
     if (n % 4) { result->error = 1; return; }
     if (!n) return;
     const uint8_t *in = (const uint8_t *)(uintptr_t)address;
-    static GIZLANG_TLS int8_t value[256]; static GIZLANG_TLS int ready;   /* per thread: no shared lazy write */
+    static VOK_TLS int8_t value[256]; static VOK_TLS int ready;   /* per thread: no shared lazy write */
     if (!ready) { memset(value, -1, sizeof(value)); for (int k = 0; k < 64; k++) value[(uint8_t)base64_alphabet[k]] = (int8_t)k; ready = 1; }
     int64_t pad = in[n - 1] == '=' ? (in[n - 2] == '=' ? 2 : 1) : 0;
     int64_t length = n / 4 * 3 - pad;
     /* Eight bytes of room: the vector step stores 32 bytes per 24. */
-    uint8_t *out = gizlang_buffer_allocate(ctx, (uint64_t)length + 8);
-    if (!out) { *status = GIZLANG_FAULT_MEMORY; return; }
+    uint8_t *out = vok_buffer_allocate(ctx, (uint64_t)length + 8);
+    if (!out) { *status = VOK_FAULT_MEMORY; return; }
     int64_t i = 0, o = 0;
 #if defined(__x86_64__)
     if (base64_avx2()) i = base64_decode_avx2(in, n, out, &o);
@@ -116,11 +116,11 @@ void gizlang_text_base64_decode(int32_t *status, Gizlang_Context *ctx, int64_t a
         int last = i + 4 == n;
         int a = value[in[i]], b = value[in[i + 1]];
         int c = last && pad == 2 ? 0 : value[in[i + 2]], d = last && pad >= 1 ? 0 : value[in[i + 3]];
-        if ((a | b | c | d) < 0) { gizlang_buffer_free(ctx, out); result->error = 1; return; }
+        if ((a | b | c | d) < 0) { vok_buffer_free(ctx, out); result->error = 1; return; }
         uint32_t v = (uint32_t)a << 18 | (uint32_t)b << 12 | (uint32_t)c << 6 | (uint32_t)d;
         out[o++] = (uint8_t)(v >> 16);
         if (!last || pad < 2) out[o++] = (uint8_t)(v >> 8);
         if (!last || pad < 1) out[o++] = (uint8_t)v;
     }
-    result->data = (Gizlang_OwnedSlice){(uint64_t)(uintptr_t)out, length};
+    result->data = (Vok_OwnedSlice){(uint64_t)(uintptr_t)out, length};
 }

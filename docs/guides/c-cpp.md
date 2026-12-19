@@ -1,19 +1,19 @@
 ---
-description: "Call C and C++ from Gizlang: import a C or C++ file, link a C library, declare one C function, and pass strings, bytes, records and callbacks."
+description: "Call C and C++ from Vok: import a C or C++ file, link a C library, declare one C function, and pass strings, bytes, records and callbacks."
 ---
 # C and C++
 
-A Gizlang program calls C and C++ code in its own process. You write no glue code and no build file: clang reads the
-C or C++ file, and the `giz` command makes the module, compiles the code and links it.
+A Vok program calls C and C++ code in its own process. You write no glue code and no build file: clang reads the
+C or C++ file, and the `vok` command makes the module, compiles the code and links it.
 
 | You have | Do this |
 | --- | --- |
 | A C or C++ source file | [Import the file](#import-a-c-file) as a module |
 | A C library and its header | [Import a header of two lines](#use-a-c-library) |
 | One function of a library | [Declare the function](#declare-one-c-function) |
-| A C program of its own | [Build it with `giz cc`](#build-a-c-program) |
+| A C program of its own | [Build it with `vok cc`](#build-a-c-program) |
 
-`giz run`, `giz check`, `giz test` and `giz build` all work with C and C++ files. clang must be installed when you
+`vok run`, `vok check`, `vok test` and `vok build` all work with C and C++ files. clang must be installed when you
 build from a source checkout. A Linux or Windows toolchain has its own clang; macOS uses Apple's Command Line Tools
 (`xcode-select --install`).
 
@@ -53,7 +53,7 @@ size_t count(const uint8_t *data, size_t length, uint8_t byte, int64_t *first) {
 }
 ```
 
-```typescript gizlang run title="stats.giz"
+```typescript vok run title="stats.vok"
 import {STATS_VERSION, Range, span, count} from "./stats.c";
 
 function report(data: bytes): void {
@@ -76,7 +76,7 @@ report(b"banana");
 - `int64_t *first` is an out-parameter: pass a `let` local, and C writes it.
 - A change of the C file, or of a file that it includes in quotes, compiles it again. Otherwise the object comes from
   the cache.
-- A C error stops `giz check` with clang's message and the line in the C file.
+- A C error stops `vok check` with clang's message and the line in the C file.
 
 ## Use a C library
 
@@ -86,7 +86,7 @@ library's header the exports of the module.
 
 A Linux program links statically, so `-lNAME` links the static archive `libNAME.a`; on macOS it links `libNAME.dylib`
 or `libNAME.a`. If the library is in a non-standard directory, provide its pkg-config `.pc` file or set `LIBRARY_PATH`.
-On Linux a C file compiles on the Gizlang C library: its headers come first, and the machine's headers (such as
+On Linux a C file compiles on the Vok C library: its headers come first, and the machine's headers (such as
 `zlib.h`) after them.
 
 ```c
@@ -130,7 +130,7 @@ private:
 }
 ```
 
-```typescript gizlang run title="counter.giz"
+```typescript vok run title="counter.vok"
 import * as Demo from "./counter.cpp";
 
 const c = new Demo.Counter(5);
@@ -161,7 +161,7 @@ caught divide by zero
 To call one function of a library, declare it. Without `from`, or with `from "m"` (or `c`, `pthread`, `dl`, `rt`),
 the function comes from the C library, which every program holds.
 
-```typescript gizlang run title="hypot.giz"
+```typescript vok run title="hypot.vok"
 declare function hypot(x: f64, y: f64): f64 effects {} from "m";
 
 console.log(hypot(3.0, 4.0));
@@ -179,14 +179,14 @@ none has the function, the call faults with R015, so a program that never calls 
 Many declarations of one library share its name: `from SQLITE` takes the string of `const SQLITE = "...";` written
 above it in the same file.
 
-`effects {}` says that the function has no effects that Gizlang can see. Without a row, the effects are
-`{io, fail}`. Gizlang cannot see into C, so the row is your promise.
+`effects {}` says that the function has no effects that Vok can see. Without a row, the effects are
+`{io, fail}`. Vok cannot see into C, so the row is your promise.
 
 ## Types
 
 The types of an imported file and of a declaration are the same:
 
-| Gizlang | C |
+| Vok | C |
 | --- | --- |
 | `i8` to `i64`, `u8` to `u64`, `f32`, `f64`, `bool` | The integer, float or `bool` of that width. A value that does not fit the parameter fails (R003). |
 | `string` | A `const char *` to a copy that ends with NUL. A string that contains NUL fails (R003). As the result, the returned text is copied. NULL is `""`. Invalid UTF-8 fails. |
@@ -220,13 +220,13 @@ your file that calls it with the types above.
 
 ## Build a C program
 
-`giz cc` runs clang on the Gizlang C library, with the headers that an imported C file compiles with. Its arguments
-are clang's. On Linux a link makes a static program on that library, as `giz build` links a Gizlang program: it needs
+`vok cc` runs clang on the Vok C library, with the headers that an imported C file compiles with. Its arguments
+are clang's. On Linux a link makes a static program on that library, as `vok build` links a Vok program: it needs
 no system C library and no loader, so it runs on any Linux of its CPU.
 
 ```sh
-giz cc -O2 hello.c -o hello     # a static program
-giz cc -c fast.c -o fast.o      # an object
+vok cc -O2 hello.c -o hello     # a static program
+vok cc -c fast.c -o fast.o      # an object
 ```
 
 ## Authority
@@ -239,7 +239,7 @@ A C function has all the authority of the process, and the checker cannot see in
   `dependencies`). If not, the package is `E_PACKAGE`.
 - The CLI grants an imported C or C++ file the object that it built, so its functions run. An `"imports"` limit
   decides which modules may import it ([packages](packages.md)).
-- Symbols that start with `gizlang_` are runtime services. Only the standard library declares them, without `from`: a
+- Symbols that start with `vok_` are runtime services. Only the standard library declares them, without `from`: a
   declaration `from` a C library is a C function of that name.
 
 How the CLI reads, compiles and caches the files is in [the system internals](../internals/system.md#native-functions).

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// TypeScript forms Gizlang reads as Node does: a field of literal kinds in a plain record, `match`, `mut` and `effects`
+// TypeScript forms Vok reads as Node does: a field of literal kinds in a plain record, `match`, `mut` and `effects`
 // as names, an object type argument, `export type { … } from`, a regex right after `=>`, `do … while`, an object
 // literal's method, and a const array that a function changes.
 export type { Shape } from "./lib.ts";

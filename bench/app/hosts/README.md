@@ -1,19 +1,19 @@
-# Web: one GizApp app on giz and Node
+# Web: one VokApp app on vok and Node
 
-GizApp is one source on every host: the `.giz` framework, native on giz and generated JavaScript (`giz publish --npm`)
+VokApp is one source on every host: the `.vok` framework, native on vok and generated JavaScript (`vok publish --npm`)
 on Node. This suite runs the same files of `examples/apps/todo` on each host and loads its page and its add form.
 
 | Retained source | Result it supports |
 | --- | --- |
-| `run.giz` | The Markdown table it prints: a release build on giz, and `node app.ts` on a copy whose node_modules links to the generated packages. Its add load is one POST of the add form per request. |
-| `suite.giz` | The page and add throughput rows of `bench/results/app/hosts.json`. |
+| `run.vok` | The Markdown table it prints: a release build on vok, and `node app.ts` on a copy whose node_modules links to the generated packages. Its add load is one POST of the add form per request. |
+| `suite.vok` | The page and add throughput rows of `bench/results/app/hosts.json`. |
 
 ```sh
-bin/gizlang bench run app/hosts            # measures the rows
-bin/gizlang bench record app/hosts         # writes the published file bench/results/app/hosts.json
-bin/gizlang bench/app/hosts/run.giz 10 5                # prints the table: 5 runs of 10 s for each load
-bin/gizlang bench/app/hosts/run.giz 10 5 giz            # only the giz column (or node)
-bin/gizlang bench/app/hosts/run.giz 10 5 "" runs.json   # also writes every run, the commit and the versions
+bin/vok bench run app/hosts            # measures the rows
+bin/vok bench record app/hosts         # writes the published file bench/results/app/hosts.json
+bin/vok bench/app/hosts/run.vok 10 5                # prints the table: 5 runs of 10 s for each load
+bin/vok bench/app/hosts/run.vok 10 5 vok            # only the vok column (or node)
+bin/vok bench/app/hosts/run.vok 10 5 "" runs.json   # also writes every run, the commit and the versions
 ```
 
 Each server runs on one server CPU, with its rows in SQLite and three todos that it added through its own form. The

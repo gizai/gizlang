@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// <giz-dictate data-action="/_a/ID">: the microphone button of a message box. The server writes in it a button and a
+// <vok-dictate data-action="/_a/ID">: the microphone button of a message box. The server writes in it a button and a
 // [data-state] line for the screen reader. Pressed, the button records; pressed again (or after MOST_MS) the recording
 // goes to the action as JSON: a data: URL under `audio`, with the hidden fields of the element's form (the conversation
 // it is for). The words the action answers ({text}) are written into the form's textarea. A browser without a
@@ -31,7 +31,7 @@ export function said(answer) {
   return answer?.text ?? answer?.value?.json?.text ?? answer?.value?.text ?? "";
 }
 
-class GizDictate extends (globalThis.HTMLElement ?? Object) {
+class VokDictate extends (globalThis.HTMLElement ?? Object) {
   connectedCallback() {
     if (this.button) return;
     this.button = this.querySelector("button");
@@ -123,4 +123,4 @@ class GizDictate extends (globalThis.HTMLElement ?? Object) {
     this.say(why);
   }
 }
-globalThis.customElements?.define("giz-dictate", GizDictate);
+globalThis.customElements?.define("vok-dictate", VokDictate);

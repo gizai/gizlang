@@ -5,44 +5,44 @@ Every channel installs the same compiled, signed release through the same steps:
 1. It gets the content-addressed installer of a catalog entry with `"channels": true` (`/objects/sha256/DIGEST`).
 2. `install.sh` (or `install.ps1`) checks that the SHA-256 of the file is DIGEST and runs the installer.
 3. The installer checks the release signature and the SHA-256 of every file, then activates the version
-   (`../install.giz`).
+   (`../install.vok`).
 
 No channel has its own verification or packaging logic. The scripts are templates with the catalog's channel
-releases written in (`channels.giz`). `packages.giz` makes the package channels of the toolchain from a catalog; its
-`gizdb` command comes with it, as from the npm package `@gizai/cli`:
+releases written in (`channels.vok`). `packages.vok` makes the package channels of the toolchain from a catalog; its
+`vokdb` command comes with it, as from the npm package `@gizai/cli`:
 
 ```sh
 curl -fsSL https://gizstack.com/api/releases > catalog.json
-bin/gizlang tools/distribution/channels/packages.giz catalog.json OUT
+bin/vok tools/distribution/channels/packages.vok catalog.json OUT
 ```
 
 | Path | What |
 | --- | --- |
-| `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.giz`). |
-| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `gizlang`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
-| `docker/Dockerfile` | The OCI build context `gizlang`, one for both architectures, published as `ghcr.io/gizai/gizlang`. |
-| `action/action.yml` | The GitHub Action `gizai/setup-giz@v0`. It runs `/install`, puts `gizlang` on PATH and caches `~/.giz` for a fixed version. |
+| `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.vok`). |
+| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `vok`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
+| `docker/Dockerfile` | The OCI build context `vok`, one for both architectures, published as `ghcr.io/vok-sh/vok`. |
+| `action/action.yml` | The GitHub Action `gizai/setup-vok@v0`. It runs `/install`, puts `vok` on PATH and caches `~/.giz` for a fixed version. |
 
 ## Where each channel lives
 
-The source repository is `github.com/gizai/gizlang` (Apache-2.0; the files that third parties wrote keep their own licenses, which REUSE.toml and LICENSES/ name). Generated channel files do not go into the source repository; each has its own home:
+The source repository is `github.com/vok-sh/vok` (Apache-2.0; the files that third parties wrote keep their own licenses, which REUSE.toml and LICENSES/ name). Generated channel files do not go into the source repository; each has its own home:
 
 | Channel | Home |
 | --- | --- |
-| npm | `@gizai/cli` (Node.js, every OS) installs and starts the toolchain; it holds no command of its own. Its first command runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/giz`. Every other channel installs the toolchain alone: its command is `giz` too. |
-| Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/gizlang` |
-| OCI image | `ghcr.io/gizai/gizlang`, built from the generated `docker/` context |
-| GitHub Action | `github.com/gizai/setup-giz`: `uses: gizai/setup-giz@v0` |
+| npm | `@gizai/cli` (Node.js, every OS) installs and starts the toolchain; it holds no command of its own. Its first command runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/vok`. Every other channel installs the toolchain alone: its command is `vok` too. |
+| Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/vok` |
+| OCI image | `ghcr.io/vok-sh/vok`, built from the generated `docker/` context |
+| GitHub Action | `github.com/gizai/setup-vok`: `uses: gizai/setup-vok@v0` |
 
-`packages.giz` writes all of them from a catalog; publishing copies each part to its home.
+`packages.vok` writes all of them from a catalog; publishing copies each part to its home.
 
-## Verified (2026-10-13, before the rename to `@gizai/gizstack`)
+## Verified (2026-10-13, before the rename to `@vok-sh/vokcloud`)
 
 The checks used the live 0.1.0-preview.20261012.m0 release with an installer built from the current
-`install.giz`; that release's own catalog entry has `"channels": false`. The packages then had other names.
+`install.vok`; that release's own catalog entry has `"channels": false`. The packages then had other names.
 Run them again on the first `"channels": true` release.
 
-- `docker build`, then `docker run IMAGE run main.giz` (834 MB image).
+- `docker build`, then `docker run IMAGE run main.vok` (834 MB image).
 - The formula passes `ruby -c`. It has not run under Homebrew.
 - `action.yml` has not run on GitHub.
 
@@ -65,4 +65,4 @@ package channels fetch the installer from the same address, so its server log is
 | Releases | The release maintainers publish a signed release with `"channels": true` for `toolchain`. Every channel below installs only such releases. |
 | Homebrew | Push the generated `Formula/` to `gizai/homebrew-tap`. |
 | OCI image | Build the generated `docker/` contexts for both architectures and push them to `ghcr.io/gizai`. |
-| GitHub Action | Push the generated `action/action.yml` to `gizai/setup-giz` and move its `v0` tag. |
+| GitHub Action | Push the generated `action/action.yml` to `gizai/setup-vok` and move its `v0` tag. |

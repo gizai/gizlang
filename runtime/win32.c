@@ -63,7 +63,7 @@ static void attach_detached_stream(FILE *stream, const char *mode) {
  * The page the shell had comes back at exit, so the programs after this one see the console they had. */
 static UINT console_page;
 static void console_page_back(void) { SetConsoleOutputCP(console_page); }
-void gizlang_win32_utf8_console(void) {
+void vok_win32_utf8_console(void) {
     attach_detached_stream(stdin, "r");
     attach_detached_stream(stdout, "w");
     attach_detached_stream(stderr, "w");
@@ -75,7 +75,7 @@ void gizlang_win32_utf8_console(void) {
 }
 /* mingw's argv is in the ANSI code page, which loses non-ASCII arguments: the command line's words as UTF-8, each
  * malloc'd, the list NULL-terminated; NULL with errno set when memory runs out. */
-char **gizlang_win32_utf8_arguments(int *argc) {
+char **vok_win32_utf8_arguments(int *argc) {
     int count = 0;
     wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!words) { errno = ENOMEM; return NULL; }
@@ -128,7 +128,7 @@ static HANDLE open_entry(int directory, const char *name, DWORD access, DWORD fl
     return file;
 }
 
-int gizlang_win32_openat(int directory, const char *path, int flags, ...) {
+int vok_win32_openat(int directory, const char *path, int flags, ...) {
     int mode = 0;
     if (flags & O_CREAT) { va_list rest; va_start(rest, flags); mode = va_arg(rest, int); va_end(rest); }
     int access_mode = flags & O_ACCMODE;
@@ -160,7 +160,7 @@ static int64_t unix_nanoseconds(FILETIME time) {
     int64_t ticks = (int64_t)((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) - INT64_C(116444736000000000);
     return ticks * 100;
 }
-static int stat_handle(HANDLE file, struct gizlang_win32_stat *out) {
+static int stat_handle(HANDLE file, struct vok_win32_stat *out) {
     memset(out, 0, sizeof *out);
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(file, &info)) {
@@ -180,17 +180,17 @@ static int stat_handle(HANDLE file, struct gizlang_win32_stat *out) {
     else out->st_mode = _S_IFREG | ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644);
     return 0;
 }
-int gizlang_win32_fstat(int fd, struct gizlang_win32_stat *out) {
+int vok_win32_fstat(int fd, struct vok_win32_stat *out) {
     HANDLE file = handle_of(fd);
     if (file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     return stat_handle(file, out);
 }
-int fstatat(int directory, const char *name, struct gizlang_win32_stat *out, int flags) {
+int fstatat(int directory, const char *name, struct vok_win32_stat *out, int flags) {
     HANDLE file = open_entry(directory, name, FILE_READ_ATTRIBUTES, (flags & AT_SYMLINK_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
     if (file == INVALID_HANDLE_VALUE) return -1;
     int result = stat_handle(file, out); CloseHandle(file); return result;
 }
-int gizlang_win32_stat(const char *path, struct gizlang_win32_stat *out) { return fstatat(AT_FDCWD, path, out, 0); }
+int vok_win32_stat(const char *path, struct vok_win32_stat *out) { return fstatat(AT_FDCWD, path, out, 0); }
 
 #ifndef FILE_DISPOSITION_FLAG_DELETE
 #define FILE_DISPOSITION_FLAG_DELETE 0x1
@@ -231,7 +231,7 @@ typedef struct { DWORD Flags; HANDLE RootDirectory; DWORD FileNameLength; WCHAR 
 #define FILE_RENAME_FLAG_REPLACE_IF_EXISTS 0x1
 #define FILE_RENAME_FLAG_POSIX_SEMANTICS 0x2
 #endif
-int gizlang_win32_rename(int from_directory, const char *from, int to_directory, const char *to, int replace) {
+int vok_win32_rename(int from_directory, const char *from, int to_directory, const char *to, int replace) {
     wchar_t *target = entry_path(to_directory, to);
     if (!target) return -1;
     HANDLE file = open_entry(from_directory, from, DELETE | SYNCHRONIZE, FILE_FLAG_OPEN_REPARSE_POINT);
@@ -253,7 +253,7 @@ int gizlang_win32_rename(int from_directory, const char *from, int to_directory,
     free(target);
     return done ? 0 : failed(error);
 }
-int renameat(int from_directory, const char *from, int to_directory, const char *to) { return gizlang_win32_rename(from_directory, from, to_directory, to, 1); }
+int renameat(int from_directory, const char *from, int to_directory, const char *to) { return vok_win32_rename(from_directory, from, to_directory, to, 1); }
 int linkat(int from_directory, const char *from, int to_directory, const char *to, int flags) {
     (void)flags;
     wchar_t *source = entry_path(from_directory, from), *target = source ? entry_path(to_directory, to) : NULL;
@@ -451,7 +451,7 @@ ssize_t pread(int fd, void *data, size_t size, int64_t offset) {
     }
     return (ssize_t)read;
 }
-/* POSIX calls the SDK declares (sdk/core/system.giz, crypto.giz) that the Windows C library lacks. A Windows file has
+/* POSIX calls the SDK declares (sdk/core/system.vok, crypto.vok) that the Windows C library lacks. A Windows file has
  * no POSIX owner, so a change of owner is accepted and does nothing. */
 int fdatasync(int fd) { return fsync(fd); }
 int symlink(const char *target, const char *path) { return symlinkat(target, AT_FDCWD, path); }
@@ -500,7 +500,7 @@ int link(const char *from, const char *to) {
     DWORD error = GetLastError(); free(existing); free(created);
     return made ? 0 : failed(error);
 }
-/* The Linux struct statfs fields the SDK reads (sdk/core/system.giz statFs): type, bsize, blocks, bfree, bavail, files,
+/* The Linux struct statfs fields the SDK reads (sdk/core/system.vok statFs): type, bsize, blocks, bfree, bavail, files,
  * ffree, as 64-bit words. bsize is 1, so blocks and bfree are byte counts. */
 int statfs(const char *path, uint8_t *out) {
     wchar_t *wide = malloc(WIDE_PATH * sizeof(wchar_t));
@@ -528,7 +528,7 @@ char *mkdtemp(char *pattern) {
     errno = EEXIST; return NULL;
 }
 
-struct gizlang_win32_dir { HANDLE find; int fd, done; WIN32_FIND_DATAW data; struct dirent entry; };
+struct vok_win32_dir { HANDLE find; int fd, done; WIN32_FIND_DATAW data; struct dirent entry; };
 DIR *fdopendir(int fd) {
     wchar_t *path = entry_path(fd, ".");
     if (!path) return NULL;
@@ -572,7 +572,7 @@ int closedir(DIR *folder) {
     if (folder->find != INVALID_HANDLE_VALUE) FindClose(folder->find);
     int result = _close(folder->fd); free(folder); return result;
 }
-int gizlang_win32_descriptor_path(int fd, char *out, size_t size) {
+int vok_win32_descriptor_path(int fd, char *out, size_t size) {
     wchar_t *path = entry_path(fd, ".");
     if (!path) return -1;
     const wchar_t *at = path;
@@ -592,7 +592,7 @@ char *realpath(const char *path, char *resolved) {
     if (fd < 0) { CloseHandle(file); errno = EMFILE; return NULL; }
     char *out = resolved ? resolved : malloc(WIDE_PATH * 3);
     if (!out) { _close(fd); errno = ENOMEM; return NULL; }
-    int found = gizlang_win32_descriptor_path(fd, out, resolved ? 4096 : WIDE_PATH * 3);
+    int found = vok_win32_descriptor_path(fd, out, resolved ? 4096 : WIDE_PATH * 3);
     int error = errno; _close(fd);
     if (found < 0) { if (!resolved) free(out); errno = error; return NULL; }
     return out;
@@ -714,7 +714,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
     if (status) *status = (int)code;
     return pid;
 }
-/* The Linux calls the VM declares (vm/heap.giz, loop.giz, jsdate.giz, pycapi.giz), with the Linux flag values it
+/* The Linux calls the VM declares (vm/heap.vok, loop.vok, jsdate.vok, pycapi.vok), with the Linux flag values it
  * passes. Windows has no overcommit: committing the VM's 96 GiB of reserved ranges at once fails, so MAP_NORESERVE
  * memory is reserved, and a page group is committed at its first touch (lazy_fault). */
 #undef mmap
@@ -776,7 +776,7 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, int64_t of
     }
     return at;
 }
-/* munmap of a Gizlang declaration (runtime/memory.giz): the C shim, and a deferred range in it stops committing pages. */
+/* munmap of a Vok declaration (runtime/memory.vok): the C shim, and a deferred range in it stops committing pages. */
 int munmap(void *address, size_t length) {
     uintptr_t low = (uintptr_t)address, high = low + length;
     AcquireSRWLockExclusive(&lazy_lock);
@@ -801,12 +801,12 @@ int munmap(void *address, size_t length) {
     }
     while (lazy_count > 0 && lazy[lazy_count - 1].low == lazy[lazy_count - 1].high) lazy_count--;
     ReleaseSRWLockExclusive(&lazy_lock);
-    return gizlang_win32_munmap(address, length);
+    return vok_win32_munmap(address, length);
 }
-/* MADV_DONTNEED for the runtime's C (win32.h) and for a Gizlang declaration (madvise below): the pages go back to the
+/* MADV_DONTNEED for the runtime's C (win32.h) and for a Vok declaration (madvise below): the pages go back to the
  * system and read as zero after. In a deferred range they are decommitted (the next touch commits zero pages);
  * elsewhere they are decommitted and committed again. */
-int gizlang_win32_discard(void *address, size_t length) {
+int vok_win32_discard(void *address, size_t length) {
     MEMORY_BASIC_INFORMATION region;
     uintptr_t at = (uintptr_t)address;
     int in_lazy = 0;
@@ -830,25 +830,25 @@ int gizlang_win32_discard(void *address, size_t length) {
     }
     return 0;
 }
-/* Memory not reserved fails with ENOMEM, as on Linux: the VM finds a free heap slot so (vm/heap.giz slotTaken), and a 0
+/* Memory not reserved fails with ENOMEM, as on Linux: the VM finds a free heap slot so (vm/heap.vok slotTaken), and a 0
  * here took every slot. */
 int madvise(void *address, size_t length, int advice) {
     MEMORY_BASIC_INFORMATION region;
     if (!VirtualQuery(address, &region, sizeof(region)) || region.State == MEM_FREE) { errno = ENOMEM; return -1; }
-    return advice == LINUX_MADV_DONTNEED ? gizlang_win32_discard(address, length) : 0;
+    return advice == LINUX_MADV_DONTNEED ? vok_win32_discard(address, length) : 0;
 }
 int *__errno_location(void) { return _errno(); }
 /* No Linux system call: an SDK module's machine_syscall links here and fails, as Native.syscall does off Linux (the
- * Wayland client of gizlang/window, which a Windows program carries but does not run). */
+ * Wayland client of vok/window, which a Windows program carries but does not run). */
 long syscall(long number, ...) { (void)number; errno = ENOSYS; return -1; }
-/* getcontext for the VM's collector (vm/heap.giz collect), which reads every word of the buffer as a possible pointer:
+/* getcontext for the VM's collector (vm/heap.vok collect), which reads every word of the buffer as a possible pointer:
  * Win64's callee-saved general registers, in its first 64 bytes. A leaf with no stack use. */
 __asm__(".globl getcontext\n"
         "getcontext:\n"
         "\tmovq %rbx, 0(%rcx)\n\tmovq %rbp, 8(%rcx)\n\tmovq %rdi, 16(%rcx)\n\tmovq %rsi, 24(%rcx)\n"
         "\tmovq %r12, 32(%rcx)\n\tmovq %r13, 40(%rcx)\n\tmovq %r14, 48(%rcx)\n\tmovq %r15, 56(%rcx)\n"
         "\txorl %eax, %eax\n\tret\n");
-/* A glibc struct tm: nine ints, tm_gmtoff (long) at 40 and tm_zone (char *) at 48 (vm/jsdate.giz localAt). */
+/* A glibc struct tm: nine ints, tm_gmtoff (long) at 40 and tm_zone (char *) at 48 (vm/jsdate.vok localAt). */
 void *localtime_r(const time_t *time, void *out) {
     struct tm *made = localtime(time);  /* UCRT keeps the result per thread */
     if (!made) return NULL;
@@ -860,37 +860,37 @@ void *localtime_r(const time_t *time, void *out) {
     memcpy((char *)out + 48, &zone, 8);
     return out;
 }
-/* open with Linux flags (vm/heap.giz), as the SDK passes them (fs.c giz_posix_open); the runtime's own calls reach
- * gizlang_win32_openat through win32.h. */
+/* open with Linux flags (vm/heap.vok), as the SDK passes them (fs.c c_posix_open); the runtime's own calls reach
+ * vok_win32_openat through win32.h. */
 #undef open
-int32_t giz_posix_open(const char *path, int32_t flags, int32_t mode);
+int32_t c_posix_open(const char *path, int32_t flags, int32_t mode);
 int open(const char *path, int flags, ...) {
     int mode = 0;
     if (flags & (0x40 | O_CREAT)) { va_list rest; va_start(rest, flags); mode = va_arg(rest, int); va_end(rest); }
-    return giz_posix_open(path, flags, mode);
+    return c_posix_open(path, flags, mode);
 }
 int poll(struct pollfd *fds, unsigned long count, int timeout) {
     if (count == 0) { Sleep(timeout < 0 ? INFINITE : (DWORD)timeout); return 0; }
     return WSAPoll(fds, count, timeout);
 }
 static __thread char dl_error[512];
-char *gizlang_win32_dlerror(void) { return dl_error; }
-HMODULE gizlang_win32_runtime(void) {
+char *vok_win32_dlerror(void) { return dl_error; }
+HMODULE vok_win32_runtime(void) {
     static HMODULE runtime;
     if (!runtime) {
         HMODULE found = NULL;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)(void *)gizlang_win32_runtime, &found);
+            (LPCWSTR)(void *)vok_win32_runtime, &found);
         runtime = found ? found : GetModuleHandleW(NULL);
     }
     return runtime;
 }
-/* PATH loaded, and its imports from the runtime bound: each name in gizlang_unit_import_names to its slot, the
+/* PATH loaded, and its imports from the runtime bound: each name in vok_unit_import_names to its slot, the
  * pointer that the DLL's dllimport references load. A missing name fails the load as an undefined symbol does on ELF;
- * a unit of another toolchain names a gizlang_toolchain_KEY this runtime does not export. */
-void *gizlang_win32_dlopen(const char *path, int flags) {
+ * a unit of another toolchain names a vok_toolchain_KEY this runtime does not export. */
+void *vok_win32_dlopen(const char *path, int flags) {
     (void)flags;
-    if (!path) return (void *)gizlang_win32_runtime();
+    if (!path) return (void *)vok_win32_runtime();
     /* UTF-8 with either separator; LOAD_WITH_ALTERED_SEARCH_PATH is only valid for paths with a directory. */
     wchar_t wide[WIDE_PATH];
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, WIDE_PATH)) { snprintf(dl_error, sizeof dl_error, "%s: bad path", path); return NULL; }
@@ -901,11 +901,11 @@ void *gizlang_win32_dlopen(const char *path, int flags) {
     }
     HMODULE library = LoadLibraryExW(wide, NULL, has_dir ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     if (!library) { snprintf(dl_error, sizeof dl_error, "%s: Windows error %lu", path, GetLastError()); return NULL; }
-    const int64_t *count = (const int64_t *)(void *)GetProcAddress(library, "gizlang_unit_import_count");
-    const char *const *names = (const char *const *)(void *)GetProcAddress(library, "gizlang_unit_import_names");
-    void **const *slots = (void **const *)(void *)GetProcAddress(library, "gizlang_unit_import_slots");
+    const int64_t *count = (const int64_t *)(void *)GetProcAddress(library, "vok_unit_import_count");
+    const char *const *names = (const char *const *)(void *)GetProcAddress(library, "vok_unit_import_names");
+    void **const *slots = (void **const *)(void *)GetProcAddress(library, "vok_unit_import_slots");
     if (!count || !names || !slots) return library;
-    HMODULE program = gizlang_win32_runtime();
+    HMODULE program = vok_win32_runtime();
     for (int64_t at = 0; at < *count; at++) {
         void *found = (void *)GetProcAddress(program, names[at]);
         if (!found) {
@@ -916,7 +916,7 @@ void *gizlang_win32_dlopen(const char *path, int flags) {
     }
     return library;
 }
-void *dlopen(const char *path, int flags) { return gizlang_win32_dlopen(path, flags); }
-void *dlsym(void *library, const char *name) { return gizlang_win32_dlsym(library, name); }
-char *dlerror(void) { return gizlang_win32_dlerror(); }
+void *dlopen(const char *path, int flags) { return vok_win32_dlopen(path, flags); }
+void *dlsym(void *library, const char *name) { return vok_win32_dlsym(library, name); }
+char *dlerror(void) { return vok_win32_dlerror(); }
 #endif

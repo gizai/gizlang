@@ -11,7 +11,7 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 | Machine | a build host: AMD Ryzen 9 7945HX (16 cores, 32 threads), 62 GB, Ubuntu 24.04 |
 | Node | 24.21.0 LTS (V8 13.6.233.17), official tarball |
 | Bun | 1.4.3, official release zip |
-| Gizlang | commit 33718af (exported with `git archive`, toolchain built on a build host), clang 18.1.3, `-march=native` |
+| Vok | commit 33718af (exported with `git archive`, toolchain built on a build host), clang 18.1.3, `-march=native` |
 | Isolation | the npm code ran as a separate unprivileged user (`jsbench`) without access to other homes |
 
 ## Summary
@@ -23,8 +23,8 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 | Executed inline-cache sites that end monomorphic | 83.9% of sites; 67.6% weighted by execution count |
 | The same, when V8 string representations, maps with the same property names and objects under construction count as one shape | 90.2% of sites; 89.3% weighted |
 | Packages with types | 49 of 50: 28 bundle `.d.ts`, 21 have `@types/*`, 1 has none |
-| Warm, specialized Gizlang against Node / Bun | 1.3–13x faster than Node, 1.1–10x faster than Bun on three package functions; 19–25x slower than both when the regex runs on today's `gizlang/regex` |
-| Cold | process start 2.1 ms against 17.7 ms (Node) and 6.9 ms (Bun); Gizlang's first call costs what a warm call costs (0.1–0.6 ms); Node's first calls take 1.4–6.5 ms and Bun's 1.3–4.8 ms, timed in-process |
+| Warm, specialized Vok against Node / Bun | 1.3–13x faster than Node, 1.1–10x faster than Bun on three package functions; 19–25x slower than both when the regex runs on today's `vok/regex` |
+| Cold | process start 2.1 ms against 17.7 ms (Node) and 6.9 ms (Bun); Vok's first call costs what a warm call costs (0.1–0.6 ms); Node's first calls take 1.4–6.5 ms and Bun's 1.3–4.8 ms, timed in-process |
 
 ## Experiment A: the premise
 
@@ -45,9 +45,9 @@ real package functions. Measured on 2026-10-12 and 2026-10-13.
 
 ### Method
 
-- The steps ran as `premise.giz` (removed after the experiment; it is at gizlang 2d76479bb). The numbers here were taken with the Node scripts it replaced
+- The steps ran as `premise.vok` (removed after the experiment; it is at vok 2d76479bb). The numbers here were taken with the Node scripts it replaced
   (acorn 8 for the static scan); on the same inputs it gives their output.
-- **Static** (`scan`, with the VM's parser `gizvm/jsparse`): each feature is charged to the innermost
+- **Static** (`scan`, with the VM's parser `vokvm/jsparse`): each feature is charged to the innermost
   function. The parser has no `with` statement, so a file with one counts as a parse error; no function of
   the 50 packages uses it. Features: direct `eval`, `Function(...)` and `new Function`, `with`, `Proxy`, prototype writes (`__proto__ =`,
   `Object.setPrototypeOf`, `Reflect.setPrototypeOf`), any `Reflect.*`, `arguments.callee`,
@@ -207,9 +207,9 @@ Three hot, pure functions of real packages, in different styles:
 | cookie 0.7.2 (110M; cookie 1 and 2 are TypeScript) | `parse(header)` | string scan, `decodeURIComponent`, object with dynamic keys | parse 200 `Cookie` headers of 5–25 pairs: quoted, percent-encoded JSON, spaces, repeated names, 1 in 50 malformed `%` |
 
 - [b/bench.mjs](b/bench.mjs) requires the packages from npm unmodified. The inputs come from LangArena's
-  generator (the LCG of [helper.giz](../langarena/helper.giz)), so [b/bench.giz](b/bench.giz) builds the
-  same ones. The checksums of Gizlang, Node and Bun agree (see the end of the tables).
-- [b/bench.giz](b/bench.giz) is what the compiler would make mechanically from the feedback, done by hand:
+  generator (the LCG of [helper.vok](../langarena/helper.vok)), so [b/bench.vok](b/bench.vok) builds the
+  same ones. The checksums of Vok, Node and Bun agree (see the end of the tables).
+- [b/bench.vok](b/bench.vok) is what the compiler would make mechanically from the feedback, done by hand:
   - The same steps and the same allocations. Only what the observed types prove is gone. For
     fast-deep-equal the shape guard proves the constructor, `valueOf`, `toString`, key-count and
     `hasOwnProperty` checks, and the two `Object.keys` arrays per object, which do not escape. The fields
@@ -220,13 +220,13 @@ Three hot, pure functions of real packages, in different styles:
     shapes, a non-string or empty argument to `ms`, a custom `decode` and a non-string for cookie.
     `bench check` runs them.
   - The `ms` regex literal is compiled twice: by hand into the DFA an ahead-of-time regex compiler would
-    emit (`ms`), and with today's `gizlang/regex`, compiled once at start (`ms-libregex`).
+    emit (`ms`), and with today's `vok/regex`, compiled once at start (`ms-libregex`).
 - `fast-deep-equal-hand` is the same specialization written in JavaScript and run on Node and Bun. It
   separates what the specialization saves from what native code saves.
 
 ### Method
 
-[b/run.giz](b/run.giz) runs the three engines alternately, with the order rotated each round, pinned to
+[b/run.vok](b/run.vok) runs the three engines alternately, with the order rotated each round, pinned to
 CPUs 30 and 31 (two physical cores) with `taskset`.
 
 - Warm: one process per workload, which runs it 1 s untimed and then 2 s timed. 7 rounds.
@@ -241,7 +241,7 @@ The third run (load average 6–12 from other builds on a build host):
 
 Warm: microseconds per workload call, median of 7 processes (min–max).
 
-| Workload | Gizlang | Node | Bun | Node / Gizlang | Bun / Gizlang |
+| Workload | Vok | Node | Bun | Node / Vok | Bun / Vok |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | fast-deep-equal | 112.8 (107.9–123.0) | 1511.5 (1323.7–1763.7) | 1127.4 (1036.3–1242.4) | 13.39 | 9.99 |
 | fast-deep-equal-hand | 112.8 (107.9–123.0) | 180.0 (152.0–200.9) | 148.6 (137.8–150.2) | 1.59 | 1.32 |
@@ -251,7 +251,7 @@ Warm: microseconds per workload call, median of 7 processes (min–max).
 
 Cold: milliseconds of wall time, median of 31 processes (min–max). First call = (once W) − (none), per round.
 
-| Measure | Gizlang | Node | Bun |
+| Measure | Vok | Node | Bun |
 | --- | ---: | ---: | ---: |
 | Process start (load the packages, exit) | 2.06 (1.5–3.8) | 17.67 (16–33) | 6.90 (5.3–9.2) |
 | Start and build the inputs | 5.36 (4.9–6.6) | 34.33 (27–56) | 12.21 (11–24) |
@@ -263,34 +263,34 @@ Cold: milliseconds of wall time, median of 31 processes (min–max). First call 
 | First call in-process (performance.now): ms | - | 1.35 (1.0–6.6) | 1.27 (1.0–1.9) |
 | First call in-process (performance.now): cookie | - | 6.50 (4.0–10.1) | 4.75 (3.1–12.3) |
 
-Checksums: gizlang fast-deep-equal = 1; gizlang ms = 881737291666385.1 612493347; gizlang ms-libregex = 881737291666385.1 612493347; gizlang cookie = 2286 2967163845; node fast-deep-equal = 1; node fast-deep-equal-hand = 1; node ms = 881737291666385.1 612493347; node cookie = 2286 2967163845; bun fast-deep-equal = 1; bun fast-deep-equal-hand = 1; bun ms = 881737291666385.1 612493347; bun cookie = 2286 2967163845
+Checksums: vok fast-deep-equal = 1; vok ms = 881737291666385.1 612493347; vok ms-libregex = 881737291666385.1 612493347; vok cookie = 2286 2967163845; node fast-deep-equal = 1; node fast-deep-equal-hand = 1; node ms = 881737291666385.1 612493347; node cookie = 2286 2967163845; bun fast-deep-equal = 1; bun fast-deep-equal-hand = 1; bun ms = 881737291666385.1 612493347; bun cookie = 2286 2967163845
 
 The medians of the three runs (load average 4–5 in the first two):
 
-| Workload | Run | Gizlang µs | Node µs | Bun µs | Node / Gizlang | Bun / Gizlang |
+| Workload | Run | Vok µs | Node µs | Bun µs | Node / Vok | Bun / Vok |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | fast-deep-equal | 1, 2, 3 | 107.8, 107.5, 112.8 | 1,263, 1,314, 1,512 | 1,017, 1,064, 1,127 | 11.7, 12.2, 13.4 | 9.4, 9.9, 10.0 |
 | ms | 1, 2, 3 | 95.3, 95.1, 98.5 | 123.2, 127.0, 139.9 | 136.3, 134.2, 163.9 | 1.29, 1.34, 1.42 | 1.43, 1.41, 1.66 |
 | ms-libregex | 1, 2, 3 | 3,029, 3,060, 3,161 | as ms | as ms | 0.04 | 0.04–0.05 |
 | cookie | 1, 2, 3 | 595, 598, 634 | 880, 839, 1,209 | 705, 682, 877 | 1.48, 1.40, 1.91 | 1.18, 1.14, 1.38 |
 
-Process start: Gizlang 2.19, 2.09, 2.06 ms; Node 17.91, 17.89, 17.67 ms; Bun 7.16, 6.97, 6.90 ms.
+Process start: Vok 2.19, 2.09, 2.06 ms; Node 17.91, 17.89, 17.67 ms; Bun 7.16, 6.97, 6.90 ms.
 
 ### Where each side wins, and why
 
 - **fast-deep-equal, 9–13x.** Most of it is the specialization, not native code. The same specialization
-  in JavaScript runs at 180 µs on Node and 149 µs on Bun (8.4x and 7.6x faster than the package). Gizlang is then
+  in JavaScript runs at 180 µs on Node and 149 µs on Bun (8.4x and 7.6x faster than the package). Vok is then
   1.6x faster than Node and 1.3x faster than Bun. V8 does not reach it on its own: `equal` is one generic
   function whose `a[key]` and `Object.keys` sites see every type of the tree.
 - **ms, 1.3–1.7x,** with the regex compiled ahead of time. **V8 and Bun win 19–25x** when the regex runs on
-  `gizlang/regex`. That library builds its lazy DFA for each search and replays the program to find the
+  `vok/regex`. That library builds its lazy DFA for each search and replays the program to find the
   groups (its header says so). V8's Irregexp and Bun's JavaScriptCore compile the literal to native code
   once. A compiler of untyped JavaScript must compile regex literals ahead of time, as `ms` does here by
   hand, or it loses on regex-bound code.
 - **cookie, 1.1–1.9x.** The same scans, slices and decodes. The JavaScript side builds an object with
-  dynamic keys and throws and catches in `tryDecode` for each malformed value; the Gizlang side hashes
+  dynamic keys and throws and catches in `tryDecode` for each malformed value; the Vok side hashes
   each key into a `Map` and returns an `Option`. This run does not split the gap between them.
-- **Cold.** The Gizlang program has no warm-up: its first call costs what a warm call costs, and the
+- **Cold.** The Vok program has no warm-up: its first call costs what a warm call costs, and the
   external measure of the first call is within the noise of the process times (median 0.1–0.4 ms, the
   regex library 2.8 ms). Node's first calls take 1.4–6.5 ms in-process (7.1–11.9 ms of wall time): parsing,
   bytecode, interpretation and feedback before optimized code. Bun's take 1.3–4.8 ms in-process.
@@ -333,11 +333,11 @@ node b/bench.mjs once ~/b                                 # checksums
 ~/bin/run ~/bin/bench ~/tools/node/bin/node ~/tools/bun-linux-x64/bun ~/b 31 7 30,31   # the tables above
 ```
 
-The Gizlang programs are built from a gizlang checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
+The Vok programs are built from a vok checkout and copied to `~jsbench/bin/bench` and `~jsbench/bin/run`:
 
 ```sh
-bin/gizlang build bench/compiler/js/b/bench.giz -o /tmp/js-bench
-bin/gizlang build bench/compiler/js/b/run.giz -o /tmp/js-run
+bin/vok build bench/compiler/js/b/bench.vok -o /tmp/js-bench
+bin/vok build bench/compiler/js/b/run.vok -o /tmp/js-run
 /tmp/js-bench check                                       # the fallback paths
 ```
 

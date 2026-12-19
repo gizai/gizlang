@@ -1,16 +1,16 @@
 ---
-description: "Gizlang documentation organized by the result you want."
+description: "Vok documentation organized by the result you want."
 ---
-# Gizlang documentation
+# Vok documentation
 
 Choose the page that matches your goal.
 
 | Section | Use it for | Entry point |
 | --- | --- | --- |
-| Why Gizlang | Understand why Gizlang exists, see empirical evidence, and compare it with Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Gizlang](why-gizlang.md) |
-| In Production | Check maturity and risks, what runs on Gizlang at `giz.ai` (17-GPU inference fleet, 85M+-row warehouse, game servers), and support | [Gizlang in Production](production.md) |
-| Quickstart | Install Gizlang, then run, test and build a first program | [Quickstart](quickstart.md) |
-| Learn | Follow a path by role, run the examples and complete a lab | [Learn Gizlang](learning.md) |
+| Why Vok | Understand why Vok exists, see empirical evidence, and compare it with Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Vok](why-vok.md) |
+| In Production | Check maturity and risks, what runs on Vok at `giz.ai` (17-GPU inference fleet, 85M+-row warehouse, game servers), and support | [Vok in Production](production.md) |
+| Quickstart | Install Vok, then run, test and build a first program | [Quickstart](quickstart.md) |
+| Learn | Follow a path by role, run the examples and complete a lab | [Learn Vok](learning.md) |
 | Guides | Complete one task, from an empty folder to a result | [Guides](#guides) |
 | Reference | Look up an exact rule of the language, SQL, a setting, a command or a declaration | [Reference](reference/README.md) |
 | Internals | Change the compiler, runtime, tools or web stack | [Internals](#internals) |
@@ -27,7 +27,7 @@ Each lab is a complete walkthrough that you can run.
 | Your task | Guides |
 | --- | --- |
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
-| Build a web application | [GizApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
+| Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
@@ -46,7 +46,7 @@ Each lab is a complete walkthrough that you can run.
 ## Operations
 
 - [Benchmarks](operations/benchmarks.md): each measured result with its date, machine and method.
-- [Gizlang in Production](production.md): Developer Preview maturity, risk boundaries, live first-party deployments, and issue/enterprise support.
+- [Vok in Production](production.md): Developer Preview maturity, risk boundaries, live first-party deployments, and issue/enterprise support.
 - [Changelog](https://gizstack.com/changelog): the release notes of each version.
 
-To change a page, read the [documentation contract](https://github.com/gizai/gizlang/blob/main/docs/DOCUMENTATION.md). Run `bin/gizlang test docs` after a change.
+To change a page, read the [documentation contract](https://github.com/vok-sh/vok/blob/main/docs/DOCUMENTATION.md). Run `bin/vok test docs` after a change.

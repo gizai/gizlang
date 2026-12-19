@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Node leaf of the System primitive (sdk/sys/system.giz). It replaces that module export for export: every export has
-// the same name and arity. A handle is a number in this file's table (the root is 1), the C handle of the giz runtime.
+// Node leaf of the System primitive (sdk/sys/system.vok). It replaces that module export for export: every export has
+// the same name and arity. A handle is a number in this file's table (the root is 1), the C handle of the vok runtime.
 // A failure is a negative errno, as Node's err.errno. A closed handle, or one of another kind, throws (fault 14), as the
 // runtime does. Natives not yet ported throw "not yet on node: NAME"; io_uring and pageSize throw "not on node: NAME".
 // Values: i64 is number, u64 is bigint, bytes is Uint8Array, a record is a plain object (design §2).
@@ -84,7 +84,7 @@ function validPath(rel) {
     if (rel.length === 0 || new TextEncoder().encode(rel).length > PATH_BYTES || rel.includes("\0")) { return false; }
     return rel.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
-// Limit: unlike openat2 RESOLVE_BENEATH, a local writer can race a rename between this walk and the open; giz stays the confined host.
+// Limit: unlike openat2 RESOLVE_BENEATH, a local writer can race a rename between this walk and the open; vok stays the confined host.
 // Walks REL's directory components from the granted root with lstat: a symlink is ELOOP and a non-directory ENOTDIR, as O_NOFOLLOW gives.
 function walk(dir, parts) {
     let current = dir.root;
@@ -132,11 +132,11 @@ function openFlags(permissions) {
 const hasPermission = (dir, permission) => (dir.permissions & permission) === permission;
 
 // The implemented natives. Each one answers as its runtime/system.c function does on the same arguments.
-export function gizlang_system_ambient() {
+export function vok_system_ambient() {
     if (rootHandle === 0) { rootHandle = openHandle(SYSTEM, {}); }
     return rootHandle;
 }
-export function gizlang_system_standard(system, fd) {
+export function vok_system_standard(system, fd) {
     handleOf(system, SYSTEM);
     if (fd < 0 || fd > 2) { return EINVAL; }
     try { fs.fstatSync(fd); } catch (error) { return failed(error); }
@@ -144,7 +144,7 @@ export function gizlang_system_standard(system, fd) {
 }
 // Writes DATA at the stream's cursor. A standard descriptor takes its bytes through process.stdout/stderr, so a write
 // waits for the stream to take them (no busy loop), and it keeps the order of console output. Stdin is read-only.
-export async function gizlang_system_write(stream, data) {
+export async function vok_system_write(stream, data) {
     const entry = handleOf(stream, STANDARD, FILE, TCP);
     if (entry.kind === STANDARD && entry.fd === 0) { return EBADF; }
     if (data.length === 0) { return 0; }
@@ -179,14 +179,14 @@ export async function gizlang_system_write(stream, data) {
         });
     });
 }
-export function gizlang_system_failure(stream) {
+export function vok_system_failure(stream) {
     const entry = handles.get(stream);
     if (!entry) { return 0; }
     const error = entry.error;
     entry.error = 0;
     return error;
 }
-export function gizlang_system_close(handle) {
+export function vok_system_close(handle) {
     const entry = handles.get(handle);
     if (entry === undefined) { return false; }
     handles.delete(handle);
@@ -221,30 +221,30 @@ export function gizlang_system_close(handle) {
     if (entry.kind === READY) { closeReady(entry); }
     return true;
 }
-export function gizlang_system_time(system) {
+export function vok_system_time(system) {
     handleOf(system, SYSTEM);
     return Date.now();
 }
 // A u64 is a number up to 2^53 - 1 and a bigint above it (one form per value, so === holds): a small value is never a bigint.
-export function gizlang_system_entropy(system) {
+export function vok_system_entropy(system) {
     handleOf(system, SYSTEM);
     const value = crypto.randomBytes(8).readBigUInt64LE(0);
     return value <= 9007199254740991n ? Number(value) : value;
 }
 // The text a stream layer gives a code. Node has no stream layers, so none does: "".
-export function gizlang_system_layer_describe(code) {
+export function vok_system_layer_describe(code) {
     return "";
 }
-export function gizlang_system_random_bytes(system, count) {
+export function vok_system_random_bytes(system, count) {
     handleOf(system, SYSTEM);
     if (count < 0) { return { data: new Uint8Array(0), error: EINVAL }; }
     return { data: new Uint8Array(crypto.randomBytes(count)), error: 0 };
 }
-export function gizlang_system_has_environment(system, name) {
+export function vok_system_has_environment(system, name) {
     handleOf(system, SYSTEM);
     return Object.hasOwn(process.env, name);
 }
-export function gizlang_system_environment(system, name) {
+export function vok_system_environment(system, name) {
     handleOf(system, SYSTEM);
     return process.env[name] ?? "";
 }
@@ -259,13 +259,13 @@ const LINUX = { EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5, ENXIO: 6, E2BIG
     EADDRINUSE: 98, EADDRNOTAVAIL: 99, ENETDOWN: 100, ENETUNREACH: 101, ECONNABORTED: 103, ECONNRESET: 104,
     ENOBUFS: 105, EISCONN: 106, ENOTCONN: 107, ESHUTDOWN: 108, ETIMEDOUT: 110, ECONNREFUSED: 111, EHOSTDOWN: 112,
     EHOSTUNREACH: 113, EALREADY: 114, ESTALE: 116, ECANCELED: 125 };
-export function gizlang_error_portable(code) {
+export function vok_error_portable(code) {
     if (process.platform === "linux" || code >= 0) { return code; }
     let name = "";
     try { name = util.getSystemErrorName(code); } catch { return code; }
     return LINUX[name] !== undefined ? -LINUX[name] : code;
 }
-export function gizlang_system_exit(system, code) {
+export function vok_system_exit(system, code) {
     handleOf(system, SYSTEM);
     if (code < 0 || code > 255) { return EINVAL; }
     process.exit(code);
@@ -273,7 +273,7 @@ export function gizlang_system_exit(system, code) {
 
 // A granted directory: the realpath at grant time, with the permissions the grant holds. Only the root of a directory()
 // grant is ambient; every path under it is confined by validPath and walk.
-export function gizlang_system_directory(system, path) {
+export function vok_system_directory(system, path) {
     handleOf(system, SYSTEM);
     if (path === "") { return EINVAL; }
     try {
@@ -283,7 +283,7 @@ export function gizlang_system_directory(system, path) {
         return openHandle(DIRECTORY, { root, permissions: READ | WRITE | CREATE | TRUNCATE });
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_open(dir, path, mode) {
+export function vok_system_open(dir, path, mode) {
     const directory = handleOf(dir, DIRECTORY);
     if (mode <= 0 || mode > OPEN_MASK) { return FS_PATH; }
     if (!openValid(mode)) { return RESOURCE_ARGUMENT; }
@@ -302,7 +302,7 @@ export function gizlang_system_open(dir, path, mode) {
     } catch (error) { return failed(error); }
 }
 // A delegated subdirectory (fs.c sub): its own grant, with the parent's permissions, that outlives the parent's handle.
-export function gizlang_system_sub(dir, path) {
+export function vok_system_sub(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (path !== "" && !validPath(path)) { return FS_PATH; }
     try {
@@ -310,7 +310,7 @@ export function gizlang_system_sub(dir, path) {
         return openHandle(DIRECTORY, { root, permissions: directory.permissions });
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_entries(dir, path) {
+export function vok_system_entries(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (path !== "" && !validPath(path)) { return FS_PATH; }
     if (!hasPermission(directory, READ)) { return FS_DENIED; }
@@ -320,7 +320,7 @@ export function gizlang_system_entries(dir, path) {
     } catch (error) { return failed(error); }
 }
 // The next names of a listing, joined by "/", in the order the directory gives them (no sort, as readdir).
-export function gizlang_system_entries_read(cursor, limit) {
+export function vok_system_entries_read(cursor, limit) {
     const entries = handleOf(cursor, ENTRIES);
     entries.error = 0;
     if (limit < 1 || limit > ENTRIES_MAX) {
@@ -344,7 +344,7 @@ export function gizlang_system_entries_read(cursor, limit) {
     }
     return entries.error ? new Uint8Array(0) : new TextEncoder().encode(names.join("/"));
 }
-export function gizlang_system_touch(dir, path) {
+export function vok_system_touch(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (!validPath(path)) { return FS_PATH; }
     if (!hasPermission(directory, WRITE)) { return FS_DENIED; }
@@ -355,7 +355,7 @@ export function gizlang_system_touch(dir, path) {
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_make(dir, path) {
+export function vok_system_make(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (!validPath(path)) { return FS_PATH; }
     if (!hasPermission(directory, CREATE)) { return FS_DENIED; }
@@ -366,7 +366,7 @@ export function gizlang_system_make(dir, path) {
     } catch (error) { return failed(error); }
 }
 // A file is unlinked; a directory is removed, when it is empty (unlinkat's AT_REMOVEDIR, as fs.c remove_entry).
-export function gizlang_system_remove(dir, path) {
+export function vok_system_remove(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (!validPath(path)) { return FS_PATH; }
     if (!hasPermission(directory, WRITE)) { return FS_DENIED; }
@@ -382,7 +382,7 @@ export function gizlang_system_remove(dir, path) {
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_real_path(system, path) {
+export function vok_system_real_path(system, path) {
     handleOf(system, SYSTEM);
     if (path === "") { return { path: "", error: EINVAL }; }
     try {
@@ -393,7 +393,7 @@ export function gizlang_system_real_path(system, path) {
 }
 // Bytes from the cursor (a file or a standard descriptor), up to LIMIT; an empty result is the end. A connection's failure
 // is set before the read by its events (a timeout of the set, a socket error), so a read keeps it for failure() to report.
-export async function gizlang_system_read(stream, limit) {
+export async function vok_system_read(stream, limit) {
     const entry = handleOf(stream, STANDARD, FILE, TCP);
     if (entry.kind !== TCP) { entry.error = 0; }
     if (limit <= 0) {
@@ -412,7 +412,7 @@ export async function gizlang_system_read(stream, limit) {
         return new Uint8Array(0);
     }
 }
-export function gizlang_system_read_at(file, offset, limit) {
+export function vok_system_read_at(file, offset, limit) {
     const entry = handleOf(file, FILE);
     entry.error = 0;
     if (offset < 0 || limit <= 0) {
@@ -430,7 +430,7 @@ export function gizlang_system_read_at(file, offset, limit) {
     }
 }
 // The bytes written at OFFSET (the cursor is not moved): the count, or the error (runtime/system.c write_at).
-export function gizlang_system_write_at(file, offset, data) {
+export function vok_system_write_at(file, offset, data) {
     const entry = handleOf(file, FILE);
     if (data.length <= 0) { return 0; }
     if (offset < 0) { return IO_ARGUMENT; }
@@ -444,18 +444,18 @@ export function gizlang_system_write_at(file, offset, data) {
         return written;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_seek(file, offset) {
+export function vok_system_seek(file, offset) {
     const entry = handleOf(file, FILE);
     if (offset < 0) { return IO_ARGUMENT; }
     entry.offset = offset;
     return 0;
 }
-export function gizlang_system_truncate(file, length) {
+export function vok_system_truncate(file, length) {
     const entry = handleOf(file, FILE);
     try { fs.ftruncateSync(entry.fd, length); return 0; } catch (error) { return failed(error); }
 }
 // A file, or a directory (its entries made durable, as fsync of its descriptor).
-export function gizlang_system_sync(handle) {
+export function vok_system_sync(handle) {
     const entry = handleOf(handle, FILE, DIRECTORY);
     if (entry.kind === FILE) { try { fs.fsyncSync(entry.fd); return 0; } catch (error) { return failed(error); } }
     let fd = -1;
@@ -583,7 +583,7 @@ function parkRead(entry, limit) {
 }
 // A listener. Connections that arrive before accept are queued; a failed listener fails its waiting accepts with the errno.
 // A TCP connection to HOST:PORT, by the system resolver. A refused or unreachable peer answers its errno.
-export async function gizlang_system_connect(system, host, port) {
+export async function vok_system_connect(system, host, port) {
     handleOf(system, SYSTEM);
     if (port < 0 || port > 65535) { return EINVAL; }
     if (host === "" || host.includes("\0") || Buffer.byteLength(host) >= DNS_HOST_CAPACITY) { return EINVAL; }
@@ -600,7 +600,7 @@ export async function gizlang_system_connect(system, host, port) {
         });
     });
 }
-export async function gizlang_system_listen(system, host, port, shared) {
+export async function vok_system_listen(system, host, port, shared) {
     handleOf(system, SYSTEM);
     if (port < 0 || port > 65535) { return EINVAL; }
     if (host === "" || host.includes("\0") || Buffer.byteLength(host) >= DNS_HOST_CAPACITY) { return EINVAL; }
@@ -630,18 +630,18 @@ export async function gizlang_system_listen(system, host, port, shared) {
         });
     });
 }
-export function gizlang_system_port(listener) {
+export function vok_system_port(listener) {
     return handleOf(listener, LISTENER).port;
 }
 // The next connection, or a wait for one. A failed listener answers its errno.
-export function gizlang_system_accept(listener) {
+export function vok_system_accept(listener) {
     const entry = handleOf(listener, LISTENER);
     if (entry.failure) { return Promise.resolve(entry.failure); }
     if (entry.pending.length > 0) { return Promise.resolve(openConnection(entry.pending.shift())); }
     return new Promise((resolve) => { entry.waiters.push(resolve); });
 }
 // The write side of a connection ends (a FIN after what was written); its read side stays open.
-export function gizlang_system_shutdown(stream) {
+export function vok_system_shutdown(stream) {
     const entry = handleOf(stream, TCP);
     return new Promise((resolve) => {
         entry.socket.end((error) => resolve(error ? errnoOf(error) : 0));
@@ -691,7 +691,7 @@ function watchEntry(set, entry) {
     pushReady(entry);
 }
 // A channel member holds one notice on its channel at a time (C channel_arm): the next send or close makes it news. A channel
-// that does not exist is news at once, as C's gizlang_channel_watch reports it.
+// that does not exist is news at once, as C's vok_channel_watch reports it.
 function armNotice(entry) {
     if (entry.notice) { return; }
     entry.notice = true;
@@ -760,12 +760,12 @@ function dropConnection(entry) {
 
 // A set of connections that wait without a task: each watched connection is reported once by wait() when bytes arrive, the
 // connection ends, or it idles. A set serves one listener; it grants nothing (a connection comes from a listener or a stream).
-export function gizlang_system_ready(idle) {
+export function vok_system_ready(idle) {
     if (idle < 0) { return EINVAL; }
     return openReady(idle);
 }
 // Accepts the listener's connections into the set, each watched. A set takes one listener (EBUSY otherwise).
-export function gizlang_system_ready_accept(ready, listener) {
+export function vok_system_ready_accept(ready, listener) {
     const set = handleOf(ready, READY);
     const server = handleOf(listener, LISTENER);
     if (set.listener) { return -os.constants.errno.EBUSY; }
@@ -778,7 +778,7 @@ export function gizlang_system_ready_accept(ready, listener) {
     return set.failed;
 }
 // Reports the connection once when it is ready; the set holds it meanwhile. A connection held by another set is EBUSY.
-export function gizlang_system_ready_watch(ready, stream) {
+export function vok_system_ready_watch(ready, stream) {
     const set = handleOf(ready, READY);
     const entry = handleOf(stream, TCP, CHANNEL);
     if (entry.set && entry.set !== set) { return -os.constants.errno.EBUSY; }
@@ -786,14 +786,14 @@ export function gizlang_system_ready_watch(ready, stream) {
     return 0;
 }
 // A stream for a channel, in the set: watch() it, and wait() returns it once per watch when the channel changes. Close it to remove it.
-export function gizlang_system_ready_channel(ready, channel) {
+export function vok_system_ready_channel(ready, channel) {
     const set = handleOf(ready, READY);
     const id = openHandle(CHANNEL, { channel, set, armed: false, queued: false, news: false, notice: false, timer: null });
     set.members++;
     return id;
 }
 // The next ready connection, which is now the caller's. Parked until one is ready; a failed or closed set answers its code.
-export function gizlang_system_ready_wait(ready) {
+export function vok_system_ready_wait(ready) {
     const set = handles.get(ready);
     if (set === undefined) { return Promise.resolve(-os.constants.errno.ECANCELED); }
     handleOf(ready, READY);
@@ -802,27 +802,27 @@ export function gizlang_system_ready_wait(ready) {
     return new Promise((resolve) => { set.waiters.push(resolve); });
 }
 // The tasks parked in wait() now: 0 means a connection reported next would wait for one of them to finish.
-export function gizlang_system_ready_idle(ready) {
+export function vok_system_ready_idle(ready) {
     return handleOf(ready, READY).waiters.length;
 }
 // 1 when wait() would return a connection at once, else 0.
-export function gizlang_system_ready_queued(ready) {
+export function vok_system_ready_queued(ready) {
     return handleOf(ready, READY).queue.length > 0 ? 1 : 0;
 }
 // The wall clock in ms for a set that serves a listener or watched connections; 0 for any other set (the clock stays behind the System).
-export function gizlang_system_ready_time(ready) {
+export function vok_system_ready_time(ready) {
     const set = handleOf(ready, READY);
     return set.listener || set.members > 0 ? Date.now() : 0;
 }
 // The read timeout of a connection in ms (0: none). A read with no bytes for that long ends with TIMED_OUT.
-export function gizlang_system_timeout(stream, milliseconds) {
+export function vok_system_timeout(stream, milliseconds) {
     const entry = handleOf(stream, TCP);
     if (milliseconds < 0) { return IO_ARGUMENT; }
     entry.timeoutMs = milliseconds;
     return 0;
 }
 // The bytes ahead of a connection, up to LIMIT, without waiting: empty when none are ready. A file has nothing ready.
-export function gizlang_system_read_ready(stream, limit) {
+export function vok_system_read_ready(stream, limit) {
     const entry = handleOf(stream, FILE, TCP);
     if (entry.kind === FILE) { return new Uint8Array(0); }
     entry.error = 0;
@@ -849,19 +849,19 @@ function renameBetween(source, from, destination, to) {
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_rename(dir, from, to) {
+export function vok_system_rename(dir, from, to) {
     const directory = softHandle(dir, DIRECTORY);
     if (!directory) { return EBADF; }
     return renameBetween(directory, from, directory, to);
 }
-export function gizlang_system_rename_to(dir, destination, from, to) {
+export function vok_system_rename_to(dir, destination, from, to) {
     const source = softHandle(dir, DIRECTORY);
     const target = softHandle(destination, DIRECTORY);
     if (!source || !target) { return EBADF; }
     return renameBetween(source, from, target, to);
 }
 // link then unlink: link fails with EEXIST on an existing target, the no-replace rule; it is not one step and fails for directories (EPERM).
-export function gizlang_system_rename_to_no_replace(dir, destination, from, to) {
+export function vok_system_rename_to_no_replace(dir, destination, from, to) {
     const source = softHandle(dir, DIRECTORY);
     const target = softHandle(destination, DIRECTORY);
     if (!source || !target) { return EBADF; }
@@ -882,7 +882,7 @@ export function gizlang_system_rename_to_no_replace(dir, destination, from, to) 
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_make_link(dir, path, target) {
+export function vok_system_make_link(dir, path, target) {
     const directory = handleOf(dir, DIRECTORY);
     if (!validPath(path) || target === "" || new TextEncoder().encode(target).length > PATH_BYTES || target.includes("\0")) { return FS_PATH; }
     if (!hasPermission(directory, CREATE)) { return FS_DENIED; }
@@ -892,7 +892,7 @@ export function gizlang_system_make_link(dir, path, target) {
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_read_link(dir, path) {
+export function vok_system_read_link(dir, path) {
     const directory = handleOf(dir, DIRECTORY);
     if (!validPath(path)) { return { target: "", error: FS_PATH }; }
     if (!hasPermission(directory, READ)) { return { target: "", error: FS_DENIED }; }
@@ -904,7 +904,7 @@ export function gizlang_system_read_link(dir, path) {
     } catch (error) { return { target: "", error: failed(error) }; }
 }
 // The mode of a file or directory; an empty PATH is the granted directory itself. A symlink or another kind is refused (FS_DENIED).
-export function gizlang_system_set_mode(dir, path, mode) {
+export function vok_system_set_mode(dir, path, mode) {
     const directory = handleOf(dir, DIRECTORY);
     if (path !== "" && !validPath(path)) { return FS_PATH; }
     if (mode < 0 || mode > MODE_MASK) { return EINVAL; }
@@ -922,7 +922,7 @@ export function gizlang_system_set_mode(dir, path, mode) {
         return 0;
     } catch (error) { return failed(error); }
 }
-export function gizlang_system_file_mode(file, mode) {
+export function vok_system_file_mode(file, mode) {
     const entry = softHandle(file, FILE);
     if (!entry) { return EBADF; }
     if (mode < 0 || mode > MODE_MASK) { return EINVAL; }
@@ -976,7 +976,7 @@ function statInfo(info) {
 }
 const noInfo = (error) => ({ size: 0, modified: 0, kind: 0, mode: 0, error });
 // An open file, or PATH in a granted directory (empty: the directory itself); a final link is the entry, not followed.
-export function gizlang_system_info(handle, path, file) {
+export function vok_system_info(handle, path, file) {
     const entry = softHandle(handle, file ? FILE : DIRECTORY);
     if (!entry) { return noInfo(EBADF); }
     try {
@@ -987,24 +987,24 @@ export function gizlang_system_info(handle, path, file) {
         return statInfo(fs.lstatSync(parent + "/" + name));
     } catch (error) { return noInfo(failed(error)); }
 }
-// PATH by the process's own authority (fs.c gizlang_fs_stat_path): one lstat.
-export function gizlang_system_path_info(system, path) {
+// PATH by the process's own authority (fs.c vok_fs_stat_path): one lstat.
+export function vok_system_path_info(system, path) {
     handleOf(system, SYSTEM);
     if (path === "" || path.includes("\0")) { return noInfo(EINVAL); }
     try { return statInfo(fs.lstatSync(path)); } catch (error) { return noInfo(failed(error)); }
 }
-// The program's source is the file node, bun or deno runs (app.ts), as GIZLANG_SOURCE names it for `giz app.ts`.
-export function gizlang_source_named() { return process.argv[1] ?? ""; }
+// The program's source is the file node, bun or deno runs (app.ts), as VOK_SOURCE names it for `vok app.ts`.
+export function vok_source_named() { return process.argv[1] ?? ""; }
 // The arguments after the program: node, bun or deno puts the runtime and the script before them.
-export function gizlang_system_argument_count(system) { handleOf(system, SYSTEM); return process.argv.length - 2; }
-export function gizlang_system_argument(system, index) {
+export function vok_system_argument_count(system) { handleOf(system, SYSTEM); return process.argv.length - 2; }
+export function vok_system_argument(system, index) {
     handleOf(system, SYSTEM);
     const at = Number(index);
     if (at < 0 || at >= process.argv.length - 2) { throw new RangeError(`no argument ${at}`); }
     return process.argv[at + 2];
 }
 // A path by the ambient System (System.open): the modes and refusals of a granted directory's open, with no root.
-export function gizlang_system_open_path(system, path, mode) {
+export function vok_system_open_path(system, path, mode) {
     handleOf(system, SYSTEM);
     if (mode <= 0 || mode > OPEN_MASK) { return FS_PATH; }
     if (path === "") { return EINVAL; }
@@ -1016,67 +1016,67 @@ export function gizlang_system_open_path(system, path, mode) {
 // Node gives no socket's descriptor to read it beside its own reads: -1, as runtime/system.c answers for another
 // stream, and a peer that closed is told by the next read or write, not by peerClosed (0: not known closed). An HTTP
 // server asked for each request's descriptor, and the stubs that threw failed every request on node.
-export function gizlang_system_descriptor(stream) { return -1; }
-export function gizlang_system_peer_closed(fd) { return 0; }
-// The peer of a connection as an address (runtime/system.c gizlang_system_peer); a PROXY header fixes it once.
-export function gizlang_system_peer(stream) {
+export function vok_system_descriptor(stream) { return -1; }
+export function vok_system_peer_closed(fd) { return 0; }
+// The peer of a connection as an address (runtime/system.c vok_system_peer); a PROXY header fixes it once.
+export function vok_system_peer(stream) {
     const entry = handleOf(stream, STANDARD, FILE, TCP);
     if (entry.kind !== TCP) { return ""; }
     if (entry.peer === undefined) { entry.peer = entry.socket.remoteAddress ?? ""; }
     return entry.peer;
 }
-export function gizlang_system_fix_peer(stream, address) {
+export function vok_system_fix_peer(stream, address) {
     const entry = handleOf(stream, TCP);
     if (entry.peerFixed) { return 0; }
     entry.peer = address; entry.peerFixed = true;
     return 1;
 }
 // Whether the listener of a Ready set expects a PROXY header at the start of each connection.
-export function gizlang_system_ready_proxy(ready) {
+export function vok_system_ready_proxy(ready) {
     const set = handleOf(ready, READY);
     return set.listener && set.listener.proxy ? 1 : 0;
 }
-export function gizlang_system_listener_proxy(listener, on) {
+export function vok_system_listener_proxy(listener, on) {
     handleOf(listener, LISTENER).proxy = on !== 0;
     return 1;
 }
 /** uname as the native runtime gives it: "HOSTNAME\nSYSNAME\nRELEASE\nVERSION\nMACHINE". */
-export function gizlang_system_host(system) {
+export function vok_system_host(system) {
     const text = `${os.hostname()}\n${os.type()}\n${os.release()}\n${os.version()}\n${os.machine()}`;
     return { data: new TextEncoder().encode(text), error: 0 };
 }
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 export const {
-    gizlang_uring_ring, gizlang_uring_close, gizlang_uring_command, gizlang_uring_enter, gizlang_uring_next,
-    gizlang_uring_map, gizlang_uring_unmap, pageSize,
+    vok_uring_ring, vok_uring_close, vok_uring_command, vok_uring_enter, vok_uring_next,
+    vok_uring_map, vok_uring_unmap, pageSize,
 } = stub("not on node");
 export const {
-    gizlang_system_process_memory, gizlang_system_cpus, gizlang_system_process_usage, gizlang_system_file_touch,
-    gizlang_system_copy_file, gizlang_system_attribute, gizlang_system_set_attribute, gizlang_system_watch,
-    gizlang_system_watch_add, gizlang_system_clone_file, gizlang_system_stage, gizlang_system_sync_filesystem,
-    gizlang_system_file_lock, gizlang_system_file_lock_wait, gizlang_system_temporary, gizlang_system_temporary_path,
-    gizlang_system_executable_path, gizlang_system_try_write,
-    gizlang_system_write_queued, gizlang_system_unsent, gizlang_system_read_many, gizlang_system_listen_unix,
-    gizlang_system_connect_unix, gizlang_system_backlog, gizlang_system_bind, gizlang_system_send,
-    gizlang_system_receive, gizlang_system_datagram_option, gizlang_system_sender, gizlang_system_sender_port,
-    gizlang_system_stream_pair, gizlang_system_unread, gizlang_system_read_cancel, gizlang_system_reset_on_close,
-    gizlang_system_signals, gizlang_system_signals_next, gizlang_system_signals_close,
-    gizlang_system_import_descriptor, gizlang_system_duplicate, gizlang_system_release, gizlang_system_adopt,
-    gizlang_system_socket, gizlang_system_socket_connect, gizlang_system_spawn, gizlang_system_exec,
-    gizlang_system_handed, gizlang_system_own_pipe, gizlang_system_own_stream, gizlang_system_child_pipe,
-    gizlang_system_child_pid, gizlang_system_child_wait, gizlang_system_child_status, gizlang_system_child_kill,
-    gizlang_system_kill, gizlang_system_is_terminal, gizlang_system_terminal_size, gizlang_system_terminal_state,
-    gizlang_system_terminal_restore, gizlang_system_terminal_raw, gizlang_system_errors_to, gizlang_system_user,
-    gizlang_system_credentials, gizlang_system_user_id, gizlang_system_set_credential, gizlang_system_set_groups,
-    gizlang_system_init_groups, gizlang_system_interfaces, gizlang_system_load, gizlang_system_priority,
-    gizlang_system_set_priority, gizlang_system_parallelism, gizlang_system_parent, gizlang_system_environment_all,
+    vok_system_process_memory, vok_system_cpus, vok_system_process_usage, vok_system_file_touch,
+    vok_system_copy_file, vok_system_attribute, vok_system_set_attribute, vok_system_watch,
+    vok_system_watch_add, vok_system_clone_file, vok_system_stage, vok_system_sync_filesystem,
+    vok_system_file_lock, vok_system_file_lock_wait, vok_system_temporary, vok_system_temporary_path,
+    vok_system_executable_path, vok_system_try_write,
+    vok_system_write_queued, vok_system_unsent, vok_system_read_many, vok_system_listen_unix,
+    vok_system_connect_unix, vok_system_backlog, vok_system_bind, vok_system_send,
+    vok_system_receive, vok_system_datagram_option, vok_system_sender, vok_system_sender_port,
+    vok_system_stream_pair, vok_system_unread, vok_system_read_cancel, vok_system_reset_on_close,
+    vok_system_signals, vok_system_signals_next, vok_system_signals_close,
+    vok_system_import_descriptor, vok_system_duplicate, vok_system_release, vok_system_adopt,
+    vok_system_socket, vok_system_socket_connect, vok_system_spawn, vok_system_exec,
+    vok_system_handed, vok_system_own_pipe, vok_system_own_stream, vok_system_child_pipe,
+    vok_system_child_pid, vok_system_child_wait, vok_system_child_status, vok_system_child_kill,
+    vok_system_kill, vok_system_is_terminal, vok_system_terminal_size, vok_system_terminal_state,
+    vok_system_terminal_restore, vok_system_terminal_raw, vok_system_errors_to, vok_system_user,
+    vok_system_credentials, vok_system_user_id, vok_system_set_credential, vok_system_set_groups,
+    vok_system_init_groups, vok_system_interfaces, vok_system_load, vok_system_priority,
+    vok_system_set_priority, vok_system_parallelism, vok_system_parent, vok_system_environment_all,
     statPath, statFile, statFileSystem, openFile, readFile, syncFile, truncateFile, processId, removeDirectory,
     makeTemporaryDir, renamePath, hardLink, readLink, realPathOf, changeMode, changeModeFile, changeOwnerPath,
     changeOwnerFile, setTimesPath, setTimesFile,
 } = stub("not yet on node");
 // The numeric addresses of HOST from the resolver of the operating system, with a space between them.
-export async function gizlang_system_resolve(system, host) {
+export async function vok_system_resolve(system, host) {
     handleOf(system, SYSTEM);
     try {
         const found = await dns.promises.lookup(host, { all: true });

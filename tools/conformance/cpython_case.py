@@ -1,4 +1,4 @@
-# The CPython test host of cpython.giz: `ENGINE cpython_case.py LIB MODULE` runs test.MODULE of the checkout's LIB with
+# The CPython test host of cpython.vok: `ENGINE cpython_case.py LIB MODULE` runs test.MODULE of the checkout's LIB with
 # unittest, one line per test: "pass ID", "fail ID<TAB>last line", "skip ID<TAB>reason". A module that cannot load
 # prints "load<TAB>error".
 import sys

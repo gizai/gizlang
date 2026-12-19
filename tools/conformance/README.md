@@ -1,6 +1,6 @@
 # Conformance runners
 
-These runners measure how much TypeScript and JavaScript the Gizlang compiler can compile and run. Each
+These runners measure how much TypeScript and JavaScript the Vok compiler can compile and run. Each
 compiler milestone runs them again. The numbers are in
 [JavaScript and Python](../../docs/guides/javascript-python.md#conformance).
 
@@ -8,11 +8,11 @@ compiler milestone runs them again. The numbers are in
 
 | File | Job |
 | --- | --- |
-| `conformance.giz` | The command line. It picks the suite and the engine. |
-| `harness.giz` | The core, with no language in it: options, a process with a timeout, the pinned checkout, the parallel pool, the result files, the section tables. |
-| `typescript.giz`, `test262.giz`, `node.giz`, `npm.giz`, `sql.giz`, `cpython.giz`, `wasm.giz` | One adapter for each suite: case discovery, prelude, expected outcome. |
-| `wast.giz` | The WebAssembly spec's script format: the text format encoded to binary, and its commands run on gizvm/wasm. |
-| `check.giz` | The compiler as a checker (`--engine check`), with its diagnostics. |
+| `conformance.vok` | The command line. It picks the suite and the engine. |
+| `harness.vok` | The core, with no language in it: options, a process with a timeout, the pinned checkout, the parallel pool, the result files, the section tables. |
+| `typescript.vok`, `test262.vok`, `node.vok`, `npm.vok`, `sql.vok`, `cpython.vok`, `wasm.vok` | One adapter for each suite: case discovery, prelude, expected outcome. |
+| `wast.vok` | The WebAssembly spec's script format: the text format encoded to binary, and its commands run on vokvm/wasm. |
+| `check.vok` | The compiler as a checker (`--engine check`), with its diagnostics. |
 | `host262.cjs` | `print` and `$262` for test262 under the `node` engine. |
 
 A new suite (for example the CPython tests) is a new adapter. It calls the pool and `save`. The core does not change.
@@ -22,28 +22,28 @@ A new suite (for example the CPython tests) is a new adapter. It calls the pool 
 Run from the repository root. Run heavy suites on a build host, inside a build slot, never on a shared dev host.
 
 ```sh
-bin/gizlang tools/conformance/conformance.giz test262 fetch
-bin/gizlang tools/conformance/conformance.giz test262 run --engine node --jobs 16
-bin/gizlang tools/conformance/conformance.giz test262 run --engine gizlang --filter built-ins/Array/
-bin/gizlang tools/conformance/conformance.giz node run --engine node
-bin/gizlang tools/conformance/conformance.giz typescript run --compiler $PWD/build/gizlang
-bin/gizlang tools/conformance/conformance.giz npm run --engine node --limit 10   # package code in a bwrap sandbox
-bin/gizlang tools/conformance/conformance.giz npm run --engine gizlang                # then the same packages on Gizlang, against Node
-bin/gizlang tools/conformance/conformance.giz sql fetch
-bin/gizlang tools/conformance/conformance.giz sql logic --engine gizdb:GIZDB --jobs 6            # sqllogictest
-bin/gizlang tools/conformance/conformance.giz sql regress --engine "gizdb:GIZDB pg:127.0.0.1:5432:postgres"   # PostgreSQL 16 regression
-bin/gizlang tools/conformance/conformance.giz wasm fetch
-bin/gizlang tools/conformance/conformance.giz wasm run --jobs 8                       # the WebAssembly spec on gizvm/wasm, in process
+bin/vok tools/conformance/conformance.vok test262 fetch
+bin/vok tools/conformance/conformance.vok test262 run --engine node --jobs 16
+bin/vok tools/conformance/conformance.vok test262 run --engine vok --filter built-ins/Array/
+bin/vok tools/conformance/conformance.vok node run --engine node
+bin/vok tools/conformance/conformance.vok typescript run --compiler $PWD/build/vok
+bin/vok tools/conformance/conformance.vok npm run --engine node --limit 10   # package code in a bwrap sandbox
+bin/vok tools/conformance/conformance.vok npm run --engine vok                # then the same packages on Vok, against Node
+bin/vok tools/conformance/conformance.vok sql fetch
+bin/vok tools/conformance/conformance.vok sql logic --engine vokdb:VOKDB --jobs 6            # sqllogictest
+bin/vok tools/conformance/conformance.vok sql regress --engine "vokdb:VOKDB pg:127.0.0.1:5432:postgres"   # PostgreSQL 16 regression
+bin/vok tools/conformance/conformance.vok wasm fetch
+bin/vok tools/conformance/conformance.vok wasm run --jobs 8                       # the WebAssembly spec on vokvm/wasm, in process
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--engine` | What runs a case. `gizlang` is `bin/gizlang run --fast FILE`: the case compiles alone against the prebuilt SDK, which the first run builds before any case is timed. `node` is the reference. `check` is the compiler that only compiles. Any other value is a command, and the file is added at its end. TypeScript always uses `check`. | SQL: `gizdb:BINARY` (a new server and data folder for each database) or `pg:HOST:PORT:USER` (a new database on that server); `regress` names the reference PostgreSQL 16 after a space. |
+| `--engine` | What runs a case. `vok` is `bin/vok run --fast FILE`: the case compiles alone against the prebuilt SDK, which the first run builds before any case is timed. `node` is the reference. `check` is the compiler that only compiles. Any other value is a command, and the file is added at its end. TypeScript always uses `check`. | SQL: `vokdb:BINARY` (a new server and data folder for each database) or `pg:HOST:PORT:USER` (a new database on that server); `regress` names the reference PostgreSQL 16 after a space. |
 | `--filter TEXT` | Run the cases whose path contains TEXT (npm: package names; sql regress: any of comma-separated TEXTs, and a TEXT that names a file of `sql/` outside the schedule, such as `numeric_big`, runs that file too). `--limit N` runs the first N. |
 | `--shard I/N` | Run only the cases at positions I, I+N, … of the sorted list (test262). `test262 merge --from DIR` merges the result files of the shards (`DIR/shard-I/results/`). |
 | `--jobs N`, `--timeout S` | Cases at once (4), and the time for each case (30 s; Node suite 120 s; npm 1,500 s). |
-| `--cache DIR` | The data folder. Default the machine cache's `tools/` (`$GIZLANG_CACHE/tools`), on a local disk: an install writes thousands of small files, and on NFS (`~/data`) one package took minutes. |
-| `--compiler`, `--cli`, `--node`, `--host`, `--packages`, `--candidates`, `--report` | Paths. See the header of `conformance.giz`. |
+| `--cache DIR` | The data folder. Default the machine cache's `tools/` (`$VOK_CACHE/tools`), on a local disk: an install writes thousands of small files, and on NFS (`~/data`) one package took minutes. |
+| `--compiler`, `--cli`, `--node`, `--host`, `--packages`, `--candidates`, `--report` | Paths. See the header of `conformance.vok`. |
 | `--unsafe` | npm only. Run the package code as the current user, without the sandbox. |
 
 ## Data
@@ -84,7 +84,7 @@ Everything is below the cache folder (`--cache`). Git never sees it. Node's and 
 - The **first diagnostic** of a fail is the first compiler error on a line where the baseline has no
   error. `missing error` means that the compiler accepted lines where TypeScript reports errors. The
   ranking counts the cases that each first diagnostic blocks: fix the top rows first.
-- Until the compiler takes `.ts` (and `.js`) sources, each case is checked as the same text in a `.giz`
+- Until the compiler takes `.ts` (and `.js`) sources, each case is checked as the same text in a `.vok`
   file. The report states which extension was used.
 
 Pass rate by date (TypeScript v6.0.3, `tests/cases/conformance`; run cases leave out the cases whose baseline has a
@@ -98,12 +98,12 @@ type error):
 
 - `npm run` runs the code of the packages. As the unprivileged user `jsbench` (see [bench/compiler/js](../../bench/compiler/js/README.md)) it runs
   them directly. As any other user it runs the prep and test commands in a bwrap sandbox: the system read-only, an
-  empty `/home` and `/tmp`, no network, and the package folder writable. The Gizlang build folder and the shared
-  build cache stay writable, because the `gizlang` engine builds each case there. Without bwrap the runner refuses;
+  empty `/home` and `/tmp`, no network, and the package folder writable. The Vok build folder and the shared
+  build cache stay writable, because the `vok` engine builds each case there. Without bwrap the runner refuses;
   `--unsafe` runs without the sandbox.
-- Each finished package is appended at once to `results/npm-ENGINE.journal.tsv`, under the Gizlang commit and engine. A
+- Each finished package is appended at once to `results/npm-ENGINE.journal.tsv`, under the Vok commit and engine. A
   rerun on the same commit and engine takes the packages of the journal and runs only the others, so a killed sweep
-  loses only the packages that were running. Each command runs in one memory scope (`GIZLANG_MEMORY_MAX`, default 8G):
+  loses only the packages that were running. Each command runs in one memory scope (`VOK_MEMORY_MAX`, default 8G):
   a cold build of a test runner takes up to 2 GB, so give 3 jobs 16G.
 - An engine other than `node` is compared with the saved `node` run (`results/npm-node.json`): the table has a
   "Node tests" column, the report has one pass-rate line (packages that build, that run their tests, whose suite
@@ -116,18 +116,18 @@ type error):
 - The set is the packages of `bench/compiler/js/candidates.txt` that have a test command in `bench/compiler/js/packages.json`. A longer
   list gives top-N. Add a package with its test command to `packages.json`.
 
-Pass rate by date (packages whose own test suite passes, engine `gizlang`, against `node` on the same packages):
+Pass rate by date (packages whose own test suite passes, engine `vok`, against `node` on the same packages):
 
-| Date | Packages | Node | Gizlang | First classes |
+| Date | Packages | Node | Vok | First classes |
 | --- | ---: | ---: | ---: | --- |
 | 2026-10-14 | first 12 (11 with tests) | 10/11 | 0/11 | extensionless bin 8, prep exit 2, sha1-only lock 1; then Node builtins |
 | 2026-10-15 | first 200 (70 with tests), 7f689aa9 | 59/70 | 0/70 (41 build) | buffer bindings not on main 20, timeout at 300 s with 3 jobs sharing build slots 9 (braces and is-fullwidth-code-point alone: buffer bindings), direct eval 11, E_LIMIT 9, E_LEX 9, install 7 (sha1-only lock, 5; a tarball path with `//` and zero padding after the gzip member, fixed), exit 1 5 |
 | 2026-10-17 | first 200 (70 with tests), 1e390b77, bench host | 59/70 (10/15) | 30/70 | test exit 1 21 (most `xo && ava`), timeout at 1,200 s 3 (debug, semver, jsesc), `getCallerLocation` 3 (fixed in a118f969), find-up and locate-path `length` 2, missing module 4 (iconv-lite, estraverse, object-assign, resolve), express R014 in resumeCoro 1, acorn E_LEX 1, lodash http tarball 1 |
 | 2026-10-17 | rerun of the 40 failures above, de7eae11, bench host | 59/70 (10/15) | 33/70 | new passes: debug (DEP0169 noise), escape-string-regexp and wrap-ansi (runtime ESM); still failing: ava "Failed to exit" 6 (ava 10 s timeout during cold unit compiles and per-unit folder scans: fixed in 3a99d30b, fork IPC to a real Node child in 6b0598dd), `#imports` (chalk), others as above |
 
-Targeted checks on 2026-10-26 at d7997a46, Node v24.14.0 and the Gizlang VM, on the development host:
+Targeted checks on 2026-10-26 at d7997a46, Node v24.14.0 and the Vok VM, on the development host:
 
-| Package | Node reference tests | Gizlang tests | Result |
+| Package | Node reference tests | Vok tests | Result |
 | --- | ---: | ---: | --- |
 | micromatch 4.0.8 | 1954/1954 | 1954/1954 | Pass |
 | picomatch 4.0.7 | 1983/1983 | 1982/1983 | One Mocha 2000 ms timeout in `should support character classes` |
@@ -143,16 +143,16 @@ test262 is fetched into the data store as `tools/conformance/data/test262-2e0a56
 
 ```sh
 for i in 0 1 2 3; do
-    bin/gizlang tools/conformance/conformance.giz test262 run --engine ENGINE --shard $i/4 --cache OUT/shard-$i &
+    bin/vok tools/conformance/conformance.vok test262 run --engine ENGINE --shard $i/4 --cache OUT/shard-$i &
 done; wait
-bin/gizlang tools/conformance/conformance.giz test262 merge --from OUT --engine ENGINE --report REPORT.md
+bin/vok tools/conformance/conformance.vok test262 merge --from OUT --engine ENGINE --report REPORT.md
 ```
 
 A sharded run and the same run unsharded give the same result files (checked with `--engine node --limit 300`, two shards).
 
 ## SQL
 
-`sql.giz` measures GizDB as a SQL database over the PostgreSQL wire protocol (`gizlang/sql/postgres`).
+`sql.vok` measures VokDB as a SQL database over the PostgreSQL wire protocol (`vok/sql/postgres`).
 
 | Part | Case | Pass |
 | --- | --- | --- |
@@ -168,12 +168,12 @@ A sharded run and the same run unsharded give the same result files (checked wit
 
 ## WebAssembly
 
-`wasm.giz` runs the core tests of the WebAssembly 2.0 spec (`test/core/*.wast` and `test/core/simd/*.wast` of WebAssembly/spec at tag wg-2.0) in
-this process on gizvm/wasm, so `--engine` does not apply. A script is a section, and each of its commands is a case:
+`wasm.vok` runs the core tests of the WebAssembly 2.0 spec (`test/core/*.wast` and `test/core/simd/*.wast` of WebAssembly/spec at tag wg-2.0) in
+this process on vokvm/wasm, so `--engine` does not apply. A script is a section, and each of its commands is a case:
 a module, an action, or an assertion. Results of 2026-11-08: 52,893 of 53,984 commands pass and none fails. The 58 SIMD scripts hold 25,987 of the commands, and 25,477 of them pass.
 
-- The 1,091 skipped cases are `assert_malformed` of a quoted module: they test a parser of the text format, and gizvm
+- The 1,091 skipped cases are `assert_malformed` of a quoted module: they test a parser of the text format, and vokvm
   reads only the binary format.
 - `assert_invalid`, `assert_malformed` and `assert_unlinkable` pass when the module is refused, whatever the message.
   `assert_trap` compares the message.
-- `tests/vm/wasm.test.giz` keeps each engine fault that the suite found as a small script.
+- `tests/vm/wasm.test.vok` keeps each engine fault that the suite found as a small script.

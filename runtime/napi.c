@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Node-API beside the VM: libgiznapi exports the napi_* functions a native addon (a .node file) calls. The VM
- * (vm/node/napi.giz) loads it before the first addon, with RTLD_GLOBAL, so the addon's references bind to it; giz
- * builds it into the cache (tools/cli/build.giz napiRuntime) and passes its path as GIZNAPI.
+/* Node-API beside the VM: libvoknapi exports the napi_* functions a native addon (a .node file) calls. The VM
+ * (vm/node/napi.vok) loads it before the first addon, with RTLD_GLOBAL, so the addon's references bind to it; vok
+ * builds it into the cache (tools/cli/build.vok napiRuntime) and passes its path as VOKNAPI.
  *
  * An addon runs on stacks of its own (coroutines), as runtime/cpython.c's C does: the VM enters a C function (a
  * module's init, a function's callback, a finalizer, an async work's completion) on a coroutine, and each napi_* call
@@ -22,7 +22,7 @@
 #define NAPI_EXPORT __attribute__((visibility("default")))
 /* The bridge runs inside a program that has no fault to take from it: an allocation the host refuses ends the process
  * with this line, not with a bare abort or a write through NULL. */
-static void exhausted(void) { fputs("gizlang: napi: the host has no memory left\n", stderr); abort(); }
+static void exhausted(void) { fputs("vok: napi: the host has no memory left\n", stderr); abort(); }
 static void *must(void *p) { if (!p) exhausted(); return p; }
 
 typedef enum {
@@ -76,14 +76,14 @@ typedef struct napi_async_work__ {
 } *napi_async_work;
 #define NAPI_AUTO_LENGTH SIZE_MAX
 
-/* ---- the gizlang runtime's stack switch, given by the VM (giznapi_bind) */
+/* ---- the vok runtime's stack switch, given by the VM (voknapi_bind) */
 #include "coroutine.h"
 static SwitchFn switch_to; static PrepareFn stack_prepare;
 
-/* ---- requests: vm/node/napi.giz reads them at these offsets: op 0, a[i] 8 + 8i, status 72, r[i] 80 + 8i. A done
+/* ---- requests: vm/node/napi.vok reads them at these offsets: op 0, a[i] 8 + 8i, status 72, r[i] 80 + 8i. A done
  * coroutine has op 0 and its function's result in r[0]. */
 typedef struct { int64_t op; int64_t a[8]; int64_t status; int64_t r[2]; } Request;
-/* The ops, in vm/node/napi.giz's order. */
+/* The ops, in vm/node/napi.vok's order. */
 enum {
     OP_DONE, OP_UNDEFINED, OP_NULL, OP_GLOBAL, OP_BOOLEAN, OP_OBJECT, OP_ARRAY, OP_NUMBER, OP_STRING, OP_SYMBOL,
     OP_FUNCTION, OP_ERROR, OP_TYPEOF, OP_GET_NUMBER, OP_GET_BOOL, OP_GET_STRING, OP_COERCE, OP_PROTOTYPE, OP_GET,
@@ -126,9 +126,9 @@ static Request *run(Co *c) {
     return &c->request;
 }
 /* The VM's: the runtime's stack switch and stack preparation. */
-NAPI_EXPORT void giznapi_bind(SwitchFn s, PrepareFn p) { switch_to = s; stack_prepare = p; }
+NAPI_EXPORT void voknapi_bind(SwitchFn s, PrepareFn p) { switch_to = s; stack_prepare = p; }
 /* The VM's: runs FN as KIND with A and B on a new coroutine; the request it stops at (op 0: it ended). */
-NAPI_EXPORT Request *giznapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t b) {
+NAPI_EXPORT Request *voknapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t b) {
     Co *c = co_free;
     if (c) co_free = c->next_free;
     else {
@@ -140,11 +140,11 @@ NAPI_EXPORT Request *giznapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t 
     return run(c);
 }
 /* The VM's: resumes the coroutine of REQUEST once it was served. */
-NAPI_EXPORT Request *giznapi_resume(Request *request) {
+NAPI_EXPORT Request *voknapi_resume(Request *request) {
     return run((Co *)((char *)request - offsetof(Co, request)));
 }
 /* The VM's: an async work's execute, on the task that runs it. */
-NAPI_EXPORT int64_t giznapi_execute(napi_async_work work) { work->execute(env_of(), work->data); return 0; }
+NAPI_EXPORT int64_t voknapi_execute(napi_async_work work) { work->execute(env_of(), work->data); return 0; }
 
 /* ---- the last error (napi_get_last_error_info) */
 static napi_extended_error_info last_error;
@@ -479,7 +479,7 @@ NAPI_EXPORT napi_status napi_get_cb_info(
 NAPI_EXPORT napi_status napi_get_new_target(napi_env env, napi_callback_info info, napi_value *r) {
     return ask_value(OP_NEW_TARGET, V(info), 0, 0, r);
 }
-/* Descriptors cross as they lie: vm/node/napi.giz reads napi_property_descriptor's 64 bytes. */
+/* Descriptors cross as they lie: vm/node/napi.vok reads napi_property_descriptor's 64 bytes. */
 _Static_assert(sizeof(napi_property_descriptor) == 64, "napi_property_descriptor is 64 bytes");
 NAPI_EXPORT napi_status napi_define_properties(
     napi_env env, napi_value o, size_t n, const napi_property_descriptor *props
@@ -656,7 +656,7 @@ NAPI_EXPORT napi_status napi_remove_env_cleanup_hook(napi_env env, void (*fn)(vo
     }
     return done(napi_invalid_arg);
 }
-__attribute__((destructor)) static void giznapi_teardown(void) {
+__attribute__((destructor)) static void voknapi_teardown(void) {
     while (cleanup_hooks) {
         CleanupHook *h = cleanup_hooks; cleanup_hooks = h->next;
         h->fn(h->arg); free(h);
@@ -681,4 +681,4 @@ NAPI_EXPORT void napi_fatal_error(const char *where, size_t wn, const char *mess
 static napi_value (*registered)(napi_env, napi_value);
 NAPI_EXPORT void napi_module_register(napi_module *m) { registered = m->nm_register_func; }
 /* The VM's: the init function an addon just loaded registered (and forgets it), or NULL. */
-NAPI_EXPORT int64_t giznapi_registered(void) { int64_t r = (int64_t)registered; registered = NULL; return r; }
+NAPI_EXPORT int64_t voknapi_registered(void) { int64_t r = (int64_t)registered; registered = NULL; return r; }

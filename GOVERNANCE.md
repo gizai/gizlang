@@ -1,19 +1,19 @@
 # Governance
 
-Giz Inc. stewards Gizlang. This page says who decides, how a larger change is proposed, how releases are made and
+Giz Inc. stewards Vok. This page says who decides, how a larger change is proposed, how releases are made and
 where the roadmap is. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change; [SECURITY.md](SECURITY.md) how to
 report a vulnerability; [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) how we treat each other.
 
 ## Maintainers
 
-Giz Inc. maintains Gizlang. One maintainer currently reviews contributions through GitHub pull requests.
+Giz Inc. maintains Vok. One maintainer currently reviews contributions through GitHub pull requests.
 The maintainer triages issues, reviews contributions and publishes releases. The project can add reviewers as contributors take responsibility for specific areas.
 
 ## Decisions
 
 - Pull requests require maintainer review and the [CI checks](.github/workflows/ci.yml), including the license check, repository history scan, build, tests and DCO sign-off.
 - A larger change (a language feature, a new SDK module, a change of a public API or of a file format) starts as a
-  [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml): the problem, the design, what it
+  [proposal](https://github.com/vok-sh/vok/issues/new?template=proposal.yml): the problem, the design, what it
   replaces and what it costs. It is discussed in the issue; the maintainers accept or decline it there and say why.
   An accepted design is written into the guide or reference page that owns its subject, not kept in a separate
   document.
@@ -32,4 +32,4 @@ The maintainer triages issues, reviews contributions and publishes releases. The
 ## Roadmap
 
 See the [public roadmap](https://gizstack.com/roadmap) for capabilities and milestones.
-Track individual proposals and implementation work in [GitHub issues](https://github.com/gizai/gizlang/issues).
+Track individual proposals and implementation work in [GitHub issues](https://github.com/vok-sh/vok/issues).

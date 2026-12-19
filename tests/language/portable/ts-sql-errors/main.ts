@@ -4,7 +4,7 @@
 // A function that throws an Error may also call one that fails with another type (a SQL error), which its caller
 // catches as an Error. The SQL calls are awaited: on Node and Bun they give a Promise, and here `await` of a value that
 // is not a Promise is that value, as in TypeScript.
-import { open } from "gizlang/sql";
+import { open } from "vok/sql";
 
 async function count(table: string): Promise<number> {
     if (table === "") { throw new Error("no table"); }

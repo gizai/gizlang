@@ -1,4 +1,4 @@
-# A loop that rotates many ints and swaps two floats: its header phis form cycles, some in stack slots (vm/gen.giz phiMoves).
+# A loop that rotates many ints and swaps two floats: its header phis form cycles, some in stack slots (vm/gen.vok phiMoves).
 def rotate(n):
     a, b, c, d, e, f, g, h, i, j, k, l = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
     x, y = 0.5, 1.5

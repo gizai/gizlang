@@ -1,0 +1,895 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The JIT's driver (docs/internals/vm.md §4.8-4.9): the compile entry, the runtime helpers
+// that compiled code calls, the trampoline that enters compiled code from Vok, and the exit that resumes the
+// interpreter where a guard failed.
+//
+// The interpreter counts calls and loop back edges per function (interp.vok). A hot function is built into MIR (mir.vok), and
+// generated (gen.vok) into the code memory; its FuncInfo's FI_JIT then holds the entry, which the interpreter and
+// other compiled code call. A hot loop of a running frame gets an OSR entry at its header (FI_OSR). An exit counts
+// against its function: past a bound the code is dropped (it compiles again with the wider feedback the interpreter
+// gathers since), and past a bound of drops the function stays in the interpreter.
+import {V_EMPTY,T_ITEMS,V_TRUE,V_FALSE,V_EXCEPTION,V_DUMMY,INT_TAG,DOUBLE_OFFSET,F_INFO,F_ENV,S_JIT,S_JIT_BOX,S_TRAMPOLINE,S_STATUS,S_CTX,S_STRESS,S_EXITS,S_EXIT_COUNT,S_EXIT_CAP,S_HELPERS,S_CODE_RX,S_DEPTH,S_VM_TOP,S_LINKS,S_LINKS_CAP,S_RANDOM,S_JIT_COMPILES,S_NATIVE_LIMIT,S_TRACE_JIT,S_YIELD_PC,S_OSR_FP,V_YIELD,R_KW_NAMES,R_YIELD_SENT,R_EXIT_SCRATCH,JIT_EXIT_STRESS,JIT_OFF,K_OBJECT,K_ARRAY,M_KIND,M_START,intOf,isPointer,isInt,st,setSt,stInt,setStInt,ld,ldInt,O_ELEMENTS,R_SET_MAP,FB_BYTES,S_STATS,IC_POLY,MF_ACCESSOR,K_PROPERTY,K_FUNCTION,K_NATIVE,K_BOUND,kindOf,M_FLAGS,ST_HELPER_POLY,ST_HELPER_MISS,ST_HELPER_ABSENT,ST_HELPER_GETTER,ST_HELPER_ACCESSOR_MAP,ST_HELPER_DATA,stat,statKey,SK_GET_ELEM,SK_SET_ELEM,SK_JIT_READ,SK_CALLEE,SK_BINARY,ST_SLOW,ST_MISC,ST_GET_ELEM,ST_SET_ELEM,ST_JIT_CALL,N_ID,S_CONSTRUCT,ST_JIT_CALLEE_FUNCTION,ST_JIT_CALLEE_NATIVE,ST_JIT_CALLEE_BOUND,ST_JIT_CALLEE_OTHER,stoInt,A_LENGTH} from "./core.vok";
+import {rawAlloc, rawGrow, copy, keepForCode, errText} from "./heap.vok";
+import {
+    newIter,
+    newCell,
+    newObjectOf,
+    newArray,
+    arrayPush,
+    newTuple,
+    tupleOf,
+    tupleLength,
+    arrayLength,
+    arrayConcat,
+    arrayRemove,
+    newDict,
+    newValues,
+    textOf,
+    concat as concatStrings,
+    atom,
+    newPySetCap,
+    concatInt,
+} from "./object.vok";
+import * as B from "./bytecode.vok";
+import * as M from "vok/math";
+import {recording, guestCode} from "vok/profile";
+import * as X from "./x64.vok";
+import {installCode} from "./callcode.vok";
+export {cStub, stackSwitchCode, stackPrepareCode} from "./callcode.vok";
+import {
+    Graph,
+    build,
+    show,
+    H_COUNT,
+    M_CONST,
+    M_GUARD_MAP,
+    M_GUARD_MAPS,
+    M_GUARD_IS,
+    VIRTUAL_OBJECT,
+    T_OBJ,
+    T_VALUE,
+    SITE_GENERIC,
+    SITE_WIDE, SITE_RANGE, SITE_NO_HOIST, SITE_COLD,
+} from "./mir.vok";
+import {generate, ExitInfo, EXIT_RANGE, EXIT_YIELD, EXIT_SENT, EXIT_HOISTED, EXIT_LEAVE, EXIT_COLD} from "./gen.vok";
+import {optimize} from "./opt.vok";
+import {
+    raise,
+    throwValue,
+    ERR_TYPE,
+    ERR_INDEX,
+    python,
+    truthy,
+    getElem,
+    call3,
+    setElem,
+    getIter,
+    iterNext,
+    newSet,
+    setAdd,
+    dictSet,
+    getSlice,
+    setSlice,
+    setSliceRotate,
+    lengthOf,
+    ERR_RANGE,
+    ERR_RECURSION,
+    ERR_OVERFLOW,
+    pyArithRest,
+    newInstanceOf,
+    typeName,
+    setThrowing,
+    toStringValue
+} from "./runtime.vok";
+import {rangeOf, reversedRange, instanceOf, intOfValue} from "./pybuiltins.vok";
+import {arrayItemOf} from "./pycapi.vok";
+import {nativeFast, callNative} from "./builtins.vok";
+import {
+    loop,
+    frameResult,
+    superConstruct,
+    spreadArguments,
+    extendArray,
+    raiseValue,
+    thisValue,
+    callValue,
+    construct,
+    getPropSlow,
+    setPropSlow,
+    icGet,
+    icSet,
+    getGlobalSlow,
+    setGlobalSlow,
+    loadMethodSlow,
+    loadSuperSlow,
+    slowOp,
+    binarySlow,
+    unarySlow,
+    growLinks, yieldFrom,
+    closure,
+    defineOp,
+    concat,
+    HOT_CALLS,
+    HOT_LOOPS
+} from "./interp.vok";
+
+/** Exits before a function's code is dropped, and drops before it stays in the interpreter. */
+const MAX_EXITS: i64 = 16;
+const MAX_DROPS: i64 = 4;
+/** Drops that recompile after HOT_CALLS calls; each further one doubles the wait. */
+const FREE_DROPS: i64 = 5;
+
+/** Installs the JIT: the helper table, the trampoline and the compile entry. */
+export function install(vm: u64): void {
+    const table = rawAlloc(H_COUNT * 8);
+    const binary: fn(vm: u64, w: u64, x: u64, y: u64) => u64 = jitBinary;
+    _mem_store(table, 0, _fn_bits(binary));
+    const truth: fn(vm: u64, x: u64) => u64 = jitTruthy;
+    _mem_store(table, 8, _fn_bits(truth));
+    const getProp: fn(vm: u64, x: u64, k: u64, ic: u64) => u64 = jitGetProp;
+    _mem_store(table, 16, _fn_bits(getProp));
+    const setProp: fn(vm: u64, x: u64, k: u64, v: u64, ic: u64) => u64 = jitSetProp;
+    _mem_store(table, 24, _fn_bits(setProp));
+    const getGlobal: fn(vm: u64, k: u64, ic: u64, g: u64) => u64 = jitGetGlobal;
+    _mem_store(table, 32, _fn_bits(getGlobal));
+    const setGlobal: fn(vm: u64, k: u64, v: u64, ic: u64, g: u64) => u64 = jitSetGlobal;
+    _mem_store(table, 40, _fn_bits(setGlobal));
+    const ge: fn(vm: u64, x: u64, k: u64) => u64 = jitGetElem;
+    _mem_store(table, 48, _fn_bits(ge));
+    const se: fn(vm: u64, x: u64, k: u64, v: u64) => u64 = jitSetElem;
+    _mem_store(table, 56, _fn_bits(se));
+    const call: fn(vm: u64, fp: u64, argc: u64) => u64 = jitCall;
+    _mem_store(table, 64, _fn_bits(call));
+    const slow: fn(vm: u64, fp: u64, pc: u64) => u64 = jitSlowOp;
+    _mem_store(table, 72, _fn_bits(slow));
+    const exit: fn(vm: u64, id: u64, fp: u64) => u64 = jitExit;
+    _mem_store(table, 80, _fn_bits(exit));
+    const over: fn(vm: u64) => u64 = jitOverflow;
+    _mem_store(table, 88, _fn_bits(over));
+    const gi: fn(vm: u64, x: u64) => u64 = jitGetIter;
+    _mem_store(table, 96, _fn_bits(gi));
+    const inx: fn(vm: u64, it: u64) => u64 = jitIterNext;
+    _mem_store(table, 104, _fn_bits(inx));
+    const ni: fn(vm: u64, t: u64, i: u64, e: u64, k: u64) => u64 = jitNewIter;
+    _mem_store(table, 112, _fn_bits(ni));
+    const pw: fn(vm: u64, a: u64, b: u64) => u64 = jitPow;
+    _mem_store(table, 120, _fn_bits(pw));
+    const fm: fn(vm: u64, a: u64, b: u64, py: u64) => u64 = jitFmod;
+    _mem_store(table, 128, _fn_bits(fm));
+    const nc: fn(vm: u64, v: u64) => u64 = jitNewCell;
+    _mem_store(table, 136, _fn_bits(nc));
+    const un: fn(vm: u64, w: u64, x: u64) => u64 = jitUnary;
+    _mem_store(table, 144, _fn_bits(un));
+    const no: fn(vm: u64, m: u64) => u64 = jitNewObject;
+    _mem_store(table, 152, _fn_bits(no));
+    const na: fn(vm: u64, n: u64) => u64 = jitNewArray;
+    _mem_store(table, 160, _fn_bits(na));
+    const ap: fn(vm: u64, a: u64, v: u64) => u64 = jitAppend;
+    _mem_store(table, 168, _fn_bits(ap));
+    const nt: fn(vm: u64, n: u64) => u64 = jitNewTuple;
+    _mem_store(table, 176, _fn_bits(nt));
+    const ns: fn(vm: u64) => u64 = jitNewSet;
+    _mem_store(table, 184, _fn_bits(ns));
+    const sa: fn(vm: u64, s: u64, v: u64) => u64 = jitSetAdd;
+    _mem_store(table, 192, _fn_bits(sa));
+    const nd: fn(vm: u64, n: u64) => u64 = jitNewDict;
+    _mem_store(table, 200, _fn_bits(nd));
+    const ds: fn(vm: u64, d: u64, k: u64, v: u64) => u64 = jitDictSet;
+    _mem_store(table, 208, _fn_bits(ds));
+    const gs: fn(vm: u64, x: u64, a: u64, b: u64, c: u64) => u64 = getSlice;
+    _mem_store(table, 216, _fn_bits(gs));
+    const ss: fn(vm: u64, x: u64, a: u64, b: u64, c: u64, v: u64) => u64 = setSlice;
+    _mem_store(table, 224, _fn_bits(ss));
+    const lt: fn(vm: u64, l: u64) => u64 = jitListTuple;
+    _mem_store(table, 232, _fn_bits(lt));
+    const ln: fn(vm: u64, x: u64) => u64 = lengthOf;
+    _mem_store(table, 240, _fn_bits(ln));
+    const rg: fn(vm: u64, n: u64, a: u64, b: u64, c: u64) => u64 = jitRange;
+    _mem_store(table, 248, _fn_bits(rg));
+    const yf: fn(vm: u64, it: u64, sent: u64) => u64 = yieldFrom;
+    _mem_store(table, 256, _fn_bits(yf));
+    const cl: fn(vm: u64, child: u64, cells: u64, f: u64) => u64 = jitClosure;
+    _mem_store(table, 264, _fn_bits(cl));
+    const nv: fn(vm: u64, n: u64) => u64 = jitNewValues;
+    _mem_store(table, 272, _fn_bits(nv));
+    const df: fn(vm: u64, w: u64, o: u64, k: u64, v: u64) => u64 = defineOp;
+    _mem_store(table, 280, _fn_bits(df));
+    const th: fn(vm: u64, x: u64, message: u64) => u64 = jitThrow;
+    _mem_store(table, 288, _fn_bits(th));
+    const cc: fn(vm: u64, parts: u64) => u64 = jitConcat;
+    _mem_store(table, 296, _fn_bits(cc));
+    const nat: fn(vm: u64, f: u64, word: u64, self: u64, a0: u64, a1: u64, a2: u64) => u64 = jitNative;
+    _mem_store(table, 304, _fn_bits(nat));
+    const rest: fn(vm: u64, w: u64, x: u64, y: u64) => u64 = jitBinaryRest;
+    _mem_store(table, 312, _fn_bits(rest));
+    const instance: fn(vm: u64, t: u64) => u64 = jitNewInstance;
+    _mem_store(table, 320, _fn_bits(instance));
+    const ir: fn(vm: u64, r: u64) => u64 = jitInitResult;
+    _mem_store(table, 328, _fn_bits(ir));
+    const isa: fn(vm: u64, v: u64, t: u64) => u64 = jitIsInstance;
+    _mem_store(table, 336, _fn_bits(isa));
+    const pop: fn(vm: u64, l: u64, i: u64) => u64 = jitListPop;
+    _mem_store(table, 344, _fn_bits(pop));
+    const toInt: fn(vm: u64, v: u64) => u64 = jitInt;
+    _mem_store(table, 352, _fn_bits(toInt));
+    // The stores of strict code: a store [[Set]] refuses throws (runtime setRefused).
+    const setPropStrict: fn(vm: u64, x: u64, k: u64, v: u64, ic: u64) => u64 = jitSetPropStrict;
+    _mem_store(table, 360, _fn_bits(setPropStrict));
+    const setElemStrict: fn(vm: u64, x: u64, k: u64, v: u64) => u64 = jitSetElemStrict;
+    _mem_store(table, 368, _fn_bits(setElemStrict));
+    const setGlobalStrict: fn(vm: u64, k: u64, v: u64, ic: u64, g: u64) => u64 = jitSetGlobalStrict;
+    _mem_store(table, 376, _fn_bits(setGlobalStrict));
+    const rr: fn(vm: u64, r: u64) => u64 = reversedRange;
+    _mem_store(table, 384, _fn_bits(rr));
+    const ai: fn(vm: u64, o: u64, k: u64, v: u64) => u64 = jitArrayItem;
+    _mem_store(table, 392, _fn_bits(ai));
+    const sadd: fn(vm: u64, a: u64, b: u64) => u64 = jitStringAdd;
+    _mem_store(table, 400, _fn_bits(sadd));
+    const extend: fn(vm: u64, arr: u64, src: u64) => u64 = extendArray;
+    _mem_store(table, 408, _fn_bits(extend));
+    const rs: fn(vm: u64, x: u64, cause: u64) => u64 = raiseValue;
+    _mem_store(table, 416, _fn_bits(rs));
+    const aadd: fn(vm: u64, a: u64, b: u64) => u64 = jitArrayAdd;
+    _mem_store(table, 424, _fn_bits(aadd));
+    const amul: fn(vm: u64, a: u64, b: u64) => u64 = jitArrayMul;
+    _mem_store(table, 432, _fn_bits(amul));
+    const ns16: fn(vm: u64) => u64 = jitNewSet16;
+    _mem_store(table, 440, _fn_bits(ns16));
+    const ssr: fn(vm: u64, x: u64, a: u64, b: u64, c: u64, v: u64) => u64 = setSliceRotate;
+    _mem_store(table, 448, _fn_bits(ssr));
+    const aiadd: fn(vm: u64, a: u64, b: u64) => u64 = jitArrayIAdd;
+    _mem_store(table, 456, _fn_bits(aiadd));
+    setSt(vm, S_HELPERS, table);
+    // Without the JIT nothing enters compiled code, and no machine code is written (an isolated process may make none).
+    if (stInt(vm, S_JIT) !== JIT_OFF) { setSt(vm, S_TRAMPOLINE, trampoline(vm)); }
+    const compile: fn(vm: u64, fp: u64, osr: u64) => u64 = compileEntry;
+    setSt(vm, S_JIT_BOX, _fn_bits(compile));
+    setStInt(vm, S_EXIT_CAP, 256);
+    setSt(vm, S_EXITS, rawAlloc(256 * 8));
+    setStInt(vm, S_STRESS, 7);
+}
+
+/** The trampoline: (status, ctx, vm, fp, argc, entry) from Vok's _code_call. It saves the callee-saved registers
+ * and the outer entry's status and context, sets the registers compiled code keeps (r12 the VM, r14, r15 the
+ * tags), and calls ENTRY with the frame pointer in rsi. Below the native stack limit it returns DUMMY at once: the
+ * interpreter runs the call. */
+function trampoline(vm: u64): u64 {
+    let a = new X.Asm();
+    const enter = X.newLabel(a);
+    X.aluM(a, X.ALU_CMP, X.RSP, X.RDX, -1, S_NATIVE_LIMIT);
+    X.jcc(a, X.CC_AE, enter);
+    X.movRI(a, X.RAX, V_DUMMY);
+    X.ret(a);
+    X.bind(a, enter);
+    X.push(a, X.RBX);
+    X.push(a, X.RBP);
+    X.push(a, X.R12);
+    X.push(a, X.R13);
+    X.push(a, X.R14);
+    X.push(a, X.R15);
+    X.aluI(a, X.ALU_SUB, X.RSP, 24);
+    X.movRR(a, X.R12, X.RDX);
+    // Compiled code passes its natives the status word S_STATUS, so a fault check reads it at a fixed offset of r12;
+    // on the way out a fault moves to the caller's status. An entry from a native that compiled code called passes
+    // that word itself: the restore below comes before the move, so the fault stays.
+    X.load(a, X.RAX, X.R12, -1, S_STATUS);
+    X.store(a, X.RSP, -1, 0, X.RAX);
+    X.load(a, X.RAX, X.R12, -1, S_CTX);
+    X.store(a, X.RSP, -1, 8, X.RAX);
+    X.store(a, X.RSP, -1, 16, X.RDI);
+    X.storeI(a, X.R12, -1, S_STATUS, 0);
+    X.store(a, X.R12, -1, S_CTX, X.RSI);
+    X.movRI(a, X.R14, DOUBLE_OFFSET);
+    X.movRI(a, X.R15, INT_TAG);
+    X.movRR(a, X.RSI, X.RCX);
+    X.movRR(a, X.RDX, X.R8);
+    X.callR(a, X.R9);
+    X.load(a, X.RDX, X.R12, -1, S_STATUS);
+    X.load(a, X.RCX, X.RSP, -1, 0);
+    X.store(a, X.R12, -1, S_STATUS, X.RCX);
+    X.load(a, X.RCX, X.RSP, -1, 8);
+    X.store(a, X.R12, -1, S_CTX, X.RCX);
+    const clean = X.newLabel(a);
+    X.test(a, X.RDX, X.RDX);
+    X.jcc(a, X.CC_E, clean);
+    X.load(a, X.RCX, X.RSP, -1, 16);
+    X.store32(a, X.RCX, 0, X.RDX);
+    X.bind(a, clean);
+    X.aluI(a, X.ALU_ADD, X.RSP, 24);
+    X.pop(a, X.R15);
+    X.pop(a, X.R14);
+    X.pop(a, X.R13);
+    X.pop(a, X.R12);
+    X.pop(a, X.RBP);
+    X.pop(a, X.RBX);
+    X.ret(a);
+    X.finish(a);
+    return installCode(vm, a);
+}
+// ---- compiling ---------------------------------------------------------------------------------------------------
+
+/** The compile entry the interpreter calls through S_JIT_BOX, for the function of the frame at FP: its compiled
+ * entry; with OSR > 0, its entry at loop header OSR - 1, where the frame runs. 0 when it does not compile. */
+function compileEntry(vm: u64, fp: u64, osr: u64): u64 {
+    const f = _mem_load(fp, -16);
+    if (osr === 0u) { return compileFunction(vm, f, -1, 0u); }
+    // One try per header: a failed one keeps entry 0.
+    const pc = i64(osr) - 1;
+    const e = compileFunction(vm, f, pc, fp);
+    const info = ld(f, F_INFO);
+    const n = B.fiInt(info, B.FI_NOSR);
+    const t = n === 0 ? rawAlloc(16) : rawGrow(B.fi(info, B.FI_OSR), (n + 1) * 16);
+    _mem_store(t, n * 16, u64(pc));
+    _mem_store(t, n * 16 + 8, e);
+    B.setFi(vm, info, B.FI_OSR, t);
+    B.setFiInt(info, B.FI_NOSR, n + 1);
+    return e;
+}
+
+/** Compiles function F (from loop header OSR_PC of frame FP when OSR_PC >= 0): its entry, or 0. */
+function compileFunction(vm: u64, f: u64, osrPc: i64, fp: u64): u64 {
+    const info = ld(f, F_INFO);
+    const flags = B.fiInt(info, B.FI_FLAGS);
+    if ((flags & B.FI_CLASS_BODY) !== 0) { fail(info); return 0u; }
+    const stress = stInt(vm, S_JIT) === JIT_EXIT_STRESS;
+    let hints: Vec<i64> = [];
+    let budget: i64 = 400;
+    let tries: i64 = 0;
+    trace(vm, info, "compiling");
+    let g = build(vm, info, osrPc, fp, hints, stress, budget);
+    while (tries < 6 && (g.err !== "" || g.retry)) {
+        tries += 1;
+        if (g.err !== "") {
+            if (budget === 0) { break; }
+            budget = 0;
+        } else {
+            hints = g.hints;
+        }
+        g = build(vm, info, osrPc, fp, hints, stress, budget);
+    }
+    if (g.err !== "" || g.retry) {
+        trace(vm, info, `not compiled: ${g.err}`);
+        if (osrPc < 0) { fail(info); }
+        return 0u;
+    }
+    if (stInt(vm, S_TRACE_JIT) === 2) { errText(vm, `mir before:\n${show(g)}`); }
+    optimize(g);
+    if (stInt(vm, S_TRACE_JIT) === 2) { errText(vm, `mir after:\n${show(g)}`); }
+    let helpers: Vec<u64> = [];
+    const table = st(vm, S_HELPERS);
+    for (let h: i64 = 0; h < H_COUNT; h++) { helpers.push(_mem_load(table, h * 8)); }
+    const first = stInt(vm, S_EXIT_COUNT);
+    const code = generate(g, helpers, first);
+    if (code.err !== "") {
+        trace(vm, info, `not generated: ${code.err}`);
+        X.freeAsm(code.asm);
+        if (osrPc < 0) { fail(info); }
+        return 0u;
+    }
+    for (const e of code.exits) { addExit(vm, g, e); }
+    for (const i of g.ins) {
+        const heapValue = (i.op === M_CONST && (i.ty === T_OBJ || i.ty === T_VALUE))
+            || i.op === M_GUARD_MAP
+            || i.op === M_GUARD_IS;
+        if (heapValue && isPointer(i.imm)) { keepForCode(vm, i.imm); }
+        if (i.op === M_GUARD_MAPS) {
+            for (let k: i64 = 0; k < i64(_mem_load(i.imm, 0)); k++) { keepForCode(vm, _mem_load(i.imm, 8 + k * 8)); }
+        }
+    }
+    const size = code.asm.len;
+    const entry = installCode(vm, code.asm);
+    if (entry === 0u) {
+        trace(vm, info, "not compiled: code memory full");
+        if (osrPc < 0) { fail(info); }
+        return 0u;
+    }
+    setStInt(vm, S_JIT_COMPILES, stInt(vm, S_JIT_COMPILES) + 1);
+    // The address and size let a profiler name the code (the lines of perf's /tmp/perf-PID.map).
+    const at = `at +${entry - st(vm, S_CODE_RX)} code ${entry} ${size}`;
+    trace(vm, info, osrPc >= 0 ? `compiled ${at} (OSR at ${osrPc})` : `compiled ${at}`);
+    if (recording()) { guestCode(entry, i64(size), textOf(B.fi(info, B.FI_NAME))); }
+    if (osrPc < 0) {
+        B.setFi(vm, info, B.FI_JIT, entry);
+        B.setFiInt(info, B.FI_JIT_STATE, B.JIT_STATE_DONE);
+    }
+    return entry;
+}
+function fail(info: u64): void { B.setFiInt(info, B.FI_JIT_STATE, B.JIT_STATE_FAILED); }
+function trace(vm: u64, info: u64, what: string): void {
+    if (stInt(vm, S_TRACE_JIT) === 0) { return; }
+    errText(vm, `jit: ${textOf(B.fi(info, B.FI_NAME))} ${what}\n`);
+}
+
+// ---- exits -------------------------------------------------------------------------------------------------------
+
+// An exit record (raw words): flags (1: an exception is pending; 2: the function's entry, its registers unwritten;
+// EXIT_RANGE, EXIT_YIELD, EXIT_HOISTED), the frame count K, the virtual object count V, the physical FuncInfo; then per frame,
+// outermost first, its FuncInfo, its first register's slot and its pc; then per virtual object its physical slot, its
+// kind and its first scratch word.
+function addExit(vm: u64, g: Graph, e: ExitInfo): void {
+    let chain: Vec<i64> = [];
+    let s = e.state;
+    while (s >= 0) { chain.push(s); s = g.states[s].parent; }
+    let words: Vec<u64> = [
+        (e.exc ? 1u : 0u) | (e.entry ? 2u : 0u) | e.mark,
+        u64(chain.length),
+        u64(e.virtuals.length / 3),
+        g.frames[0].info
+    ];
+    let i = chain.length - 1;
+    while (i >= 0) {
+        const st2 = g.states[chain[i]];
+        const fr = g.frames[st2.frame];
+        words.push(fr.info);
+        words.push(u64(fr.slot));
+        words.push(u64(st2.pc));
+        i -= 1;
+    }
+    for (const w of e.virtuals) { words.push(w); }
+    const rec = rawAlloc(words.length * 8);
+    for (let k: i64 = 0; k < words.length; k++) { _mem_store(rec, k * 8, words[k]); }
+    let n = stInt(vm, S_EXIT_COUNT);
+    if (n === stInt(vm, S_EXIT_CAP)) {
+        setStInt(vm, S_EXIT_CAP, n * 2);
+        setSt(vm, S_EXITS, rawGrow(st(vm, S_EXITS), n * 16));
+    }
+    _mem_store(st(vm, S_EXITS), n * 8, rec);
+    setStInt(vm, S_EXIT_COUNT, n + 1);
+}
+
+/** A guard failed (or an exception is pending) at exit ID of the compiled frame FP: its registers are in the frames.
+ * Makes the virtual objects, links the inlined frames, and runs the interpreter from the exit's instruction; its
+ * result is the compiled function's. */
+function jitExit(vm: u64, id: u64, fp: u64): u64 {
+    const rec = _mem_load(st(vm, S_EXITS), i64(id) * 8);
+    const flags = _mem_load(rec, 0);
+    const k = i64(_mem_load(rec, 8));
+    const nv = i64(_mem_load(rec, 16));
+    const info0 = _mem_load(rec, 24);
+    // The frames' registers must be in the collector's range before anything allocates.
+    let top = fp;
+    for (let i: i64 = 0; i < k; i++) {
+        const fi = _mem_load(rec, 32 + i * 24);
+        const end = fp + u64((i64(_mem_load(rec, 40 + i * 24)) + B.fiInt(fi, B.FI_REGS)) * 8);
+        if (end > top) { top = end; }
+    }
+    setSt(vm, S_VM_TOP, top);
+    const inner = 32 + (k - 1) * 24;
+    const pc = i64(_mem_load(rec, inner + 16));
+    const innerInfo = _mem_load(rec, inner);
+    if (stInt(vm, S_TRACE_JIT) !== 0) {
+        trace(
+            vm,
+            innerInfo,
+            `exit at ${pc}${(flags & 1u) !== 0u ? " (exception)" : ""} frames ${k} depth ${stInt(vm, S_DEPTH)}`
+        );
+    }
+    // A plain yield of the generator's own frame yields here, as the interpreter's OP_YIELD does.
+    if (
+        (flags & EXIT_YIELD) !== 0u && k === 1 && nv === 0 && B.cOf(_mem_load(B.fi(innerInfo, B.FI_CODE), pc * 8)) !== 1
+    ) {
+        setStInt(vm, S_YIELD_PC, pc);
+        return V_YIELD;
+    }
+    if ((flags & 2u) !== 0u) {
+        // The arguments are in place; the other registers start empty, as the interpreter's call leaves them.
+        if ((B.fiInt(info0, B.FI_FLAGS) & B.FI_SIMPLE) !== 0) {
+            for (let r = B.fiInt(info0, B.FI_PARAMS); r < B.fiInt(info0, B.FI_REGS); r++) { _mem_store(fp, r * 8, 0u); }
+        }
+    } else if ((flags & (1u | EXIT_YIELD | EXIT_LEAVE)) === 0u) {
+        // The globals' map changes as the program adds globals: a global's site keeps its cache, which the
+        // interpreter fills again for the next compile.
+        let mark = (flags & EXIT_RANGE) !== 0u ? u64(SITE_RANGE) : u64(SITE_GENERIC | SITE_WIDE | SITE_NO_HOIST);
+        if (B.opOf(_mem_load(B.fi(innerInfo, B.FI_CODE), pc * 8)) === B.OP_GETGLOBAL) { mark = u64(SITE_NO_HOIST); }
+        // A guard moved before a loop failed: the next compile keeps it in place, where its own site learns.
+        if ((flags & EXIT_HOISTED) !== 0u && (flags & EXIT_RANGE) === 0u) { mark = u64(SITE_NO_HOIST); }
+        if ((flags & EXIT_COLD) !== 0u) { mark = u64(SITE_COLD); }
+        blame(vm, info0, innerInfo, pc, mark);
+    }
+    for (let v: i64 = 0; v < nv; v++) {
+        const at = 32 + k * 24 + v * 24;
+        const slot = i64(_mem_load(rec, at));
+        const kind = i64(_mem_load(rec, at + 8));
+        const s = i64(_mem_load(rec, at + 16));
+        // A value in two slots is made once: an earlier entry with the same scratch words made it.
+        let made = 0u;
+        for (let u: i64 = 0; u < v; u++) {
+            if (_mem_load(rec, 32 + k * 24 + u * 24 + 16) === u64(s)) {
+                made = _mem_load(fp, i64(_mem_load(rec, 32 + k * 24 + u * 24)) * 8);
+            }
+        }
+        if (made === 0u) { made = makeVirtual(vm, kind, vm + u64(R_EXIT_SCRATCH + s * 8)); }
+        _mem_store(fp, slot * 8, made);
+    }
+    if ((flags & EXIT_SENT) !== 0u) {
+        // A yield from's iterator yielded: the frame yields that, waiting at the yield from (k is 1).
+        _mem_store(
+            fp + u64(i64(_mem_load(rec, inner + 8)) * 8),
+            B.aOf(_mem_load(B.fi(innerInfo, B.FI_CODE), pc * 8)) * 8,
+            st(vm, R_YIELD_SENT)
+        );
+        setSt(vm, R_YIELD_SENT, V_EMPTY);
+        setStInt(vm, S_YIELD_PC, pc);
+        return V_YIELD;
+    }
+    if (k === 1 && (flags & 2u) === 0u && fp === st(vm, S_OSR_FP)) {
+        // The interpreter that entered this loop runs on from PC (S_OSR_FP 0; 1: the exception pending there): no
+        // interpreter nests in the exit, so a loop that exits and enters again keeps the native stack flat.
+        setSt(vm, S_OSR_FP, flags & 1u);
+        setStInt(vm, S_YIELD_PC, pc);
+        setSt(vm, R_KW_NAMES, V_EMPTY);
+        return V_DUMMY;
+    }
+    // Each outer frame waits at its call in the link stack, as the interpreter's own calls do.
+    const base = stInt(vm, S_DEPTH);
+    for (let i: i64 = 0; i < k - 1; i++) {
+        const d = base + i;
+        if (d >= stInt(vm, S_LINKS_CAP)) { growLinks(vm, d); }
+        const link = st(vm, S_LINKS) + u64(d * 16);
+        _mem_store(link, 0, fp + u64(i64(_mem_load(rec, 40 + i * 24)) * 8));
+        _mem_store(link, 8, _mem_load(rec, 48 + i * 24));
+    }
+    setStInt(vm, S_DEPTH, base + k - 1);
+    const ifp = fp + u64(i64(_mem_load(rec, inner + 8)) * 8);
+    const f = _mem_load(ifp, -16);
+    const itop = ifp + u64(B.fiInt(innerInfo, B.FI_REGS) * 8);
+    if (itop > top) { setSt(vm, S_VM_TOP, itop); }
+    setSt(vm, R_KW_NAMES, V_EMPTY);
+    if (k === 1 || fp !== st(vm, S_OSR_FP)) { return loop(vm, f, innerInfo, ifp, itop, pc, base, (flags & 1u) !== 0u); }
+    // An exit in a frame inlined into an entered loop: the inlined frames run here, and the interpreter that entered
+    // the loop takes their result at its call (or the exception pending there). It does not run on here, else each
+    // such exit would keep a native frame until the loop ends.
+    let r = loop(vm, f, innerInfo, ifp, itop, pc, base + 1, (flags & 1u) !== 0u);
+    setStInt(vm, S_DEPTH, base);
+    const at = i64(_mem_load(rec, 48));
+    if (r !== V_EXCEPTION) {
+        const cw = _mem_load(B.fi(_mem_load(rec, 32), B.FI_CODE), at * 8);
+        const callee = fp + u64(i64(_mem_load(rec, 64)) * 8);
+        r = frameResult(vm, fp, cw, _mem_load(callee, -8), r, _mem_load(rec, 56));
+        if (r !== V_EXCEPTION) { _mem_store(fp, B.aOf(cw) * 8, r); }
+    }
+    setStInt(vm, S_YIELD_PC, r === V_EXCEPTION ? at : at + 1);
+    setSt(vm, S_OSR_FP, r === V_EXCEPTION ? 1u : 0u);
+    return V_DUMMY;
+}
+
+/** The object a virtual value of an exit stands for: an iterator (KIND its ITER_* kind) of the target, index and end in
+ * the scratch words at FIELDS, or an object (VIRTUAL_OBJECT plus its slot count) of the map and slots there. */
+function makeVirtual(vm: u64, kind: i64, fields: u64): u64 {
+    if (kind < VIRTUAL_OBJECT) {
+        return newIter(vm, _mem_load(fields, 0), intOf(_mem_load(fields, 8)), intOf(_mem_load(fields, 16)), kind);
+    }
+    const m = _mem_load(fields, 0);
+    const o = newObjectOf(vm, m, K_OBJECT);
+    const start = ldInt(m, M_START);
+    for (let i: i64 = 0; i < kind - VIRTUAL_OBJECT; i++) { _mem_store(o, start + i * 8, _mem_load(fields, 8 + i * 8)); }
+    return o;
+}
+
+/** Counts a guard's failure against the code of INFO0 and marks the site in INFO at PC with MARK, so the next build
+ * takes the generic path there (or guards no ranges there). In --exit-stress mode a countdown exit only starts the next countdown. */
+function blame(vm: u64, info0: u64, info: u64, pc: i64, mark: u64): void {
+    if (stInt(vm, S_JIT) === JIT_EXIT_STRESS && stInt(vm, S_STRESS) <= 0) {
+        let s = st(vm, S_RANDOM);
+        s = s ^ (s << 13u);
+        s = s ^ (s >> 7u);
+        s = s ^ (s << 17u);
+        if (s === 0u) { s = 88172645463325252u; }
+        setSt(vm, S_RANDOM, s);
+        setStInt(vm, S_STRESS, 1 + i64(s % 61u));
+        return;
+    }
+    let flags = B.fi(info, B.FI_DEOPTS);
+    if (flags === 0u) {
+        flags = rawAlloc(8 + B.fiInt(info, B.FI_COUNT) + 8);
+        B.setFi(vm, info, B.FI_DEOPTS, flags);
+    }
+    const old = _mem_load8(flags, 8 + pc);
+    _mem_store8(flags, 8 + pc, old | mark);
+    let own = B.fi(info0, B.FI_DEOPTS);
+    if (own === 0u) {
+        own = rawAlloc(8 + B.fiInt(info0, B.FI_COUNT) + 8);
+        B.setFi(vm, info0, B.FI_DEOPTS, own);
+    }
+    // An exit that marks its site anew drops the code at once: the next compile takes the generic path there. The
+    // other exits count; past MAX_EXITS of them the code drops, and after MAX_DROPS such drops the function stays in
+    // the interpreter. Word 0 holds the exits in its low half and the drops in its high half.
+    const learned = (mark & ~old) !== 0u;
+    let n = i64(_mem_load(own, 0) & 0xffffffffu);
+    let drops = i64(_mem_load(own, 0) >> 32u);
+    if (!learned) { n += 1; }
+    if ((learned || n % MAX_EXITS === 0) && (B.fi(info0, B.FI_JIT) !== 0u || B.fiInt(info0, B.FI_NOSR) > 0)) {
+        B.setFi(vm, info0, B.FI_JIT, 0u);
+        B.setFiInt(info0, B.FI_NOSR, 0);
+        // Collect fresh feedback before recompiling, over twice as many calls and back edges after each drop past
+        // FREE_DROPS: a large function that each caller takes another way (picomatch's parse in its tests) learned one
+        // site per whole compile, and its loop count left as it was compiled its loop again at once.
+        drops += 1;
+        const wait = drops <= FREE_DROPS ? 0 : (1 << (drops - FREE_DROPS < 8 ? drops - FREE_DROPS : 8)) - 1;
+        B.setFiInt(info0, B.FI_CALLS, -HOT_CALLS * wait);
+        if (wait > 0) { B.setFiInt(info0, B.FI_LOOPS, -HOT_LOOPS * wait); }
+        B.setFiInt(
+            info0, B.FI_JIT_STATE, !learned && n / MAX_EXITS >= MAX_DROPS ? B.JIT_STATE_FAILED : B.JIT_STATE_NONE
+        );
+    }
+    _mem_store(own, 0, u64(n) | (u64(drops) << 32u));
+}
+
+// ---- helpers -----------------------------------------------------------------------------------------------------
+
+function jitBinary(vm: u64, w: u64, x: u64, y: u64): u64 {
+    const o = B.opOf(w);
+    if ((o === B.OP_EQ || o === B.OP_NE) && x === y && (x < DOUBLE_OFFSET || x >= INT_TAG)) {
+        return (o === B.OP_EQ) ? V_TRUE : V_FALSE;
+    }
+    if (_mem_load(vm, S_STATS) !== 0u) {
+        statKey(vm, SK_BINARY, atom(vm, `${B.opOf(w)} ${typeName(vm, x)} ${typeName(vm, y)}`));
+    }
+    return binarySlow(vm, w, x, y);
+}
+function jitBinaryRest(vm: u64, w: u64, x: u64, y: u64): u64 { return pyArithRest(vm, B.opOf(w), x, y); }
+function jitNewInstance(vm: u64, t: u64): u64 { return newInstanceOf(vm, t); }
+function jitIsInstance(vm: u64, v: u64, t: u64): u64 { return instanceOf(vm, v, t, false); }
+function jitInitResult(vm: u64, r: u64): u64 {
+    return raise(vm, ERR_TYPE, `__init__() should return None, not '${typeName(vm, r)}'`);
+}
+function jitUnary(vm: u64, w: u64, x: u64): u64 { return unarySlow(vm, w, x); }
+function jitTruthy(vm: u64, x: u64): u64 {
+    const t = truthy(vm, x);
+    if (t < 0) { return V_EXCEPTION; }
+    return t === 1 ? V_TRUE : V_FALSE;
+}
+// A site compiled before its cache held a read or write it can embed (a store into out-of-line room, a second map) still
+// hits the cache here first.
+function jitGetProp(vm: u64, x: u64, k: u64, ic: u64): u64 {
+    if (_mem_load(vm, S_STATS) !== 0u) { helperStat(vm, x, ic); statKey(vm, SK_JIT_READ, k); }
+    const hit = icGet(vm, x, ic);
+    return hit !== V_EMPTY ? hit : getPropSlow(vm, x, k, ic);
+}
+/** Counts what the cache of a read left to jitGetProp held (--vm-stats). */
+function helperStat(vm: u64, x: u64, ic: u64): void {
+    if (_mem_load(ic, IC_POLY) !== 0u) { stat(vm, ST_MISC + ST_HELPER_POLY); }
+    if (!isPointer(x) || _mem_load(x, 8) !== _mem_load(ic, 0)) { stat(vm, ST_MISC + ST_HELPER_MISS); return; }
+    const loc = _mem_load(ic, 8);
+    if (loc === u64(B.IC_ABSENT)) { stat(vm, ST_MISC + ST_HELPER_ABSENT); return; }
+    const off = i64(loc >> 3u);
+    const kind = i64(loc & 7u);
+    let v = V_EMPTY;
+    if (kind === B.IC_INLINE) { v = _mem_load(x, off); }
+    else if (kind === B.IC_PROPS) { v = _mem_load(_mem_load(x, 16), off); }
+    else if (kind === B.IC_PROTO_INLINE) { v = _mem_load(_mem_load(ic, 16), off); }
+    else if (kind === B.IC_PROTO_PROPS) { v = _mem_load(_mem_load(_mem_load(ic, 16), 16), off); }
+    if (isPointer(v) && kindOf(v) === K_PROPERTY) { stat(vm, ST_MISC + ST_HELPER_GETTER); return; }
+    const flags = ldInt(_mem_load(ic, 0), M_FLAGS);
+    stat(vm, ST_MISC + ((flags & MF_ACCESSOR) !== 0 ? ST_HELPER_ACCESSOR_MAP : ST_HELPER_DATA));
+}
+function jitSetProp(vm: u64, x: u64, k: u64, v: u64, ic: u64): u64 {
+    if (icSet(vm, x, ic, v)) { return V_TRUE; }
+    const r = setPropSlow(vm, x, k, v, ic);
+    return r === V_FALSE ? V_TRUE : r;
+}
+function jitSetPropStrict(vm: u64, x: u64, k: u64, v: u64, ic: u64): u64 {
+    return icSet(vm, x, ic, v) ? V_TRUE : setThrowing(vm, setPropSlow(vm, x, k, v, ic), x, k);
+}
+function jitGetGlobal(vm: u64, k: u64, ic: u64, g: u64): u64 { return getGlobalSlow(vm, g, k, ic); }
+function jitSetGlobal(vm: u64, k: u64, v: u64, ic: u64, g: u64): u64 {
+    const r = setGlobalSlow(vm, g, k, v, ic);
+    return r === V_FALSE ? V_TRUE : r;
+}
+function jitSetGlobalStrict(vm: u64, k: u64, v: u64, ic: u64, g: u64): u64 {
+    return setThrowing(vm, setGlobalSlow(vm, g, k, v, ic, true), g, k);
+}
+function jitGetElem(vm: u64, x: u64, k: u64): u64 {
+    stat(vm, ST_MISC + ST_GET_ELEM);
+    statKey(vm, SK_GET_ELEM, k);
+    return getElem(vm, x, k);
+}
+function jitSetElem(vm: u64, x: u64, k: u64, v: u64): u64 {
+    stat(vm, ST_MISC + ST_SET_ELEM);
+    statKey(vm, SK_SET_ELEM, k);
+    const r = setElem(vm, x, k, v);
+    return r === V_FALSE ? V_TRUE : r;
+}
+/** o[k] (V EMPTY) or o[k] = v of an array.array (mir.vok arrayItem): its buffer's item, else the generic access. */
+function jitArrayItem(vm: u64, o: u64, k: u64, v: u64): u64 {
+    const r = arrayItemOf(vm, o, k, v);
+    if (r !== V_EMPTY) { return v === V_EMPTY ? r : V_TRUE; }
+    if (v === V_EMPTY) { return getElem(vm, o, k); }
+    return jitSetElem(vm, o, k, v);
+}
+function jitSetElemStrict(vm: u64, x: u64, k: u64, v: u64): u64 {
+    stat(vm, ST_MISC + ST_SET_ELEM);
+    statKey(vm, SK_SET_ELEM, k);
+    return setThrowing(vm, setElem(vm, x, k, v), x, k);
+}
+function jitCall(vm: u64, fp: u64, word: u64): u64 {
+    // The count, and above it the call's instruction + 1 (gen.vok emitCall), kept as the running frame's in the link stack.
+    stat(vm, ST_MISC + ST_JIT_CALL);
+    if (_mem_load(vm, S_STATS) !== 0u) {
+        const f = _mem_load(fp, -16);
+        const k = isPointer(f) ? kindOf(f) : -1;
+        if (k === K_FUNCTION) { statKey(vm, SK_CALLEE, B.fi(ld(f, F_INFO), B.FI_NAME)); }
+        if (k === K_NATIVE) { statKey(vm, SK_CALLEE, f); }
+        stat(
+            vm,
+            ST_MISC + (
+                k === K_FUNCTION ? ST_JIT_CALLEE_FUNCTION : k === K_NATIVE ? ST_JIT_CALLEE_NATIVE : k === K_BOUND ? ST_JIT_CALLEE_BOUND : ST_JIT_CALLEE_OTHER
+            )
+        );
+    }
+    let argc = word & 0x1FFFFFFFu;
+    const site = word >> 32u;
+    const d = stInt(vm, S_DEPTH);
+    if (site !== 0u && d < stInt(vm, S_LINKS_CAP)) { _mem_store(st(vm, S_LINKS), d * 16 + 8, site - 1u); }
+    setSt(vm, S_VM_TOP, fp + argc * 8u);
+    if ((word & 0x20000000u) !== 0u) {
+        // A spread call (bit 29, with the marks above): its array of arguments, then Python's dict of named ones,
+        // become the arguments in place, as the interpreter's OP_CALLEX makes them.
+        const n = spreadArguments(vm, fp, _mem_load(fp, 0), argc === 2u ? _mem_load(fp, 8) : V_EMPTY);
+        if (n < 0) { return V_EXCEPTION; }
+        argc = u64(n);
+        setSt(vm, S_VM_TOP, fp + argc * 8u);
+    }
+    if ((word & 0xC0000000u) === 0xC0000000u) {
+        // super(...) (mark 4): the callee word is the derived constructor and the this word its new.target.
+        return superConstruct(vm, _mem_load(fp, -16), fp, i64(argc), _mem_load(fp, -8));
+    }
+    if ((word & 0x80000000u) !== 0u) {
+        const f = _mem_load(fp, -16);
+        return construct(vm, f, fp, i64(argc), f);
+    }
+    if ((word & 0x40000000u) !== 0u) {
+        setStInt(vm, S_CONSTRUCT, 0);
+        return callNative(vm, fp, i64(argc));
+    }
+    return callValue(vm, fp, i64(argc));
+}
+/** Native F of the count (and the call's instruction + 1 above it) in WORD on SELF, A0, A1 and A2: its plain case with
+ * no frame, else the native call. */
+function jitNative(vm: u64, f: u64, word: u64, self: u64, a0: u64, a1: u64, a2: u64): u64 {
+    const argc = i64(word & 0xFFFFFFFFu);
+    const r = nativeFast(vm, ldInt(f, N_ID), argc, self, a0, a1, a2);
+    if (r !== V_EMPTY) { return r; }
+    const site = word >> 32u;
+    const d = stInt(vm, S_DEPTH);
+    if (site !== 0u && d < stInt(vm, S_LINKS_CAP)) { _mem_store(st(vm, S_LINKS), d * 16 + 8, site - 1u); }
+    return call3(vm, f, self, a0, a1, a2, argc);
+}
+/** The interpreter runs instruction PC of the physical frame FP (its live registers are in the frame). */
+function jitSlowOp(vm: u64, fp: u64, pc: u64): u64 {
+    const f = _mem_load(fp, -16);
+    const info = ld(f, F_INFO);
+    const top = fp + u64(B.fiInt(info, B.FI_REGS) * 8);
+    setSt(vm, S_VM_TOP, top);
+    const w = _mem_load(B.fi(info, B.FI_CODE), i64(pc) * 8);
+    const o = B.opOf(w);
+    stat(vm, ST_SLOW + o);
+    if (o === B.OP_CALL || o === B.OP_CALLM) {
+        // A call the loop runs: the method form when CALLM's function register holds one.
+        const a = B.aOf(w);
+        let base = a + 2;
+        let argc = B.bOf(w);
+        if (o === B.OP_CALLM) { if (_mem_load(fp, a * 8) === V_EMPTY) { base = a + 3; } else { argc = argc + 1; } }
+        const nfp = fp + u64(base * 8);
+        const r = callValue(vm, nfp, argc);
+        setSt(vm, S_VM_TOP, top);
+        if (r === V_EXCEPTION) { return r; }
+        _mem_store(fp, a * 8, r);
+        return V_TRUE;
+    }
+    if (o === B.OP_LOADTHIS) {
+        _mem_store(fp, B.aOf(w) * 8, thisValue(vm, info, fp));
+        return V_TRUE;
+    }
+    if (o === B.OP_LOADMETHOD) {
+        // Python's method load (the loop runs it, not slowOp).
+        const x = _mem_load(fp, B.bOf(w) * 8);
+        const k = _mem_load(B.fi(info, B.FI_CONSTS), B.cOf(w) * 8);
+        const r = loadMethodSlow(
+            vm, fp, fp + u64(B.aOf(w) * 8), x, k, B.feedback(info) + pc * u64(FB_BYTES)
+        );
+        setSt(vm, S_VM_TOP, top);
+        return r;
+    }
+    if (o === B.OP_LOADSUPER) {
+        const k = _mem_load(B.fi(info, B.FI_CONSTS), B.cOf(w) * 8);
+        const r = loadSuperSlow(
+            vm, fp, fp + u64(B.aOf(w) * 8), k, B.feedback(info) + pc * u64(FB_BYTES)
+        );
+        setSt(vm, S_VM_TOP, top);
+        return r;
+    }
+    const r = slowOp(vm, f, info, fp, top, ld(f, F_ENV), i64(pc), w);
+    setSt(vm, S_VM_TOP, top);
+    return r;
+}
+function jitOverflow(vm: u64): u64 {
+    setSt(vm, R_KW_NAMES, V_EMPTY);
+    if (python(vm)) { return raise(vm, ERR_RECURSION, "maximum recursion depth exceeded"); }
+    return raise(vm, ERR_RANGE, "Maximum call stack size exceeded");
+}
+function jitGetIter(vm: u64, x: u64): u64 { return getIter(vm, x); }
+function jitIterNext(vm: u64, it: u64): u64 { return iterNext(vm, it); }
+/** A + B of strings, or of a string and an int (mir.vok stringAdd). */
+function jitStringAdd(vm: u64, a: u64, b: u64): u64 {
+    if (isInt(b)) { const joined = concatInt(vm, a, intOf(b), true); if (joined !== 0u) { return joined; } }
+    else if (isInt(a)) { const joined = concatInt(vm, b, intOf(a), false); if (joined !== 0u) { return joined; } }
+    return concatStrings(vm, isInt(a) ? toStringValue(vm, a) : a, isInt(b) ? toStringValue(vm, b) : b);
+}
+function jitNewIter(vm: u64, t: u64, i: u64, e: u64, k: u64): u64 { return newIter(vm, t, intOf(i), intOf(e), i64(k)); }
+function jitPow(vm: u64, a: u64, b: u64): u64 { return f64Bits(M.pow(f64FromBits(a), f64FromBits(b))); }
+function jitFmod(vm: u64, a: u64, b: u64, py: u64): u64 {
+    const x = f64FromBits(a);
+    const y = f64FromBits(b);
+    let r = M.fmod(x, y);
+    if (py !== 0u) {
+        if (r !== 0 && (r < 0) !== (y < 0)) { r = r + y; }
+        if (r === 0) { r = y < 0 ? -0 : 0; }
+    }
+    return f64Bits(r);
+}
+function jitNewCell(vm: u64, v: u64): u64 { return newCell(vm, v); }
+function jitNewObject(vm: u64, m: u64): u64 {
+    return newObjectOf(vm, m, ldInt(m, M_KIND) === K_FUNCTION ? K_FUNCTION : K_OBJECT);
+}
+function jitNewArray(vm: u64, n: u64): u64 { return newArray(vm, intOf(n)); }
+function jitAppend(vm: u64, a: u64, v: u64): u64 { arrayPush(vm, a, v); return V_TRUE; }
+/** Python's int(V). */
+function jitInt(vm: u64, v: u64): u64 { return intOfValue(vm, v, V_EMPTY); }
+/** list.pop(I) of list L, I an int or EMPTY (the last): the item, or the IndexError the native raises. */
+function jitListPop(vm: u64, l: u64, i: u64): u64 {
+    const n = arrayLength(l);
+    if (n === 0) { return raise(vm, ERR_INDEX, "pop from empty list"); }
+    let k = i === V_EMPTY ? n - 1 : intOf(i);
+    if (k < 0) { k += n; }
+    if (k < 0 || k >= n) { return raise(vm, ERR_INDEX, "pop index out of range"); }
+    return arrayRemove(vm, l, k);
+}
+function jitNewTuple(vm: u64, n: u64): u64 { return newTuple(vm, intOf(n)); }
+function jitClosure(vm: u64, child: u64, cells: u64, f: u64): u64 { return closure(vm, f, child, cells); }
+function jitNewValues(vm: u64, n: u64): u64 { return newValues(vm, i64(n)); }
+function jitThrow(vm: u64, x: u64, message: u64): u64 {
+    if (message !== V_EMPTY) { return raise(vm, ERR_TYPE, textOf(message)); }
+    return throwValue(vm, x);
+}
+function jitConcat(vm: u64, parts: u64): u64 { return concat(vm, parts + u64(T_ITEMS), tupleLength(parts)); }
+function jitNewSet(vm: u64): u64 { return newSet(vm, 0); }
+function jitNewSet16(vm: u64): u64 {
+    return python(vm) ? newPySetCap(vm, st(vm, R_SET_MAP), 16) : newSet(vm, 16);
+}
+function jitSetAdd(vm: u64, s: u64, v: u64): u64 { return setAdd(vm, s, v); }
+function jitNewDict(vm: u64, n: u64): u64 { return newDict(vm, intOf(n)); }
+function jitRange(vm: u64, n: u64, a: u64, b: u64, c: u64): u64 { return rangeOf(vm, intOf(n), a, b, c); }
+function jitListTuple(vm: u64, l: u64): u64 { return tupleOf(vm, ld(l, O_ELEMENTS) + 8u, arrayLength(l)); }
+function jitDictSet(vm: u64, d: u64, k: u64, v: u64): u64 { return dictSet(vm, d, k, v); }
+function jitArrayAdd(vm: u64, a: u64, b: u64): u64 {
+    return arrayConcat(vm, a, b, false);
+}
+function jitArrayIAdd(vm: u64, a: u64, b: u64): u64 {
+    return arrayConcat(vm, a, b, true);
+}
+function jitArrayMul(vm: u64, a: u64, b: u64): u64 {
+    let arr = a;
+    let cnt = b;
+    if (!isPointer(arr) || kindOf(arr) !== K_ARRAY) {
+        arr = b;
+        cnt = a;
+    }
+    const len0 = arrayLength(arr);
+    const n = isInt(cnt) ? intOf(cnt) : 0;
+    if (len0 === 0 || n <= 0) { return newArray(vm, 0); }
+    if (n > 0x10000000 / len0) { return raise(vm, ERR_OVERFLOW, "cannot fit list repetition into memory"); }
+    const total = len0 * n;
+    if (total >= 0x10000000) { return raise(vm, ERR_OVERFLOW, "cannot fit list repetition into memory"); }
+    const r = newArray(vm, total);
+    const src = ld(arr, O_ELEMENTS) + 8u;
+    const dst = ld(r, O_ELEMENTS) + 8u;
+    const bytes = len0 * 8;
+    for (let k: i64 = 0; k < n; k++) {
+        copy(dst + u64(k * bytes), src, bytes);
+    }
+    stoInt(r, A_LENGTH, total);
+    return r;
+}

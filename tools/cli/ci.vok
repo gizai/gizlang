@@ -1,0 +1,856 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok ci: the repository's own CI, on our machine (not
+// GitHub). A commit is checked in a fresh clone of origin, so nothing in the
+// shared checkout (another session's edits, a warm build folder) can make it
+// pass: its seed bootstraps the compiler to a fixed point (with its pinned SDK and the current one), bench's npm
+// packages are installed, and every golden case, test file and suite runs.
+// Generated files are checked by those steps (pins).
+//
+//   vok ci run [COMMIT]   check COMMIT (default: origin's main)
+//   vok ci next           check origin's main; retry an error at most twice:
+//                             the tests its changes affect (the rest are cached),
+//                             or all of them when the last full run is an hour old.
+//                             Nothing schedules it: the periodic run of main is the
+//                             patch queue's health run, which writes the same rows
+//                             (publishResult)
+//   vok ci status [N]     the last N results (default 10)
+//   vok ci suites [PATH...] the scenario suites that PATH... affect by their
+//                             imports, and as cases/AREA the case areas they affect
+//                             (affectedSuites); every suite and area without PATH
+//   vok ci alert COMMIT   wake the session that alert.env names with COMMIT's recorded result
+//   vok ci gate [BASE HEAD] what a push of HEAD over BASE (default origin/main and
+//                             HEAD) may not bring (tools/hooks/pre-push; see gate)
+//   vok ci rules [--shard I/N] the programs of this tree and VOK_STACK that do not check (the health run
+//                             runs all of them after each push)
+//
+// Results live in $VOK_CI (default ~/.cache/gizlang-ci): results/COMMIT.log
+// with launcher output (failed suites include step output), and one line per
+// run in results/index.tsv:
+// time, commit, pass|fail|error, seconds, summary, attempt identity.
+//
+// A failure wakes the session named in TO= through the command named by WAKE=,
+// when $VOK_CI/alert.env has both. Nothing is mailed.
+import * as Path from "vok/path";
+import {System, Stream, WRITE, CREATE} from "vok/system";
+import {clip, parseI64, hexEncode, lines, lowerHex} from "vok/text";
+import * as Task from "vok/task";
+import * as Time from "vok/time";
+import {
+    call,
+    callBounded,
+    capture,
+    oomPolicy,
+    compilerKey,
+    complain,
+    entries,
+    Env,
+    makeFolders,
+    remove,
+    stop,
+    usage,
+    writePath
+} from "./files.vok";
+import {compile} from "./compile.vok";
+import {setting, stackRoot} from "./settings.vok";
+import {compilerInputWith} from "./nodelib.vok";
+import {programsUnder} from "./python.vok";
+import {Pin, parseLock} from "vok/assetlock";
+import {unitOrder, unitPackages} from "./repository.vok";
+import {prebuilt} from "./functions.vok";
+import {relativeImportsWith, unitLibraries} from "./unitlibs.vok";
+import {storeSend} from "./buildstore.vok";
+import {leafParity} from "./npm.vok";
+import {sdkFiles} from "./toolchain.vok";
+import {allShards, caseAreas, parseShard, suiteNames, testsHome} from "./test.vok";
+
+/** The variables bin/vok sets for the CLI: a clone's own bin/vok
+ * must find its own root, build folder and compiler instead. */
+const INHERITED = "VOK_CHECKED VOK_ROOT VOK_STACK VOK_BUILD VOK_COMPILER VOK_COMPILER_ID VOK_RUNTIME_ID VOK_RUNTIME_ABI VOK_CLI";
+const EXECUTION_SLICE = "gizlang-ci.slice";
+/** The npm arguments that install the bench tools before a full run: here and on each build host of the fleet. */
+export function benchInstall(): Vec<string> {
+    return ["ci", "--include=dev", "--no-audit", "--no-fund", "--prefix", "bench"];
+}
+const MEMORY_BYTES: i64 = 8589934592;
+// Suites run in parallel and browsers fork many processes: a lower cap makes fork fail, and the build then exits with no output.
+const TASKS_MAX: i64 = 16384;
+const RESERVE_BYTES: i64 = 4294967296;
+const MAX_ATTEMPTS: i64 = 3;
+/** Caps the whole nested run, slot waits included. */
+const EXECUTION_TIMEOUT_SECONDS = "14400";
+const EXECUTION_SUITE = "ci-execution";
+/** A full run (no cached test results) at most this often; between them a
+ * commit runs only the tests that its changes affect. */
+const FULL_EVERY_MS: i64 = 3600000;
+
+/** CI owns one kernel-enforced budget, including delegated suite scopes.
+ * A nonblocking inode lock also covers direct `ci run` invocations. */
+function admission(): Stream throws string {
+    const runtime = sys.environment("XDG_RUNTIME_DIR") ?? "";
+    if (!runtime.startsWith("/")) { throw "XDG_RUNTIME_DIR must identify the systemd user manager"; }
+    using dir = sys.directory(runtime);
+    const lock = dir.open("gizlang-ci-admission.lock", WRITE | CREATE)
+        ;
+    try { takeBudget(lock); } catch (error) { lock.dispose(); throw error; }
+    return lock;
+}
+/** Locks the budget and sets its limits. A refusal throws; the caller releases LOCK. */
+function takeBudget(lock: Stream): void throws string {
+    if (!lock.lock().valueOr(false)) { throw "another run owns the execution budget"; }
+    // Remote slots already have a bounded scope and the fleet headroom policy.
+    // Do not compare their own 8 GiB scope with an additional 12 GiB budget.
+    if ((setting("VOK_SLOT") ?? "local").startsWith("local")) {
+        const available = sys.availableMemory().mapErr(e => `physical memory headroom is unavailable: ${e.message()}`);
+        const reason = headroomReason(available);
+        if (reason !== "") { throw reason; }
+    }
+    if (call("systemctl", ["--user", "is-system-running"]).out.trim() === "") {
+        throw "a systemd user manager is required for the execution budget";
+    }
+    const started = call("systemctl", ["--user", "start", EXECUTION_SLICE]);
+    const limited = call("systemctl", ["--user", "set-property", "--runtime", EXECUTION_SLICE,
+        `MemoryMax=${MEMORY_BYTES}`,
+        "MemoryHigh=6442450944",
+        "MemorySwapMax=0",
+        `TasksMax=${TASKS_MAX}`,
+        "CPUQuota=200%"]);
+    if (started.code !== 0 || limited.code !== 0) {
+        call("systemctl", ["--user", "stop", EXECUTION_SLICE]);
+        throw `execution budget could not be enforced: ${started.err}${limited.err}`;
+    }
+}
+
+export function headroomReason(available: i64): string {
+    if (available >= MEMORY_BYTES + RESERVE_BYTES) { return ""; }
+    return `insufficient shared memory headroom: available=${available} budget=${MEMORY_BYTES} reserve=${RESERVE_BYTES} required=${MEMORY_BYTES+RESERVE_BYTES}`;
+}
+
+function home(): string {
+    return setting("VOK_CI") ?? `${sys.homeDirectory().valueOr("")}/.cache/gizlang-ci`;
+}
+/** origin's main as a commit, read from origin itself. */
+function originMain(env: Env): string {
+    const url = call("git", ["-C", env.root, "remote", "get-url", "origin"]).out.trim();
+    const listed = call("git", ["ls-remote", url, "refs/heads/main"]);
+    if (listed.code !== 0 || listed.out.byteLength < 40) {
+        complain(`ci: cannot read origin's main: ${listed.err.trim()}`);
+        stop(1);
+    }
+    return listed.out.byteSlice(0, 40);
+}
+type Outcome = {verdict: string; reason: string;};
+function exited(name: string, code: i64, testFailure: bool): Outcome {
+    if (code === 0) { return { verdict: "pass", reason: "" }; }
+    // 75: bin/vok's infra fault after its one retry on another slot: no verdict on the code, so an error, never a red.
+    if (code === 75) {
+        return { verdict: "error", reason: `step ${name}: infra fault (exit 75): no verdict on the code` };
+    }
+    let verdict = "error"; if (code === 1 && testFailure) { verdict = "fail"; }
+    let reason = `step ${name}: exit ${code}`;
+    if (code > 128 && code < 193) { reason += ` (signal ${code-128})`; }
+    return { verdict, reason };
+}
+/** One step on the selected host, inside the CI slice. */
+function step(log: mut string, work: string, store: string, program: string, args: Vec<string>): Outcome {
+    let command: Vec<string> = [];
+    for (const name of INHERITED.split(" ")) { command.push("-u"); command.push(name); }
+    command.push(`VOK_BUILD=${work}/build`); command.push(`VOK_CACHE=${store}`);
+    command.push("VOK_THREADS=1"); command.push(`VOK_EXECUTION_SLICE=${EXECUTION_SLICE}`);
+    command.push(program);
+    for (const arg of args) { command.push(arg); }
+    const none: Vec<string> = [];
+    let scoped = ["--user", "--scope", "--quiet", "--collect", `--slice=${EXECUTION_SLICE}`,
+        `--unit=gizlang-ci-step-${hexEncode(sys.randomBytes(6))}`,
+        "-p",
+        "Delegate=yes"].concat(oomPolicy());
+    scoped.push("env");
+    for (const word of command) { scoped.push(word); }
+    const done = capture("systemd-run", scoped, work, none, undefined);
+    log += "$ " + program + " " + args.join(" ") + "\n" + done.out + done.err + "(exit " + `${done.code}` + ")\n";
+    return exited(`${program} ${args.join(" ")}`, done.code, program === "bin/vok");
+}
+
+/** Whether TEXT is a full commit id: 40 lowercase hex digits. */
+function fullCommit(text: string): bool {
+    return text.byteLength === 40 && lowerHex(text);
+}
+/** The temporary suite runs on the host that bin/vok selects. */
+export function execute(): i64 {
+    const work = sys.currentDirectory(); const store = `${home()}/store`;
+    const full = sys.readText(`${work}/ci-full`).valueOr("") === "true";
+    const nonce = sys.readText(`${work}/ci-nonce`).valueOr("").trim();
+    const marker = nonce !== "" ? `ci-result-${nonce}` : "ci-result";
+    remove(`${work}/tests/${EXECUTION_SUITE}`); remove(`${work}/ci-full`); remove(`${work}/ci-nonce`);
+    let log = "";
+    let admitted: Option<Stream> = undefined;
+    try { admitted = admission(); } catch (reason) {
+        console.log(`${marker}\terror\tstep admission: ${reason}`);
+        return 3;
+    }
+    using lock = admitted!;
+    if (full) { remove(`${store}/tests`); }
+    let result = step(log, work, store, "bin/vok", ["bootstrap"]);
+    // The compiler is built from its pinned SDK (compiler/sdk.pin); this proves the fixed point against the current one.
+    if (result.verdict === "pass") {
+        result = step(log, work, store, "bin/vok", ["bootstrap", "--current-sdk"]);
+    }
+    if (result.verdict === "pass") {
+        result = step(
+            log, work, store, "npm", benchInstall()
+        );
+    }
+    if (result.verdict === "pass") { result = step(log, work, store, "bin/vok", ["test"]); }
+    // A compiler or library change can refuse a program that checked before. The push gate no longer checks every
+    // program, so this step does, and a break on main is reported here.
+    if (result.verdict === "pass") { result = step(log, work, store, "bin/vok", ["ci", "rules"]); }
+    const closed = call("systemctl", ["--user", "stop", EXECUTION_SLICE]);
+    if (closed.code !== 0) {
+        result = { verdict: "error", reason: `${result.reason}; step cleanup: exit ${closed.code} ${closed.err}` };
+    }
+    // Every verdict keeps the steps' output (each suite's PASS or FAIL line), a pass too.
+    console.log(log);
+    if (result.verdict === "pass") { return 0; }
+    console.log(`${marker}\t${result.verdict}\t${result.reason}`); return 1;
+}
+
+/** One row of results/index.tsv: time, commit, pass|fail|error, seconds, summary (one line), attempt identity. */
+export function ciRow(
+    stamp: string, commit: string, verdict: string, seconds: i64, reason: string, id: string
+): string {
+    return `${stamp}\t${commit}\t${verdict}\t${seconds}\t${reason.replaceAll("\n"," ").replaceAll("\t"," ")}\t${id}\n`;
+}
+/** VERDICT of COMMIT from another producer, as a row of results/index.tsv and results/COMMIT.log (LOG). The health run of
+ * the patch queue is the periodic producer; `ci next` then counts the row as the commit's result. */
+export function publishResult(
+    commit: string, verdict: string, seconds: i64, reason: string, id: string, log: string
+): void {
+    makeFolders(`${home()}/results`);
+    using dir = sys.directory(`${home()}/results`);
+    using lock = dir.open("index.lock", WRITE | CREATE);
+    lock.lockWait();
+    const index = sys.readText(`${home()}/results/index.tsv`).valueOr("");
+    dir.replaceFile(
+        "index.tsv", utf8(index + ciRow(Time.iso(sys.time()), commit, verdict, seconds, reason, id))
+    );
+    dir.replaceFile(`${commit}.log`, utf8(`${log}${reason}\n`));
+}
+type CiRun = {commit: string; stamp: string; id: string; started: i64; automatic: bool; row: string; log: string;};
+/** Publish before each step. A killed coordinator leaves this error row. */
+function record(run: mut CiRun, result: Outcome): void {
+    using dir = sys.directory(`${home()}/results`);
+    using lock = dir.open("index.lock", WRITE | CREATE);
+    lock.lockWait();
+    const index = sys.readText(`${home()}/results/index.tsv`).valueOr("");
+    if (run.row === "" && run.automatic && !retryable(index, run.commit)) { return; }
+    const row = ciRow(run.stamp, run.commit, result.verdict, (Task.now() - run.started) / 1000, result.reason, run.id);
+    let updated = index + row; if (run.row !== "") { updated = index.replaceAll(run.row, "") + row; }
+    dir.replaceFile("index.tsv", utf8(updated));
+    dir.replaceFile(`${run.commit}.log`, utf8(`${run.log}${result.reason}\n`));
+    run.row = row;
+}
+function pending(run: mut CiRun, name: string): void {
+    record(
+        run,
+        {
+            verdict: "error",
+            reason: `step ${name}: interrupted; signal or exit code unavailable until the step returns`
+        }
+    );
+}
+/** COMMIT checked in a fresh clone; the coordinator stays outside its budget. */
+function check(env: Env, commit: string, full: bool, automatic: bool): i64 {
+    const root = home();
+    makeFolders(`${root}/results`);
+    let run: CiRun = {
+        commit,
+        stamp: Time.iso(sys.time()),
+        id: hexEncode(sys.randomBytes(6)),
+        started: Task.now(),
+        automatic,
+        row: "",
+        log: `commit ${commit}\n`
+    };
+    pending(run, "admission");
+    if (run.row === "") { return 0; }
+    let runnerLock: Option<Stream> = undefined;
+    {
+        using dir = sys.directory(root);
+        runnerLock = dir.open("runner.lock", WRITE | CREATE);
+    }
+    using lock = runnerLock!;
+    if (!lock.lock()) {
+        record(run, { verdict: "error", reason: "step admission: another run owns the execution budget" });
+        console.log(run.row.trim());
+        return 3;
+    }
+    // CI runs where builds and tests run: bin/vok places it on the remote build slot with the most free slots and
+    // memory, and waits while all are full. Only without remote slots does it run here, within the local headroom.
+    // bin/vok reads the slots file: with VOK_SLOTS_REMOTE=1 a fleet answers with remote lines only.
+    const remote = !capture(setting("VOK_CLI") ?? `${env.root}/bin/vok`, ["_slots"], "", ["VOK_SLOTS_REMOTE=1"], undefined)
+        .out.split("\n").every(line => line === "" || line.startsWith("local "));
+    if (!remote) {
+        let headroom = "physical memory headroom is unavailable";
+        try { headroom = headroomReason(sys.availableMemory()); } catch {}
+        if (headroom !== "") {
+            record(
+                run, { verdict: "error", reason: `step admission: ${headroom}; no remote build slot configured` }
+            );
+            console.log(run.row.trim());
+            return 3;
+        }
+    }
+    // Only the newest failed clone is kept: the logs keep every result.
+    {
+        using rootDir = sys.directory(root);
+        for (const name of rootDir.list("")) {
+            if (name.startsWith("work-")) { remove(`${root}/${name}`); }
+        }
+    }
+    const work = `${root}/work-${commit.byteSlice(0, 12)}`;
+    const url = call("git", ["-C", env.root, "remote", "get-url", "origin"]).out.trim();
+    let result: Outcome = { verdict: "pass", reason: "" };
+    for (
+        const args of [["clone", "--quiet", "--no-checkout", url, work], ["-C", work, "checkout", "--quiet", commit]]
+    ) {
+        pending(run, `git ${args.join(" ")}`);
+        const done = call("git", args); run.log += done.out + done.err;
+        result = exited(`git ${args.join(" ")}`, done.code, false); if (result.verdict !== "pass") { break; }
+    }
+    if (result.verdict === "pass") {
+        // Copy the current coordinator into the disposable clone, beside its suite: the commit's compiler and SDK build
+        // it. Not into tools/cli: the launcher builds that folder, and a second ci.vok there fails it.
+        // execute() deletes the suite before testing.
+        makeFolders(`${work}/tests/${EXECUTION_SUITE}`);
+        // "../" first: the "./" rewrite result starts with "../", so the reverse order would rewrite it twice.
+        const coordinator = sys.readText(
+            `${env.root}/tools/cli/ci.vok`
+        ).valueOr("").replaceAll(
+            "from \"../", "from \"../../tools/"
+        ).replaceAll(
+            "from \"./", "from \"../../tools/cli/"
+        );
+        writePath(`${work}/tests/${EXECUTION_SUITE}/ci.vok`, utf8(coordinator));
+        // The coordinator runs npm for bench: without this need, a host without npm takes the suite and fails at npm ci.
+        writePath(`${work}/tests/${EXECUTION_SUITE}/needs`, utf8("node\n"));
+        // The suite's cap must match the timeout above, or systemd stops the run at the default cap first.
+        writePath(`${work}/tests/${EXECUTION_SUITE}/budget`, utf8(`${EXECUTION_TIMEOUT_SECONDS}\n`));
+        writePath(
+            `${work}/tests/${EXECUTION_SUITE}/run.vok`,
+            utf8(
+                "import {System} from \"vok/system\";\nimport {execute} from \"./ci.vok\";\nfunction main():void{sys.exit(execute());}\n"
+            )
+        );
+        const nonce = hexEncode(sys.randomBytes(16));
+        writePath(`${work}/ci-full`, utf8(`${full}`));
+        writePath(`${work}/ci-nonce`, utf8(nonce));
+        let command: Vec<string> = [];
+        for (const name of `${INHERITED} VOK_SLOT VOK_NEEDS VOK_HOSTS VOK_EXECUTION_SLICE`.split(" ")) {
+            command.push("-u");
+            command.push(name);
+        }
+        command.push(`VOK_BUILD=${work}/build`); command.push("VOK_THREADS=1");
+        command.push("VOK_SLOTS_REMOTE=1");
+        command.push("bin/vok"); command.push("test"); command.push(EXECUTION_SUITE);
+        pending(run, `bin/vok test ${EXECUTION_SUITE}`);
+        let timed = ["--kill-after=30", EXECUTION_TIMEOUT_SECONDS, "env"];
+        for (const word of command) { timed.push(word); }
+        const done = capture("timeout", timed, work, [], undefined);
+        run.log += done.out + done.err;
+        result = exited(`bin/vok test ${EXECUTION_SUITE}`, done.code, false);
+        const marker = `ci-result-${nonce}`;
+        for (const line of lines(done.out + done.err)) {
+            const fields = line.split("\t");
+            if (fields.length === 3 && fields[0] === marker && (fields[1] === "error" || fields[1] === "fail")) {
+                result = { verdict: fields[1], reason: fields[2] };
+            }
+        }
+        if (result.verdict === "pass") { result.reason = "all CI steps passed"; }
+    }
+    record(run, result);
+    if (full && result.verdict !== "error") { writePath(`${root}/results/full.time`, utf8(`${sys.time()}`)); }
+    // The clone goes; its log stays. A failure keeps the clone to look into
+    // until the next run.
+    if (result.verdict === "pass") {
+        remove(work);
+    } else if (result.verdict === "fail") {
+        alert(commit, result.reason);
+    }
+    console.log(run.row.trim());
+    if (result.verdict === "pass") { return 0; } if (result.verdict === "error") { return 3; } return 1;
+}
+/** A failed COMMIT woken into the session alert.env names (TO= and WAKE=); whether it went. */
+function alert(commit: string, summary: string): bool {
+    const file = `${home()}/alert.env`;
+    if (!sys.exists(file)) { complain(`ci: no alert sent: ${file} is missing`); return false; }
+    let wake = ""; let to = "";
+    for (const line of lines(sys.readText(file).valueOr(""))) {
+        if (line.startsWith("WAKE=")) { wake = line.byteSlice(5, line.byteLength); }
+        if (line.startsWith("TO=")) { to = line.byteSlice(3, line.byteLength); }
+    }
+    if (wake === "" || to === "") { complain(`ci: no alert sent: ${file} needs WAKE= and TO=`); return false; }
+    const message = `[vok CI] failed ${commit.byteSlice(0, 10)}: ${summary.replaceAll("\n", " ")} `
+        +`(log ${home()}/results/${commit}.log)`;
+    const woken = callBounded(wake, ["sessions", "wake", "--name", to, "--message", message], undefined, 180000);
+    if (woken.code === 0) { return true; }
+    complain(`ci: the alert was not delivered to ${to} (exit ${woken.code}): ${clip(woken.out + woken.err, 300)}`);
+    return false;
+}
+/** A result log is not a verdict. Count attempts and use the last row. */
+export function retryable(index: string, commit: string): bool {
+    let attempts: i64 = 0; let verdict = "";
+    for (const line of lines(index)) {
+        const fields = line.split("\t");
+        if (fields.length >= 3 && fields[1] === commit) { attempts += 1; verdict = fields[2]; }
+    }
+    return attempts === 0 || (verdict === "error" && attempts<MAX_ATTEMPTS);
+}
+/** Retry older errors after main has a terminal result. */
+export function nextCommit(index: string, main: string): string {
+    if (retryable(index, main)) { return main; }
+    for (const line of lines(index)) {
+        const fields = line.split("\t");
+        if (fields.length >= 3 && fields[2] === "error" && retryable(index, fields[1])) { return fields[1]; }
+    }
+    return "";
+}
+/** Whether the last full run is FULL_EVERY_MS old, or there is none. */
+function due(): bool {
+    const stamp = `${home()}/results/full.time`;
+    if (!sys.exists(stamp)) { return true; }
+    const matched = parseI64(sys.readText(stamp).valueOr("").trim()).option();
+    if (matched !== undefined) { const at = matched; return sys.time() - at >= FULL_EVERY_MS; } else { return true; }
+}
+
+/** The scenario suites that CHANGED (paths below the root, present or deleted) affect: a suite is affected when its folder
+ * holds one of them, or when its run.vok imports one, directly or through other files (relative imports, and SDK modules
+ * `vok:NAME` as sdk/NAME.vok). A suite whose imports cannot be read is affected too. A toolchain path also affects a
+ * suite with a test file that names Suite.compiler: it runs the compiler as a process, which no import shows. With no CHANGED,
+ * every suite. The patch queue runs these besides the suites that a patch names. */
+function affectedSuites(env: Env, changed: Vec<string>): Vec<string> {
+    const names = suiteNames(env);
+    if (changed.length === 0) { return [...names, ...caseAreas(env).map(area => `cases/${area}`)]; }
+    const home = testsHome(env);
+    let touched = new Set<string>();
+    for (const path of changed) {
+        touched.add(Path.normalize(`${env.root}/${path}`));
+        if (home !== env.root) { touched.add(Path.normalize(`${home}/${path}`)); }
+    }
+    // Each file's imports are read once for all suites: the storage suites share most of their closure.
+    let edges = new Map<string, Vec<string>>();
+    const toolchainOwners = ["compiler/", "runtime/", "sdk/", "bin/", "tools/cli/"];
+    const toolchain = changed.some(path => toolchainOwners.some(owner => path.startsWith(owner)));
+    let spawns = new Map<string, bool>();
+    const sdk = sdkFiles(env);
+    // The suites live in the tests home (a vokcloud tree under VOK_STACK); CHANGED is below this root.
+    // Only test files count as spawners: this module names Suite.compiler too, which would select every suite importing it.
+    const testsDir = `${Path.normalize(`${home}/tests`)}/`;
+    let affected: Vec<string> = [];
+    for (const name of names) {
+        const folder = `${Path.normalize(`${home}/tests/${name}`)}/`;
+        let hit = false;
+        for (const path of touched.values()) { if (path.startsWith(folder)) { hit = true; break; } }
+        // Every program of the folder, not only run.vok: a suite that starts its server.vok as a process imports none
+        // of it, and no desk/ change selected desk/browser (2026-11-16).
+        let seen = new Set<string>();
+        let pending: Vec<string> = [];
+        for (const each of entries(folder)) {
+            if (each.endsWith(".vok")) { seen.add(`${folder}${each}`); pending.push(`${folder}${each}`); }
+        }
+        let at: i64 = 0;
+        while (!hit && at < pending.length) {
+            const file = pending[at]; at += 1;
+            if (touched.has(file)) { hit = true; break; }
+            if (toolchain && file.startsWith(testsDir)) {
+                if (!spawns.has(file)) { spawns.set(file, sys.readText(file).valueOr("").includes("Suite.compiler(")); }
+                if (spawns.get(file) ?? false) { hit = true; break; }
+            }
+            // A C, JS or other non-vok import is a leaf: it counts only when it changed itself (touched, above).
+            if (!edges.has(file) && !file.endsWith(".vok")) { edges.set(file, []); }
+            if (!edges.has(file)) {
+                let next: Vec<string> = [];
+                try {
+                    for (const specifier of relativeImportsWith(env, file, [], sdk)) {
+                        next.push(Path.normalize(`${Path.dirname(file)}/${specifier}`));
+                    }
+                } catch { next.push(""); }
+                edges.set(file, next);
+            }
+            const empty: Vec<string> = [];
+            for (const path of (edges.get(file) ?? empty)) {
+                // "": the imports of FILE could not be read (a deleted or broken import): affected.
+                if (path === "") { hit = true; break; }
+                if (!seen.has(path)) { seen.add(path); pending.push(path); }
+            }
+        }
+        if (hit) { affected.push(name); }
+    }
+    // A case area (vok test --cases) is compiled by the compiler, runtime and test runner and links the SDK, and tests/A
+    // mirrors A/. No health run listed one, so a compiler change that failed tests/language stayed unseen for days.
+    for (const area of caseAreas(env)) {
+        const owners = [...toolchainOwners, `tests/${area}/`, `${area}/`];
+        if (changed.some(path => owners.some(owner => path.startsWith(owner)))) { affected.push(`cases/${area}`); }
+    }
+    return affected;
+}
+
+/** Whether a push of HEAD over BASE keeps what is clean clean: no merge commit, no patch that BASE already has,
+ * and the test data is published. These take seconds. The check of every
+ * program runs in the health run after the push (execute), vokcloud's programs included (rules). The gate reads only
+ * git and the store, never the working tree: a peer's uncommitted edit in a shared checkout must not refuse a push. */
+function gate(repo: string, base: string, head: string): bool {
+    let ok = true;
+    const span = `${base}..${head}`;
+    const subjects = call("git", ["-C", repo, "log", "--format=%s", span]);
+    if (subjects.code !== 0) {
+        complain(`ci gate: no commits ${span} (fetch first): ${subjects.err.trim()}`);
+        return false;
+    }
+    // History stays a line of single patches: a merge commit, or a patch that BASE already has, makes bisection see
+    // one change twice.
+    for (const merge of lines(call("git", ["-C", repo, "rev-list", "--merges", span]).out)) {
+        complain(`ci gate: ${merge.byteSlice(0, 10)} is a merge commit; rebase onto ${base} instead`);
+        ok = false;
+    }
+    for (const line of lines(call("git", ["-C", repo, "cherry", base, head]).out)) {
+        if (line.startsWith("- ")) {
+            complain(
+                `ci gate: ${line.byteSlice(2, 12)} is a patch that ${base} already has; drop it (git rebase)`
+            );
+            ok = false;
+        }
+    }
+    for (const missing of unpublished(repo, base, head)) {
+        complain(`ci gate: test data ${missing} is not in the public store; upload the object first`);
+        ok = false;
+    }
+    // A declaration put between a doc comment and what it described leaves that comment over another one: it
+    // documents nothing, and the declaration under both lost its text (five such fixes in one day, 2026-11-20, each
+    // found by the doc suite after its push). Only what the push adds is refused: the older ones are a work item. A
+    // moved file is compared with its old path, and a file passes while it holds no more of them than before (an
+    // edit of an old one's text adds none).
+    const changed = call(
+        "git", ["-C", repo, "diff", "--name-status", "-M", "-l0", "--diff-filter=AMR", base, head]
+    );
+    for (const line of lines(changed.out)) {
+        const fields = line.split("\t");
+        if (fields.length < 2) { continue; }
+        const path = fields[fields.length - 1]; const old = fields[1];
+        if (!path.endsWith(".vok")) { continue; }
+        const now = strayDocs(call("git", ["-C", repo, "show", `${head}:${path}`]).out);
+        if (now.length === 0) { continue; }
+        const before = strayDocs(call("git", ["-C", repo, "show", `${base}:${old}`]).out);
+        if (now.length <= before.length) { continue; }
+        for (const stray of now) {
+            if (before.includes(stray)) { continue; }
+            complain(
+                `ci gate: ${path}: a doc comment stands over another doc comment and documents nothing; `
+                    + `put it back above its declaration: ${stray}`
+            );
+            ok = false;
+        }
+    }
+    return ok;
+}
+/** The doc comments of the source TEXT that document nothing, each by its first line of text: another doc comment
+ * follows it at once (with no blank line between them). A module's summary (`vok:NAME:`) stands alone by design. */
+export function strayDocs(text: string): Vec<string> {
+    let out: Vec<string> = [];
+    let prev = "";
+    let ended = false;
+    let newlines: i64 = 0;
+    const len = text.byteLength;
+    let i: i64 = 0;
+    let templateBraces: Vec<i64> = [];
+    while (i < len) {
+        const b = text.byteAt(i);
+        // Whitespace
+        if (b === 32u || b === 9u || b === 13u) { i += 1; continue; }
+        if (b === 10u) {
+            if (ended) {
+                newlines += 1;
+                if (newlines > 1) { ended = false; }
+            }
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if (b === 47u && i + 1 < len && text.byteAt(i + 1) === 47u) {
+            ended = false;
+            i += 2;
+            while (i < len && text.byteAt(i) !== 10u) { i += 1; }
+            continue;
+        }
+        // Block comment or doc comment
+        if (b === 47u && i + 1 < len && text.byteAt(i + 1) === 42u) {
+            const start = i;
+            const isDoc = i + 2 < len && text.byteAt(i + 2) === 42u && !(i + 3 < len && text.byteAt(i + 3) === 47u);
+            i += 2;
+            while (i + 1 < len && !(text.byteAt(i) === 42u && text.byteAt(i + 1) === 47u)) { i += 1; }
+            if (i + 1 < len) { i += 2; } else { i = len; }
+            if (isDoc) {
+                const block = text.byteSlice(start, i);
+                const rawLines = block.split("\n");
+                let first = rawLines[0].trim();
+                if (first === "/**") {
+                    for (const k of range(1, rawLines.length)) {
+                        const l = rawLines[k].trim();
+                        if (l !== "" && l !== "*" && l !== "*/") { first = l; break; }
+                    }
+                }
+                if (ended && !prev.startsWith("/** vok:")) { out.push(prev); }
+                prev = first;
+                ended = true;
+                newlines = 0;
+            } else {
+                ended = false;
+            }
+            continue;
+        }
+        // Quoted string literal
+        if (b === 34u || b === 39u) {
+            ended = false;
+            const quote = b;
+            i += 1;
+            while (i < len) {
+                const c = text.byteAt(i);
+                if (c === 92u) { i += 2; continue; }
+                i += 1;
+                if (c === quote) { break; }
+            }
+            continue;
+        }
+        // Template literal (may span multiple lines and contain ${...} expressions)
+        if (b === 96u) {
+            ended = false;
+            i += 1;
+            while (i < len) {
+                const c = text.byteAt(i);
+                if (c === 92u) { i += 2; continue; }
+                if (c === 96u) { i += 1; break; }
+                if (c === 36u && i + 1 < len && text.byteAt(i + 1) === 123u) {
+                    templateBraces.push(0);
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Track braces inside template literal interpolations
+        if (templateBraces.length > 0) {
+            if (b === 123u) {
+                templateBraces[templateBraces.length - 1] += 1;
+                ended = false;
+                i += 1;
+                continue;
+            }
+            if (b === 125u) {
+                ended = false;
+                const depth = templateBraces[templateBraces.length - 1];
+                if (depth > 0) {
+                    templateBraces[templateBraces.length - 1] = depth - 1;
+                    i += 1;
+                    continue;
+                }
+                void templateBraces.pop();
+                i += 1;
+                // Resume scanning the enclosing template literal
+                while (i < len) {
+                    const c = text.byteAt(i);
+                    if (c === 92u) { i += 2; continue; }
+                    if (c === 96u) { i += 1; break; }
+                    if (c === 36u && i + 1 < len && text.byteAt(i + 1) === 123u) {
+                        templateBraces.push(0);
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        ended = false;
+        i += 1;
+    }
+    return out;
+}
+/** How many build slots a check of every program takes at once (`ci rules --shard I/SHARDS`, `fmt`). */
+export const SHARDS: i64 = 16;
+/** `ci rules [--shard I/N]`: checks every program of this tree and of VOK_STACK (python.vok programsUnder), or the
+ * I-th of each N of them, in lanes, and prints `PROGRAM: first error` for each one that does not check. */
+function rules(env: Env, shard: i64, shards: i64): bool {
+    let all: Vec<string> = [];
+    const stack = stackRoot(env.root);
+    try { programsUnder(env.root, all); if (stack !== "") { programsUnder(stack, all); } }
+    catch (why) { console.error(`ci rules: ${why}`); return false; }
+    let mine: Vec<string> = [];
+    for (const index of range(0, all.length)) { if (index % shards === shard) { mine.push(all[index]); } }
+    const next = Task.atomic(0);
+    let lanes: Vec<Task.Task<Vec<string>>> = [];
+    for (const lane of range(0, Math.min(RULE_LANES, mine.length))) {
+        lanes.push(Task.spawn((): Vec<string> => {
+            let failed: Vec<string> = []; let at = next.fetchAdd(1);
+            while (at < mine.length) {
+                const problem = programProblem(env, mine[at]);
+                if (problem !== "") { failed.push(`${shown(env, stack, mine[at])}: ${problem}`); }
+                at = next.fetchAdd(1);
+            }
+            return failed;
+        }));
+    }
+    let ok = true;
+    for (const lane of lanes) { for (const line of Task.join(lane)) { console.log(line); ok = false; } }
+    // Leaf parity (npm.vok leafParity), once: each SDK sys module's exports against its Node leaf. A stub fails too.
+    if (shard === 0) {
+        for (const problem of leafParity(`${env.root}/sdk`)) { console.log(`leaf: ${problem}`); ok = false; }
+    }
+    let stacked: i64 = 0;
+    for (const program of mine) { if (stack !== "" && program.startsWith(`${stack}/`)) { stacked += 1; } }
+    console.log(`# checked ${mine.length} (${stacked} vokcloud)`);
+    return ok;
+}
+/** The programs one rule shard checks at once: a check takes a core and up to a few hundred MB. */
+const RULE_LANES: i64 = 4;
+/** PROGRAM's first error, or "" when it checks. A pass is kept under the compiler's key and the name of the program's
+ * snapshot (the digest of its sources), so a push again with the same compiler checks only the programs that changed. */
+function programProblem(env: Env, program: string): string {
+    let found: Option<string> = undefined;
+    try { found = compilerInputWith(env, program, []).path; } catch (error) { return clip(error.trim(), 300); }
+    const path = found!;
+    const passed = `${env.cache}/rules/${compilerKey(env)}/${Path.basename(Path.dirname(path))}`;
+    if (sys.exists(passed)) { return ""; }
+    const checked = compile(env, "check", path, "");
+    if (checked.code === 0) { makeFolders(Path.dirname(passed)); writePath(passed, b""); return ""; }
+    for (const line of lines(checked.out + checked.err)) {
+        if (line.includes("error")) { return clip(line.trim(), 300); }
+    }
+    return `exit ${checked.code}`;
+}
+/** PROGRAM as its tree names it: `vok:PATH` or `vokcloud:PATH`. */
+function shown(env: Env, stack: string, program: string): string {
+    if (stack !== "" && program.startsWith(`${stack}/`)) {
+        return `vokcloud:${program.byteSlice(stack.byteLength + 1, program.byteLength)}`;
+    }
+    return `vok:${program.byteSlice(env.root.byteLength + 1, program.byteLength)}`;
+}
+/** Each entry (`PATH (SHA)`) that HEAD adds to tests/data.lock over BASE whose object the public store
+ * (VOK_TESTDATA_PUBLIC, set by bin/vok) does not have. A lock change once reached main without its objects, and every
+ * fresh clone's `vok test` failed with 404 (2026-10-23). */
+function unpublished(repo: string, base: string, head: string): Vec<string> {
+    let out: Vec<string> = [];
+    const store = setting("VOK_TESTDATA_PUBLIC") ?? "";
+    const added = call("git", ["-C", repo, "diff", "-U0", base, head, "--", "tests/data.lock"]);
+    let pins: Vec<Pin> = [];
+    const plus = lines(added.out).filter(line => line.startsWith("+") && !line.startsWith("+++")).map(line => line.byteSlice(1, line.byteLength));
+    try { pins = parseLock(plus.join("\n")); } catch (why) { out.push(`tests/data.lock: ${why}`); }
+    for (const p of pins) {
+        if (store === "" || call("curl", ["-sfI", "-o", "/dev/null", `${store}/${p.sha256}`]).code !== 0) { out.push(`${p.path} (${p.sha256})`); }
+    }
+    return out;
+}
+export function ci(env: Env, given: Vec<string>): void {
+    if (given.length === 0) {
+        usage(ciUsage());
+    }
+    const command = given[0];
+    if (command === "run") {
+        let commit = "";
+        // A full commit id needs no git: a build slot's tree has no .git (tests/tools/scheduling).
+        if (given.length > 1) {
+            commit = given[1];
+            if (!fullCommit(commit)) { commit = call("git", ["-C", env.root, "rev-parse", given[1]]).out.trim(); }
+        } else {
+            commit = originMain(env);
+        }
+        if (commit.byteLength !== 40) { complain("ci: no such commit"); stop(2); }
+        const code = check(env, commit, false, false); if (code !== 0) { stop(code); }
+        return;
+    }
+    if (command === "next") {
+        const commit = nextCommit(sys.readText(`${home()}/results/index.tsv`).valueOr(""), originMain(env));
+        if (commit === "") { return; }
+        const code = check(env, commit, due(), true); if (code !== 0) { stop(code); }
+        return;
+    }
+    if (command === "alert" && given.length > 1) {
+        let commit = given[1];
+        if (commit.byteLength !== 40) { commit = call("git", ["-C", env.root, "rev-parse", given[1]]).out.trim(); }
+        if (!sys.exists(`${home()}/results/${commit}.log`)) {
+            complain(`ci: no result for ${given[1]}`);
+            stop(2);
+        }
+        if (!alert(commit, "alert check")) { stop(1); }
+        console.log("ci: alert sent");
+        return;
+    }
+    if (command === "suites") {
+        let changed: Vec<string> = [];
+        for (const k of range(1, given.length)) { changed.push(given[k]); }
+        for (const name of affectedSuites(env, changed)) { console.log(name); }
+        return;
+    }
+    // The prebuilt SDK and every toolchain library's unit for this compiler, at the test runners' level (liveBuilder):
+    // built here once and sent to the store before CI's suites fan out. After a compiler change each suite host
+    // built them itself at once, and the slowest hosts took longest.
+    if (command === "warm" && given.length === 1) {
+        const sdk = prebuilt(env);
+        const units = unitPackages(env.root);
+        // The store must hold them, not only this host: a host that had a library in its own cache built nothing and
+        // sent nothing, and the next tree's empty cache built the ai library again (95 s, 2026-11-11). unitLibraries
+        // sends each library this host holds, and storeSend sends only the entries the store lacks.
+        try {
+            unitLibraries({...env, compiler: sdk.compiler, libraries: true}, unitOrder(units, units.map(one => one.name)));
+            storeSend(env, "prebuilt", [Path.dirname(sdk.archive), Path.dirname(sdk.compiler)]);
+        }
+        catch (error) { complain(error); stop(1); }
+        return;
+    }
+    if (command === "status") {
+        // Red lines first: an unattended step (a release, a backup check) that failed leaves one line in a file of its own in
+        // the shared cache's red folder, and its next green run removes it.
+        if (sys.exists(`${env.cache}/red`)) {
+            using red = sys.directory(`${env.cache}/red`);
+            for (const name of red.list("").valueOr([]).toSorted((a, b) => a < b)) {
+                const line = sys.readText(`${env.cache}/red/${name}`).valueOr("").trim();
+                if (line !== "") { console.log(`RED ${line}`); }
+            }
+        }
+        let count: i64 = 10;
+        if (given.length > 1) {
+            count = parseI64(given[1]).valueOr(count);
+        }
+        const index = `${home()}/results/index.tsv`;
+        if (!sys.exists(index)) { console.log(`no CI results yet in ${home()}`); return; }
+        const rows = lines(sys.readText(index).valueOr(""));
+        let from = rows.length - count;
+        if (from < 0) { from = 0; }
+        for (const k of range(from, rows.length)) { console.log(rows[k]); }
+        return;
+    }
+    // gate works on the git repository of the current folder: the pre-push hook's and a land's worktree.
+    if (command === "rules") {
+        let shard = allShards();
+        if (given.length === 3 && given[1] === "--shard") {
+            shard = parseShard(given[2]);
+        } else if (given.length !== 1) { usage(ciUsage()); }
+        if (shard.count === 0) { usage(ciUsage()); }
+        if (!rules(env, shard.index, shard.count)) { stop(1); }
+        return;
+    }
+    if (command === "gate" && (given.length === 1 || given.length === 3)) {
+        const top = call("git", ["rev-parse", "--show-toplevel"]);
+        if (top.code !== 0) { complain(`ci ${command}: not in a git repository`); stop(2); }
+        const repo = top.out.trim();
+        let base = "origin/main";
+        let head = "HEAD";
+        if (given.length === 3) { base = given[1]; head = given[2]; }
+        if (!gate(repo, base, head)) { stop(1); }
+        return;
+    }
+    usage(ciUsage());
+}
+function ciUsage(): string {
+    return "vok ci run [COMMIT] | next | status [N] | alert COMMIT | suites [PATH...] | warm | gate [BASE HEAD]" + " | rules [--shard I/N]";
+}

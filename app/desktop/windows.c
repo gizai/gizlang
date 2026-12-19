@@ -16,7 +16,7 @@
 static const unsigned char loader[] = {
 #embed <WebView2Loader.dll>
 };
-__declspec(dllexport) const char gizapp_webview_license[] = {
+__declspec(dllexport) const char vokapp_webview_license[] = {
 #embed <LICENSE.txt>
 ,0};
 
@@ -173,21 +173,21 @@ HANDLER(WebMsg, webmsg, L"{57213f19-00e6-49fa-8e07-898ea01ecbd2}");
 // Integrated Windows 11 caption controls and top-strip window drag (eliminates the blank 32px native title bar).
 static const WCHAR CHROME_JS[] =
     L"(()=>{"
-    L"if(window!==window.top||window.__gizWinChrome)return;window.__gizWinChrome=1;"
+    L"if(window!==window.top||window.__vokWinChrome)return;window.__vokWinChrome=1;"
     L"const mount=()=>{"
     L"const root=document.documentElement;if(!root)return;"
     L"root.dataset.winChrome='1';"
-    L"if(!document.getElementById('giz-win-style')){"
-    L"const st=document.createElement('style');st.id='giz-win-style';"
-    L"st.textContent='#giz-win-bar{position:fixed;top:0;right:0;z-index:2147483647;display:flex;height:40px;pointer-events:auto}"
-    L"#giz-win-bar button{width:46px;height:40px;border:0;margin:0;padding:0;background:transparent;color:var(--color-fg,#111827);display:grid;place-items:center;cursor:default;font:12px/1 system-ui,sans-serif;transition:background 90ms}"
-    L"#giz-win-bar button:hover{background:color-mix(in oklab,var(--color-fg,#000) 10%,transparent)}"
-    L"#giz-win-bar button.x:hover{background:#c42b1c;color:#fff}"
+    L"if(!document.getElementById('vok-win-style')){"
+    L"const st=document.createElement('style');st.id='vok-win-style';"
+    L"st.textContent='#vok-win-bar{position:fixed;top:0;right:0;z-index:2147483647;display:flex;height:40px;pointer-events:auto}"
+    L"#vok-win-bar button{width:46px;height:40px;border:0;margin:0;padding:0;background:transparent;color:var(--color-fg,#111827);display:grid;place-items:center;cursor:default;font:12px/1 system-ui,sans-serif;transition:background 90ms}"
+    L"#vok-win-bar button:hover{background:color-mix(in oklab,var(--color-fg,#000) 10%,transparent)}"
+    L"#vok-win-bar button.x:hover{background:#c42b1c;color:#fff}"
     L"html[data-win-chrome] .ui-workspace-tabs,html[data-win-chrome] .ui-workspace.alone .ui-chat-head{padding-inline-end:146px!important}';"
     L"(document.head||root).appendChild(st);"
     L"}"
-    L"if(!document.getElementById('giz-win-bar')){"
-    L"const b=document.createElement('div');b.id='giz-win-bar';b.setAttribute('data-own','');"
+    L"if(!document.getElementById('vok-win-bar')){"
+    L"const b=document.createElement('div');b.id='vok-win-bar';b.setAttribute('data-own','');"
     L"const mk=(lbl,svg,cmd,cls)=>{const e=document.createElement('button');e.type='button';if(cls)e.className=cls;e.setAttribute('aria-label',lbl);e.innerHTML=svg;e.addEventListener('click',()=>window.chrome.webview.postMessage(cmd));return e;};"
     L"b.append(mk('Minimize','<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><path d=\"M0 5h10\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\"/></svg>','win:min',''),"
     L"mk('Maximize','<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><rect x=\"0.6\" y=\"0.6\" width=\"8.8\" height=\"8.8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\"/></svg>','win:max',''),"
@@ -195,10 +195,10 @@ static const WCHAR CHROME_JS[] =
     L"root.appendChild(b);"
     L"}"
     L"};"
-    L"const interactive=(t)=>!!(t&&t.closest&&t.closest('a,button,input,select,textarea,label,summary,[role=button],[contenteditable],#giz-win-bar'));"
+    L"const interactive=(t)=>!!(t&&t.closest&&t.closest('a,button,input,select,textarea,label,summary,[role=button],[contenteditable],#vok-win-bar'));"
     L"window.addEventListener('mousedown',(e)=>{if(e.button===0&&e.clientY<44&&!interactive(e.target)){e.preventDefault();window.chrome.webview.postMessage('win:drag');}},true);"
     L"window.addEventListener('dblclick',(e)=>{if(e.clientY<44&&!interactive(e.target)){window.chrome.webview.postMessage('win:max');}},true);"
-    L"const start=()=>{mount();new MutationObserver(()=>{if(!document.getElementById('giz-win-bar'))mount();}).observe(document.documentElement,{childList:true});};"
+    L"const start=()=>{mount();new MutationObserver(()=>{if(!document.getElementById('vok-win-bar'))mount();}).observe(document.documentElement,{childList:true});};"
     L"if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();"
     L"})();";
 
@@ -267,7 +267,7 @@ static HMODULE unpack(WCHAR *path) {
 }
 
 typedef HRESULT (STDAPICALLTYPE *CreateEnvironment)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *, Started *);
-__declspec(dllexport) uintptr_t gizapp_webview(LPCWSTR title, LPCWSTR url, int width, int height, LPCWSTR key, int toggle) {
+__declspec(dllexport) uintptr_t vokapp_webview(LPCWSTR title, LPCWSTR url, int width, int height, LPCWSTR key, int toggle) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE gate = CreateMutexW(NULL, FALSE, key);
     if (!gate) return 0;

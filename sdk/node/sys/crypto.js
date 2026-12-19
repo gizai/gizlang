@@ -1,6 +1,6 @@
-// The Node leaf of the crypto sys module (sdk/sys/crypto.giz) on node:crypto. Every export is the libcrypto operation of
+// The Node leaf of the crypto sys module (sdk/sys/crypto.vok) on node:crypto. Every export is the libcrypto operation of
 // the same name and arity; no algorithm is written here. A handle is an entry of the shared table (handles.js): a release deletes
-// the entry (a table that only grows would leak in a server). Failures the Gizlang side catches are
+// the entry (a table that only grows would leak in a server). Failures the Vok side catches are
 // thrown as strings with the reason the libcrypto path gives (lastErrorText reads the last one).
 import crypto from "node:crypto";
 // The shared handle table (handles.js): a crypto object is an entry of kind CRYPTO, and a release deletes the entry.
@@ -27,12 +27,12 @@ const CIPHER_ERRORS = {
     ERR_CRYPTO_INVALID_KEYLEN: "Invalid key length",
     ERR_CRYPTO_INVALID_AUTH_TAG: "Invalid authentication tag length",
 };
-// A failure the Gizlang side throws: the reason is kept for lastErrorText, and the thrown value is that string.
+// A failure the Vok side throws: the reason is kept for lastErrorText, and the thrown value is that string.
 function failure(error) {
     lastError = CIPHER_ERRORS[error.code] ?? error.message;
     return lastError;
 }
-// The AEAD modes, the ones whose tag length is an option of the cipher (CCM and OCB), as crypto.giz sets it.
+// The AEAD modes, the ones whose tag length is an option of the cipher (CCM and OCB), as crypto.vok sets it.
 const TAG_LENGTH_MODES = new Set(["ccm", "ocb"]);
 const AEAD_MODES = new Set(["gcm", "ccm", "ocb"]);
 
@@ -66,7 +66,7 @@ export function digestFinish(digest, xof, length) {
     return new Uint8Array(xof ? hash.digest({ outputLength: length }) : hash.digest());
 }
 
-// sdk/sys/crypto.giz hostSha256, hostSha1 and hostHmacSha256: one whole hash, no handle.
+// sdk/sys/crypto.vok hostSha256, hostSha1 and hostHmacSha256: one whole hash, no handle.
 export function hostSha256(data) { return new Uint8Array(crypto.createHash("sha256").update(data).digest()); }
 export function hostSha1(data) { return new Uint8Array(crypto.createHash("sha1").update(data).digest()); }
 export function hostHmacSha256(key, data) { return new Uint8Array(crypto.createHmac("sha256", key).update(data).digest()); }
@@ -384,7 +384,7 @@ export function curveNames() {
 }
 
 // SHA-256 compression (FIPS 180-4 6.2.2): the state (eight big-endian words) after `blocks` 64-byte blocks of data from `from`.
-// The same function as runtime/hash.giz's gizlang_sha256_blocks; the SHA-NI path there is the giz one. Pure, so the JS is exact.
+// The same function as runtime/hash.vok's vok_sha256_blocks; the SHA-NI path there is the vok one. Pure, so the JS is exact.
 // A range outside data faults, as the C does.
 const SHA256_K = Int32Array.from([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -396,7 +396,7 @@ const SHA256_K = Int32Array.from([
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
-export function gizlang_sha256_blocks(state, data, from, blocks) {
+export function vok_sha256_blocks(state, data, from, blocks) {
     if (state.length !== 32 || blocks < 0 || from < 0 || from > data.length || blocks > (data.length - from) / 64) {
         throw new Error("fault: sha256 blocks are out of range");
     }
@@ -426,8 +426,8 @@ export function gizlang_sha256_blocks(state, data, from, blocks) {
     return out;
 }
 
-// The CPU has no AES instructions on Node: the bitsliced AES path runs (Os.gizlang_machine_crypto() === 0 in the composition).
-export function gizlang_machine_crypto() { return 0; }
+// The CPU has no AES instructions on Node: the bitsliced AES path runs (Os.vok_machine_crypto() === 0 in the composition).
+export function vok_machine_crypto() { return 0; }
 
 // Not yet ported (or not on node): each throws, so a caller never takes a wrong answer.
 export const { keyFromParams, keyRegenerate, keySetText } = stub("not yet on node");

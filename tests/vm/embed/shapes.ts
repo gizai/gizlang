@@ -1,4 +1,4 @@
-// A TypeScript module that a Gizlang program loads (main.giz).
+// A TypeScript module that a Vok program loads (main.vok).
 export enum Kind { Square = "square", Circle = "circle" }
 export interface Shape { kind: Kind; size: number; }
 export class Area {

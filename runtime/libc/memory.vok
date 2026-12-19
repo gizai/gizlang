@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// malloc and its kin. The runtime keeps its own small blocks (runtime/memory.vok), so malloc serves libuv and the rest:
+// power-of-two classes from 32 bytes to 64 KiB carved from 1 MiB maps under one lock, larger classes to 1 MiB (8 MiB
+// under the runtime's M_MMAP_THRESHOLD) a map each, and a map of its own for each larger block. A freed block of a larger class is kept for the next one, up to
+// `keptMost` bytes in each class and an eighth of the large blocks in use in all (a free past it first unmaps the kept
+// blocks of other classes: with one cap for all alone, blocks of a class no longer used crowded out the one in use):
+// unmapped, each read buffer of a pipeline of 4 KiB values faulted in fresh zeroed pages (SET 230k a second, 530k
+// kept), and a GROUP BY's 128 KiB to 1 MiB blocks on 12 threads were mapped and unmapped 400 times a query. The cap
+// is the runtime's M_TOP_PAD (memory.vok tuneMalloc: a 512th of the memory limit, 1 MiB at least here), and
+// malloc_trim, which the runtime calls when idle every 5 s at most, unmaps the kept blocks: 8 MiB a class kept for
+// good raised a KV server's 95 MB by 29 MB. A block's header is the 16 bytes before its pointer: its class size, or
+// its map's size with the low bit set, and how far an aligned pointer moved past the first one.
+import {
+    machine_store64 as store64,
+    machine_copy as copy,
+    machine_fill as fill,
+    MmioRegion,
+    Packed
+} from "vok/target";
+import * as Target from "vok/target";
+import {run3} from "core";
+import * as Linux from "vok/linux";
+import {
+    kernel2, kernel4, map, none, state, lock, unlock, roundUp, State, LOCK_MEMORY, ENOMEM, EINVAL, pageSize, isKernelError
+} from "core";
+
+/** A block's header: the 16 bytes before its pointer, its class size (or its map's size with MAPPED), and how far an
+ * aligned pointer moved past the first block. */
+@Packed type Header = { recorded: i64; displacement: i64; };
+/** A free block: the next block of its list and its size (a list of blocks to unmap has the same words). */
+@Packed type FreeBlock = { next: i64; size: i64; };
+const HEADER = sizeOf<Header>();
+const MAPPED = 1;
+const SMALLEST = 5;
+const LARGEST = 16;
+// The largest class: a block past it is a map of its own. mallopt's M_MMAP_THRESHOLD moves it up to CLASS_LIMIT (the
+// 24 free lists of core.vok): the runtime sets 8 MiB, and its 1 MiB calloc blocks of a GROUP BY were mapped and
+// unmapped 9,000 times in 60 queries when each was a map of its own.
+const CLASS_LIMIT = 23;
+let classLargest: i64 = 20;
+const KEPT_MOST = 1048576;
+// mallopt's M_TOP_PAD, as glibc numbers it: the bytes kept in each class past 64 KiB, KEPT_MOST at least.
+const M_TOP_PAD: i32 = -2;
+const M_MMAP_THRESHOLD: i32 = -3;
+let keptMost: i64 = KEPT_MOST;
+/** The bytes of the blocks past 64 KiB in use, and of those kept in all classes together: what is kept stays within
+ * an eighth of what is in use, or within the pad (keptMost: a 512th of the memory limit as the runtime sets it, 64
+ * MiB at most) where that is more, so it follows the working set. With only a cap per class, a page load kept 100
+ * MB of blocks its earlier stages freed (VokBrowser on Naver, 2026-11-07). With a floor of 1 MiB, a program with
+ * little in use that computes in arrays of 2 MiB mapped and unmapped each one: 600,000 floats written once took
+ * 257 us, and 31 us from a kept block (2026-11-12). */
+let largeUsed: i64 = 0;
+let keptAll: i64 = 0;
+const ARENA = 1048576;
+const MREMAP_MAYMOVE = 1;
+let arena: i64 = 0;
+let arenaEnd: i64 = 0;
+
+function recordedOf(block: i64): i64 { return Target.view<Header>(block - HEADER).recorded; }
+function displacementOf(block: i64): i64 { return Target.view<Header>(block - HEADER).displacement; }
+function startOf(block: i64): i64 { return block - HEADER - displacementOf(block); }
+/** The library's State (core.vok): the free lists and the kept bytes of each class, and the profiler's functions. */
+function libraryState(): MmioRegion<State> { return Target.mmio<State>(state()); }
+
+/** A block of SIZE bytes whose pointer is aligned to ALIGN (16 or more, a power of two), or 0 with ENOMEM; ZERO: all
+ * zero bytes. Only a block used before is filled: a fresh map is zero, and a large zero buffer faults in only the pages
+ * that are written (memory.vok blockTakeZeroed). */
+export function allocate(size: i64, align: i64, zero: bool = false): i64 {
+    if (size < 0 || size > 0x4000000000000000) { return none(ENOMEM); }
+    const total = size + HEADER + (align > 16 ? align : 0);
+    let start = 0; let recorded = 0; let reused = false;
+    if (total > (1 << classLargest)) {
+        recorded = roundUp(total, pageSize());
+        start = map(recorded);
+        if (start === 0) { return none(ENOMEM); }
+        lock(LOCK_MEMORY); largeUsed += recorded; unlock(LOCK_MEMORY);
+        recorded = recorded | MAPPED;
+    } else {
+        let bits = SMALLEST;
+        while ((1 << bits) < total) { bits += 1; }
+        recorded = 1 << bits;
+        lock(LOCK_MEMORY);
+        const lib = libraryState();
+        start = lib.freeLists[bits];
+        if (start !== 0) {
+            lib.freeLists[bits] = Target.view<FreeBlock>(start).next;
+            if (bits > LARGEST) { lib.kept[bits] = lib.kept[bits] - recorded; keptAll -= recorded; }
+            if (zero) { reused = true; }
+        } else if (bits > LARGEST) {
+            unlock(LOCK_MEMORY);
+            start = map(recorded);
+            if (start === 0) { return none(ENOMEM); }
+            lock(LOCK_MEMORY);
+        } else {
+            if (arenaEnd - arena < recorded) {
+                // The rest of the old arena is dropped: at most 64 KiB of 1 MiB.
+                const fresh = map(ARENA);
+                if (fresh === 0) { unlock(LOCK_MEMORY); return none(ENOMEM); }
+                arena = fresh; arenaEnd = fresh + ARENA;
+            }
+            start = arena; arena += recorded;
+        }
+        if (bits > LARGEST) { largeUsed += recorded; }
+        unlock(LOCK_MEMORY);
+    }
+    let block = start + HEADER;
+    if (align > 16) { block = roundUp(block, align); }
+    const header = Target.view<Header>(block - HEADER);
+    header.recorded = recorded; header.displacement = block - start - HEADER;
+    if (reused) { fill(block, 0u, size); }
+    allocated(block, size);
+    return block;
+}
+/** Tells the profiler that watches (runtime/profile.vok, while it records a heap profile) of BLOCK of SIZE bytes. */
+function allocated(block: i64, size: i64): void {
+    const watcher = libraryState().observer[0];
+    if (watcher !== 0) { run3(u64(watcher), block, size, 0); }
+}
+/** Tells the profiler that watches of BLOCK freed. */
+function freed(block: i64): void {
+    const watcher = libraryState().observer[1];
+    if (watcher !== 0) { run3(u64(watcher), block, 0, 0); }
+}
+/** Sets the profiler's functions that hear of each block given (ALLOCATED: block, size) and freed (FREED: block); 0 and
+ * 0 stop them. */
+export function __vok_malloc_observe(allocated: i64, freed: i64): void {
+    const lib = libraryState();
+    lib.observer[0] = allocated; lib.observer[1] = freed;
+}
+export function malloc(size: i64): i64 { return allocate(size, 16); }
+export function free(block: i64): void {
+    if (block === 0) { return; }
+    freed(block);
+    const recorded = recordedOf(block); const start = startOf(block);
+    if ((recorded & MAPPED) !== 0) {
+        lock(LOCK_MEMORY); largeUsed -= recorded & ~MAPPED; unlock(LOCK_MEMORY);
+        kernel2(Linux.MUNMAP, start, recorded & ~MAPPED);
+        return;
+    }
+    let bits = 0;
+    while ((1 << bits) < recorded) { bits += 1; }
+    lock(LOCK_MEMORY);
+    const lib = libraryState();
+    let dropped = 0;
+    if (bits > LARGEST) {
+        largeUsed -= recorded;
+        const allowed = largeUsed / 8 > keptMost ? largeUsed / 8 : keptMost;
+        // The kept blocks of other classes make room first: a class no longer used must not crowd out the one in use.
+        for (let other = CLASS_LIMIT; other > LARGEST && keptAll + recorded > allowed; other -= 1) {
+            let at = other === bits ? 0 : lib.freeLists[other];
+            while (at !== 0 && keptAll + recorded > allowed) {
+                const entry = Target.view<FreeBlock>(at);
+                lib.freeLists[other] = entry.next;
+                lib.kept[other] = lib.kept[other] - (1 << other);
+                keptAll -= 1 << other;
+                entry.next = dropped; entry.size = 1 << other; dropped = at;
+                at = lib.freeLists[other];
+            }
+        }
+        const held = lib.kept[bits];
+        if (held + recorded > keptMost || keptAll + recorded > allowed) {
+            unlock(LOCK_MEMORY);
+            kernel2(Linux.MUNMAP, start, recorded);
+            unmapAll(dropped);
+            return;
+        }
+        lib.kept[bits] = held + recorded;
+        keptAll += recorded;
+    }
+    Target.view<FreeBlock>(start).next = lib.freeLists[bits]; lib.freeLists[bits] = start;
+    unlock(LOCK_MEMORY);
+    unmapAll(dropped);
+}
+/** Unmaps the blocks of the list at FIRST: each block's first word is the next one, its second its size. */
+function unmapAll(first: i64): void {
+    let at = first;
+    while (at !== 0) {
+        const entry = Target.view<FreeBlock>(at);
+        const next = entry.next; kernel2(Linux.MUNMAP, at, entry.size); at = next;
+    }
+}
+export function malloc_usable_size(block: i64): i64 {
+    if (block === 0) { return 0; }
+    return (recordedOf(block) & ~MAPPED) - HEADER - displacementOf(block);
+}
+export function calloc(count: i64, size: i64): i64 {
+    if (count < 0 || size < 0 || (size !== 0 && count > 0x7fffffffffffffff / size)) { return none(ENOMEM); }
+    return allocate(count * size, 16, true);
+}
+export function realloc(block: i64, size: i64): i64 {
+    if (block === 0) { return malloc(size); }
+    if (size === 0) { free(block); return 0; }
+    // A size above the greatest object (its top bit set) or near INT64_MAX is refused before adding HEADER.
+    if (size < 0 || size > 0x4000000000000000) { return none(ENOMEM); }
+    const usable = malloc_usable_size(block);
+    if (size <= usable && (size >= usable / 2 || usable <= 64)) { return block; }
+    const recorded = recordedOf(block);
+    // A map of its own moves its pages to the new size (no copy); a growing read buffer was copied at each doubling.
+    const own = (recorded & MAPPED) !== 0 || recorded > (1 << LARGEST);
+    if (own && displacementOf(block) === 0 && size + HEADER > (1 << LARGEST)) {
+        let wanted = roundUp(size + HEADER, pageSize());
+        if (wanted <= (1 << classLargest)) {
+            let bits = LARGEST + 1;
+            while ((1 << bits) < wanted) { bits += 1; }
+            wanted = 1 << bits;
+        }
+        // mremap refuses a map that madvise split into several (the runtime's huge pages, memory.vok huge): it copies then.
+        const at = kernel4(Linux.MREMAP, block - HEADER, recorded & ~MAPPED, wanted, MREMAP_MAYMOVE);
+        if (!isKernelError(at)) {
+            lock(LOCK_MEMORY); largeUsed += wanted - (recorded & ~MAPPED); unlock(LOCK_MEMORY);
+            Target.view<Header>(at).recorded = wanted > (1 << classLargest) ? wanted | MAPPED : wanted;
+            freed(block); allocated(at + HEADER, size);
+            return at + HEADER;
+        }
+    }
+    const moved = malloc(size);
+    if (moved === 0) { return 0; }
+    copy(moved, block, usable < size ? usable : size);
+    free(block);
+    return moved;
+}
+export function reallocarray(block: i64, count: i64, size: i64): i64 {
+    if (count < 0 || size < 0 || (size !== 0 && count > 0x7fffffffffffffff / size)) { return none(ENOMEM); }
+    return realloc(block, count * size);
+}
+function aligned(align: i64): bool { return align > 0 && (align & (align - 1)) === 0; }
+export function posix_memalign(out: i64, align: i64, size: i64): i32 {
+    if (align < 8 || !aligned(align)) { return EINVAL; }
+    const block = allocate(size, align < 16 ? 16 : align);
+    if (block === 0) { return ENOMEM; }
+    store64(out, u64(block));
+    return 0;
+}
+export function aligned_alloc(align: i64, size: i64): i64 {
+    if (!aligned(align)) { return none(EINVAL); }
+    return allocate(size, align < 16 ? 16 : align);
+}
+export function memalign(align: i64, size: i64): i64 { return aligned_alloc(align, size); }
+/** Unmaps every kept block of the classes past 64 KiB; 1 when it unmapped any. */
+export function malloc_trim(pad: i64): i32 {
+    let any: i32 = 0;
+    for (let bits = LARGEST + 1; bits <= CLASS_LIMIT; bits += 1) {
+        lock(LOCK_MEMORY);
+        const lib = libraryState();
+        let block = lib.freeLists[bits];
+        keptAll -= lib.kept[bits];
+        lib.freeLists[bits] = 0; lib.kept[bits] = 0;
+        unlock(LOCK_MEMORY);
+        while (block !== 0) {
+            const entry = Target.view<FreeBlock>(block);
+            const next = entry.next; kernel2(Linux.MUNMAP, block, 1 << bits); block = next; any = 1;
+        }
+    }
+    return any;
+}
+/** M_TOP_PAD sets the bytes kept in each class past 64 KiB (KEPT_MOST at least), M_MMAP_THRESHOLD the largest class
+ * (1 MiB to 8 MiB); the rest are accepted and ignored. */
+export function mallopt(parameter: i32, value: i32): i32 {
+    if (parameter === M_TOP_PAD && value >= 0) { keptMost = i64(value) > KEPT_MOST ? i64(value) : KEPT_MOST; }
+    if (parameter === M_MMAP_THRESHOLD && value >= 0) {
+        let bits: i64 = 20;
+        while (bits < CLASS_LIMIT && (1 << bits) < i64(value)) { bits += 1; }
+        classLargest = bits;
+    }
+    return 1;
+}

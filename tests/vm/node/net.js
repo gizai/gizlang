@@ -1,4 +1,4 @@
-// Node's net and http over the VM's network bindings (vm/node/net.giz): a TCP server that echoes, a client of it, an HTTP
+// Node's net and http over the VM's network bindings (vm/node/net.vok): a TCP server that echoes, a client of it, an HTTP
 // server that two pipelined requests in one write reach, and http.get against it.
 const net = require('net');
 const http = require('http');

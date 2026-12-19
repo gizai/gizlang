@@ -1,24 +1,24 @@
 ---
-description: Sessions and access policies in a GizApp application.
+description: Sessions and access policies in a VokApp application.
 ---
 # Sessions and access policies
 
-[Build web apps with GizApp](app.md)
+[Build web apps with VokApp](app.md)
 
 ## Sessions and sign-in
 
 For accounts, teams, API tokens and sign-in with a provider, use [Accounts and sign-in](auth.md). The `Auth`
 module keeps sessions as rows, and it still reads the signed token below until that token is 30 days old.
 
-`gizlang/http` reads and writes cookies. `gizlang/security` signs a session token with HMAC-SHA256.
-In `howto/server.giz` above:
+`vok/http` reads and writes cookies. `vok/security` signs a session token with HMAC-SHA256.
+In `howto/server.vok` above:
 
 - `POST /login` makes a token for `kim` with `Security.token(secret, principal, issuedMs)`. It
   sets it with `Http.setCookie`. The cookie has `Path=/`, `HttpOnly` and
-  `SameSite=Lax`, and `Secure` when you pass `secure`; `giz doc Http.setCookie` gives the rules.
+  `SameSite=Lax`, and `Secure` when you pass `secure`; `vok doc Http.setCookie` gives the rules.
 - `GET /me` reads the cookie with `Http.cookie`, and checks it with `Security.verified`. A token
   is valid for 30 days (`Security.SESSION_LIFE`). For typed claim payloads (such as custom passes or API tickets),
-  `Security.signClaims<T>(key, claims)` and `Security.verifyClaims<T>(key, token)` encode and decode any Gizlang
+  `Security.signClaims<T>(key, claims)` and `Security.verifyClaims<T>(key, token)` encode and decode any Vok
   record `T` in the same wire format.
 
 ```sh
@@ -53,21 +53,21 @@ Sign in first
 - The example makes a new random secret at each start. Thus a restart signs out all users. In a
   real app, keep the secret in your database or in a protected file.
 - The example signs in without a password, to show the cookie flow only. Use
-  `Crypto.argon2id` from `gizlang/crypto` if you store passwords (or the `@giz/app` auth module, which
-  does it for you), or deploy to GizStack and use its sign-in.
+  `Crypto.argon2id` from `vok/crypto` if you store passwords (or the `@vok/app` auth module, which
+  does it for you), or deploy to Vok Cloud and use its sign-in.
 - Add the `Secure` attribute to the cookie when you serve HTTPS.
 
 ## Protect routes with one policy
 
-:::status{of="gizapp"}
+:::status{of="vokapp"}
 :::
 
 Compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`) and attach policies once (`before`, `wrap`, `protectOrigin`, `cors`, `limit`, `cached`). Pass the route tree into `Server.service<C>(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` live as server-wide config instead of per-route wrappers. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode JSON answers with `Server.jsonReply`, and handle requests with `compiled.handle(context, request)`:
 
-```typescript gizlang
-import {Option} from "gizlang/core";
-import * as Http from "gizlang/http";
-import * as Server from "@giz/app/server";
+```typescript vok
+import {Option} from "vok/core";
+import * as Http from "vok/http";
+import * as Server from "@vok/app/server";
 
 type Site = { secret: bytes; version: i64; };
 type NoteInput = { title: string; };
@@ -132,9 +132,9 @@ A feature flag and a maintenance page are written the same way. For a rate limit
 `.limit(max, windowMs, proxies)` answers `429 Too Many Requests` with `Retry-After` to a client
 that makes more than `max` requests within `windowMs` milliseconds. Other clients are not affected:
 
-```typescript gizlang
-import * as Http from "gizlang/http";
-import * as Server from "@giz/app/server";
+```typescript vok
+import * as Http from "vok/http";
+import * as Server from "@vok/app/server";
 
 type Site = { name: string; };
 

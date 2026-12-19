@@ -1,0 +1,1051 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The managed heap of a World (heap.h), for Ref<T>: precise, non-moving and generational. An object is a block with its
+// type and payload; a Ref is its slot's generation and index, so an old Ref names nothing. Roots are the frames of
+// compiler values (compiler/managed.vok pushes them at the heap's word 1), the frames of parked task stacks, holds and
+// pins; there is no conservative scan. Each object and the buffers its value holds count against the World's budget.
+// [MEMORY](docs/internals/memory.md) owns the model.
+import * as Target from "vok/target";
+import {
+    Export,
+    Fixed,
+    Packed,
+    machine_os as os,
+    machine_atomicLoad as loadAcquire,
+    machine_fetchAdd as fetchAdd
+} from "vok/target";
+import {Context, threadOf, blockSize, blockAlloc, blockFree, memoryLimit, memoryPressed, memoryMore, run1, run2, run3, int2, word, setWord, half, setHalf} from "memory";
+import {traceCounted, retain, drop, held, ownedBytes, ownedFields, owners, mayHoldRefs, retainCode, releaseCode, transfer} from "value";
+import {WASM, FAULT_MEMORY} from "os";
+
+declare function calloc(count: i64, size: i64): i64 effects { io } from "c";
+declare function realloc(address: i64, size: i64): i64 effects { io } from "c";
+declare function free(address: i64): void effects { io } from "c";
+declare function memmove(to: i64, from: i64, count: i64): i64 effects { io } from "c";
+declare function memset(to: i64, value: i32, count: i64): i64 effects { io } from "c";
+declare function memcmp(left: i64, right: i64, count: i64): i32 effects { read } from "c";
+declare function getenv(name: i64): i64 effects { read } from "c";
+declare function vok_services_heap(context: i64): i64 effects { read } from "c";
+/** Who takes a Ref, and who took the one a call found busy: the scheduler names that task in the fault (task.c). */
+declare function vok_task_taker(): i64 effects { read } from "c";
+declare function vok_task_busy(mark: i64): void effects { read } from "c";
+declare function vok_task_phase(phase: i64): i64 effects { read } from "c";
+
+// The errors of heap.h.
+const ARGUMENT: i64 = -40201;
+const THREAD: i64 = -40202;
+const BUSY: i64 = -40203;
+const LIMIT: i64 = -40204;
+const MEMORY: i64 = -40205;
+const TYPE: i64 = -40206;
+const ROOT: i64 = -40207;
+const STALE: i64 = -40208;
+
+// Collection is automatic: an allocation that finds the heap at twice what the last collection left (at least 4,096
+// objects or 4 MiB of objects) collects first; a minor collection runs after 4,096 young objects or 4 MiB of them.
+const COLLECTION_MIN_OBJECTS: i64 = 4096;
+const COLLECTION_MIN_BYTES: i64 = 4194304;
+const YOUNG_OBJECTS: i64 = 4096;
+const YOUNG_BYTES: i64 = 4194304;
+// A major collection also runs once the budget fell, since the last one, by a quarter of what was in use then (at
+// least MAJOR_CHARGED). A buffer that grows in an object after it is made (a frame's lists and bytes) is charged to the
+// budget and counted nowhere else, and such an object that a minor collection met alive is old: a page whose frames
+// each left megabytes of them grew to 3/4 of its limit, 3 GiB, before a collection freed them.
+const MAJOR_CHARGED: i64 = 67108864;
+const KEY_MAX: i64 = 1048576;
+const SLOTS_FIRST: i64 = 1024;
+const SLOTS_MOST: i64 = 4294967294;
+const UINT32_MAX: i64 = 4294967295;
+const INT64_MAX: i64 = 9223372036854775807;
+// Generations have 31 bits: bit 63 of an edge marks the short form of a boxed word (expand).
+const GENERATION_MASK: i64 = 0x7fffffff;
+const BOXED_PAYLOAD: u64 = 0xffffffffffffu;
+
+// A Vok_HeapType (heap.h): the layout, the key and its size, then the type's own walks (each may be 0). The field
+// spans (fields, fieldCount) belong to the compiler and are not read here.
+@Packed type HeapType = {
+    layout: i64;
+    key: i64;
+    keySize: i64;
+    _g0: Fixed<u8, 16>;
+    retain: i64;
+    drop: i64;
+    trace: i64;
+};
+// A Vok_ValueLayout's size and alignment (value_layout.h). value.vok owns that struct, so these stay offsets.
+const L_SIZE: i64 = 8;
+const L_ALIGNMENT: i64 = 16;
+// A Vok_HeapValueRoot: a value's layout and its address (NULL until its slot is first used).
+@Packed type HeapValueRoot = { layout: i64; value: i64; };
+// A Vok_HeapRoots frame (heap.h): the heap, the frame below it, its values, their count (32 bits), the activation.
+@Packed type HeapRoots = {
+    heap: i64;
+    previous: i64;
+    values: i64;
+    valueCount: u32;
+    _g0: Fixed<u8, 4>;
+    activation: i64;
+};
+// A Vok_HeapStack (heap.h): the root chain of a suspended task, its links, and linked (32 bits).
+@Packed type HeapStack = { roots: i64; previous: i64; next: i64; linked: u32; _g0: Fixed<u8, 4>; };
+// A Vok_HeapHold (heap.h): its heap, its links in the hold list, then its root.
+@Packed type HeapHold = { heap: i64; previous: i64; next: i64; root: HeapValueRoot; };
+
+// A slot of the handle table: its object, or 0 when free; its generation (32 bits), which changes each time its object is
+// freed and starts at a per-heap seed, so another heap's Ref names nothing here either; next (32 bits), the next free
+// slot (index + 1).
+@Packed type HeapSlot = { object: i64; generation: u32; next: u32; };
+// An object: its type, its block's size (charged to the budget), the bytes of the buffers its payload owns (counted toward
+// a collection only), then 32-bit marks: the collection epoch that reached it (marked); its old value is being dropped
+// (writer); its value reaches no Ref (leaf: marked, never traced); moved out by _ref_take (taken: the payload is not its
+// own); lent in place by Memory.update (lent); survived a collection (old: a minor one neither frees nor traces it); in
+// the remembered set (remembered); its Memory.pin holds (pins). The payload follows at sizeOf<HeapObject>().
+@Packed type HeapObject = {
+    schema: i64;
+    bytes: i64;
+    held: i64;
+    marked: u32;
+    writer: u32;
+    leaf: u32;
+    taken: u32;
+    lent: u32;
+    old: u32;
+    remembered: u32;
+    pins: u32;
+    // The header is 56 bytes; the payload starts at 64, so this pad must stay for sizeOf<HeapObject>() to be 64.
+    _g0: Fixed<u8, 8>;
+};
+// A same-type cache entry: a pair of distinct type descriptors that sameType found equal.
+@Packed type HeapSame = { actual: i64; expected: i64; };
+// A buffer that a collection's trace walked (seen): its address, element layout, length walked, and collection epoch.
+// Stamping each entry with state.epoch avoids zeroing the whole seen table on every minor collection.
+@Packed type HeapSeen = { address: i64; element: i64; length: i64; epoch: i64; };
+
+const SAME_WAYS: i64 = 16;
+const SEEN_FIRST: i64 = 256;
+// The heap. Word 1 is the root chain, which generated code pushes (compiler/managed.vok): it stays at offset 8. Every
+// object is young until it survives a collection. A minor collection traces the roots and the remembered set and sweeps
+// the young list only; its survivors become old. The remembered set holds each old object stored into since the last
+// collection (the barrier in replace and swap), the one way an old object can come to name a young one: a new object
+// names only older ones. While a Memory.region runs the survivors of a minor collection stay young, so the region's end
+// frees all it made and did not keep.
+@Packed type Heap = {
+    owner: i64;
+    roots: i64;
+    parked: i64;
+    holds: i64;
+    slots: i64;
+    work: i64;
+    young: i64;
+    remembered: i64;
+    youngCount: i64;
+    rememberedCount: i64;
+    regions: i64;
+    youngBytes: i64;
+    youngObjectsDue: i64;
+    youngBytesDue: i64;
+    capacity: i64;
+    used: i64;
+    freeSlot: i64;
+    seed: i64;
+    epoch: i64;
+    liveObjects: i64;
+    liveBytes: i64;
+    collections: i64;
+    minorCollections: i64;
+    workCount: i64;
+    exclusive: i64;
+    tracing: i64;
+    minor: i64;
+    pinned: i64;
+    // The next automatic major collection.
+    collectObjects: i64;
+    collectBytes: i64;
+    // A quarter of the budget limit; the budget the last collection left; vok_memory_pressed when this heap last
+    // collected for it.
+    pressure: i64;
+    settled: i64;
+    pressed: i64;
+    // VOK_GC_STRESS (the default of vok test): collect at every Ref allocation and store while 64 objects or fewer live,
+    // and past that at one in live/64, so a Ref that generated code holds without a root fails at once in small cases and
+    // soon in large ones, for at most 64 marks per operation. The walk of the root values counts too (root steps): a large
+    // frame value over few objects made each operation walk it in full, and a stored-query test took 1,109 s, not 36 s.
+    stress: i64;
+    stressTick: i64;
+    rootSteps: i64;
+    // A collection that validates a stored value's edges, not marks them (validateValue).
+    validating: i64;
+    // The object given back last (giveBack), whose buffers are not counted yet; 0: none.
+    uncounted: i64;
+    // The buffers a collection's traces walked (seen): entries of HeapSeen, an open table of seenCapacity entries (a power
+    // of two) with seenCount in use. Empty between collections.
+    seen: i64;
+    seenCapacity: i64;
+    seenCount: i64;
+    // The budget at the last major collection (INT64_MAX: none yet), for the rule of charged bytes (collectIfDue).
+    majorSettled: i64;
+    // Pairs of distinct type descriptors that sameType found equal, direct-mapped by their addresses: SAME_WAYS entries of two
+    // words. Each module keeps a private descriptor of a type, so a Ref that one module made and another stores compared
+    // their keys at each take and store (memcmp of a structural key: a fifth of VokDB's answer delivery, whose transport
+    // ledger fs/disk keeps). Live reloads unmap old descriptors and may reuse addresses, so generationClose bumps sameEpoch
+    // (vok_heap_forget) and sameType clears same when a heap's sameEpoch lags.
+    sameEpoch: i64;
+    same: Fixed<HeapSame, SAME_WAYS>;
+};
+
+let sameEpoch: u64 = 0u;
+/** Invalidates every heap's same-type cache before a live generation's descriptors are unmapped. */
+@Export("vok_heap_forget")
+export function forget(): void { fetchAdd(i64(_mem_static(sameEpoch)), 1u); }
+
+/** The budget of CONTEXT: the bytes new buffers may still take (memory_remaining, read as signed). */
+function budgetOf(context: i64): i64 { return signed(Target.view<Context>(context).memoryRemaining, 64); }
+/** Moves the budget of CONTEXT by DELTA bytes. */
+function addBudget(context: i64, delta: i64): void { Target.view<Context>(context).memoryRemaining = unsigned(budgetOf(context) + delta, 64); }
+
+function owned(heap: i64): i64 {
+    if (heap === 0) { return ARGUMENT; }
+    if (Target.view<Heap>(heap).owner !== threadOf()) { return THREAD; }
+    return Target.view<Heap>(heap).tracing !== 0 ? BUSY : 0;
+}
+function layoutOf(type: i64): i64 { return Target.view<HeapType>(type).layout; }
+function sizeOfType(type: i64): i64 { return word(layoutOf(type), L_SIZE); }
+function validType(type: i64): bool {
+    if (type === 0 || layoutOf(type) === 0) { return false; }
+    const size = sizeOfType(type); const schema = Target.view<HeapType>(type);
+    return size > 0 && size <= UINT32_MAX && schema.key !== 0 && schema.keySize > 0 && schema.keySize <= KEY_MAX;
+}
+/** The exact schema: the same descriptor, or equal key bytes and geometry (a pair found so before is in same). */
+function sameType(heap: i64, actual: i64, expected: i64): bool {
+    if (actual === expected) { return true; }
+    const epoch = signed(loadAcquire(i64(_mem_static(sameEpoch))), 64);
+    const state = Target.view<Heap>(heap);
+    if (state.sameEpoch !== epoch) {
+        memset(heap + offsetOf<Heap>("same"), 0, SAME_WAYS * sizeOf<HeapSame>());
+        state.sameEpoch = epoch;
+    }
+    const way = state.same[(actual ^ expected) >> 4 & (SAME_WAYS - 1)];
+    if (way.actual === actual && way.expected === expected) { return true; }
+    const left = layoutOf(actual); const right = layoutOf(expected);
+    const leftType = Target.view<HeapType>(actual); const rightType = Target.view<HeapType>(expected);
+    const same = word(left, L_SIZE) === word(right, L_SIZE) && word(left, L_ALIGNMENT) === word(right, L_ALIGNMENT)
+        && leftType.keySize === rightType.keySize && memcmp(leftType.key, rightType.key, leftType.keySize) === 0;
+    if (same) { way.actual = actual; way.expected = expected; }
+    return same;
+}
+function slotAt(heap: i64, index: i64): i64 { return Target.view<Heap>(heap).slots + index * sizeOf<HeapSlot>(); }
+function objectAt(heap: i64, index: i64): i64 { return Target.view<HeapSlot>(slotAt(heap, index)).object; }
+function payloadOf(object: i64): i64 { return object + sizeOf<HeapObject>(); }
+/** The live object REFERENCE names, or 0. */
+function lookup(heap: i64, reference: u64): i64 {
+    const index = i64(reference & 0xffffffffu);
+    if (index === 0 || index > Target.view<Heap>(heap).used) { return 0; }
+    const slot = Target.view<HeapSlot>(slotAt(heap, index - 1)); const object = slot.object;
+    return object !== 0 && i64(slot.generation) === i64(reference >> 32u) ? object : 0;
+}
+/** The full Ref of the short form of a Ref in a boxed word: its slot in the low 32 bits and the low 16 bits of its
+ * generation above them. Only a traced, strong edge has this form, so its object is alive and the 16 bits are a guard,
+ * never the identity (a Weak is the full Ref). 0 when it names nothing. */
+function expandShort(heap: i64, payload: u64): u64 {
+    const index = i64(payload & 0xffffffffu);
+    if (index === 0 || index > Target.view<Heap>(heap).used) { return 0u; }
+    const slot = Target.view<HeapSlot>(slotAt(heap, index - 1)); const generation = i64(slot.generation);
+    if (slot.object === 0 || (generation & 0xffff) !== i64((payload >> 32u) & 0xffffu)) { return 0u; }
+    return (unsigned(generation, 64) << 32u) | unsigned(index, 64);
+}
+function lookupEdge(heap: i64, edge: u64): i64 {
+    let full = edge;
+    if ((edge >> 63u) !== 0u) { full = expandShort(heap, edge & BOXED_PAYLOAD); if (full === 0u) { return 0; } }
+    return lookup(heap, full);
+}
+/** BYTES from the budget of CONTEXT, moving a slice from a shared budget when it is short: whether it was charged. */
+function charge(context: i64, bytes: i64): bool {
+    if (bytes > budgetOf(context) && memoryMore(context, bytes) === 0) { return false; }
+    addBudget(context, 0 - bytes); return true;
+}
+function typeRetain(type: i64, value: i64): void {
+    const own = Target.view<HeapType>(type).retain;
+    if (own !== 0) { run1(unsigned(own, 64), value); } else { retain(layoutOf(type), value); }
+}
+function typeDrop(type: i64, context: i64, value: i64): void {
+    const own = Target.view<HeapType>(type).drop;
+    if (own !== 0) { run2(unsigned(own, 64), context, value); } else { drop(layoutOf(type), value, context); }
+}
+/** Every Ref of VALUE, by its type's own trace or its layout, to the heap's edge visitor; the values walked add to the
+ * root steps when STEPS. */
+function typeTrace(heap: i64, type: i64, value: i64, steps: bool): i64 {
+    const own = Target.view<HeapType>(type).trace;
+    if (own !== 0) { return i64(int2(unsigned(own, 64), value, heap)); }
+    return traced(heap, layoutOf(type), value, steps);
+}
+function traced(heap: i64, layout: i64, value: i64, steps: bool): i64 {
+    const counter = heap + offsetOf<Heap>("rootSteps"); const before = word(counter, 0);
+    const error = traceCounted(layout, value, heap, counter);
+    if (!steps) { setWord(counter, 0, before); }
+    return error;
+}
+function releaseObject(heap: i64, index: i64, context: i64): void {
+    const state = Target.view<Heap>(heap);
+    const slot = Target.view<HeapSlot>(slotAt(heap, index)); const object = slot.object;
+    const obj = Target.view<HeapObject>(object);
+    slot.object = 0;
+    // A generation that would come back to the seed retires the slot.
+    const generation = (i64(slot.generation) + 1) & GENERATION_MASK; slot.generation = unsigned(generation, 64);
+    if (generation !== state.seed) { slot.next = unsigned(state.freeSlot, 64); state.freeSlot = index + 1; }
+    if (state.uncounted === object) { state.uncounted = 0; }
+    state.liveObjects -= 1; state.liveBytes += 0 - obj.bytes - obj.held;
+    if (obj.taken === 0u) { typeDrop(obj.schema, context, payloadOf(object)); }
+    releaseCode(layoutOf(obj.schema));
+    if (context !== 0) { addBudget(context, obj.bytes); }
+    blockFree(object, unsigned(obj.bytes, 64));
+}
+let serial: u64 = 0u;
+@Export("vok_heap_create")
+export function create(): i64 {
+    const heap = calloc(1, sizeOf<Heap>()); if (heap === 0) { return 0; }
+    const state = Target.view<Heap>(heap);
+    state.owner = threadOf();
+    const number = fetchAdd(i64(_mem_static(serial)), 1u) + 1u;
+    state.seed = i64((number * 2654435761u) & unsigned(GENERATION_MASK, 64));
+    state.collectObjects = COLLECTION_MIN_OBJECTS; state.collectBytes = COLLECTION_MIN_BYTES;
+    state.youngObjectsDue = YOUNG_OBJECTS; state.youngBytesDue = YOUNG_BYTES;
+    state.pressure = memoryLimit() / 4; state.settled = INT64_MAX; state.majorSettled = INT64_MAX; state.pressed = i64(memoryPressed());
+    // The Wasm runtime has no environment; its heap never runs stressed.
+    if (os() !== WASM) {
+        const stress = getenv(i64(_mem_static("VOK_GC_STRESS")));
+        const set = stress !== 0 && _mem_load8(unsigned(stress, 64), 0) !== 0u
+            && !(_mem_load8(unsigned(stress, 64), 0) === 48u && _mem_load8(unsigned(stress, 64), 1) === 0u);
+        state.stress = set ? 1 : 0;
+    }
+    return heap;
+}
+@Export("vok_heap_can_destroy")
+export function canDestroy(heap: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    const state = Target.view<Heap>(heap);
+    return state.roots !== 0 || state.parked !== 0 || state.holds !== 0 ? BUSY : 0;
+}
+/** Busy with frames, holds or borrows. What is left is dropped, crediting no budget. */
+@Export("vok_heap_destroy")
+export function destroy(heap: i64): i32 {
+    const error = canDestroy(heap); if (error !== 0) { return error; }
+    const state = Target.view<Heap>(heap);
+    for (let i: i64 = 0; i < state.used; i += 1) { if (objectAt(heap, i) !== 0) { releaseObject(heap, i, 0); } }
+    free(state.slots); free(state.work); free(state.young); free(state.remembered); free(state.seen); free(heap);
+    return 0;
+}
+/** Every Ref in a value generated code holds is rooted, so a stored value's edges are valid by construction; the walk
+ * that checks them runs under GC stress (the default of vok test) only. In production it cost a walk of the whole value
+ * per store (7 µs per Resources reserve in COPY). */
+function validateValue(heap: i64, type: i64, value: i64): i64 {
+    const state = Target.view<Heap>(heap);
+    if (state.stress === 0 || mayHoldRefs(layoutOf(type)) === 0) { return 0; }
+    state.tracing = 1; state.validating = 1;
+    const error = traced(heap, layoutOf(type), value, false);
+    state.tracing = 0; state.validating = 0; return error;
+}
+function stressed(heap: i64): bool {
+    const state = Target.view<Heap>(heap);
+    if (state.stress === 0) { return false; }
+    state.stressTick += 1;
+    if (state.stressTick * 64 < state.liveObjects + state.rootSteps) { return false; }
+    state.stressTick = 0; return true;
+}
+/** A stressed heap runs three minor collections to each major one, so both kinds and the barrier are checked. */
+function collectStressed(heap: i64, context: i64): i64 { return collectWith(heap, context, 0, Target.view<Heap>(heap).collections % 4 !== 3); }
+/** Collection is automatic: an allocation that finds the heap at twice what the last collection left, or the World's
+ * budget below a quarter of its limit and a sixteenth of the limit lower than the last collection left it, collects
+ * first. So does the first allocation after the allocator found the process past 3 / 4 of its limit, once for each step
+ * it grew there. A Ref's buffers are charged when they are made, not by the heap, so the budget is what shows dead ones.
+ * The caller roots every Ref it still holds. Skipped while an exclusive borrow is open, as a collection refuses then. */
+function collectIfDue(heap: i64, context: i64): i64 {
+    countGiven(heap);
+    const state = Target.view<Heap>(heap);
+    if (state.exclusive !== 0 || state.tracing !== 0) { return 0; }
+    if (stressed(heap)) { return collectStressed(heap, context); }
+    const pressed = i64(memoryPressed());
+    if (pressed !== state.pressed) { state.pressed = pressed; return collectWith(heap, context, 0, false); }
+    const budget = budgetOf(context); const pressure = state.pressure;
+    let from = state.majorSettled; if (from === INT64_MAX) { from = budget; state.majorSettled = budget; }
+    const used = 4 * pressure - from; const step = used / 4 > MAJOR_CHARGED ? used / 4 : MAJOR_CHARGED;
+    if (
+        state.liveObjects >= state.collectObjects || state.liveBytes >= state.collectBytes
+            || (budget < pressure && budget <= state.settled - pressure / 4) || from - budget >= step
+    ) {
+        return collectWith(heap, context, 0, false);
+    }
+    if (state.youngCount >= state.youngObjectsDue || state.youngBytes >= state.youngBytesDue) {
+        return collectWith(heap, context, 0, true);
+    }
+    return 0;
+}
+/** The buffers OBJECT's payload owns now count toward the next collection, beside its block: a Ref of a large buffer
+ * presses the collector by that buffer, as dropping the Ref frees it. They were charged where they were made. */
+function countHeld(heap: i64, object: i64): void {
+    const obj = Target.view<HeapObject>(object);
+    const now = obj.taken !== 0u ? 0 : signed(held(layoutOf(obj.schema), payloadOf(object)), 64);
+    const change = now - obj.held;
+    const state = Target.view<Heap>(heap);
+    state.liveBytes += change; if (obj.old === 0u) { state.youngBytes += change; }
+    obj.held = now;
+}
+/** Counts the object given back last. A give-back does not count its object while the next one gives the same
+ * object back: a record of 40 vectors was walked whole at each small write, 8% of a page's layout (2026-11-11). Every
+ * reader of the counts comes here first, and so does a collection, which may free the object. */
+function countGiven(heap: i64): void {
+    const object = Target.view<Heap>(heap).uncounted;
+    if (object !== 0) { Target.view<Heap>(heap).uncounted = 0; countHeld(heap, object); }
+}
+/** The write barrier: an old object stored into may now name a young one. */
+function remember(heap: i64, object: i64, index: i64): void {
+    const obj = Target.view<HeapObject>(object);
+    if (obj.old === 0u || obj.remembered !== 0u || obj.leaf !== 0u) { return; }
+    obj.remembered = 1;
+    const state = Target.view<Heap>(heap); const count = state.rememberedCount;
+    setHalf(state.remembered, count * 4, index); state.rememberedCount = count + 1;
+}
+function indexOf(reference: u64): i64 { return i64(reference & 0xffffffffu) - 1; }
+/** BYTES from the budget, collecting once when it is short. */
+function chargeCollecting(heap: i64, context: i64, bytes: i64): i64 {
+    if (charge(context, bytes)) { return 0; }
+    const state = Target.view<Heap>(heap);
+    if (state.exclusive === 0 && state.tracing === 0) {
+        const error = collectWith(heap, context, 0, false); if (error !== 0) { return error; }
+        if (charge(context, bytes)) { return 0; }
+    }
+    return FAULT_MEMORY;
+}
+/** A free slot's index. Errors are separate from the index and from an object's address. */
+function takeSlot(heap: i64): i64 throws i64 {
+    const state = Target.view<Heap>(heap);
+    const vacant = state.freeSlot;
+    if (vacant !== 0) { state.freeSlot = i64(Target.view<HeapSlot>(slotAt(heap, vacant - 1)).next); return vacant - 1; }
+    const capacity = state.capacity;
+    if (state.used === capacity) {
+        if (capacity >= SLOTS_MOST) { throw LIMIT; }
+        let grown = capacity !== 0 ? 2 * capacity : SLOTS_FIRST; if (grown > SLOTS_MOST) { grown = SLOTS_MOST; }
+        const slots = realloc(state.slots, grown * sizeOf<HeapSlot>()); if (slots === 0) { throw MEMORY; }
+        state.slots = slots;
+        const work = realloc(state.work, grown * 8); if (work === 0) { throw MEMORY; }
+        state.work = work;
+        const young = realloc(state.young, grown * 4); if (young === 0) { throw MEMORY; }
+        state.young = young;
+        const remembered = realloc(state.remembered, grown * 4); if (remembered === 0) { throw MEMORY; }
+        state.remembered = remembered; state.capacity = grown;
+    }
+    const index = state.used; state.used = index + 1;
+    const slot = Target.view<HeapSlot>(slotAt(heap, index)); slot.generation = unsigned(state.seed, 64); slot.object = 0;
+    return index;
+}
+function allocate(heap: i64, context: i64, type: i64, value: i64, output: i64, retaining: bool): i64 {
+    if (output !== 0) { setWord(output, 0, 0); }
+    let error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || output === 0 || value === 0 || !validType(type)) { return ARGUMENT; }
+    const size = sizeOfType(type); const bytes = signed(blockSize(unsigned(sizeOf<HeapObject>() + size, 64)), 64);
+    error = collectIfDue(heap, context); if (error !== 0) { return error; }
+    error = validateValue(heap, type, value); if (error !== 0) { return error; }
+    error = chargeCollecting(heap, context, bytes); if (error !== 0) { return error; }
+    let index: i64 = 0;
+    try { index = takeSlot(heap); } catch (slotError) { addBudget(context, bytes); return slotError; }
+    const state = Target.view<Heap>(heap);
+    const object = blockAlloc(unsigned(bytes, 64));
+    if (object === 0) {
+        addBudget(context, bytes);
+        Target.view<HeapSlot>(slotAt(heap, index)).next = unsigned(state.freeSlot, 64); state.freeSlot = index + 1; return MEMORY;
+    }
+    const obj = Target.view<HeapObject>(object);
+    memset(object, 0, sizeOf<HeapObject>()); obj.schema = type; obj.bytes = bytes;
+    retainCode(layoutOf(type));
+    obj.leaf = mayHoldRefs(layoutOf(type)) === 0 ? 1 : 0;
+    memmove(payloadOf(object), value, size); if (retaining) { typeRetain(type, payloadOf(object)); }
+    const slot = Target.view<HeapSlot>(slotAt(heap, index)); slot.object = object;
+    const young = state.youngCount; setHalf(state.young, young * 4, index); state.youngCount = young + 1;
+    state.youngBytes += bytes; state.liveObjects += 1; state.liveBytes += bytes;
+    countHeld(heap, object);
+    _mem_store(unsigned(output, 64), 0, (slot.generation << 32u) | unsigned(index + 1, 64));
+    return 0;
+}
+/** A new object holding VALUE: its fixed bytes are copied and its buffers get one more owner. */
+@Export("vok_heap_allocate")
+export function allocateRetained(heap: i64, context: i64, type: i64, value: i64, output: i64): i32 {
+    return allocate(heap, context, type, value, output, true);
+}
+/** allocate for a compiler that dups by type: the object takes VALUE as is. */
+@Export("vok_heap_put")
+export function put(heap: i64, context: i64, type: i64, value: i64, output: i64): i32 {
+    return allocate(heap, context, type, value, output, false);
+}
+/** The live, idle object REFERENCE names if it is of TYPE. */
+function idleObject(heap: i64, reference: u64, type: i64): i64 throws i64 {
+    const object = lookup(heap, reference); if (object === 0) { throw STALE; }
+    const obj = Target.view<HeapObject>(object);
+    if (!sameType(heap, obj.schema, type)) { throw TYPE; }
+    if (obj.taken !== 0u || obj.writer !== 0u || obj.lent !== 0u) { vok_task_busy(i64(obj.taken)); throw BUSY; }
+    return object;
+}
+/** The payload and exact type of REFERENCE (to VALUE and ACTUAL) for a copy the caller makes at once: on the owner
+ * thread, with no safepoint before the copy, nothing can move, change or free it, so no borrow is recorded. */
+@Export("vok_heap_read")
+export function read(heap: i64, reference: u64, type: i64, value: i64, actual: i64): i32 {
+    try { const object = readableObject(heap, reference, type); setWord(value, 0, payloadOf(object)); setWord(actual, 0, Target.view<HeapObject>(object).schema); }
+    catch (error) { return error; }
+    return 0;
+}
+function readableObject(heap: i64, reference: u64, type: i64): i64 throws i64 {
+    const error = owned(heap); if (error !== 0) { throw error; }
+    if (!validType(type)) { throw ARGUMENT; }
+    return idleObject(heap, reference, type);
+}
+/** The payload of REFERENCE, an idle object of TYPE, into OUTPUT: the address a function's field reads load from until
+ * its next call (vok_services_ref_payload). The common case (the object's own type, idle, on the owner thread) skips
+ * the checks of read: a class's field reads were 9% of a page's CPU when each was a call. */
+@Export("vok_heap_payload")
+export function payload(heap: i64, reference: u64, type: i64, output: i64): i32 {
+    const state = Target.view<Heap>(heap);
+    const object = state.owner === threadOf() && state.tracing === 0 ? lookup(heap, reference) : 0;
+    if (object !== 0) {
+        const obj = Target.view<HeapObject>(object);
+        if (obj.schema === type && (obj.taken | obj.writer | obj.lent) === 0u) { setWord(output, 0, payloadOf(object)); return 0; }
+    }
+    try { setWord(output, 0, payloadOf(readableObject(heap, reference, type))); } catch (error) { return error; }
+    return 0;
+}
+@Export("vok_heap_type_of")
+export function typeOf(heap: i64, reference: u64, type: i64): i32 {
+    setWord(type, 0, 0);
+    try { setWord(type, 0, referenceType(heap, reference)); } catch (error) { return error; }
+    return 0;
+}
+/** The exact type metadata, borrowed while the Ref remains live. */
+export function referenceType(heap: i64, reference: u64): i64 throws i64 {
+    const error = owned(heap); if (error !== 0) { throw error; }
+    const object = lookup(heap, reference); if (object === 0) { throw STALE; } return Target.view<HeapObject>(object).schema;
+}
+/** The object a store into REFERENCE writes, after the checks a store makes. Under stress a store
+ * collects first: the object and the value are rooted by the caller. */
+function storedObject(heap: i64, context: i64, reference: u64, type: i64, value: i64): i64 throws i64 {
+    if (stressed(heap) && Target.view<Heap>(heap).exclusive === 0) { const error = collectStressed(heap, context); if (error !== 0) { throw error; } }
+    const object = lookup(heap, reference); if (object === 0) { throw STALE; }
+    const obj = Target.view<HeapObject>(object);
+    if (!sameType(heap, obj.schema, type)) { throw TYPE; }
+    if (obj.writer !== 0u || obj.lent !== 0u) { throw BUSY; }
+    const error = validateValue(heap, obj.schema, value); if (error !== 0) { throw error; }
+    remember(heap, object, indexOf(reference));
+    return object;
+}
+/** VALUE replaces the object's value, as allocate takes it; the old value is dropped. */
+@Export("vok_heap_replace")
+export function replace(heap: i64, context: i64, reference: u64, type: i64, value: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || value === 0 || !validType(type)) { return ARGUMENT; }
+    let object: i64 = 0; try { object = storedObject(heap, context, reference, type, value); } catch (storeError) { return storeError; }
+    const obj = Target.view<HeapObject>(object);
+    const own = obj.schema; const size = sizeOfType(own); const payload = payloadOf(object);
+    if (obj.taken !== 0u) {
+        // Memory.update puts its value back: the payload's old bits were moved out (the value holds them).
+        memmove(payload, value, size); typeRetain(own, payload); obj.taken = 0; countHeld(heap, object);
+        return 0;
+    }
+    // The new value's buffers get their owner before the old one's are dropped: the two may share a buffer. The old
+    // value is kept aside in a block of its own so the payload changes in one copy.
+    const old = blockAlloc(unsigned(size, 64)); if (old === 0) { return MEMORY; }
+    memmove(old, payload, size); memmove(payload, value, size); typeRetain(own, payload);
+    obj.writer = 1; Target.view<Heap>(heap).exclusive += 1;
+    typeDrop(own, context, old);
+    obj.writer = 0; Target.view<Heap>(heap).exclusive -= 1;
+    blockFree(old, unsigned(size, 64)); countHeld(heap, object);
+    return 0;
+}
+/** replace for a compiler that dups and drops by type: the payload takes VALUE as is, and the old bits go to OLD for the
+ * caller to drop; OLD is zero when Memory.update had taken the value. */
+@Export("vok_heap_swap")
+export function swap(heap: i64, context: i64, reference: u64, type: i64, value: i64, old: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (context === 0 || value === 0 || old === 0 || !validType(type)) { return ARGUMENT; }
+    let object: i64 = 0; try { object = storedObject(heap, context, reference, type, value); } catch (storeError) { return storeError; }
+    const obj = Target.view<HeapObject>(object);
+    const size = sizeOfType(obj.schema);
+    if (obj.taken !== 0u) { memset(old, 0, size); obj.taken = 0; } else { memmove(old, payloadOf(object), size); }
+    memmove(payloadOf(object), value, size); countHeld(heap, object); return 0;
+}
+/** A `_ref_take` whose value does not stay in place (Memory.take): the value moves out to OUTPUT, so the caller is its
+ * one owner; the object answers BUSY until the store that puts it back. Its taken mark says which task took it. */
+@Export("vok_heap_take")
+export function take(heap: i64, reference: u64, type: i64, output: i64, size: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (output === 0 || !validType(type)) { return ARGUMENT; }
+    const object = lookup(heap, reference); if (object === 0) { return STALE; }
+    const obj = Target.view<HeapObject>(object);
+    if (!sameType(heap, obj.schema, type) || size !== sizeOfType(obj.schema)) { return TYPE; }
+    if (obj.taken !== 0u || obj.writer !== 0u || obj.lent !== 0u) { vok_task_busy(i64(obj.taken)); return BUSY; }
+    memmove(output, payloadOf(object), size); obj.taken = Target.truncate<u32>(unsigned(vok_task_taker(), 64)); countHeld(heap, object); return 0;
+}
+/** Memory.update: the caller writes the payload where it is (to PAYLOAD), until return. While lent it is in the
+ * remembered set, as a young value written into it has no other root. Objects never move, so the address holds. */
+@Export("vok_heap_lend")
+export function lend(heap: i64, reference: u64, type: i64, payload: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (payload === 0 || !validType(type)) { return ARGUMENT; }
+    let object: i64 = 0; try { object = idleObject(heap, reference, type); } catch (readError) { return readError; }
+    remember(heap, object, indexOf(reference));
+    Target.view<HeapObject>(object).lent = 1; setWord(payload, 0, payloadOf(object)); return 0;
+}
+@Export("vok_heap_return")
+export function giveBack(heap: i64, reference: u64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    const object = lookup(heap, reference); if (object === 0) { return STALE; }
+    const obj = Target.view<HeapObject>(object);
+    if (obj.lent === 0u) { return ARGUMENT; }
+    obj.lent = 0;
+    const state = Target.view<Heap>(heap);
+    if (state.uncounted !== object) { countGiven(heap); state.uncounted = object; }
+    return 0;
+}
+/** A Weak's Ref, when its object is alive and of TYPE; else 0. */
+@Export("vok_heap_upgrade")
+export function upgrade(heap: i64, reference: u64, type: i64): u64 {
+    if (owned(heap) !== 0 || !validType(type)) { return 0u; }
+    const object = lookup(heap, reference);
+    return object !== 0 && sameType(heap, Target.view<HeapObject>(object).schema, type) ? reference : 0u;
+}
+@Export("vok_heap_expand")
+export function expand(heap: i64, payload: u64): u64 { return heap !== 0 && owned(heap) === 0 ? expandShort(heap, payload & BOXED_PAYLOAD) : 0u; }
+@Export("vok_heap_collections")
+export function collections(heap: i64): u64 { return heap !== 0 ? unsigned(Target.view<Heap>(heap).collections, 64) : 0u; }
+/** Memory.pin and unpin: a pinned object is a root, so a word outside every frame can hold its Ref. */
+@Export("vok_heap_pin")
+export function pin(heap: i64, reference: u64, pinning: i32): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    const object = lookup(heap, reference); if (object === 0) { return ARGUMENT; }
+    const obj = Target.view<HeapObject>(object); const pins = i64(obj.pins);
+    if (pinning !== 0 ? pins === UINT32_MAX : pins === 0) { return ARGUMENT; }
+    if (pinning !== 0) { obj.pins = unsigned(pins + 1, 64); if (pins === 0) { Target.view<Heap>(heap).pinned += 1; } }
+    else { obj.pins = unsigned(pins - 1, 64); if (pins === 1) { Target.view<Heap>(heap).pinned -= 1; } }
+    return 0;
+}
+/** The end of an entry ends its pins: a pin is program state, as a module's state is, so the collection after the entry
+ * frees them into its budget. Kept, they were a leak at every exit (tests/vm/embed). */
+@Export("vok_heap_unpin_all")
+export function unpinAll(heap: i64): void {
+    if (heap === 0 || Target.view<Heap>(heap).pinned === 0) { return; }
+    for (let i: i64 = 0; i < Target.view<Heap>(heap).used; i += 1) { const object = objectAt(heap, i); if (object !== 0) { Target.view<HeapObject>(object).pins = 0; } }
+    Target.view<Heap>(heap).pinned = 0;
+}
+@Export("vok_heap_push_value_roots")
+export function pushValueRoots(heap: i64, frame: i64, values: i64, count: u32): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (frame === 0 || Target.view<HeapRoots>(frame).heap !== 0 || (values === 0 && count !== 0u)) { return ARGUMENT; }
+    const roots = Target.view<HeapRoots>(frame); const state = Target.view<Heap>(heap);
+    roots.heap = heap; roots.values = values; roots.valueCount = count; roots.activation = 0;
+    roots.previous = state.roots; state.roots = frame; return 0;
+}
+@Export("vok_heap_pop_roots")
+export function popRoots(frame: i64): i32 {
+    if (frame === 0 || Target.view<HeapRoots>(frame).heap === 0) { return ARGUMENT; }
+    const heap = Target.view<HeapRoots>(frame).heap; const error = owned(heap); if (error !== 0) { return error; }
+    const state = Target.view<Heap>(heap);
+    if (state.roots !== frame) { return BUSY; }
+    state.roots = Target.view<HeapRoots>(frame).previous; memset(frame, 0, sizeOf<HeapRoots>()); return 0;
+}
+/** A value outside every frame whose Refs stay live while held. */
+@Export("vok_heap_hold")
+export function hold(heap: i64, entry: i64, layout: i64, value: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (entry === 0 || Target.view<HeapHold>(entry).heap !== 0 || layout === 0 || value === 0) { return ARGUMENT; }
+    retainCode(layout);
+    const item = Target.view<HeapHold>(entry);
+    item.heap = heap; item.root.layout = layout; item.root.value = value; item.previous = 0;
+    const state = Target.view<Heap>(heap); const next = state.holds; item.next = next;
+    if (next !== 0) { Target.view<HeapHold>(next).previous = entry; }
+    state.holds = entry; return 0;
+}
+@Export("vok_heap_release_hold")
+export function releaseHold(entry: i64): void {
+    if (entry === 0 || Target.view<HeapHold>(entry).heap === 0) { return; }
+    const item = Target.view<HeapHold>(entry);
+    const previous = item.previous; const next = item.next;
+    if (previous !== 0) { Target.view<HeapHold>(previous).next = next; } else { Target.view<Heap>(item.heap).holds = next; }
+    if (next !== 0) { Target.view<HeapHold>(next).previous = previous; }
+    releaseCode(item.root.layout);
+    memset(entry, 0, sizeOf<HeapHold>());
+}
+/** The root chain of a task that suspends moves into STACK; the heap has none until resume moves it back. */
+@Export("vok_heap_park_roots")
+export function parkRoots(heap: i64, stack: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (stack === 0 || Target.view<HeapStack>(stack).linked !== 0u) { return ARGUMENT; }
+    const parked = Target.view<HeapStack>(stack); const state = Target.view<Heap>(heap);
+    parked.roots = state.roots; state.roots = 0; parked.linked = 1; parked.previous = 0;
+    const next = state.parked; parked.next = next;
+    if (next !== 0) { Target.view<HeapStack>(next).previous = stack; }
+    state.parked = stack; return 0;
+}
+@Export("vok_heap_resume_roots")
+export function resumeRoots(heap: i64, stack: i64): i32 {
+    const error = owned(heap); if (error !== 0) { return error; }
+    if (stack === 0 || Target.view<HeapStack>(stack).linked === 0u || Target.view<Heap>(heap).roots !== 0) { return ARGUMENT; }
+    const parked = Target.view<HeapStack>(stack); const state = Target.view<Heap>(heap);
+    const previous = parked.previous; const next = parked.next;
+    if (previous !== 0) { Target.view<HeapStack>(previous).next = next; } else { state.parked = next; }
+    if (next !== 0) { Target.view<HeapStack>(next).previous = previous; }
+    state.roots = parked.roots; parked.roots = 0; parked.linked = 0;
+    parked.previous = 0; parked.next = 0; return 0;
+}
+function markFrames(heap: i64, top: i64): i64 {
+    let frame = top;
+    while (frame !== 0) {
+        const roots = Target.view<HeapRoots>(frame); const values = roots.values;
+        for (let i: i64 = 0; i < i64(roots.valueCount); i += 1) {
+            const root = Target.view<HeapValueRoot>(values + i * sizeOf<HeapValueRoot>());
+            if (root.value !== 0) { const error = traced(heap, root.layout, root.value, true); if (error !== 0) { return error; } }
+        }
+        frame = roots.previous;
+    }
+    return 0;
+}
+function markObject(heap: i64, object: i64): void {
+    const obj = Target.view<HeapObject>(object); const state = Target.view<Heap>(heap);
+    if (i64(obj.marked) === state.epoch || (state.minor !== 0 && obj.old !== 0u)) { return; }
+    obj.marked = unsigned(state.epoch, 64);
+    if (obj.leaf === 0u && obj.taken === 0u) {
+        const count = state.workCount; setWord(state.work, count * 8, object); state.workCount = count + 1;
+    }
+}
+/** An edge a trace reached: a Ref, or a boxed word's short form with bit 63 set. Every edge reached from the root set
+ * must be a live object of this heap, which a collection marks; a validation only checks it. The one visit of every
+ * trace: a type's compiled walk (compiler/heaptype.vok) and value.vok call it with the heap. */
+@Export("vok_heap_edge")
+export function edge(heap: i64, reference: i64): i32 {
+    if (reference === 0) { return 0; }
+    const object = lookupEdge(heap, unsigned(reference, 64));
+    if (Target.view<Heap>(heap).validating !== 0) { return object !== 0 ? 0 : STALE; }
+    if (object === 0) { return ROOT; }
+    markObject(heap, object); return 0;
+}
+/** The entry of the buffer at ADDRESS with elements of ELEMENT in TABLE of CAPACITY entries for EPOCH: its own, or the
+ * first slot not belonging to EPOCH where it goes. */
+function seenAt(table: i64, capacity: i64, epoch: i64, address: i64, element: i64): i64 {
+    let at = signed(wrappingMul(unsigned(address, 64) >> 4u, 0x9E3779B97F4A7C15u) >> 20u, 64) & (capacity - 1);
+    while (true) {
+        const entry = table + at * sizeOf<HeapSeen>(); const walked = Target.view<HeapSeen>(entry);
+        if (walked.epoch !== epoch || (walked.address === address && walked.element === element)) { return entry; }
+        at = (at + 1) & (capacity - 1);
+    }
+    return 0;
+}
+/** Whether a trace of this collection walked the first LENGTH elements (of layout ELEMENT) of the buffer at ADDRESS
+ * already; if not, it is noted as walked now. Values share buffers, and a borrowed value is a root of each frame that
+ * holds it: without this a console request's collection walked its site value from 400 roots of 130 parked tasks, 330
+ * million steps and 5.9 s in a test build (2026-11-19). Outside a collection (a validation) nothing is noted. */
+@Export("vok_heap_seen")
+export function seen(heap: i64, address: i64, element: i64, length: i64): i32 {
+    const state = Target.view<Heap>(heap);
+    if (state.tracing === 0 || state.validating !== 0 || address === 0) { return 0; }
+    const epoch = state.epoch;
+    let capacity = state.seenCapacity;
+    if ((state.seenCount + 1) * 2 > capacity) {
+        const wider = capacity === 0 ? SEEN_FIRST : capacity * 2; const table = calloc(wider, sizeOf<HeapSeen>());
+        if (table === 0) { return 0; }
+        const old = state.seen;
+        for (let i: i64 = 0; i < capacity; i += 1) {
+            const moved = old + i * sizeOf<HeapSeen>(); const walked = Target.view<HeapSeen>(moved);
+            if (walked.epoch === epoch) { memmove(seenAt(table, wider, epoch, walked.address, walked.element), moved, sizeOf<HeapSeen>()); }
+        }
+        free(old); state.seen = table; state.seenCapacity = wider; capacity = wider;
+    }
+    const entry = Target.view<HeapSeen>(seenAt(state.seen, capacity, epoch, address, element));
+    if (entry.epoch === epoch) {
+        if (entry.length >= length) { return 1; }
+        entry.length = length; return 0;
+    }
+    entry.address = address; entry.element = element; entry.length = length; entry.epoch = epoch; state.seenCount += 1;
+    return 0;
+}
+function collectWith(heap: i64, context: i64, reclaimed: i64, minor: bool): i64 {
+    const prev = os() !== WASM ? vok_task_phase(i64(_mem_static("heap collection"))) : 0;
+    const status = collectBody(heap, context, reclaimed, minor);
+    if (os() !== WASM) { vok_task_phase(prev); }
+    return status;
+}
+function collectBody(heap: i64, context: i64, reclaimed: i64, minor: bool): i64 {
+    if (reclaimed !== 0) { setWord(reclaimed, 0, 0); }
+    let error = owned(heap); if (error !== 0) { return error; }
+    countGiven(heap);
+    const state = Target.view<Heap>(heap);
+    // Mutable borrowed values may be between typed stores: no collection while any exclusive lease exists.
+    if (state.exclusive !== 0) { return BUSY; }
+    // A new epoch unmarks every object at once; 0 is never an epoch.
+    let epoch = (state.epoch + 1) & UINT32_MAX;
+    if (epoch === 0) {
+        for (let i: i64 = 0; i < state.used; i += 1) { const object = objectAt(heap, i); if (object !== 0) { Target.view<HeapObject>(object).marked = 0; } }
+        if (state.seen !== 0) { memset(state.seen, 0, state.seenCapacity * sizeOf<HeapSeen>()); }
+        epoch = 1;
+    }
+    state.epoch = epoch;
+    state.workCount = 0; state.tracing = 1; state.minor = minor ? 1 : 0; state.rootSteps = 0;
+    let chain = state.holds;
+    while (chain !== 0 && error === 0) {
+        const link = Target.view<HeapHold>(chain);
+        error = traced(heap, link.root.layout, link.root.value, true); chain = link.next;
+    }
+    if (error === 0) { error = markFrames(heap, state.roots); }
+    let stack = state.parked;
+    while (stack !== 0 && error === 0) { error = markFrames(heap, Target.view<HeapStack>(stack).roots); stack = Target.view<HeapStack>(stack).next; }
+    const young = state.young; const remembered = state.remembered;
+    if (minor) {
+        // Old objects stored into: their edges to young objects are roots. A taken payload is the caller's, rooted there.
+        for (let i: i64 = 0; i < state.rememberedCount && error === 0; i += 1) {
+            const object = objectAt(heap, half(remembered, i * 4));
+            if (object !== 0 && Target.view<HeapObject>(object).taken === 0u) { error = typeTrace(heap, Target.view<HeapObject>(object).schema, payloadOf(object), false); }
+        }
+        if (state.pinned !== 0) {
+            for (let i: i64 = 0; i < state.youngCount; i += 1) {
+                const object = objectAt(heap, half(young, i * 4)); if (object !== 0 && Target.view<HeapObject>(object).pins !== 0u) { markObject(heap, object); }
+            }
+        }
+    } else if (state.pinned !== 0) {
+        for (let i: i64 = 0; i < state.used; i += 1) {
+            const object = objectAt(heap, i); if (object !== 0 && Target.view<HeapObject>(object).pins !== 0u) { markObject(heap, object); }
+        }
+    }
+    while (state.workCount !== 0 && error === 0) {
+        const count = state.workCount - 1; state.workCount = count;
+        const object = word(state.work, count * 8);
+        error = typeTrace(heap, Target.view<HeapObject>(object).schema, payloadOf(object), false);
+    }
+    state.tracing = 0; state.minor = 0;
+    const walkedSeen = state.seenCount;
+    state.seenCount = 0;
+    if (!minor && state.seen !== 0 && state.seenCapacity > 65536 && walkedSeen * 16 < state.seenCapacity) {
+        free(state.seen); state.seen = 0; state.seenCapacity = 0;
+    }
+    // No sweep after a bad root, edge or trace.
+    if (error !== 0) { return error; }
+    const before = state.liveObjects; state.collections += 1;
+    if (minor) {
+        state.minorCollections += 1;
+        for (let i: i64 = 0; i < state.youngCount; i += 1) {
+            const index = half(young, i * 4); const object = objectAt(heap, index);
+            if (object !== 0 && i64(Target.view<HeapObject>(object).marked) !== epoch) { releaseObject(heap, index, context); }
+        }
+    } else {
+        for (let i: i64 = 0; i < state.used; i += 1) {
+            const object = objectAt(heap, i); if (object !== 0 && i64(Target.view<HeapObject>(object).marked) !== epoch) { releaseObject(heap, i, context); }
+        }
+    }
+    // Young survivors become old, or stay young while a region runs (a sweep allocates nothing, so a freed young slot is
+    // still empty).
+    const promote = state.regions === 0; let kept: i64 = 0; let keptBytes: i64 = 0;
+    for (let i: i64 = 0; i < state.youngCount; i += 1) {
+        const index = half(young, i * 4); const object = objectAt(heap, index);
+        if (object === 0) { continue; }
+        const obj = Target.view<HeapObject>(object);
+        if (promote) { obj.old = 1; if (obj.lent !== 0u) { remember(heap, object, index); } }
+        else { setHalf(young, kept * 4, index); kept += 1; keptBytes += obj.bytes + obj.held; }
+    }
+    state.youngCount = kept; state.youngBytes = keptBytes;
+    // No young object left: no old object names one, so the remembered set is empty, but for a lent object: young values
+    // may yet be written into it. Else it keeps its live entries (a major collection freed some).
+    let still: i64 = 0;
+    for (let i: i64 = 0; i < state.rememberedCount; i += 1) {
+        const index = half(remembered, i * 4); const object = objectAt(heap, index);
+        if (object === 0) { continue; }
+        if (kept !== 0 || Target.view<HeapObject>(object).lent !== 0u) { setHalf(remembered, still * 4, index); still += 1; } else { Target.view<HeapObject>(object).remembered = 0; }
+    }
+    state.rememberedCount = still;
+    state.youngObjectsDue = 2 * kept > YOUNG_OBJECTS ? 2 * kept : YOUNG_OBJECTS;
+    state.youngBytesDue = 2 * keptBytes > YOUNG_BYTES ? 2 * keptBytes : YOUNG_BYTES;
+    if (reclaimed !== 0) { setWord(reclaimed, 0, before - state.liveObjects); }
+    if (context !== 0) { state.settled = budgetOf(context); }
+    if (!minor) {
+        if (context !== 0) { state.majorSettled = budgetOf(context); }
+        const objects = 2 * state.liveObjects; const bytes = 2 * state.liveBytes;
+        state.collectObjects = objects > COLLECTION_MIN_OBJECTS ? objects : COLLECTION_MIN_OBJECTS;
+        state.collectBytes = bytes > COLLECTION_MIN_BYTES ? bytes : COLLECTION_MIN_BYTES;
+    }
+    return 0;
+}
+/** A major collection: every object. The objects freed go to RECLAIMED. */
+@Export("vok_heap_collect")
+export function collect(heap: i64, context: i64, reclaimed: i64): i32 {
+    if (reclaimed === 0) { const error = owned(heap); return error !== 0 ? error : ARGUMENT; }
+    return collectWith(heap, context, reclaimed, false);
+}
+@Export("vok_heap_region_enter")
+export function regionEnter(heap: i64): void { if (heap !== 0) { Target.view<Heap>(heap).regions += 1; } }
+@Export("vok_heap_region_leave")
+export function regionLeave(heap: i64): void { if (heap !== 0 && Target.view<Heap>(heap).regions !== 0) { Target.view<Heap>(heap).regions -= 1; } }
+/** After a region left, with its result rooted: a minor collection frees what it made and did not keep. */
+@Export("vok_heap_collect_young")
+export function collectYoung(heap: i64, context: i64, reclaimed: i64): i32 {
+    if (reclaimed === 0) { const error = owned(heap); return error !== 0 ? error : ARGUMENT; }
+    return collectWith(heap, context, reclaimed, true);
+}
+@Export("vok_heap_minor_collections")
+export function minorCollections(heap: i64): u64 { return heap !== 0 ? unsigned(Target.view<Heap>(heap).minorCollections, 64) : 0u; }
+@Export("vok_heap_live_objects")
+export function liveObjects(heap: i64): u64 { return heap !== 0 ? unsigned(Target.view<Heap>(heap).liveObjects, 64) : 0u; }
+@Export("vok_heap_live_bytes")
+export function liveBytes(heap: i64): u64 { if (heap === 0) { return 0u; } countGiven(heap); return unsigned(Target.view<Heap>(heap).liveBytes, 64); }
+/** EACH(USER, type, bytes) for every live object: its block and every buffer its payload owns, through its elements
+ * (value.vok ownedBytes). A census that counted the block, then only its own buffers, named no holder of a page's 1.5 GB. */
+@Export("vok_heap_visit")
+export function visit(heap: i64, each: u64, user: i64): void {
+    if (heap === 0) { return; }
+    for (let i: i64 = 0; i < Target.view<Heap>(heap).used; i += 1) {
+        const object = objectAt(heap, i);
+        if (object !== 0) { const obj = Target.view<HeapObject>(object); run3(each, user, obj.schema, obj.bytes + (obj.taken !== 0u ? 0 : signed(ownedBytes(layoutOf(obj.schema), payloadOf(object)), 64))); }
+    }
+}
+/** Names the holder of each buffer of the COUNT entries at TABLE (value.vok owners: an address, then the type and the
+ * field of the live object that owns it; a type of 0 stays where no object of the heap holds the buffer: a value on its
+ * way through a call, or one that nothing gave back). */
+@Export("vok_heap_owners")
+export function ownersOf(heap: i64, table: i64, count: i64): void {
+    if (heap === 0) { return; }
+    for (let i: i64 = 0; i < Target.view<Heap>(heap).used; i += 1) {
+        const object = objectAt(heap, i); if (object === 0) { continue; }
+        const obj = Target.view<HeapObject>(object); if (obj.taken !== 0u) { continue; }
+        owners(layoutOf(obj.schema), payloadOf(object), obj.schema, table, count);
+    }
+}
+/** EACH(USER, field, bytes) for each field of every live object of TYPE (value.vok ownedFields). */
+@Export("vok_heap_visit_fields")
+export function visitFields(heap: i64, type: i64, each: u64, user: i64): void {
+    if (heap === 0) { return; }
+    for (let i: i64 = 0; i < Target.view<Heap>(heap).used; i += 1) {
+        const object = objectAt(heap, i);
+        if (object !== 0 && Target.view<HeapObject>(object).schema === type && Target.view<HeapObject>(object).taken === 0u) { ownedFields(layoutOf(type), payloadOf(object), each, user); }
+    }
+}
+
+// The generated program's heap boundary. The World binding stays in services; all Ref semantics stay here.
+const SERVICE_ARGUMENT: i64 = -40501;
+const SERVICE_WORLD: i64 = -40505;
+const SERVICE_UNBOUND: i64 = -40507;
+function contextHeap(context: i64): i64 { return vok_services_heap(context); }
+function requiredHeap(): i64 {
+    const heap = contextHeap(i64(_context())); if (heap === 0) { _fault(SERVICE_UNBOUND); } return heap;
+}
+@Export("vok_services_ref_put")
+export function refPut(context: i64, type: i64, value: i64, output: i64): i32 {
+    if (output !== 0) { setWord(output, 0, 0); }
+    const heap = contextHeap(context); return heap === 0 ? SERVICE_UNBOUND : allocate(heap, context, type, value, output, false);
+}
+function refCopyOut(context: i64, reference: u64, type: i64, output: i64, size: u64, retaining: bool): i32 {
+    const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    if (output === 0) { return SERVICE_ARGUMENT; }
+    try {
+        const object = readableObject(heap, reference, type); const actual = Target.view<HeapObject>(object).schema;
+        if (size !== unsigned(sizeOfType(actual), 64)) { return TYPE; }
+        memmove(output, payloadOf(object), i64(size)); if (retaining) { typeRetain(actual, output); }
+    } catch (error) { return error; }
+    return 0;
+}
+export function refLoad(context: i64, reference: u64, type: i64, output: i64, size: u64): i32 {
+    return refCopyOut(context, reference, type, output, size, true);
+}
+@Export("vok_services_ref_copy")
+export function refCopy(context: i64, reference: u64, type: i64, output: i64, size: u64): i32 {
+    return refCopyOut(context, reference, type, output, size, false);
+}
+/** The payload of REFERENCE for the field reads of a function (heap payload). Payloads do not move (allocate reallocs
+ * only the slot tables), a Ref is of one thread, and only a call can take, free, lend or collect the object: the
+ * compiler resolves again after each call and at each join (runtimecall.vok resolvedPayload). A read is counted once
+ * per resolve. */
+@Export("vok_services_ref_payload")
+export function refPayload(context: i64, reference: u64, type: i64, output: i64): i32 {
+    const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    return output === 0 ? SERVICE_ARGUMENT : payload(heap, reference, type, output);
+}
+@Export("vok_services_ref_swap")
+export function refSwap(context: i64, reference: u64, type: i64, value: i64, old: i64): i32 {
+    const heap = contextHeap(context); return heap === 0 ? SERVICE_UNBOUND : swap(heap, context, reference, type, value, old);
+}
+@Export("vok_services_ref_take")
+export function refTake(context: i64, reference: u64, type: i64, output: i64, size: u64): i32 {
+    const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    return size > 0x7fffffffffffffffu ? TYPE : take(heap, reference, type, output, i64(size));
+}
+@Export("vok_services_ref_lend")
+export function refLend(context: i64, reference: u64, type: i64, payload: i64): i32 {
+    const heap = contextHeap(context); return heap === 0 ? SERVICE_UNBOUND : lend(heap, reference, type, payload);
+}
+@Export("vok_services_ref_return")
+export function refReturn(context: i64, reference: u64): i32 {
+    const heap = contextHeap(context); return heap === 0 ? SERVICE_UNBOUND : giveBack(heap, reference);
+}
+@Export("vok_services_ref_upgrade")
+export function refUpgrade(context: i64, reference: u64, type: i64, output: i64): i32 {
+    setWord(output, 0, 0); const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    _mem_store(unsigned(output, 64), 0, upgrade(heap, reference, type)); return 0;
+}
+@Export("vok_services_ref_same")
+export function refSame(context: i64, left: u64, right: u64, type: i64, output: i64): i32 {
+    if (output !== 0) { setHalf(output, 0, 0); }
+    const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    if (output === 0) { return SERVICE_ARGUMENT; }
+    try { readableObject(heap, left, type); if (left !== right) { readableObject(heap, right, type); } }
+    catch (error) { return error; }
+    setHalf(output, 0, left === right ? 1 : 0); return 0;
+}
+@Export("vok_services_collect")
+export function serviceCollect(context: i64, output: i64): i32 {
+    if (output !== 0) { setWord(output, 0, 0); }
+    const heap = contextHeap(context); return heap === 0 ? SERVICE_UNBOUND : collect(heap, context, output);
+}
+@Export("vok_services_live_objects")
+export function serviceLiveObjects(context: i64, output: i64): i32 {
+    if (output !== 0) { setWord(output, 0, 0); }
+    const heap = contextHeap(context); if (heap === 0) { return SERVICE_UNBOUND; }
+    if (output === 0) { return SERVICE_ARGUMENT; }
+    _mem_store(unsigned(output, 64), 0, liveObjects(heap)); return 0;
+}
+@Export("vok_services_roots_push")
+export function serviceRootsPush(context: i64, frame: i64, values: i64, count: u32): i32 {
+    const heap = contextHeap(context);
+    if (heap === 0) {
+        // Parallel workers have a budget but no World. Their erased captures must hold no foreign Ref.
+        if (context === 0 || Target.view<Context>(context).reserved1 === 0u || Target.view<Context>(context).worldServices !== 0u) { return SERVICE_UNBOUND; }
+        if (frame === 0) { return SERVICE_ARGUMENT; }
+        const roots = Target.view<HeapRoots>(frame);
+        if (roots.heap !== 0 || roots.activation !== 0 || roots.previous !== 0 || (values === 0 && count !== 0u)) { return SERVICE_ARGUMENT; }
+        for (let i: i64 = 0; i < i64(count); i += 1) {
+            const root = Target.view<HeapValueRoot>(values + i * sizeOf<HeapValueRoot>());
+            const value = root.value; const error = value !== 0 ? transfer(root.layout, value) : 0;
+            if (error !== 0) { return error; }
+        }
+        roots.previous = frame; roots.activation = context; return 0;
+    }
+    const error = pushValueRoots(heap, frame, values, count); if (error === 0) { Target.view<HeapRoots>(frame).activation = context; } return error;
+}
+@Export("vok_services_roots_pop")
+export function serviceRootsPop(context: i64, frame: i64): i32 {
+    const heap = contextHeap(context);
+    if (heap === 0) {
+        if (context === 0 || Target.view<Context>(context).reserved1 === 0u || Target.view<Context>(context).worldServices !== 0u) { return SERVICE_UNBOUND; }
+        if (frame === 0) { return SERVICE_ARGUMENT; }
+        const roots = Target.view<HeapRoots>(frame);
+        if (roots.heap !== 0 || roots.previous !== frame || roots.activation !== context) { return SERVICE_ARGUMENT; }
+        memset(frame, 0, sizeOf<HeapRoots>()); return 0;
+    }
+    if (frame === 0) { return SERVICE_ARGUMENT; }
+    if (Target.view<HeapRoots>(frame).heap !== heap) { return SERVICE_WORLD; }
+    if (Target.view<HeapRoots>(frame).activation !== context) { return SERVICE_ARGUMENT; }
+    return popRoots(frame);
+}
+export function vok_memory_collections(): i64 { return signed(collections(requiredHeap()), 64); }
+export function vok_memory_minor_collections(): i64 { return signed(minorCollections(requiredHeap()), 64); }
+export function vok_memory_region_end(): i64 {
+    const heap = requiredHeap(); const before = Target.view<Heap>(heap).liveObjects;
+    const error = collectWith(heap, i64(_context()), 0, true); if (error !== 0 && error !== BUSY) { _fault(error); }
+    return before - Target.view<Heap>(heap).liveObjects;
+}
+export function vok_memory_flat(): i64 { return 1; }
+export function vok_memory_object(address: i64, length: i64): bytes { _fault(4); return b""; }
+export function vok_memory_json(address: i64, length: i64): bytes { _fault(4); return b""; }
+export function vok_memory_expand(payload: i64): i64 { return signed(expand(requiredHeap(), unsigned(payload, 64)), 64); }
+export function vok_memory_pin(reference: i64, pinning: i64): i64 {
+    const error = pin(requiredHeap(), unsigned(reference, 64), pinning !== 0 ? 1 : 0); if (error !== 0) { _fault(error); } return 0;
+}

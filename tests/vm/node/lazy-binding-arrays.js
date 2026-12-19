@@ -11,7 +11,7 @@ console.log(fs.realpathSync('/'));
 const text = 'x'.repeat(3000);
 const out = new Uint8Array(4000);
 console.log(JSON.stringify(new TextEncoder().encodeInto(text, out)));
-const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'gizvm-'));
+const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'vokvm-'));
 fs.mkdirSync(path.join(dir, 'node_modules', 'pkg'), { recursive: true });
 fs.writeFileSync(path.join(dir, 'node_modules', 'pkg', 'package.json'), '{"name":"pkg","main":"lib.js","exports":{".":"./lib.js"}}');
 fs.writeFileSync(path.join(dir, 'node_modules', 'pkg', 'lib.js'), 'module.exports = "pkg loaded";');

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// app/sys/dom.giz in a browser: the page client's document and window (client/page.giz Page and Host) over the DOM, and
+// app/sys/dom.vok in a browser: the page client's document and window (client/page.vok Page and Host) over the DOM, and
 // the browser's listeners, which hand each event to the client (Turns) after the page's own. A node is a number: its
-// index in `refs`, which holds it weakly, so a node the page dropped goes. The script app/kernel.giz serves declares
+// index in `refs`, which holds it weakly, so a node the page dropped goes. The script app/kernel.vok serves declares
 // `fill` (kernel/fill.js) and `elements` (kernel/elements.js) before this code.
 const D = document;
 const refs = [], freeIds = [], ids = new WeakMap();
@@ -418,9 +418,9 @@ const host = {
     x.send(new FormData(formEl, by < 0 ? undefined : at(by)));
   },
   beacon: (url, body) => navigator.sendBeacon(url, new Blob([body], { type: "application/json" })),
-  // The page's client section answers its own actions (app/sys/client.giz register): an answer that went well (the kernel reads `ok`), no patches, no request.
+  // The page's client section answers its own actions (app/sys/client.vok register): an answer that went well (the kernel reads `ok`), no patches, no request.
   act: (name, body, done) => {
-    if (globalThis.gizClient?.(name, body)) return done('{"ok":true}');
+    if (globalThis.vokClient?.(name, body)) return done('{"ok":true}');
     // A client action that throws ends as one with no answer (the server is asked), never leaving the form busy.
     return client().then((w) => {
       const o = w && w.call("act", new TextEncoder().encode(name + "\n" + body));
@@ -449,7 +449,7 @@ const host = {
   },
 };
 
-// What an event says to the client (client/page.giz Event).
+// What an event says to the client (client/page.vok Event).
 const eventOf = (e, type) => ({
   prevented: e.defaultPrevented,
   button: e.button || 0,
@@ -632,23 +632,23 @@ export function start(make, staleHeader) {
       lastToastAt = now;
       const root = D.documentElement;
       if (!root) return;
-      let host = D.getElementById("giz-toast-host");
+      let host = D.getElementById("vok-toast-host");
       if (!host) {
         host = D.createElement("div");
-        host.id = "giz-toast-host";
+        host.id = "vok-toast-host";
         host.setAttribute("data-own", "");
         host.setAttribute("aria-live", "polite");
         root.appendChild(host);
       }
       const item = D.createElement("div");
-      item.className = "giz-toast";
+      item.className = "vok-toast";
       item.dataset.tone = tone || "info";
       item.setAttribute("role", tone === "bad" ? "alert" : "status");
       const span = D.createElement("span");
       span.textContent = msg;
       const close = D.createElement("button");
       close.type = "button";
-      close.className = "giz-toast-x";
+      close.className = "vok-toast-x";
       close.setAttribute("aria-label", "Dismiss");
       close.textContent = "×";
       const remove = () => { if (item.isConnected) item.remove(); };
@@ -659,14 +659,14 @@ export function start(make, staleHeader) {
       setTimeout(remove, tone === "bad" ? 10000 : 6000);
     };
     const showProgress = (active, text, pct) => {
-      const existing = D.getElementById("giz-progress-toast");
+      const existing = D.getElementById("vok-progress-toast");
       if (!active) { if (existing) existing.remove(); return; }
       const root = D.documentElement;
       if (!root) return;
-      let host = D.getElementById("giz-toast-host");
+      let host = D.getElementById("vok-toast-host");
       if (!host) {
         host = D.createElement("div");
-        host.id = "giz-toast-host";
+        host.id = "vok-toast-host";
         host.setAttribute("data-own", "");
         host.setAttribute("aria-live", "polite");
         root.appendChild(host);
@@ -674,27 +674,27 @@ export function start(make, staleHeader) {
       let item = existing;
       if (!item) {
         item = D.createElement("div");
-        item.id = "giz-progress-toast";
-        item.className = "giz-toast giz-toast-prog";
+        item.id = "vok-progress-toast";
+        item.className = "vok-toast vok-toast-prog";
         item.dataset.tone = "info";
         item.setAttribute("role", "status");
         const spin = D.createElement("span");
         spin.className = "ui-spinner";
         const body = D.createElement("div");
-        body.className = "giz-toast-body";
+        body.className = "vok-toast-body";
         const label = D.createElement("span");
-        label.className = "giz-toast-msg";
+        label.className = "vok-toast-msg";
         const track = D.createElement("div");
-        track.className = "giz-toast-bar";
+        track.className = "vok-toast-bar";
         const fill = D.createElement("div");
         track.appendChild(fill);
         body.append(label, track);
         item.append(spin, body);
         host.prepend(item);
       }
-      const msgEl = item.querySelector(".giz-toast-msg");
+      const msgEl = item.querySelector(".vok-toast-msg");
       if (msgEl) msgEl.textContent = text || "Working…";
-      const track = item.querySelector(".giz-toast-bar");
+      const track = item.querySelector(".vok-toast-bar");
       if (track) {
         const hasPct = typeof pct === "number" && pct >= 0;
         track.hidden = !hasPct;
@@ -703,11 +703,11 @@ export function start(make, staleHeader) {
     };
     window.addEventListener("message", (ev) => {
       if (ev.origin !== location.origin || !ev.data) return;
-      if (ev.data.type === "giz:toast") showToast(String(ev.data.text || ""), String(ev.data.tone || "info"));
-      else if (ev.data.type === "giz:progress") showProgress(!!ev.data.active, String(ev.data.text || ""), ev.data.pct);
+      if (ev.data.type === "vok:toast") showToast(String(ev.data.text || ""), String(ev.data.tone || "info"));
+      else if (ev.data.type === "vok:progress") showProgress(!!ev.data.active, String(ev.data.text || ""), ev.data.pct);
     });
     const revealAlert = (el) => {
-      if (!el || !el.isConnected || el.closest("#giz-toast-host") || !el.textContent || !el.textContent.trim()) return;
+      if (!el || !el.isConnected || el.closest("#vok-toast-host") || !el.textContent || !el.textContent.trim()) return;
       const r = el.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) return;
       let top = 0;
@@ -727,7 +727,7 @@ export function start(make, staleHeader) {
       }
     };
     const collectAlerts = (node, set) => {
-      if (!node || node.nodeType !== 1 || (node.closest && node.closest("#giz-toast-host"))) return;
+      if (!node || node.nodeType !== 1 || (node.closest && node.closest("#vok-toast-host"))) return;
       const isAlert = (n) => n.getAttribute && (n.getAttribute("role") === "alert" || n.classList.contains("ui-error") || (n.classList.contains("ui-callout") && (n.dataset.s === "bad" || n.dataset.s === "ok")));
       if (isAlert(node)) set.add(node);
       if (node.querySelectorAll) {

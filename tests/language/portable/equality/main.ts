@@ -1,5 +1,5 @@
 // equals compares content on every host; JavaScript's === would compare identity.
-import { equals } from "gizlang/core";
+import { equals } from "vok/core";
 type Point = { x: number; y: number; };
 const a: Point = { x: 1, y: 2 };
 const b: Point = { x: 1, y: 2 };

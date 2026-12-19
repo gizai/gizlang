@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Rich client-side island (<task-board>) for GizApp:
-// - Receives typed server state through `data-props` (assigned by GizApp's kernel).
+// Rich client-side island (<task-board>) for VokApp:
+// - Receives typed server state through `data-props` (assigned by VokApp's kernel).
 // - Keeps local-only state (instant filter text, active drag state, optimistic placement).
 // - Emits `move` CustomEvents mapped by `data-on="move:move"` to POST `/_a/move`.
 // - Rolls back automatically when the server refuses a move (kernel re-applies `data-props`).

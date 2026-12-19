@@ -8,4 +8,4 @@ with (o) {
 }
 console.log(o.a, b, "b" in o);
 var render = Function("obj", "obj || (obj = {}); var __p = ''; with (obj) { __p += 'Hi ' + name + '!'; } return __p;");
-console.log(render({ name: "Giz" }));
+console.log(render({ name: "Vok" }));

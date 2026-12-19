@@ -3,8 +3,8 @@
 
 // The part of the kernel only a script can do: a custom element's module loads (data-elements), its data-props go to its
 // properties, and the events data-on names become actions (X sends one, its body urlencoded text; P applies its patches). The kernel runs it with
-// its own X and P; GizBrowser, which speaks the rest natively, runs it alone in the realm of a page that has such
-// elements, its X and P native (browser/client.giz).
+// its own X and P; VokBrowser, which speaks the rest natively, runs it alone in the realm of a page that has such
+// elements, its X and P native (browser/client.vok).
 (D, X, P) => {
   const EL = new Map(
       JSON.parse(D.documentElement.dataset.elements || "[]").map((

@@ -67,11 +67,11 @@ print(1.0 / 3, 0.1 + 0.2, 1e20, 1e16, float("inf"))
 print(divmod(-7, 2), round(2.5), round(3.5), abs(-3), max([1, 5, 3]), min(4, 2))
 print(" ".join(["a", "b"]), "Hello".upper(), "a,b,,c".split(","), "  x ".strip())
 print(b"ab" + b"c", bytes([65, 66]), "é".encode())
-# The inline int and float operators (py.giz R_FAST) at their edges: past 2^46 the int is a big one.
+# The inline int and float operators (py.vok R_FAST) at their edges: past 2^46 the int is a big one.
 a = 70368744177663
 print(a + 1, -a - 2, a * a, (-a - 1) // -1, -7 // 2, -7 % 2, 7 % -2, 3.5 + 1, 1 < 2.5, 0.0 or "z", float("nan") and "nan")
 xs = [1, 2, 3]; xs[1] += 5; print(xs, xs[-1], (4, 5)[1])
-# Module globals and for loops read inline (py.giz loadGlobalFast, forNextFast): a shadowed, deleted or new name and a growing list.
+# Module globals and for loops read inline (py.vok loadGlobalFast, forNextFast): a shadowed, deleted or new name and a growing list.
 out = []
 for k in range(4):
     if k == 1: len = lambda x: -1
@@ -91,7 +91,7 @@ for v in xs:
 for v in range(10, 0, -3): out.append(v)
 for v in range(2**50, 2**50 + 2): out.append(v)
 print(out)
-# A def is called directly by its name (script.giz defName, guessedCall) until the name holds another function.
+# A def is called directly by its name (script.vok defName, guessedCall) until the name holds another function.
 def f(x): return x + 1
 def call(): return f(1)
 r = [call()]
@@ -388,7 +388,7 @@ try:
 except ValueError as e:
     print("ValueError", e)
 
-# int lanes (script.giz): a function's int locals as machine integers, falling back to the generic value
+# int lanes (script.vok): a function's int locals as machine integers, falling back to the generic value
 def lanes(x):
     n = 1
     i = 0

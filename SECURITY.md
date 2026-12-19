@@ -2,11 +2,11 @@
 
 ## Reporting a Vulnerability
 
-Report security vulnerabilities in this repository or its published toolchain privately via [GitHub Security Advisories](https://github.com/gizai/gizlang/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
+Report security vulnerabilities in this repository or its published toolchain privately via [GitHub Security Advisories](https://github.com/vok-sh/vok/security/advisories/new) ("Report a vulnerability"). **Never open a public GitHub issue for a security vulnerability.**
 
 Please include:
 
-1. The toolchain version (`giz version` or commit hash) and target platform (`uname -a`).
+1. The toolchain version (`vok version` or commit hash) and target platform (`uname -a`).
 2. A minimal reproduction program, request trace, or configuration.
 3. The observed impact and affected package (`runtime/`, `sdk/`, `app/`, `model/`, etc.).
 
@@ -24,7 +24,7 @@ Please include:
 ## Isolation model
 
 The compiler, the LLVM backend and the native runtime run with the rights of their OS process. Do not run untrusted
-code in a process that holds credentials or the data of several tenants. The isolation that Gizlang gives is per
+code in a process that holds credentials or the data of several tenants. The isolation that Vok gives is per
 process, and each part has one description:
 
 - [Isolation](docs/internals/system.md#isolation): a tenant's process on Linux, in namespaces of its own, its folder as

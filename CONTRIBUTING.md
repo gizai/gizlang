@@ -1,18 +1,18 @@
-# Contributing to Gizlang
+# Contributing to Vok
 
-Thank you for contributing to Gizlang. Bug reports, root-cause fixes, tests, benchmarks, and documentation improvements are all welcome.
+Thank you for contributing to Vok. Bug reports, root-cause fixes, tests, benchmarks, and documentation improvements are all welcome.
 
 ## Before you start
 
-- **A bug:** open an [issue](https://github.com/gizai/gizlang/issues/new/choose) with the smallest `.giz` program that reproduces it, what you expected vs. what happened, and the output of `giz version`.
+- **A bug:** open an [issue](https://github.com/vok-sh/vok/issues/new/choose) with the smallest `.vok` program that reproduces it, what you expected vs. what happened, and the output of `vok version`.
 - **A focused fix** (a bug fix, a documentation correction, a missing regression test): send a pull request directly.
-- **A larger change** (a language feature, a new SDK module, a change to a public API or wire/on-disk format): open a [proposal](https://github.com/gizai/gizlang/issues/new?template=proposal.yml) first so the design and ownership are agreed before implementation ([GOVERNANCE.md](GOVERNANCE.md)).
+- **A larger change** (a language feature, a new SDK module, a change to a public API or wire/on-disk format): open a [proposal](https://github.com/vok-sh/vok/issues/new?template=proposal.yml) first so the design and ownership are agreed before implementation ([GOVERNANCE.md](GOVERNANCE.md)).
 
 ## First contribution
 
-You can send a small fix directly. Browse [good first issues](https://github.com/gizai/gizlang/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
+You can send a small fix directly. Browse [good first issues](https://github.com/vok-sh/vok/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 or try [the Todo lab](docs/labs/todo-app.md) from a clean directory.
-If a step fails, include the first failing command, your OS, the output of `giz version` and the corrected step.
+If a step fails, include the first failing command, your OS, the output of `vok version` and the corrected step.
 For a code fix, add the smallest regression case to the affected suite and include its result.
 Use `git commit -s` for the [DCO sign-off](#license-headers-reuse-and-dco-sign-off).
 
@@ -32,29 +32,29 @@ On Ubuntu 24.04 or Debian 12+, install the host build prerequisites:
 sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
 ```
 
-For a small checkout use `git clone --depth 1 https://github.com/gizai/gizlang`.
+For a small checkout use `git clone --depth 1 https://github.com/vok-sh/vok`.
 Shallow clones bootstrap from the checked-out SDK. Full clones can reuse the SDK versions in
 `compiler/sdk.pin`. See [bootstrap verification](bootstrap/README.md).
 
 ```sh
-bin/gizlang bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
-bin/gizlang check FILE.giz             # type-check FILE.giz and run impacted tests
-bin/gizlang test FILE.test.giz         # run a single test file
-bin/gizlang test NAME                  # run all cases and scenario suites under tests/NAME
-bin/gizlang fmt FILE.giz               # apply canonical formatting and semantics-checked modernizations
-bin/gizlang structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
-bin/gizlang test language              # run the language specification test suite
+bin/vok bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
+bin/vok check FILE.vok             # type-check FILE.vok and run impacted tests
+bin/vok test FILE.test.vok         # run a single test file
+bin/vok test NAME                  # run all cases and scenario suites under tests/NAME
+bin/vok fmt FILE.vok               # apply canonical formatting and semantics-checked modernizations
+bin/vok structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
+bin/vok test language              # run the language specification test suite
 ```
 
-`bin/gizlang` bootstraps `build/gizlang` and `tools/cli` on first run and caches artifacts in `~/.cache/gizlang` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
+`bin/vok` bootstraps `build/vok` and `tools/cli` on first run and caches artifacts in `~/.cache/vok` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
-When running GizApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
+When running VokApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
 
 ```sh
 npm --prefix app/components install && npm --prefix app/components run build
 ```
 
-Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [gizai/gizlang-testdata](https://github.com/gizai/gizlang-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
+Test corpora outside git (`tests/data.lock`) are fetched by SHA-256 from [vok-sh/vok-testdata](https://github.com/vok-sh/vok-testdata) on first test execution. Every behavioral change must include its regression test under `tests/` ([tests/README](tests/README.md)).
 
 ## Documentation and engineering rules
 
@@ -66,7 +66,7 @@ holds the engineering rules for people and coding agents. Read both before a cha
 Every commit must carry a `Signed-off-by` line certifying the [Developer Certificate of Origin](https://developercertificate.org) (`git commit -s`).
 
 - Repository code is licensed under Apache-2.0 ([LICENSE](LICENSE)).
-- Every source file (`.giz`, `.ghtml`, `.c`, `.h`), `*.test.giz`, and `run.giz` starts with the SPDX header of its directory; `REUSE.toml` covers documentation, configuration, and golden fixtures.
+- Every source file (`.vok`, `.vhtml`, `.c`, `.h`), `*.test.vok`, and `run.vok` starts with the SPDX header of its directory; `REUSE.toml` covers documentation, configuration, and golden fixtures.
 
 ## Pull request review
 

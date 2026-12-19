@@ -17,7 +17,7 @@ const keep = (s) =>
 self.addEventListener("activate", (e) =>
   e.waitUntil(
     caches.keys()
-      .then((names) => Promise.all(names.filter((n) => n.startsWith("giz-") && n != V).map((n) => caches.delete(n))))
+      .then((names) => Promise.all(names.filter((n) => n.startsWith("vok-") && n != V).map((n) => caches.delete(n))))
       .then(() => self.clients.claim()),
   ));
 self.addEventListener("fetch", (e) => {

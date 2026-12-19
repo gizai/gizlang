@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Install Gizlang: curl -fsSL https://gizstack.com/install | sh
+# Install Vok: curl -fsSL https://gizstack.com/install | sh
 # Profiles: --profile @PROFILES_PIPE@ (default: @DEFAULT_PROFILE@; use --profile ai for native GPU inference)
 #
 # This script downloads the official installer for your platform from its
@@ -21,7 +21,7 @@
 #                          packages carry it); its SHA-256 is checked the same way
 #   --if-missing           do nothing when this version is installed already
 #                          (the package wrappers run it before each command)
-# Environment: @VARIABLES@_INSTALL (default ~/@HOME@), GIZ_PROFILE, GIZ_YES=1, NO_MODIFY_PATH=1, NO_NEXT=1
+# Environment: @VARIABLES@_INSTALL (default ~/@HOME@), VOK_INSTALL_PROFILE, VOK_YES=1, NO_MODIFY_PATH=1, NO_NEXT=1
 #   (no next command: the npm package runs the one it was given).
 #
 # Everything runs inside main(), called on the last line, so a download that
@@ -69,7 +69,7 @@ detect_target() {
 # Sets digest and version from the table, or explains what exists.
 select_release() {
 	digest=""
-	[ -n "$(releases)" ] || fail "no Gizlang release supports this install script yet. Download an installer: $PLATFORM/download"
+	[ -n "$(releases)" ] || fail "no Vok release supports this install script yet. Download an installer: $PLATFORM/download"
 	found=$(releases | while read -r t v d; do
 		if [ "$t" = "$target" ] && { [ -z "$wanted" ] || [ "$v" = "$wanted" ]; }; then say "$v $d"; break; fi
 	done)
@@ -168,7 +168,7 @@ ENV
 		fishrc="$HOME/.config/fish/conf.d/$command.fish"
 		add_line "$fishrc" "$fishline" "$root/env.fish"
 	fi
-	# Link into ~/.local/bin when it is on PATH (or already exists) and has no conflicting non-giz binary,
+	# Link into ~/.local/bin when it is on PATH (or already exists) and has no conflicting non-vok binary,
 	# so the command works immediately in non-login shells and CI containers without sourcing a profile.
 	local_bin="$HOME/.local/bin"
 	if [ -d "$local_bin" ] || case ":$PATH:" in *":$local_bin:"*) true ;; *) false ;; esac; then
@@ -196,18 +196,18 @@ ENV
 # The installer, `@COMMAND@ upgrade` and package reads send this token to gizstack.com.
 store_access() {
 	[ -n "$ACCESS" ] || return 0
-	config="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack"
+	config="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud"
 	(umask 077 && mkdir -p "$config" && tmp=$(mktemp "$config/access-token.XXXXXX") && printf '%s\n' "$ACCESS" >"$tmp" && mv "$tmp" "$config/access-token") || fail "cannot store the access token in $config"
 }
 
-# A script not served with a key (npm, or a rerun) takes the key the way access.giz does: GIZ_ACCESS_TOKEN, else the
+# A script not served with a key (npm, or a rerun) takes the key the way access.vok does: VOK_ACCESS_TOKEN, else the
 # file. Only the downloads below use it, and only from $SITE. A value outside the token alphabet is refused whole, as
-# access.giz refuses it, so a bad value is never sent.
+# access.vok refuses it, so a bad value is never sent.
 resolve_access() {
 	KEY=$ACCESS
-	if [ -z "$KEY" ]; then KEY=$(printf '%s' "${GIZ_ACCESS_TOKEN:-}" | tr -d ' \t\r\n'); fi
+	if [ -z "$KEY" ]; then KEY=$(printf '%s' "${VOK_ACCESS_TOKEN:-}" | tr -d ' \t\r\n'); fi
 	if [ -z "$KEY" ] && [ -n "${HOME:-}" ]; then
-		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack/access-token"
+		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud/access-token"
 		if [ -r "$token_file" ]; then KEY=$(tr -d ' \t\r\n' <"$token_file" 2>/dev/null); fi
 	fi
 	case "$KEY" in *[!0-9a-z_]*) KEY='' ;; esac
@@ -216,10 +216,10 @@ resolve_access() {
 main() {
 	wanted=""
 	local_installer=""
-	profile="${GIZ_PROFILE:-@DEFAULT_PROFILE@}"
+	profile="${VOK_INSTALL_PROFILE:-@DEFAULT_PROFILE@}"
 	with_components=""
 	auto_yes=0
-	case "${GIZ_YES:-0}" in 1|true|TRUE|yes|YES) auto_yes=1 ;; esac
+	case "${VOK_YES:-0}" in 1|true|TRUE|yes|YES) auto_yes=1 ;; esac
 	if_missing=0
 	path_changes=1
 	if [ -n "${NO_MODIFY_PATH:-}" ]; then path_changes=0; fi
@@ -241,7 +241,7 @@ main() {
 		@PROFILES_PIPE@) ;;
 		*) fail "unknown --profile: $profile (expected: @PROFILES_CSV@)" ;;
 	esac
-	name=Gizlang; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
+	name=Vok; command=@COMMAND@; variable=@VARIABLES@_INSTALL; root="${@VARIABLES@_INSTALL:-}"; home=@HOME@
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
 		root="$HOME/$home"
@@ -273,7 +273,7 @@ main() {
 	else
 		resolve_access
 		if ! download "$SITE/objects/sha256/$digest" "$installer"; then
-			fail "the installer download failed: $SITE/objects/sha256/$digest (check network or retry; if private access is required, set GIZ_ACCESS_TOKEN)"
+			fail "the installer download failed: $SITE/objects/sha256/$digest (check network or retry; if private access is required, set VOK_ACCESS_TOKEN)"
 		fi
 	fi
 	actual=$(sha256 "$installer")
@@ -282,9 +282,9 @@ main() {
 
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
-	# Self-heal any stale or mismatched bin/giz inside an owned Gizlang root before running the verified installer.
-	if [ -e "$root/bin/giz" ] && { [ "$root" = "${HOME}/.giz" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
-		rm -f "$root/bin/giz" 2>/dev/null || true
+	# Self-heal any stale or mismatched bin/vok inside an owned Vok root before running the verified installer.
+	if [ -e "$root/bin/vok" ] && { [ "$root" = "${HOME}/.giz" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
+		rm -f "$root/bin/vok" 2>/dev/null || true
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
 	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
@@ -294,10 +294,10 @@ main() {
 	# would fail in every later shell, so the profiles stay as they are.
 	case "$root" in "$HOME"/*) ;; "${TMPDIR:-/tmp}"/* | /tmp/*) path_changes=0 ;; esac
 	if [ "$path_changes" = 1 ]; then modify_path; fi
-	@VARIABLES@_VERSION="$version" "$root/bin/giz" --version >/dev/null || fail "$root/bin/giz does not run on this computer"
-	# Remove legacy duplicate gizlang binary/symlink from older installs so bin/ contains only giz.
-	if [ -e "$root/bin/gizlang" ] || [ -L "$root/bin/gizlang" ]; then rm -f "$root/bin/gizlang" 2>/dev/null || true; fi
-	printf 'gizlang %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
+	@VARIABLES@_VERSION="$version" "$root/bin/vok" --version >/dev/null || fail "$root/bin/vok does not run on this computer"
+	# Remove legacy duplicate vok binary/symlink from older installs so bin/ contains only vok.
+	if [ -e "$root/bin/vok" ] || [ -L "$root/bin/vok" ]; then rm -f "$root/bin/vok" 2>/dev/null || true; fi
+	printf 'vok %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
 	if [ -n "$with_components" ]; then
 		case "$with_components" in *[!a-z0-9,_-]*) fail "invalid --with component list: $with_components" ;; esac
 	fi
@@ -307,7 +307,7 @@ main() {
 		if [ -n "$with_components" ]; then set -- "$@" "$with_components"; fi
 		# Explicitly requesting --profile ai|dev|full or --with on the install script is explicit consent (piped stdin has no TTY).
 		set -- "$@" --yes
-		@VARIABLES@_VERSION="$version" "$root/bin/giz" component add "$@" || fail "component installation failed for profile=$profile"
+		@VARIABLES@_VERSION="$version" "$root/bin/vok" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
 	# Measure only the installed version + bin (avoid scanning user data/models/apps inside $root).
@@ -326,9 +326,9 @@ main() {
 	fi
 	if [ -z "${NO_NEXT:-}" ]; then
 		say ""
-		say "  First build: compiler and native tools (Linux x64: about 100 MiB download, over 320 MiB on disk). See giz component list."
-		say "  Next:  giz init hello && cd hello && giz run main.giz"
-		say "     or: giz serve qwen3.5-0.8b"
+		say "  First build: compiler and native tools (Linux x64: about 100 MiB download, over 320 MiB on disk). See vok component list."
+		say "  Next:  vok init hello && cd hello && vok run main.vok"
+		say "     or: vok serve qwen3.5-0.8b"
 		say "  Docs:  $DOCS"
 	fi
 }

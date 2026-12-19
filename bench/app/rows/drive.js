@@ -1,6 +1,6 @@
-// node drive.js CHROME GIZLANG_URL WASM_URL RUNS: serves svelte/dist and
+// node drive.js CHROME VOK_URL WASM_URL RUNS: serves svelte/dist and
 // solid/dist, starts CHROME headless with its DevTools protocol, and for each
-// version (Gizlang at GIZLANG_URL, the same app with its rows in the browser
+// version (Vok at VOK_URL, the same app with its rows in the browser
 // on Wasm at WASM_URL, Svelte 5, Solid) on a desktop profile and on a
 // phone profile (CPU 4x slower, 40 ms round trip) runs measure.js on the page
 // and load.js on pages opened with 1,000 rows. Prints one JSON object:
@@ -12,12 +12,12 @@ import { gzipSync } from "node:zlib";
 import { join, extname } from "node:path";
 import { tmpdir } from "node:os";
 
-const [chrome, gizlang, wasm, runsArg] = process.argv.slice(2);
+const [chrome, vok, wasm, runsArg] = process.argv.slice(2);
 const runs = +runsArg || 10;
 const here = new URL(".", import.meta.url).pathname;
 const script = (f) => readFileSync(join(here, f), "utf8").replace(/^\/\/.*\n/gm, "");
 
-/** A static server for a dist folder, gzip like the Gizlang server. */
+/** A static server for a dist folder, gzip like the Vok server. */
 const serve = (root) => new Promise((resolve) => {
   const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
   const s = createServer((q, r) => {
@@ -63,8 +63,8 @@ const median = (v) => { v.sort((a, b) => a - b); return v[v.length >> 1]; };
 const svelte = await serve(join(here, "svelte/dist"));
 const solid = await serve(join(here, "solid/dist"));
 const versions = {
-  Gizlang: { page: `${gizlang}/`, loaded: `${gizlang}/?rows=1000` },
-  "Gizlang Wasm": { page: `${wasm}/`, loaded: `${wasm}/?rows=1000` },
+  Vok: { page: `${vok}/`, loaded: `${vok}/?rows=1000` },
+  "Vok Wasm": { page: `${wasm}/`, loaded: `${wasm}/?rows=1000` },
   "Svelte 5": { page: `${svelte}/`, loaded: `${svelte}/ssr.html` },
   Solid: { page: `${solid}/`, loaded: `${solid}/ssr.html` },
 };

@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Install Gizlang on Windows: irm https://gizstack.com/install.ps1 | iex
+# Install Vok on Windows: irm https://gizstack.com/install.ps1 | iex
 # The same steps as https://gizstack.com/install: download the official
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
-#   GIZ_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), GIZ_WITH (comma-separated components),
-#   GIZ_YES=1, GIZ_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
+#   VOK_INSTALL_PROFILE (@PROFILES_PIPE@, default @DEFAULT_PROFILE@), VOK_WITH (comma-separated components),
+#   VOK_YES=1, VOK_ACCESS_TOKEN, NO_MODIFY_PATH, NO_NEXT.
 & {
 	$ErrorActionPreference = 'Stop'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -25,24 +25,24 @@
 		$Wanted = ''
 		Remove-Item 'Env:@VARIABLES@_VERSION' -ErrorAction SilentlyContinue
 	}
-	$InstallProfile = if ($env:GIZ_PROFILE) { $env:GIZ_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
+	$InstallProfile = if ($env:VOK_INSTALL_PROFILE) { $env:VOK_INSTALL_PROFILE.Trim() } else { '@DEFAULT_PROFILE@' }
 	$ValidProfiles = '@PROFILES_PIPE@'.Split('|')
 	if ($ValidProfiles -notcontains $InstallProfile) {
-		Fail "unknown GIZ_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
+		Fail "unknown VOK_INSTALL_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
 	}
 	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
-	if (-not $Row) { Fail "no Gizlang release for $Target $Wanted. Supported platforms: $Site/download" }
+	if (-not $Row) { Fail "no Vok release for $Target $Wanted. Supported platforms: $Site/download" }
 	$Version = $Row[1]; $Digest = $Row[2]
 	$ACCESS=''
-	$Token = if ($env:GIZ_ACCESS_TOKEN) { $env:GIZ_ACCESS_TOKEN.Trim() } else { $ACCESS }
+	$Token = if ($env:VOK_ACCESS_TOKEN) { $env:VOK_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -eq '') {
 		$ConfigHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
-		$TokenFile = Join-Path $ConfigHome 'gizstack\access-token'
+		$TokenFile = Join-Path $ConfigHome 'vokcloud\access-token'
 		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
 	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
 	$Root = if ($env:@VARIABLES@_INSTALL) { $env:@VARIABLES@_INSTALL } else { Join-Path $env:USERPROFILE '@HOME@' }
-	if (-not [IO.Path]::IsPathRooted($Root)) { Fail "GIZ_INSTALL must be an absolute path: $Root" }
+	if (-not [IO.Path]::IsPathRooted($Root)) { Fail "VOK_INSTALL must be an absolute path: $Root" }
 	$Work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 	New-Item -ItemType Directory -Path $Work | Out-Null
 	$IsTty = -not [Console]::IsOutputRedirected
@@ -71,9 +71,9 @@
 							$TotalMb = [Math]::Round($Total / 1MB, 1)
 							$Filled = [int]($Pct / 5)
 							$Bar = ('=' * $Filled) + (' ' * (20 - $Filled))
-							[Console]::Write("`r  Downloading Gizlang $Version ($Target)  [$Bar] $Pct%  $DoneMb / $TotalMb MB   ")
+							[Console]::Write("`r  Downloading Vok $Version ($Target)  [$Bar] $Pct%  $DoneMb / $TotalMb MB   ")
 						} else {
-							[Console]::Write("`r  Downloading Gizlang $Version ($Target)  $DoneMb MB   ")
+							[Console]::Write("`r  Downloading Vok $Version ($Target)  $DoneMb MB   ")
 						}
 					}
 				}
@@ -90,11 +90,11 @@
 			$Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
 		} finally { $Stream.Dispose(); $Sha.Dispose() }
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
-		# Self-heal any stale or mismatched bin\giz.exe inside an owned Gizlang root before running the verified installer.
-		$ExistingBin = Join-Path $Root 'bin\giz.exe'
-		$IsOwnedRoot = ($Root -eq (Join-Path $env:USERPROFILE '.giz')) -or
+		# Self-heal any stale or mismatched bin\vok.exe inside an owned Vok root before running the verified installer.
+		$ExistingBin = Join-Path $Root 'bin\vok.exe'
+		$IsOwnedRoot = ($Root -eq (Join-Path $env:USERPROFILE '.vok')) -or
 			(Test-Path (Join-Path $Root 'active-toolchain')) -or
-			(Test-Path (Join-Path $Root '.giz-install')) -or
+			(Test-Path (Join-Path $Root '.vok-install')) -or
 			(Test-Path (Join-Path $Root 'versions'))
 		if ((Test-Path $ExistingBin) -and $IsOwnedRoot) {
 			Remove-Item -Force "$ExistingBin.old" -ErrorAction SilentlyContinue
@@ -127,7 +127,7 @@
 		}
 	}
 	$env:Path = "$Bin;$env:Path"
-	$GizExe = Join-Path $Bin 'giz.exe'
+	$VokExe = Join-Path $Bin 'vok.exe'
 	# Pin verification and component setup to the newly installed version so a package.json in the current directory never hijacks install.
 	$PrevVersion = $env:@VARIABLES@_VERSION
 	$env:@VARIABLES@_VERSION = $Version
@@ -135,26 +135,26 @@
 		$PrevEAP = $ErrorActionPreference
 		$ErrorActionPreference = 'Continue'
 		try {
-			& $GizExe --version | Out-Null
+			& $VokExe --version | Out-Null
 			$VerCode = $LASTEXITCODE
 		} finally {
 			$ErrorActionPreference = $PrevEAP
 		}
-		if ($VerCode -ne 0) { Fail "installed giz.exe failed verification (exit $VerCode)" }
-		# Remove legacy duplicate gizlang.exe from older installs so bin/ contains only giz.exe.
-		$LegacyExe = Join-Path $Bin 'gizlang.exe'
+		if ($VerCode -ne 0) { Fail "installed vok.exe failed verification (exit $VerCode)" }
+		# Remove legacy duplicate vok.exe from older installs so bin/ contains only vok.exe.
+		$LegacyExe = Join-Path $Bin 'vok.exe'
 		if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
-		Set-Content -Path (Join-Path $Root '.giz-install') -Value "gizlang $Version" -ErrorAction SilentlyContinue
-		if ($InstallProfile -ne 'minimal' -or $env:GIZ_WITH) {
+		Set-Content -Path (Join-Path $Root '.vok-install') -Value "vok $Version" -ErrorAction SilentlyContinue
+		if ($InstallProfile -ne 'minimal' -or $env:VOK_WITH) {
 			$CompArgs = @('component', 'add')
 			if ($InstallProfile -ne 'minimal') { $CompArgs += @('--profile', $InstallProfile) }
-			if ($env:GIZ_WITH) { $CompArgs += ($env:GIZ_WITH -split ',') }
-			# Explicit GIZ_PROFILE / GIZ_WITH is explicit consent; piped irm | iex may be non-interactive.
+			if ($env:VOK_WITH) { $CompArgs += ($env:VOK_WITH -split ',') }
+			# Explicit VOK_INSTALL_PROFILE / VOK_WITH is explicit consent; piped irm | iex may be non-interactive.
 			$CompArgs += '--yes'
 			$PrevEAP = $ErrorActionPreference
 			$ErrorActionPreference = 'Continue'
 			try {
-				& $GizExe @CompArgs
+				& $VokExe @CompArgs
 				$CompCode = $LASTEXITCODE
 			} finally {
 				$ErrorActionPreference = $PrevEAP
@@ -167,16 +167,16 @@
 	}
 	if ($IsTty -and -not $env:NO_COLOR) {
 		Write-Host ([char]0x2713) -ForegroundColor Green -NoNewline
-		Write-Host " Gizlang $Version installed ($GizExe)"
+		Write-Host " Vok $Version installed ($VokExe)"
 	} else {
-		Write-Host "OK Gizlang $Version installed ($GizExe)"
+		Write-Host "OK Vok $Version installed ($VokExe)"
 	}
 	if ($PathAdded) { Write-Host "  Added $Bin to user PATH (open a new terminal to use it outside this session)." }
 	if (-not $env:NO_NEXT) {
 		Write-Host ''
-		Write-Host '  The first build downloads the compiler and native tools. See giz component list for sizes.'
-		Write-Host '  Next:  giz init hello; cd hello; giz run main.giz'
-		Write-Host '     or: giz serve qwen3.5-0.8b'
+		Write-Host '  The first build downloads the compiler and native tools. See vok component list for sizes.'
+		Write-Host '  Next:  vok init hello; cd hello; vok run main.vok'
+		Write-Host '     or: vok serve qwen3.5-0.8b'
 		Write-Host "  Docs:  https://gizstack.com/docs/quickstart"
 	}
 }

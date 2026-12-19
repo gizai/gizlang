@@ -1,16 +1,16 @@
 ---
-description: "Build a collaborative Todo application with GizApp: a typed model, a live page and one native process."
+description: "Build a collaborative Todo application with VokApp: a typed model, a live page and one native process."
 ---
 # Todo application lab
 
 In this lab you build a Todo application that two browser tabs share. A change in one tab shows in the other at once.
 You need the toolchain from the [Quickstart](../quickstart.md). The source is
-[`examples/apps/todo/`](https://github.com/gizai/gizlang/tree/main/examples/apps/todo/).
+[`examples/apps/todo/`](https://github.com/vok-sh/vok/tree/main/examples/apps/todo/).
 
 ## Make the project
 
 ```sh
-giz init my-todo-app --template todo
+vok init my-todo-app --template todo
 cd my-todo-app
 ```
 
@@ -20,7 +20,7 @@ The template makes these files:
 my-todo-app/
 ├── model.ts           # The table and its rules
 ├── pages/
-│   └── index.ghtml    # The page
+│   └── index.vhtml    # The page
 ├── app.ts             # The entry point and the HTTP listener
 └── package.json       # The app for Node, Bun and Deno
 ```
@@ -30,7 +30,7 @@ my-todo-app/
 `model.ts` declares one table, as a type and its schema value:
 
 ```typescript file="examples/apps/todo/model.ts"
-import { schema, key, text, flag } from "@giz/app";
+import { schema, key, text, flag } from "@vok/app";
 
 /** A thing to do. The key is made when the row is added and sorts by time. */
 export type Todo = { id: string; text: string; done: boolean };
@@ -43,11 +43,11 @@ export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max:
 
 ## Bind the page to the table
 
-The script of `pages/index.ghtml` declares the state of the page:
+The script of `pages/index.vhtml` declares the state of the page:
 
 ```html
 <script>
-import {Field, Check, Chip, controlId, describedBy} from "@giz/app";
+import {Field, Check, Chip, controlId, describedBy} from "@vok/app";
 import {Todo} from "../model.ts";
 
 let filter: string = url("all");
@@ -81,8 +81,8 @@ The markup reads and writes that state:
 - `each`, with `key`, makes one item for each record. A checkbox `checked={t.done}` writes the field back.
 - `onclick={todos.remove(t)}` removes the record.
 
-The [whole page](https://github.com/gizai/gizlang/blob/main/examples/apps/todo/pages/index.ghtml) also has the
-header, the filter, the empty state and its own layout. The [GizApp guide](../guides/app.md) explains each form.
+The [whole page](https://github.com/vok-sh/vok/blob/main/examples/apps/todo/pages/index.vhtml) also has the
+header, the filter, the empty state and its own layout. The [VokApp guide](../guides/app.md) explains each form.
 
 ## Serve it
 
@@ -90,10 +90,10 @@ header, the filter, the empty state and its own layout. The [GizApp guide](../gu
 
 ```typescript file="examples/apps/todo/app.ts"
 // A live todo app over a typed table: the page reads and writes Todo rows, the form checks the table's rules, and every
-// open tab shows a change by itself. Run it with `giz live app.ts` (or `node app.ts` / `bun app.ts`), then open
+// open tab shows a change by itself. Run it with `vok live app.ts` (or `node app.ts` / `bun app.ts`), then open
 // http://127.0.0.1:8080 (PORT chooses another port). The todos live in SQLite, in data/app.db; DATABASE_URL names
 // another database.
-import { app } from "@giz/app";
+import { app } from "@vok/app";
 import { Todo } from "./model.ts";
 
 app({ tables: [Todo] }).listen(8080);
@@ -102,7 +102,7 @@ app({ tables: [Todo] }).listen(8080);
 ## Run it in two tabs
 
 ```sh
-giz live app.ts
+vok live app.ts
 ```
 
 Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
@@ -126,6 +126,6 @@ same rules as the page.
 
 ## Next steps
 
-- [GizApp guide](../guides/app.md): routes, forms, search and live data.
+- [VokApp guide](../guides/app.md): routes, forms, search and live data.
 - [Models and policies](../guides/model.md): rules, keys and who can read a record.
-- [Design screens](../guides/design.md): GizApp's parts and tokens.
+- [Design screens](../guides/design.md): VokApp's parts and tokens.
