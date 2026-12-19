@@ -75,6 +75,9 @@ change of the Shape on the next build.
 A query takes lambdas over the record, not column names. Each lambda becomes SQL (`vok/expr`). A value that it
 captures is read when the query is made.
 
+For an app table, `orders.where(o => o.cents >= least)` reads rows directly in a page or a native
+handler. For a composable query, use `filter` as below. The query builder's `where` takes a SQL expression.
+
 ```
 import {count, sum} from "vok/expr";
 type ByState = { state: string; n: i64; cents: i64; };
@@ -93,6 +96,11 @@ equal, beyond a unique key.
 ```
 const every = db.from<Order>().distinct().sorted((o) => o.cents, true).limit(10).rows()!;
 ```
+
+To delete one record, use `db.remove<Order>(order)`. It matches all key fields and requires one
+affected row. On a scoped database the Gate checks the write role and removes the record's grants.
+Keep the scope for records that have grants. A trusted transaction can use `tx.remove<Order>(order)`
+on its own application data. A bulk delete still requires an explicit condition.
 
 ## Name the actions of an app
 
@@ -164,13 +172,14 @@ tables. A record inherits the grants of its ancestors.
 
 ```vok sketch
 const tableRef: Security.ResourceRef = { space: app.space, type: "table", key: "products" };
+const by: Security.Principal = Security.Principal.person(ownerId);
 const grantWrite = Policy.grant(
     Security.Principal.public(),
     tableRef,
     Security.Role.viewer(),
     0,
     sys.time(),
-    Security.Principal.person(ownerId)
+    by
 )!;
 db.write([grantWrite], "conflict")!;
 ```

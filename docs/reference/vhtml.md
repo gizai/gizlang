@@ -229,6 +229,23 @@ See the runnable drag-and-drop Kanban island example in
 
 ## 5. Tables and queries
 
+To compute a total for each render, declare a local accumulator immediately before a `for` loop.
+The result is derived from the rows and stays out of the submitted form state.
+
+```html
+<script>
+  import {Order} from "../model.vok";
+  const orders = table<Order>();
+  let total = 0;
+  for (const order of orders.rows()) { total += order.cents; }
+</script>
+<p>{total} cents on this page</p>
+```
+
+Use a named hidden input such as `<input type="hidden" name="id" value={order.id}/>` to submit
+a field without binding it for editing. Keep writes in events. Both inline conditions and page
+functions stop on the first refused write.
+
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
 the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.first(n)` the first N rows for a bounded list, and `tbl.length`/`tbl.total()` the total.
 

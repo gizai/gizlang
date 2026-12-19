@@ -92,7 +92,12 @@ the two cards side by side.
 </style>
 ```
 
-`brand.json` names only the tokens that the brand changes:
+`brand.json` overrides existing tokens. Each DTCG leaf contains a `$value`. For example,
+`radius.lg` below sets `var(--radius-lg)` to `14px`. In a page, use `color: var(--color-fg)`,
+`font-size: var(--text-sm)` and `border-radius: var(--radius-lg)`. Layout values such as
+`padding: 14px` are allowed. The theme loader checks the names when it generates CSS.
+For example, adding `radius.extra` fails with `--radius-extra is no token of the base`.
+Choose a token from the [base theme](https://github.com/vok-sh/vok/tree/main/app/theme).
 
 ```json title="brand.json"
 {

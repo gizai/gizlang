@@ -36,6 +36,7 @@ vok component info llm                   # inspect installed version, target, bl
 vok component upgrade --yes              # upgrade installed components atomically via CAS
 vok component remove ai-media            # remove a component from the active profile
 vok component gc                         # reclaim unreferenced blobs from ~/.vok/store
+vok component gc --all-old               # also remove inactive profiles, including the rollback copy
 ```
 
 | Profile | Included components |

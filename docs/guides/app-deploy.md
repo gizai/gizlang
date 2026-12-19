@@ -64,6 +64,21 @@ listening on http://127.0.0.1:61100
 - The data folder (`data` in the tutorial) is relative to the working directory. Run the executable
   from the folder that holds the data, and back up that folder.
 
+### Compare package sizes
+
+Build the same entry point for the same target in separate output directories.
+
+```sh
+vok build main.vok --release -o dist/server
+vok build main.vok --release --single-binary -o bundled/server
+```
+
+Compare all files required at runtime, including any `.so` and `.program` files beside the server.
+Keep the license notices with either package. A single executable can bundle the libraries and
+extract them at startup. It still contains the database engine. For a smaller SQLite app, import
+`@vok/app` and use the SQL store. Import `@vok/db/app` when you need embedded VokDB features
+such as indexed typeahead search.
+
 ### Serve HTTPS
 
 `vok/tls` serves the same handler over TLS with your certificate. `Tls.credentials` reads the

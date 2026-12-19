@@ -35,12 +35,31 @@ app({ tables: [Todo], admin: "/admin", owner }).listen(8080);
 
 - `owner` makes the owner's account on the first run and signs it in after that. An account that exists with another
   password is refused, never overwritten: changing `APP_PASSWORD` does not change the stored password.
-- With an owner (or `app.signIn(Pages.People)`), the app serves `Auth.routes` at `/auth/…`, and each page asks as the
+- With an owner or a native app configured with `app.signIn(people)`, the app serves `Auth.routes` at `/auth/…`, and each page asks as the
   person of the session (or `"public"` when unauthenticated). **Default-deny Gate warning:** enabling sign-in activates
   default-deny policies on every table, so public pages will silently render empty lists until you either mark public
   catalog tables with `@Model.PublicRead` (or `publicRead: true` in TypeScript `schema()`) or grant `Security.Role.viewer()`
   via `Policy.grant(principal, { space: app.space, type: "table", key: "table_name" }, ...)` executed with `db.write`.
-- Protect route folders in `_middleware.vok` with `Pages.requireSignIn(props)` and `Pages.hasRole(props, target, role)`:
+
+In native Vok, `account` returns the owner's ID. Pass that ID and the other five required fields to
+`signIn`. Keep the returned application. Supply a session secret from your environment and a mail
+provider for sign-in links.
+
+```vok sketch
+function withOwner(
+    app: Pages.Application, password: string, secret: bytes,
+    mail: (served: Pages.Served) => Pages.Mailing effects { io, fail }
+): Pages.Application throws string {
+    const owner = app.account("owner@example.com", "Owner", password);
+    const people: Pages.People = {
+        title: "Notes", origin: "https://notes.example.com", password: true,
+        secret, owner, mail
+    };
+    return app.signIn(people);
+}
+```
+
+Protect route folders in `_middleware.vok` with `Pages.requireSignIn(props)` and `Pages.hasRole(props, target, role)`.
 
 ```vok
 import * as Http from "vok/http";
