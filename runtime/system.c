@@ -2409,6 +2409,9 @@ static char **unpack(char *data,size_t size,size_t prefix) {
  * when INHERIT, this process's entries that ADDS does not replace. On Windows, reads GetEnvironmentStringsW() as UTF-8
  * instead of ANSI `environ` so non-ASCII (e.g. CP949/Unicode) values never trigger UV_EINVAL in uv_spawn.
  * An explicitly empty environment never copies platform secrets. NULL with *ERROR set when an entry has no name or memory runs out. */
+/* The setting that names a child's cgroup: VOK_CGROUP=PATH. */
+#define CGROUP_SETTING "VOK_CGROUP="
+#define CGROUP_SETTING_LENGTH (sizeof CGROUP_SETTING - 1)
 static char **environment_with(char **adds,int inherit,int spawned,char **owned_block,int64_t *error){
     *owned_block=NULL;
     size_t added=0;while(adds[added])added++;
@@ -2539,8 +2542,8 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
         if(strncmp(adds[i],"VOK_LIMITS=",11))continue;
         long long memory,millicores,processes;char end;
         if(cgroup_made||sscanf(adds[i]+11,"%lld,%lld,%lld%c",&memory,&millicores,&processes,&end)!=3){result=UV_EINVAL;goto done;}
-        memcpy(cgroup_entry,"VOK_CGROUP=",11);
-        if(vok_limits_create(memory,millicores,processes,cgroup_entry+11,sizeof(cgroup_entry)-11)){result=-errno;goto done;}
+        memcpy(cgroup_entry,CGROUP_SETTING,CGROUP_SETTING_LENGTH);
+        if(vok_limits_create(memory,millicores,processes,cgroup_entry+CGROUP_SETTING_LENGTH,sizeof(cgroup_entry)-CGROUP_SETTING_LENGTH)){result=-errno;goto done;}
         cgroup_made=1;
         adds[i]=cgroup_entry;
     }
@@ -2557,7 +2560,7 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
     if(!child){close_stream(context,handle);goto done;}
     child->detached=detached;
     handle->child=child;
-    if(cgroup_made){child->cgroup=strdup(cgroup_entry+15);if(!child->cgroup){close_stream(context,handle);goto done;}cgroup_made=0;}
+    if(cgroup_made){child->cgroup=strdup(cgroup_entry+CGROUP_SETTING_LENGTH);if(!child->cgroup){close_stream(context,handle);goto done;}cgroup_made=0;}
     /* Allocate language handles before spawn so a successful child is always owned. */
     Stream *handles[3]={0};Vok_TCP *pipes[3]={0};int failed=0;
     for(int i=0;i<3;i++)if(modes[i]==1){handles[i]=create(context,status,PIPE_STREAM);if(!handles[i])failed=1;}
@@ -2569,7 +2572,7 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
         close_stream(context,handle);result=error;
     }else result=handle_of(handle);
 done:
-    if(cgroup_made)vok_limits_remove(cgroup_entry+15);
+    if(cgroup_made)vok_limits_remove(cgroup_entry+CGROUP_SETTING_LENGTH);
     free(program);free(cwd);free(argdata);free(envdata);free(args);free(adds);free(env);free(env_block);return result;
 }
 /* System.exec: this process becomes PROGRAM (found on PATH as spawn finds it) with ARGS and the environment of
