@@ -348,7 +348,7 @@ export function serve(brand: string): i64 {
 **On a terminal.** The same pages run on a terminal (`@vok/app/tui`, a front end of `@vok/app/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
-drawn as the terminal can. A program picks its front end, not its pages: `vok desk --terminal` is the VokCloud workspace on a terminal.
+drawn as the terminal can. A program picks its front end, not its pages: `vok desk --terminal` is the Vok workspace on a terminal.
 
 **Design tokens and themes.** The parts, the tokens (`app/theme/`), brand and tenant themes, and the cascade layers are in
 [Design screens with VokApp](../guides/design.md).

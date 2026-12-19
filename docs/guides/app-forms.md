@@ -184,7 +184,7 @@ A search box, its results and the marks on them use one engine: the typeahead ma
 If your app runs on SQLite and needs Korean chosung or typo-tolerant BM25F ranking, index rows in memory with
 `Search.memory` (`@vok/model/search`):
 
-```vok
+```vok sketch
 import * as Search from "@vok/model/search";
 
 const index = Search.memory(items.map(p => [p.name, p.description]), [3.0, 1.0]);
@@ -257,7 +257,7 @@ Custom actions registered via `app.actions(() => [...])` automatically run insid
 `POST /_a/{name}` and `<form action={myAction}>`: if any table write rejects with `422` (`Model.invalid`), `403`,
 or `409` (`@Model.Version` optimistic concurrency conflict), every write in the action rolls back together.
 
-```vok
+```vok sketch
 function checkoutAction(): Model.Action<Pages.Context, CheckoutIn, CheckoutOut> {
     return Model.action<Pages.Context, CheckoutIn, CheckoutOut>(
         "checkout", "Create an order and decrement inventory atomically",

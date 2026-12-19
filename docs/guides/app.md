@@ -28,7 +28,7 @@ VokApp supports three modes. Pick **one** for your project and do not mix `.vhtm
 
 `app.actions(...)` runs its factory on each serving thread. Construct `Model.action(...)` values inside the factory function rather than capturing pre-built module-level `const` actions:
 
-```vok
+```vok sketch
 function appActions(): Vec<Model.AnyAction<Pages.Context>> {
     const publish = Model.action<Pages.Context, PublishIn, PublishOut>(
         "publish", "Publish an item", (ctx, input) => { ... }
@@ -48,7 +48,7 @@ vok component add embedded --yes
 
 Then replace `Sql.open(...)` + `Pages.appOn(...)` with `DbApp.app(...)` from `@vok/db/app` (the component package `@vok/embedded` provides the `@vok/db`, `@vok/db/local`, and `@vok/db/app` import namespaces):
 
-```vok
+```vok sketch
 import * as DbApp from "@vok/db/app";
 import * as Model from "@vok/model/model";
 import {site} from "./pages/.routes";

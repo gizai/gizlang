@@ -104,7 +104,7 @@ private. The web maintainers own this section. The database maintainers own the 
 | `@vok/app/server` | The server under an app: [Exports of `@vok/app/server`](#exports-of-vokappserver) | web |
 | `@vok/app/desktop`, `@vok/app/desktop/tray`, `@vok/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), and the launchers and start at login of a `Profile` | web |
 | `vokapp/state` | How the code vhtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
-| `vok/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `vok/http`](#exports-of-voklanghttp) | language (transport), web (policy) |
+| `vok/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `vok/http`](#exports-of-vokhttp) | language (transport), web (policy) |
 | `vok/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
 
 - An application imports `vokapp` for the framework and `vok/http` for the protocol. It
@@ -594,7 +594,7 @@ Coarse invalidation is the cost of the database version: one write makes every k
 - A generation that cannot start shows its reason over the page. A failed compile leaves the previous generation serving and shows its diagnostics (`Live.buildError()`). Each live host owns its diagnostic file. Tests: `tests/app/hot` and `tests/app/generation`.
 - `Web.doctor` lists the gaps of the setup (the shell, the asset graph, the disclosure audit, heavy files) as the `Problem`s that the graph reports.
 - Development and production differ in optimization and observability. They do not differ in routing, schema or security meaning.
-- `bench/compiler/live/run.vok` measures a generated program and `bench/compiler/live/desk.vok` the save-to-DOM time of the VokCloud workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
+- `bench/compiler/live/run.vok` measures a generated program and `bench/compiler/live/desk.vok` the save-to-DOM time of the Vok workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
 - The live worker removes CLI startup from warm edits. A worker build error keeps the worker and keeps the previous page with its diagnostics; only worker death causes a restart.
 - A direct Desk browser measurement (`desk/main.vok`, `/ml`, headless Chromium, warm resident worker) took 6,006 ms, 5,309 ms and 5,305 ms for three VHTML edits. The initial generation took 10,298 ms. Each edit kept the document, draft, focus, selection and CSS state. This is the current complete-object link cost, not a browser polling delay.
 

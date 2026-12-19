@@ -179,7 +179,7 @@ A feature is one value with everything a part of an app brings: its tables, acti
 upgrades and keepers. `Application.use` installs the tables, adds the rest, and runs each upgrade once (the table
 `upgrades` records the ones done):
 
-```vok
+```vok sketch
 const notes: Pages.Feature = {
     name: "notes", shapes: [Model.shape<Note>()], actions: () => [share().any],
     upgrades: [{ id: "notes.titles", run: (app: Pages.Application): Vec<string> throws string => [] }]

@@ -4,8 +4,8 @@ description: Published measurements of the Vok toolchain, VokApp and the languag
 # Benchmarks
 
 This page holds the published measurements of the Vok toolchain, VokApp and the language against the tools they
-replace, and the steps to reproduce each one. The measurements of the VokCloud components (inference, agents) are
-on [VokCloud documentation](https://vok.sh/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
+replace, and the steps to reproduce each one. The measurements of the Vok components (inference, agents) are
+on [Vok documentation](https://vok.sh/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 
 ## Results at a glance

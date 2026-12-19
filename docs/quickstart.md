@@ -151,6 +151,6 @@ After the first program, choose the shortest path to a useful result.
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [VokApp guide](guides/app.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Use GPUs and devices | [Hardware guide](guides/hardware.md) | Kernels, tensors and devices from Vok |
-| Run language models | [VokCloud Inference](https://vok.sh/inference) | Serve and chat with models on your GPU |
+| Run language models | [Vok Inference](https://vok.sh/inference) | Serve and chat with models on your GPU |
 | Serve an app | [Serve HTTPS](guides/app-deploy.md#serve-https) | Use your own domain and certificate |
 

@@ -162,7 +162,7 @@ tables. A record inherits the grants of its ancestors.
 
 `Policy.grant` takes a `Security.ResourceRef` record (`{ space, type, key }`, not a string) and returns a `Policy.Write` executed via `db.write`:
 
-```vok
+```vok sketch
 const tableRef: Security.ResourceRef = { space: app.space, type: "table", key: "products" };
 const grantWrite = Policy.grant(
     Security.Principal.public(),

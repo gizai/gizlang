@@ -284,4 +284,4 @@ export function main(): i64 {
 - `tui.vok` lays pages out on the terminal cell grid (`@media (grid)`) and sends only changed cells.
 - `window.vok` renders each view in its own process. `Host` holds views in layers; `Hooks` adds tabs and commands.
 
-The VokCloud workspace (`vok desk --terminal`), VokBrowser (`browser/app/`) and `vok ai` use these front ends.
+The Vok workspace (`vok desk --terminal`), VokBrowser (`browser/app/`) and `vok ai` use these front ends.

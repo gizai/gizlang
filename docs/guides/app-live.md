@@ -182,7 +182,7 @@ no wider than the picture (a PNG when it is transparent). `Web.Assets.font` take
 `Server.media` serves them under their content's names, for a year.
 Every page then preloads the fonts and links their faces, with `font-display: swap`.
 
-```vok
+```vok sketch
 const hero = Web.Assets.picture(heroBytes, [480, 960, 1600])!;
 const inter = Web.Assets.font("Inter", "100 900", "normal", interBytes)!;
 const shell = Server.media(Server.shell("en", handlers, style), [hero], [inter]);

@@ -14,6 +14,10 @@
 
 </div>
 
+> **Gizlang is now Vok.** The `giz` command is `vok`, `.giz` files are `.vok`, `@giz/*` packages are `@vok/*`, and
+> gizstack.com is [vok.sh](https://vok.sh). An install from before keeps working: when the first Vok release is out,
+> `giz upgrade` moves `~/.giz` to `~/.vok` with its apps, models and settings. [What changed](https://vok.sh/renamed)
+
 Vok compiles `.vok` programs through LLVM to native code. The name comes from *invoke*: one command, `vok`, invokes
 every step, from check and test to build, deploy and serve.
 Start with a small program, then use the same CLI for a web app with typed forms and live updates.
@@ -88,7 +92,7 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Use Vok cloud services and Inference plugins | [VokCloud docs](https://vok.sh/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (complete CLI + live web app) |
-| Run language models, or use VokCloud products | [VokCloud Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
+| Run language models, or use VokCloud products | [Vok Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
@@ -107,7 +111,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
-VokCloud also distributes optional prebuilt plugins that are free to use but not open source, distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
+Vok also distributes optional prebuilt plugins that are free to use but not open source, distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
 repository depends on them.
 
 ## Build from source
@@ -140,5 +144,5 @@ in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a chang
 who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
 This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@vok/llm` and
-`@vok/ai-media` are separate products under the [VokCloud EULA](https://vok.sh/license#vokcloud-license).
+`@vok/ai-media` are separate products under the [Vok EULA](https://vok.sh/license#vokcloud-license).
 Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
