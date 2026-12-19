@@ -195,7 +195,7 @@ from `vok build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   server. A page opened at `?load=NAME` starts from that save. The Desk's launcher lists the saves of each game.
 - **Requests.** A game asks a service as its person with `Game.request(ADDRESS, BODY)`: a POST of JSON whose answer
   comes in pieces (`Game.answer(ID)`). The host sends it (the cue `request`, `vok/render` `Cue`): the page's
-  surface fetches with the page's cookies, and a window opens the address itself with the person's Giz token
+  surface fetches with the page's cookies, and a window opens the address itself with the person's giz.ai token
   (`GIZ_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
   surface posts `vok-surface:request` to it and takes `vok-studio:reply` pieces back. A made world's studio is one
   user of it (`game/service.vok`): the studio panel of the running world (`vokgame` `builder`, a
@@ -206,7 +206,7 @@ from `vok build --wasm`) and as one picture (`--shot`). Both hosts call the expo
   `facts`), and its page's server answers them at `/engine.json`, with the engine's revision as the ETag.
 - **Multiplayer.** A game with a `room` (`Game.room`, the game's `vokgame` `Net.Seats`; `Net.seatsOf` makes them of
   a `Net.Server`, whose driven seats are its bots) serves it with its page: each player opens a WebSocket at
-  `/net` (subprotocol `vok-net`), and its first message is its Giz sign-in token (`vok/signin` `accountOf`), or ""
+  `/net` (subprotocol `vok-net`), and its first message is its giz.ai sign-in token (`vok/signin` `accountOf`), or ""
   for a guest. The room runs on a thread of its own at its own tick, made there from a plain function, and the
   sockets of every serving thread reach it through its inbox (`vokapp/netplay` `hub`). The page's surface
   (the `net` attribute) and a window started with `--join HOST:PORT` carry the messages: before each frame, the host

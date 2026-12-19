@@ -593,6 +593,20 @@ signing to the new code serving. The host refuses a unit, and the old code keeps
 The endpoint is plain HTTP. The signature authenticates each unit, but the source is not
 encrypted. Put a TLS proxy in front of the host when the network is not trusted.
 
+### Deploy to VokCloud
+
+`vok deploy` without `--live`, `vok api`, `vok publish` and `vok ssh-proxy` work on
+[VokCloud](https://vok.sh). Sign in once on your computer:
+
+```sh
+vok login
+```
+
+It opens the sign-in page of vok.sh in your browser and keeps the sign-in in
+`~/.config/vok/credentials.json` (`VOK_CONFIG` names another file). `--no-open` only prints the
+page's address. `vok logout` removes the sign-in and revokes it at VokCloud. In CI, set
+`VOKCLOUD_TOKEN` to an access key of your team (vok.sh/token) instead.
+
 ## The REPL
 
 `vok repl` reads, checks, runs and prints. Declarations stay in the session. Statements

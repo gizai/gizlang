@@ -167,13 +167,11 @@ fails when the code reads a variable that the table does not have.
 | `VOK_TELEGRAM_CHAT_ID` | Optional Telegram chat ID receiving workspace approval prompts. | desk, program |
 | `VOK_ASSETS_API` | Base URL of the unified asset database API (default: `https://vok.sh/api/assets`). | assets, program |
 | `VOK_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.vok.sh/files/). | assets, program |
-| `VOKCLOUD_TOKEN` | A VokCloud token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
+| `VOKCLOUD_TOKEN` | A VokCloud token for CI, used instead of the sign-in of `vok login`. Unset: that sign-in. | ai, api, deploy, ssh-proxy |
 | `VOKCLOUD_URL` | The VokCloud address for deploy, api, ssh-proxy and the AI gateway. Unset: https://vok.sh. | ai, api, deploy, ssh-proxy |
-| `GIZ_CONFIG` | File that keeps the sign-in; unset, it is ~/.config/giz/credentials.json. | auth |
+| `VOK_CONFIG` | The file that keeps the sign-in of `vok login`. Unset: ~/.config/vok/credentials.json. | login, logout, api, deploy, ssh-proxy |
 | `VOK_ORG` | The team, by id or slug, of the Vok Computer that ssh-proxy reaches. Unset: your personal team. | ssh-proxy |
 | `VOK_ORGANIZATION` | The organization to work in. | auth |
-| `GIZ_TOKEN` | A token to use instead of a sign-in, for CI. VOKCLOUD_TOKEN is read first. Unset: the saved sign-in is used. | ai, api, deploy, ssh-proxy |
-| `GIZ_URL` | The Vok deployment to work in. | auth |
 
 ## Packages and releases
 
