@@ -196,7 +196,7 @@ ENV
 # The installer, `@COMMAND@ upgrade` and package reads send this token to vok.sh.
 store_access() {
 	[ -n "$ACCESS" ] || return 0
-	config="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack"
+	config="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud"
 	(umask 077 && mkdir -p "$config" && tmp=$(mktemp "$config/access-token.XXXXXX") && printf '%s\n' "$ACCESS" >"$tmp" && mv "$tmp" "$config/access-token") || fail "cannot store the access token in $config"
 }
 
@@ -207,7 +207,7 @@ resolve_access() {
 	KEY=$ACCESS
 	if [ -z "$KEY" ]; then KEY=$(printf '%s' "${VOK_ACCESS_TOKEN:-}" | tr -d ' \t\r\n'); fi
 	if [ -z "$KEY" ] && [ -n "${HOME:-}" ]; then
-		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack/access-token"
+		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud/access-token"
 		if [ -r "$token_file" ]; then KEY=$(tr -d ' \t\r\n' <"$token_file" 2>/dev/null); fi
 	fi
 	case "$KEY" in *[!0-9a-z_]*) KEY='' ;; esac
@@ -283,7 +283,7 @@ main() {
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
 	# Self-heal any stale or mismatched bin/vok inside an owned Vok root before running the verified installer.
-	if [ -e "$root/bin/vok" ] && { [ "$root" = "${HOME}/.giz" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.giz-install" ] || [ -d "$root/versions" ]; }; then
+	if [ -e "$root/bin/vok" ] && { [ "$root" = "${HOME}/@HOME@" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.vok-install" ] || [ -d "$root/versions" ]; }; then
 		rm -f "$root/bin/vok" 2>/dev/null || true
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
@@ -295,9 +295,7 @@ main() {
 	case "$root" in "$HOME"/*) ;; "${TMPDIR:-/tmp}"/* | /tmp/*) path_changes=0 ;; esac
 	if [ "$path_changes" = 1 ]; then modify_path; fi
 	@VARIABLES@_VERSION="$version" "$root/bin/vok" --version >/dev/null || fail "$root/bin/vok does not run on this computer"
-	# Remove legacy duplicate vok binary/symlink from older installs so bin/ contains only vok.
-	if [ -e "$root/bin/vok" ] || [ -L "$root/bin/vok" ]; then rm -f "$root/bin/vok" 2>/dev/null || true; fi
-	printf 'vok %s\n' "$version" >"$root/.giz-install" 2>/dev/null || true
+	printf 'vok %s\n' "$version" >"$root/.vok-install" 2>/dev/null || true
 	if [ -n "$with_components" ]; then
 		case "$with_components" in *[!a-z0-9,_-]*) fail "invalid --with component list: $with_components" ;; esac
 	fi

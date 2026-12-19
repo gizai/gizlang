@@ -37,7 +37,7 @@
 	$Token = if ($env:VOK_ACCESS_TOKEN) { $env:VOK_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -eq '') {
 		$ConfigHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
-		$TokenFile = Join-Path $ConfigHome 'gizstack\access-token'
+		$TokenFile = Join-Path $ConfigHome 'vokcloud\access-token'
 		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
 	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }
@@ -141,9 +141,6 @@
 			$ErrorActionPreference = $PrevEAP
 		}
 		if ($VerCode -ne 0) { Fail "installed vok.exe failed verification (exit $VerCode)" }
-		# Remove legacy duplicate vok.exe from older installs so bin/ contains only vok.exe.
-		$LegacyExe = Join-Path $Bin 'vok.exe'
-		if (Test-Path $LegacyExe) { Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue }
 		Set-Content -Path (Join-Path $Root '.vok-install') -Value "vok $Version" -ErrorAction SilentlyContinue
 		if ($InstallProfile -ne 'minimal' -or $env:VOK_WITH) {
 			$CompArgs = @('component', 'add')
