@@ -50,6 +50,12 @@ incomplete and supplies no final speed result. The option is also available in `
 template. The prefill rate still measures the fixed 1024-token filler. Without this option, decode uses filler too.
 `--text=FILE` gives `prefill` and `speed` the text of a file to read instead of the filler. Use it for a model with
 indexed attention or experts: its long prompts cost more on real text than on a repeated sentence.
+Use `chat FOLDER TEXT 1024 0 --prefix=off --check-drafts` to check the timed greedy reply.
+The benchmark runs a warmup first. After timing, it checks each emitted token against the target on that
+reply's history. The reference pass does not count toward throughput. The check uses the same tolerance as
+`draftcheck` and prints the largest relative gap. This measures agreement with the loaded target, not a
+higher precision checkpoint.
+
 `draftcheck FOLDER 32 8 --draft=block` checks all eight sequences against target-only GPU logits on each emitted
 history, including when slots finish at different times. Both engines prefill the same matrix, with enough rows
 for all prompts, to isolate decode from prefill chunk rounding. It reports non-argmax tokens and rejects gaps above
