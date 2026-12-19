@@ -770,6 +770,11 @@ export function portable(what) { throw new Error(`not on node: ${what}`); }
 // Schemas are the native heap's layout: they have no meaning on Node.
 export function _schema() { throw new Error("not on node: _schema"); }
 export function _describe() { throw new Error("not on node: _describe"); }
+// `annotated<T>(NAME)`: 1 when a field in T's DESCRIPTION has the annotation NAME, else 0.
+export function annotated(description, name) {
+    const has = (note) => note.type === name || note.type.endsWith("." + name);
+    return (JSON.parse(decoder.decode(description)).fields ?? []).some((field) => (field.annotations ?? []).some(has)) ? 1 : 0;
+}
 /** A value's flat form here is the value itself, held (gizlang/memory flat is false): no words lay it out, so only the
  * JSON forms of sdk/node/sys/memory.js read it, and unflatten gives it back. */
 class Flat { constructor(object) { this.object = object; } }

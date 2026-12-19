@@ -413,6 +413,9 @@ checks literal size and alignment contracts at compile time (`E_LAYOUT`, with th
 An accepted contract returns the integer 1 without a runtime check. These calls remain in projected source.
 Queries also fold in module constants without a World cache, so they can define freestanding hardware layouts.
 
+`annotated<T>("NAME")` is 1 when a field of the record T has the annotation `@NAME`, else 0. It is a constant like a layout
+query, so a generic links the code that an annotation needs only for a type that has it. The name is a constant string.
+
 ```typescript gizlang
 type Header = { magic: u16; count: u16; sequence: u32; };
 function main(): void {
