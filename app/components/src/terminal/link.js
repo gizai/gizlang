@@ -143,7 +143,7 @@ export async function openShell(base, name, session, cols, rows, tickets) {
     const at = new URL(base, location.href);
     at.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     at.searchParams.set("cols", String(cols)); at.searchParams.set("rows", String(rows));
-    let pin = ""; try { pin = localStorage.getItem("gizos_console_pin_v1") || ""; } catch { /* no storage */ }
+    let pin = ""; try { pin = localStorage.getItem("vokos_console_pin_v1") || ""; } catch { /* no storage */ }
     if (pin) at.searchParams.set("token", pin);
     const ws = new WebSocket(at.toString());
     ws.binaryType = "arraybuffer";

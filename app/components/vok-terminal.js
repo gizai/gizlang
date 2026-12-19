@@ -294,7 +294,7 @@ async function p(e, t, n, r, i, a) {
 		t.protocol = location.protocol === "https:" ? "wss:" : "ws:", t.searchParams.set("cols", String(r)), t.searchParams.set("rows", String(i));
 		let n = "";
 		try {
-			n = localStorage.getItem("gizos_console_pin_v1") || "";
+			n = localStorage.getItem("vokos_console_pin_v1") || "";
 		} catch {}
 		n && t.searchParams.set("token", n);
 		let a = new WebSocket(t.toString());
