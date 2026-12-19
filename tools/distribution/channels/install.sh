@@ -245,6 +245,9 @@ main() {
 	if [ -z "$root" ]; then
 		[ -n "${HOME:-}" ] || fail "HOME is not set; set $variable to the installation directory"
 		root="$HOME/$home"
+		# An install from before the Vok rename lives in ~/.giz. Its installer upgrades it there, and a Vok installer
+		# moves it to ~/.vok with all its files (former.vok), so the old home is the root until it has moved.
+		if [ ! -e "$root" ] && [ -e "$HOME/.giz/bin/giz" ]; then root="$HOME/.giz"; fi
 	fi
 	if [ "$wanted" = latest ]; then wanted=""; fi
 	case "$root" in
@@ -288,13 +291,15 @@ main() {
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
 	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
+	# A release from before the Vok rename names its command giz.
+	if [ ! -e "$root/bin/$command" ] && [ -e "$root/bin/giz" ]; then command=giz; fi
 
 	changed=""
 	# A root in the temporary folder outside the home (a trial install) goes away: a shell profile that sources it
 	# would fail in every later shell, so the profiles stay as they are.
 	case "$root" in "$HOME"/*) ;; "${TMPDIR:-/tmp}"/* | /tmp/*) path_changes=0 ;; esac
 	if [ "$path_changes" = 1 ]; then modify_path; fi
-	@VARIABLES@_VERSION="$version" "$root/bin/vok" --version >/dev/null || fail "$root/bin/vok does not run on this computer"
+	@VARIABLES@_VERSION="$version" "$root/bin/$command" --version >/dev/null || fail "$root/bin/$command does not run on this computer"
 	printf 'vok %s\n' "$version" >"$root/.vok-install" 2>/dev/null || true
 	if [ -n "$with_components" ]; then
 		case "$with_components" in *[!a-z0-9,_-]*) fail "invalid --with component list: $with_components" ;; esac
@@ -305,7 +310,7 @@ main() {
 		if [ -n "$with_components" ]; then set -- "$@" "$with_components"; fi
 		# Explicitly requesting --profile ai|dev|full or --with on the install script is explicit consent (piped stdin has no TTY).
 		set -- "$@" --yes
-		@VARIABLES@_VERSION="$version" "$root/bin/vok" component add "$@" || fail "component installation failed for profile=$profile"
+		@VARIABLES@_VERSION="$version" "$root/bin/$command" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
 	# Measure only the installed version + bin (avoid scanning user data/models/apps inside $root).
