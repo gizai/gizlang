@@ -1052,7 +1052,9 @@ static void note_test(char kind,const Vok_Test *test) {
 }
 static int run_test(FILE *out,int caught,const Vok_Test *test) {
     fflush(stdout);fflush(stderr);
-    int saved_out=dup(1),saved_err=dup(2);
+    /* A program that a test starts must not inherit these copies: a browser that outlived its test held the runner's pipe
+     * open, and the runner waited for its end for hours. */
+    int saved_out=fcntl(1,F_DUPFD_CLOEXEC,0),saved_err=fcntl(2,F_DUPFD_CLOEXEC,0);
     if(ftruncate(caught,0)){}lseek(caught,0,SEEK_SET);dup2(caught,1);dup2(caught,2);
     vok_test_marked=0;vok_test_limit_ms=0;vok_test_soft=0;vok_test_soft_length=0;vok_test_snapshots_length=0;
 #ifndef _WIN32
