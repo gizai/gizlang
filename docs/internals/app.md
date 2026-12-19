@@ -912,7 +912,7 @@ A Vok App is an application that VokCloud hosts. It is an ordinary VokApp progra
 
 ### One project and CLI
 
-- One Vok project and CLI give editing, checks, runs, tests, inspection and publication, locally and in VokCloud Cloud.
+- One Vok project and CLI give editing, checks, runs, tests, inspection and publication, locally and in VokCloud.
 - Do not add a lock file only for the web, a project schema only for the cloud, or an action model only for agents.
 - Diagnostics show stable codes, source spans and actionable English messages.
 - Machine output separates validation failure, authority denial, resource admission, timeout and runtime failure. It never invents success.

@@ -191,7 +191,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://vok.sh/packages. | get, publish |
 | `VOK_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |
-| `VOK_REGISTRY_TOKEN` | Explicit token for the configured HTTPS registry. VokCloud uses your account sign-in when unset. Other registries require their own token for authenticated requests. | get, publish |
+| `VOK_REGISTRY_TOKEN` | Explicit token for the configured HTTPS registry. Vok uses your VokCloud account sign-in when unset. Other registries require their own token for authenticated requests. | get, publish |
 | `VOK_REGISTRY_VISIBILITY` | Visibility of a published package on an HTTPS registry, public or private; publish requires it. | publish |
 
 ## Benchmarks
