@@ -36,6 +36,8 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Localization of pages | [`guides/app.md`](guides/app.md) (procedure), [`reference/vhtml.md`](reference/vhtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
 | Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`app/components/README.md`](https://github.com/vok-sh/vok/blob/main/app/components/README.md), [`reference/vhtml.md`](reference/vhtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
+| The VokDB server | [`guides/vokdb-server.md`](guides/vokdb-server.md) | [`internals/database.md`](internals/database.md), [`internals/sql-ml.md`](internals/sql-ml.md) |
+| AI model files, APIs and profiling | [`internals/ai-protocols.md`](internals/ai-protocols.md) | [`internals/ai-profiling.md`](internals/ai-profiling.md) |
 | Platform concepts and repository structure | [`internals/platform.md`](internals/platform.md), [`internals/repository.md`](internals/repository.md) | [`internals/tools.md`](internals/tools.md) |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
 | Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.vok`) |

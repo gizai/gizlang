@@ -10,7 +10,7 @@ preprocessing, registry and deployment layer in `db/ml/` calls that same engine.
 `db/ml/` is the package `db-ml` (structure/packages): the `vokdb` program links it
 (`Server.Options.pgml`, `ServerPgml`), and a program that embeds VokDB does not, so
 it builds and loads no gizai. There `CREATE EXTENSION pgml` fails with 0A000.
-See the [standalone ML guide](../guides/ml.md) for programs with no SQL, database
+See the [standalone ML guide](https://vok.sh/docs/platform/ml) for programs with no SQL, database
 process or DB schema.
 
 VokDB gives the SQL interface of PostgresML 2.10 (`pgml-extension`). The contract is the external API and its
@@ -239,7 +239,7 @@ import, the same predictions on all rows and the signature.
 ## 7. Algorithms
 
 The executable task/name combinations are defined by `ai/ml/catalog.vok` and listed in the
-[ML user guide](../guides/ml.md#supported-ml-algorithms-exact-runtime-catalog).
+[ML user guide](https://vok.sh/docs/platform/ml#supported-ml-algorithms-exact-runtime-catalog).
 The `db/ml/schema.vok` PostgresML enum contains additional compatibility-only labels:
 only a catalog entry is a supported native trainer. The existing families are native
 Vok; names borrowed from scikit-learn, XGBoost, LightGBM and CatBoost do not

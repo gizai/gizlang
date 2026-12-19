@@ -29,6 +29,7 @@ Each lab is a complete walkthrough that you can run.
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
 | Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
+| Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
 | Run language models locally | [GPU commands and benchmarks](https://vok.sh/inference), [Language model guide](https://vok.sh/docs/platform/llm) |

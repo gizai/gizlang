@@ -4,8 +4,8 @@ description: "How VokFS works: owners, the physical format, durability, the file
 # VokFS: storage internals
 
 VokFS (`fs/`) keeps files, block volumes and objects in one range of nodes: immutable chunks that a Raft log commits.
-This page gives the contracts of the code as it is built. To use storage, read [the storage guide](../guides/storage.md).
-To run a range of nodes, read [Operate a VokFS storage range](../guides/storage-range.md).
+This page gives the contracts of the code as it is built. To use storage, read [the storage guide](https://vok.sh/docs/platform/storage).
+To run a range of nodes, read [Operate a VokFS storage range](https://vok.sh/docs/platform/storage-range).
 
 ## Owners
 
@@ -23,7 +23,7 @@ To run a range of nodes, read [Operate a VokFS storage range](../guides/storage-
 | `storage/object.vok` | Deterministic bucket, object and version metadata, and document retention. |
 | `fs/volume.vok` | Applies committed typed entries only. The shared snapshot, replay and read barrier. |
 | `fs/lifecycle.vok` | Committed staging and retention roots, the collection fence, topology progress and the restore range. |
-| `fs/ranges.vok` | The ranges of one namespace. Each band of inode and handle numbers is one range: a Raft group of its own, on nodes of its own. A client sends each call to the range of its number ([storage ranges](../guides/storage-range.md)). |
+| `fs/ranges.vok` | The ranges of one namespace. Each band of inode and handle numbers is one range: a Raft group of its own, on nodes of its own. A client sends each call to the range of its number ([storage ranges](https://vok.sh/docs/platform/storage-range)). |
 | `storage/catalog.vok` | Managed metadata and its disk form ([Catalog pages](#catalog-pages)). |
 | `fs/protocol.vok`, `fs/node.vok` | Authenticated bounded TCP sessions, connection pools, actor scheduling and the exclusive ownership of a range (`node.vok`). `vok storage node start` (`fs/cli.vok`) starts a node; `Node.embedded` starts one in a program. |
 | `fs/fuse.vok` | The Linux kernel wire adapter. `vok storage mount` serves it with no privileges. |
@@ -745,7 +745,7 @@ The full chunks (1 MiB) of a cold file stay as erasure-coded pieces (`vok/erasur
 - A restore of format 3 reads the chunks one at a time from the node's `bytes/` and checks their identities: copy
   `MANIFEST` to `RESTORE`, and the chunk files to `bytes/`.
 - A restoring node (`vok storage node start`) reads `RESTORE` with `VOK_STORAGE_RESTORE_KEY` and a new `VOK_STORAGE_KEY`. An
-  embedded store restores with `Node.restoreEmbedded` ([the storage guide](../guides/storage.md#embed-storage-in-a-program)).
+  embedded store restores with `Node.restoreEmbedded` ([the storage guide](https://vok.sh/docs/platform/storage#embed-storage-in-a-program)).
   A normal restart removes the restore key.
 - A learner uses the voters that are committed now as `VOK_STORAGE_VOTERS`.
 - Measured (`bench/fs/sites.vok`, three one-node sites on one host, a write every 20 ms from one site): the leader

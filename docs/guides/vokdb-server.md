@@ -7,7 +7,7 @@ description: Install the VokDB server and operate it on one Linux machine.
 :::
 
 This guide installs, secures and operates VokDB on a Linux machine. The server speaks the
-PostgreSQL wire protocol. [Use VokDB](/docs/platform/data) owns SQL, embedded APIs, search and streams;
+PostgreSQL wire protocol. [Use VokDB](https://vok.sh/docs/platform/data) owns SQL, embedded APIs, search and streams;
 this guide owns server setup, drivers, backup, recovery and operational limits.
 
 Every command block on this page is a tested step. A scenario test reads this page
@@ -137,7 +137,7 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 | `--tls-require yes` | Reject connections that do not use TLS. |
 | `--kv-port N` | Redis-compatible commands, keys in DIR/kv, read in SQL through the view `vokdb_kv`. `vok db kv` runs it alone. |
 | `--kafka-port N` | Table-backed Kafka-compatible interface. |
-| `--http-port N` | HTTP on loopback: health, readiness and metrics under `/-/` ([monitor](#monitor-the-server)), OTLP/HTTP for telemetry under `/v1/`, and the Elasticsearch document and search API ([data guide](/docs/platform/data#search-with-the-elasticsearch-api)). |
+| `--http-port N` | HTTP on loopback: health, readiness and metrics under `/-/` ([monitor](#monitor-the-server)), OTLP/HTTP for telemetry under `/v1/`, and the Elasticsearch document and search API ([data guide](https://vok.sh/docs/platform/data#search-with-the-elasticsearch-api)). |
 | `--files DIR` | Gate SQL access to local CSV/Parquet files. |
 | `--primary HOST:PORT` | Follow a primary in read-only standby mode. |
 
@@ -235,7 +235,7 @@ SSL connection (protocol: TLSv1.3
 
 - `sslmode=verify-full` makes psql check the certificate and the host name.
 - By default the server also accepts connections without TLS. `--tls-require yes` rejects
-  unencrypted clients. [`vok/sql/postgres` supports TLS](/docs/guides/data-access#other-databases).
+  unencrypted clients. [`vok/sql/postgres` supports TLS](data-access.md#other-databases).
   The shell examples here use `psql` for easy protocol inspection.
 
 To replace the certificate (for example, before it expires), replace the two files. New sessions
@@ -340,7 +340,7 @@ Buy milk
 
 `vok/sql/postgres` is the PostgreSQL client of the Vok SDK. It supports
 certificate-checked TLS with `sslmode=require`, `verify-ca` and `verify-full`; see
-[external PostgreSQL configuration](/docs/guides/data-access#other-databases).
+[external PostgreSQL configuration](data-access.md#other-databases).
 This local example uses the loopback interface without TLS. `notes.vok`:
 
 ```typescript vok ops file=notes.vok
@@ -386,7 +386,7 @@ to promote it. Before rerouting writes, isolate the old primary to avoid split b
 failover, lag and reconnection with your actual clients before relying on this in production.
 
 To replicate single tables to or from PostgreSQL, to query another server's tables, or to commit one transaction on
-several servers, refer to [Replicate, federate and commit across servers](/docs/platform/vokdb-replication).
+several servers, refer to [Replicate, federate and commit across servers](https://vok.sh/docs/platform/vokdb-replication).
 
 ## Serve many databases
 
@@ -400,7 +400,7 @@ not provided by the cluster mode.
 `vok db migrate copy|verify|compare|status --source starrocks://USER@HOST:8030/DB ...`
 provides separate steps for copying and validating migrated data. Check the source-specific
 arguments with `vok db --help`. Coordinate writes while comparing, and keep the source as a
-rollback path. For flat files, see [CSV import/export](/docs/platform/data#import-and-export-csv).
+rollback path. For flat files, see [CSV import/export](https://vok.sh/docs/platform/data#import-and-export-csv).
 
 ## Verify or salvage a stopped database
 
@@ -495,7 +495,7 @@ Roles and grants are in the database. Thus the restore also restores them.
 ## Upgrade the server
 
 - `vok upgrade` installs the newest version into the folder of the `vok` that runs it. The database folder stays.
-- A new version opens the database folder of every earlier release ([data safety](/docs/platform/data-safety)).
+- A new version opens the database folder of every earlier release ([data safety](https://vok.sh/docs/platform/data-safety)).
   An older version may not open a folder that a newer one wrote. Thus make a base backup before each upgrade. To go
   back, install the old version (`vok upgrade --version VERSION`), and restore that backup, as in
   [Back up and restore](#back-up-and-restore-to-a-point-in-time).
@@ -617,7 +617,7 @@ for portable CSV data. PostgreSQL wire support does not imply full catalog/exten
 
 Parquet data export is implemented as `COPY ... TO STDOUT (FORMAT parquet)` and
 `COPY ... TO FILE (FORMAT parquet)` for supported schemas. See
-[file queries](/docs/platform/data#query-files) and [CSV import/export](/docs/platform/data#import-and-export-csv).
+[file queries](https://vok.sh/docs/platform/data#query-files) and [CSV import/export](https://vok.sh/docs/platform/data#import-and-export-csv).
 Parquet files do not replace a full backup of data, schema and roles.
 
 ## Troubleshooting
@@ -632,7 +632,7 @@ Parquet files do not replace a full backup of data, schema and roles.
 | `pg_dump` or an ORM fails | Unsupported catalogs and SQL functions | Use VokDB backup; validate ORM-generated migrations. |
 | Missing or empty statistics | View columns, executable and source revision | Align the deployed binary before relying on these views. |
 | Change feed returns `GZ001` | WAL position no longer retained | Resnapshot and resubscribe from a current position. |
-| TLS is unavailable | Certificate pair, `--tls-require`, client driver | Enable TLS on the server and configure certificate verification in the client. See [Data access](/docs/guides/data-access#other-databases). |
+| TLS is unavailable | Certificate pair, `--tls-require`, client driver | Enable TLS on the server and configure certificate verification in the client. See [Data access](data-access.md#other-databases). |
 | Restore/verify refuses data | The database folder is locked | Stop its owning process, never force a second engine into the directory. |
 
 Run `vok db --help`, `SELECT version()` and a small relevant query against the **installed**

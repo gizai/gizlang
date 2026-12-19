@@ -46,7 +46,7 @@ This page is the design as it is built. For each decision, it gives the reason a
 | Redis-protocol server (`db/kv`, §1) | Built, an engine of its own. Restart, shards, logins and the SQL view are in `tests/db/kv`. Rates against Redis and Valkey are in `bench/db/kv`. |
 | KV store in a process and typed state (`db/kv/local.vok`, `db/kv/state.vok`) | Built, on the KV engine: commits with conditions, one revision, ordered ranges, changes from a revision, typed values at paths with their service and `vokdb state`. Tests in `tests/db/kv`; sizes and times in `bench/db/kv/state.vok`. |
 | SQL, plan, operators (`db/sql`) | Built. Shared queries agree with SQLite (`tests/db/sql.vok`); the limits are in §6. |
-| Vector index (`db/core/vector.vok`) | Built. Guide: [vector](../guides/vector.md).  |
+| Vector index (`db/core/vector.vok`) | Built. Guide: [vector](https://vok.sh/docs/platform/vector).  |
 
 ## 0. From the requirement and the physics
 
@@ -1354,7 +1354,7 @@ has the same result.
 
 The statistical function owner exports `MetricCounter` and `MetricHistogram`, with validation,
 conversion between cumulative and delta, counter rates, spatial histogram merge, and
-nearest-rank quantile containment. SQL uses the same implementations through the [metric functions](../reference/sql.md#metrics).
+nearest-rank quantile containment. SQL uses the same implementations through the [metric functions](https://vok.sh/docs/platform/vokdb-sql#metrics).
 
 #### Carriers
 

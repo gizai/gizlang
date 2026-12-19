@@ -25,5 +25,5 @@ import {open, connection} from "@vok/db";
 ## Documentation
 
 - Guides: [data guide](https://vok.sh/docs/platform/data), [vector search](https://vok.sh/docs/platform/vector), [server](https://vok.sh/docs/guides/vokdb-server), [machine learning](https://vok.sh/docs/platform/ml)
-- Internals & Operations: [design](../docs/internals/database.md), [SQL ML internals](../docs/internals/sql-ml.md), [data safety](../../vok/docs/operations/data-safety.md)
+- Internals & Operations: [design](../docs/internals/database.md), [SQL ML internals](../docs/internals/sql-ml.md), [data safety](https://vok.sh/docs/platform/data-safety)
 - Repository rules: [packages](../structure/packages), [contributor guide](../AGENTS.md)
