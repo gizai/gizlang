@@ -11,7 +11,7 @@
 
 </div>
 
-Vok (*vok* as in *gizmo*) compiles `.vok` programs through LLVM to native code.
+Vok compiles `.vok` programs through LLVM to native code.
 Start with a small program, then use the same CLI for a web app with typed forms and live updates.
 
 - **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one

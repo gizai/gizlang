@@ -61,7 +61,7 @@ char **vok_process_environment(void) { return environ; }
  * constructors, before any reads a setting. */
 __attribute__((constructor(101))) static void old_settings(void) {
     static const char *const named[][2]={{"GIZ_STORE","VOK_PACKAGE_STORE"},{"GIZ_PROFILE","VOK_INSTALL_PROFILE"}, /* rename: keep */
-        {"GIZ_ENV","VOK_APP_ENV"},{"GIZLANG_ENV","VOK_SETTINGS_READ"}}; /* rename: keep */
+        {"GIZ_ENV","VOK_APP_ENV"},{"GIZLANG_ENV","VOK_SETTINGS_READ"},{"GIZSTACK_GIZDB","VOKCLOUD_VOKDB"}}; /* rename: keep */
     char **env=vok_process_environment(); if(!env)return;
     size_t count=0; while(env[count])count++;
     char **old=malloc((count+1)*sizeof *old); if(!old)return;
