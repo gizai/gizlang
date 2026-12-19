@@ -67,6 +67,13 @@ function main(): i64 {
 - [Sessions and access policies](app-access.md)
 - [Testing and deployment](app-deploy.md)
 
+Start with `vok new notes --template todo` for native Vok or `vok new notes --template todo-ts`
+for TypeScript. Both use the same templates as `vok init` and start on SQLite. The first build
+compiles the libraries once and caches them. For embedded VokDB, use the native project and
+replace the SQLite setup with `DbApp.app(site, [Model.shape<Todo>()]).threads(2).listen(8080)`
+from `import * as DbApp from "@vok/db/app";`. Use a VokDB folder as `DATABASE_URL` and
+remove the SQLite seed script if you start with an empty database.
+
 ## What VokApp is
 
 Use `@vok/app` for web applications and `vok/NAME` for standard modules.
