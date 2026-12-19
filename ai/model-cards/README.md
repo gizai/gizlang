@@ -47,6 +47,7 @@ All cards follow the same disclosure and support rules.
 
 | Model Card | Repository | Focus |
 | --- | --- | --- |
+| [Muse-Glimmer-1.5-30B-Vok.md](Muse-Glimmer-1.5-30B-Vok.md) | [`vok-sh/Muse-Glimmer-1.5-30B-Vok`](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok) | Text decoder with FP4 linears, FP8 output head and DFlash-2 assistant. Tested on one RTX 5090. |
 | [Qwen4-35B-A3B-Vok-NV4.md](Qwen4-35B-A3B-Vok-NV4.md) | [`vok-sh/Qwen4-35B-A3B-Vok-NV4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4) | Flagship MoE LLM: `fp4` (`main`, 8–32 GB GPUs and up) and `fp8` (48–96 GB GPUs) |
 | [Qwen3.8-Flash-Next-Vok.md](Qwen3.8-Flash-Next-Vok.md) | [`vok-sh/Qwen3.8-Flash-Next-Vok`](https://huggingface.co/vok-sh/Qwen3.8-Flash-Next-Vok) | 125B-A6B + 51B N-Gram MoE (single 32 GB RTX 5090 tiered VRAM + RAM) |
 | [Qwen3.8-27B-Vok-NV4.md](Qwen3.8-27B-Vok-NV4.md) | [`vok-sh/Qwen3.8-27B-Vok-NV4`](https://huggingface.co/vok-sh/Qwen3.8-27B-Vok-NV4) | Dense 27B W4A4 + NVFP4 KV (`742K` ctx) + DFlash 2 |
