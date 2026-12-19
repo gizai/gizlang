@@ -34,7 +34,7 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 | Organization / Project | Workload and scale | Subsystems | Hardware | Link |
 | --- | --- | --- | --- | --- |
 | **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@vok/hw`, the Vok inference engines (`@vok/llm`, `@vok/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [vok.sh/inference](https://vok.sh/inference) |
-| **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@vok/model`, a separate proprietary database (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
+| **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@vok/model`, a separate database, VokDB (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol; open source in `db/`) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI game** | Browser WebGPU/Wasm client and native multiplayer servers that call the inference fleet for 3D characters, voice and music | `@vok/app` (`Surface`), ECS and fixed-step simulation, the Vok inference engines | Browser Wasm + WebGPU; Linux x86-64 servers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
 | **Giz Inc. — VokCloud and VokBench** | Developer docs, the `@vok/*` package registry, and an LLM benchmark board that verifies every submitted run | `@vok/app` (`.vhtml` live views), `@vok/model`, HTTP/TLS/QUIC | Linux x86-64 | [vok.sh](https://vok.sh) · [bench.vok.sh](https://bench.vok.sh) |
 | *Your team here* | *Your service, internal tool or GPU pipeline* | *e.g. `@vok/app`, `@vok/hw/kernel`, `@vok/model`, `@vok/vm`* | *Linux / macOS / Windows / GPU / MCU* | *Open a pull request or a [Discussion](https://github.com/vok-sh/vok/discussions)* |
@@ -59,7 +59,7 @@ requests finish, swapping the binary, and passing a health and golden-output che
 
 ### giz.ai analytics warehouse (separate product)
 
-The proprietary database is outside this repository. It speaks the PostgreSQL 16 wire protocol
+The database is VokDB, open source in this repository (`db/`). It speaks the PostgreSQL 16 wire protocol
 and the MySQL/StarRocks functions the old queries used.
 
 - **Footprint.** Capped by systemd at `MemoryMax=9G` / `MemoryHigh=8G` with 4 CPUs; 6.2 GB resident; 13.8 GB on ZFS

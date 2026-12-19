@@ -32,7 +32,7 @@ one). `official.vok answers WORK` runs that check alone.
 
 ## Installation
 
-`install` installs the published VokDB server with `curl -fsSL https://vok.sh/install | sh -s -- --only vokdb
+`install` installs the published VokDB server with `curl -fsSL https://vok.sh/install | sh -s -- --with db,native
 --version VOKDB_VERSION` and psql from the distribution. `VOKDB` names another server binary, such as the `bin/vokdb`
 of a release candidate. `env` holds the version, the binary and the port.
 

@@ -182,11 +182,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_INSTALL_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
 | `VOK_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `VOK_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
-| `VOK_LICENSE_PATH` | Path to a local signed license file overriding the default license discovery path. | program |
-| `VOK_TRIAL_HOURS` | Trial duration in hours for offline evaluation licenses. | program |
-| `VOK_LICENSE_PUBKEY` | Override Ed25519 public key (hex) used to verify offline license signatures in tests. | program |
-| `VOK_LICENSE_TEST_MODE` | Set to 1 to let VOK_LICENSE_PUBKEY and the other license overrides apply; production ignores them. | program |
-| `VOK_LICENSE_TODAY` | Override reference date (YYYY-MM-DD) for deterministic license validity tests. | program |
+| `VOK_LICENSE_PATH` | Path of the DeskAct license file, in place of license.json in its settings folder. | program |
 | `VOK_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `vok publish` to sign packages. | publish |
 | `VOK_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://vok.sh/packages. | get, publish |
