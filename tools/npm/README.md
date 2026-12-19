@@ -15,7 +15,7 @@ This module computes no unit key. Source tarballs keep their SRI names.
 ## Compiled units
 
 Use `compiledRegistry(version)`. It sends GET requests to
-`https://gizstack.com/units/KEY` and `/units/revoked`. It sends
+`https://vok.sh/units/KEY` and `/units/revoked`. It sends
 `User-Agent: vok/VERSION`, plus required protocol headers.
 It sends no identifying headers. It refuses redirects.
 Responses are bounded: 1 GiB for units and 16 MiB for revocations.

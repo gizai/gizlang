@@ -5,12 +5,12 @@ description: Published measurements of the Vok toolchain, VokApp and the languag
 
 This page holds the published measurements of the Vok toolchain, VokApp and the language against the tools they
 replace, and the steps to reproduce each one. The measurements of the VokCloud components (inference, agents) are
-on [VokCloud documentation](https://gizstack.com/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
+on [VokCloud documentation](https://vok.sh/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
 public leaderboard unless its table says so.
 
 ## Results at a glance
 
-View the [live tables](https://gizstack.com/docs/operations/benchmarks) or open the recorded values, machine details and test conditions on GitHub.
+View the [live tables](https://vok.sh/docs/operations/benchmarks) or open the recorded values, machine details and test conditions on GitHub.
 
 | Measurement | Results | How to reproduce |
 | --- | --- | --- |

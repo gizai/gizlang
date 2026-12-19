@@ -280,7 +280,7 @@ The compiler applies these alias rules:
 
 #### Registry and verification
 
-- The default registry is `https://gizstack.com/packages` (overridable via `VOK_REGISTRY`). Every published
+- The default registry is `https://vok.sh/packages` (overridable via `VOK_REGISTRY`). Every published
   version is immutable and recorded in the append-only hash-chained transparency log (`GET /packages/sum.log`).
 - Official `@vok/*` packages require an Ed25519 signature from a pinned official root key. Public third-party
   packages are limited to `source` or sandboxed `wasm` and pin their first signing key (TOFU).
@@ -985,7 +985,7 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 | VokHW | `@vok/hw/NAME` (`@vok/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 
 `vokhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
-[VokCloud documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
+[VokCloud documentation](https://vok.sh/docs/platform/ai-library). An import prefix says where a module resolves:
 `vok/` is the SDK, and official `@vok/*` (or toolchain library) names resolve to their installed packages.
 
 ### `vok/core`

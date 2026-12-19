@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Install Vok: curl -fsSL https://gizstack.com/install | sh
+# Install Vok: curl -fsSL https://vok.sh/install | sh
 # Profiles: --profile @PROFILES_PIPE@ (default: @DEFAULT_PROFILE@; use --profile ai for native GPU inference)
 #
 # This script downloads the official installer for your platform from its
 # content address, checks its SHA-256 against that address and runs it. The
 # installer verifies the release signature and every file hash before it
-# activates the version. Nothing needs root. Docs: https://gizstack.com/docs/quickstart
+# activates the version. Nothing needs root. Docs: https://vok.sh/docs/quickstart
 #
 # Options (sh -s -- OPTION...):
 #   --profile PROFILE      install profile: @PROFILES_CSV@ (default: @DEFAULT_PROFILE@)
@@ -29,8 +29,8 @@
 
 set -u
 
-SITE="https://gizstack.com"
-PLATFORM="https://gizstack.com"
+SITE="https://vok.sh"
+PLATFORM="https://vok.sh"
 DOCS="$PLATFORM/docs/quickstart"
 # The access token this script was served for (the server writes it here), or empty.
 ACCESS=''
@@ -193,7 +193,7 @@ ENV
 	esac
 }
 
-# The installer, `@COMMAND@ upgrade` and package reads send this token to gizstack.com.
+# The installer, `@COMMAND@ upgrade` and package reads send this token to vok.sh.
 store_access() {
 	[ -n "$ACCESS" ] || return 0
 	config="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack"

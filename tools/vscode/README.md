@@ -6,7 +6,7 @@ completion, hover, definitions, rename, formatting, inlay hints and quick fixes;
 stepping and variables by their Vok names.
 
 Install the toolchain, then run `vok vscode`. The
-[editors and debugging guide](https://gizstack.com/docs/guides/editors) has the features, the settings and the
+[editors and debugging guide](https://vok.sh/docs/guides/editors) has the features, the settings and the
 `launch.json` attributes.
 
 ## Build

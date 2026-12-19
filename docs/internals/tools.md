@@ -153,11 +153,11 @@ shares:
 A developer gets a release in one of two ways:
 
 - `npm install -g @gizai/cli` installs a starter (Node.js). It holds no compiler and no command. Its
-  first command runs the install script of gizstack.com, which installs the signed toolchain into `~/.giz`.
+  first command runs the install script of vok.sh, which installs the signed toolchain into `~/.giz`.
 - The [install channels](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (the
   install script, Homebrew, OCI images, a GitHub Action) run the same installer.
 
-`vok upgrade` installs the newest release of the catalog (`https://gizstack.com/api/releases`). The installer checks
+`vok upgrade` installs the newest release of the catalog (`https://vok.sh/api/releases`). The installer checks
 the release signature and the SHA-256 of each file. Then it moves the active version. It keeps the
 previous version and removes older ones.
 
@@ -615,7 +615,7 @@ VOK_BUILD=/absolute/private/build bin/vok tools/distribution/build.vok /absolute
   "binding": {
     "target": "x86_64-unknown-linux-gnu",
     "product": "toolchain",
-    "origin": "https://gizstack.com/",
+    "origin": "https://vok.sh/",
     "signedMetadataSha256": "<exact SHA-256 of signed-envelope bytes>",
     "trusted": [{ "id": "<reviewed release key id>", "publicKey": "<64 lowercase hex characters>" }]
   }

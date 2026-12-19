@@ -53,7 +53,7 @@ Machine: AMD Ryzen AI MAX+ 395, 16 of 32 logical CPUs online. Server CPUs
 runs (latency profiles: 2). Compiler and SDK of HEAD 1095ecc.
 
 The published results are `bench/results/app/httparena.json`: `vok bench show app/httparena` prints them, and
-[gizstack.com/docs/operations/benchmarks](https://gizstack.com/docs/operations/benchmarks) shows them. `vok bench run app/httparena` measures them again.
+[vok.sh/docs/operations/benchmarks](https://vok.sh/docs/operations/benchmarks) shows them. `vok bench run app/httparena` measures them again.
 
 Every framework held the fixed rates of the latency profiles (rate ratio 0.97 or more), except
 dusty in 8gbit (0.91). A ratio of CPU or latency is best reference / Vok.

@@ -10,7 +10,7 @@ Install the toolchain and create a project. Then run, test, change and build it 
 On Linux and macOS, run the native installer. On macOS, install Apple's Command Line Tools first with `xcode-select --install`.
 
 ```sh
-curl -fsSL https://gizstack.com/install | sh
+curl -fsSL https://vok.sh/install | sh
 export PATH="$HOME/.giz/bin:$PATH"
 vok --version
 ```
@@ -18,15 +18,15 @@ vok --version
 On Windows x64, use PowerShell.
 
 ```powershell
-irm https://gizstack.com/install.ps1 | iex
+irm https://vok.sh/install.ps1 | iex
 ```
 
 If you already use Node.js 18.18 or later, you can instead run `npm install -g @gizai/cli`.
 
 **Direct binary install (no `curl | sh`).** In air-gapped, enterprise, or sandboxed environments where piping a remote
-shell script is disallowed, fetch the signed release catalog (`https://gizstack.com/api/releases`, Ed25519 signature at
+shell script is disallowed, fetch the signed release catalog (`https://vok.sh/api/releases`, Ed25519 signature at
 `/api/releases.sig`) and download your OS/arch archive directly by SHA-256 from
-`https://gizstack.com/objects/sha256/<digest>`.
+`https://vok.sh/objects/sha256/<digest>`.
 
 **Non-interactive CI / agent setup.** Set `VOK_YES=1` (or pass `--yes` / `-y`) so modular components install without
 prompting, and `VOK_OFFLINE=1` to refuse network access after setup:
@@ -50,7 +50,7 @@ toolchain, its compiler (LLVM) and the programs it builds are static: they run o
 (Alpine). The GPU drivers (NVIDIA's, AMD's ROCm) are glibc libraries, so on a musl system models run on the CPU.
 macOS uses Apple's Command Line Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is
 static, with the Vok C library in it. The
-[release catalog](https://gizstack.com/api/releases) lists every published release with its target and version.
+[release catalog](https://vok.sh/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
 
@@ -153,6 +153,6 @@ After the first program, choose the shortest path to a useful result.
 | Come from TypeScript | [Differences from TypeScript](reference/typescript.md) | Know every difference on one page |
 | Build a web application | [VokApp guide](guides/app.md) and [Todo lab](labs/todo-app.md) | Ship routes, forms, data and tests |
 | Use GPUs and devices | [Hardware guide](guides/hardware.md) | Kernels, tensors and devices from Vok |
-| Run language models | [VokCloud Inference](https://gizstack.com/inference) | Serve and chat with models on your GPU |
+| Run language models | [VokCloud Inference](https://vok.sh/inference) | Serve and chat with models on your GPU |
 | Serve an app | [Serve HTTPS](guides/app-deploy.md#serve-https) | Use your own domain and certificate |
 

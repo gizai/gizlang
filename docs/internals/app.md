@@ -280,7 +280,7 @@ These stay private. Do not export them, and do not document them as API:
   keeps and `vok/acme` renews at two thirds of its lifetime. ACME_CONTACT is an optional
   mailto: URL. Browsers get HTTP/2 by ALPN, and HTTP/3 over UDP on the same port number (announced by `alt-svc`).
   `listenOnSecure` does the same for a site that keeps its own listener
-  (gizstack.com: `stack/main.vok`).
+  (vok.sh: `stack/main.vok`).
 - `app/components/ui.vhtml` holds only controls that a product uses. Add a control with its first
   product use, and add it to the table above.
 
@@ -770,7 +770,7 @@ is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a v
 
 - `llms.txt` lists each menu section with the entries of the section: the title, the Markdown URL
   and the description. `llms-full.txt` is the Markdown of every listed entry.
-- gizstack.com is a site of this contract (`stack/site.vok`). Its developer documentation stays in
+- vok.sh is a site of this contract (`stack/site.vok`). Its developer documentation stays in
   Git, so each example is tested with the commit that changes it. Its blog is a `storage` collection
   in an embedded store under `STACK_HOME/storage`. The vokcloud team edits it: a membership is its grant (`Actions.teamGrant`), so the owner (`STACK_ADMIN`) and admins publish.
 

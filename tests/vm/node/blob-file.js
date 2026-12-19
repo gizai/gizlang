@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const file = path.join(os.tmpdir(), `gizlang-blob-${process.pid}.txt`);
+const file = path.join(os.tmpdir(), `vok-blob-${process.pid}.txt`);
 fs.writeFileSync(file, 'hello blob '.repeat(10000));
 
 (async () => {

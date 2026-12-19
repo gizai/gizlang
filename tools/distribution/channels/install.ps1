@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Giz Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Install Vok on Windows: irm https://gizstack.com/install.ps1 | iex
-# The same steps as https://gizstack.com/install: download the official
+# Install Vok on Windows: irm https://vok.sh/install.ps1 | iex
+# The same steps as https://vok.sh/install: download the official
 # installer from its content address, check its SHA-256 against that address
 # and run it. The installer verifies the release signature and every file hash.
 # Environment: @VARIABLES@_INSTALL (default %USERPROFILE%\@HOME@), @VARIABLES@_VERSION,
@@ -11,7 +11,7 @@
 & {
 	$ErrorActionPreference = 'Stop'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-	$Site = 'https://gizstack.com'
+	$Site = 'https://vok.sh'
 	# Published Windows installers: target, version, installer SHA-256.
 	$Releases = @'
 @RELEASES@
@@ -177,6 +177,6 @@
 		Write-Host '  The first build downloads the compiler and native tools. See vok component list for sizes.'
 		Write-Host '  Next:  vok init hello; cd hello; vok run main.vok'
 		Write-Host '     or: vok serve qwen3.5-0.8b'
-		Write-Host "  Docs:  https://gizstack.com/docs/quickstart"
+		Write-Host "  Docs:  https://vok.sh/docs/quickstart"
 	}
 }

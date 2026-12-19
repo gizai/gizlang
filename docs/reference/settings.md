@@ -17,7 +17,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `VOK_ACCESS_TOKEN` | Access token of the gizstack.com private preview, for the installer, vok upgrade and package reads; unset, it comes from ~/.config/vokcloud/access-token. | upgrade |
+| `VOK_ACCESS_TOKEN` | Access token of the vok.sh private preview, for the installer, vok upgrade and package reads; unset, it comes from ~/.config/vokcloud/access-token. | upgrade |
 | `VOK_NO_UPDATE_CHECK` | 1 turns off the update notice: once a day, in a terminal, vok reads the public release catalog (one GET, no identifier, no data about the machine) and says when a newer release is out. CI turns it off too. | upgrade |
 | `VOK_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is ~/.giz. | upgrade |
 | `VOK_TOOLCHAIN` | Read by @gizai/cli: the vok program that its vok runs in the place of the installed toolchain. vok uninstall refuses while it is set. | uninstall |
@@ -39,7 +39,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
 | `VOK_MACOS_X64_RUNTIME` | Path to the prebuilt macOS x86_64 runtime archive used when linking a standalone Intel macOS executable on a Mac. | build |
 | `VOK_NO_SEED` | 1 skips automatic execution of project `seed.vok` during `vok live` and `vok verify`. | live, verify |
-| `VOK_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://gizstack.com/v1/check`). | check |
+| `VOK_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://vok.sh/v1/check`). | check |
 | `VOK_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
 | `VOK_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/vok/cache on Windows and $XDG_CACHE_HOME/vok or ~/.cache/vok elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `VOK_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
@@ -166,10 +166,10 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `VOK_TELEGRAM_BOT_TOKEN` | Optional Telegram bot token for forwarding workspace approval notifications. | desk, program |
 | `VOK_TELEGRAM_CHAT_ID` | Optional Telegram chat ID receiving workspace approval prompts. | desk, program |
-| `VOK_ASSETS_API` | Base URL of the unified asset database API (default: `https://gizstack.com/api/assets`). | assets, program |
-| `VOK_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.gizstack.com/files/). | assets, program |
+| `VOK_ASSETS_API` | Base URL of the unified asset database API (default: `https://vok.sh/api/assets`). | assets, program |
+| `VOK_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.vok.sh/files/). | assets, program |
 | `VOKCLOUD_TOKEN` | A VokCloud token for CI, used instead of a sign-in. It is read before GIZ_TOKEN. Unset: GIZ_TOKEN, then the sign-in. | ai, api, deploy, ssh-proxy |
-| `VOKCLOUD_URL` | The VokCloud address for deploy, api, ssh-proxy and the AI gateway. Unset: https://gizstack.com. | ai, api, deploy, ssh-proxy |
+| `VOKCLOUD_URL` | The VokCloud address for deploy, api, ssh-proxy and the AI gateway. Unset: https://vok.sh. | ai, api, deploy, ssh-proxy |
 | `GIZ_CONFIG` | File that keeps the sign-in; unset, it is ~/.config/giz/credentials.json. | auth |
 | `VOK_ORG` | The team, by id or slug, of the Vok Computer that ssh-proxy reaches. Unset: your personal team. | ssh-proxy |
 | `VOK_ORGANIZATION` | The organization to work in. | auth |
@@ -191,7 +191,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_LICENSE_TODAY` | Override reference date (YYYY-MM-DD) for deterministic license validity tests. | program |
 | `VOK_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `vok publish` to sign packages. | publish |
 | `VOK_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
-| `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://gizstack.com/packages. | get, publish |
+| `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://vok.sh/packages. | get, publish |
 | `VOK_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |
 | `VOK_REGISTRY_TOKEN` | Explicit token for the configured HTTPS registry. VokCloud uses your account sign-in when unset. Other registries require their own token for authenticated requests. | get, publish |
 | `VOK_REGISTRY_VISIBILITY` | Visibility of a published package on an HTTPS registry, public or private; publish requires it. | publish |

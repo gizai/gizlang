@@ -5,7 +5,7 @@ description: "Vok packages, modular toolchain components, vok.json, vok.lock, th
 
 This guide is the single reference for Vok's unified package and component system: `vok.json`, `vok.lock`,
 the global content-addressed store (`~/.giz/store`), modular toolchain components (`vok component`),
-the `https://gizstack.com/packages` registry API, and supply-chain verification.
+the `https://vok.sh/packages` registry API, and supply-chain verification.
 
 ## One binary, modular components, zero duplication
 
@@ -158,7 +158,7 @@ vok get . npm:zod@3.24.0
 
 ## Registry and HTTP API
 
-The default registry is `https://gizstack.com/packages`. Set `VOK_REGISTRY` to use a private mirror or a
+The default registry is `https://vok.sh/packages`. Set `VOK_REGISTRY` to use a private mirror or a
 local directory path for offline testing.
 
 | Endpoint | Purpose |

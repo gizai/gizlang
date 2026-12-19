@@ -12,7 +12,7 @@ releases written in (`channels.vok`). `packages.vok` makes the package channels 
 `vokdb` command comes with it, as from the npm package `@gizai/cli`:
 
 ```sh
-curl -fsSL https://gizstack.com/api/releases > catalog.json
+curl -fsSL https://vok.sh/api/releases > catalog.json
 bin/vok tools/distribution/channels/packages.vok catalog.json OUT
 ```
 

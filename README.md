@@ -7,11 +7,12 @@
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Install Vok](https://img.shields.io/badge/install-native%20CLI-6458d6)](https://gizstack.com/docs/quickstart)
+[![Install Vok](https://img.shields.io/badge/install-native%20CLI-6458d6)](https://vok.sh/docs/quickstart)
 
 </div>
 
-Vok compiles `.vok` programs through LLVM to native code.
+Vok compiles `.vok` programs through LLVM to native code. The name comes from *invoke*: one command, `vok`, invokes
+every step, from check and test to build, deploy and serve.
 Start with a small program, then use the same CLI for a web app with typed forms and live updates.
 
 - **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
@@ -19,7 +20,7 @@ Start with a small program, then use the same CLI for a web app with typed forms
 - **Compiler checks for generated code.** The compiler rejects aliasing bugs and effect violations
   without lifetime annotations.
 - **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
-  repository, including the rows where another tool wins ([Benchmarks](https://gizstack.com/docs/operations/benchmarks)).
+  repository, including the rows where another tool wins ([Benchmarks](https://vok.sh/docs/operations/benchmarks)).
 
 Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet, its analytics warehouse and its game
 servers ([Vok in Production](docs/production.md)).
@@ -34,9 +35,9 @@ Install the `vok` CLI (Linux x86-64, macOS on Apple silicon and Intel, Windows x
 
 ```sh
 # Linux / macOS
-curl -fsSL https://gizstack.com/install | sh
+curl -fsSL https://vok.sh/install | sh
 # Windows (PowerShell)
-irm https://gizstack.com/install.ps1 | iex
+irm https://vok.sh/install.ps1 | iex
 # Or with npm, on any of them
 npm install -g @gizai/cli
 ```
@@ -59,7 +60,7 @@ cd my-app && vok live app.ts
 Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
 For more code, browse [examples/](examples/README.md) or explore a complete open-source sample application in
 [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (the native benchmark CLI and live web leaderboard behind
-[bench.gizstack.com](https://bench.gizstack.com), written end-to-end in Vok).
+[bench.vok.sh](https://bench.vok.sh), written end-to-end in Vok).
 
 Or run a language model on your own machine, behind an OpenAI- and Anthropic-compatible API and a web console:
 
@@ -84,9 +85,9 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Emit freestanding / bare-metal code | [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Use Vok cloud services and Inference plugins | [VokCloud docs](https://gizstack.com/docs) |
+| Use Vok cloud services and Inference plugins | [VokCloud docs](https://vok.sh/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (complete CLI + live web app) |
-| Run language models, or use VokCloud products | [VokCloud Inference](https://gizstack.com/inference) · [VokCloud docs](https://gizstack.com/docs) |
+| Run language models, or use VokCloud products | [VokCloud Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
@@ -105,7 +106,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
-VokCloud also distributes optional prebuilt plugins that are free to use but not open source, distributed from [gizstack.com/packages](https://gizstack.com/packages). Nothing in this
+VokCloud also distributes optional prebuilt plugins that are free to use but not open source, distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
 repository depends on them.
 
 ## Build from source
@@ -135,8 +136,8 @@ walkthroughs in `docs/labs`.
 Ask questions in [Discussions](https://github.com/vok-sh/vok/discussions), report bugs in
 [Issues](https://github.com/vok-sh/vok/issues), and report vulnerabilities using [SECURITY.md](SECURITY.md), never
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
-who decides and how releases are made, and the [changelog](https://gizstack.com/changelog) for release notes.
+who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
 This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@vok/llm` and
-`@vok/ai-media` are separate products under the [VokCloud EULA](https://gizstack.com/license#vokcloud-license).
+`@vok/ai-media` are separate products under the [VokCloud EULA](https://vok.sh/license#vokcloud-license).
 Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.

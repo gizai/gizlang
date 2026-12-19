@@ -22,14 +22,14 @@ The maintainer triages issues, reviews contributions and publishes releases. The
 ## Releases
 
 - A release is made from `main`. Its version is SemVer (`0.1.2`); it never changes after it is published.
-- Each release lists its files in the [release catalog](https://gizstack.com/api/releases), each with its SHA-256 in
+- Each release lists its files in the [release catalog](https://vok.sh/api/releases), each with its SHA-256 in
   an envelope signed with Ed25519, and carries the third-party notices in `share/licenses/`. The npm package
   `@gizai/cli` installs and upgrades it ([quickstart](docs/quickstart.md#keep-the-toolchain-current)).
-- The [changelog](https://gizstack.com/changelog) gives the release notes of each version. Before 1.0,
+- The [changelog](https://vok.sh/changelog) gives the release notes of each version. Before 1.0,
   a release may change a language or library API; the changelog entry then says how to migrate.
 - Security fixes go into the next release; older versions are not patched.
 
 ## Roadmap
 
-See the [public roadmap](https://gizstack.com/roadmap) for capabilities and milestones.
+See the [public roadmap](https://vok.sh/roadmap) for capabilities and milestones.
 Track individual proposals and implementation work in [GitHub issues](https://github.com/vok-sh/vok/issues).

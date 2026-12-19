@@ -28,7 +28,7 @@ builds with no warning. Run the commands from the root of a checkout.
 
 Looking for a full, production-deployed codebase written end-to-end in Vok beyond single-file recipes?
 
-- **[vok-sh/vokbench](https://github.com/vok-sh/vokbench)** ([live site: bench.gizstack.com](https://bench.gizstack.com)) — an open-source cross-engine local LLM benchmark CLI, standard test suites, and live web leaderboard built with Vok: native CLI commands, concurrent HTTP/SSE client orchestration, typed database persistence, and `.vhtml` server-rendered pages in one repository.
+- **[vok-sh/vokbench](https://github.com/vok-sh/vokbench)** ([live site: bench.vok.sh](https://bench.vok.sh)) — an open-source cross-engine local LLM benchmark CLI, standard test suites, and live web leaderboard built with Vok: native CLI commands, concurrent HTTP/SSE client orchestration, typed database persistence, and `.vhtml` server-rendered pages in one repository.
 
 ## The command line on these recipes
 

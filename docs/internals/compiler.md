@@ -136,7 +136,7 @@ not source, so one front end covers all of them. It uses the same pipeline as th
     supported where code uses it.
 - **Native code.** JNI and the FFM API (`java.lang.foreign`) call through `vok/native`.
 - **Cache and prebuilt.** Keyed by artifact hash, the dependency lock (Gradle or Maven), compiler, target and profile.
-  gizstack.com serves prebuilt units for Maven Central artifacts that are licensed for it, as for npm.
+  vok.sh serves prebuilt units for Maven Central artifacts that are licensed for it, as for npm.
 
 **Checks.**
 - OpenJDK's jtreg tests, by area. The JCK is licensed separately: we do not claim "Java SE compatible" without it.

@@ -134,7 +134,7 @@ server, and the answer follows Post/Redirect/Get: `303` on success, `422` with t
 failure.
 
 VokApp goes one step further: an Action is derived from one record type, with its validation, its
-form, its JSON answer and its agent tool description ([VokApp](https://gizstack.com/vokapp)).
+form, its JSON answer and its agent tool description ([VokApp](https://vok.sh/vokapp)).
 
 ### One process, native code
 
@@ -148,7 +148,7 @@ separate bundler.
 - [Command line guide](command-line.md): `check`, `test`, `build`, `live` and packages.
 - [Start with Vok](../quickstart.md) to install the CLI and build your first program.
 - [Packages](packages.md): split an app into modules with a pinned manifest.
-- [VokApp](https://gizstack.com/vokapp): models, Actions, live views and the CMS.
+- [VokApp](https://vok.sh/vokapp): models, Actions, live views and the CMS.
 - [Model your data](model.md): record declarations, validation, migrations and access policy.
 - [Data access](data-access.md): the DAL, typed queries, external databases, transactions and live feeds.
 - The official examples ([the examples index](https://github.com/vok-sh/vok/blob/main/examples/README.md)): `examples/apps/todo` (live app), `examples/apps/islands` (Web Component islands), and `examples/app/http` (HTTP routes and forms without a model).

@@ -1,6 +1,6 @@
 ---
 title: Vok in Production
-description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Vok every day (giz.ai's 17-GPU inference fleet, 85M+-row warehouse, game servers, gizstack.com), and how to get support."
+description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Vok every day (giz.ai's 17-GPU inference fleet, 85M+-row warehouse, game servers, vok.sh), and how to get support."
 ---
 # Vok in Production
 
@@ -19,7 +19,7 @@ refactor the code ([Why Vok](why-vok.md#origin)). The project tests compiler boo
 | GPU kernels and paging (`hw/kernel.vok`, `hw/gpu.vok`) | **In daily production use** on NVIDIA Ampere, Ada and Blackwell cards; tested on AMD RDNA/CDNA and Apple silicon | Driver or PCIe quirks on uncommon cards can appear under sustained load; validate on your hardware. |
 | Browser engine (`browser/`) | **Preview** | Test each target site. Layout, scripting and Web API coverage are incomplete. |
 | Device interfaces (`hw/`) | **Hardware-specific** | NPU discovery supports AMD XDNA. RDMA inspects adapter and port attributes through libibverbs. TPM supports random bytes, properties and PCR reads. |
-| Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `gizstack.com`, `bench.gizstack.com` and `giz.ai/ai-game/` | Component APIs and the `.vhtml` / `Surface` contracts still tighten before `1.0`. |
+| Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `vok.sh`, `bench.vok.sh` and `giz.ai/ai-game/` | Component APIs and the `.vhtml` / `Surface` contracts still tighten before `1.0`. |
 | Polyglot VM and C/C++ import (`vm/`) | **Preview** (Node-API, CPython 3.15 wheels, Wasm SIMD, Lua, C/C++) | Corner cases of the Node and CPython C APIs remain; load-test third-party packages before you roll them out. |
 | Security boundary | Process isolation required | Run untrusted workloads in separate OS containers or VMs. Keep secrets out of those processes. |
 
@@ -33,10 +33,10 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 
 | Organization / Project | Workload and scale | Subsystems | Hardware | Link |
 | --- | --- | --- | --- | --- |
-| **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@vok/hw`, `VokCloud` (`@vok/llm`, `@vok/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [gizstack.com/inference](https://gizstack.com/inference) |
+| **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@vok/hw`, `VokCloud` (`@vok/llm`, `@vok/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [vok.sh/inference](https://vok.sh/inference) |
 | **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@vok/model`, a separate proprietary database (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI game** | Browser WebGPU/Wasm client and native multiplayer servers that call the inference fleet for 3D characters, voice and music | `@vok/app` (`Surface`), ECS and fixed-step simulation, `VokCloud` | Browser Wasm + WebGPU; Linux x86-64 servers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
-| **Giz Inc. — VokCloud and VokBench** | Developer docs, the `@vok/*` package registry, and an LLM benchmark board that verifies every submitted run | `@vok/app` (`.vhtml` live views), `@vok/model`, HTTP/TLS/QUIC | Linux x86-64 | [gizstack.com](https://gizstack.com) · [bench.gizstack.com](https://bench.gizstack.com) |
+| **Giz Inc. — VokCloud and VokBench** | Developer docs, the `@vok/*` package registry, and an LLM benchmark board that verifies every submitted run | `@vok/app` (`.vhtml` live views), `@vok/model`, HTTP/TLS/QUIC | Linux x86-64 | [vok.sh](https://vok.sh) · [bench.vok.sh](https://bench.vok.sh) |
 | *Your team here* | *Your service, internal tool or GPU pipeline* | *e.g. `@vok/app`, `@vok/hw/kernel`, `@vok/model`, `@vok/vm`* | *Linux / macOS / Windows / GPU / MCU* | *Open a pull request or a [Discussion](https://github.com/vok-sh/vok/discussions)* |
 
 ### giz.ai inference fleet (`VokCloud`)
@@ -47,7 +47,7 @@ requests finish, swapping the binary, and passing a health and golden-output che
 
 - **Language model (one RTX 5090, 16 cores, 41.9 GB RAM limit).** Serves 16 concurrent long-context requests
   (up to 262,144 tokens each) with zero Python runtime dependencies; measured throughput and fidelity numbers are
-  published on [VokBench](https://bench.gizstack.com).
+  published on [VokBench](https://bench.vok.sh).
 - **Video and 3D (RTX 4090, 4080 / 4080 SUPER, 3090 / 3090 Ti).** MiniMax H3 Turbo (~3,800 videos a day) and LTX-2.5
   Distilled (~1,700 a day), plus Pixal3D and ARDY 3D characters.
 - **Images (RTX 4080 SUPER and 4070 Ti SUPER).** H3-Image (~4,100 a day), FLUX.3 [klein], Krea 2, Z-Image Turbo and
@@ -78,12 +78,12 @@ with glTF/KTX2 streaming, skeletal animation and spatial audio. Its multiplayer 
 at 60 Hz with a 9.6 ms p99 tick, and every dropped player gets their seat back
 ([`game/net` result](https://github.com/vok-sh/vok/blob/main/bench/results/game/net.json), 2026-11-25).
 
-### gizstack.com and bench.gizstack.com
+### vok.sh and bench.vok.sh
 
-- **[VokCloud](https://gizstack.com)** serves [developer docs](https://gizstack.com/docs), `@vok/*` packages and signed releases as
+- **[VokCloud](https://vok.sh)** serves [developer docs](https://vok.sh/docs), `@vok/*` packages and signed releases as
   `.vhtml` pages that a WebSocket (`/_s`) patches in place, with no client framework. A deploy reaches an open page in
   under 2 s and keeps the focused form field.
-- **[bench.gizstack.com](https://bench.gizstack.com)** (`VokBench`) is a single native binary on `@vok/model` that
+- **[bench.vok.sh](https://bench.vok.sh)** (`VokBench`) is a single native binary on `@vok/model` that
   checks each submitted LLM benchmark run with a one-time live challenge, records hardware power (`tok/s/W`), and
   exports every run (`/api/v1/export.jsonl`).
 

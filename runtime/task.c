@@ -656,7 +656,7 @@ static void blocked_in(int tid, char *out, size_t capacity) {
 /* The one notice that a task held its thread: HAS is "has " while the task still runs, DETAIL what it did with
  * the time. */
 static void held_notice(const char *has, int64_t id, const char *site, int64_t ms, const char *detail) {
-    fprintf(stderr, "%sgizlang: task %lld (%s) %sheld its thread for %lld ms%s "
+    fprintf(stderr, "%svok: task %lld (%s) %sheld its thread for %lld ms%s "
         "while the other tasks of its World wait: "
         "a loop in it must suspend (Task.pause, Task.sleep, a receive)\n", over_live(), (long long)id, site, has,
         (long long)ms, detail);
@@ -1943,7 +1943,7 @@ static void free_slot(Channel *channel) {
     } else { channel->free = channels_free; channels_free = channel; }
 }
 /* A channel closed, drained and with no task parked on it is released at once, not at its task's end: a long task
- * that opens and closes a channel a second filled the table (1,048,576 channels on gizstack.com, 10/15). A crossing
+ * that opens and closes a channel a second filled the table (1,048,576 channels on vok.sh, 10/15). A crossing
  * one is released so only on the thread whose task list holds its defer, the one that made it: another thread's list
  * is not this one's to change. Kept to its thread's end, the cells an engine closed filled the crossing table: a
  * process that opened ClickBench's 812 segments 65 times ended with R011 at 1.2 GB of 10. The caller holds the lock. */

@@ -638,7 +638,7 @@ void vok_confine_if_asked(void) {
  * VOK_CGROUP; the child moves itself in before any of its code runs
  * (vok_limits_enter_if_asked), so nothing it forks starts outside. A child that cannot move in exits 71 and runs nothing.
  * An OOM kills the cgroup's largest process, not the whole cgroup: a live
- * host's optimizer (clang, 2 GB for gizstack.com's www) dies alone and the host
+ * host's optimizer (clang, 2 GB for vok.sh's www) dies alone and the host
  * goes on serving its unoptimized generation; with memory.oom.group the host
  * died with it, restarted cold and optimized again (10/14, every ~10 min).
  * A child that dies leaves no process behind: vok_limits_remove kills them. */
