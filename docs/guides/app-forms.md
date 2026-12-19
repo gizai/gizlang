@@ -173,6 +173,15 @@ A search box, its results and the marks on them use one engine: the typeahead ma
 `matches()` runs full BM25F over `@Model.Search` indexes with prefix matching, typos, Hangul initial consonants
 (chosung, e.g. `ㅎㅇㄹ` -> `회의록`, `ㅋㅂㄷ` -> `키보드`), and keyboard-layout conversion.
 
+In a `.vok` file, import `* as Search from "@vok/model/search"` to use the same
+`string.matches` predicate. A table returns rows in relevance order unless you give
+an order. A query can compose the filter with other operations.
+
+```vok sketch
+const rows = products.where(p => p.active && (p.name.matches(q) || p.description.matches(q)));
+const total = db.from<Product>().filter(p => p.active && (p.name.matches(q) || p.description.matches(q))).count();
+```
+
 ### Backend support matrix for `matches()`
 
 | Backend | `matches()` implementation | Chosung, typos, BM25F ranking |
