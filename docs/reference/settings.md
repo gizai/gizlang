@@ -19,8 +19,7 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `VOK_ACCESS_TOKEN` | Access token of the vok.sh private preview, for the installer, vok upgrade and package reads; unset, it comes from ~/.config/vokcloud/access-token. | upgrade |
 | `VOK_NO_UPDATE_CHECK` | 1 turns off the update notice: once a day, in a terminal, vok reads the public release catalog (one GET, no identifier, no data about the machine) and says when a newer release is out. CI turns it off too. | upgrade |
-| `VOK_INSTALL` | The folder that the install script and the npm package install the toolchain into. The default is ~/.giz. | upgrade |
-| `VOK_TOOLCHAIN` | Read by @gizai/cli: the vok program that its vok runs in the place of the installed toolchain. vok uninstall refuses while it is set. | uninstall |
+| `VOK_INSTALL` | The folder that the install script installs the toolchain into. The default is ~/.vok. | upgrade |
 | `VOK_TARGET` | Override the target triple (for example x86_64-unknown-linux-gnu or aarch64-apple-darwin) used when resolving or publishing binary package artifacts. | get, component, publish |
 | `VOK_VERSION` | The toolchain version that runs this command. It takes precedence over vok.version of package.json. |  |
 | `VOK_AUTO_INSTALL` | Set to 1 to allow the launcher to download and install a toolchain version pinned by a project's package.json without an interactive prompt. |  |
@@ -180,7 +179,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `VOK_HOME` | Root directory of the modular Vok installation and global CAS store (default: ~/.giz). | component, get, publish |
+| `VOK_HOME` | Root directory of the modular Vok installation and global CAS store (default: ~/.vok). | component, get, publish |
 | `VOK_PACKAGE_STORE` | Global content-addressed package store directory (default: $VOK_HOME/store). | component, get |
 | `VOK_INSTALL_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
 | `VOK_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
@@ -258,8 +257,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `VOKPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `VOK_INSTALLER` | Set by the install script: the path of the signed installer, which vok upgrade runs. | upgrade |
-| `VOK_COMMAND` | Set by @gizai/cli when its vok runs the toolchain: the command that help and messages name. Unset: vok. |  |
-| `VOK_SKILLS` | Set by @gizai/cli when its vok runs the toolchain: the folder of the Vok skills that giz skill install copies. | skill, install |
+| `VOK_COMMAND` | Set by the launcher for the programs it runs: the command that help and messages name. Unset: vok. |  |
 | `VOK_SETTINGS_READ` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 
 <!-- /structure:settings -->

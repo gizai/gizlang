@@ -273,9 +273,9 @@ The compiler applies these alias rules:
 - `import ... from "vok/memory"` selects an SDK module.
 - A package is a folder with a `vok.json` manifest (`@scope/name`, SemVer `version`, `kind`, `exports`,
   `permissions`, `dependencies`). `vok get` resolves SemVer ranges with a backtracking PubGrub solver,
-  writes exact SHA-256 and Ed25519 pins to `vok.lock`, and materializes dependencies into `.giz/deps/<scope>/<name>`
-  by hardlinking from `~/.giz/store`.
-- `"@acme/geometry/shapes"` imports the exported module `shapes` of `@acme/geometry` from `.giz/deps/acme/geometry`.
+  writes exact SHA-256 and Ed25519 pins to `vok.lock`, and materializes dependencies into `.vok/deps/<scope>/<name>`
+  by hardlinking from `~/.vok/store`.
+- `"@acme/geometry/shapes"` imports the exported module `shapes` of `@acme/geometry` from `.vok/deps/acme/geometry`.
   Inside a dependency, relative imports resolve from its root; the compiler does not load a dependency's `entry`.
 
 #### Registry and verification

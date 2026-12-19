@@ -558,7 +558,7 @@ it by that name, not by a relative path, as it imports a dependency (`package/mo
 | `@vok/app`, `@vok/vm` | `app/main.vok`, `vm/main.vok` |
 | `@vok/app/pages`, `@vok/model/data` | `app/pages.vok`, `model/data.vok` |
 
-- `vok/NAME` is only the standard library (the SDK). Scoped `@vok/*` packages resolve via `vok.work` / `vok.json` manifests (and installed `.giz/deps` or profile components).
+- `vok/NAME` is only the standard library (the SDK). Scoped `@vok/*` packages resolve via `vok.work` / `vok.json` manifests (and installed `.vok/deps` or profile components).
 
 - The CLI finds these files when it reads the imports of a script (`sources.vok libraryFile`). It
   gives each one the module name `_vok_lib_` + the folder path, with `/` as `__`

@@ -26,15 +26,14 @@ vok vscode
 This runs `code --install-extension` on the release's `share/vok/vscode/vok.vsix`. It finds VS Code on `PATH`
 (`code`, `code-insiders`, `codium`) or in its standard install folder (`/Applications` on macOS, where a first install
 leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code it says how to install it on your system.
-With only `@gizai/cli` installed, `vok vscode` first installs the toolchain.
 
 The extension starts `vok lsp` and `vok debug --dap`. It adds the Test Explorer, the `vok` task type with a problem
-matcher, and the Run, Debug, Check and Test File commands. When `vok` is neither in `~/.giz/bin` nor on `PATH`, set
+matcher, and the Run, Debug, Check and Test File commands. When `vok` is neither in `~/.vok/bin` nor on `PATH`, set
 `vok.path` to it; the extension says so when the server does not start.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `vok.path` | `vok` | The Vok toolchain. Left as `vok`, the installed `~/.giz/bin/vok` runs when it is there, else `vok` on `PATH`. |
+| `vok.path` | `vok` | The Vok toolchain. Left as `vok`, the installed `~/.vok/bin/vok` runs when it is there, else `vok` on `PATH`. |
 | `vok.server.args` | `["lsp"]` | The arguments that start the language server |
 | `vok.trace.server` | `off` | Trace the messages between VS Code and the server |
 

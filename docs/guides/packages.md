@@ -4,20 +4,19 @@ description: "Vok packages, modular toolchain components, vok.json, vok.lock, th
 # Packages and components
 
 This guide is the single reference for Vok's unified package and component system: `vok.json`, `vok.lock`,
-the global content-addressed store (`~/.giz/store`), modular toolchain components (`vok component`),
+the global content-addressed store (`~/.vok/store`), modular toolchain components (`vok component`),
 the `https://vok.sh/packages` registry API, and supply-chain verification.
 
 ## One binary, modular components, zero duplication
 
-A Vok installation puts one executable on your `PATH`: `vok` (`~/.giz/bin/vok`). The `@gizai/cli` npm package
-also installs a `vok`, which hands each command to `~/.giz/bin/vok`.
+A Vok installation puts one executable on your `PATH`: `vok` (`~/.vok/bin/vok`).
 
 - **Ultra-thin zero-glibc host (`bin/vok`, `@vok/core`)**: built from `tools/cli/host.vok` with zero `DT_NEEDED` system library dependencies. Holds only the package/component CLI, live-reload host, core runtime, TLS, and core standard library.
 - **Developer CLI plugin (`libvok_tool_dev.so`, inside `@vok/compiler`)**: compiler, `check`, `test`, `build`, `run`, `live`, `fmt`, `doc`, `init`, `ci`, and `structure` commands load in-process via `dlopen` only when `@vok/compiler` is installed.
 - **Domain libraries** ship with their components. The CLI links the libraries your imports need, including their dependencies. Use `vok component list` to see the components and sizes for your platform.
 - **Library interfaces (`lib/vok/libraries/COMPONENT/`)**: each component ships the interfaces of its own units, so a program compiles against a library only when its component is installed. The first use of a library installs its component.
 - **Modular tool plugins (`lib/vok/tools/libvok_tool_*.so`)**: tools (`dev`, `llm`, `ai-media`, `ai-train`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `db`) load in-process via `dlopen` with zero duplicated runtime or domain bytes.
-- **Unified profile `lib/` + native `RPATH`**: installing components hardlinks all active `.so` files from `~/.giz/store` into `${profileRoot}/lib/` with zero extra disk copies; every `.so` carries native relative `RPATH` (`$ORIGIN/../../../lib` on Linux, `@loader_path/../../../lib` on macOS). All archives are compressed with `zstd -19`.
+- **Unified profile `lib/` + native `RPATH`**: installing components hardlinks all active `.so` files from `~/.vok/store` into `${profileRoot}/lib/` with zero extra disk copies; every `.so` carries native relative `RPATH` (`$ORIGIN/../../../lib` on Linux, `@loader_path/../../../lib` on macOS). All archives are compressed with `zstd -19`.
 
 ### Manage components
 
@@ -36,7 +35,7 @@ vok component add --full --yes           # all public components and their depen
 vok component info llm                   # inspect installed version, target, blob SHA-256, and signature
 vok component upgrade --yes              # upgrade installed components atomically via CAS
 vok component remove ai-media            # remove a component from the active profile
-vok component gc                         # reclaim unreferenced blobs from ~/.giz/store
+vok component gc                         # reclaim unreferenced blobs from ~/.vok/store
 ```
 
 | Profile | Included components |
@@ -117,10 +116,10 @@ vok init hello && cd hello
 # 2. Search packages in the registry
 vok search geometry
 
-# 3. Resolve dependencies via PubGrub, write vok.lock, verify signatures & sum.log, and hardlink from ~/.giz/store
+# 3. Resolve dependencies via PubGrub, write vok.lock, verify signatures & sum.log, and hardlink from ~/.vok/store
 vok get . @acme/geometry@^1.0.0
 
-# 4. Strict reproducible install from vok.lock (no sparse index resolution; works offline when cached in ~/.giz/store)
+# 4. Strict reproducible install from vok.lock (no sparse index resolution; works offline when cached in ~/.vok/store)
 vok get --frozen .
 
 # 5. Publish a source package (single deterministic .tar.zst blob, optionally Ed25519-signed via VOK_SIGNING_KEY)
@@ -143,8 +142,8 @@ vok package access get status @acme/geometry
 vok package access set status=private @acme/geometry
 ```
 
-Resolved packages materialize into `.giz/deps/<scope>/<name>/` as hardlinks from the global content-addressed
-store (`~/.giz/store/sha256/<digest>/`), so projects sharing a dependency use zero extra disk space.
+Resolved packages materialize into `.vok/deps/<scope>/<name>/` as hardlinks from the global content-addressed
+store (`~/.vok/store/sha256/<digest>/`), so projects sharing a dependency use zero extra disk space.
 
 ### npm interoperability
 

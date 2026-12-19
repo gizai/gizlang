@@ -10,16 +10,15 @@ and the [editors](../guides/editors.md) and [debugging](../guides/debugging.md) 
 All tools are Vok programs in `tools/`. `bin/vok` builds the toolchain (the compiler and the C runtime), then runs
 the Vok command line, `tools/cli/main.vok`, for every command.
 
-The person types one command, `vok`. Three programs answer it:
+The person types one command, `vok`. Two programs answer it:
 
 | Where | Program | Has |
 | --- | --- | --- |
-| `~/.giz/bin/vok` (the install script) | the native launcher of the installed toolchain; no Node.js | every command, giz.ai's (`auth`, `chat`, `generate`, …) included |
-| `vok` of npm | `@gizai/cli` (Node.js) | no command of its own: installs `~/.giz` on the first command and hands each command to `~/.giz/bin/vok` |
+| `~/.vok/bin/vok` (the install script) | the native launcher of the installed toolchain; no Node.js | every command |
 | `bin/vok` of a checkout | builds this checkout's toolchain, then runs `tools/cli/main.vok` | every command; `bin/vok` runs it under the name `vok` |
 
-The help and the messages name the command the person typed: the launcher and the npm package pass `VOK_COMMAND=vok`,
-and `bin/vok` of a checkout names itself. Scripts, services and build hosts run `~/.giz/bin/vok` or `bin/vok`
+The help and the messages name the command the person typed: the launcher passes `VOK_COMMAND=vok`,
+and `bin/vok` of a checkout names itself. Scripts, services and build hosts run `~/.vok/bin/vok` or `bin/vok`
 themselves: they need no Node.js.
 
 A step of `bin/vok` that takes long (the compiler, the runtime, the command line, a wait for another process that builds
@@ -131,7 +130,7 @@ same hash, the same program and every unit library it loads in the cache answer 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
 can be regenerated after a crash. User data retains durable publication by default.
 
-| Piece | Source checkout | Installed release (active profile under `~/.giz/profiles/`) |
+| Piece | Source checkout | Installed release (active profile under `~/.vok/profiles/`) |
 | --- | --- | --- |
 | Entry | `bin/vok`, a POSIX shell script | `bin/vok` (`@vok/core`, `tools/cli/host.vok`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
 | Developer CLI | `tools/cli/main.vok`, built once for each compiler | `lib/vok/tools/libvok_tool_dev.so` (`tools/dev/main.vok`, inside `@vok/compiler`), loaded in-process via `dlopen` |
@@ -150,12 +149,8 @@ shares:
 - `tools/NAME-KEY`: the command line and the developer tools.
 - Units and test passes, keyed by their content.
 
-A developer gets a release in one of two ways:
-
-- `npm install -g @gizai/cli` installs a starter (Node.js). It holds no compiler and no command. Its
-  first command runs the install script of vok.sh, which installs the signed toolchain into `~/.giz`.
-- The [install channels](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (the
-  install script, Homebrew, OCI images, a GitHub Action) run the same installer.
+A developer gets a release from the [install channels](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (the install
+script, Homebrew, OCI images, a GitHub Action). They all run the same installer.
 
 `vok upgrade` installs the newest release of the catalog (`https://vok.sh/api/releases`). The installer checks
 the release signature and the SHA-256 of each file. Then it moves the active version. It keeps the

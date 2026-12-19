@@ -1333,7 +1333,7 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
 #ifdef _WIN32
     const char *local = getenv("LOCALAPPDATA");
     if (local && local[0]) snprintf(base, sizeof base, "%s/vok/bundle", local);
-    else snprintf(base, sizeof base, "./.giz-bundle");
+    else snprintf(base, sizeof base, "./.vok-bundle");
 #else
     if (xdg && xdg[0]) snprintf(base, sizeof base, "%s/vok/bundle", xdg);
     else if (home && home[0]) snprintf(base, sizeof base, "%s/.cache/vok/bundle", home);

@@ -38,8 +38,6 @@ Install the `vok` CLI (Linux x86-64, macOS on Apple silicon and Intel, Windows x
 curl -fsSL https://vok.sh/install | sh
 # Windows (PowerShell)
 irm https://vok.sh/install.ps1 | iex
-# Or with npm, on any of them
-npm install -g @gizai/cli
 ```
 
 Start with a native project (`main.vok` and `vok.json`). The first run fetches the compiler and native tools.

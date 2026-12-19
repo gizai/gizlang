@@ -18,7 +18,7 @@ function settings() {
   return vscode.workspace.getConfiguration("vok");
 }
 
-// The installed toolchain, ~/.giz/bin/vok (VOK_INSTALL elsewhere), where the installer and the npm package's first
+// The installed toolchain, ~/.vok/bin/vok (VOK_INSTALL elsewhere), where the installer and the npm package's first
 // Vok command put it; else vok on PATH. The npm package's vok would start Node.js before every server and task.
 function vok(): string {
   const set = settings().get<string>("path", "");

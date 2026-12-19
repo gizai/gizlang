@@ -2451,7 +2451,7 @@ static char **environment_with(char **adds,int inherit,int spawned,char **owned_
     }
     for(size_t i=0;i<inherited;i++){
         int replaced=0;
-        if(spawned&&!_strnicmp(inherited_list[i],"VOK_HANDED=",11))continue;
+        if(spawned&&(!_strnicmp(inherited_list[i],"VOK_HANDED=",11)||!_strnicmp(inherited_list[i],"GIZLANG_HANDED=",15)))continue; /* rename: keep */
         for(size_t j=0;j<added;j++){size_t name=(size_t)(strchr(adds[j],'=')-adds[j])+1;if(!_strnicmp(inherited_list[i],adds[j],name))replaced=1;}
         if(!replaced)env[count++]=inherited_list[i];
     }
@@ -2471,7 +2471,7 @@ static char **environment_with(char **adds,int inherit,int spawned,char **owned_
         int replaced=0;
         /* The descriptors this process was handed are its own (vok_system_handed), never a spawned child's; an exec keeps
          * them (the same process), so `vok storage node start --listen HOST:handed` reaches the storage tool with them. */
-        if(spawned&&!strncmp(environ[i],"VOK_HANDED=",11))continue;
+        if(spawned&&(!strncmp(environ[i],"VOK_HANDED=",11)||!strncmp(environ[i],"GIZLANG_HANDED=",15)))continue; /* rename: keep */
         for(size_t j=0;j<added;j++){size_t name=(size_t)(strchr(adds[j],'=')-adds[j])+1;if(!strncmp(environ[i],adds[j],name))replaced=1;}
         if(!replaced)env[count++]=environ[i];
     }
@@ -2553,6 +2553,13 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
         if(adds[i]&&!strcmp(adds[i],"VOK_DETACH=1")){detached=1;continue;}
         adds[kept++]=adds[i];if(!adds[i])break;
     }
+    /* A program built before the Vok rename reads its handed descriptors and its cgroup under the old names: the child
+     * gets both, so a newer parent can start an older release's program (a move, a rollback). */
+    char old_handed[48],old_cgroup[sizeof cgroup_entry+8];size_t used=0;while(adds[used])used++;
+    char **grown=realloc(adds,(used+3)*sizeof(*adds));if(!grown){result=UV_ENOMEM;goto done;}adds=grown;
+    if(handed_count){snprintf(old_handed,sizeof old_handed,"GIZLANG_HANDED=%d",handed_count);adds[used++]=old_handed;} /* rename: keep */
+    if(cgroup_made){snprintf(old_cgroup,sizeof old_cgroup,"GIZLANG_CGROUP=%s",cgroup_entry+CGROUP_SETTING_LENGTH);adds[used++]=old_cgroup;} /* rename: keep */
+    adds[used]=NULL;
     /* Runtime process grants above remain ordinary explicit additions. */
     env=environment_with(adds,inherit_environment,1,&env_block,&result);if(!env)goto done;
     Stream *handle=create(context,status,CHILD);if(!handle){result=0;goto done;}

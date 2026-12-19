@@ -9,7 +9,7 @@ Every channel installs the same compiled, signed release through the same steps:
 
 No channel has its own verification or packaging logic. The scripts are templates with the catalog's channel
 releases written in (`channels.vok`). `packages.vok` makes the package channels of the toolchain from a catalog; its
-`vokdb` command comes with it, as from the npm package `@gizai/cli`:
+`vokdb` command comes with it:
 
 ```sh
 curl -fsSL https://vok.sh/api/releases > catalog.json
@@ -19,9 +19,9 @@ bin/vok tools/distribution/channels/packages.vok catalog.json OUT
 | Path | What |
 | --- | --- |
 | `install.sh`, `install.ps1` | Served at `/install` and `/install.ps1` (`stack/developer.vok`). |
-| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `vok`, written to `Formula/` for the tap `gizai/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
+| `wrapper.sh`, `homebrew/formula.rb` | The Homebrew formula `vok`, written to `Formula/` for the tap `vok-sh/homebrew-tap`. The download is the installer; `bin/COMMAND` installs on first use. |
 | `docker/Dockerfile` | The OCI build context `vok`, one for both architectures, published as `ghcr.io/vok-sh/vok`. |
-| `action/action.yml` | The GitHub Action `gizai/setup-vok@v0`. It runs `/install`, puts `vok` on PATH and caches `~/.giz` for a fixed version. |
+| `action/action.yml` | The GitHub Action `vok-sh/setup-vok@v0`. It runs `/install`, puts `vok` on PATH and caches `~/.vok` for a fixed version. |
 
 ## Where each channel lives
 
@@ -29,10 +29,9 @@ The source repository is `github.com/vok-sh/vok` (Apache-2.0; the files that thi
 
 | Channel | Home |
 | --- | --- |
-| npm | `@gizai/cli` (Node.js, every OS) installs and starts the toolchain; it holds no command of its own. Its first command runs `/install` (`/install.ps1` on Windows) and then the installed toolchain, `~/.giz/bin/vok`. Every other channel installs the toolchain alone: its command is `vok` too. |
-| Homebrew | the tap `github.com/gizai/homebrew-tap`: `brew install gizai/tap/vok` |
+| Homebrew | the tap `github.com/vok-sh/homebrew-tap`: `brew install vok-sh/tap/vok` |
 | OCI image | `ghcr.io/vok-sh/vok`, built from the generated `docker/` context |
-| GitHub Action | `github.com/gizai/setup-vok`: `uses: gizai/setup-vok@v0` |
+| GitHub Action | `github.com/vok-sh/setup-vok`: `uses: vok-sh/setup-vok@v0` |
 
 `packages.vok` writes all of them from a catalog; publishing copies each part to its home.
 
@@ -48,21 +47,13 @@ Run them again on the first `"channels": true` release.
 
 ## Download counts
 
-The counts that anyone can check:
-
-```sh
-curl -s https://api.npmjs.org/downloads/point/last-week/@gizai/cli      # npm: also last-day, last-month
-curl -s https://api.npmjs.org/downloads/range/2026-11-01:2026-11-30/@gizai/cli   # per day
-```
-
-npm counts every download, with CI runs and registry mirrors. Homebrew taps and `curl | sh` have no public count; the
-package channels fetch the installer from the same address, so its server log is the count of installs by version.
+Homebrew taps and `curl | sh` have no public count. The package channels fetch the installer from the same address, so its server log is the count of installs by version.
 
 ## What remains to publish
 
 | Channel | Action |
 | --- | --- |
 | Releases | The release maintainers publish a signed release with `"channels": true` for `toolchain`. Every channel below installs only such releases. |
-| Homebrew | Push the generated `Formula/` to `gizai/homebrew-tap`. |
-| OCI image | Build the generated `docker/` contexts for both architectures and push them to `ghcr.io/gizai`. |
-| GitHub Action | Push the generated `action/action.yml` to `gizai/setup-vok` and move its `v0` tag. |
+| Homebrew | Push the generated `Formula/` to `vok-sh/homebrew-tap`. |
+| OCI image | Build the generated `docker/` contexts for both architectures and push them to `ghcr.io/vok-sh`. |
+| GitHub Action | Push the generated `action/action.yml` to `vok-sh/setup-vok` and move its `v0` tag. |

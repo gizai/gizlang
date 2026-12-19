@@ -7,7 +7,7 @@
 // element listens: the microphone's level moves the orb, a voice is recorded until a pause, put in the file input (the
 // kernel sends it) and told with a "said" event, which the page turns into its message (Chat.spoken). Each sentence that
 // comes is played in order. Talking over the answer stops the playing and fires "stop" (the page's halt()), so the
-// sentences not spoken yet are dropped. With data-call (the address of a conversation's WebSocket, gizai/tasks/dialogue),
+// sentences not spoken yet are dropped. With data-call (the address of a conversation's WebSocket, @vok/ai/tasks/dialogue),
 // the button calls instead: the microphone streams to a full-duplex model as 16-bit PCM at its rate and its frames play
 // as they come, so it listens while it speaks; data-character (JSON) is who it plays, and its words show in the live
 // line. What to do when is the plain functions below, which `node --test` (or `vok run`) covers without a browser or a

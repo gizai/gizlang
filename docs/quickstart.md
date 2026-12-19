@@ -11,7 +11,7 @@ On Linux and macOS, run the native installer. On macOS, install Apple's Command 
 
 ```sh
 curl -fsSL https://vok.sh/install | sh
-export PATH="$HOME/.giz/bin:$PATH"
+export PATH="$HOME/.vok/bin:$PATH"
 vok --version
 ```
 
@@ -20,8 +20,6 @@ On Windows x64, use PowerShell.
 ```powershell
 irm https://vok.sh/install.ps1 | iex
 ```
-
-If you already use Node.js 18.18 or later, you can instead run `npm install -g @gizai/cli`.
 
 **Direct binary install (no `curl | sh`).** In air-gapped, enterprise, or sandboxed environments where piping a remote
 shell script is disallowed, fetch the signed release catalog (`https://vok.sh/api/releases`, Ed25519 signature at
@@ -133,10 +131,10 @@ The result is a native executable that holds the runtime: copy it to a machine w
 
 | Task | How |
 | --- | --- |
-| Upgrade | `vok component upgrade --yes` (or `npm install -g @gizai/cli@latest` for the npm package) |
+| Upgrade | `vok component upgrade --yes` |
 | Pin a project's version | `vok init` writes `vok.json` (TypeScript templates use the `vok` section of `package.json`). `VOK_VERSION=VERSION` selects a version for one command. |
 | Use an editor | `vok vscode` installs the Vok extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `vok lsp` and `vok debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
-| Uninstall | Native installer (curl or PowerShell) → `vok uninstall`. npm installer → `npm uninstall -g @gizai/cli`. |
+| Uninstall | `vok uninstall` |
 
 A version never changes after it is published. Each file of a release has a SHA-256 in an envelope signed with
 Ed25519, and the third-party notices are in `share/licenses/`. Vok is open source under the Apache 2.0
