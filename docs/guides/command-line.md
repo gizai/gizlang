@@ -604,7 +604,8 @@ vok login
 
 It opens the sign-in page of vok.sh in your browser and keeps the sign-in in
 `~/.config/vok/credentials.json` (`VOK_CONFIG` names another file). `--no-open` only prints the
-page's address. `vok logout` removes the sign-in and revokes it at VokCloud. In CI, set
+page's address. On a computer without a browser, `vok login --device` shows a code that you allow on
+vok.sh from any other device. `vok logout` removes the sign-in and revokes it at VokCloud. In CI, set
 `VOKCLOUD_TOKEN` to an access key of your team (vok.sh/token) instead.
 
 ## The REPL

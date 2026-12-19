@@ -299,6 +299,9 @@ and every key is published).
   request (RFC 7591), as an MCP client does: its name and redirect addresses (HTTPS, or HTTP to this
   computer). It answers the registration; the client then uses PKCE and sends no secret. A registered
   client needs no `openid` scope. The discovery document names `/oauth/register`.
+- A program that cannot receive a redirect signs in by a code (RFC 8628): `deviceStart` gives it the code to show,
+  `deviceWaiting` and `deviceAllow` serve your page `/oauth/device`, where the signed-in person allows it, and the token
+  endpoint answers `authorization_pending` until then. Such a client registers with no redirect address.
 
 ## Carried sessions
 
