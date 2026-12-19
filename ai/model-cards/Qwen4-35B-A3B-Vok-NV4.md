@@ -169,7 +169,7 @@ curl -X POST http://127.0.0.1:8000/api/models/unload
 
 Pass `--api-key KEY` (or `VOK_AI_API_KEY`) when binding `--host 0.0.0.0` on a LAN.
 
-> **Optional Hosted API (no local GPU):** `POST https://api.giz.ai/v1/chat/completions` with `Authorization: Bearer $VOK_API_KEY` and `"model":"giz/qwen4-35b-a3b"`.
+> **Optional Hosted API (no local GPU):** `POST https://api.giz.ai/v1/chat/completions` with `Authorization: Bearer $GIZ_API_KEY` and `"model":"giz/qwen4-35b-a3b"`.
 
 ### Custom Qwen4 Finetunes & GGUF Conversion
 
