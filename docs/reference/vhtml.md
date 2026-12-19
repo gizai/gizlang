@@ -247,7 +247,10 @@ a field without binding it for editing. Keep writes in events. Both inline condi
 functions stop on the first refused write.
 
 `table<T>(order)` reads a `@Model.Table` type through the actor of the request (the Gate): the person sees and writes only what
-the grants allow. In TypeScript files, `table(Todo, "id desc")` accepts the schema value. `tbl.rows()` is every row (`each={t of todos}`), `tbl.first(n)` the first N rows for a bounded list, and `tbl.length`/`tbl.total()` the total.
+the grants allow. With a named import from a `.ts` or `.vok` model, both `table(Todo, "id desc")`
+and `table<Todo>("id desc")` use the imported model. A TypeScript model exports its schema value
+under the same name as its type. `tbl.rows()` reads the page of rows (`each={t of todos}`),
+`tbl.first(n)` the first N rows and `tbl.length`/`tbl.total()` the total.
 
 `tbl.where(row => cond)` and `tbl.count(row => cond)` are queries. The condition is read at build time into the model's typed
 query tree (vok/expr); each page value is a slot of its field's type, never SQL text. A condition has `row.field` compared with a value of the page
