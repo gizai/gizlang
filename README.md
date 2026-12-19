@@ -49,7 +49,7 @@ irm https://vok.sh/install.ps1 | iex
 Compile and run a standard TypeScript file natively (no rewrite; runs identically on Node 24, Bun, and `vok`). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
 
 ```sh
-vok init my-app --template todo && cd my-app
+vok init my-app --template todo-ts && cd my-app
 vok run app.ts                 # run natively (or: vok build --release app.ts -o app)
 vok live app.ts                # live web app on http://127.0.0.1:8080
 ```

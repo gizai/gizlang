@@ -44,6 +44,8 @@ Commands:
   report.
 - `source <(vok completion bash)` loads the bash completion.
 - `vok doc NAME` prints the docs of a module, a declaration or a command, for example `vok doc Json.get`.
+- `vok doc --compact` prints the app guide. `vok doc Pages.People --json` returns the matching declaration.
+  Use `vok doc --json` without a name for the full reference.
 
 ## Make a project
 
@@ -701,8 +703,8 @@ vok capabilities
 
 ### Source diagnostics as JSON
 
-`vok check --json FILE` prints nothing and exits with 0 when the source checks. It does
-not run tests. An error is one JSON object, and the exit status is 1:
+`vok check --json FILE` skips tests and prints `[]` for a clean check. An error produces
+a JSON object and exit status 1. `vok verify --json` includes this result in `diagnostics`.
 
 ```sh
 vok check --json bad.vok
@@ -712,10 +714,13 @@ vok check --json bad.vok
 {"error":{"code":"E_TYPE","token":8,"error_id":"vok.native.E_TYPE.8","stable_id":"main","location":{"buffer":"prepared_input","encoding":"utf8_bytes","start":55,"end":56,"source":{"path":"","start":55,"end":56}},"call_site":null,…,"counterexample":{"available":false,…},"replay":{"available":false,…}}}
 ```
 
-- `code` is the error code. `stable_id` names the declaration.
-- The byte offsets in `location` are offsets in the prepared compiler input, not always in
-  your file. For line and column, use the text output of
-  `vok check FILE`.
+- Read `errors` when present. Otherwise read `error`. The first issue also appears in `error`.
+  A type mismatch with a known pair includes `expected` and `observed`.
+- Use `location.source` for the file and half-open UTF-8 byte range. The outer offsets
+  refer to the prepared input. An edit has its own `fix.location.source` and replacement `fix.text`.
+- `vok check --json --fix FILE.vok` changes a reassigned local from `const` to `let` only
+  when all errors have supported edits in that file and the result type-checks.
+  Choose accessible names and design tokens yourself. The checker reports multiple issues per page.
 
 ### Outline
 

@@ -3,20 +3,20 @@ description: Build a server-rendered web app with VokApp.
 ---
 # Build web apps with VokApp
 
-Start with a [Todo application](../labs/todo-app.md). The model, form and live page are in
-[`examples/apps/todo`](https://github.com/vok-sh/vok/tree/main/examples/apps/todo).
+Start with [the native Todo app](https://github.com/vok-sh/vok/tree/main/examples/apps/todo-vok).
+For TypeScript, use the [Todo lab](../labs/todo-app.md). Run `vok doc --compact` for a short reference.
 
 ```sh
 vok init my-app --template todo
 cd my-app
-vok live app.ts
+vok live main.vok
 ```
 
 Open `http://127.0.0.1:8080` in two tabs. Add an item in one tab and check the other.
 
 ## Choose your authoring mode
 
-VokApp supports three modes. Pick **one** for your project and do not mix `.vhtml` dialects inside the same app:
+Choose an entry file and model declaration. The page parser accepts both URL and table spellings in either app.
 
 | Mode | Entry file | Model & `.vhtml` syntax | Best for |
 | --- | --- | --- | --- |
@@ -58,6 +58,20 @@ function main(): i64 {
     return app.listen(8080); // honors PORT and LISTEN/HOST environment variables
 }
 ```
+
+### Move to PostgreSQL
+
+Pass the same shapes and a PostgreSQL URL to `Sql.open` with `Pages.appOn` to omit the
+embedded engine. If you keep `DbApp.app`, its store reads `DATABASE_URL` before the folder.
+Use `pool=N` in the URL to limit connections per process. Budget for every replica and migration job.
+
+1. Run `db.plan(shapes)` against the target. Review the SQL before `db.install(shapes)`.
+2. Transfer the rows and grants separately. Compare keys, counts and restricted reads.
+3. Test concurrent checkout, rejection rollback and searches with known result IDs.
+   VokDB uses `@Model.Search` indexes for typeahead. SQLite uses substring matching.
+   PostgreSQL needs its own search implementation for this feature.
+4. Stop writes for the final sync. Switch the URL and check reads on each replica.
+   Keep the old store until you can account for every new write on rollback.
 
 ## Guides
 

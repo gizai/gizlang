@@ -10,7 +10,7 @@ You need the toolchain from the [Quickstart](../quickstart.md). The source is
 ## Make the project
 
 ```sh
-vok init my-todo-app --template todo
+vok init my-todo-app --template todo-ts
 cd my-todo-app
 ```
 

@@ -36,7 +36,7 @@ Every page automatically accesses ambient bindings in its script and markup:
 A `.vok` page whose subject is gone or is not the person's calls `Pages.answer(props, response)`: the request gets that
 answer (a 404, a 403 or a redirect) in place of the page and its layouts.
 
-In `.vhtml` pages, use the syntax matching your project's entry language (never mix the two in one project):
+Both rows show valid `.vhtml` syntax for either entry file. The examples follow each template's style.
 
 | Dialect | Entry file | URL state in `.vhtml` | Table binding in `.vhtml` | Table access in `.vok` endpoints |
 | --- | --- | --- | --- | --- |
